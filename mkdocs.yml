@@ -1,0 +1,97 @@
+site_name: rgnix 文档
+site_description: Rust HTTP server, reverse proxy, and Kubernetes Ingress and Gateway API controller.
+site_url: https://samuelsupe.github.io/rgnix/
+repo_name: SamuelSupe/rgnix
+repo_url: https://github.com/SamuelSupe/rgnix
+edit_uri: edit/main/docs/
+site_dir: dist/docs
+theme:
+  name: material
+  language: zh
+  icon:
+    logo: material/console
+  font: false
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: 切换深色模式
+    - scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: 切换浅色模式
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.action.edit
+    - content.code.copy
+    - search.highlight
+    - search.suggest
+plugins:
+  - search:
+      lang: [en, ja]
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+      slugify: !!python/name:markdown.extensions.toc.slugify_unicode
+validation:
+  links:
+    anchors: warn
+hooks:
+  - scripts/docs_links.py
+exclude_docs: |
+  /requirements.txt
+  /validation/
+  /validation-*.json
+  /validation-*.md
+  !/validation-release-0.6.0.md
+  /hyper-performance-plan-*.md
+nav:
+  - 首页: index.md
+  - English: en/index.md
+  - 入门与安装:
+      - Linux 二进制: install-binary.md
+      - 部署与运维: deployment.md
+      - NGINX 兼容矩阵: compatibility.md
+      - 迁移指南: migration.md
+  - Kubernetes:
+      - Gateway API: gateway-api.md
+      - 副本发布状态: publication.md
+      - 多租户治理: governance.md
+      - 平台策略: platform-policies.zh-CN.md
+      - Platform policies (English): platform-policies.md
+      - 本地限流与迁移: shared-rate-limits.md
+  - 路由与数据面:
+      - 功能参考: product-features.md
+      - RGL 语言与 API: rgl.md
+      - 请求体检查: request-body.md
+      - Hyper 数据面: hyper-experimental.md
+      - XDP 报文策略: xdp.md
+  - 可观测性:
+      - Prometheus 指标: metrics.md
+      - OTLP 导出: otlp.md
+      - 分布式链路: tracing.md
+      - 日志轮转: log-rotation.md
+  - 性能与验证:
+      - 生产验收: production-readiness.md
+      - 性能记录: performance.md
+      - Hyper 验收记录: hyper-default-rollout.md
+      - PGO: pgo.md
+      - v0.6.0 验证范围: validation-release-0.6.0.md
+      - 历史验证索引: validation.md
+  - 版本:
+      - v0.6.0 Preview: releases/v0.6.0.md
+      - v0.5.0 Preview: releases/v0.5.0.md
+      - v0.4.0 Preview: releases/v0.4.0.md
+      - v0.3.0 Preview: releases/v0.3.0.md
+      - 发行流程与签名: releases.md

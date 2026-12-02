@@ -1,40 +1,23 @@
-use crate::{model::Listener as ListenerConfig, upstream::Transport};
+use crate::{certificates::TlsHosts, model::Listener as ListenerConfig, upstream::Transport};
 use anyhow::{Result, ensure};
 use openssl::ssl::{
     AlpnError, NameType, SniError, Ssl, SslAcceptor, SslConnector, SslMethod, SslRef, SslVersion,
 };
-use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
 
 pub(super) fn acceptor(
-    snapshot: &crate::model::RuntimeSnapshot,
+    certificates: Arc<TlsHosts>,
     listener: &ListenerConfig,
 ) -> Result<SslAcceptor> {
-    let mut certificates = snapshot.clone();
-    certificates.hyper = None;
-    certificates.hosts.clear();
-    certificates.backends.clear();
-    certificates
-        .certificates
-        .retain(|host| host.listener == listener.address);
-    let certificates = Arc::new(certificates);
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    let address = listener.address;
-    // Selection happens for each handshake, including after Secret removal.
-    // A listener with no current certificate must fail closed.
-    builder.set_servername_callback(move |ssl, _| {
-        install_certificate(ssl, &certificates, address).map_err(|_| SniError::ALERT_FATAL)
-    });
-    let hosts: Vec<_> = snapshot
-        .certificates
-        .iter()
-        .filter(|c| c.listener == address)
-        .collect();
-    if hosts.len() == 1 && hosts[0].client_auth.mode == crate::security::mtls::Mode::Off {
+    if certificates.hosts.len() == 1
+        && certificates.hosts[0].client_auth.mode == crate::security::mtls::Mode::Off
+    {
         // Each publication owns new ticket keys and an isolated cache. Withdrawn
         // certificates cannot authenticate new connections through an old session.
         let mut session_id = [0; 32];
@@ -47,6 +30,9 @@ pub(super) fn acceptor(
         // NO_TICKET alone still allows stateful TLS 1.3 tickets.
         builder.set_num_tickets(0)?;
     }
+    builder.set_servername_callback(move |ssl, _| {
+        install_certificate(ssl, &certificates).map_err(|_| SniError::ALERT_FATAL)
+    });
     let protocols: &'static [u8] = if listener.http2 {
         b"\x02h2\x08http/1.1"
     } else {
@@ -58,14 +44,9 @@ pub(super) fn acceptor(
     Ok(builder.build())
 }
 
-fn install_certificate(
-    ssl: &mut SslRef,
-    snapshot: &crate::model::RuntimeSnapshot,
-    address: SocketAddr,
-) -> Result<()> {
-    let name = ssl.servername(NameType::HOST_NAME).unwrap_or("").to_owned();
-    let host = snapshot
-        .tls_host(address, &name)
+fn install_certificate(ssl: &mut SslRef, certificates: &TlsHosts) -> Result<()> {
+    let (_, host) = certificates
+        .select(ssl.servername(NameType::HOST_NAME).unwrap_or(""))
         .ok_or_else(|| anyhow::anyhow!("unknown TLS host"))?;
     let cert = host
         .certificate

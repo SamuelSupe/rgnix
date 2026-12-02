@@ -5,9 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  # Released v0.5.0 is Pingora-only: set experimentalHyper.enabled=false for this tag.
-  # For the default Hyper engine, override this tag with a tested development image.
-  tag: "0.5.0"
+  tag: "0.6.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress
@@ -54,7 +52,7 @@ shutdown:
   timeoutSeconds: 25
   terminationGracePeriodSeconds: 60
 threads: 2
-# null selects Hyper; set pingora to roll back. Hyper requires a current development image.
+# null selects Hyper with the v0.6.0 image; set pingora to roll back.
 engine: null
 # Hyper settings require an image with the hyper-experimental Cargo feature and admission flags.
 experimentalHyper:

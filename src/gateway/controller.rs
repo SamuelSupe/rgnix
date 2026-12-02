@@ -194,9 +194,10 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         shared.clone(),
         shutdown.clone(),
     ));
-    let mut history = build::History::default();
+    let mut history = Arc::new(build::History::default());
     let mut previous_diagnostics = std::collections::BTreeSet::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _=shutdown.changed()=>break,
@@ -242,11 +243,11 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         });
         let state = shared.clone();
         let opts = options.clone();
-        let (built, next_history) =
-            tokio::task::spawn_blocking(move || build::build(&resources, &opts, &state, history))
-                .await?;
-        history = next_history;
-        let _ = checkpoints.send(history.checkpoints());
+        let candidate_history = (*history).clone();
+        let (built, next_history) = tokio::task::spawn_blocking(move || {
+            build::build(&resources, &opts, &state, candidate_history)
+        })
+        .await?;
         let mut diagnostics = std::collections::BTreeSet::new();
         for update in &built.updates {
             collect_diagnostics(
@@ -271,17 +272,36 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             log::warn!("Gateway configuration: {diagnostic}");
         }
         previous_diagnostics = diagnostics;
-        let hash = built.snapshot.fingerprint()?;
-        if shared.snapshot.load().content_hash != hash
-            || shared.snapshot.load().ready != built.snapshot.ready
-        {
-            shared.publish(built.snapshot)?;
+        let state = shared.clone();
+        let publication = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let snapshot = built.snapshot;
+            let current = state.snapshot.load();
+            if current.content_hash == snapshot.fingerprint()? && current.ready == snapshot.ready {
+                state.finish_publication(current.ready);
+                return Ok(false);
+            }
+            state.publish(snapshot)?;
+            Ok(true)
+        })
+        .await?;
+        let observe_update = |outcome| {
             shared
                 .telemetry
                 .config_update_seconds
-                .with_label_values(&["gateway", "published"])
+                .with_label_values(&["gateway", outcome])
                 .observe(started.elapsed().as_secs_f64());
+        };
+        match publication {
+            Ok(true) => observe_update("published"),
+            Ok(false) => {}
+            Err(error) => {
+                shared.reject_controller_publication("Gateway", &error);
+                observe_update("error");
+                continue;
+            }
         }
+        history = Arc::new(next_history);
+        checkpoint::notify(&checkpoints, history.checkpoints());
         let _ = reports.send(built.updates);
         shared
             .fleet

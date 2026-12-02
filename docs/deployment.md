@@ -27,18 +27,18 @@ v0.5.0 将连接任务固定在分配的 worker 上，HTTP/2 流仍分配到不�
 `Dockerfile` 使用 Rust 1.98 / Debian bookworm 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:0.5.0 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:0.6.0 .
 ```
 
 双架构 OCI 镜像构建（需要 buildx 以及本机或远端相应架构 builder）：
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:0.5.0 \
-  --output type=oci,dest=rgnix-0.5.0.oci.tar .
+  -t YOUR_REGISTRY/rgnix:0.6.0 \
+  --output type=oci,dest=rgnix-0.6.0.oci.tar .
 ```
 
-本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:0.5.0` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
+本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:0.6.0` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
 
 当前源码可开启 `reportReplicas: true`，用 [多副本发布状态与 CLI 等待门禁](publication.md)验证实际采用的配置；v0.3.0 旧镜像需保持关闭。
 
@@ -56,7 +56,7 @@ helm upgrade --install rgnix charts/rgnix \
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
 
-当前源码 Chart 默认选择 Hyper，需要使用当前开发版本构建的镜像。沿用已发布的 v0.5.0 或更早镜像时，设置 `experimentalHyper.enabled=false` 并保持 `engine=null`；这些旧镜像不包含 Hyper，也不接受新的 `--engine` 参数。开发镜像可用 `engine=pingora` 回退。验收状态见[默认内核记录](hyper-default-rollout.md)。
+v0.6.0 Chart 和镜像默认选择 Hyper。沿用已发布的 v0.5.0 或更早镜像时，设置 `experimentalHyper.enabled=false` 并保持 `engine=null`；这些旧镜像不包含 Hyper，也不接受新的 `--engine` 参数。v0.6.0 镜像可用 `engine=pingora` 切换。验收状态见[默认内核记录](hyper-default-rollout.md)。
 
 Chart 默认：2 个副本、LoadBalancer Service 的 80→8080 / 443→8443、管理端口 9090 不由业务 Service 暴露；只读 rootfs、drop ALL capabilities、seccomp RuntimeDefault；请求 100m CPU/128Mi、限制 2 CPU/512Mi。滚动更新 maxUnavailable=0、maxSurge=1、minReadySeconds=2；preStop 等待 5 秒让端点撤销传播后再接收 SIGTERM，terminationGracePeriodSeconds 为 60，覆盖请求、OTLP logs/traces 和本地日志排空预算；PDB 至少 1 个可用副本。无需 CRD。
 

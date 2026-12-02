@@ -304,6 +304,7 @@ pub(crate) fn apply_resources(
     settings: &mut Settings,
     values: &BTreeMap<String, String>,
     resources: &Resources,
+    backends: &super::BackendResources<'_>,
     namespace: &str,
 ) -> Result<()> {
     if let Some(name) = values.get("rgnix.io/upstream-ca-secret") {
@@ -342,7 +343,7 @@ pub(crate) fn apply_resources(
     }
     if let Some(value) = values.get("rgnix.io/auth-service") {
         let (service, path) = auth_service(value)?;
-        let (backend, warning) = super::resolve_backend(resources, namespace, &service);
+        let (backend, warning) = backends.resolve(namespace, &service);
         ensure!(warning.is_none(), "auth Service unavailable");
         ensure!(
             !backend.endpoints.is_empty(),

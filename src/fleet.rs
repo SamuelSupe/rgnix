@@ -58,6 +58,7 @@ impl State {
     pub(crate) fn rollout_samples(
         &self,
         rollout: &crate::rollout::State,
+        progress: &crate::rollout::Progress,
     ) -> Option<crate::rollout::Samples> {
         let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
         let age = Utc::now().timestamp() - view["observed_at"].as_i64()?;
@@ -70,7 +71,7 @@ impl State {
         if peers.is_empty() {
             return None;
         }
-        let key = rollout.sample_key();
+        let key = rollout.sample_key_at(progress);
         let mut total = crate::rollout::Samples::default();
         for peer in peers {
             let heartbeat_age = peer["heartbeat_age_seconds"].as_i64()? + age;

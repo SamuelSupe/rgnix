@@ -38,3 +38,17 @@ The cluster must have the image available. This is an acceptance fixture, not a 
 - Follow the existing formatting and keep `Cargo.lock` checked in. Dependency changes should explain their purpose.
 
 The [compatibility matrix](docs/compatibility.md) and [RGL contract](docs/rgl.md) define the current scope. Propose substantial language or protocol changes in an issue before implementing them.
+
+## Documentation site
+
+The site uses the Markdown sources in `docs/`. Its navigation and theme live in
+`mkdocs.yml`. Build it locally with Python 3.12:
+
+```sh
+python3 -m venv .local/docs-venv
+.local/docs-venv/bin/python -m pip install -r docs/requirements.txt
+.local/docs-venv/bin/python -m mkdocs build --strict
+```
+
+The generated site is in `dist/docs`. The Documentation workflow checks links
+and builds pull requests, then deploys the default branch through GitHub Pages.

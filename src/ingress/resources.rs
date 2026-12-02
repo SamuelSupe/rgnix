@@ -1,9 +1,73 @@
 use super::{CONTROLLER, History, Options, Resources};
-use k8s_openapi::api::networking::v1::IngressSpec;
+use k8s_openapi::api::{
+    core::v1::Service,
+    discovery::v1::EndpointSlice,
+    networking::v1::{IngressServiceBackend, IngressSpec},
+};
 use kube::ResourceExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+pub(crate) struct BackendResources<'a> {
+    services: HashMap<(&'a str, &'a str), &'a Service>,
+    slices: HashMap<(&'a str, &'a str), Vec<&'a EndpointSlice>>,
+}
+
+impl<'a> BackendResources<'a> {
+    pub(crate) fn new(services: &'a [Arc<Service>], slices: &'a [Arc<EndpointSlice>]) -> Self {
+        let mut index = Self {
+            services: HashMap::new(),
+            slices: HashMap::new(),
+        };
+        for service in services {
+            if let Some(namespace) = service.metadata.namespace.as_deref() {
+                let name = service
+                    .metadata
+                    .name
+                    .as_deref()
+                    .or(service.metadata.generate_name.as_deref())
+                    .unwrap_or_default();
+                index.services.entry((namespace, name)).or_insert(service);
+            }
+        }
+        for slice in slices {
+            if let Some(namespace) = slice.metadata.namespace.as_deref()
+                && let Some(service) = slice.labels().get("kubernetes.io/service-name")
+            {
+                index
+                    .slices
+                    .entry((namespace, service))
+                    .or_default()
+                    .push(slice);
+            }
+        }
+        index
+    }
+
+    pub(crate) fn service(&self, namespace: &str, name: &str) -> Option<&'a Service> {
+        self.services.get(&(namespace, name)).copied()
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        namespace: &str,
+        reference: &IngressServiceBackend,
+    ) -> (crate::model::Backend, Option<String>) {
+        let name = reference.name.as_str();
+        super::service_backend(
+            self.service(namespace, name),
+            self.slices
+                .get(&(namespace, name))
+                .map_or(&[], Vec::as_slice),
+            namespace,
+            reference,
+        )
+    }
+}
 
 impl Resources {
     pub(super) fn prepare(&mut self, options: &Options, history: &History) -> [u8; 32] {
@@ -135,5 +199,59 @@ fn service_dependencies(spec: &IngressSpec, ns: &str, names: &mut BTreeSet<(Stri
     );
     for service in backends.filter_map(|b| b.service.as_ref()) {
         names.insert((ns.into(), service.name.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_backend_resolution_scopes_names_and_checks_service_ownership() {
+        let service = |namespace, uid| {
+            Arc::new(
+                serde_json::from_value(json!({
+                    "metadata": {"name": "app", "namespace": namespace, "uid": uid},
+                    "spec": {"ports": [{"name": "http", "port": 80}]}
+                }))
+                .unwrap(),
+            )
+        };
+        let slice = |namespace, uid, address| {
+            Arc::new(
+                serde_json::from_value(json!({
+                    "metadata": {
+                        "namespace": namespace,
+                        "labels": {"kubernetes.io/service-name": "app"},
+                        "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "app", "uid": uid}]
+                    },
+                    "addressType": "IPv4",
+                    "ports": [{"name": "http", "port": 8080}],
+                    "endpoints": [{"addresses": [address]}]
+                }))
+                .unwrap(),
+            )
+        };
+        let services = [service("team-a", "current"), service("team-b", "other")];
+        let slices = [
+            slice("team-a", "old", "192.0.2.1"),
+            slice("team-b", "other", "192.0.2.2"),
+            slice("team-a", "current", "192.0.2.3"),
+        ];
+        let index = BackendResources::new(&services, &slices);
+        let named =
+            serde_json::from_value(json!({"name": "app", "port": {"name": "http"}})).unwrap();
+        let numeric =
+            serde_json::from_value(json!({"name": "app", "port": {"number": 80}})).unwrap();
+        for (namespace, reference, expected) in [
+            ("team-a", &named, "192.0.2.3:8080"),
+            ("team-b", &numeric, "192.0.2.2:8080"),
+        ] {
+            let (backend, warning) = index.resolve(namespace, reference);
+            assert_eq!(warning, None);
+            assert_eq!(backend.endpoints.len(), 1);
+            assert_eq!(backend.endpoints[0].address.to_string(), expected);
+        }
+        assert!(index.resolve("missing", &named).1.is_some());
     }
 }

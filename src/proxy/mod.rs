@@ -221,6 +221,9 @@ impl ProxyHttp for Proxy {
         }
     }
     async fn request_filter(&self, session: &mut Session, ctx: &mut Context) -> Result<bool> {
+        if self.shared.publication_failed() {
+            return Err(error(503, "configuration publication pending"));
+        }
         ctx.trace = crate::otlp::trace::Trace::new(
             &session.req_header().headers,
             self.shared.telemetry.trace_ratio,

@@ -1,16 +1,15 @@
-use crate::{model::RuntimeSnapshot, security::mtls::Mode};
+use crate::{certificates::TlsHosts, security::mtls::Mode};
 use anyhow::Result;
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 struct Certificates {
-    snapshot: RuntimeSnapshot,
-    address: SocketAddr,
-    keys: HashMap<String, Arc<CertifiedKey>>,
+    certificates: Arc<TlsHosts>,
+    keys: Vec<Option<Arc<CertifiedKey>>>,
 }
 impl std::fmt::Debug for Certificates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -19,41 +18,40 @@ impl std::fmt::Debug for Certificates {
 }
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let host = self
-            .snapshot
-            .tls_host(self.address, hello.server_name().unwrap_or(""))?;
+        let (index, host) = self
+            .certificates
+            .select(hello.server_name().unwrap_or(""))?;
         host.certificate.as_ref()?.valid_time().ok()?;
-        self.keys.get(&host.name).cloned()
+        self.keys[index].clone()
     }
 }
 
-pub(super) fn config(
-    snapshot: &RuntimeSnapshot,
-    address: SocketAddr,
-) -> Result<quinn::ServerConfig> {
+pub(super) fn config(certificates: Arc<TlsHosts>) -> Result<quinn::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut keys = HashMap::new();
-    let hosts: Vec<_> = snapshot
-        .certificates
+    let keys = certificates
+        .hosts
         .iter()
-        .filter(|c| c.listener == address)
-        .collect();
-    for host in &hosts {
-        if let Some(certificate) = &host.certificate {
-            let mut chain = vec![CertificateDer::from(certificate.leaf.to_der()?)];
-            for cert in &certificate.chain {
-                chain.push(CertificateDer::from(cert.to_der()?));
-            }
-            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                certificate.key.private_key_to_pkcs8()?,
-            ));
-            let key = provider.key_provider.load_private_key(key)?;
-            keys.insert(host.name.clone(), Arc::new(CertifiedKey::new(chain, key)));
-        }
-    }
+        .map(|host| {
+            host.certificate
+                .as_ref()
+                .map(|certificate| -> Result<_> {
+                    let chain = std::iter::once(&certificate.leaf)
+                        .chain(&certificate.chain)
+                        .map(|cert| cert.to_der().map(CertificateDer::from))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                        certificate.key.private_key_to_pkcs8()?,
+                    ));
+                    let key = provider.key_provider.load_private_key(key)?;
+                    Ok(Arc::new(CertifiedKey::new(chain, key)))
+                })
+                .transpose()
+        })
+        .collect::<Result<_>>()?;
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?;
-    let authenticated: Vec<_> = hosts
+    let authenticated: Vec<_> = certificates
+        .hosts
         .iter()
         .filter(|h| h.client_auth.mode != Mode::Off)
         .collect();
@@ -75,18 +73,7 @@ pub(super) fn config(
     } else {
         builder.with_no_client_auth()
     };
-    let mut certificates = snapshot.clone();
-    certificates.hyper = None;
-    certificates.hosts.clear();
-    certificates.backends.clear();
-    certificates
-        .certificates
-        .retain(|host| host.listener == address);
-    let mut tls = builder.with_cert_resolver(Arc::new(Certificates {
-        snapshot: certificates,
-        address,
-        keys,
-    }));
+    let mut tls = builder.with_cert_resolver(Arc::new(Certificates { certificates, keys }));
     // TLS state is reused only while certificate, SNI and client-CA policy match.
     // Credential changes invalidate previous tickets. Never allow replayable 0-RTT.
     tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);

@@ -1,5 +1,7 @@
 # Release engineering
 
+The current preview is [v0.6.0](releases/v0.6.0.md). Its [validation scope](validation-release-0.6.0.md) identifies the local fault-injection results and the tagged workflow for release artifacts.
+
 Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
 
 ## Gates and artifacts

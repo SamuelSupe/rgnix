@@ -19,8 +19,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 const LABEL: &str = "rgnix.io/gateway-checkpoint";
 const DATA: &str = "accepted.json";
 const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BYTES: usize = 900 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Accepted {
     pub schema: u8,
@@ -34,6 +35,32 @@ pub(super) struct Accepted {
     pub source: String,
     pub spec: RouteSpec,
     pub annotations: BTreeMap<String, String>,
+}
+impl Accepted {
+    pub fn check_size(&self) -> Result<()> {
+        ensure!(
+            serde_json::to_vec(self)?.len() <= MAX_BYTES,
+            "Gateway checkpoint exceeds 900 KiB"
+        );
+        Ok(())
+    }
+}
+
+pub(super) type Desired = BTreeMap<String, Arc<Accepted>>;
+
+pub(super) fn notify(sender: &tokio::sync::watch::Sender<Desired>, desired: Desired) {
+    sender.send_if_modified(|current| {
+        if current.len() == desired.len()
+            && current
+                .iter()
+                .zip(&desired)
+                .all(|((old_uid, old), (new_uid, new))| old_uid == new_uid && Arc::ptr_eq(old, new))
+        {
+            return false;
+        }
+        *current = desired;
+        true
+    });
 }
 fn scope(options: &Options) -> String {
     format!(
@@ -66,10 +93,11 @@ pub(super) fn restore(
         return None;
     }
     let raw = map.data["data"][DATA].as_str()?;
-    if raw.len() > 900 * 1024 {
+    if raw.len() > MAX_BYTES {
         return None;
     }
     let accepted: Accepted = serde_json::from_str(raw).ok()?;
+    accepted.check_size().ok()?;
     let gateway = find(resources, "Gateway", &options.namespace, &options.name)?;
     (accepted.schema == 1
         && accepted.uid == uid
@@ -108,7 +136,7 @@ async fn write(
 ) -> Result<()> {
     let data = serde_json::to_string(accepted)?;
     ensure!(
-        data.len() <= 900 * 1024,
+        data.len() <= MAX_BYTES,
         "Gateway checkpoint exceeds 900 KiB"
     );
     if previous.as_ref().and_then(|m| m.data.as_ref()?.get(DATA)) == Some(&data) {
@@ -120,8 +148,8 @@ async fn write(
     if route.uid().as_deref() != Some(&accepted.uid)
         || serde_json::from_value::<RouteSpec>(route.data["spec"].clone())
             .ok()
-            .and_then(|s| serde_json::to_value(s).ok())
-            != Some(serde_json::to_value(&accepted.spec)?)
+            .as_ref()
+            != Some(&accepted.spec)
         || annotations(&route) != accepted.annotations
     {
         return Ok(());
@@ -222,11 +250,7 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
         Err(e) => Err(e.into()),
     }
 }
-async fn persist(
-    client: &Client,
-    options: &Options,
-    desired: &BTreeMap<String, Accepted>,
-) -> Result<()> {
+async fn persist(client: &Client, options: &Options, desired: &Desired) -> Result<()> {
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     let maps = tokio::time::timeout(
         TIMEOUT,
@@ -271,11 +295,12 @@ async fn persist(
 pub(super) async fn run(
     client: Client,
     options: Options,
-    mut desired: tokio::sync::watch::Receiver<BTreeMap<String, Accepted>>,
+    mut desired: tokio::sync::watch::Receiver<Desired>,
     shared: Arc<Shared>,
     mut shutdown: pingora::server::ShutdownWatch,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! { _=shutdown.changed()=>break, r=desired.changed()=>if r.is_err(){break;}, _=tick.tick()=>{} }
         let desired = desired.borrow_and_update().clone();

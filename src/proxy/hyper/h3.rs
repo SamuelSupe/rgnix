@@ -147,7 +147,7 @@ async fn serve(
     // A resumed TLS handshake can skip certificate resolution. Apply expiry and
     // withdrawal checks before accepting application streams in that case too.
     let certificate = snapshot
-        .tls_host(listener.address, hello.server_name.as_deref().unwrap_or(""))
+        .indexed_tls_host(listener.address, hello.server_name.as_deref().unwrap_or(""))
         .and_then(|host| host.certificate.as_ref());
     if certificate.is_none_or(|cert| cert.valid_time().is_err()) {
         connection.close(0u32.into(), b"TLS certificate unavailable");

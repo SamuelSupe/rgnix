@@ -313,19 +313,25 @@ def exercise_native_limits(binary, directory):
     finally:
         for client in held: client.close()
         process.terminate(); process.wait(timeout=5); log.close()
-    def limit_fds(): resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    fd_limit = 64
+    def limit_fds(): resource.setrlimit(resource.RLIMIT_NOFILE, (fd_limit, fd_limit))
     log = (directory / "accept-resource.log").open("w")
     command[command.index("--hyper-max-connections") + 1] = "256"
     for name in ["--hyper-max-connections-per-ip", "--hyper-max-connections-per-listener", "--hyper-max-handshakes", "--hyper-max-handshakes-per-ip"]:
         command[command.index(name) + 1] = "256"
-    process = subprocess.Popen(command, stdout=log, stderr=log, preexec_fn=limit_fds)
+    process = subprocess.Popen(
+        command, stdout=log, stderr=log, preexec_fn=limit_fds,
+        env={**os.environ, "RUST_LOG": "rgnix::proxy::hyper=warn"},
+    )
     held = []
     try:
         wait_for(lambda: request(admin, "/readyz")[0], 200)
-        for _ in range(48):
+        # The number of FDs used at startup varies across runners. Exceed the
+        # limit so at least one accept runs with a full descriptor table.
+        for _ in range(fd_limit + 1):
             client = socket.create_connection(("127.0.0.1", port), timeout=2)
             client.sendall(b"G"); held.append(client)
-        time.sleep(.2)
+        wait_for(lambda: process.poll() is not None or "Too many open files" in (directory / "accept-resource.log").read_text())
         check("file descriptor exhaustion retains the native server process", process.poll() is None and "Too many open files" in (directory / "accept-resource.log").read_text())
         for client in held: client.close()
         held.clear()

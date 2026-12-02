@@ -4,6 +4,7 @@ mod checkpoint;
 pub(crate) mod policy;
 pub(crate) mod release;
 mod resources;
+pub(crate) use resources::BackendResources;
 mod status;
 use crate::{model::*, runtime::Shared, script::CompiledScript};
 use anyhow::{Context, Result, ensure};
@@ -242,8 +243,15 @@ pub async fn run(
         ),
     };
     tokio::select! {_=shutdown.changed()=>return Ok(()),ready=stores.ready()=>ready?}
-    let mut history = History::default();
+    let mut history = Arc::new(History::default());
     let (report_tx, report_rx) = watch::channel((vec![], vec![]));
+    tokio::spawn(release::run(
+        client.clone(),
+        shared.clone(),
+        options.clone(),
+        report_rx.clone(),
+        shutdown.clone(),
+    ));
     tokio::spawn(status::run(
         client.clone(),
         options.clone(),
@@ -291,7 +299,6 @@ pub async fn run(
     let mut previous_input = None;
     let mut compiled_generation = 0;
     let mut compilation_retry = std::time::Instant::now();
-    let mut release_check = std::time::Instant::now() - Duration::from_secs(5);
     loop {
         let mut resources = stores.snapshot();
         for (kind, count) in [
@@ -308,10 +315,6 @@ pub async fn run(
                 .resources
                 .with_label_values(&[kind])
                 .set(count as i64);
-        }
-        if release_check.elapsed() >= Duration::from_secs(5) {
-            release::reconcile(&client, &shared, &options, &resources).await;
-            release_check = std::time::Instant::now();
         }
         *shared
             .ingress_preview
@@ -347,6 +350,7 @@ pub async fn run(
         compilation_retry = std::time::Instant::now();
         let options_copy = options.clone();
         let state = shared.clone();
+        let candidate_history = (*history).clone();
         let started = std::time::Instant::now();
         let update_metric = |result| {
             shared
@@ -355,14 +359,13 @@ pub async fn run(
                 .with_label_values(&["ingress", result])
                 .observe(started.elapsed().as_secs_f64());
         };
-        let result = tokio::task::spawn_blocking(move || {
-            build(&state, &options_copy, resources, history, false)
+        let (built, candidate_history) = tokio::task::spawn_blocking(move || {
+            build(&state, &options_copy, resources, candidate_history, false)
         })
         .await
         .inspect_err(|_| update_metric("error"))?;
-        history = result.1;
         let (mut snapshot, diagnostics, selected) =
-            result.0.inspect_err(|_| update_metric("error"))?;
+            built.inspect_err(|_| update_metric("error"))?;
         let cold_invalid = diagnostics
             .iter()
             .any(|d| d.reason == "UnrecoverablePlugin");
@@ -372,15 +375,25 @@ pub async fn run(
             .iter()
             .flat_map(|h| &h.routes)
             .any(|r| !matches!(r.action, Action::Unavailable));
-        bootstrapped |= !pending_restore && (!cold_invalid || has_accepted_route);
-        snapshot.ready = bootstrapped;
+        let next_ready =
+            bootstrapped || (!pending_restore && (!cold_invalid || has_accepted_route));
+        snapshot.ready = next_ready;
         shared
             .telemetry
             .config_degraded
             .set(diagnostics.len() as i64);
-        shared
-            .publish(snapshot)
+        let state = shared.clone();
+        let publication = tokio::task::spawn_blocking(move || state.publish(snapshot))
+            .await
             .inspect_err(|_| update_metric("error"))?;
+        if let Err(error) = publication {
+            update_metric("error");
+            shared.reject_controller_publication("Ingress", &error);
+            compilation_retry = std::time::Instant::now();
+            continue;
+        }
+        bootstrapped = next_ready;
+        history = Arc::new(candidate_history);
         update_metric("success");
         shared.fleet.complete(diagnostics.first().map(|diagnostic| {
             format!(
@@ -456,6 +469,7 @@ fn build(
         let mut cert_names = BTreeSet::new();
         let mut uids = BTreeSet::new();
         let mut resolved = BTreeMap::new();
+        let backends = BackendResources::new(&resources.services, &resources.slices);
         let mut namespace_counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
         for ingress in &resources.ingresses {
             let Some(spec) = &ingress.spec else { continue };
@@ -605,7 +619,7 @@ fn build(
                     );
                 }
 
-                policy::apply_resources(&mut settings, &policy_values, &resources, &ns)?;
+                policy::apply_resources(&mut settings, &policy_values, &resources, &backends, &ns)?;
                 Ok(settings.body_policy)
             });
             let reference = ingress
@@ -799,7 +813,7 @@ fn build(
                 settings.body_policy = accepted.body_policy;
             }
             if let Err(error) =
-                policy::apply_resources(&mut settings, effective_policy, &resources, &ns)
+                policy::apply_resources(&mut settings, effective_policy, &resources, &backends, &ns)
             {
                 invalid = true;
                 diagnostics.push(Diagnostic {
@@ -856,6 +870,30 @@ fn build(
                 });
                 continue;
             }
+            let traffic = effective_policy
+                .get("rgnix.io/traffic-policy")
+                .map(|value| {
+                    let policy = crate::rollout::Policy::parse(value)?;
+                    let services = policy
+                        .services()
+                        .map(|service| policy::auth_service(&format!("{service}/")).map(|(s, _)| s))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok::<_, anyhow::Error>((policy, services))
+                })
+                .transpose();
+            let (traffic_policy, traffic_services) = match traffic {
+                Ok(Some((policy, services))) => (Some(policy), services),
+                Ok(None) => (None, Vec::new()),
+                Err(error) => {
+                    invalid = true;
+                    diagnostics.push(Diagnostic {
+                        ingress: ingress.clone(),
+                        reason: "InvalidPolicy",
+                        message: format!("traffic policy rejected: {error:#}"),
+                    });
+                    (None, Vec::new())
+                }
+            };
             if invalid {
                 history.routes.remove(&uid);
             } else {
@@ -880,23 +918,17 @@ fn build(
                     }
                 }
             }
-            let traffic_policy = effective_policy
-                .get("rgnix.io/traffic-policy")
-                .map(|v| crate::rollout::Policy::parse(v))
-                .transpose()?;
-            if let Some(traffic) = &traffic_policy {
-                if traffic.mirror.is_some() && quota.is_some_and(|q| !q.allow_mirroring) {
-                    invalid = true;
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "NamespaceQuota",
-                        message: "administrator policy forbids mirroring".into(),
-                    });
-                }
-                for service in traffic.services() {
-                    declared.push(policy::auth_service(&format!("{service}/"))?.0);
-                }
+            if traffic_policy.as_ref().is_some_and(|p| p.mirror.is_some())
+                && quota.is_some_and(|q| !q.allow_mirroring)
+            {
+                invalid = true;
+                diagnostics.push(Diagnostic {
+                    ingress: ingress.clone(),
+                    reason: "NamespaceQuota",
+                    message: "administrator policy forbids mirroring".into(),
+                });
             }
+            declared.extend(traffic_services);
             let mut allowed = BTreeMap::new();
             for service in &declared {
                 let alias = backend_alias(service);
@@ -906,7 +938,7 @@ fn build(
                     format!("{ns}/{}/{}", ingress.name_any(), alias)
                 };
                 let (backend, warning) = resolved.entry(key.clone()).or_insert_with(|| {
-                    let (mut backend, warning) = resolve_backend(&resources, &ns, service);
+                    let (mut backend, warning) = backends.resolve(&ns, service);
                     backend.tls = backend_tls;
                     backend.options = backend_options.clone();
                     if let Some(name) = &settings.upstream.server_name {
@@ -1151,26 +1183,15 @@ fn backend_alias(service: &IngressServiceBackend) -> String {
         .unwrap_or_default();
     format!("{}:{port}", service.name)
 }
-fn resolve_backend(
-    resources: &Resources,
-    namespace: &str,
-    reference: &IngressServiceBackend,
-) -> (Backend, Option<String>) {
-    service_backend(&resources.services, &resources.slices, namespace, reference)
-}
-
-pub(crate) fn service_backend(
-    services: &[Arc<Service>],
-    slices: &[Arc<EndpointSlice>],
+fn service_backend(
+    service: Option<&Service>,
+    slices: &[&EndpointSlice],
     namespace: &str,
     reference: &IngressServiceBackend,
 ) -> (Backend, Option<String>) {
     let mut endpoints = vec![];
     let result = (|| -> Result<()> {
-        let service = services
-            .iter()
-            .find(|s| s.namespace().as_deref() == Some(namespace) && s.name_any() == reference.name)
-            .context("Service missing")?;
+        let service = service.context("Service missing")?;
         let spec = service.spec.as_ref().context("Service spec missing")?;
         ensure!(
             spec.type_.as_deref() != Some("ExternalName"),
@@ -1196,9 +1217,7 @@ pub(crate) fn service_backend(
         );
         let mut unique = BTreeSet::new();
         for slice in slices {
-            if slice.namespace().as_deref() != Some(namespace)
-                || slice.labels().get("kubernetes.io/service-name") != Some(&reference.name)
-                || !["IPv4", "IPv6"].contains(&slice.address_type.as_str())
+            if !["IPv4", "IPv6"].contains(&slice.address_type.as_str())
                 || slice.owner_references().iter().any(|owner| {
                     owner.api_version == "v1"
                         && owner.kind == "Service"

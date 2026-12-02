@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import resource
 import socket
 import ssl
 import subprocess
@@ -41,6 +42,8 @@ def main():
     checkpoint_started = threading.Event()
     checkpoint_release = threading.Event()
     checkpoint_faults = {}
+    rollout_patch_started = threading.Event()
+    rollout_patch_release = threading.Event()
     report_delay = 0
     reject_events = False
     event_attempts = []
@@ -198,6 +201,23 @@ def main():
                     self.send_json(publish(kind, name, current, namespace))
                 return
             kind, namespace, name = self.target()
+            annotations = body.get("metadata", {}).get("annotations", {})
+            if kind == "ingresses" and method == "PATCH" and "rgnix.io/rollout-state" in annotations:
+                if name == "rollout-stall":
+                    rollout_patch_started.set()
+                    rollout_patch_release.wait(8)
+                with lock:
+                    current = copy.deepcopy(objects[kind].get((namespace, name)))
+                    if current is None:
+                        self.missing()
+                        return
+                    if current["metadata"]["resourceVersion"] != body["metadata"].get("resourceVersion"):
+                        self.send_json({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                                        "reason": "Conflict", "message": "conflict", "code": 409}, 409)
+                        return
+                    current["metadata"].setdefault("annotations", {}).update(annotations)
+                    self.send_json(publish(kind, name, current, namespace))
+                return
             if kind != "configmaps":
                 self.missing()
                 return
@@ -249,9 +269,11 @@ def main():
             port, tls, admin = free_port(), free_port(), free_port()
             log = (directory / f"{name}.log").open("w")
             logs.append(log)
+            audit = ["--admin-audit-file", str(directory / "publication-audit.jsonl")] if name == "first" else []
             process = subprocess.Popen([binary, "ingress", "--identity", name, "--publish-service", "system/publish",
                 "--http-listen", f"127.0.0.1:{port}", "--https-listen", f"127.0.0.1:{tls}", "--admin", f"127.0.0.1:{admin}",
-                "--admin-token-file", str(directory / "admin.token")],
+                "--admin-token-file", str(directory / "admin.token"), *audit],
+                restore_signals=not audit,
                 stdout=log, stderr=log, env={**os.environ, "KUBECONFIG": str(config)})
             processes.append(process)
             wait_for(lambda: request(admin, "/readyz")[0], ready)
@@ -642,9 +664,60 @@ return route.pass() end'''
             auth = {"Authorization":"Bearer " + admin_token}
             preview = request(admin, "/v1/validate-ingress", "POST", auth, json.dumps(candidate))
             check("Ingress preflight warns about unavailable endpoints without publishing a candidate", preview[0] == 200 and json.loads(preview[2])["valid"] and request(first, "/", headers={"Host":"preflight.test"})[0] == 404)
+            wait_for(lambda: request(first, "/", headers={"Host": "owned.test"})[0], 200)
+            leader_identity = "first"
+            rollout = {
+                "revision": "stall-test",
+                "backends": [{"service": "alternate:http", "weight": 100}],
+                "rollback": {"fallback": "alternate:http", "min_requests": 10,
+                             "error_percent": 50, "window_seconds": 60},
+                "steps": [{"weights": {"alternate:http": 100}, "duration_seconds": 0,
+                           "min_requests": 1, "approval": True}],
+            }
+            rollout_ingress = {"metadata": {"annotations": {"rgnix.io/traffic-policy": json.dumps(rollout)}},
+                               "spec": {"ingressClassName": "rgnix", "rules": [{"host": "rollout.test", **rule}]}}
+            publish("ingresses", "rollout-stall", rollout_ingress)
+            assert rollout_patch_started.wait(12), "rollout progress PATCH never started"
+            independent = {"spec": {"ingressClassName": "rgnix", "rules": [{"host": "independent.test", **rule}]}}
+            try:
+                replacement_slice["endpoints"][0]["conditions"]["ready"] = False
+                publish("endpointslices", "owned-new", replacement_slice)
+                publish("ingresses", "rollout-independent", independent)
+                wait_for(lambda: request(first, "/", headers={"Host": "owned.test"})[0] == 503
+                         and request(first, "/", headers={"Host": "independent.test"})[0] == 200, timeout=2)
+                check("stalled rollout write cannot delay endpoint withdrawal or a new route", True)
+            finally:
+                rollout_patch_release.set()
+            wait_for(lambda: "rgnix.io/rollout-state" in
+                     objects["ingresses"][("qa", "rollout-stall")]["metadata"]["annotations"], timeout=15)
+            check("rollout progress persists after the API responds again", True)
+            replacement_slice["endpoints"][0]["conditions"]["ready"] = True
+            publish("endpointslices", "owned-new", replacement_slice)
+            publish("ingresses", "rollout-stall", rollout_ingress, event="DELETED")
+            publish("ingresses", "rollout-independent", independent, event="DELETED")
+            wait_for(lambda: request(first, "/", headers={"Host": "owned.test"})[0], 200)
             before = metric(admin, "rgnix_config_version")
-            publish("ingressclasses", "rgnix", {"spec":{"controller":"other.example/controller"}}, namespace="")
-            wait_for(lambda: metric(admin, "rgnix_config_version") > before)
+            errors = metric(admin, "rgnix_reload_errors_total")
+            process = processes[0]
+            audit_file = directory / "publication-audit.jsonl"
+            limits = resource.prlimit(process.pid, resource.RLIMIT_FSIZE)
+            # A full audit file must reject the candidate, then permit retry
+            # after space returns even with no further watch event.
+            resource.prlimit(process.pid, resource.RLIMIT_FSIZE, (audit_file.stat().st_size, limits[1]))
+            try:
+                publish("ingressclasses", "rgnix", {"spec":{"controller":"other.example/controller"}}, namespace="")
+                wait_for(lambda: metric(admin, "rgnix_reload_errors_total") > errors)
+                check("publication I/O failure preserves the snapshot version and withdraws readiness",
+                      metric(admin, "rgnix_config_version") == before
+                      and request(admin, "/readyz")[0] == 503
+                      and request(admin, "/healthz")[0] == 200
+                      and request(first, "/", headers={"Host": "owned.test"})[0] == 503)
+            finally:
+                resource.prlimit(process.pid, resource.RLIMIT_FSIZE, limits)
+            wait_for(lambda: metric(admin, "rgnix_config_version") > before, timeout=20)
+            wait_for(lambda: request(admin, "/readyz")[0], 200)
+            check("Ingress retries the withdrawal without restarting",
+                  process.poll() is None and request(first, "/", headers={"Host": "owned.test"})[0] == 404)
             check("Ingress preflight rejects a class reassigned to another controller", request(admin, "/v1/validate-ingress", "POST", auth, json.dumps(candidate))[0] == 400)
         except BaseException:
             for path in directory.glob("*.log"):
@@ -653,6 +726,7 @@ return route.pass() end'''
         finally:
             stopped.set()
             checkpoint_release.set()
+            rollout_patch_release.set()
             for process in processes: process.terminate()
             for process in processes: process.wait(timeout=35)
             for log in logs: log.close()

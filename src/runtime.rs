@@ -21,7 +21,10 @@ use pingora::{
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 mod budget;
@@ -48,6 +51,7 @@ pub struct Shared {
     pub metric_results:
         Mutex<std::collections::BTreeMap<String, crate::rollout::metrics::Observation>>,
     publication: Mutex<Publication>,
+    controller_publication_failed: AtomicBool,
     pub file_mode: bool,
     pub(crate) ingress_preview: Mutex<Option<crate::ingress::PreviewInput>>,
     pub(crate) gateway_preview: Mutex<Option<crate::gateway::PreviewInput>>,
@@ -155,6 +159,7 @@ impl Shared {
             controls: self.controls.clone(),
             metric_results: Mutex::new(Default::default()),
             publication: Mutex::new(Publication::default()),
+            controller_publication_failed: AtomicBool::new(false),
             file_mode: self.file_mode,
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
@@ -176,6 +181,27 @@ impl Shared {
         while publication.failures.len() > 16 {
             publication.failures.pop_front();
         }
+    }
+    pub(crate) fn reject_controller_publication(&self, controller: &str, error: &anyhow::Error) {
+        let rejection = format!("{controller} publication failed: {error:#}");
+        // A failed candidate may withdraw a route or permission. Reject new
+        // requests even on connections that bypass Kubernetes readiness.
+        self.controller_publication_failed
+            .store(true, Ordering::Release);
+        self.telemetry.ready.store(false, Ordering::Release);
+        self.telemetry.reload_errors.inc();
+        self.telemetry.config_degraded.inc();
+        self.rejected_update(&rejection);
+        self.fleet.complete(Some(rejection.clone()));
+        log::error!("{rejection}");
+    }
+    pub(crate) fn publication_failed(&self) -> bool {
+        self.controller_publication_failed.load(Ordering::Acquire)
+    }
+    pub(crate) fn finish_publication(&self, ready: bool) {
+        self.controller_publication_failed
+            .store(false, Ordering::Release);
+        self.telemetry.ready.store(ready, Ordering::Release);
     }
     pub fn rollback(&self, version: u64) -> Result<()> {
         ensure!(
@@ -232,6 +258,7 @@ impl Shared {
                 *backend = previous.clone();
             }
         }
+        snapshot.reindex();
         #[cfg(feature = "hyper-experimental")]
         if self.experimental_hyper {
             snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
@@ -264,7 +291,6 @@ impl Shared {
             );
         }
         snapshot.content_hash = snapshot.fingerprint()?;
-        snapshot.reindex();
         self.audit
             .record("control", "publish", snapshot.version, "validated")?;
         if let Some(durable) = &mut publication.durable {
@@ -308,7 +334,7 @@ impl Shared {
         ) {
             log::error!("publication audit: {e}");
         }
-        self.telemetry.ready.store(ready, Ordering::Release);
+        self.finish_publication(ready);
         Ok(())
     }
 }
@@ -323,7 +349,7 @@ impl TlsAccept for Certificates {
             .servername(openssl::ssl::NameType::HOST_NAME)
             .unwrap_or("");
         let snapshot = self.shared.snapshot.load();
-        if let Some(host) = snapshot.tls_host(self.listener, name)
+        if let Some(host) = snapshot.indexed_tls_host(self.listener, name)
             && let Some(cert) = &host.certificate
             && cert.valid_time().is_ok()
         {
@@ -560,6 +586,7 @@ pub fn serve(
             && (1..=3600).contains(&limits.hyper_worker_stall_timeout_seconds),
         "Hyper admission limits must be 0..1000000 and worker stall timeout 1..3600 seconds"
     );
+    snapshot.reindex();
     #[cfg(feature = "hyper-experimental")]
     if engine == Engine::Hyper {
         snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
@@ -576,7 +603,6 @@ pub fn serve(
         )?));
     }
     snapshot.content_hash = snapshot.fingerprint()?;
-    snapshot.reindex();
     crate::logging::install_files(telemetry.files.clone());
     crate::logging::configure(snapshot.error_log.clone());
     telemetry.files.configure(snapshot.log_rotation.clone());
@@ -630,6 +656,7 @@ pub fn serve(
         controls,
         metric_results: Mutex::new(Default::default()),
         publication: Mutex::new(publication),
+        controller_publication_failed: AtomicBool::new(false),
         file_mode,
         ingress_preview: Mutex::new(None),
         gateway_preview: Mutex::new(None),

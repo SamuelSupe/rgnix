@@ -197,6 +197,7 @@ pub struct RuntimeSnapshot {
     pub ready: bool,
     pub content_hash: String,
     routing: crate::routing::Index,
+    tls_index: crate::certificates::TlsIndex,
     pub listeners: Vec<Listener>,
     pub hosts: Vec<VirtualHost>,
     pub backends: BTreeMap<String, Arc<Backend>>,
@@ -227,6 +228,7 @@ impl RuntimeSnapshot {
             ready: true,
             content_hash: String::new(),
             routing: crate::routing::Index::default(),
+            tls_index: crate::certificates::TlsIndex::default(),
             listeners,
             hosts: vec![],
             backends: BTreeMap::new(),
@@ -285,6 +287,7 @@ impl RuntimeSnapshot {
     }
     pub fn reindex(&mut self) {
         self.routing = crate::routing::Index::build(&self.hosts);
+        self.tls_index = crate::certificates::TlsIndex::build(&self.certificates);
         if let Some(gateway) = &mut self.gateway {
             gateway.reindex();
         }
@@ -330,13 +333,23 @@ impl RuntimeSnapshot {
         self.tls_host(listener, host)
             .and_then(|c| c.certificate.clone())
     }
+    pub(crate) fn tls_names(
+        &self,
+        listener: SocketAddr,
+    ) -> Option<&Arc<crate::certificates::TlsHosts>> {
+        self.tls_index.listener(listener)
+    }
+    pub(crate) fn indexed_tls_host(&self, listener: SocketAddr, host: &str) -> Option<&TlsHost> {
+        self.tls_names(listener)?.select(host).map(|(_, host)| host)
+    }
     pub fn tls_host(&self, listener: SocketAddr, host: &str) -> Option<&TlsHost> {
+        let host = host.to_ascii_lowercase();
         self.certificates
             .iter()
             .rev()
             .filter(|c| c.listener == listener)
             .filter_map(|c| {
-                host_rank(&c.name, &host.to_ascii_lowercase(), c.ingress)
+                host_rank(&c.name, &host, c.ingress)
                     .or(if c.default { Some(0) } else { None })
                     .map(|rank| (rank, c))
             })
@@ -345,7 +358,7 @@ impl RuntimeSnapshot {
     }
 }
 
-fn host_rank(pattern: &str, host: &str, ingress: bool) -> Option<usize> {
+pub(crate) fn host_rank(pattern: &str, host: &str, ingress: bool) -> Option<usize> {
     if pattern == host {
         return Some(usize::MAX);
     }
@@ -370,5 +383,59 @@ mod tests {
         assert!(PathMatch::IngressPrefix("/api/".into()).matches("/api/v1"));
         assert!(host_rank("*.example.org", "a.b.example.org", false).is_some());
         assert!(host_rank("*.example.org", "a.b.example.org", true).is_none());
+    }
+    #[test]
+    fn indexed_tls_selection_preserves_listener_and_claim_precedence() {
+        let main = "127.0.0.1:443".parse().unwrap();
+        let other = "127.0.0.1:8443".parse().unwrap();
+        let mut snapshot = RuntimeSnapshot::empty(vec![]);
+        let claims = [
+            (other, "exact.example.org", false, true),
+            (main, "*.example.org", true, false),
+            (main, "*.example.org", false, false),
+            (main, "*.nested.example.org", false, false),
+            (main, "exact.example.org", false, false),
+            (main, "exact.example.org", false, true),
+            (main, "fallback.example.net", false, true),
+            (main, "", true, false),
+            (main, "upper.EXAMPLE.ORG", false, false),
+        ];
+        for (position, (listener, name, ingress, default)) in claims.into_iter().enumerate() {
+            snapshot.certificates.push(TlsHost {
+                listener,
+                name: name.into(),
+                ingress,
+                default,
+                certificate: None,
+                client_auth: crate::security::mtls::Policy {
+                    ca_pem: Some(position.to_string()),
+                    ..Default::default()
+                },
+            });
+        }
+        snapshot.reindex();
+        for address in [main, other, "127.0.0.1:9443".parse().unwrap()] {
+            for name in [
+                "",
+                "EXACT.example.org",
+                "a.example.org",
+                "b.a.example.org",
+                "a.nested.example.org",
+                "b.a.nested.example.org",
+                "unconfigured.example.net",
+                "upper.EXAMPLE.ORG",
+                "*.example.org",
+                ".example.org",
+                "..example.org",
+            ] {
+                let expected = snapshot.tls_host(address, name);
+                let indexed = snapshot.indexed_tls_host(address, name);
+                assert_eq!(
+                    indexed.map(|host| &host.client_auth.ca_pem),
+                    expected.map(|host| &host.client_auth.ca_pem),
+                    "{address} {name}"
+                );
+            }
+        }
     }
 }

@@ -27,6 +27,12 @@ pub(super) async fn serve(
     peer: SocketAddr,
     connection: Arc<Connection>,
 ) -> Result<Response<ResponseBody>, Infallible> {
+    if listener.shared.publication_failed() {
+        return Ok(
+            failure_response(&error(503, "configuration publication pending"))
+                .map(|body| ResponseBody::untracked(body, connection)),
+        );
+    }
     if matches!(
         request.version(),
         http::Version::HTTP_10 | http::Version::HTTP_11

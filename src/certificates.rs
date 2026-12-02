@@ -1,7 +1,104 @@
-use crate::model::Certificate;
+use crate::model::{Certificate, TlsHost};
 use anyhow::{Result, ensure};
 use openssl::asn1::Asn1Time;
-use std::{cmp::Ordering, net::IpAddr};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct TlsIndex(BTreeMap<SocketAddr, Arc<TlsHosts>>);
+
+impl TlsIndex {
+    pub fn build(hosts: &[TlsHost]) -> Self {
+        let mut listeners: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for host in hosts {
+            listeners
+                .entry(host.listener)
+                .or_default()
+                .push(host.clone());
+        }
+        Self(
+            listeners
+                .into_iter()
+                .map(|(address, hosts)| (address, Arc::new(TlsHosts::new(hosts))))
+                .collect(),
+        )
+    }
+
+    pub fn listener(&self, address: SocketAddr) -> Option<&Arc<TlsHosts>> {
+        self.0.get(&address)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TlsHosts {
+    pub hosts: Vec<TlsHost>,
+    exact: HashMap<String, usize>,
+    wildcard: HashMap<String, Wildcard>,
+    fallback: Option<usize>,
+}
+
+struct Wildcard {
+    first: usize,
+    multi_label: Option<usize>,
+}
+
+impl TlsHosts {
+    fn new(hosts: Vec<TlsHost>) -> Self {
+        let mut index = Self {
+            hosts,
+            ..Default::default()
+        };
+        for (id, host) in index.hosts.iter().enumerate() {
+            index.exact.entry(host.name.clone()).or_insert(id);
+            if let Some(suffix) = host.name.strip_prefix("*.") {
+                let entry = index.wildcard.entry(suffix.into()).or_insert(Wildcard {
+                    first: id,
+                    multi_label: None,
+                });
+                if !host.ingress {
+                    entry.multi_label.get_or_insert(id);
+                }
+            }
+            if host.default || (host.ingress && host.name.is_empty()) {
+                index.fallback.get_or_insert(id);
+            }
+        }
+        index
+    }
+
+    pub fn select(&self, name: &str) -> Option<(usize, &TlsHost)> {
+        let name = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        if let [host] = self.hosts.as_slice() {
+            return (host.default
+                || crate::model::host_rank(&host.name, &name, host.ingress).is_some())
+            .then_some((0, host));
+        }
+        let id = self.exact.get(name.as_ref()).copied().or_else(|| {
+            name.match_indices('.')
+                .enumerate()
+                .filter(|(_, (dot, _))| *dot > 0)
+                .find_map(|(label, (dot, _))| {
+                    let entry = self.wildcard.get(&name[dot + 1..])?;
+                    if label == 0 {
+                        Some(entry.first)
+                    } else {
+                        entry.multi_label
+                    }
+                })
+                .or(self.fallback)
+        })?;
+        Some((id, &self.hosts[id]))
+    }
+}
 
 impl Certificate {
     pub fn parse(cert: &[u8], key: &[u8]) -> Result<Self> {

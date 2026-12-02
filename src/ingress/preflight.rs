@@ -5,7 +5,7 @@ use anyhow::ensure;
 pub(crate) struct PreviewInput {
     pub(super) options: Options,
     pub(super) resources: Resources,
-    pub(super) history: History,
+    pub(super) history: Arc<History>,
 }
 
 pub(crate) fn validate(shared: &Shared, mut candidate: Ingress) -> Result<serde_json::Value> {
@@ -81,7 +81,7 @@ pub(crate) fn validate(shared: &Shared, mut candidate: Ingress) -> Result<serde_
         &isolated,
         &input.options,
         input.resources,
-        input.history,
+        Arc::unwrap_or_clone(input.history),
         true,
     );
     let (next, diagnostics, _) = built?;

@@ -132,8 +132,38 @@ pub(crate) async fn reconcile_object(
     current: &kube::core::DynamicObject,
     leader: bool,
 ) -> Result<()> {
+    if !current
+        .annotations()
+        .contains_key("rgnix.io/traffic-policy")
+    {
+        return Ok(());
+    }
+    let states = shared.rollouts.active();
+    reconcile_with_states(
+        client,
+        shared,
+        kind,
+        current,
+        leader,
+        states.iter().map(Arc::as_ref),
+    )
+    .await
+}
+
+async fn reconcile_with_states<'a>(
+    client: &Client,
+    shared: &Shared,
+    kind: &str,
+    current: &kube::core::DynamicObject,
+    leader: bool,
+    mut states: impl Iterator<Item = &'a crate::rollout::State>,
+) -> Result<()> {
+    if shared.publication_failed() {
+        return Ok(());
+    }
     let namespace = current.namespace().unwrap_or_default();
     let name = current.name_any();
+    let owner = format!("{namespace}/{name}");
     let policy = current
         .annotations()
         .get("rgnix.io/traffic-policy")
@@ -141,9 +171,9 @@ pub(crate) async fn reconcile_object(
     let Some(policy) = policy else {
         return Ok(());
     };
-    let Some(state) = shared.rollouts.active().into_iter().find(|state| {
+    let Some(state) = states.find(|state| {
         state.kind == kind
-            && state.owner == format!("{namespace}/{name}")
+            && state.owner == owner
             && current.uid().as_deref() == Some(&state.uid)
             && serde_json::to_value(&state.policy).ok() == serde_json::to_value(&policy).ok()
     }) else {
@@ -162,7 +192,13 @@ pub(crate) async fn reconcile_object(
         if !leader || policy.steps.is_empty() {
             return Ok(());
         }
-        state.sync_progress(current.annotations().get(PROGRESS).map(String::as_str))?;
+        let progress = state
+            .parse_progress(current.annotations().get(PROGRESS).map(String::as_str))?
+            .unwrap_or_default();
+        // A delayed watch object must never rewind request routing or its sample window.
+        if progress != state.progress() {
+            return Ok(());
+        }
         let controls = shared.controls.active.load_full();
         let gates_pass = {
             let results = shared
@@ -175,10 +211,12 @@ pub(crate) async fn reconcile_object(
                     .is_some_and(|r| r.passed(&controls.digest))
             })
         };
+        let samples = shared.fleet.rollout_samples(state, &progress);
         let Some(next) = state.next_progress(
+            progress,
             k8s_openapi::chrono::Utc::now().timestamp(),
             gates_pass,
-            shared.fleet.rollout_samples(&state),
+            samples,
         ) else {
             return Ok(());
         };
@@ -202,38 +240,113 @@ pub(crate) async fn reconcile_object(
         ),
     )
     .await??;
-    let _ = shared.audit.record(
-        "control",
-        &format!("rollout/{kind}/{}", state.owner),
-        shared.snapshot.load().version,
-        outcome,
-    );
+    let audit = shared.audit.clone();
+    let operation = format!("rollout/{kind}/{}", state.owner);
+    let version = shared.snapshot.load().version;
+    let _ =
+        tokio::task::spawn_blocking(move || audit.record("control", &operation, version, outcome))
+            .await;
     Ok(())
 }
 
-pub(super) async fn reconcile(
+pub(super) async fn run(
+    client: Client,
+    shared: Arc<Shared>,
+    options: Options,
+    mut reports: watch::Receiver<super::status::Report>,
+    mut shutdown: pingora::server::ShutdownWatch,
+) {
+    let reporter = super::status::Reporter::new(client.clone(), options, shared.telemetry.clone());
+    let mut ticker = tokio::time::interval(Duration::from_secs(5));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = ticker.tick() => {}
+        }
+        if reports.has_changed().is_err() {
+            break;
+        }
+        let ingresses = reports.borrow_and_update().1.clone();
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = reconcile(&client, &shared, &reporter, &ingresses) => {}
+        }
+    }
+}
+
+fn published_ingress_rollouts(
+    snapshot: &RuntimeSnapshot,
+) -> impl Iterator<Item = &Arc<crate::rollout::State>> {
+    snapshot
+        .hosts
+        .iter()
+        .flat_map(|host| &host.routes)
+        .filter(|route| !matches!(route.action, Action::Unavailable))
+        .filter_map(|route| route.rollout.as_ref())
+        .filter(|state| state.kind == "Ingress")
+}
+
+async fn reconcile(
     client: &Client,
     shared: &Shared,
-    options: &Options,
-    resources: &Resources,
+    reporter: &super::status::Reporter,
+    ingresses: &[Arc<Ingress>],
 ) {
-    if shared.rollouts.active().is_empty() {
+    if ingresses.is_empty() || shared.publication_failed() {
         return;
     }
-    let reporter =
-        super::status::Reporter::new(client.clone(), options.clone(), shared.telemetry.clone());
+    let (version, published) = {
+        let snapshot = shared.snapshot.load();
+        let mut published = BTreeMap::new();
+        for state in published_ingress_rollouts(&snapshot) {
+            if !published.contains_key(&state.owner) {
+                published.insert(state.owner.clone(), state.clone());
+            }
+        }
+        (snapshot.version, published)
+    };
+    if published.is_empty() {
+        return;
+    }
     let leader = matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true));
     let mut renewed = std::time::Instant::now();
-    for ingress in &resources.ingresses {
+    for ingress in ingresses {
         if renewed.elapsed() >= Duration::from_secs(10) {
             if !matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true)) {
                 break;
             }
             renewed = std::time::Instant::now();
         }
+        let owner = format!(
+            "{}/{}",
+            ingress.namespace().unwrap_or_default(),
+            ingress.name_any()
+        );
+        let Some(state) = published.get(&owner) else {
+            continue;
+        };
+        {
+            let current = shared.snapshot.load();
+            if current.version != version
+                && !published_ingress_rollouts(&current).any(|active| Arc::ptr_eq(active, state))
+            {
+                continue;
+            }
+        }
         let current = serde_json::to_value(ingress).and_then(serde_json::from_value);
         if let Ok(current) = current
-            && let Err(error) = reconcile_object(client, shared, "Ingress", &current, leader).await
+            && let Err(error) = reconcile_with_states(
+                client,
+                shared,
+                "Ingress",
+                &current,
+                leader,
+                std::iter::once(state.as_ref()),
+            )
+            .await
         {
             log::warn!(
                 "rollout progress {} was not published: {error:#}",

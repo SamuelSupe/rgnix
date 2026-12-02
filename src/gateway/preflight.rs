@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(crate) struct PreviewInput {
     pub(super) options: Options,
     pub(super) resources: Resources,
-    pub(super) history: build::History,
+    pub(super) history: Arc<build::History>,
 }
 
 fn kind(candidate: &DynamicObject) -> Result<&str> {
@@ -85,12 +85,13 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
             k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::chrono::Utc::now()),
         );
     }
-    input.history.strict = candidate.uid();
+    let mut history = Arc::unwrap_or_clone(input.history);
+    history.strict = candidate.uid();
     let items = input.resources.entry(kind.clone()).or_default();
     items.retain(|o| o.namespace().as_deref() != Some(&namespace) || o.name_any() != name);
     items.push(Arc::new(candidate));
     let isolated = shared.preview();
-    let (built, _) = build::build(&input.resources, &input.options, &isolated, input.history);
+    let (built, _) = build::build(&input.resources, &input.options, &isolated, history);
     let mut errors = vec![];
     let mut reported = false;
     for update in &built.updates {

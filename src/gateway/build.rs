@@ -34,10 +34,10 @@ struct GoodScript {
     script: Arc<CompiledScript>,
     source_bytes: usize,
     annotations: BTreeMap<String, String>,
-    accepted: super::checkpoint::Accepted,
+    accepted: Arc<super::checkpoint::Accepted>,
 }
 impl History {
-    pub(super) fn checkpoints(&self) -> BTreeMap<String, super::checkpoint::Accepted> {
+    pub(super) fn checkpoints(&self) -> super::checkpoint::Desired {
         self.scripts
             .iter()
             .map(|(uid, script)| (uid.clone(), script.accepted.clone()))
@@ -132,7 +132,7 @@ fn script(
                         script,
                         source_bytes: accepted.source.len(),
                         annotations: accepted.annotations.clone(),
-                        accepted,
+                        accepted: Arc::new(accepted),
                     },
                 );
             }
@@ -165,10 +165,13 @@ fn script(
                 spec: spec.clone(),
                 annotations: super::checkpoint::annotations(object),
             };
-            ensure!(
-                serde_json::to_vec(&accepted)?.len() <= 900 * 1024,
-                "Gateway checkpoint exceeds 900 KiB"
-            );
+            let accepted = match history.scripts.get(&uid) {
+                Some(previous) if *previous.accepted == accepted => previous.accepted.clone(),
+                _ => {
+                    accepted.check_size()?;
+                    Arc::new(accepted)
+                }
+            };
             history.scripts.insert(
                 uid,
                 GoodScript {
@@ -209,6 +212,7 @@ fn settings(
     quota: Option<&crate::tenancy::Quota>,
     grpc: bool,
     resources: &crate::ingress::Resources,
+    backends: &crate::ingress::BackendResources<'_>,
 ) -> Result<(Settings, crate::backend::Options, bool)> {
     let annotations = crate::ingress::policy::annotations(object.annotations());
     ensure!(
@@ -224,6 +228,7 @@ fn settings(
         &mut settings,
         &annotations,
         resources,
+        backends,
         &object.namespace().unwrap_or_default(),
     )?;
     if grpc {
@@ -383,8 +388,8 @@ pub(super) fn build(
     let dependencies = crate::ingress::Resources {
         ingresses: vec![],
         classes: vec![],
-        services: services.clone(),
-        slices: slices.clone(),
+        services,
+        slices,
         secrets: objects(resources, "Secret")
             .iter()
             .filter_map(|s| {
@@ -395,6 +400,8 @@ pub(super) fn build(
             .collect(),
         maps: vec![],
     };
+    let backend_index =
+        crate::ingress::BackendResources::new(&dependencies.services, &dependencies.slices);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
@@ -560,6 +567,7 @@ pub(super) fn build(
                 quota,
                 kind == "GRPCRoute",
                 &dependencies,
+                &backend_index,
             )?;
             let traffic = accepted_object
                 .annotations()
@@ -744,9 +752,8 @@ pub(super) fn build(
                                     number: backend.port.map(i32::from),
                                 }),
                             };
-                            let (mut backend_value, error) = crate::ingress::service_backend(
-                                &services, &slices, backend_ns, &reference,
-                            );
+                            let (mut backend_value, error) =
+                                backend_index.resolve(backend_ns, &reference);
                             if error.is_some() {
                                 resolved = false;
                                 ref_reason = "BackendNotFound";
@@ -762,12 +769,8 @@ pub(super) fn build(
                             if let Some(name) = &settings.upstream.server_name {
                                 backend_value.hostname = name.clone();
                             }
-                            let service_port = services
-                                .iter()
-                                .find(|s| {
-                                    s.namespace().as_deref() == Some(backend_ns)
-                                        && s.name_any() == backend.name
-                                })
+                            let service_port = backend_index
+                                .service(backend_ns, &backend.name)
                                 .and_then(|s| s.spec.as_ref())
                                 .and_then(|s| s.ports.as_ref())
                                 .and_then(|ports| {

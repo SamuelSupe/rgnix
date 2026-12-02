@@ -382,11 +382,15 @@ impl Prepared {
         #[cfg(feature = "http3")]
         let mut quic = HashMap::new();
         for listener in snapshot.listeners.iter().filter(|l| l.tls) {
-            let key = tls_key(snapshot, listener)?;
+            let certificates = snapshot
+                .tls_names(listener.address)
+                .cloned()
+                .unwrap_or_default();
+            let key = tls_key(&certificates.hosts, listener)?;
             let prior = previous.filter(|p| p.tls_keys.get(&listener.address) == Some(&key));
             let acceptor = match prior.and_then(|p| p.acceptors.get(&listener.address)) {
                 Some(acceptor) => acceptor.clone(),
-                None => super::tls::acceptor(snapshot, listener)?,
+                None => super::tls::acceptor(certificates.clone(), listener)?,
             };
             acceptors.insert(listener.address, acceptor);
             tls_keys.insert(listener.address, key);
@@ -401,7 +405,7 @@ impl Prepared {
             {
                 let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
                     Some(config) => config.clone(),
-                    None => super::h3_tls::config(snapshot, listener.address)?,
+                    None => super::h3_tls::config(certificates)?,
                 };
                 quic.insert(listener.address, config);
             }
@@ -437,15 +441,10 @@ impl Prepared {
     }
 }
 
-fn tls_key(snapshot: &RuntimeSnapshot, listener: &crate::model::Listener) -> Result<[u8; 32]> {
-    let mut hosts: Vec<_> = snapshot
-        .certificates
-        .iter()
-        .filter(|h| h.listener == listener.address)
-        .collect();
-    hosts.sort_by(|a, b| a.name.cmp(&b.name));
+fn tls_key(hosts: &[crate::model::TlsHost], listener: &crate::model::Listener) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(serde_json::to_vec(listener)?);
+    // Equal-priority and default claims use the first configured entry.
     for host in hosts {
         hash.update(serde_json::to_vec(&(
             &host.name,

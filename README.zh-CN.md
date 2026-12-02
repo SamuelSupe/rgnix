@@ -13,14 +13,14 @@
 
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b><br>
-  <a href="#快速运行">快速运行</a> · <a href="#编程式路由">路由插件</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#日志与可观测性">可观测性</a> · <a href="#实际验证">实际验证</a>
+  <a href="https://samuelsupe.github.io/rgnix/">文档站</a> · <a href="#快速运行">快速运行</a> · <a href="#编程式路由">路由插件</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#日志与可观测性">可观测性</a> · <a href="#实际验证">实际验证</a>
 </p>
 
-**rgnix** 将 HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API controller 放进一个 Rust 二进制。当前开发版本默认使用 Hyper 与 OpenSSL，保留 [Pingora](https://github.com/cloudflare/pingora) 回退；内置 Lua 风格语言 **RGL → WebAssembly → Wasmtime/Cranelift 机器码**，在加载配置时完成编译。
+**rgnix** 将 HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API controller 放进一个 Rust 二进制。默认使用 Hyper 与 OpenSSL，保留 [Pingora](https://github.com/cloudflare/pingora) 回退；内置 Lua 风格语言 **RGL → WebAssembly → Wasmtime/Cranelift 机器码**，在加载配置时完成编译。
 
-> **v0.5.0 预览版**更新 HTTP/1 执行路径、后端选择、Gateway 路由索引、RGL 请求状态及 Linux 静态文件传输，同时公开 NGINX/OpenResty 对照差距和未解决的性能限制；不宣称已达到性能对等。[下载](https://github.com/SamuelSupe/rgnix/releases/tag/v0.5.0) · [发布说明](docs/releases/v0.5.0.md) · [更新记录](CHANGELOG.md)。部署前请查看[验证范围](#实际验证)和 [NGINX 兼容矩阵](docs/compatibility.md)。
+> **v0.6.0 预览版**切换到 Hyper 默认内核，更新 Ingress/Gateway 故障恢复、证书查找和后端发现，限流按进程生效。[下载](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) · [发布说明](docs/releases/v0.6.0.md) · [更新记录](CHANGELOG.md)
 
-当前实验分支已把 TLS/SNI、HTTP/2/h2c/gRPC、WebSocket、RGL/body 检查、认证、静态文件/压缩及 Ingress/Gateway 策略接入 Hyper 内核，并加入跨监听器连接上限和共享空闲池预算。当前开发版本默认使用 Hyper，可用 `--engine pingora` 回退。选择方式和限制见 [Hyper 数据面](docs/hyper-experimental.md)，实际验证见[内核补齐记录](docs/validation-hyper-kernel-2026-09-28.md)；旧 HTTP/1 性能结果不能代表这一版。
+Hyper 支持 TLS/SNI、HTTP/2/h2c、gRPC、WebSocket、RGL、认证和 Kubernetes 策略。HTTP/3 需要启用相应构建特性。选项和兼容要求见 [Hyper 数据面](docs/hyper-experimental.md)。
 
 ## 主要能力
 
@@ -48,16 +48,16 @@
 
 ### 下载 Linux amd64 或 arm64 版本
 
-从 [v0.5.0 Release](https://github.com/SamuelSupe/rgnix/releases/tag/v0.5.0) 下载对应架构的压缩包与 **SHA256SUMS**。以下为 amd64，AArch64 请设置 `arch=arm64`：
+从 [v0.6.0 Release](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) 下载对应架构的压缩包与 **SHA256SUMS**。以下为 amd64，AArch64 请设置 `arch=arm64`：
 
 ```sh
 arch=amd64
-archive="rgnix-0.5.0-linux-$arch.tar.gz"
-curl -fLO "https://github.com/SamuelSupe/rgnix/releases/download/v0.5.0/$archive"
-curl -fLO https://github.com/SamuelSupe/rgnix/releases/download/v0.5.0/SHA256SUMS
+archive="rgnix-0.6.0-linux-$arch.tar.gz"
+curl -fLO "https://github.com/SamuelSupe/rgnix/releases/download/v0.6.0/$archive"
+curl -fLO https://github.com/SamuelSupe/rgnix/releases/download/v0.6.0/SHA256SUMS
 grep " $archive\$" SHA256SUMS | sha256sum -c -
 tar -xzf "$archive"
-cd "rgnix-0.5.0-linux-$arch"
+cd "rgnix-0.6.0-linux-$arch"
 ./rgnix check -c examples/nginx.conf
 ./rgnix serve -c examples/nginx.conf
 ```
@@ -69,10 +69,10 @@ cd "rgnix-0.5.0-linux-$arch"
 非 root 镜像包含 **linux/amd64 与 linux/arm64** 原生二进制：
 
 ```sh
-git clone --branch v0.5.0 https://github.com/SamuelSupe/rgnix.git
+git clone --branch v0.6.0 https://github.com/SamuelSupe/rgnix.git
 cd rgnix
 docker run --rm -p 8080:8080 -v "$PWD/examples:/etc/rgnix:ro" \
-  ghcr.io/samuelsupe/rgnix:0.5.0 serve -c /etc/rgnix/nginx.conf
+  ghcr.io/samuelsupe/rgnix:0.6.0 serve -c /etc/rgnix/nginx.conf
 ```
 
 源码构建在 Linux 上使用 **Rust 1.90+**；依赖由 `Cargo.lock` 锁定，Docker 与 CI 使用 Rust 1.98.0：
@@ -85,7 +85,7 @@ cargo build --release --locked
 ./target/release/rgnix serve -c examples/nginx.conf
 ```
 
-普通 Cargo 构建包含两种内核，继续使用系统分配器。默认使用 Hyper，使用 `--engine pingora` 显式回退，`check` 按所选内核预检。当前开发分支的 Docker 构建与未来原生发行包默认启用 `http3,jemalloc`，镜像构建可用 `CARGO_FEATURES` 覆盖；[切换与验收记录](docs/hyper-default-rollout.md)仍保留未完成项：24 小时长测未通过，历史版本的共享 Redis 限流路径出现过 503；当前开发版本已改为本地限流，仍需重新长测。这不改变已有 v0.5.0 发行产物。
+普通 Cargo 构建包含两种内核，使用系统分配器。默认使用 Hyper，使用 `--engine pingora` 切回 Pingora。`check` 按所选内核预检。v0.6.0 的原生发行包和 Docker 镜像启用 `http3,jemalloc`。24 小时稳定性与容量资格见[生产验收](docs/production-readiness.md)。
 
 Hyper 默认构建通过了双架构 Bookworm 发行产物与镜像检查。24 小时混合负载因共享限流失败；[验证记录](docs/validation-hyper-default-2026-10-01.md)保留失败证据及当前定位状态。
 
@@ -144,7 +144,7 @@ end
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.5.0 --namespace rgnix-system --create-namespace \
+  --version 0.6.0 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
@@ -263,7 +263,7 @@ flowchart LR
 
 ## 实际验证
 
-[发布流程](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml)要求原生 **amd64 与 arm64** Rust/行为回归、Clippy 和 Debian release 构建通过，再使用 amd64 产物执行 Kubernetes Gateway/TLS/gRPC 检查，之后才发布。见 [v0.5.0 发布说明](docs/releases/v0.5.0.md)和[产物校验方法](docs/releases.md)。
+[发布流程](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml)要求原生 **amd64 与 arm64** Rust/行为回归、Clippy 和 Debian release 构建通过，再使用 amd64 产物执行 Kubernetes Gateway/TLS/gRPC 检查，之后才发布。见 [v0.6.0 发布说明](docs/releases/v0.6.0.md)和[产物校验方法](docs/releases.md)。 [本次验证范围](docs/validation-release-0.6.0.md)。
 
 v0.5.0 候选版在两种架构上分别通过 **22 项 Rust 测试、340 项原生行为检查**，另通过 **61 项 XDP 检查和 115 项 Kubernetes Gateway 检查**。600 秒、200 条额外路由的混合负载完成 **105,806 次请求，零失败**，包含配置发布与 Pod 替换。这些是限定环境的行为和连续性结果。[候选产物身份、原始结果与限制](docs/validation-release-0.5.0.md)。
 

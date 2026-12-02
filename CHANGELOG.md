@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-02 · Preview
+
+- Make Hyper/OpenSSL the default engine. Keep Pingora as an explicit fallback. Native release packages and the container image enable HTTP/3 and jemalloc.
+- Apply route and namespace rate limits per process. Remove Redis coordination and reject legacy coordinator configuration to make the quota change explicit.
+- Isolate Ingress rollout writes from endpoint and route reconciliation. Background rollout updates compare the watch stage with the published stage and use the same stage for sample lookup.
+- Retry a rejected Ingress or Gateway publication without restarting. The replica withdraws readiness and rejects new requests until it can apply a valid snapshot. Invalid Ingress rollout policies are reported on the affected route.
+- Retain published Gateway addresses on temporary Service read failures. Bound concurrent status updates, stop queued updates after Lease loss, and skip unchanged checkpoint notifications while keeping periodic retries.
+- Index Kubernetes Services and EndpointSlices by namespace and name. Index TLS certificate claims by listener and match the same certificate on TCP and HTTP/3, including when an SNI name is configured more than once.
+- Add a searchable documentation site and publish the [v0.6.0 validation scope](docs/validation-release-0.6.0.md).
 
 - Preserve generated 504 responses with a bounded error-delivery budget after Gateway operation deadlines expire; keep writable HTTP/2 sibling streams independent.
 - Apply original Gateway deadlines to HTTP/3 informational headers, and propagate CONNECT/WebSocket cancellation to blocked QUIC bridge writes so expired buffered data cannot resume.

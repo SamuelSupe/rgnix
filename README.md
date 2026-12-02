@@ -13,12 +13,12 @@
 
 <p align="center">
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a><br>
-  <a href="#quick-start">Quick start</a> · <a href="#programmable-routing">Routing</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#logs-and-observability">Observability</a> · <a href="#validation">Validation</a>
+  <a href="https://samuelsupe.github.io/rgnix/">Documentation</a> · <a href="#quick-start">Quick start</a> · <a href="#programmable-routing">Routing</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#logs-and-observability">Observability</a> · <a href="#validation">Validation</a>
 </p>
 
-**rgnix** is a Rust HTTP server, reverse proxy, and Kubernetes Ingress/Gateway API controller in one binary. The current development version uses Hyper and OpenSSL by default, with [Pingora](https://github.com/cloudflare/pingora) available for explicit rollback. **RGL**, a small Lua-style language, compiles to WebAssembly and then to native code through Wasmtime/Cranelift when configuration is loaded.
+**rgnix** is a Rust HTTP server, reverse proxy, and Kubernetes Ingress/Gateway API controller in one binary. It uses Hyper and OpenSSL by default, with [Pingora](https://github.com/cloudflare/pingora) available for explicit rollback. **RGL**, a small Lua-style language, compiles to WebAssembly and then to native code through Wasmtime/Cranelift when configuration is loaded.
 
-> **v0.5.0 Preview** updates HTTP/1 execution, backend selection, Gateway route indexing, RGL request state and Linux static-file delivery. It publishes the measured NGINX/OpenResty gap and unresolved performance limits; it does not claim performance parity. [Download](https://github.com/SamuelSupe/rgnix/releases/tag/v0.5.0) · [Release notes](docs/releases/v0.5.0.md) · [Changelog](CHANGELOG.md). Review the [validation scope](#validation) and [NGINX compatibility matrix](docs/compatibility.md) before deployment.
+> **v0.6.0 Preview** defaults to Hyper, improves Ingress and Gateway recovery, and indexes certificate and backend lookups. Rate limits apply per process. [Download](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) · [Release notes](docs/releases/v0.6.0.md) · [Changelog](CHANGELOG.md)
 
 ## What you get
 
@@ -46,16 +46,16 @@
 
 ### Linux amd64 or arm64
 
-Download the matching archive and **SHA256SUMS** from [v0.5.0](https://github.com/SamuelSupe/rgnix/releases/tag/v0.5.0). For amd64 (use `arch=arm64` on AArch64):
+Download the matching archive and **SHA256SUMS** from [v0.6.0](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0). For amd64 (use `arch=arm64` on AArch64):
 
 ```sh
 arch=amd64
-archive="rgnix-0.5.0-linux-$arch.tar.gz"
-curl -fLO "https://github.com/SamuelSupe/rgnix/releases/download/v0.5.0/$archive"
-curl -fLO https://github.com/SamuelSupe/rgnix/releases/download/v0.5.0/SHA256SUMS
+archive="rgnix-0.6.0-linux-$arch.tar.gz"
+curl -fLO "https://github.com/SamuelSupe/rgnix/releases/download/v0.6.0/$archive"
+curl -fLO https://github.com/SamuelSupe/rgnix/releases/download/v0.6.0/SHA256SUMS
 grep " $archive\$" SHA256SUMS | sha256sum -c -
 tar -xzf "$archive"
-cd "rgnix-0.5.0-linux-$arch"
+cd "rgnix-0.6.0-linux-$arch"
 ./rgnix check -c examples/nginx.conf
 ./rgnix serve -c examples/nginx.conf
 ```
@@ -67,10 +67,10 @@ In another terminal, run `curl http://localhost:8080/health`. The static home pa
 The non-root image contains native binaries for **linux/amd64 and linux/arm64**:
 
 ```sh
-git clone --branch v0.5.0 https://github.com/SamuelSupe/rgnix.git
+git clone --branch v0.6.0 https://github.com/SamuelSupe/rgnix.git
 cd rgnix
 docker run --rm -p 8080:8080 -v "$PWD/examples:/etc/rgnix:ro" \
-  ghcr.io/samuelsupe/rgnix:0.5.0 serve -c /etc/rgnix/nginx.conf
+  ghcr.io/samuelsupe/rgnix:0.6.0 serve -c /etc/rgnix/nginx.conf
 ```
 
 To build from source, use **Rust 1.90+** on Linux (`Cargo.lock` pins dependencies; Docker and CI use Rust 1.98.0):
@@ -85,7 +85,7 @@ cargo build --release --locked
 
 Linux GNU builds can opt into jemalloc with `cargo build --release --locked --features jemalloc`.
 This links the Rust allocator into the binary; no `LD_PRELOAD` or runtime allocator package is needed.
-Plain Cargo builds include both engines and keep the system allocator. Hyper is the default; roll back with `--engine pingora`; `check` validates the selected engine before startup. On the current development branch, Docker builds and future native release packages enable `http3,jemalloc`; override `CARGO_FEATURES` when building a different feature set. The [rollout record](docs/hyper-default-rollout.md) tracks remaining qualification: the 24-hour test has not passed. Historical shared Redis rate limiting produced 503 errors; the current development version uses local rate limits. These development defaults do not change the existing v0.5.0 artifacts. See the [allocator comparison](docs/validation-allocator-2026-09-28.md) for measured CPU, memory and calibration limits.
+Plain Cargo builds include both engines and use the system allocator. Hyper is the default. Select `--engine pingora` to switch engines, and use `check` to validate the selected engine. The v0.6.0 native packages and Docker image enable `http3,jemalloc`. See [production acceptance](docs/production-readiness.md) for 24-hour stability and capacity qualification.
 
 The Hyper-default build passed native Bookworm artifact and image checks on both architectures. The historical 24-hour mixed load failed on shared rate limiting; the [validation record](docs/validation-hyper-default-2026-10-01.md) retains that failure. Redis coordination has since been removed; the current version still requires a new soak run.
 
@@ -144,7 +144,7 @@ Install the versioned OCI chart:
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.5.0 --namespace rgnix-system --create-namespace \
+  --version 0.6.0 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
@@ -263,7 +263,7 @@ Compilation occurs on the control plane. Snapshot publication is atomic; in-flig
 
 ## Validation
 
-The [release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml) requires native **amd64 and arm64** Rust/behavior checks, Clippy and Debian release builds, then the amd64 Kubernetes Gateway/TLS/gRPC harness before publishing artifacts. See [v0.5.0 release notes](docs/releases/v0.5.0.md) and the [release verification guide](docs/releases.md).
+The [release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml) requires native **amd64 and arm64** Rust/behavior checks, Clippy and Debian release builds, then the amd64 Kubernetes Gateway/TLS/gRPC harness before publishing artifacts. See [v0.6.0 release notes](docs/releases/v0.6.0.md) and the [release verification guide](docs/releases.md). [Validation scope for v0.6.0](docs/validation-release-0.6.0.md).
 
 The v0.5.0 candidate passed **22 Rust tests and 340 native behavior checks on each architecture**, plus **61 XDP checks** and **115 Kubernetes Gateway checks**. Its 600-second, 200-extra-route mixed workload completed **105,806 requests with zero failures** during publication and Pod replacement. These are bounded behavior/continuity results. [Candidate identity, raw results and limits](docs/validation-release-0.5.0.md).
 
@@ -275,7 +275,7 @@ The [performance guide](docs/performance.md) separates implemented changes, hist
 
 A later [one-worker diagnosis](docs/validation-pingora-audit-2026-09-28.md) found that the minimal proxy using our **modified vendor dependencies** also remained behind NGINX. It is not an unmodified upstream Pingora benchmark. The newly identified header-array, body-ownership and vectored-write ideas are **not implemented in v0.5.0**.
 
-On `experiment/replace-pingora`, the default [Hyper transport](docs/hyper-experimental.md) now shares TLS/SNI, HTTP/2/h2c/gRPC, WebSocket, compiled plugins, body inspection, authentication, static files/compression and Ingress/Gateway policy with the product runtime. It adds a process-wide connection cap and an idle pool budget shared across clients and snapshot generations. Pingora remains available through `--engine pingora`. See the [kernel validation record](docs/validation-hyper-kernel-2026-09-28.md); historical HTTP/1 benchmark results do not qualify this expanded implementation.
+The [Hyper transport](docs/hyper-experimental.md) adds a process-wide connection cap and an idle pool budget shared across clients and snapshot generations. Pingora remains available through `--engine pingora`. The [kernel validation record](docs/validation-hyper-kernel-2026-09-28.md) covers the earlier integration.
 
 An earlier [NGINX-aligned optimization](docs/validation-nginx-aligned-2026-09-28.md) reduces measured allocation calls from about **42.3 to 30.5 per 1 KiB proxy request**, through selective context capture and direct delivery of already-buffered small responses. This is an operation-count result; throughput and NGINX parity remain unqualified.
 

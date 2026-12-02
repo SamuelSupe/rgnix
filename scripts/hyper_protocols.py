@@ -212,6 +212,7 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
     from aioquic.quic.packet import pull_quic_header
     from aioquic.quic.events import StreamDataReceived, HandshakeCompleted, StreamReset, ConnectionTerminated
     from aioquic.buffer import Buffer
+    from cryptography import x509
 
     invalid = QuicConnection(configuration=QuicConfiguration(is_client=True, alpn_protocols=["h3"], server_name="example.test"))
     invalid.connect(("127.0.0.1", port), now=time.monotonic())
@@ -386,6 +387,8 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
     tickets.clear()
     async with connect("127.0.0.1", shared_tls, configuration=settings, create_protocol=Client, session_ticket_handler=tickets.append) as client:
         check("HTTP/3 shared SNI listener serves its public host", (await client.get("/"))[0][b":status"] == b"200")
+        first_certificate = x509.load_pem_x509_certificate((root / "sni.crt").read_bytes())
+        check("HTTP/3 duplicate SNI uses the first configured certificate", client._quic.tls._peer_certificate == first_certificate)
     settings.session_ticket = tickets[-1]
     unused_anonymous = tickets[-2]
     async with connect("127.0.0.1", shared_tls, configuration=settings, create_protocol=Client) as client:
@@ -476,6 +479,9 @@ ssl_certificate {root}/sni.crt; ssl_certificate_key {root}/server.key; return 20
 server {{ listen 127.0.0.1:{shared_tls} ssl; {h3} server_name private.test;
 ssl_certificate {root}/sni.crt; ssl_certificate_key {root}/server.key;
 ssl_client_certificate {root}/ca.crt; ssl_verify_client on; return 200 private;
+}}
+server {{ listen 127.0.0.1:{shared_tls} ssl; {h3} server_name example.test;
+ssl_certificate {root}/server.crt; ssl_certificate_key {root}/server.key; return 200 duplicate;
 }} }}''')
         with (root / "server.log").open("w+") as output:
             try:

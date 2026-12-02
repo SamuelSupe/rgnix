@@ -22,7 +22,7 @@ pub(crate) struct Samples {
     pub slow: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Progress {
     pub revision: String,
@@ -34,10 +34,11 @@ pub struct Progress {
     pub promoted: bool,
 }
 impl State {
+    #[cfg(test)]
     pub(crate) fn sample_key(&self) -> String {
         self.sample_key_at(&self.progress())
     }
-    fn sample_key_at(&self, progress: &Progress) -> String {
+    pub(crate) fn sample_key_at(&self, progress: &Progress) -> String {
         use sha2::{Digest, Sha256};
         format!(
             "{:x}",
@@ -80,13 +81,13 @@ impl State {
     pub fn stage(&self) -> usize {
         self.progress().stage
     }
-    pub fn sync_progress(&self, value: Option<&str>) -> Result<()> {
+    pub(crate) fn parse_progress(&self, value: Option<&str>) -> Result<Option<Progress>> {
         let progress = if let Some(value) = value {
             let progress: Progress = serde_json::from_str(value)?;
             if progress.revision != self.policy.revision
                 || progress.policy_hash != self.policy_hash()
             {
-                return Ok(());
+                return Ok(None);
             }
             ensure!(
                 progress.stage < self.policy.steps.len().max(1)
@@ -99,6 +100,12 @@ impl State {
             progress
         } else {
             Progress::default()
+        };
+        Ok(Some(progress))
+    }
+    pub fn sync_progress(&self, value: Option<&str>) -> Result<()> {
+        let Some(progress) = self.parse_progress(value)? else {
+            return Ok(());
         };
         let mut current = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         let changed = current.stage != progress.stage || current.started_at != progress.started_at;
@@ -124,6 +131,7 @@ impl State {
     }
     pub(crate) fn next_progress(
         &self,
+        mut progress: Progress,
         now: i64,
         gates_pass: bool,
         samples: Option<Samples>,
@@ -131,7 +139,6 @@ impl State {
         if self.policy.steps.is_empty() {
             return None;
         }
-        let mut progress = self.progress();
         if progress.started_at == 0 {
             return Some(Progress {
                 revision: self.policy.revision.clone(),

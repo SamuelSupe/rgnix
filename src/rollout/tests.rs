@@ -90,3 +90,40 @@ fn sample_capacity_expiry_and_stage_changes_remove_all_old_counts() {
     assert!(!state.completed("canary", false, Duration::ZERO, 1));
     assert_eq!(samples(&state), (1, 0, 0));
 }
+
+#[test]
+fn evaluating_older_progress_preserves_the_live_stage_and_samples() {
+    let state = state(20, 100);
+    let older = Progress {
+        revision: state.policy.revision.clone(),
+        policy_hash: state.policy_hash(),
+        started_at: 20,
+        ..Default::default()
+    };
+    let current = Progress {
+        stage: 1,
+        started_at: 30,
+        ..older.clone()
+    };
+    state
+        .sync_progress(Some(&serde_json::to_string(&current).unwrap()))
+        .unwrap();
+    assert!(!state.completed("canary", false, Duration::ZERO, 1));
+    assert_ne!(state.sample_key_at(&older), state.sample_key());
+
+    let next = state
+        .next_progress(
+            older,
+            40,
+            true,
+            Some(Samples {
+                count: 20,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(next.stage, 1);
+    assert!(!next.promoted);
+    assert_eq!(state.progress(), current);
+    assert_eq!(samples(&state), (1, 0, 0));
+}

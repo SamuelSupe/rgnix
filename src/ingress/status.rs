@@ -21,10 +21,12 @@ use std::{
     time::Duration,
 };
 
+pub(super) type Report = (Vec<Diagnostic>, Vec<Arc<Ingress>>);
+
 pub(super) async fn run(
     client: Client,
     options: Options,
-    mut changed: tokio::sync::watch::Receiver<(Vec<Diagnostic>, Vec<Arc<Ingress>>)>,
+    mut changed: tokio::sync::watch::Receiver<Report>,
     telemetry: Arc<Telemetry>,
     mut shutdown: pingora::server::ShutdownWatch,
 ) {

@@ -1,6 +1,6 @@
 # Hyper 默认内核与验收状态
 
-当前开发版本包含 Hyper 和 Pingora，按用户要求默认运行 Hyper，Chart 的默认选择也为 Hyper。显式选择 Pingora 可回退；`--no-default-features` 构建只包含 Pingora，默认使用 Pingora。当前开发分支已移除 Redis 协调器，速率限制按进程执行；下方 Redis 诊断属于历史版本，原失败证据继续保留。此次变更不等于全部发行资格通过，新版本仍需重新完成 24 小时长测与性能资格。下表继续作为验收要求，历史 debug 测试及短时间 benchmark 不能代替这些证据。
+v0.6.0 包含 Hyper 和 Pingora，二进制与 Chart 默认选择 Hyper。可以显式选择 Pingora。`--no-default-features` 构建只包含 Pingora。v0.6.0 移除了 Redis 协调器，速率限制按进程执行。以下保留了历史验证和失败证据。24 小时长测与生产容量验收范围见[生产验收](production-readiness.md)。
 
 | 门槛 | 必须取得的证据 |
 |---|---|
@@ -23,7 +23,7 @@ helm upgrade --install rgnix charts/rgnix --set image.repository=YOUR_REPOSITORY
 helm upgrade rgnix charts/rgnix --reuse-values --set engine=pingora
 ```
 
-Chart 的 `engine: null` 选择 Hyper；旧 `experimentalHyper.enabled: true/false` 仍固定选择对应内核，`engine` 非空时优先。Chart 同时设置新旧环境变量。Hyper 部署必须使用当前开发版本构建的镜像；已经发布的 v0.5.0 没有 Hyper，仍使用 v0.5.0 镜像时必须设置 `experimentalHyper.enabled=false`，并保持 `engine=null`，以免向旧二进制传递新 CLI 参数。切换开发镜像后，可用 `engine=pingora` 回退。现有 v0.5.0 二进制、镜像与 OCI Chart 不因源码默认值变更而改变。
+Chart 的 `engine: null` 选择 Hyper；旧 `experimentalHyper.enabled: true/false` 仍固定选择对应内核，`engine` 非空时优先。Chart 同时设置新旧环境变量。Hyper 部署使用 v0.6.0 或更新版本的兼容镜像；已经发布的 v0.5.0 没有 Hyper，仍使用 v0.5.0 镜像时必须设置 `experimentalHyper.enabled=false`，并保持 `engine=null`，以免向旧二进制传递新 CLI 参数。升级到 v0.6.0 后，可用 `engine=pingora` 回退。现有 v0.5.0 二进制、镜像与 OCI Chart 不因源码默认值变更而改变。
 
 `rgnix_engine_info{engine="hyper"|"pingora"} 1` 表示实际运行内核。回退需要重新启动或滚动部署；HTTP/3、CONNECT 等 Hyper 专属配置需要同时调整，配置不兼容时明确失败。
 
