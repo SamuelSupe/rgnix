@@ -8,7 +8,7 @@ use crate::runtime::Shared;
 use anyhow::{Context, Result, ensure};
 use kube::{ResourceExt, core::DynamicObject};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct PreviewInput {
@@ -107,19 +107,14 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         reported,
         "Gateway or GatewayClass is unavailable or belongs to another controller"
     );
-    ensure!(
-        active.version == shared.snapshot.load().version
-            && controls.digest == shared.controls.active.load().digest,
-        "configuration changed during preflight; retry"
-    );
-    let scope = crate::diagnostics::auth::Principal {
-        name: "preflight".into(),
-        role: crate::diagnostics::auth::Role::Reader,
-        namespaces: (kind != "Gateway").then(|| BTreeSet::from([namespace])),
-    };
-    Ok(
-        json!({"valid":errors.is_empty(), "errors":errors, "warnings":[], "base_version":active.version,
-        "diff":crate::diagnostics::preflight::diff(&scope.view(&active), &scope.view(&built.snapshot))}),
+    crate::ingress::k8s::preflight_result(
+        shared,
+        &active,
+        &controls.digest,
+        &built.snapshot,
+        (kind != "Gateway").then_some(namespace),
+        errors,
+        vec![],
     )
 }
 

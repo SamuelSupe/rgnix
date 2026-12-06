@@ -1,6 +1,6 @@
+use crate::runtime::{BackgroundService, ShutdownWatch};
 use crate::telemetry::Telemetry;
 use async_trait::async_trait;
-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub(super) struct Drain {

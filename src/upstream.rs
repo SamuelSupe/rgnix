@@ -1,6 +1,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+mod request;
+pub use request::RequestPolicy;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub enum Protocol {
@@ -34,8 +36,6 @@ pub struct Transport {
     #[serde(skip)]
     pub ca: Option<Arc<Box<[openssl::x509::X509]>>>,
     #[serde(skip)]
-    pub identity: Option<Arc<pingora::utils::tls::CertKey>>,
-    #[serde(skip)]
     pub identity_pem: Option<(String, String)>,
     pub identity_digest: Option<String>,
     #[serde(skip)]
@@ -49,11 +49,6 @@ impl Transport {
         );
         let parsed = crate::model::Certificate::parse(cert.as_bytes(), key.as_bytes())?;
         let normalized_key = String::from_utf8(parsed.key.private_key_to_pem_pkcs8()?)?;
-        let mut chain = vec![parsed.leaf];
-        chain.extend(parsed.chain);
-        self.identity = Some(Arc::new(pingora::utils::tls::CertKey::new(
-            chain, parsed.key,
-        )));
         use sha2::Digest;
         self.identity_digest = Some(format!(
             "{:x}",

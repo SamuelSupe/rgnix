@@ -485,9 +485,9 @@ ssl_certificate {root}/server.crt; ssl_certificate_key {root}/server.key; return
 }} }}''')
         with (root / "server.log").open("w+") as output:
             try:
-                process = subprocess.Popen([binary, "serve", "-c", str(config), "--experimental-hyper", "--threads", "2", "--admin", f"127.0.0.1:{admin}", "--shutdown-grace-seconds", "0", "--shutdown-timeout-seconds", "3"], stdout=output, stderr=output)
+                process = subprocess.Popen([binary, "serve", "-c", str(config), "--engine", "hyper", "--threads", "2", "--admin", f"127.0.0.1:{admin}", "--shutdown-grace-seconds", "0", "--shutdown-timeout-seconds", "3"], stdout=output, stderr=output)
                 wait_for(lambda: request(admin, "/readyz")[0], 200)
-                check("Hyper runs without the Pingora process host", request(port, "/health")[2] == b"alive")
+                check("native Hyper host serves business and control listeners", request(port, "/health")[2] == b"alive")
                 with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
                     with client.makefile("rb") as stream:
                         for _ in range(3):

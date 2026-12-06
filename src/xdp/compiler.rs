@@ -28,7 +28,7 @@ struct Builder {
 
 /// Translate the bounded packet subset of RGL to C for Clang's eBPF backend.
 /// User strings are parsed as CIDRs; none are interpolated as C identifiers or code.
-fn translate(source: &str, dispatcher: Option<&config::Config>) -> Result<String> {
+pub(crate) fn translate(source: &str, dispatcher: Option<&config::Config>) -> Result<String> {
     ensure!(source.len() <= 64 * 1024, "XDP source exceeds 64 KiB");
     std::thread::scope(|scope| {
         std::thread::Builder::new()

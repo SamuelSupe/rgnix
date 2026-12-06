@@ -1,0 +1,65 @@
+{
+  "date": "2026-10-26",
+  "environment": "OrbStack Ubuntu 25.10 Linux aarch64; Rust 1.97.1",
+  "baseline_sha256": "553ca5ab2385b954cf79eb621aa8d04334b4a35fc23d0510a2e9e1090d27318b",
+  "candidate_sha256": "8a847577169142337e2e9267d5114917e8e3255763029bf566da510926419e27",
+  "source_files": 369,
+  "source_manifest_sha256": "8d9608a78731c9df4571dd617dd39e34efb261a8b7f49674cd158413ef8d805d",
+  "checks": {
+    "unit_passed": 55,
+    "unit_ignored": 1,
+    "hyper_debug": 84,
+    "protocols_debug": 76,
+    "product_debug": 119,
+    "ingress_debug": 62,
+    "cache_debug": 68,
+    "requests_debug": 77,
+    "deadlines_debug_fixture": 164,
+    "ingress_release": 62,
+    "product_release": 119,
+    "protocols_release": 76,
+    "cache_release": 68,
+    "clippy": "passed",
+    "no_default_features_compile": "passed"
+  },
+  "benchmark": {
+    "windows": 9,
+    "requests": 36000,
+    "errors": 0,
+    "cpu_us_per_request": {
+      "baseline": [
+        805.0,
+        615.0,
+        615.0
+      ],
+      "control": [
+        565.0,
+        655.0,
+        827.5
+      ],
+      "candidate": [
+        617.4999999999999,
+        635.0,
+        652.5000000000001
+      ]
+    },
+    "cpu_medians": {
+      "baseline": 615.0,
+      "control": 655.0,
+      "candidate": 635.0
+    },
+    "AA_per_round": [
+      0.2981366459627329,
+      0.06504065040650397,
+      0.3455284552845528
+    ],
+    "AA_median_relative_difference": 0.06504065040650397,
+    "cpu_gate_pass": false
+  },
+  "not_run": [
+    "production capacity/P99 qualification",
+    "long mixed-load soak",
+    "full Kubernetes multi-replica qualification",
+    "amd64 runtime"
+  ]
+}

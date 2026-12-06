@@ -1,6 +1,6 @@
 # Hyper 默认内核与验收状态
 
-v0.6.0 包含 Hyper 和 Pingora，二进制与 Chart 默认选择 Hyper。可以显式选择 Pingora。`--no-default-features` 构建只包含 Pingora。v0.6.0 移除了 Redis 协调器，速率限制按进程执行。以下保留了历史验证和失败证据。24 小时长测与生产容量验收范围见[生产验收](production-readiness.md)。
+v0.6.0 使用 Hyper 与 OpenSSL，速率限制按进程执行。以下保留了历史切换记录与失败证据。升级要求见 [Hyper 数据面](hyper-experimental.md)，24 小时长测和目标容量的验收范围见[生产验收](production-readiness.md)。
 
 | 门槛 | 必须取得的证据 |
 |---|---|

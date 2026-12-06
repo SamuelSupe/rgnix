@@ -1,4 +1,5 @@
 use super::*;
+use crate::headers::HeaderExt;
 
 pub(super) enum Dispatch {
     Proxy,
@@ -56,6 +57,37 @@ impl Proxy {
             Action::Static => Ok(Dispatch::Static(route.clone())),
         }
     }
+    fn acquire_traffic(
+        &self,
+        route: &Route,
+        ctx: &Context,
+        pre_auth: bool,
+        message: &str,
+    ) -> Result<Option<crate::traffic::Permit>> {
+        let traffic = route
+            .tenant
+            .as_ref()
+            .map_or(&self.shared.traffic, |t| &t.traffic);
+        traffic
+            .acquire(
+                &route.id,
+                &route.settings.traffic.phase(pre_auth),
+                &ctx.request,
+                &ctx.claims,
+            )
+            .map_err(|status| {
+                self.shared
+                    .telemetry
+                    .rejected
+                    .with_label_values(&[if status == 429 {
+                        "rate"
+                    } else {
+                        "route_concurrency"
+                    }])
+                    .inc();
+                error(status, message)
+            })
+    }
     pub(super) async fn authorize(
         &self,
         headers: &http::HeaderMap,
@@ -85,29 +117,12 @@ impl Proxy {
                 error(s, "namespace rate quota exhausted")
             })?;
         }
-        let traffic = route
-            .tenant
-            .as_ref()
-            .map_or(&self.shared.traffic, |t| &t.traffic);
-        ctx.pre_auth_permit = traffic
-            .acquire(
-                &route.id,
-                &route.settings.traffic.phase(true),
-                &ctx.request,
-                &ctx.claims,
-            )
-            .map_err(|status| {
-                self.shared
-                    .telemetry
-                    .rejected
-                    .with_label_values(&[if status == 429 {
-                        "rate"
-                    } else {
-                        "route_concurrency"
-                    }])
-                    .inc();
-                error(status, "pre-authentication traffic budget exhausted")
-            })?;
+        ctx.pre_auth_permit = self.acquire_traffic(
+            &route,
+            ctx,
+            true,
+            "pre-authentication traffic budget exhausted",
+        )?;
         if let Some(jwt) = &route.settings.security.jwt {
             let mut tokens = headers.get_all("authorization").iter();
             let token = tokens
@@ -152,25 +167,8 @@ impl Proxy {
                 ctx.edits.headers.insert(name, Some(value));
             }
         }
-        ctx.traffic_permit = traffic
-            .acquire(
-                &route.id,
-                &route.settings.traffic.phase(false),
-                &ctx.request,
-                &ctx.claims,
-            )
-            .map_err(|status| {
-                self.shared
-                    .telemetry
-                    .rejected
-                    .with_label_values(&[if status == 429 {
-                        "rate"
-                    } else {
-                        "route_concurrency"
-                    }])
-                    .inc();
-                error(status, "route traffic budget exhausted")
-            })?;
+        ctx.traffic_permit =
+            self.acquire_traffic(&route, ctx, false, "route traffic budget exhausted")?;
         Ok(())
     }
     pub(super) fn acquire_plugin(&self, ctx: &mut Context) -> Result<()> {
@@ -224,8 +222,8 @@ impl Proxy {
                         "truncated"
                     }
                 }
-                Err(e) if e.etype() == &pingora::ErrorType::HTTPStatus(408) => "timeout",
-                Err(e) if e.etype() == &pingora::ErrorType::HTTPStatus(413) => "too_large",
+                Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(408) => "timeout",
+                Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(413) => "too_large",
                 _ => "error",
             };
             self.shared
@@ -297,6 +295,13 @@ impl Proxy {
         &self,
         ctx: &mut Context,
     ) -> Result<Arc<crate::backend::Backend>> {
+        self.select_endpoint_excluding(ctx, &[])
+    }
+    pub(super) fn select_endpoint_excluding(
+        &self,
+        ctx: &mut Context,
+        excluded: &[SocketAddr],
+    ) -> Result<Arc<crate::backend::Backend>> {
         let backend = ctx
             .snapshot
             .as_ref()
@@ -305,13 +310,9 @@ impl Proxy {
         let key = match &backend.options.balance {
             crate::backend::Balance::Hash(key) => key.value(&ctx.request, &ctx.claims),
             crate::backend::Balance::Sticky(name) => {
-                let existing = ctx.request.headers.get("cookie").and_then(|v| {
-                    v.split(';')
-                        .filter_map(|v| v.trim().split_once('='))
-                        .find(|(k, v)| {
-                            k == name && v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit())
-                        })
-                        .map(|(_, v)| v.to_owned())
+                let existing = ctx.request.headers.cookie(name).and_then(|v| {
+                    (v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| v.to_owned())
                 });
                 existing.unwrap_or_else(|| {
                     let value = format!("{:032x}", rand::random::<u128>());
@@ -328,11 +329,23 @@ impl Proxy {
             }
             _ => String::new(),
         };
-        let lease = backend
-            .select(&key)
-            .ok_or_else(|| error(503, "no ready endpoint or backend budget exhausted"))?;
+        let lease = if let Some(current) = ctx.upstream_lease.take() {
+            match backend.replace_lease_excluding(current, &key, excluded) {
+                Ok(lease) => lease,
+                Err(previous) => {
+                    ctx.upstream_lease = Some(previous);
+                    return Err(error(503, "no ready endpoint or backend budget exhausted"));
+                }
+            }
+        } else {
+            backend
+                .select_excluding(&key, excluded)
+                .ok_or_else(|| error(503, "no ready endpoint or backend budget exhausted"))?
+        };
         let address = lease.address;
-        if let Some(trace) = &mut ctx.trace {
+        if let Some(trace) = &mut ctx.trace
+            && trace.upstream.is_none()
+        {
             trace.upstream = Some(trace.client(
                 &ctx.request.method,
                 ctx.backend.as_deref().unwrap_or("-"),
@@ -341,7 +354,9 @@ impl Proxy {
         }
         ctx.upstream_lease = Some(lease);
         ctx.upstream_address = Some(address);
-        ctx.upstream_started = Some(Instant::now());
+        let now = Instant::now();
+        ctx.upstream_started.get_or_insert(now);
+        ctx.upstream_attempt_started = Some(now);
         ctx.upstream_label = ctx
             .backend
             .as_ref()
@@ -383,9 +398,9 @@ impl Proxy {
             let target: http::Uri = target
                 .parse()
                 .map_err(|_| error(500, "invalid rewritten URI"))?;
-            request.set_uri(target);
+            request.uri = target;
         }
-        strip_hop_headers(request);
+        strip_hop_headers(&mut request.headers);
         if ctx.request.headers.get("te").is_some_and(|v| {
             v.split(',')
                 .any(|v| v.trim().eq_ignore_ascii_case("trailers"))
@@ -423,12 +438,8 @@ impl Proxy {
             && trace.enabled
             && let Some(span) = &trace.upstream
         {
-            let mut headers = http::HeaderMap::new();
-            span.inject(&mut headers);
             request.remove_header("tracestate");
-            for (name, value) in &headers {
-                request.insert_header(name.clone(), value.clone())?;
-            }
+            span.inject(&mut request.headers);
         }
         // Upgrade headers are transport state and cannot be manufactured by a script.
         if ctx
@@ -439,6 +450,57 @@ impl Proxy {
         {
             request.insert_header("Upgrade", "websocket")?;
             request.insert_header("Connection", "upgrade")?;
+        }
+        Ok(())
+    }
+    pub(super) fn response_headers(
+        &self,
+        response: &mut crate::headers::ResponseHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        if response.status.is_informational() && response.status.as_u16() != 101 {
+            return Ok(());
+        }
+        ctx.status = response.status.as_u16();
+        if let Some(route) = &ctx.route {
+            if let Some(policy) = &route.settings.gateway {
+                policy.response_headers.response(response)?;
+            }
+            for header in &route.settings.response_headers {
+                if header.always
+                    || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&ctx.status)
+                {
+                    let value = expand(&header.value, ctx, self.tls, "");
+                    if !value.is_empty() {
+                        response.append_header(header.name.clone(), value)?;
+                    }
+                }
+            }
+        }
+        if let Some(mut execution) = ctx.execution.take() {
+            self.shared.telemetry.plugin_calls.inc();
+            let result = {
+                let _timer = self.shared.telemetry.plugin_duration.start_timer();
+                execution.response(ctx.status, header_map(&response.headers))
+            };
+            drop(execution);
+            ctx.plugin_permit.take();
+            ctx.tenant_plugin.take();
+            let edits = result.map_err(|e| {
+                self.shared.telemetry.plugin_errors.inc();
+                log::error!("response plugin: {e:#}");
+                error(500, "response plugin failed")
+            })?;
+            for (key, value) in edits {
+                if let Some(value) = value {
+                    response.insert_header(key, value)?;
+                } else {
+                    response.remove_header(&key);
+                }
+            }
+        }
+        if let Some(cookie) = ctx.affinity_cookie.take() {
+            response.append_header("Set-Cookie", cookie)?;
         }
         Ok(())
     }

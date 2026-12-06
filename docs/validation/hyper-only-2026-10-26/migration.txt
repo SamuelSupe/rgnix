@@ -1,0 +1,13 @@
+PASS process-model differences require an explicit choice
+PASS candidate preserves the original default root across directories
+PASS generated NGINX candidate loads
+PASS request comparison detects changed responses
+PASS unsupported directives are inventoried together
+PASS cache migration preserves effective cache and spool directories across config relocation
+PASS request buffering migration preserves the upload directory across config relocation
+PASS unresolved named Service ports block conversion
+PASS multi-document YAML converts with Service port resolution
+PASS unmapped authentication is never silently dropped
+PASS wildcard conversion cannot widen hostname access
+PASS default backend overlap cannot silently change fallback precedence
+{"passed": 12, "checks": ["process-model differences require an explicit choice", "candidate preserves the original default root across directories", "generated NGINX candidate loads", "request comparison detects changed responses", "unsupported directives are inventoried together", "cache migration preserves effective cache and spool directories across config relocation", "request buffering migration preserves the upload directory across config relocation", "unresolved named Service ports block conversion", "multi-document YAML converts with Service port resolution", "unmapped authentication is never silently dropped", "wildcard conversion cannot widen hostname access", "default backend overlap cannot silently change fallback precedence"]}

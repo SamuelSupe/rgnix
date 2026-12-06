@@ -27,11 +27,11 @@ HTTP/1.1 必须有且仅有一个合法、非空的 Host；缺失、重复或非
 | 指令 | 上下文、参数 | 默认值、继承与差异 |
 |---|---|---|
 | `proxy_pass URL` | L，1 个固定 http/https URL | 支持命名 upstream 与地址；URI 可选；拒绝变量、用户名密码、fragment 和 URL query；查询修改用 RGL `req.set_query` |
-| `proxy_set_header NAME VALUE` | H/S/L，2 参数 | 当前层出现任意一条则替换整组继承；空值删除。默认 Host 为上游 authority；Pingora 自动连接复用，与 NGINX 默认 `Connection: close` 不同 |
+| `proxy_set_header NAME VALUE` | H/S/L，2 参数 | 当前层出现任意一条则替换整组继承；空值删除。默认 Host 为上游 authority；Hyper 自动连接复用，与 NGINX 默认 `Connection: close` 不同 |
 | `proxy_connect_timeout TIME` | H/S/L，1 参数 | 60s，继承 |
 | `proxy_read_timeout TIME` | H/S/L，1 参数 | 60s，继承；上游读空闲期限 |
 | `proxy_send_timeout TIME` | H/S/L，1 参数 | 60s，继承；上游写空闲期限 |
-| `client_header_timeout TIME` | H/S，1 参数 | 60s，继承；路由前采用监听默认虚拟主机值。Hyper H1 总期限；H2 前言、分片 frame header 和 HEADERS/CONTINUATION 使用总期限，超时关闭连接；H3 按请求解析首部总期限。Pingora H1 使用读空闲期限 |
+| `client_header_timeout TIME` | H/S，1 参数 | 60s，继承；路由前采用监听默认虚拟主机值。Hyper H1 总期限；H2 前言、分片 frame header 和 HEADERS/CONTINUATION 使用总期限，超时关闭连接；H3 按请求解析首部总期限 |
 | `client_body_timeout TIME` | H/S/L，1 参数 | 60s，继承；下游请求体读空闲期限，独立于上游超时 |
 | `send_timeout TIME` | H/S/L，1 参数 | 60s，继承；下游响应写空闲期限 |
 | `rgnix_connect on/off` | H/S/L，1 参数 | 默认 off，继承；仅 Hyper，允许 CONNECT 到已选配置后端/端点，目标不匹配返回 403 |
@@ -59,9 +59,11 @@ URI 示例（location `/api/`，请求 `/api/a%20b?x=1`）：
 
 以 `/` 结尾的代理 location 对对应无尾斜杠路径返回 301，并使用该 location 的响应头及 keepalive 配置；精确 location 可覆盖该行为。相对 Location、重定向响应体、Server 头与 NGINX 不要求逐字节相同。差分验收比较状态、Location 的路径/query、正文及相关头。
 
-请求/响应流式转发，无磁盘缓冲或响应缓存。WebSocket 保留升级所需头；SSE 无整包聚合。客户端 TLS ALPN 支持 HTTP/2，上游可用 H1/H2/h2c，支持 gRPC 双向流和 trailers。可选 Hyper 构建支持 HTTP/3 下游及 H2 WebSocket/h2c Upgrade/受限 CONNECT；默认 Pingora 不支持这些扩展，见 [Hyper 范围](hyper-experimental.md)。默认加权轮询，也支持最少活动请求、哈希、黏性 Cookie、主动 HTTP 健康检查及被动故障隔离。失败请求最多尝试一个上游；已发送的部分流无法回滚。
+文件模式 Hyper 默认完整缓冲请求，支持有安全边界的上游切换，指令及限制见[请求策略](proxy-request.md)。资源生成路由保持原有流式默认值。Hyper 支持可配置的响应内存/磁盘缓冲与代理磁盘缓存，范围见[缓存与缓冲](proxy-cache.md)。WebSocket 保留升级所需头；SSE 无整包聚合。客户端 TLS ALPN 支持 HTTP/2，上游可用 H1/H2/h2c，支持 gRPC 双向流和 trailers。可选 Hyper 构建支持 HTTP/3 下游及 H2 WebSocket/h2c Upgrade/受限 CONNECT，见 [Hyper 范围](hyper-experimental.md)。默认加权轮询，也支持最少活动请求、哈希、黏性 Cookie、主动 HTTP 健康检查及被动故障隔离。重试仅限同一后端组的未尝试地址；关闭请求缓冲且已经消费正文、或最终响应已接受后不重试。
 
-HTTP/1.1 请求同时带 Transfer-Encoding 和 Content-Length 时，沿用 Pingora 的分帧校验和连接关闭决定：接受的 chunked 请求移除冲突 Content-Length，响应后关闭连接。正常 chunked 请求可继续复用；HTTP/1.0 未显式请求 keep-alive 时关闭连接。
+HTTP/1.1 请求同时带 Transfer-Encoding 和 Content-Length 时，执行明确的分帧校验和连接关闭规则：接受的 chunked 请求移除冲突 Content-Length，响应后关闭连接。正常 chunked 请求可继续复用；HTTP/1.0 未显式请求 keep-alive 时关闭连接。
+
+请求策略指令 `proxy_request_buffering`、`client_body_buffer_size`、`client_body_temp_path`、`proxy_next_upstream`、`proxy_next_upstream_tries`、`proxy_next_upstream_timeout` 均支持 H/S/L 和继承，由 Hyper 实现，详见[完整契约](proxy-request.md)。
 
 ## 静态文件、响应与日志
 
@@ -109,7 +111,7 @@ ETag 包含长度和高精度修改时间，与 NGINX ETag 的文字格式不同
 
 脚本选择 upstream 名时沿用该组在 `proxy_pass` 中使用的 HTTP/HTTPS 协议，HTTPS 仍验证证书及主机名；没有引用的组默认 HTTP。含插件的配置不能让同一组同时使用两种协议，需使用不同 upstream 名，详见 [RGL 后端选择规则](rgl.md)。
 
-变量仅可用于 `proxy_set_header`、`add_header`、`return`：
+变量可用于 `proxy_set_header`、`add_header`、`return` 以及已支持的缓存 key/条件指令：
 
 | 变量 | 值 |
 |---|---|
@@ -119,11 +121,12 @@ ETag 包含长度和高精度修改时间，与 NGINX ETag 的文字格式不同
 | `$uri` / `$args` | 规范化/插件修改后的路径、query |
 | `$request_method` / `$remote_addr` | 请求方法、按可信代理策略解析的客户端 IP；默认使用直接连接 IP |
 | `$realip_remote_addr` | 原始 socket 对端 IP |
+| `$upstream_cache_status` | Hyper 代理缓存的 MISS/HIT/BYPASS/EXPIRED/STALE；未启用时为空 |
 | `$proxy_host` | 代理请求头展开时的上游 authority |
 | `$proxy_add_x_forwarded_for` | 原始 X-Forwarded-For 加解析后的客户端 IP |
 | `$http_NAME` | 大小写不敏感请求头，`_` 转成 `-`；不存在为空字符串 |
 
-不支持 `${...}`、变量赋值或动态 proxy_pass。无 worker/master/daemon/pid 指令，工作线程通过 CLI 配置。无 `rewrite/map/if`、缓存、stream、mail 或第三方模块。
+不支持 `${...}`、变量赋值或动态 proxy_pass。无 worker/master/daemon/pid 指令，工作线程通过 CLI 配置。无 `rewrite/map/if`、stream、mail 或第三方模块。缓存与缓冲指令仅用于 Hyper，见[独立兼容说明](proxy-cache.md)。
 
 可信代理指令 `set_real_ip_from`、`real_ip_header`、`real_ip_recursive`、CIDR `allow/deny` 支持 H/S/L；JWT、外部认证、限流也在 H/S/L 覆盖继承。`least_conn`、`ip_hash`、`rgnix_balance`、`rgnix_max_inflight`、`rgnix_health_check` 在 upstream。各参数范围、默认值、组继承规则、NGINX 差异及 Ingress 对应注解详见[入口策略、认证、调度与诊断](product-features.md)。
 

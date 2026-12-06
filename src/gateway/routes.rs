@@ -1,3 +1,4 @@
+use crate::headers::HeaderExt;
 mod index;
 
 use super::spec::*;
@@ -132,7 +133,7 @@ impl Headers {
         }
         Ok(())
     }
-    pub fn request(&self, headers: &mut pingora::http::RequestHeader) -> pingora::Result<()> {
+    fn apply(&self, headers: &mut impl HeaderExt) -> crate::error::Result<()> {
         for name in &self.remove {
             headers.remove_header(name);
         }
@@ -144,17 +145,14 @@ impl Headers {
         }
         Ok(())
     }
-    pub fn response(&self, headers: &mut pingora::http::ResponseHeader) -> pingora::Result<()> {
-        for name in &self.remove {
-            headers.remove_header(name);
-        }
-        for h in &self.set {
-            headers.insert_header(h.name.clone(), h.value.clone())?;
-        }
-        for h in &self.add {
-            headers.append_header(h.name.clone(), h.value.clone())?;
-        }
-        Ok(())
+    pub fn request(&self, headers: &mut crate::headers::RequestHeader) -> crate::error::Result<()> {
+        self.apply(headers)
+    }
+    pub fn response(
+        &self,
+        headers: &mut crate::headers::ResponseHeader,
+    ) -> crate::error::Result<()> {
+        self.apply(headers)
     }
 }
 impl PathModifier {

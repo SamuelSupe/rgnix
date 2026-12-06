@@ -10,19 +10,19 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(super) struct Tunnel {
+pub(crate) struct Tunnel {
     pub downstream: Downstream,
     pub upstream: Peer,
 }
 
-pub(super) enum Downstream {
+pub(crate) enum Downstream {
     Hyper(hyper::upgrade::OnUpgrade),
     #[cfg(feature = "http3")]
     H3(H3Transport),
 }
 
 #[cfg(feature = "http3")]
-pub(super) struct H3Transport {
+pub(crate) struct H3Transport {
     pub ready: tokio::sync::oneshot::Receiver<tokio::io::DuplexStream>,
     pub delivered: tokio::sync::oneshot::Receiver<bool>,
     pub closed: Arc<std::sync::atomic::AtomicBool>,
@@ -39,7 +39,7 @@ pub(super) struct H3Accepted {
     pub write: std::time::Duration,
 }
 
-pub(super) fn downstream<B>(request: &mut http::Request<B>) -> pingora::Result<Downstream> {
+pub(super) fn downstream<B>(request: &mut http::Request<B>) -> crate::error::Result<Downstream> {
     #[cfg(feature = "http3")]
     if request.version() == http::Version::HTTP_3 {
         return request
@@ -52,7 +52,7 @@ pub(super) fn downstream<B>(request: &mut http::Request<B>) -> pingora::Result<D
     Ok(Downstream::Hyper(hyper::upgrade::on(request)))
 }
 
-pub(super) enum Peer {
+pub(crate) enum Peer {
     Upgrade(hyper::upgrade::OnUpgrade),
     Tcp(tokio::net::TcpStream),
 }
@@ -129,14 +129,14 @@ pub(super) async fn run(tunnel: Tunnel, mut guard: Box<RequestGuard>) {
     };
     if let Err(error) = &result {
         guard.error = Some(
-            pingora::Error::explain(
+            crate::error::Error::explain(
                 if error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
                 {
-                    pingora::ErrorType::ReadTimedout
+                    crate::error::ErrorType::ReadTimedout
                 } else {
-                    pingora::ErrorType::ConnectionClosed
+                    crate::error::ErrorType::ConnectionClosed
                 },
                 error.to_string(),
             )

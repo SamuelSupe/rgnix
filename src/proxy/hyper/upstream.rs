@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower_service::Service;
 
 #[derive(Clone)]
-pub(super) struct Connector {
+pub(crate) struct Connector {
     http: HttpConnector,
     read: Duration,
     write: Duration,
@@ -99,7 +99,7 @@ impl Service<Uri> for Connector {
     }
 }
 
-pub(super) struct UpstreamIo<T> {
+pub(crate) struct UpstreamIo<T> {
     stream: T,
     read: Deadline,
     write: Deadline,
@@ -110,7 +110,7 @@ pub(super) struct UpstreamIo<T> {
 }
 
 impl<T> UpstreamIo<T> {
-    pub(super) fn new(
+    pub(crate) fn new(
         stream: T,
         read_timeout: Duration,
         write_timeout: Duration,

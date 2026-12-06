@@ -2,7 +2,7 @@
 
 Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。使用 NGINX 风格配置和 RGL 编译式路由，在独立服务或 Kubernetes 中部署。
 
-**当前版本 v0.6.0 Preview** 默认使用 Hyper 和 OpenSSL，另有 Pingora 可供回退。路由和命名空间的请求速率按进程计数。[版本说明](releases/v0.6.0.md) · [English guide](en/index.md)
+**v0.6.0 Preview** 使用 Hyper 数据面，支持代理磁盘缓存、有界缓冲和 Kubernetes 控制器故障恢复。请求限流按进程生效。[版本说明](releases/v0.6.0.md) · [English guide](en/index.md)
 
 ## 开始使用
 

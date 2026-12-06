@@ -82,20 +82,7 @@ pub async fn simulate(
     let mut request = input.routing_request()?;
     let path = request.path.clone();
     let peer = input.client.parse()?;
-    let mut headers = http::HeaderMap::new();
-    for (name, value) in &input.headers {
-        headers.insert(
-            http::header::HeaderName::from_bytes(name.as_bytes())?,
-            http::header::HeaderValue::from_str(value)?,
-        );
-    }
-    if !headers.contains_key("host") && !input.host.is_empty() {
-        headers.insert("host", http::HeaderValue::from_str(&input.host)?);
-    }
-    request.headers = headers
-        .iter()
-        .map(|(k, v)| Ok((k.as_str().to_owned(), v.to_str()?.to_owned())))
-        .collect::<Result<_>>()?;
+    let headers = request.headers.http_headers();
     let Some(route) = snapshot.route_request(listener, &request) else {
         return Ok(json!({"status":404,"matched":false}));
     };

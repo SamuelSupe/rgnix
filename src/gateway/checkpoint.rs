@@ -3,27 +3,27 @@ use super::{
     references::find,
     spec::RouteSpec,
 };
-use crate::runtime::Shared;
+use crate::{
+    ingress::k8s::{
+        CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_DATA as DATA,
+        CHECKPOINT_TIMEOUT as TIMEOUT, delete_configmap_guarded, short_digest, upsert_configmap,
+    },
+    runtime::Shared,
+};
 use anyhow::{Result, ensure};
 use futures::{StreamExt, stream};
 use k8s_openapi::api::core::v1::ConfigMap;
-use kube::{
-    Api, Client, ResourceExt,
-    api::{DeleteParams, ListParams, PostParams},
-    core::DynamicObject,
-};
+use kube::{Api, Client, ResourceExt, api::ListParams, core::DynamicObject};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const LABEL: &str = "rgnix.io/gateway-checkpoint";
-const DATA: &str = "accepted.json";
-const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BYTES: usize = 900 * 1024;
 
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Accepted {
+pub(crate) struct Accepted {
     pub schema: u8,
     pub gateway_uid: String,
     pub namespace: String,
@@ -62,21 +62,17 @@ pub(super) fn notify(sender: &tokio::sync::watch::Sender<Desired>, desired: Desi
         true
     });
 }
-fn scope(options: &Options) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(format!("{}/{}", options.namespace, options.name))
-    )[..32]
-        .into()
+pub(crate) fn scope(options: &Options) -> String {
+    short_digest(&format!("{}/{}", options.namespace, options.name))
 }
-fn name(options: &Options, uid: &str) -> String {
+pub(crate) fn name(options: &Options, uid: &str) -> String {
     format!(
         "rgnix-gw-{:x}",
         Sha256::digest(format!("{}/{uid}", scope(options)))
     )[..55]
         .into()
 }
-pub(super) fn restore(
+pub(crate) fn restore(
     resources: &Resources,
     options: &Options,
     object: &DynamicObject,
@@ -179,21 +175,7 @@ async fn write(
     }
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     let key = name(options, &accepted.uid);
-    let replacing = previous.is_some();
-    let mut map = previous.unwrap_or_default();
-    map.metadata.name = Some(key.clone());
-    map.metadata.labels = Some(BTreeMap::from([(LABEL.into(), scope(options))]));
-    map.data = Some(BTreeMap::from([(DATA.into(), data)]));
-    let result = if replacing {
-        api.replace(&key, &PostParams::default(), &map).await
-    } else {
-        api.create(&PostParams::default(), &map).await
-    };
-    match result {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    upsert_configmap(&api, &key, None, LABEL, &scope(options), data, previous).await
 }
 async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()> {
     if let Some(accepted) = map
@@ -234,21 +216,8 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
         // An older watch snapshot must not delete another replica's accepted source.
         return Ok(());
     }
-    let params = DeleteParams {
-        preconditions: Some(kube::api::Preconditions {
-            resource_version: map.resource_version(),
-            uid: map.uid(),
-        }),
-        ..Default::default()
-    };
-    match Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace)
-        .delete(&map.name_any(), &params)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(e)) if e.code == 404 || e.code == 409 => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
+    delete_configmap_guarded(&api, &map.name_any(), &map).await
 }
 async fn persist(client: &Client, options: &Options, desired: &Desired) -> Result<()> {
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
@@ -272,7 +241,7 @@ async fn persist(client: &Client, options: &Options, desired: &Desired) -> Resul
         })
         .collect();
     let mut failed = 0;
-    let mut writes = stream::iter(writes).buffer_unordered(8);
+    let mut writes = stream::iter(writes).buffer_unordered(CONCURRENCY);
     while let Some(result) = writes.next().await {
         if !matches!(result, Ok(Ok(()))) {
             failed += 1;
@@ -282,7 +251,7 @@ async fn persist(client: &Client, options: &Options, desired: &Desired) -> Resul
     let mut deletes = stream::iter(stale.into_values().map(|map| async move {
         tokio::time::timeout(TIMEOUT, prune(client, options, map)).await
     }))
-    .buffer_unordered(8);
+    .buffer_unordered(CONCURRENCY);
     while let Some(result) = deletes.next().await {
         if !matches!(result, Ok(Ok(()))) {
             failed += 1;
@@ -297,7 +266,7 @@ pub(super) async fn run(
     options: Options,
     mut desired: tokio::sync::watch::Receiver<Desired>,
     shared: Arc<Shared>,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

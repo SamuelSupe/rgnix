@@ -1,6 +1,7 @@
 mod preflight;
 pub(crate) use preflight::{PreviewInput, managed, validate};
-mod checkpoint;
+pub(crate) mod checkpoint;
+pub(crate) mod k8s;
 pub(crate) mod policy;
 pub(crate) mod release;
 mod resources;
@@ -75,7 +76,7 @@ pub(super) struct Diagnostic {
 fn observe<K>(
     api: Api<K>,
     changed: watch::Sender<()>,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
     telemetry: Arc<crate::telemetry::Telemetry>,
 ) -> Store<K>
 where
@@ -128,7 +129,7 @@ fn observe_namespaced<K>(
     client: Client,
     namespaces: &[String],
     changed: watch::Sender<()>,
-    shutdown: pingora::server::ShutdownWatch,
+    shutdown: crate::runtime::ShutdownWatch,
     telemetry: Arc<crate::telemetry::Telemetry>,
 ) -> Vec<Store<K>>
 where
@@ -182,7 +183,7 @@ impl Stores {
 pub async fn run(
     shared: Arc<Shared>,
     options: Options,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
 ) -> Result<()> {
     let client = Client::try_default().await?;
     crate::fleet::start(
@@ -466,6 +467,16 @@ fn build(
             .ingresses
             .sort_by_key(|i| (i.creation_timestamp(), i.namespace(), i.name_any()));
         let mut groups: BTreeMap<(std::net::SocketAddr, String), Vec<Arc<Route>>> = BTreeMap::new();
+        let mut group_matchers: std::collections::HashMap<
+            (std::net::SocketAddr, String),
+            std::collections::HashSet<PathMatch>,
+        > = std::collections::HashMap::new();
+        let secrets_by_key: std::collections::HashMap<(Option<String>, String), &Arc<Secret>> =
+            resources
+                .secrets
+                .iter()
+                .map(|s| ((s.namespace(), s.name_any()), s))
+                .collect();
         let mut cert_names = BTreeSet::new();
         let mut uids = BTreeSet::new();
         let mut resolved = BTreeMap::new();
@@ -1063,8 +1074,9 @@ fn build(
                     allowed_backends: allowed.clone(),
                 });
                 for listener in &listeners {
-                    let routes = groups.entry((listener.address, host.clone())).or_default();
-                    if routes.iter().any(|r| r.matcher == matcher) {
+                    let key = (listener.address, host.clone());
+                    let seen = group_matchers.entry(key.clone()).or_default();
+                    if !seen.insert(matcher.clone()) {
                         diagnostics.push(Diagnostic {
                             ingress: ingress.clone(),
                             reason: "RouteConflict",
@@ -1078,7 +1090,7 @@ fn build(
                             },
                         });
                     } else {
-                        routes.push(route.clone());
+                        groups.entry(key).or_default().push(route.clone());
                     }
                 }
             }
@@ -1115,9 +1127,9 @@ fn build(
                     .secret_name
                     .as_ref()
                     .and_then(|secret_name| {
-                        resources.secrets.iter().find(|s| {
-                            s.namespace().as_deref() == Some(&ns) && s.name_any() == *secret_name
-                        })
+                        secrets_by_key
+                            .get(&(Some(ns.clone()), secret_name.clone()))
+                            .copied()
                     })
                     .and_then(|s| s.data.as_ref())
                     .and_then(|data| Some((&data.get("tls.crt")?.0, &data.get("tls.key")?.0)))
@@ -1183,7 +1195,7 @@ fn backend_alias(service: &IngressServiceBackend) -> String {
         .unwrap_or_default();
     format!("{}:{port}", service.name)
 }
-fn service_backend(
+pub(crate) fn service_backend(
     service: Option<&Service>,
     slices: &[&EndpointSlice],
     namespace: &str,

@@ -1,0 +1,70 @@
+PASS configuration check validates directives without creating cache storage
+PASS unsupported fallback engine rejects cache and buffer directives
+PASS cache hits do not count as upstream requests
+PASS complete response MISS then HIT without another origin request
+PASS HTTP/2 cache fill and hit preserve stream responses
+PASS HTTP/1 and HTTP/2 share complete cache representations
+PASS HTTP/3 cache fill and hit preserve QUIC stream responses
+PASS HTTP/3 GET bodies bypass cache and preserve the first inspected frame
+PASS TLS HTTP/1 cache hits use the streamed transport and preserve bytes
+PASS compressed cache fills preserve the uncompressed representation for later hits
+PASS compression remains active on cache hits
+PASS per-request compression edits do not mutate shared cached headers
+PASS large cache hit exposes only the stored body length
+PASS slow cache readers keep their file pinned through transport delivery
+PASS cancelled cache delivery releases its file for replacement
+PASS a changed Vary selector stops matching while its old file is pinned
+PASS the changed Vary representation publishes after the old delivery is cancelled
+PASS cached slow delivery starts with the complete cached representation
+PASS cached send timeout releases the reader without client cancellation
+PASS HTTP/1 GET bodies bypass cache without losing upload data
+PASS /empty complete representation is cached
+PASS proxy_buffering off streams without publishing new cache entries
+PASS proxy_cache_bypass skips lookup but still permits storage
+PASS HEAD reuses a GET representation without sending a body
+PASS query strings have independent cache keys
+PASS Vary keeps en representation isolated at attempt 1
+PASS Vary keeps fr representation isolated at attempt 2
+PASS Vary keeps en representation isolated at attempt 2
+PASS Vary keeps fr representation isolated at attempt 2
+PASS Vary variants each fetch once
+PASS a changed Vary field replaces an older generic representation
+PASS the new Vary schema isolates requests not matched by the new variant
+PASS removing Vary retires all prior language variants
+PASS /private response is never published to shared cache
+PASS /no-store response is never published to shared cache
+PASS /no-cache response is never published to shared cache
+PASS /set-cookie response is never published to shared cache
+PASS /vary-star response is never published to shared cache
+PASS /no-cache-header response is never published to shared cache
+PASS /accel-zero response is never published to shared cache
+PASS /empty-accel response is never published to shared cache
+PASS Authorization request bypasses shared representation
+PASS Cookie request bypasses shared representation
+PASS Range request bypasses shared representation
+PASS If-None-Match request bypasses shared representation
+PASS bypassed private requests do not replace public entry
+PASS proxy_no_cache request expression prevents publication
+PASS cache lock coalesces concurrent misses across workers
+PASS /lock-refresh coalesces expired refreshes without waiters pinning the old entry
+PASS /lock-refresh-stale coalesces expired refreshes without waiters pinning the old entry
+PASS lock timeout allows bounded waiting and publishes only the lock owner
+PASS origin freshness overrides proxy_cache_valid and expired content is replaced
+PASS configured upstream status failure serves a complete stale representation
+PASS stale HTTP success retains the upstream error outcome
+PASS transport failure can serve configured stale content
+PASS stale transport fallback retains passive failure accounting
+PASS truncated upstream responses never enter the cache
+PASS on buffering controls whether slow client holds upstream
+PASS on buffered transfer preserves every byte
+PASS off buffering controls whether slow client holds upstream
+PASS off buffered transfer preserves every byte
+PASS cap buffering controls whether slow client holds upstream
+PASS cap buffered transfer preserves every byte
+PASS override buffering controls whether slow client holds upstream
+PASS override buffered transfer preserves every byte
+PASS temporary response spools are released after delivery
+PASS complete disk cache survives a process restart
+PASS the latest Vary schema survives restart
+PASS unchanged cache zone survives configuration reload
+69 checks passed

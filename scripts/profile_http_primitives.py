@@ -23,7 +23,7 @@ def main():
     parser.add_argument("--profile", type=Path, required=True, help="profile_http.py result with retained fixture paths")
     parser.add_argument("--matrix", type=Path, required=True, help="benchmark JSON used by profile_http.py")
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--engines", nargs="+", default=["hyper", "prototype", "pingora"])
+    parser.add_argument("--engines", nargs="+", default=["hyper", "prototype"])
     parser.add_argument("--binary", type=Path, help="replace the product binary for a candidate run")
     args = parser.parse_args()
     if os.uname().machine != "aarch64":
@@ -59,7 +59,7 @@ def main():
         for engine, previous in selected.items():
             binary = profile["binaries"][engine]["path"]
             command = previous["server_command"][:]
-            if args.binary and engine in ["hyper", "pingora"]:
+            if args.binary and engine == "hyper":
                 replacement = str(args.binary.resolve())
                 command = [replacement if value == binary else value for value in command]
                 binary = replacement

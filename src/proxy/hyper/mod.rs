@@ -1,23 +1,28 @@
 pub(crate) mod admission;
-mod body;
-mod h2_headers;
-mod h2c;
+pub(crate) mod body;
+pub(crate) mod buffering;
+pub(crate) mod cache;
+pub(crate) mod h2_headers;
+pub(crate) mod h2c;
 #[cfg(feature = "http3")]
 pub(crate) mod h3;
 #[cfg(feature = "http3")]
-mod h3_tls;
-mod inline;
-mod io;
-mod plain;
-mod prepared;
-mod request;
-mod responses;
-mod tls;
-mod tunnel;
-mod upstream;
-mod websocket;
+pub(crate) mod h3_tls;
+pub(crate) mod inline;
+pub(crate) mod io;
+pub(crate) mod plain;
+pub(crate) mod prepared;
+pub(crate) mod request;
+pub(crate) mod responses;
+pub(crate) mod retry;
+pub(crate) mod tls;
+pub(crate) mod tunnel;
+pub(crate) mod upload;
+pub(crate) mod upstream;
+pub(crate) mod websocket;
 pub(crate) use prepared::Prepared;
 
+use crate::runtime::{BackgroundService, ShutdownWatch};
 use crate::{
     model::*,
     runtime::{Limits, Shared},
@@ -25,7 +30,6 @@ use crate::{
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use hyper_util::{client::legacy::Client, rt::TokioTimer};
-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -65,7 +69,7 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
             let s = &route.settings;
             ensure!(
                 !matches!(route.action, Action::Return { status, .. } if status < 200),
-                "experimental Hyper cannot use informational status as a final response: {}",
+                "Hyper cannot use informational status as a final response: {}",
                 route.id
             );
             ensure!(
@@ -77,7 +81,7 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
                     "trailer"
                 ]
                 .contains(&k.to_ascii_lowercase().as_str())),
-                "experimental Hyper cannot override request framing headers: {}",
+                "Hyper cannot override request framing headers: {}",
                 route.id
             );
             ensure!(
@@ -89,7 +93,7 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
                     "trailer"
                 ]
                 .contains(&h.name.to_ascii_lowercase().as_str())),
-                "experimental Hyper cannot override response framing headers: {}",
+                "Hyper cannot override response framing headers: {}",
                 route.id
             );
         }
@@ -98,6 +102,18 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
 }
 
 impl Listener {
+    #[cfg(test)]
+    pub(crate) fn for_test(shared: Arc<Shared>, config: crate::model::Listener) -> Arc<Self> {
+        Arc::new(Self {
+            worker: 0,
+            shared,
+            address: config.address,
+            socket: Arc::new(Mutex::new(None)),
+            drain_timeout: Duration::from_secs(5),
+            config,
+        })
+    }
+
     pub(crate) fn bind(
         shared: Arc<Shared>,
         config: &crate::model::Listener,

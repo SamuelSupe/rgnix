@@ -43,6 +43,15 @@ with tempfile.TemporaryDirectory() as temporary:
     source.write_text('http { server { listen 18080; mystery x; another y; } }')
     assert len([f for f in run("migrate", "nginx", "-c", source, success=False)["findings"] if f["severity"] == "blocker"]) == 2
     passed("unsupported directives are inventoried together")
+    source.write_text('http { proxy_cache_path cache keys_zone=pages:1m max_size=16m; proxy_temp_path spool; client_body_temp_path uploads; proxy_request_buffering on; server { listen 18080; proxy_cache pages; location / { proxy_pass http://127.0.0.1:9001; } } }')
+    cache_candidate = destination / "cache.conf"
+    assert run("migrate", "nginx", "-c", source, "-o", cache_candidate)["compatible"]
+    effective = run("dump", "-c", cache_candidate)["routes"][0]["routes"][0]["settings"]["proxy"]
+    assert effective["zone"]["path"] == str(directory / "cache") and effective["temp_path"] == str(directory / "spool")
+    passed("cache migration preserves effective cache and spool directories across config relocation")
+    upload = run("dump", "-c", cache_candidate)["routes"][0]["routes"][0]["settings"]["proxy_request"]
+    assert upload["temp_path"] == str(directory / "uploads") and upload["buffering"]
+    passed("request buffering migration preserves the upload directory across config relocation")
     ingress = {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "app", "namespace": "test"}, "spec": {"rules": [{"host": "app.example.test", "http": {"paths": [{"path": "/api", "pathType": "Prefix", "backend": {"service": {"name": "app", "port": {"name": "web"}}}}]}}]}}
     service = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "app", "namespace": "test"}, "spec": {"ports": [{"name": "web", "port": 8080}]}}
     manifest = directory / "input.yaml"; output = directory / "gateway.yaml"

@@ -1,5 +1,7 @@
 # Performance status and reproduction
 
+The [Hyper-only follow-up](validation-hyper-optimization-2026-10-26.md) removes repeated admission TLS-context construction and unnecessary compression work, with targeted regression coverage. Its 36,000-request TLS CPU comparison fails the predeclared A/A gate; it does not establish CPU, throughput or P99 gains.
+
 v0.5.0 includes the implementation from optimization rounds one through nine. Historical reports describe their test-time source and binary identities; statements such as "unpublished" refer to the report date, before this release. Those diagnostic binaries are not the final Rust 1.98 release archives. Publishing this preview does not certify stable capacity or erase failed calibration.
 
 ## Current evidence
@@ -43,7 +45,7 @@ A [later one-worker diagnostic](validation-pingora-audit-2026-09-28.md) retained
 
 The experimental branch also includes a [standalone Hyper transport feasibility study](validation-hyper-prototype-2026-09-28.md). It preserves streaming and connection reuse but omits product features. Its exploratory results and failed calibration are not a performance claim for rgnix. Pingora was the production engine at the time of that study.
 
-The next [product integration experiment](hyper-experimental.md) enables Hyper inside the real binary for a bounded plain HTTP/1 subset, preserving routing, budgets, telemetry and configuration snapshots. `benchmark_compare.py --plain-proxy` can compare the same binary with `--rgnix-transport pingora --candidate-transport hyper`; calibrate each mode against itself first. [Actual checks and calibration](validation-hyper-product-2026-09-28.md) remain separate from the minimal-proxy results.
+The historical [product integration experiment](validation-hyper-product-2026-09-28.md) compared the former Pingora and Hyper modes. Current development source contains only Hyper; compare two Hyper binaries with `benchmark_compare.py --plain-proxy`, calibrating each artifact against itself before interpreting A/B differences.
 
 A subsequent [CPU and copy profile](validation-hyper-profile-2026-09-28.md) found repeated moves of the integrated request context. Keeping that context in one heap allocation reduced captured libc copy bytes from about 64 KB to 26.5 KB per request, at the cost of one extra allocation. This is an operation-count result, not a throughput or NGINX-parity claim.
 

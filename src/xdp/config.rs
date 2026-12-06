@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -103,6 +102,10 @@ impl Config {
             "malformed/unsupported must be pass or drop"
         );
         ensure!(
+            !(matches!(value.fragments, Action::Drop) && !value.scope.ports.is_empty()),
+            "fragments: drop cannot be combined with scope.ports because fragments do not populate L4 ports; use IP/protocol scope instead"
+        );
+        ensure!(
             (1..=1_000_000_000).contains(&value.ceiling_pps)
                 && (1..=1_000_000_000).contains(&value.ceiling_burst),
             "invalid global ceiling"
@@ -182,16 +185,5 @@ pub fn id(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(Sha256::digest(bytes)[..8].try_into().unwrap())
 }
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .with_context(|| path.display().to_string())?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= limit,
-        "{} exceeds {} bytes",
-        path.display(),
-        limit
-    );
-    Ok(bytes)
+    crate::controls::read_bounded(path, limit)
 }

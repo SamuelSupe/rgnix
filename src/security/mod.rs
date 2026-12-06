@@ -103,44 +103,34 @@ impl External {
                 };
                 span.export(exporter, error, None);
             }
-            let response = match result {
-                Ok(Ok(response)) => response,
-                _ => {
-                    if let Some(lease) = &lease {
-                        self.pool.as_ref().unwrap().record_result(
-                            lease.address,
-                            true,
-                            1,
-                            Duration::from_secs(2),
-                        );
-                    }
-                    if attempt + 1 < attempts && tokio::time::Instant::now() < deadline {
-                        continue;
-                    }
-                    return Err(503);
-                }
+            let retryable = match &result {
+                Ok(Ok(response)) if response.status().is_server_error() => lease.is_some(),
+                Ok(Ok(_)) => false,
+                _ => true,
             };
-            if response.status() == http::StatusCode::UNAUTHORIZED {
-                return Err(401);
-            }
-            if response.status() == http::StatusCode::FORBIDDEN {
-                return Err(403);
-            }
-            if !response.status().is_success() {
-                if response.status().is_server_error()
-                    && let Some(lease) = &lease
-                {
+            if retryable {
+                if let Some(lease) = &lease {
                     self.pool.as_ref().unwrap().record_result(
                         lease.address,
                         true,
                         1,
                         Duration::from_secs(2),
                     );
-                    if attempt + 1 < attempts && tokio::time::Instant::now() < deadline {
-                        continue;
-                    }
+                }
+                if attempt + 1 < attempts && tokio::time::Instant::now() < deadline {
+                    continue;
                 }
                 return Err(503);
+            }
+            let response = match result {
+                Ok(Ok(response)) => response,
+                _ => return Err(503),
+            };
+            match response.status() {
+                http::StatusCode::UNAUTHORIZED => return Err(401),
+                http::StatusCode::FORBIDDEN => return Err(403),
+                s if !s.is_success() => return Err(503),
+                _ => {}
             }
             let mut headers = BTreeMap::new();
             for name in &self.response_headers {

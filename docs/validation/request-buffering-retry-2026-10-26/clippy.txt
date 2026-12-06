@@ -1,0 +1,120 @@
+    Blocking waiting for file lock on package cache
+warning: unused import: `Decode`
+  --> vendor/h3/src/stream.rs:17:18
+   |
+17 |         coding::{Decode as _, Encode},
+   |                  ^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `err`
+   --> vendor/h3/src/stream.rs:327:50
+    |
+327 |                 Err(StreamErrorIncoming::Unknown(err)) => {
+    |                                                  ^^^ help: if this is intentional, prefix it with an underscore: `_err`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `0` is never read
+   --> vendor/h3/src/stream.rs:386:11
+    |
+386 |     Reset(u64),
+    |     ----- ^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+386 -     Reset(u64),
+386 +     Reset(()),
+    |
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> vendor/h3/src/buf.rs:25:19
+   |
+25 |     pub fn cursor(&self) -> Cursor<T> {
+   |                   ^^^^^     ^^^^^^^^^ the same lifetime is hidden here
+   |                   |
+   |                   the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+   = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+   |
+25 |     pub fn cursor(&self) -> Cursor<'_, T> {
+   |                                    +++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+  --> vendor/h3/src/shared_state.rs:70:17
+   |
+70 |     fn settings(&self) -> Cow<Settings> {
+   |                 ^^^^^     ^^^^^^^^^^^^^ the same lifetime is hidden here
+   |                 |
+   |                 the lifetime is elided here
+   |
+   = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+   |
+70 |     fn settings(&self) -> Cow<'_, Settings> {
+   |                               +++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/h3/src/qpack/dynamic.rs:261:20
+    |
+261 |     pub fn decoder(&self, base: usize) -> DynamicTableDecoder {
+    |                    ^^^^^                  ^^^^^^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                    |
+    |                    the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+261 |     pub fn decoder(&self, base: usize) -> DynamicTableDecoder<'_> {
+    |                                                              ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/h3/src/qpack/dynamic.rs:265:20
+    |
+265 |     pub fn encoder(&mut self, stream_id: u64) -> DynamicTableEncoder {
+    |                    ^^^^^^^^^                     ^^^^^^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                    |
+    |                    the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+265 |     pub fn encoder(&mut self, stream_id: u64) -> DynamicTableEncoder<'_> {
+    |                                                                     ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/h3/src/qpack/prefix_string/decode.rs:315:21
+    |
+315 |     fn hpack_decode(&self) -> DecodeIter;
+    |                     ^^^^^     ^^^^^^^^^^ the same lifetime is hidden here
+    |                     |
+    |                     the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+315 |     fn hpack_decode(&self) -> DecodeIter<'_>;
+    |                                         ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/h3/src/qpack/prefix_string/decode.rs:319:21
+    |
+319 |     fn hpack_decode(&self) -> DecodeIter {
+    |                     ^^^^^     ^^^^^^^^^^ the same lifetime is hidden here
+    |                     |
+    |                     the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+319 |     fn hpack_decode(&self) -> DecodeIter<'_> {
+    |                                         ++++
+
+warning: `h3` (lib) generated 9 warnings (run `cargo clippy --fix --lib -p h3 -- -D warnings` to apply 7 suggestions)
+    Checking rgnix v0.5.0 (/Users/livesite/Documents/ChatGPT/rgnix)
+    Finished `dev` profile [unoptimized] target(s) in 21.11s

@@ -13,7 +13,6 @@ use bytes::Bytes;
 use http::header;
 use http_body_util::Full;
 use hyper::{Request, Response, body::Body};
-use pingora::proxy::ProxyHttp;
 use std::{
     convert::Infallible,
     net::SocketAddr,
@@ -21,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) async fn serve(
+pub(crate) async fn serve(
     listener: &Listener,
     request: Request<Payload>,
     peer: SocketAddr,
@@ -39,7 +38,7 @@ pub(super) async fn serve(
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
     }
-    if let Some(selected) = super::plain::select(listener, &request)
+    if let Some(selected) = super::plain::select(listener, &request, connection.tls)
         && let Ok(permit) = listener.shared.requests.clone().try_acquire_owned()
     {
         return Ok(super::plain::serve(listener, request, connection, selected, permit).await);
@@ -247,7 +246,7 @@ async fn forward(
     peer: SocketAddr,
     guard: &mut RequestGuard,
     connection: &Connection,
-) -> pingora::Result<Response<Payload>> {
+) -> crate::error::Result<Response<Payload>> {
     let ctx = &mut guard.ctx;
     ctx.request_permit = Some(
         listener
@@ -285,18 +284,7 @@ async fn forward(
     ctx.request.query = request.uri().query().unwrap_or("").into();
     let snapshot = ctx.snapshot.as_ref().unwrap();
     if snapshot.gateway.is_some() {
-        ctx.request.headers = request
-            .headers()
-            .keys()
-            .filter_map(|name| {
-                request.headers().get(name).map(|v| {
-                    (
-                        name.as_str().into(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-            })
-            .collect();
+        ctx.request.headers = script::RequestHeaders::from_gateway(request.headers());
     }
     ctx.server_name = snapshot
         .hostless_server_name(listener.address)
@@ -307,7 +295,10 @@ async fn forward(
         return Ok(reply(404, "not found\n".into(), None));
     };
     let mut redirect = false;
-    if !ctx.request.path.ends_with('/') && !matches!(route.matcher, PathMatch::Exact(_)) {
+    if snapshot.hyper.as_ref().is_some_and(|p| p.slash_redirects)
+        && !ctx.request.path.ends_with('/')
+        && !matches!(route.matcher, PathMatch::Exact(_))
+    {
         let slash = format!("{}/", ctx.request.path);
         if let Some(other) = snapshot.route(listener.address, &ctx.request.host, &slash)
             && matches!(&other.matcher, PathMatch::NginxPrefix(p) if p == &slash)
@@ -369,7 +360,7 @@ async fn route_request(
     guard: &mut RequestGuard,
     connection: &Connection,
     redirect: bool,
-) -> pingora::Result<Response<Payload>> {
+) -> crate::error::Result<Response<Payload>> {
     let ctx = &mut guard.ctx;
     let snapshot = ctx.snapshot.as_ref().unwrap().clone();
     let route = ctx.route.as_ref().unwrap().clone();
@@ -491,7 +482,7 @@ async fn route_request(
         .headers()
         .get(header::TE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
-    let trailer = request.headers().get(header::TRAILER).cloned();
+    let mut trailer = request.headers().get(header::TRAILER).cloned();
     let mut request = request.map(|body| {
         RequestBody::new(
             body,
@@ -519,24 +510,135 @@ async fn route_request(
             request.headers_mut().remove(header::EXPECT);
         }
     }
+    let sendfile = cfg!(target_os = "linux")
+        && guard.version == http::Version::HTTP_11
+        && !connection.tls
+        && settings.compression.gzip == 0
+        && settings.compression.brotli == 0;
     match guard.proxy.dispatch(ctx)? {
         Dispatch::Reply(status, body, location) => return Ok(reply(status, body, location)),
         Dispatch::Static(route) => {
-            let sendfile = cfg!(target_os = "linux")
-                && request.version() == http::Version::HTTP_11
-                && !connection.tls
-                && settings.compression.gzip == 0
-                && settings.compression.brotli == 0;
             return responses::file(ctx, route, sendfile).await;
         }
         Dispatch::Proxy => {}
     }
-    let backend = guard.proxy.select_endpoint(ctx)?;
-    let name = ctx.backend.as_ref().unwrap();
+    let name = ctx.backend.as_ref().unwrap().clone();
     let selected = prepared
         .targets
-        .get(name)
+        .get(&name)
         .ok_or_else(|| error(503, "backend unavailable"))?;
+    request.headers_mut().remove(header::EXPECT);
+    let buffered = settings.proxy_request.buffering
+        && !websocket
+        && !raw_connect
+        && !request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+    let body = std::mem::replace(request.body_mut(), RequestBody::empty());
+    let upload = super::upload::Replay::prepare(
+        body,
+        buffered,
+        &settings.proxy_request,
+        guard.counts.clone(),
+    )
+    .await?;
+    if let super::upload::Replay::Buffered(stored) = &upload {
+        if let Some(trailers) = &stored.trailers {
+            request.headers_mut().remove(header::CONTENT_LENGTH);
+            let names = trailers
+                .keys()
+                .map(|n| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !names.is_empty() {
+                trailer = Some(
+                    names
+                        .parse()
+                        .map_err(|_| error(400, "invalid request trailer names"))?,
+                );
+            }
+        } else if stored.length > 0
+            || request.headers().contains_key(header::CONTENT_LENGTH)
+            || request.headers().contains_key(header::TRANSFER_ENCODING)
+        {
+            request
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, stored.length.into());
+        }
+    }
+    *request.body_mut() = upload.body();
+    let empty_for_cache = if prepared.cache.is_some()
+        && !websocket
+        && !raw_connect
+        && ["GET", "HEAD"].contains(&ctx.request.method.as_str())
+    {
+        request.body_mut().empty_for_cache().await?
+    } else {
+        request.body().is_end_stream()
+    };
+    let cache_sendfile = sendfile;
+    let vary_headers = if prepared.cache.is_some()
+        && (!ctx.edits.headers.is_empty() || !prepared.request_headers.is_empty())
+    {
+        let mut effective = request.headers().clone();
+        for (name, value) in &prepared.request_headers {
+            if let Ok(value) = value.expand(ctx, &selected.backend.backend.host_header) {
+                if value.is_empty() {
+                    effective.remove(name);
+                } else {
+                    effective.insert(name.clone(), value);
+                }
+            }
+        }
+        for (name, value) in &ctx.edits.headers {
+            if let Ok(name) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+                match value {
+                    Some(v) => {
+                        if let Ok(val) = http::header::HeaderValue::from_str(v) {
+                            effective.insert(name, val);
+                        }
+                    }
+                    None => {
+                        effective.remove(name);
+                    }
+                }
+            }
+        }
+        std::borrow::Cow::Owned(effective)
+    } else {
+        std::borrow::Cow::Borrowed(request.headers())
+    };
+    let mut cache = match super::cache::begin(
+        prepared.cache.as_ref(),
+        &settings.proxy,
+        ctx,
+        &selected.backend.backend.host_header,
+        request.headers(),
+        &vary_headers,
+        empty_for_cache,
+        websocket || raw_connect,
+    )
+    .await
+    {
+        super::cache::Decision::Hit(hit) => {
+            return Ok(super::cache::response(hit, ctx, cache_sendfile).await);
+        }
+        super::cache::Decision::Forward(session) => session,
+    };
+    let backend = match guard.proxy.select_endpoint(ctx) {
+        Ok(backend) => backend,
+        Err(error) => {
+            if let Some(session) = cache.as_mut()
+                && let Some(response) = session.stale(&settings.proxy, 503, false, true).await
+            {
+                ctx.cache_status = Some("STALE");
+                ctx.cache_origin_failed = true;
+                return Ok(super::cache::response(response, ctx, cache_sendfile).await);
+            }
+            return Err(error);
+        }
+    };
     let address = ctx.upstream_address.unwrap();
     if raw_connect {
         let authority = request
@@ -587,9 +689,9 @@ async fn route_request(
     if route.script.is_some() || settings.gateway.is_some() || settings.security.external.is_some()
     {
         let (parts, body) = request.into_parts();
-        let mut header = pingora::http::RequestHeader::from(parts);
+        let mut header = parts;
         guard.proxy.upstream_headers(&mut header, ctx)?;
-        request = Request::from_parts(header.as_owned_parts(), body);
+        request = Request::from_parts(header, body);
     } else {
         if ctx.uri.is_some() {
             let path = planning::outbound_uri(
@@ -680,16 +782,16 @@ async fn route_request(
     {
         let empty = request.body().is_end_stream();
         let (parts, mut body) = request.into_parts();
-        let header = pingora::http::RequestHeader::from(parts);
+        let header = parts;
         guard
             .proxy
             .prepare_mirror_headers(&header, ctx, websocket, empty);
         body.set_mirror(ctx.mirror.take());
-        request = Request::from_parts(header.as_owned_parts(), body);
+        request = Request::from_parts(header, body);
     }
     #[cfg(feature = "http3")]
     let deadline = guard.response_deadline().map(super::h3::ResponseDeadline);
-    let ctx = &mut guard.ctx;
+    let informational_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(sender) = request
         .extensions_mut()
         .remove::<hyper::ext::SendInformational>()
@@ -698,7 +800,11 @@ async fn route_request(
             read: settings.client_body_timeout,
             write: settings.send_timeout,
         };
+        let sent = informational_sent.clone();
         hyper::ext::on_informational(&mut request, move |response| {
+            if response.status() != http::StatusCode::CONTINUE {
+                sent.store(true, Ordering::Relaxed);
+            }
             let mut interim = Response::new(());
             *interim.status_mut() = response.status();
             *interim.headers_mut() = response.headers().clone();
@@ -727,40 +833,50 @@ async fn route_request(
             write: settings.write_timeout,
         });
     }
-    // Auto WebSocket upgrades require an HTTP/1 pool, rather than sending
-    // HTTP/1 framing over a connection that might negotiate HTTP/2 via ALPN.
-    let client = if websocket {
-        selected.websocket_client(listener.worker)
-    } else {
-        selected.client(listener.worker)
+    let result = super::retry::send(
+        request,
+        &upload,
+        selected,
+        listener,
+        guard,
+        informational_sent,
+    )
+    .await;
+    let operation_expired = guard
+        .response_deadline()
+        .is_some_and(|at| Instant::now() >= at);
+    let ctx = &mut guard.ctx;
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            if operation_expired {
+                return Err(error);
+            }
+            let timeout = matches!(
+                error.etype(),
+                crate::error::ErrorType::HTTPStatus(504)
+                    | crate::error::ErrorType::Custom("UpstreamTimedout")
+                    | crate::error::ErrorType::ConnectTimedout
+                    | crate::error::ErrorType::ReadTimedout
+                    | crate::error::ErrorType::WriteTimedout
+            );
+            if let Some(session) = cache.as_mut()
+                && let Some(response) = session
+                    .stale(
+                        &settings.proxy,
+                        if timeout { 504 } else { 502 },
+                        timeout,
+                        true,
+                    )
+                    .await
+            {
+                ctx.cache_status = Some("STALE");
+                ctx.cache_error = Some(error);
+                return Ok(super::cache::response(response, ctx, cache_sendfile).await);
+            }
+            return Err(error);
+        }
     };
-    let future = client.request(request);
-    let result = match settings
-        .gateway
-        .as_ref()
-        .and_then(|p| p.timeouts.backend_request)
-    {
-        Some(timeout) => tokio::time::timeout(timeout, future)
-            .await
-            .map_err(|_| error(504, "backend request deadline exceeded"))?,
-        None => future.await,
-    };
-    let mut response =
-        result.map_err(
-            |failure| match guard.counts.request_error.load(Ordering::Relaxed) {
-                1 => error(413, "request body too large"),
-                2 => error(400, "incomplete request body").into_down(),
-                3 => error(408, "request body timed out").into_down(),
-                _ => upstream_error(
-                    &failure,
-                    if failure.is_connect() {
-                        FailurePhase::Connect
-                    } else {
-                        FailurePhase::Request
-                    },
-                ),
-            },
-        )?;
     if let Some(span) = ctx.trace.as_mut().and_then(|t| t.upstream.as_mut()) {
         span.status = Some(response.status().as_u16());
     }
@@ -769,8 +885,19 @@ async fn route_request(
         .telemetry
         .traffic
         .upstream_headers
-        .with_label_values(&[ctx.upstream_label.as_deref().unwrap()])
-        .observe(ctx.upstream_started.unwrap().elapsed().as_secs_f64());
+        .observe_with_label_values(
+            &[ctx.upstream_label.as_deref().unwrap()],
+            ctx.upstream_started.unwrap().elapsed().as_secs_f64(),
+        );
+    if let Some(session) = cache.as_mut()
+        && let Some(stale) = session
+            .stale(&settings.proxy, response.status().as_u16(), false, false)
+            .await
+    {
+        ctx.cache_status = Some("STALE");
+        ctx.cache_origin_failed = response.status().is_server_error();
+        return Ok(super::cache::response(stale, ctx, cache_sendfile).await);
+    }
     let upstream_websocket = match &handshake {
         Some(handshake) => handshake.accept(&mut response)?,
         None => false,
@@ -796,10 +923,46 @@ async fn route_request(
             response.headers_mut().append(header::TRAILER, trailer);
         }
     }
-    Ok(response.map(Payload::Incoming))
+    let response = response.map(Payload::Incoming);
+    if upstream_websocket {
+        return Ok(response);
+    }
+    let writer = match cache {
+        Some(session) => {
+            session
+                .writer(
+                    &settings.proxy,
+                    ctx,
+                    &backend.host_header,
+                    response.status().as_u16(),
+                    response.headers(),
+                )
+                .await
+        }
+        None => None,
+    };
+    if response.body().is_end_stream() {
+        if let Some(writer) = writer {
+            let _ = writer.finish().await;
+        }
+        return Ok(super::buffering::wrap(
+            response,
+            &settings.proxy,
+            settings.read_timeout,
+            guard.response_deadline(),
+            None,
+        ));
+    }
+    Ok(super::buffering::wrap(
+        response,
+        &settings.proxy,
+        settings.read_timeout,
+        guard.response_deadline(),
+        writer,
+    ))
 }
 
-pub(super) fn grpc_status(value: &http::HeaderValue) -> u16 {
+pub(crate) fn grpc_status(value: &http::HeaderValue) -> u16 {
     value
         .to_str()
         .ok()
@@ -808,70 +971,15 @@ pub(super) fn grpc_status(value: &http::HeaderValue) -> u16 {
         .unwrap_or(2)
 }
 
-pub(super) fn strip_hop_headers(headers: &mut http::HeaderMap) {
-    static HOP_HEADERS: [http::HeaderName; 9] = [
-        header::CONNECTION,
-        http::HeaderName::from_static("proxy-connection"),
-        http::HeaderName::from_static("keep-alive"),
-        header::PROXY_AUTHENTICATE,
-        header::PROXY_AUTHORIZATION,
-        header::TE,
-        header::TRAILER,
-        header::TRANSFER_ENCODING,
-        header::UPGRADE,
-    ];
-    let names: Vec<http::HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .filter(|v| {
-            !HOP_HEADERS
-                .iter()
-                .any(|name| v.eq_ignore_ascii_case(name.as_str()))
-        })
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    for name in names {
-        headers.remove(name);
-    }
-    if headers.len() > 16 {
-        for name in &HOP_HEADERS {
-            headers.remove(name);
-        }
-        return;
-    }
-    let mut present = 0u16;
-    for name in headers.keys() {
-        let index = match name.as_str() {
-            "connection" => 0,
-            "proxy-connection" => 1,
-            "keep-alive" => 2,
-            "proxy-authenticate" => 3,
-            "proxy-authorization" => 4,
-            "te" => 5,
-            "trailer" => 6,
-            "transfer-encoding" => 7,
-            "upgrade" => 8,
-            _ => continue,
-        };
-        present |= 1 << index;
-    }
-    while present != 0 {
-        let index = present.trailing_zeros() as usize;
-        present &= present - 1;
-        headers.remove(&HOP_HEADERS[index]);
-    }
-}
+pub(super) use crate::proxy::strip_hop_headers;
 
-pub(super) fn failure_response(failure: &pingora::Error) -> Response<Payload> {
+pub(crate) fn failure_response(failure: &crate::error::Error) -> Response<Payload> {
     let status = match failure.etype() {
-        pingora::ErrorType::HTTPStatus(status) => *status,
-        pingora::ErrorType::Custom("UpstreamTimedout")
-        | pingora::ErrorType::ConnectTimedout
-        | pingora::ErrorType::ReadTimedout
-        | pingora::ErrorType::WriteTimedout => 504,
+        crate::error::ErrorType::HTTPStatus(status) => *status,
+        crate::error::ErrorType::Custom("UpstreamTimedout")
+        | crate::error::ErrorType::ConnectTimedout
+        | crate::error::ErrorType::ReadTimedout
+        | crate::error::ErrorType::WriteTimedout => 504,
         _ => 502,
     };
     let mut response = reply(status, String::new(), None);
@@ -898,7 +1006,7 @@ pub(super) enum FailurePhase {
 pub(super) fn upstream_error(
     error: &(dyn std::error::Error + 'static),
     phase: FailurePhase,
-) -> Box<pingora::Error> {
+) -> Box<crate::error::Error> {
     let mut source = Some(error);
     let mut timeout = false;
     while let Some(error) = source {
@@ -908,12 +1016,12 @@ pub(super) fn upstream_error(
         source = error.source();
     }
     let kind = match (phase, timeout) {
-        (FailurePhase::Connect, true) => pingora::ErrorType::ConnectTimedout,
-        (FailurePhase::Connect, false) => pingora::ErrorType::ConnectError,
-        (FailurePhase::Response, true) => pingora::ErrorType::ReadTimedout,
+        (FailurePhase::Connect, true) => crate::error::ErrorType::ConnectTimedout,
+        (FailurePhase::Connect, false) => crate::error::ErrorType::ConnectError,
+        (FailurePhase::Response, true) => crate::error::ErrorType::ReadTimedout,
         // Hyper's request future covers both upload and response headers; do not mislabel writes as reads.
-        (FailurePhase::Request, true) => pingora::ErrorType::Custom("UpstreamTimedout"),
-        _ => pingora::ErrorType::ReadError,
+        (FailurePhase::Request, true) => crate::error::ErrorType::Custom("UpstreamTimedout"),
+        _ => crate::error::ErrorType::ReadError,
     };
-    pingora::Error::explain(kind, error.to_string()).into_up()
+    crate::error::Error::explain(kind, error.to_string()).into_up()
 }

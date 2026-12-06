@@ -1,10 +1,16 @@
 use super::*;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
+const HASH_CACHE_CAP: usize = 4096;
 
 #[derive(Debug)]
 pub(super) struct Selection {
     endpoints: Vec<(Endpoint, Arc<State>)>,
     cumulative_weights: Vec<u64>,
+    // Bounded exact-assignment cache per Selection generation; cleared automatically
+    // whenever `health_revision` or endpoint membership rebuilds `Selection`.
+    hash_cache: Mutex<HashMap<String, usize>>,
     revision: u64,
     expires: Option<Instant>,
 }
@@ -14,6 +20,7 @@ impl Selection {
         let mut result = Self {
             endpoints: Vec::with_capacity(endpoints.len()),
             cumulative_weights: Vec::with_capacity(endpoints.len()),
+            hash_cache: Mutex::new(HashMap::new()),
             revision,
             expires: None,
         };
@@ -30,6 +37,51 @@ impl Selection {
 }
 
 impl Backend {
+    pub fn replace_lease_excluding(
+        self: &Arc<Self>,
+        mut current: Lease,
+        key: &str,
+        excluded: &[SocketAddr],
+    ) -> std::result::Result<Lease, Lease> {
+        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoints = pool
+            .endpoints
+            .iter()
+            .filter(|(e, _)| !excluded.contains(&e.address))
+            .cloned()
+            .collect::<Vec<_>>();
+        let selection = Selection::new(
+            self,
+            &endpoints,
+            self.health_revision.load(Ordering::Acquire),
+        );
+        let Some(chosen) = self.choose(&selection, key) else {
+            return Err(current);
+        };
+        chosen.1.active.fetch_add(1, Ordering::Relaxed);
+        current.state.active.fetch_sub(1, Ordering::Relaxed);
+        current.address = chosen.0.address;
+        current.state = chosen.1.clone();
+        Ok(current)
+    }
+    pub fn select_excluding(self: &Arc<Self>, key: &str, excluded: &[SocketAddr]) -> Option<Lease> {
+        if excluded.is_empty() {
+            return self.select(key);
+        }
+        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoints = pool
+            .endpoints
+            .iter()
+            .filter(|(e, _)| !excluded.contains(&e.address))
+            .cloned()
+            .collect::<Vec<_>>();
+        let selection = Selection::new(
+            self,
+            &endpoints,
+            self.health_revision.load(Ordering::Acquire),
+        );
+        self.select_from(&selection, key)
+    }
     pub fn select(self: &Arc<Self>, key: &str) -> Option<Lease> {
         let fixed = self.fixed_endpoint.get_or_init(|| {
             // Numeric origins never change membership. Reuse the pool's health
@@ -89,16 +141,20 @@ impl Backend {
         }
     }
 
-    pub(super) fn select_from(self: &Arc<Self>, selection: &Selection, key: &str) -> Option<Lease> {
+    fn choose<'a>(
+        &self,
+        selection: &'a Selection,
+        key: &str,
+    ) -> Option<&'a (Endpoint, Arc<State>)> {
         let total = selection.cumulative_weights.last()?;
         let eligible = &selection.endpoints;
-        let chosen = match &self.options.balance {
+        match &self.options.balance {
             Balance::RoundRobin => {
                 let n = self.cursor.fetch_add(1, Ordering::Relaxed) % total;
                 let index = selection
                     .cumulative_weights
                     .partition_point(|end| *end <= n);
-                &eligible[index]
+                Some(&eligible[index])
             }
             Balance::LeastConnections => {
                 // Rotate ties to avoid concentrating fresh requests on one endpoint.
@@ -108,19 +164,45 @@ impl Backend {
                     .min_by(|(a, sa), (b, sb)| {
                         (sa.active.load(Ordering::Relaxed) as u64 * u64::from(b.weight))
                             .cmp(&(sb.active.load(Ordering::Relaxed) as u64 * u64::from(a.weight)))
-                    })?
+                    })
             }
             Balance::Hash(_) | Balance::Sticky(_) => {
+                if eligible.len() > 1
+                    && key.len() <= 256
+                    && let Some(&idx) = selection
+                        .hash_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(key)
+                {
+                    return Some(&eligible[idx]);
+                }
                 let mut prefix = Sha256::new();
                 prefix.update(key.as_bytes());
                 prefix.update([0]);
-                eligible
+                let chosen_idx = eligible
                     .iter()
-                    .map(|entry| (entry, hash_score(&prefix, entry)))
-                    .min_by(|(_, a), (_, b)| a.total_cmp(b))?
-                    .0
+                    .enumerate()
+                    .map(|(idx, entry)| (idx, hash_score(&prefix, entry)))
+                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(idx, _)| idx)?;
+                if eligible.len() > 1 && key.len() <= 256 {
+                    let mut cache = selection
+                        .hash_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= HASH_CACHE_CAP {
+                        cache.clear();
+                    }
+                    cache.insert(key.to_owned(), chosen_idx);
+                }
+                Some(&eligible[chosen_idx])
             }
-        };
+        }
+    }
+
+    pub(super) fn select_from(self: &Arc<Self>, selection: &Selection, key: &str) -> Option<Lease> {
+        let chosen = self.choose(selection, key)?;
         self.lease(chosen)
     }
 

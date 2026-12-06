@@ -17,6 +17,7 @@ use std::{
 };
 
 pub(crate) struct Prepared {
+    zones: HashMap<crate::cache::ZoneConfig, Arc<crate::cache::Zone>>,
     pub acceptors: HashMap<SocketAddr, openssl::ssl::SslAcceptor>,
     #[cfg(feature = "http3")]
     pub quic: HashMap<SocketAddr, quinn::ServerConfig>,
@@ -38,6 +39,7 @@ pub(crate) struct Prepared {
 }
 
 pub(super) struct PreparedRoute {
+    pub cache: Option<Arc<crate::cache::Zone>>,
     pub route: Arc<Route>,
     pub plain: Option<super::plain::Action>,
     pub targets: HashMap<String, PreparedTarget>,
@@ -153,7 +155,7 @@ impl Value {
         })
     }
 
-    pub fn expand(&self, ctx: &Context, host: &str) -> pingora::Result<HeaderValue> {
+    pub fn expand(&self, ctx: &Context, host: &str) -> crate::error::Result<HeaderValue> {
         match self {
             Self::Constant(value) => Ok(value.clone()),
             Self::Variable(value) => expand(value, ctx, false, host)
@@ -194,11 +196,24 @@ impl Prepared {
                 ))
             })
             .collect::<Result<_>>()?;
+        let mut zones = HashMap::new();
         let mut routes = Vec::new();
         let mut route_ids = HashMap::new();
         for host in &snapshot.hosts {
             for route in &host.routes {
                 let settings = &route.settings;
+                let cache = if let Some(config) = &settings.proxy.zone {
+                    if !zones.contains_key(config) {
+                        let zone = match previous.and_then(|p| p.zones.get(config)) {
+                            Some(zone) => zone.clone(),
+                            None => crate::cache::Zone::open(config)?,
+                        };
+                        zones.insert(config.clone(), zone);
+                    }
+                    zones.get(config).cloned()
+                } else {
+                    None
+                };
                 if route_ids.contains_key(&(host.listener, Arc::as_ptr(route) as usize)) {
                     continue;
                 }
@@ -216,14 +231,26 @@ impl Prepared {
                     names.extend(rollout.backends.values().cloned());
                 }
                 let mut targets = HashMap::new();
+                let mut route_transport_digest: Option<[u8; 32]> = None;
                 for name in names {
                     let Some(backend) = backends.get(name.as_str()) else {
                         continue;
                     };
-                    let transport = if settings.gateway.is_some() {
-                        &backend.backend.profile
+                    let (transport, transport_digest) = if settings.gateway.is_some() {
+                        let t = &backend.backend.profile;
+                        let d: [u8; 32] = Sha256::digest(serde_json::to_vec(t)?).into();
+                        (t, d)
                     } else {
-                        &settings.upstream
+                        let t = &settings.upstream;
+                        let d = match route_transport_digest {
+                            Some(d) => d,
+                            None => {
+                                let d: [u8; 32] = Sha256::digest(serde_json::to_vec(t)?).into();
+                                route_transport_digest = Some(d);
+                                d
+                            }
+                        };
+                        (t, d)
                     };
                     // A reused backend is the same validated configuration, including
                     // endpoint membership. Changed credentials or transport never share pools.
@@ -234,7 +261,7 @@ impl Prepared {
                         read: settings.read_timeout,
                         write: settings.write_timeout,
                         keepalive: settings.keepalive,
-                        transport: Sha256::digest(serde_json::to_vec(transport)?).into(),
+                        transport: transport_digest,
                         backend: Arc::as_ptr(&backend.backend) as usize,
                     };
                     let client = if let Some(client) = clients
@@ -358,6 +385,7 @@ impl Prepared {
                 )?;
                 route_ids.insert((host.listener, Arc::as_ptr(route) as usize), routes.len());
                 routes.push(PreparedRoute {
+                    cache,
                     route: route.clone(),
                     plain,
                     targets,
@@ -411,6 +439,7 @@ impl Prepared {
             }
         }
         Ok(Self {
+            zones,
             acceptors,
             #[cfg(feature = "http3")]
             quic,
@@ -468,7 +497,8 @@ fn tls_key(hosts: &[crate::model::TlsHost], listener: &crate::model::Listener) -
 
 fn original_headers(route: &Route, backend: Option<&PreparedBackend>) -> Option<Vec<HeaderName>> {
     let settings = &route.settings;
-    if route.script.is_some()
+    if settings.proxy.cache.is_some()
+        || route.script.is_some()
         || route.tenant.is_some()
         || route.rollout.is_some()
         || settings.gateway.is_some()

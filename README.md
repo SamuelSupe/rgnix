@@ -13,12 +13,12 @@
 
 <p align="center">
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a><br>
-  <a href="https://samuelsupe.github.io/rgnix/">Documentation</a> · <a href="#quick-start">Quick start</a> · <a href="#programmable-routing">Routing</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#logs-and-observability">Observability</a> · <a href="#validation">Validation</a>
+  <a href="docs/index.md">Documentation</a> · <a href="#quick-start">Quick start</a> · <a href="#programmable-routing">Routing</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#logs-and-observability">Observability</a> · <a href="#validation">Validation</a>
 </p>
 
-**rgnix** is a Rust HTTP server, reverse proxy, and Kubernetes Ingress/Gateway API controller in one binary. It uses Hyper and OpenSSL by default, with [Pingora](https://github.com/cloudflare/pingora) available for explicit rollback. **RGL**, a small Lua-style language, compiles to WebAssembly and then to native code through Wasmtime/Cranelift when configuration is loaded.
+**rgnix** is a Rust HTTP server, reverse proxy, and Kubernetes Ingress/Gateway API controller in one binary. It uses Hyper for HTTP/1.1 and HTTP/2, OpenSSL for TCP TLS, and supports HTTP/3 in QUIC-enabled builds. **RGL**, a small Lua-style language, compiles to WebAssembly and then to native code through Wasmtime/Cranelift when configuration is loaded.
 
-> **v0.6.0 Preview** defaults to Hyper, improves Ingress and Gateway recovery, and indexes certificate and backend lookups. Rate limits apply per process. [Download](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) · [Release notes](docs/releases/v0.6.0.md) · [Changelog](CHANGELOG.md)
+> **v0.6.0 Preview** moves to a single Hyper data plane, adds disk-backed proxy caching and bounded request and response buffering, and improves Ingress and Gateway recovery. [Download](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) · [Release notes and upgrade steps](docs/releases/v0.6.0.md) · [Changelog](CHANGELOG.md)
 
 ## What you get
 
@@ -30,7 +30,8 @@
 
 | Area | Capabilities |
 | :--- | :--- |
-| **HTTP & proxy** | HTTP/1.1, HTTPS, client/upstream HTTP/2, h2c, gRPC duplex streams and trailers, WebSocket, SSE, streaming bodies |
+| **HTTP & proxy** | HTTP/1.1, HTTPS, HTTP/2, h2c, optional HTTP/3, gRPC duplex streams and trailers, WebSocket, SSE, streaming bodies |
+| **Cache & buffering** | [Disk-backed response cache](docs/proxy-cache.md) with Vary, expiry and stale fallback, bounded memory and temporary files, [buffered uploads and bounded retries](docs/proxy-request.md) in standalone file mode |
 | **Configuration** | A documented NGINX subset, strict diagnostics, header inheritance, URI replacement, atomic reloads |
 | **Compiled routing** | Typed RGL, request/response hooks, JSON/query/cookie/claim helpers, bounded full-body or prefix inspection |
 | **Traffic & security** | Trusted real IP and PROXY v1/v2, CIDR ACLs, JWT/JWKS, external auth, client/upstream mTLS, rate and concurrency limits |
@@ -85,9 +86,7 @@ cargo build --release --locked
 
 Linux GNU builds can opt into jemalloc with `cargo build --release --locked --features jemalloc`.
 This links the Rust allocator into the binary; no `LD_PRELOAD` or runtime allocator package is needed.
-Plain Cargo builds include both engines and use the system allocator. Hyper is the default. Select `--engine pingora` to switch engines, and use `check` to validate the selected engine. The v0.6.0 native packages and Docker image enable `http3,jemalloc`. See [production acceptance](docs/production-readiness.md) for 24-hour stability and capacity qualification.
-
-The Hyper-default build passed native Bookworm artifact and image checks on both architectures. The historical 24-hour mixed load failed on shared rate limiting; the [validation record](docs/validation-hyper-default-2026-10-01.md) retains that failure. Redis coordination has since been removed; the current version still requires a new soak run.
+Plain Cargo builds include Hyper and use the system allocator. The v0.6.0 Linux archives and container image enable `http3,jemalloc`. Set `CARGO_FEATURES` to change the feature set when building the image from source. The [production acceptance guide](docs/production-readiness.md) covers 24-hour stability and capacity qualification.
 
 [Image signatures, checksums and attestations](docs/releases.md) · [Deployment instructions](docs/deployment.md).
 
@@ -136,7 +135,7 @@ Each request has its own Wasm instance, with defaults of **100,000 fuel per hook
 | `rgnix_request_body full 64k;` | `req.json_string("/tenant") == "vip"` | Buffer within the configured limit, then forward the complete body |
 | `rgnix_request_body prefix 4k;` | `req.body_contains("route=vip;")` | Inspect only the first 4096 bytes, then forward those bytes and the remaining stream |
 
-Truncation affects only the plugin's decision input. **The original request body is forwarded in full, once.** Inspection is opt-in, bounded by size/time/concurrency limits, and available in both standalone and Ingress modes. [Body API](docs/request-body.md) · [Runnable example](examples/body-routing.conf).
+Truncation affects only the plugin's decision input. **Inspection preserves the complete original body; network retries follow the upstream request policy.** Inspection is opt-in, bounded by size/time/concurrency limits, and available in both standalone and Ingress modes. [Body API](docs/request-body.md) · [Runnable example](examples/body-routing.conf).
 
 ## Kubernetes Ingress
 
@@ -253,7 +252,7 @@ flowchart LR
     Request[HTTP request] --> Router[Host and path matching]
     Snapshot --> Router
     Router --> Policy[Auth, budgets and request hook]
-    Policy --> Proxy[Hyper proxy / Pingora rollback]
+    Policy --> Proxy[Hyper proxy]
     Policy --> Local[Static file or direct response]
     Proxy --> Response[Response hook and telemetry]
     Local --> Response
@@ -269,13 +268,13 @@ The v0.5.0 candidate passed **22 Rust tests and 340 native behavior checks on ea
 
 The pre-release round-nine source passed **640 distinct checks** across application/RGL, Pingora proxy/HTTP/1/timer and native HTTP/product suites. This is a source-validation record, not a claim that all 640 checks run in the release workflow. [Exact scope and artifact identities](docs/validation-performance-round9-2026-09-27.md).
 
-### Performance: measured gap, remaining work
+### Performance
 
-The [performance guide](docs/performance.md) separates implemented changes, historical benchmark artifacts and pending Pingora experiments. In the round-nine, two-worker / 64-connection HTTP/1 comparison, ordinary 1 KiB proxy medians were **103,596 req/s for rgnix vs 194,876 for NGINX 1.30.5**. The same-binary A/A control failed at 64 connections (**12.23%** paired difference), and a separate 256-connection window had **40.911 ms P99**. These observations establish neither stable capacity nor a small percentage improvement.
+A two-worker OrbStack benchmark of the local Hyper snapshot `731637e` completed 64 windows and 64.7 million requests with zero wrk errors. Nginx 1.28.0 had higher median throughput in six of eight profiles. rgnix led the two 16 KiB streaming proxy profiles. Throughput and P99 did not meet the repeatability thresholds in any profile. [Benchmark scope and measured results](docs/validation-release-0.6.0.md#nginx-benchmark)
+
+The [performance guide](docs/performance.md) separates implemented changes, historical benchmark artifacts and prior Pingora experiments. In the round-nine, two-worker / 64-connection HTTP/1 comparison, ordinary 1 KiB proxy medians were **103,596 req/s for rgnix vs 194,876 for NGINX 1.30.5**. The same-binary A/A control failed at 64 connections (**12.23%** paired difference), and a separate 256-connection window had **40.911 ms P99**. These observations establish neither stable capacity nor a small percentage improvement.
 
 A later [one-worker diagnosis](docs/validation-pingora-audit-2026-09-28.md) found that the minimal proxy using our **modified vendor dependencies** also remained behind NGINX. It is not an unmodified upstream Pingora benchmark. The newly identified header-array, body-ownership and vectored-write ideas are **not implemented in v0.5.0**.
-
-The [Hyper transport](docs/hyper-experimental.md) adds a process-wide connection cap and an idle pool budget shared across clients and snapshot generations. Pingora remains available through `--engine pingora`. The [kernel validation record](docs/validation-hyper-kernel-2026-09-28.md) covers the earlier integration.
 
 An earlier [NGINX-aligned optimization](docs/validation-nginx-aligned-2026-09-28.md) reduces measured allocation calls from about **42.3 to 30.5 per 1 KiB proxy request**, through selective context capture and direct delivery of already-buffered small responses. This is an operation-count result; throughput and NGINX parity remain unqualified.
 
@@ -287,7 +286,7 @@ The [original NGINX/OpenResty comparison](docs/validation-nginx-openresty-2026-0
 
 ## Scope and documentation
 
-rgnix implements an explicit NGINX subset. It does not implement full Lua/NGINX compatibility, regex/nested locations, `rewrite/map/if`, response caching, ingress-nginx annotations or automatic business-request retries. Gateway API has a separately documented [support boundary](docs/gateway-api.md). Unsupported configuration fails with diagnostics.
+rgnix implements an explicit NGINX subset. It does not implement full Lua/NGINX compatibility, regex/nested locations, `rewrite/map/if`, ingress-nginx annotations or unrestricted business-request replay. Gateway API has a separately documented [support boundary](docs/gateway-api.md). Unsupported configuration fails with diagnostics.
 
 | Guide | Contents |
 | :--- | :--- |
@@ -306,8 +305,6 @@ Most detailed references and validation reports are currently in Chinese. [简�
 
 ## License
 
-[Apache License 2.0](LICENSE). The bounded Pingora modifications and upstream provenance are documented in [vendor/README.md](vendor/README.md).
+[Apache License 2.0](LICENSE). Vendored Hyper and HTTP/3 modifications and upstream provenance are documented in [vendor/README.md](vendor/README.md).
 
-The current Hyper hardening adds per-source/listener connection and pending-handshake limits, accept recovery after resource exhaustion, and native-reactor health probes. Route-only publication retains compatible upstream pools and TLS sessions; credential and policy changes isolate them. Build/release gates select both runtimes from the same feature-enabled artifact. See [the implementation and executed scope](docs/validation-hyper-primary-2026-10-01.md); remote release gates remain unexecuted.
-
-The default Hyper engine adds configured CONNECT, HTTP/2 WebSocket conversion, bounded h2c Upgrade, Linux sendfile, generation-scoped TLS resumption, configurable downstream timeouts, and an independent process host. Optional `http3` builds add QUIC listeners with CONNECT, WebSocket forwarding to H1/H2 upstreams, interim responses and generation-scoped session resumption, including mTLS. Incomplete H2 header blocks have a total deadline even alongside active streams. See [support limits](docs/hyper-experimental.md), [deployment validation](docs/validation-hyper-gaps-2026-10-01.md) and [protocol validation](docs/validation-hyper-protocols-2026-10-01.md). Hyper is the development default; full Gateway conformance, 24-hour stability and production performance parity remain unqualified.
+The [Hyper data plane](docs/hyper-experimental.md) supports configured CONNECT, HTTP/2 WebSocket conversion, bounded h2c Upgrade, Linux sendfile, connection and handshake budgets, and configuration-scoped TLS sessions. See [protocol validation](docs/validation-hyper-protocols-2026-10-01.md) for the earlier socket coverage.

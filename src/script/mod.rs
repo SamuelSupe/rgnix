@@ -2,7 +2,7 @@ mod headers;
 pub use headers::RequestHeaders;
 mod budget;
 mod codegen;
-mod json;
+pub(crate) mod json;
 mod queue;
 pub(crate) mod syntax;
 use anyhow::{Context, Result, bail, ensure};
@@ -562,9 +562,9 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
         .to_owned();
         return caller.data_mut().put(text);
     }
-    if matches!(name, "str.hash" | "req.arg" | "req.cookie") {
+    if matches!(name, "str.hash" | "str.contains" | "req.arg" | "req.cookie") {
         let bytes = match name {
-            "str.hash" => caller.data().string(args[0])?.len(),
+            "str.hash" | "str.contains" => caller.data().string(args[0])?.len(),
             "req.arg" => caller
                 .data()
                 .outcome
@@ -686,25 +686,16 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.into_owned())
             } else {
-                let cookie = host
-                    .outcome
-                    .edits
-                    .headers
-                    .get("cookie")
-                    .and_then(|v| v.as_deref())
-                    .or_else(|| {
-                        if host.outcome.edits.headers.contains_key("cookie") {
-                            None
-                        } else {
-                            host.request.headers.get("cookie")
-                        }
-                    });
-                cookie.and_then(|v| {
-                    v.split(';')
-                        .filter_map(|part| part.trim().split_once('='))
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| v.to_owned())
-                })
+                if let Some(edited) = host.outcome.edits.headers.get("cookie") {
+                    edited.as_deref().and_then(|v| {
+                        v.split(';')
+                            .filter_map(|part| part.trim().split_once('='))
+                            .find(|(k, _)| *k == key)
+                            .map(|(_, v)| v.to_owned())
+                    })
+                } else {
+                    host.request.headers.cookie(key).map(str::to_owned)
+                }
             };
             value.map_or(Ok(0), |v| host.put(v))
         }

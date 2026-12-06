@@ -1,0 +1,21 @@
+{
+  "binary": "/home/livesite/rgnix-hyper-opt-20261026/bin/baseline",
+  "binary_sha256": "553ca5ab2385b954cf79eb621aa8d04334b4a35fc23d0510a2e9e1090d27318b",
+  "requests": 4000,
+  "errors": 0,
+  "tls": "TLS1.2 full handshake; fixed RSA key; no resumption",
+  "certificate_sha256": "f15ef71ad163a97268a79d5bba7865fd5d0cf61c6aebf1f8040ff351345dcaeb",
+  "server_cpus": [
+    0,
+    1
+  ],
+  "client_cpus": [
+    2,
+    3
+  ],
+  "wall_seconds": 3.859610428000451,
+  "server_cpu_seconds": 2.46,
+  "server_cpu_us_per_request": 615.0,
+  "latency_p50_ms": 0.8296079977299087,
+  "latency_p99_ms": 3.6588079965440556
+}

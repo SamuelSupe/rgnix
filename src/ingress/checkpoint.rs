@@ -1,25 +1,25 @@
-use super::{Options, Resources};
+use super::{
+    Options, Resources,
+    k8s::{
+        CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_DATA as DATA,
+        CHECKPOINT_TIMEOUT as TIMEOUT, delete_configmap_guarded, short_digest as digest,
+        upsert_configmap,
+    },
+};
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
 use k8s_openapi::api::{
     core::v1::ConfigMap,
     networking::v1::{Ingress, IngressSpec},
 };
-use kube::{
-    Api, Client, ResourceExt,
-    api::{DeleteParams, ListParams, PostParams},
-};
+use kube::{Api, Client, ResourceExt, api::ListParams};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 const LABEL: &str = "rgnix.io/checkpoint-class";
-const DATA: &str = "accepted.json";
-const TIMEOUT: Duration = Duration::from_secs(5);
-const CONCURRENCY: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub(super) struct Accepted {
+pub(crate) struct Accepted {
     pub schema: u8,
     pub class: String,
     pub uid: String,
@@ -35,24 +35,22 @@ pub(super) struct Accepted {
     pub policy: BTreeMap<String, String>,
 }
 
-fn digest(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))[..32].into()
-}
-pub(super) fn name(class: &str, uid: &str) -> String {
+pub(crate) fn name(class: &str, uid: &str) -> String {
     format!("rgnix-state-{}", digest(&format!("{class}/{uid}")))
 }
 
-pub(super) fn restore(
+pub(crate) fn restore(
     resources: &Resources,
     options: &Options,
     uid: &str,
     plugin_uid: &str,
 ) -> Option<Accepted> {
     let expected = name(&options.class, uid);
+    let class_digest = digest(&options.class);
     let map = resources.maps.iter().find(|map| {
         map.namespace().as_deref() == Some(&options.publish_namespace)
             && map.name_any() == expected
-            && map.labels().get(LABEL) == Some(&digest(&options.class))
+            && map.labels().get(LABEL) == Some(&class_digest)
     })?;
     let data = map.data.as_ref()?.get(DATA)?;
     if data.len() > 900 * 1024 {
@@ -197,67 +195,45 @@ async fn persist_one(
         }
     }
     let key = name(&options.class, &accepted.uid);
-    let replacing = previous.is_some();
-    let mut map = previous.unwrap_or_default();
-    map.metadata.name = Some(key.clone());
-    map.metadata.namespace = Some(options.publish_namespace.clone());
-    map.metadata.labels = Some(BTreeMap::from([(LABEL.into(), label.into())]));
-    map.data = Some(BTreeMap::from([(DATA.into(), data)]));
-    let result = if replacing {
-        api.replace(&key, &PostParams::default(), &map).await
-    } else {
-        api.create(&PostParams::default(), &map).await
-    };
-    match result {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    upsert_configmap(
+        api,
+        &key,
+        Some(&options.publish_namespace),
+        LABEL,
+        label,
+        data,
+        previous,
+    )
+    .await
 }
 
 async fn prune_one(client: &Client, api: &Api<ConfigMap>, key: &str, map: ConfigMap) -> Result<()> {
     if let Some(data) = map.data.as_ref().and_then(|d| d.get(DATA))
         && let Ok(accepted) = serde_json::from_str::<Accepted>(data)
-        && accepted.plugin_uid == "builtin"
         && let Some(ingress) = Api::<Ingress>::namespaced(client.clone(), &accepted.namespace)
             .get_opt(&accepted.name)
             .await?
         && ingress.uid().as_deref() == Some(&accepted.uid)
-        && !super::policy::annotations(ingress.annotations()).is_empty()
     {
-        return Ok(());
+        if accepted.plugin_uid == "builtin"
+            && !super::policy::annotations(ingress.annotations()).is_empty()
+        {
+            return Ok(());
+        }
+        if let Some(reference) = ingress.annotations().get("rgnix.io/script")
+            && let Some((map_name, map_key)) = reference.split_once('/')
+            && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
+                .get_opt(map_name)
+                .await?
+            && source.uid().as_deref() == Some(&accepted.plugin_uid)
+            && source
+                .data
+                .as_ref()
+                .is_some_and(|d| d.contains_key(map_key))
+        {
+            // This replica may not have observed the latest Ingress yet.
+            return Ok(());
+        }
     }
-    if let Some(data) = map.data.as_ref().and_then(|d| d.get(DATA))
-        && let Ok(accepted) = serde_json::from_str::<Accepted>(data)
-        && let Some(ingress) = Api::<Ingress>::namespaced(client.clone(), &accepted.namespace)
-            .get_opt(&accepted.name)
-            .await?
-        && ingress.uid().as_deref() == Some(&accepted.uid)
-        && let Some(reference) = ingress.annotations().get("rgnix.io/script")
-        && let Some((map_name, map_key)) = reference.split_once('/')
-        && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
-            .get_opt(map_name)
-            .await?
-        && source.uid().as_deref() == Some(&accepted.plugin_uid)
-        && source
-            .data
-            .as_ref()
-            .is_some_and(|d| d.contains_key(map_key))
-    {
-        // This replica may not have observed the latest Ingress yet.
-        return Ok(());
-    }
-    // Only delete this controller's checkpoints, guarded against concurrent replacement.
-    let params = DeleteParams {
-        preconditions: Some(kube::api::Preconditions {
-            resource_version: map.resource_version(),
-            uid: map.uid(),
-        }),
-        ..Default::default()
-    };
-    match api.delete(key, &params).await {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(e)) if e.code == 404 || e.code == 409 => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    delete_configmap_guarded(api, key, &map).await
 }

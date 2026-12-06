@@ -22,8 +22,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--context", default="orbstack")
 parser.add_argument("--namespace", required=True)
 parser.add_argument("--image", required=True)
-parser.add_argument("--engine", choices=["hyper", "pingora"])
-parser.add_argument("--experimental-hyper", action="store_true", default=None)
+parser.add_argument("--engine", choices=["hyper"])
 parser.add_argument("--output", required=True)
 parser.add_argument("--soak-seconds", type=int, default=0)
 parser.add_argument("--soak-event-seconds", type=int, default=600)
@@ -250,7 +249,7 @@ with tempfile.TemporaryDirectory() as directory:
     values["reportReplicas"] = True
     values["shutdown"] = {"enabled": True}
     values["requireMultipleNodes"] = args.require_multiple_nodes
-    values["experimentalHyper"] = {"enabled": args.experimental_hyper, "maxConnections": 16384}
+    values["experimentalHyper"] = {"maxConnections": 16384}
     if args.engine:
         values["engine"] = args.engine
     values["upstreamMaxFails"] = 0

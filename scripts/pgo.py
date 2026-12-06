@@ -33,7 +33,7 @@ def main():
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--target-dir", type=Path,
                         default=Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")))
-    parser.add_argument("--features", default="hyper-experimental,jemalloc")
+    parser.add_argument("--features", default="jemalloc")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--llvm-profdata", help="must match rustc's LLVM major version")
     args = parser.parse_args()

@@ -183,6 +183,7 @@ location / {{ proxy_pass http://app; }}
 location /idle-reuse {{ proxy_read_timeout 100ms; proxy_pass http://app; }}
 location /inline-stale {{ proxy_read_timeout 100ms; proxy_pass http://app; }}
 location /inline-partial {{ proxy_read_timeout 100ms; proxy_pass http://app; }}
+location /inline-early {{ proxy_request_buffering off; proxy_pass http://app; }}
 location /inline-secure {{ proxy_pass https://secure; proxy_ssl_name origin.test; proxy_ssl_trusted_certificate {directory}/cert.pem; }}
 location /inline-wrong-name {{ proxy_pass https://secure; proxy_ssl_name wrong.test; proxy_ssl_trusted_certificate {directory}/cert.pem; }}
 }} }}''')
@@ -249,7 +250,7 @@ def exercise_native_limits(binary, directory):
     config = directory / "admission.conf"
     config.write_text(f"http {{ access_log off; client_header_timeout 30s; server {{ listen 127.0.0.1:{port}; return 200 first; }} server {{ listen 127.0.0.1:{second}; return 200 second; }} }}")
     log = (directory / "admission.log").open("w")
-    command = [binary, "serve", "-c", str(config), "--admin", f"127.0.0.1:{admin}", "--experimental-hyper", "--threads", "1", "--hyper-max-connections", "8", "--hyper-max-connections-per-ip", "3", "--hyper-max-connections-per-listener", "4", "--hyper-max-handshakes", "4", "--hyper-max-handshakes-per-ip", "2", "--hyper-worker-stall-timeout-seconds", "1", "--shutdown-grace-seconds", "0", "--shutdown-timeout-seconds", "1"]
+    command = [binary, "serve", "-c", str(config), "--admin", f"127.0.0.1:{admin}", "--engine", "hyper", "--threads", "1", "--hyper-max-connections", "8", "--hyper-max-connections-per-ip", "3", "--hyper-max-connections-per-listener", "4", "--hyper-max-handshakes", "4", "--hyper-max-handshakes-per-ip", "2", "--hyper-worker-stall-timeout-seconds", "1", "--shutdown-grace-seconds", "0", "--shutdown-timeout-seconds", "1"]
     process = subprocess.Popen(command, stdout=log, stderr=log)
     held = []
     metrics = lambda: request(admin, "/metrics")[2].decode()
@@ -345,12 +346,10 @@ def exercise_native_limits(binary, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--pingora", action="store_true")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--ephemeral-listener", action="store_true")
     args = parser.parse_args()
     binary = str(args.binary.resolve())
-    hyper = not args.pingora
     origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
     threading.Thread(target=origin.serve_forever, daemon=True).start()
     h2origin = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H2Origin)
@@ -359,6 +358,7 @@ def main():
     collector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Collector)
     collector.records = []
     threading.Thread(target=collector.serve_forever, daemon=True).start()
+    streaming_option = "proxy_request_buffering off;"
     with tempfile.TemporaryDirectory(prefix="rgnix-hyper-product-") as temp:
         directory = Path(temp)
         port, admin, auxiliary = free_port(), free_port(), free_port()
@@ -398,8 +398,8 @@ location /inline-large {{ access_log off; keepalive_timeout 5s; proxy_pass http:
 location /inline-stale {{ access_log off; keepalive_timeout 5s; proxy_read_timeout 100ms; proxy_pass http://app; }}
 location /inline-partial {{ access_log off; keepalive_timeout 5s; proxy_read_timeout 100ms; proxy_pass http://app; }}
 location /inline-no-replay {{ access_log off; proxy_pass http://app; }}
-location /inline-early {{ access_log off; proxy_pass http://app; }}
-location /upload-progress {{ proxy_read_timeout 250ms; proxy_pass http://app; }}
+location /inline-early {{ {streaming_option} access_log off; proxy_pass http://app; }}
+location /upload-progress {{ {streaming_option} proxy_read_timeout 250ms; proxy_pass http://app; }}
 location /stall {{ proxy_read_timeout 100ms; proxy_pass http://app; }}
 location /limited {{ rgnix_limit_rate 1 burst=1 key=route; return 200 limited; }}
 location /hold {{ rgnix_limit_conn 1 key=route; proxy_pass http://app; }}
@@ -427,8 +427,7 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
                    "--otlp-logs-endpoint", f"http://127.0.0.1:{collector.server_port}/v1/logs",
                    "--otlp-traces-endpoint", f"http://127.0.0.1:{collector.server_port}/v1/traces",
                    "--trace-sample-ratio", "0"]
-        if hyper:
-            command.extend(["--experimental-hyper", "--hyper-max-connections", "4", "--hyper-max-connections-per-ip", "4", "--hyper-max-connections-per-listener", "4", "--hyper-max-handshakes", "4", "--hyper-max-handshakes-per-ip", "4"])
+        command.extend(["--engine", "hyper", "--hyper-max-connections", "4", "--hyper-max-connections-per-ip", "4", "--hyper-max-connections-per-listener", "4", "--hyper-max-handshakes", "4", "--hyper-max-handshakes-per-ip", "4"])
         process = subprocess.Popen(command, stdout=log, stderr=log, env=env)
         metrics = lambda: request(admin, "/metrics")[2].decode()
         budget = lambda: metric_value(metrics(), "rgnix_budget_in_use", budget="inflight")
@@ -449,12 +448,11 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
             return records
         try:
             wait_for(lambda: request(admin, "/readyz")[0], 200)
-            if hyper:
-                duplicate = command.copy()
-                duplicate[duplicate.index("--admin") + 1] = f"127.0.0.1:{free_port()}"
-                conflict = subprocess.run(duplicate, capture_output=True, env=env, timeout=10)
-                check("a second server cannot join the worker listener port",
-                      conflict.returncode != 0 and request(admin, "/healthz")[0] == 200)
+            duplicate = command.copy()
+            duplicate[duplicate.index("--admin") + 1] = f"127.0.0.1:{free_port()}"
+            conflict = subprocess.run(duplicate, capture_output=True, env=env, timeout=10)
+            check("a second server cannot join the worker listener port",
+                  conflict.returncode != 0 and request(admin, "/healthz")[0] == 200)
             if args.ephemeral_listener:
                 inodes = set()
                 for fd in Path(f"/proc/{process.pid}/fd").iterdir():
@@ -470,46 +468,45 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
                 ephemeral = ports - {port, admin}
                 check("all workers share one port allocated by listen 0", len(ephemeral) == 1)
                 auxiliary = ephemeral.pop()
-            if hyper:
-                active = lambda: metric_value(metrics(), "rgnix_hyper_connections")
-                wait_for(active, 0)
-                idle = [socket.create_connection(("127.0.0.1", p), timeout=3) for p in [port, auxiliary, port, auxiliary]]
-                try:
-                    wait_for(active, 4)
-                    with socket.create_connection(("127.0.0.1", port), timeout=3) as rejected:
-                        try:
-                            rejected.sendall(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
-                            closed = not rejected.recv(1)
-                        except (ConnectionResetError, BrokenPipeError):
-                            closed = True
-                    check("idle connections share a hard budget across listeners without blocking admin", closed and metric_value(metrics(), "rgnix_hyper_connection_rejections_total") >= 1 and request(admin, "/healthz")[0] == 200)
-                finally:
-                    for connection in idle: connection.close()
-                wait_for(active, 0)
-                check("closing idle connections releases connection admission", request(auxiliary)[2] == b"auxiliary")
-                h2 = subprocess.run(["curl", "--noproxy", "*", "-fsS", "--http2-prior-knowledge", f"http://127.0.0.1:{auxiliary}/"], capture_output=True)
-                check("plaintext listener accepts HTTP/2 prior knowledge", h2.returncode == 0 and h2.stdout == b"auxiliary")
-                with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
-                    client.sendall(b"GET /trailers HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: close\r\n\r\n")
-                    wire = client.makefile("rb").read().lower()
-                    check("HTTP/1 response trailers survive streamed forwarding", b"trailer: x-end\r\n" in wire and b"0\r\nx-end: complete\r\n\r\n" in wire)
-                with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
-                    client.sendall(b"POST /trailers-upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nX-Checksum: checked\r\n\r\n")
-                    response = http.client.HTTPResponse(client); response.begin()
-                    received = json.loads(response.read())
-                    check("HTTP/1 request trailers survive streamed forwarding", received == {"body": "abc", "trailers": ["x-checksum: checked"]})
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    blocked = pool.submit(request, port, "/h2stall", "POST", None, b"x" * (512 * 1024))
-                    assert H2Origin.upload.wait(3)
-                    for _ in range(5):
-                        assert request(port, "/h2pulse")[0] == 200
-                        time.sleep(0.04)
-                    check("HTTP/2 flow-control timeout is isolated from concurrent stream traffic", blocked.result(timeout=3)[0] == 504 and len(H2Origin.peers) == 1)
-                    blocked = pool.submit(request, port, "/h2readstall")
-                    for _ in range(10):
-                        assert request(port, "/h2pulse")[0] == 200
-                        time.sleep(0.04)
-                    check("HTTP/2 response header timeout expires on a busy multiplexed connection", blocked.done() and blocked.result(timeout=3)[0] == 504 and len(H2Origin.peers) == 1)
+            active = lambda: metric_value(metrics(), "rgnix_hyper_connections")
+            wait_for(active, 0)
+            idle = [socket.create_connection(("127.0.0.1", p), timeout=3) for p in [port, auxiliary, port, auxiliary]]
+            try:
+                wait_for(active, 4)
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as rejected:
+                    try:
+                        rejected.sendall(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                        closed = not rejected.recv(1)
+                    except (ConnectionResetError, BrokenPipeError):
+                        closed = True
+                check("idle connections share a hard budget across listeners without blocking admin", closed and metric_value(metrics(), "rgnix_hyper_connection_rejections_total") >= 1 and request(admin, "/healthz")[0] == 200)
+            finally:
+                for connection in idle: connection.close()
+            wait_for(active, 0)
+            check("closing idle connections releases connection admission", request(auxiliary)[2] == b"auxiliary")
+            h2 = subprocess.run(["curl", "--noproxy", "*", "-fsS", "--http2-prior-knowledge", f"http://127.0.0.1:{auxiliary}/"], capture_output=True)
+            check("plaintext listener accepts HTTP/2 prior knowledge", h2.returncode == 0 and h2.stdout == b"auxiliary")
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                client.sendall(b"GET /trailers HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: close\r\n\r\n")
+                wire = client.makefile("rb").read().lower()
+                check("HTTP/1 response trailers survive streamed forwarding", b"trailer: x-end\r\n" in wire and b"0\r\nx-end: complete\r\n\r\n" in wire)
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                client.sendall(b"POST /trailers-upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nX-Checksum: checked\r\n\r\n")
+                response = http.client.HTTPResponse(client); response.begin()
+                received = json.loads(response.read())
+                check("HTTP/1 request trailers survive streamed forwarding", received == {"body": "abc", "trailers": ["x-checksum: checked"]})
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                blocked = pool.submit(request, port, "/h2stall", "POST", None, b"x" * (512 * 1024))
+                assert H2Origin.upload.wait(3)
+                for _ in range(5):
+                    assert request(port, "/h2pulse")[0] == 200
+                    time.sleep(0.04)
+                check("HTTP/2 flow-control timeout is isolated from concurrent stream traffic", blocked.result(timeout=3)[0] == 504 and len(H2Origin.peers) == 1)
+                blocked = pool.submit(request, port, "/h2readstall")
+                for _ in range(10):
+                    assert request(port, "/h2pulse")[0] == 200
+                    time.sleep(0.04)
+                check("HTTP/2 response header timeout expires on a busy multiplexed connection", blocked.done() and blocked.result(timeout=3)[0] == 504 and len(H2Origin.peers) == 1)
             initial_version = json.loads(request(admin, "/v1/config", headers=auth)[2])["version"]
             check("Connection cannot strip routing or framing headers", all(request(port, "/exact", headers={"Connection": name})[0] == 400 for name in ["host", "content-length", "transfer-encoding"]))
             status, headers, data = request(port, "/exact", headers={
@@ -635,16 +632,15 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
             check("keepalive expires an idle connection", idle.recv(1) == b"")
             conn.close()
             check("socket completion and guard drop count each response once", metric_value(metrics(), "rgnix_requests_total", status="200") == completed + 5)
-            if hyper:
-                completed = metric_value(metrics(), "rgnix_requests_total", status="200")
-                pipelined = socket.create_connection(("127.0.0.1", port), timeout=3)
-                pipelined.sendall(b"GET /exact HTTP/1.1\r\nHost: example.test\r\n\r\nGET /head HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
-                data = bytearray()
-                while chunk := pipelined.recv(4096):
-                    data.extend(chunk)
-                pipelined.close()
-                wait_for(budget, 0)
-                check("pipelined responses finish once and release permits", data.count(b"HTTP/1.1 200") == 2 and b"exact" in data and b"abcdef" in data and metric_value(metrics(), "rgnix_requests_total", status="200") == completed + 2)
+            completed = metric_value(metrics(), "rgnix_requests_total", status="200")
+            pipelined = socket.create_connection(("127.0.0.1", port), timeout=3)
+            pipelined.sendall(b"GET /exact HTTP/1.1\r\nHost: example.test\r\n\r\nGET /head HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+            data = bytearray()
+            while chunk := pipelined.recv(4096):
+                data.extend(chunk)
+            pipelined.close()
+            wait_for(budget, 0)
+            check("pipelined responses finish once and release permits", data.count(b"HTTP/1.1 200") == 2 and b"exact" in data and b"abcdef" in data and metric_value(metrics(), "rgnix_requests_total", status="200") == completed + 2)
 
             Origin.release.clear()
             held_requests = [held("/budget-hold") for _ in range(2)]
@@ -683,22 +679,20 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
             check("response streams before origin completes", response.read(8192) == b"x" * 8192 and Origin.entered.is_set())
             check("request budget remains held after response headers", budget() == 1)
             check("route concurrency permit remains held", request(port, "/hold")[0] == 503)
-            if hyper:
-                wait_for(budget, 1)
-                reuse_connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                reuse_connection.request("GET", "/idle-reuse", headers={"Host": "example.test"})
-                reuse_peer = reuse_connection.getresponse().read()
-                wait_for(budget, 1)
+            wait_for(budget, 1)
+            reuse_connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            reuse_connection.request("GET", "/idle-reuse", headers={"Host": "example.test"})
+            reuse_peer = reuse_connection.getresponse().read()
+            wait_for(budget, 1)
             config.write_text(configuration("new")); process.send_signal(signal.SIGHUP)
             wait_for(lambda: request(port, "/exact")[1].get("x-snapshot"), "new")
             wait_for(budget, 1)
             prepared_headers = {k.lower(): v for k, v in json.loads(request(port, "/same/child")[2])["headers"].items()}
             check("reload publishes prepared request headers with the new snapshot", prepared_headers["x-prepared"] == "new")
-            if hyper:
-                wait_for(budget, 1)
-                reuse_connection.request("GET", "/idle-reuse", headers={"Host": "example.test"})
-                check("unchanged upstream pools survive a route-only publication", reuse_connection.getresponse().read() == reuse_peer)
-                reuse_connection.close()
+            wait_for(budget, 1)
+            reuse_connection.request("GET", "/idle-reuse", headers={"Host": "example.test"})
+            check("unchanged upstream pools survive a route-only publication", reuse_connection.getresponse().read() == reuse_peer)
+            reuse_connection.close()
             check("old request retains snapshot across reload", response.getheader("x-snapshot") == "old")
             Origin.release.set(); check("old stream completes after reload", response.read() == b"two"); conn.close()
             wait_for(budget, 0)
@@ -712,14 +706,13 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
             check("client cancellation releases request and backend budgets", metric_value(metrics(), "rgnix_backend_inflight", backend="http://app") == 0)
             Origin.release.set()
 
-            if hyper:
-                (directory / "route.rgl").write_text("function on_request() invalid syntax end")
-                config.write_text(configuration("bad", f"location /plugin {{ rgnix_script {directory}/route.rgl; proxy_pass http://app; }}"))
-                errors = metric_value(metrics(), "rgnix_reload_errors_total")
-                process.send_signal(signal.SIGHUP)
-                wait_for(lambda: metric_value(metrics(), "rgnix_reload_errors_total"), errors + 1)
-                check("invalid plugin reload preserves active valid snapshot", request(port, "/exact")[1]["x-snapshot"] == "new")
-                check("unsupported Upgrade fails explicitly", request(port, "/", headers={"Connection":"upgrade", "Upgrade":"unknown-protocol"})[0] == 501)
+            (directory / "route.rgl").write_text("function on_request() invalid syntax end")
+            config.write_text(configuration("bad", f"location /plugin {{ rgnix_script {directory}/route.rgl; proxy_pass http://app; }}"))
+            errors = metric_value(metrics(), "rgnix_reload_errors_total")
+            process.send_signal(signal.SIGHUP)
+            wait_for(lambda: metric_value(metrics(), "rgnix_reload_errors_total"), errors + 1)
+            check("invalid plugin reload preserves active valid snapshot", request(port, "/exact")[1]["x-snapshot"] == "new")
+            check("unsupported Upgrade fails explicitly", request(port, "/", headers={"Connection":"upgrade", "Upgrade":"unknown-protocol"})[0] == 501)
             status, _, _ = request(admin, f"/v1/rollback/{initial_version}", "POST", auth)
             prepared_headers = {k.lower(): v for k, v in json.loads(request(port, "/same/child")[2])["headers"].items()}
             check("rollback rebuilds prepared clients and headers from retained history",
@@ -754,13 +747,12 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
             origin.shutdown(); origin.server_close()
             h2origin.shutdown(); h2origin.server_close()
             collector.shutdown(); collector.server_close()
-    if hyper:
-        with tempfile.TemporaryDirectory(prefix="rgnix-plain-upstream-") as directory:
-            exercise_plain_upstream(binary, Path(directory), args.threads)
-    if hyper and sys.platform.startswith("linux"):
+    with tempfile.TemporaryDirectory(prefix="rgnix-plain-upstream-") as directory:
+        exercise_plain_upstream(binary, Path(directory), args.threads)
+    if sys.platform.startswith("linux"):
         with tempfile.TemporaryDirectory(prefix="rgnix-native-limits-") as directory:
             exercise_native_limits(binary, Path(directory))
-    print(json.dumps({"transport": "hyper" if hyper else "pingora", "threads": args.threads, "passed": len(RESULTS), "checks": RESULTS}, indent=2))
+    print(json.dumps({"transport": "hyper", "threads": args.threads, "passed": len(RESULTS), "checks": RESULTS}, indent=2))
 
 
 if __name__ == "__main__":

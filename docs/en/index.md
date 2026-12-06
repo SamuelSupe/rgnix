@@ -2,7 +2,7 @@
 
 rgnix is a Rust HTTP server, reverse proxy, and Kubernetes Ingress and Gateway API controller. It supports a documented NGINX configuration subset and compiles RGL routing scripts when configuration loads.
 
-**Version 0.6.0 Preview** defaults to Hyper and OpenSSL. Select Pingora explicitly to roll back the engine. Request-rate limits apply per process. [Release notes](../releases/v0.6.0.md) · [简体中文](../index.md)
+**Version 0.6.0 Preview** uses Hyper, adds disk-backed proxy caching and bounded buffering, and improves Kubernetes controller recovery. Request-rate limits apply per process. [Release notes](../releases/v0.6.0.md) · [简体中文](../index.md)
 
 ## Get started
 

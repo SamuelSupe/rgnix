@@ -1,0 +1,21 @@
+PASS concurrent size rotation preserves each complete access record once
+PASS rotated files are valid gzip with the configured size bound
+PASS single oversized records remain intact and file mode is preserved
+PASS retention is bounded after a policy reload without deleting unrelated files
+PASS invalid reload preserves the working rotation policy
+PASS rotation can be disabled by SIGHUP
+PASS time rotation splits records at the next occupied UTC interval
+PASS access and error logs sharing one file rotate through the same writer
+PASS shutdown drains queued local log records
+PASS rotation failure preserves the active file and reports I/O errors
+PASS rotation resumes after directory permissions are repaired
+PASS symlink log destinations are written without renaming or pruning the target
+PASS inherited stdout/stderr work when filesystem permissions forbid reopening
+PASS USR1 reopens access and error files without restarting the server
+PASS valid SIGHUP also reopens local log files
+PASS failed reopen keeps the old descriptor writable and reports the error
+PASS reopen recovers after the filesystem is repaired
+PASS real logrotate rename/create/USR1 with delayed compression works
+PASS full local log queue drops records instead of blocking HTTP
+PASS USR1 is not lost when the record queue is full
+20 log rotation checks passed; .local/log-rotation.json

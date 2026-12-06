@@ -1,5 +1,6 @@
 use super::{GROUP, build, checkpoint, status};
 use crate::runtime::Shared;
+use crate::runtime::ShutdownWatch;
 use anyhow::Result;
 use futures::StreamExt;
 use kube::{
@@ -7,7 +8,6 @@ use kube::{
     core::{ApiResource, DynamicObject, GroupVersionKind},
     runtime::{WatchStreamExt, watcher},
 };
-use pingora::server::ShutdownWatch;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, atomic::Ordering},

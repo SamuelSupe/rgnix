@@ -1,8 +1,88 @@
-use pingora::{
-    http::ResponseHeader, modules::http::compression::ResponseCompression,
-    protocols::http::compression::Algorithm, proxy::Session,
-};
+use crate::headers::ResponseHeader;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
+
+pub(crate) struct Encoder(Option<Writer>);
+enum Writer {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+}
+impl Encoder {
+    pub fn new(
+        encoding: &str,
+        policy: &Compression,
+        head: &mut ResponseHeader,
+    ) -> crate::error::Result<Self> {
+        use crate::headers::HeaderExt;
+        let writer = if encoding == "br" {
+            Writer::Brotli(Box::new(brotli::CompressorWriter::new(
+                Vec::new(),
+                4096,
+                policy.brotli,
+                22,
+            )))
+        } else {
+            Writer::Gzip(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::new(policy.gzip),
+            ))
+        };
+        head.insert_header("Content-Encoding", encoding)?;
+        head.remove_header("content-length");
+        head.remove_header("accept-ranges");
+        head.remove_header("transfer-encoding");
+        let varies = head
+            .headers
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim() == "*" || v.trim().eq_ignore_ascii_case("accept-encoding"));
+        if !varies {
+            head.append_header("Vary", "Accept-Encoding")?;
+        }
+        if let Some(tag) = head.headers.get("etag") {
+            let tag = tag.as_bytes();
+            if tag.starts_with(b"\"") {
+                head.insert_header("ETag", [b"W/", tag].concat())?;
+            } else if !tag.starts_with(b"W/") {
+                head.remove_header("etag");
+            }
+        }
+        Ok(Self(Some(writer)))
+    }
+    pub fn encode(
+        &mut self,
+        data: Option<&bytes::Bytes>,
+        end: bool,
+    ) -> std::io::Result<bytes::Bytes> {
+        let writer = self.0.as_mut().expect("compression already finished");
+        if let Some(data) = data {
+            match writer {
+                Writer::Gzip(w) => w.write_all(data)?,
+                Writer::Brotli(w) => w.write_all(data)?,
+            }
+        }
+        let output = if end {
+            match self.0.take().unwrap() {
+                Writer::Gzip(w) => w.finish()?,
+                Writer::Brotli(w) => w.into_inner(),
+            }
+        } else {
+            match writer {
+                Writer::Gzip(w) => {
+                    w.flush()?;
+                    std::mem::take(w.get_mut())
+                }
+                Writer::Brotli(w) => {
+                    w.flush()?;
+                    std::mem::take(w.get_mut())
+                }
+            }
+        };
+        Ok(bytes::Bytes::from(output))
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Compression {
@@ -28,40 +108,6 @@ impl Default for Compression {
         }
     }
 }
-pub fn prepare(session: &mut Session, response: &ResponseHeader, policy: &Compression) {
-    if response.status.is_informational() {
-        return;
-    }
-    let Some(compression) = session
-        .downstream_modules_ctx
-        .get_mut::<ResponseCompression>()
-    else {
-        return;
-    };
-    if !compression.is_header_phase() {
-        return;
-    }
-    compression.adjust_level(0);
-    if policy.gzip == 0 && policy.brotli == 0 {
-        return;
-    }
-    let req = session.req_header();
-    let Some(encoding) = selected_encoding(&req.method, &req.headers, response, policy) else {
-        return;
-    };
-    // Pingora's parser ignores quality values. Pass only the negotiated coding
-    // to the compression module, without changing the upstream request headers.
-    let mut req = req.clone();
-    req.insert_header("accept-encoding", encoding).unwrap();
-    let compression = session
-        .downstream_modules_ctx
-        .get_mut::<ResponseCompression>()
-        .unwrap();
-    compression.adjust_algorithm_level(Algorithm::Gzip, policy.gzip);
-    compression.adjust_algorithm_level(Algorithm::Brotli, policy.brotli);
-    compression.request_filter(&req);
-}
-
 pub(crate) fn selected_encoding(
     method: &http::Method,
     headers: &http::HeaderMap,
@@ -186,5 +232,61 @@ fn quality(value: &str) -> Option<u16> {
         "0" => Some(fraction.parse::<u16>().unwrap_or(0) * 10_u16.pow(3 - fraction.len() as u32)),
         "1" if fraction.bytes().all(|b| b == b'0') => Some(1000),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headers::HeaderExt;
+    use std::io::Read;
+
+    #[test]
+    fn streaming_encoders_finish_complete_representations_and_keep_header_contracts() {
+        let expected = (0..70 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let policy = Compression {
+            gzip: 3,
+            brotli: 4,
+            ..Default::default()
+        };
+        for encoding in ["gzip", "br"] {
+            let mut head = crate::headers::response(200).unwrap();
+            head.insert_header("ETag", "\"representation\"").unwrap();
+            head.insert_header("Content-Length", expected.len().to_string())
+                .unwrap();
+            head.append_header("Vary", "Origin").unwrap();
+            let mut encoder = Encoder::new(encoding, &policy, &mut head).unwrap();
+            let mut encoded = Vec::new();
+            for chunk in expected.chunks(511) {
+                encoded.extend_from_slice(
+                    &encoder
+                        .encode(Some(&bytes::Bytes::copy_from_slice(chunk)), false)
+                        .unwrap(),
+                );
+            }
+            encoded.extend_from_slice(&encoder.encode(None, true).unwrap());
+            let mut decoded = Vec::new();
+            if encoding == "gzip" {
+                flate2::read::GzDecoder::new(&encoded[..])
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+            } else {
+                brotli::Decompressor::new(&encoded[..], 4096)
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+            }
+            assert_eq!(decoded, expected);
+            assert_eq!(head.headers["content-encoding"], encoding);
+            assert!(!head.headers.contains_key("content-length"));
+            assert_eq!(head.headers["etag"], "W/\"representation\"");
+            assert_eq!(
+                head.headers
+                    .get_all("vary")
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["Origin", "Accept-Encoding"]
+            );
+        }
     }
 }

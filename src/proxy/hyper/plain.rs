@@ -39,7 +39,8 @@ impl Action {
         let s = &route.settings;
         // Only policy-free routes can omit the original request view. A later
         // snapshot must re-evaluate this gate before publishing its execution plan.
-        if route.script.is_some()
+        if s.proxy.cache.is_some()
+            || route.script.is_some()
             || route.tenant.is_some()
             || route.rollout.is_some()
             || s.gateway.is_some()
@@ -67,6 +68,13 @@ impl Action {
                         crate::backend::Balance::RoundRobin
                             | crate::backend::Balance::LeastConnections
                     ) && s.upstream.protocol == crate::upstream::Protocol::Http1
+                        && (!s.proxy_request.retries()
+                            || (b.backend.backend.endpoints.len() == 1
+                                && b.backend
+                                    .backend
+                                    .origins
+                                    .iter()
+                                    .all(|o| o.host.parse::<std::net::IpAddr>().is_ok())))
                 }) =>
             {
                 Some(Self::Proxy(target.unwrap().clone()))
@@ -105,12 +113,17 @@ pub(super) struct Selected {
     started: Instant,
 }
 
-pub(super) fn select(listener: &Listener, request: &Request<Payload>) -> Option<Selected> {
+pub(super) fn select(
+    listener: &Listener,
+    request: &Request<Payload>,
+    #[allow(unused_variables)] tls: bool,
+) -> Option<Selected> {
     if request.version() != http::Version::HTTP_11
         || request.method() == http::Method::CONNECT
         || listener.shared.telemetry.trace_ratio.is_some()
         || request.headers().contains_key(&TRACEPARENT)
         || request.headers().contains_key(header::UPGRADE)
+        || request.headers().contains_key(header::EXPECT)
         || request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -124,6 +137,10 @@ pub(super) fn select(listener: &Listener, request: &Request<Payload>) -> Option<
     if snapshot.gateway.is_some() || !prepared.has_plain {
         return None;
     }
+    #[cfg(feature = "http3")]
+    if tls && prepared.quic.contains_key(&listener.address) {
+        return None;
+    }
     crate::proxy::validate_connection_header(request.headers()).ok()?;
     let host =
         crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
@@ -132,6 +149,12 @@ pub(super) fn select(listener: &Listener, request: &Request<Payload>) -> Option<
     let (h, r) = snapshot.route_position(listener.address, &host, &path)?;
     let prepared_route = prepared.route_positions[h][r];
     let route = prepared.routes[prepared_route].route.clone();
+    if matches!(route.action, RouteAction::Proxy { .. })
+        && route.settings.proxy_request.buffering
+        && !request.body().is_end_stream()
+    {
+        return None;
+    }
     prepared.routes[prepared_route].plain.as_ref()?;
     if prepared.slash_redirects
         && !path.ends_with('/')
@@ -156,7 +179,7 @@ pub(super) fn select(listener: &Listener, request: &Request<Payload>) -> Option<
     })
 }
 
-pub(super) struct Guard {
+pub(crate) struct Guard {
     pub proxy: Proxy,
     pub counts: Counters,
     upload_counts: Option<Arc<Counters>>,
@@ -168,7 +191,7 @@ pub(super) struct Guard {
     backend_attempted: bool,
     pub upstream_started: Option<Instant>,
     pub lease: Option<crate::backend::Lease>,
-    pub error: Option<Box<pingora::Error>>,
+    pub error: Option<Box<crate::error::Error>>,
     pub status: u16,
     pub io_failure: Arc<std::sync::atomic::AtomicU8>,
     finished: bool,
@@ -182,12 +205,13 @@ impl Guard {
         self.finished = true;
         if !delivered && self.error.is_none() {
             let kind = match self.io_failure.load(Ordering::Relaxed) {
-                1 => pingora::ErrorType::ReadTimedout,
-                2 => pingora::ErrorType::WriteTimedout,
-                _ => pingora::ErrorType::ConnectionClosed,
+                1 => crate::error::ErrorType::ReadTimedout,
+                2 => crate::error::ErrorType::WriteTimedout,
+                _ => crate::error::ErrorType::ConnectionClosed,
             };
             self.error = Some(
-                pingora::Error::explain(kind, "downstream did not complete response").into_down(),
+                crate::error::Error::explain(kind, "downstream did not complete response")
+                    .into_down(),
             );
         }
         let backend = match &self.route.action {
@@ -226,6 +250,7 @@ impl Guard {
             self.started,
             self.lease.as_ref().and_then(|lease| {
                 Some(UpstreamCompletion {
+                    failed: self.route.settings.proxy_request.failed_status(self.status),
                     lease,
                     label: label?,
                     duration_metric: metrics.map(|m| &m.duration),
@@ -237,7 +262,7 @@ impl Guard {
         let upstream_failed = self
             .error
             .as_ref()
-            .is_some_and(|e| e.esource() == &pingora::ErrorSource::Upstream);
+            .is_some_and(|e| e.esource() == &crate::error::ErrorSource::Upstream);
         if let Some(metrics) = metrics {
             telemetry.route_completed(Some(&self.route), self.status, duration.as_secs_f64(), None);
             if self.backend_attempted {
@@ -357,7 +382,7 @@ async fn forward(
     listener: &Listener,
     mut request: Request<Payload>,
     guard: &mut Guard,
-) -> pingora::Result<Response<Payload>> {
+) -> crate::error::Result<Response<Payload>> {
     let settings = &guard.route.settings;
     if settings.max_body > 0
         && request
@@ -445,23 +470,21 @@ async fn forward(
         .request(request, address)
         .await;
     let (mut response, received) = result.map_err(|failure| {
-        match guard
+        if let Some(err) = guard
             .upload_counts
             .as_ref()
-            .map_or(0, |counts| counts.request_error.load(Ordering::Relaxed))
+            .and_then(|counts| counts.upstream_request_error())
         {
-            1 => error(413, "request body too large"),
-            2 => error(400, "incomplete request body").into_down(),
-            3 => error(408, "request body timed out").into_down(),
-            _ => upstream_error(
-                &failure,
-                if failure.is_connect() {
-                    FailurePhase::Connect
-                } else {
-                    FailurePhase::Request
-                },
-            ),
+            return err;
         }
+        upstream_error(
+            &failure,
+            if failure.is_connect() {
+                FailurePhase::Connect
+            } else {
+                FailurePhase::Request
+            },
+        )
     })?;
     let seconds = received
         .duration_since(guard.upstream_started.unwrap())
@@ -488,5 +511,11 @@ async fn forward(
     for trailer in trailers {
         response.headers_mut().append(header::TRAILER, trailer);
     }
-    Ok(response)
+    Ok(super::buffering::wrap(
+        response,
+        &settings.proxy,
+        settings.read_timeout,
+        None,
+        None,
+    ))
 }

@@ -4,13 +4,16 @@ mod admission;
 pub mod audit;
 pub mod backend;
 pub mod body;
+pub mod cache;
 mod certificates;
 pub mod compression;
 pub mod config;
 pub(crate) mod controls;
 pub mod diagnostics;
+pub mod error;
 pub mod fleet;
 pub mod gateway;
+mod headers;
 pub mod history;
 pub mod identity;
 pub mod ingress;
@@ -31,3 +34,6 @@ pub mod tenancy;
 pub mod traffic;
 pub mod upstream;
 pub mod xdp;
+
+#[cfg(test)]
+mod prop_tests;

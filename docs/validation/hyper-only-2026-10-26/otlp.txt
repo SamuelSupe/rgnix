@@ -1,0 +1,69 @@
+PASS application response is unchanged
+PASS standard endpoint suffix and protobuf content type
+PASS signal auth headers override generic and decode escaped values
+PASS structured access and resource attributes are exported
+PASS query body auth cookies and disabled route stay out of OTLP
+PASS local access logging remains enabled with credential redaction
+PASS SIGHUP access_log off also disables OTLP
+PASS transient 503 retries identical batch
+PASS disconnected exporter retries identical batch
+PASS permanent 400 is not retried
+PASS authentication failure is not retried
+PASS non-retryable 500 is not retried
+PASS redirect is not followed
+PASS malformed success is counted as failure
+PASS oversized response is rejected
+PASS HTML success is not mistaken for OTLP success
+PASS partial rejection is counted without replay
+PASS Retry-After obeys total export deadline
+PASS full export queue does not block requests
+PASS queue memory and loss are bounded and visible
+PASS collector timeout drains as counted drops
+PASS TLS trust=True host=localhost accepted=True
+PASS TLS trust=False host=localhost accepted=False
+PASS TLS trust=True host=127.0.0.1 accepted=False
+PASS shutdown flushes an unfinished batch
+PASS SIGTERM drains in-flight requests before flushing their logs
+PASS stalled collector cannot extend shutdown indefinitely
+PASS explicit exporter disable preserves local logs
+PASS invalid exporter config is rejected without leaking credentials
+PASS invalid exporter config is rejected without leaking credentials
+PASS invalid exporter config is rejected without leaking credentials
+PASS invalid exporter config is rejected without leaking credentials
+{
+  "passed": 32,
+  "checks": [
+    "application response is unchanged",
+    "standard endpoint suffix and protobuf content type",
+    "signal auth headers override generic and decode escaped values",
+    "structured access and resource attributes are exported",
+    "query body auth cookies and disabled route stay out of OTLP",
+    "local access logging remains enabled with credential redaction",
+    "SIGHUP access_log off also disables OTLP",
+    "transient 503 retries identical batch",
+    "disconnected exporter retries identical batch",
+    "permanent 400 is not retried",
+    "authentication failure is not retried",
+    "non-retryable 500 is not retried",
+    "redirect is not followed",
+    "malformed success is counted as failure",
+    "oversized response is rejected",
+    "HTML success is not mistaken for OTLP success",
+    "partial rejection is counted without replay",
+    "Retry-After obeys total export deadline",
+    "full export queue does not block requests",
+    "queue memory and loss are bounded and visible",
+    "collector timeout drains as counted drops",
+    "TLS trust=True host=localhost accepted=True",
+    "TLS trust=False host=localhost accepted=False",
+    "TLS trust=True host=127.0.0.1 accepted=False",
+    "shutdown flushes an unfinished batch",
+    "SIGTERM drains in-flight requests before flushing their logs",
+    "stalled collector cannot extend shutdown indefinitely",
+    "explicit exporter disable preserves local logs",
+    "invalid exporter config is rejected without leaking credentials",
+    "invalid exporter config is rejected without leaking credentials",
+    "invalid exporter config is rejected without leaking credentials",
+    "invalid exporter config is rejected without leaking credentials"
+  ]
+}

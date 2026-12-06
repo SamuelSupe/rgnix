@@ -1,7 +1,7 @@
 use super::*;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
-pub(super) struct MirrorRequest {
+pub(crate) struct MirrorRequest {
     route: Arc<Route>,
     snapshot: Arc<RuntimeSnapshot>,
     telemetry: Arc<crate::telemetry::Telemetry>,
@@ -16,14 +16,6 @@ pub(super) struct MirrorRequest {
     _tenant: Option<crate::tenancy::Permit>,
 }
 impl Proxy {
-    pub(super) fn prepare_mirror(
-        &self,
-        session: &mut Session,
-        header: &RequestHeader,
-        ctx: &mut Context,
-    ) {
-        self.prepare_mirror_headers(header, ctx, session.was_upgraded(), session.is_body_empty());
-    }
     pub(super) fn prepare_mirror_headers(
         &self,
         header: &RequestHeader,
@@ -128,9 +120,6 @@ impl Proxy {
         if empty {
             self.send_mirror(ctx);
         }
-    }
-    pub(super) fn mirror_body(&self, body: &Option<Bytes>, end: bool, ctx: &mut Context) {
-        feed(&mut ctx.mirror, body.as_ref(), end);
     }
     fn send_mirror(&self, ctx: &mut Context) {
         if let Some(mirror) = ctx.mirror.take() {

@@ -44,17 +44,8 @@ impl Rotation {
                     );
                 }
                 "interval" => {
-                    let (n, unit) = match value.as_bytes().last() {
-                        Some(b's') => (&value[..value.len() - 1], 1),
-                        Some(b'm') => (&value[..value.len() - 1], 60),
-                        Some(b'h') => (&value[..value.len() - 1], 3600),
-                        Some(b'd') => (&value[..value.len() - 1], 86400),
-                        _ => (value, 1),
-                    };
-                    policy.interval_seconds = n
-                        .parse::<u64>()?
-                        .checked_mul(unit)
-                        .ok_or_else(|| anyhow::anyhow!("rotation interval overflow"))?;
+                    ensure!(!value.ends_with("ms"), "rotation interval must be 1s..365d");
+                    policy.interval_seconds = crate::config::duration(value)?.as_secs();
                     ensure!(
                         (1..=365 * 86400).contains(&policy.interval_seconds),
                         "rotation interval must be 1s..365d"

@@ -1,0 +1,110 @@
+PASS Engine selection preserves explicit rollback, CLI precedence and legacy compatibility
+PASS Serve uses the checked engine and exposes its selection in metrics
+PASS Check rejects incompatible HTTP/3 listeners before serve for both engines
+compiled /tmp/rgnix-acceptance-9yfq9w30/routes.rgl -> /tmp/rgnix-acceptance-9yfq9w30/routes.wasm (780 bytes)
+configuration valid: 2 listeners, 2 virtual hosts, 8 backends, engine=hyper
+PASS script aliases reject upstreams with conflicting transport protocols
+PASS configuration rejects invalid body modes, limits and timeouts
+PASS header variables retain the last valid repeated value
+PASS static GET
+PASS static HEAD
+PASS static small and streamed files preserve lengths, ranges and conditional responses across file changes
+PASS atomic file replacement and ranges remain fresh across persistent requests
+PASS static single range
+PASS unsatisfiable range
+PASS conditional GET
+PASS If-Range HTTP date retains partial response
+PASS directory redirect and index
+PASS symlink containment
+PASS contained symlink still serves a regular file
+PASS FIFO files and indexes cannot exhaust the static file pool
+PASS path traversal rejection
+PASS proxy_pass URI replacement
+PASS large header sets preserve duplicates and isolate keepalive requests
+PASS proxy_pass preserves original URI
+PASS IPv6 upstream
+PASS trusted HTTPS upstream
+PASS HTTPS upstream rejects hostname mismatch
+PASS HTTPS upstream rejects untrusted certificate
+PASS Connection cannot remove framing or Host
+PASS absolute-form authority cannot forward a different Host or port
+PASS matching absolute-form authority retains normal forwarding
+PASS inherited response header
+PASS request body preserves every byte
+PASS valid chunked request keeps its connection reusable
+PASS TE plus Content-Length cannot re-enable connection reuse
+PASS HTTP/1.0 without keep-alive closes after the response
+PASS request body limit
+PASS chunked HTTP body limit
+PASS chunked HTTP body limit before a requested WebSocket upgrade
+PASS compiled request and response hooks
+PASS query-only edits preserve raw paths and can clear the query
+PASS query edits retain proxy URI replacement and explicit path rewrites
+PASS compiled Wasm artifact loads independently
+PASS static plugin redirect preserves literal percent and rewritten query
+PASS informational responses do not consume the final response hook
+PASS plugin direct response
+PASS superseded plugin decisions fail instead of selecting another backend
+PASS script backend alias preserves HTTPS and forwarded headers
+PASS script HTTPS backend still verifies certificates
+PASS fuel limits infinite loops
+PASS trapped request-only hook retains client identity in access logs
+PASS response hook failure returns 500 without staged edits
+PASS upstream disconnect never replays POST
+PASS upstream read timeout returns 504
+PASS TLS listener
+PASS HTTP/2 negotiation
+PASS JSON body routes to the selected HTTPS backend without changing bytes
+PASS JSON routing is isolated between requests
+PASS invalid JSON, incomplete JSON and non-string fields do not match
+PASS full inspection can replay bodies larger than Pingora's original 64 KiB buffer
+PASS prefix inspection routes binary uploads and preserves the entire body
+PASS body byte metrics count prefix replay once and inspection only includes the prefix
+PASS content beyond the configured prefix cannot influence routing
+PASS a closed JSON object in a truncated prefix is not treated as complete JSON
+PASS short prefix-inspected bodies may use JSON routing when fully read
+PASS UTF-8 cut at the prefix boundary is nil as text but searchable as bytes
+PASS body inspection remains opt-in
+PASS empty uploads retain complete full/prefix inspection and opt-in semantics
+PASS full inspection rejects oversized known-length bodies
+PASS fragmented and chunked prefix uploads replay once and keep the next request aligned
+PASS full inspection rejects oversized chunked bodies before proxying
+PASS prefix decisions do not wait for the tail; incomplete prefixes have a total timeout
+PASS Expect 100-continue works before inspection without a second upstream expectation
+PASS HTTP/2 full and prefix routing preserve the original body
+PASS body inspection does not enable upstream POST retries
+PASS cancelled body inspection leaves the service available
+PASS in-flight body inspection retains its policy across reload
+PASS SSE first event is streamed
+PASS WebSocket upgrade and bidirectional frames
+PASS WebSocket streams beyond the HTTP body limit (3 MiB)
+PASS WebSocket close frame survives the long stream
+PASS reload keeps in-flight snapshot
+PASS invalid reload retains active configuration
+PASS compiler rejects a flat expression with excessive AST depth
+PASS deep AST reload cannot abort the data plane
+PASS plugin budget rejects excess instances while plain routes work
+PASS inflight budget sheds requests without blocking admin
+PASS live gauges show occupied process, plugin and backend permits
+PASS completed requests release resource permits
+PASS live metrics release permits after requests finish
+PASS request-only hooks release the plugin budget before a slow upstream completes
+PASS single endpoint still ejects failed connections without retrying
+PASS failed endpoint is excluded without replaying its requests
+PASS excluded endpoint re-enters rotation after cooldown
+PASS single endpoint also recovers after cooldown
+PASS constant return preserves HEAD content length
+PASS plain proxy records headers while deferring completion until body finishes
+PASS reload adds a traffic policy to a previously plain return
+PASS reload adds a prepared route while the old response is still in flight
+PASS plain in-flight proxy keeps its snapshot during policy reload
+PASS old and new snapshots share backend metrics and finish each request once
+PASS reload from traffic policy to dynamic return uses request variables
+PASS repeated SIGINT exits all listener workers without spinning on a stopped reactor
+PASS metrics are exposed
+PASS client cancellation preserves service
+PASS drain removes readiness while health stays live
+PASS drain finishes the next keepalive request and advertises Connection close
+PASS established WebSocket remains usable during drain
+PASS failed controller is neither healthy nor ready
+107 integration checks passed; .local/request-buffer-retry-20261026/integration.json

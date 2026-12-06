@@ -1,0 +1,19 @@
+{
+  "uname": {
+    "system": "Linux",
+    "node": "ubuntu",
+    "release": "7.2.12-orbstack-00394-gbecdd6130068",
+    "version": "#1 SMP PREEMPT Thu Oct 22 22:17:17 UTC 2026",
+    "machine": "aarch64",
+    "processor": ""
+  },
+  "boot_id": "57fac733-f6fc-4eb4-95a3-7950afd99ae3",
+  "cpus": 17,
+  "meminfo": [
+    "MemTotal:       32880040 kB",
+    "MemFree:        22425804 kB",
+    "MemAvailable:   24709296 kB"
+  ],
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)\nbinary: rustc\ncommit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452\ncommit-date: 2026-07-14\nhost: aarch64-unknown-linux-gnu\nrelease: 1.97.1\nLLVM version: 22.1.6\n",
+  "nginx": "nginx version: nginx/1.28.0 (Ubuntu)"
+}

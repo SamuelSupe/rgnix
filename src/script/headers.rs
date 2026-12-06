@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 
 /// An immutable HTTP header view until authentication needs to change it.
 /// Standalone requests retain the last valid UTF-8 value for repeated fields,
-/// matching their existing map projection. Gateway inputs are normalized first.
+/// matching their existing map projection. Gateway inputs retain first-value
+/// lookup semantics while preserving the full raw HeaderMap for compression
+/// and RFC 9113 multi-header Cookie lookups.
 #[derive(Clone, Debug, Default)]
 pub struct RequestHeaders {
     source: Option<http::HeaderMap>,
     values: BTreeMap<String, String>,
+    first_value: bool,
 }
 
 impl RequestHeaders {
@@ -14,10 +17,27 @@ impl RequestHeaders {
         Self {
             source: Some(headers.clone()),
             values: BTreeMap::new(),
+            first_value: false,
         }
     }
 
-    #[cfg(feature = "hyper-experimental")]
+    pub(crate) fn from_gateway(headers: &http::HeaderMap) -> Self {
+        let mut values = BTreeMap::new();
+        for name in headers.keys() {
+            if let Some(v) = headers.get(name) {
+                values.insert(
+                    name.as_str().into(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                );
+            }
+        }
+        Self {
+            source: Some(headers.clone()),
+            values,
+            first_value: true,
+        }
+    }
+
     pub(crate) fn from_selected(headers: &http::HeaderMap, names: &[http::HeaderName]) -> Self {
         let mut selected = http::HeaderMap::new();
         for name in names {
@@ -28,10 +48,49 @@ impl RequestHeaders {
         Self {
             source: Some(selected),
             values: BTreeMap::new(),
+            first_value: false,
+        }
+    }
+
+    pub(crate) fn http_headers(&self) -> std::borrow::Cow<'_, http::HeaderMap> {
+        if let Some(headers) = &self.source {
+            return std::borrow::Cow::Borrowed(headers);
+        }
+        let map: http::HeaderMap = self
+            .values
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.parse::<http::HeaderName>().ok()?,
+                    v.parse::<http::HeaderValue>().ok()?,
+                ))
+            })
+            .collect();
+        std::borrow::Cow::Owned(map)
+    }
+
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        fn find<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+            header
+                .split(';')
+                .filter_map(|p| p.trim().split_once('='))
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v)
+        }
+        match &self.source {
+            Some(headers) => headers
+                .get_all(http::header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|h| find(h, name)),
+            None => self.values.get("cookie").and_then(|v| find(v, name)),
         }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
+        if self.first_value || self.source.is_none() {
+            return self.values.get(name).map(String::as_str);
+        }
         match &self.source {
             Some(headers) => headers
                 .get_all(name)
@@ -47,14 +106,21 @@ impl RequestHeaders {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        let use_values = self.first_value || self.source.is_none();
         self.values
             .iter()
+            .take(if use_values { usize::MAX } else { 0 })
             .map(|(k, v)| (k.as_str(), v.as_str()))
-            .chain(self.source.iter().flat_map(|headers| {
-                headers
-                    .keys()
-                    .filter_map(|name| self.get(name.as_str()).map(|v| (name.as_str(), v)))
-            }))
+            .chain(
+                self.source
+                    .iter()
+                    .take(if use_values { 0 } else { usize::MAX })
+                    .flat_map(|headers| {
+                        headers
+                            .keys()
+                            .filter_map(|name| self.get(name.as_str()).map(|v| (name.as_str(), v)))
+                    }),
+            )
     }
 
     pub fn to_map(&self) -> BTreeMap<String, String> {
@@ -81,8 +147,11 @@ impl RequestHeaders {
 
     fn materialize(&mut self) {
         if self.source.is_some() {
-            self.values = self.to_map();
+            if !self.first_value {
+                self.values = self.to_map();
+            }
             self.source = None;
+            self.first_value = false;
         }
     }
 
@@ -102,6 +171,7 @@ impl FromIterator<(String, String)> for RequestHeaders {
         Self {
             source: None,
             values: iter.into_iter().collect(),
+            first_value: false,
         }
     }
 }
@@ -111,6 +181,7 @@ impl From<BTreeMap<String, String>> for RequestHeaders {
         Self {
             source: None,
             values,
+            first_value: false,
         }
     }
 }

@@ -1,0 +1,131 @@
+{
+  "binaries": {
+    "baseline": {
+      "path": "/home/livesite/rgnix-cache-opt-20261026/bin/baseline",
+      "sha256": "ec1b7f2162801863f14ad1ca12e45a3587c5722056ede1c0fde38a4edba8a208"
+    },
+    "candidate": {
+      "path": "/home/livesite/rgnix-cache-opt-20261026/bin/candidate",
+      "sha256": "50b2dc502fa31d45d7a84696e7913d4c307605fee6ae6fc98bf9c9ae34792aba"
+    }
+  },
+  "settings": {
+    "seconds": 5,
+    "rounds": 1,
+    "concurrency": 2,
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "origin_cpus": "4,5",
+    "syscalls": true,
+    "hyper_max_handshakes": 4096,
+    "hyper_max_handshakes_per_ip": 4096,
+    "hyper_max_connections_per_ip": 16384
+  },
+  "records": [
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "cache-1k",
+      "requests": 100,
+      "seconds": 0.008236637993832119
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "cache-1m",
+      "requests": 100,
+      "seconds": 0.030896789001417346
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "buffer-1m",
+      "requests": 100,
+      "seconds": 0.2220689309979207
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "fill-1k",
+      "requests": 100,
+      "seconds": 0.11029568999947514
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "fill-1m",
+      "requests": 100,
+      "seconds": 0.30599427899869625
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "cache-1k",
+      "requests": 100,
+      "seconds": 0.00708058900636388
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "cache-1m",
+      "requests": 100,
+      "seconds": 0.0290989429995534
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "buffer-1m",
+      "requests": 100,
+      "seconds": 0.24035234400071204
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "fill-1k",
+      "requests": 100,
+      "seconds": 0.03284109299420379
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "fill-1m",
+      "requests": 100,
+      "seconds": 0.28092119700158946
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "cache-1k",
+      "requests": 100,
+      "seconds": 0.007961344002978876
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "cache-1m",
+      "requests": 100,
+      "seconds": 0.02971140600129729
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "buffer-1m",
+      "requests": 100,
+      "seconds": 0.2247184899970307
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "fill-1k",
+      "requests": 100,
+      "seconds": 0.08825962700211676
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "fill-1m",
+      "requests": 100,
+      "seconds": 0.26659639299759874
+    }
+  ]
+}

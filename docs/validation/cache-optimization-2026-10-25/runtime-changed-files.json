@@ -1,0 +1,8 @@
+[
+  "src/cache.rs",
+  "src/proxy/mod.rs",
+  "src/proxy/hyper/cache.rs",
+  "src/proxy/hyper/request.rs",
+  "src/proxy/hyper/buffering.rs",
+  "src/cache/storage.rs"
+]

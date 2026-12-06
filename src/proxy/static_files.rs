@@ -1,3 +1,4 @@
+use crate::headers::HeaderExt;
 use crate::model::Settings;
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
 use std::{
@@ -63,71 +64,6 @@ pub fn open_route(settings: &Settings, path: &str, prefix: &str) -> io::Result<O
         }
     }
     Ok(Opened::NotFound)
-}
-
-// RESOLVE_CACHED refuses path walks that need I/O or revalidation. Unsupported
-// filesystems, cache misses, directories, aliases and try_files use the existing
-// blocking path. O_PATH lets us reject devices/FIFOs before opening for reading.
-#[cfg(target_os = "linux")]
-pub fn open_cached(settings: &Settings, path: &str) -> Option<Opened> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-    const RESOLVE_CACHED: u64 = 0x20;
-    const RESOLVE_BENEATH: u64 = 0x08;
-    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-    if settings.alias.is_some() || !settings.try_files.is_empty() {
-        return None;
-    }
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    fn open(dir: i32, path: &Path, flags: i32, resolve: u64) -> Option<File> {
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-        let how = OpenHow {
-            flags: (flags | libc::O_CLOEXEC) as u64,
-            mode: 0,
-            resolve,
-        };
-        // The kernel owns path resolution; a successful fd is immediately owned
-        // by File, including all early-return and cancellation paths.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                dir,
-                path.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            )
-        };
-        (fd >= 0).then(|| unsafe { File::from_raw_fd(fd as i32) })
-    }
-    let root = open(
-        libc::AT_FDCWD,
-        &settings.root,
-        libc::O_RDONLY | libc::O_DIRECTORY,
-        RESOLVE_CACHED,
-    )?;
-    let pinned = open(
-        root.as_raw_fd(),
-        Path::new(path.trim_start_matches('/')),
-        libc::O_PATH,
-        RESOLVE_CACHED | RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
-    )?;
-    let metadata = pinned.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    // Reopen this exact checked inode, never the user path after the type check.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
-        .ok()?;
-    describe(file, metadata, path, settings).ok()
 }
 
 fn open_at(root_path: &Path, settings: &Settings, path: &str) -> io::Result<Opened> {
@@ -234,18 +170,24 @@ pub fn range(value: &str, length: u64) -> Result<Option<(u64, u64)>, ()> {
     if length == 0 {
         return Err(());
     };
+    let parse_digits = |s: &str| -> Result<u64, ()> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        s.parse::<u64>().map_err(|_| ())
+    };
     if first.is_empty() {
-        let suffix = last.parse::<u64>().map_err(|_| ())?;
+        let suffix = parse_digits(last)?;
         if suffix == 0 {
             return Err(());
         }
         return Ok(Some((length.saturating_sub(suffix), length - 1)));
     }
-    let start = first.parse::<u64>().map_err(|_| ())?;
+    let start = parse_digits(first)?;
     let end = if last.is_empty() {
         length - 1
     } else {
-        last.parse::<u64>().map_err(|_| ())?.min(length - 1)
+        parse_digits(last)?.min(length - 1)
     };
     if start >= length || end < start {
         return Err(());
@@ -253,16 +195,15 @@ pub fn range(value: &str, length: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some((start, end)))
 }
 
-pub(super) struct Selection {
-    pub response: pingora::http::ResponseHeader,
+pub(crate) struct Selection {
+    pub response: crate::headers::ResponseHeader,
     pub start: u64,
     pub length: u64,
 }
-pub(super) fn select(
+pub(crate) fn select(
     file: &StaticFile,
     headers: &crate::script::RequestHeaders,
-) -> pingora::Result<Selection> {
-    use pingora::http::ResponseHeader;
+) -> crate::error::Result<Selection> {
     let not_modified = if let Some(tag) = headers.get("if-none-match") {
         tag.split(',')
             .any(|s| s.trim() == "*" || s.trim().trim_start_matches("W/") == file.etag)
@@ -316,7 +257,7 @@ pub(super) fn select(
             }
         }
     }
-    let mut response = ResponseHeader::build(status, None)?;
+    let mut response = crate::headers::response(status)?;
     response.insert_header("Content-Type", file.mime.clone())?;
     response.insert_header("ETag", file.etag.clone())?;
     response.insert_header("Last-Modified", httpdate::fmt_http_date(file.modified))?;

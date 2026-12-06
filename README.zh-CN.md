@@ -13,14 +13,12 @@
 
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b><br>
-  <a href="https://samuelsupe.github.io/rgnix/">文档站</a> · <a href="#快速运行">快速运行</a> · <a href="#编程式路由">路由插件</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#日志与可观测性">可观测性</a> · <a href="#实际验证">实际验证</a>
+  <a href="docs/index.md">文档</a> · <a href="#快速运行">快速运行</a> · <a href="#编程式路由">路由插件</a> · <a href="#kubernetes-ingress">Kubernetes</a> · <a href="#日志与可观测性">可观测性</a> · <a href="#实际验证">实际验证</a>
 </p>
 
-**rgnix** 将 HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API controller 放进一个 Rust 二进制。默认使用 Hyper 与 OpenSSL，保留 [Pingora](https://github.com/cloudflare/pingora) 回退；内置 Lua 风格语言 **RGL → WebAssembly → Wasmtime/Cranelift 机器码**，在加载配置时完成编译。
+**rgnix** 将 HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器放进一个 Rust 二进制。HTTP/1.1 和 HTTP/2 使用 Hyper，TCP TLS 使用 OpenSSL。启用 QUIC 特性可提供 HTTP/3。内置 Lua 风格语言 **RGL** 在加载配置时编译为 WebAssembly，再由 Wasmtime/Cranelift 生成机器码。
 
-> **v0.6.0 预览版**切换到 Hyper 默认内核，更新 Ingress/Gateway 故障恢复、证书查找和后端发现，限流按进程生效。[下载](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) · [发布说明](docs/releases/v0.6.0.md) · [更新记录](CHANGELOG.md)
-
-Hyper 支持 TLS/SNI、HTTP/2/h2c、gRPC、WebSocket、RGL、认证和 Kubernetes 策略。HTTP/3 需要启用相应构建特性。选项和兼容要求见 [Hyper 数据面](docs/hyper-experimental.md)。
+> **v0.6.0 预览版**统一使用 Hyper 数据面，新增代理磁盘缓存与有界请求、响应缓冲，并完善 Ingress 和 Gateway 故障恢复。[下载](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0) · [发布说明与升级步骤](docs/releases/v0.6.0.md) · [更新记录](CHANGELOG.md)
 
 ## 主要能力
 
@@ -33,6 +31,7 @@ Hyper 支持 TLS/SNI、HTTP/2/h2c、gRPC、WebSocket、RGL、认证和 Kubernete
 | 领域 | 已实现能力 |
 | :--- | :--- |
 | **HTTP 与代理** | HTTP/1.1、HTTPS、客户端/上游 HTTP/2、h2c、gRPC 双向流与 trailers、WebSocket、SSE、流式请求体 |
+| **缓存与缓冲** | [磁盘响应缓存](docs/proxy-cache.md)、Vary 隔离、过期与 stale 回退、有界内存及临时文件，独立文件模式支持[请求体缓冲和有界重试](docs/proxy-request.md) |
 | **配置** | 有明确边界的 NGINX 子集、严格诊断、头部继承、URI 替换、原子热更新 |
 | **编译式路由** | 有类型的 RGL、请求/响应钩子、JSON/query/Cookie/claim API、受限完整 Body 或前缀读取 |
 | **流量与安全** | 可信真实 IP、PROXY v1/v2、CIDR ACL、JWT/JWKS、外部认证、客户端/上游 mTLS、限流与并发预算 |
@@ -85,9 +84,7 @@ cargo build --release --locked
 ./target/release/rgnix serve -c examples/nginx.conf
 ```
 
-普通 Cargo 构建包含两种内核，使用系统分配器。默认使用 Hyper，使用 `--engine pingora` 切回 Pingora。`check` 按所选内核预检。v0.6.0 的原生发行包和 Docker 镜像启用 `http3,jemalloc`。24 小时稳定性与容量资格见[生产验收](docs/production-readiness.md)。
-
-Hyper 默认构建通过了双架构 Bookworm 发行产物与镜像检查。24 小时混合负载因共享限流失败；[验证记录](docs/validation-hyper-default-2026-10-01.md)保留失败证据及当前定位状态。
+普通 Cargo 构建包含 Hyper，使用系统分配器。v0.6.0 的原生发行包和容器镜像启用 `http3,jemalloc`。从源码构建镜像时可用 `CARGO_FEATURES` 调整特性。24 小时稳定性与容量要求见[生产验收](docs/production-readiness.md)。
 
 [镜像签名、校验和与产物证明](docs/releases.md) · [部署文档](docs/deployment.md)。
 
@@ -136,7 +133,7 @@ end
 | `rgnix_request_body full 64k;` | `req.json_string("/tenant") == "vip"` | 在配置上限内缓冲，再转发完整请求体 |
 | `rgnix_request_body prefix 4k;` | `req.body_contains("route=vip;")` | 只检查前 4096 字节，随后转发已读字节和剩余数据流 |
 
-截断只影响插件用于判断的输入。**上游仍收到完整原始请求体，且只转发一次。** 读取需显式开启，受大小、时间和并发预算约束；独立服务和 Ingress 均支持。[Body API](docs/request-body.md) · [可运行示例](examples/body-routing.conf)。
+截断只影响插件用于判断的输入。**预读保留完整原始请求体；网络层是否重放由上游重试策略决定。** 读取需显式开启，受大小、时间和并发预算约束；独立服务和 Ingress 均支持。[Body API](docs/request-body.md) · [可运行示例](examples/body-routing.conf)。
 
 ## Kubernetes Ingress
 
@@ -253,7 +250,7 @@ flowchart LR
     Request[HTTP 请求] --> Router[域名与路径匹配]
     Snapshot --> Router
     Router --> Policy[认证、预算与请求钩子]
-    Policy --> Proxy[Hyper 代理 / Pingora 回退]
+    Policy --> Proxy[Hyper 代理]
     Policy --> Local[静态文件或直接响应]
     Proxy --> Response[响应钩子与遥测]
     Local --> Response
@@ -269,9 +266,11 @@ v0.5.0 候选版在两种架构上分别通过 **22 项 Rust 测试、340 项原
 
 发布前第九轮源码通过 **640 项不同检查**，覆盖应用/RGL、Pingora 代理/HTTP/1/计时器及真实 HTTP/产品行为。这是源码验证记录，不表示发布工作流执行了同样的全部 640 项检查。[具体范围与产物身份](docs/validation-performance-round9-2026-09-27.md)。
 
-### 性能：公开差距与剩余工作
+### 性能
 
-[性能指南](docs/performance.md)区分已实现改动、历史测试产物和待实施的 Pingora 实验。第九轮双 worker、64 连接 HTTP/1 对照中，1 KiB 普通代理中位数为 **rgnix 103,596 req/s、NGINX 1.30.5 194,876 req/s**。64 连接相同二进制 A/A 校准仍失败（配对差异 **12.23%**），另有一个 256 连接窗口出现 **40.911 ms P99**。这些观测不能证明稳定容量或小幅百分比收益。
+本地 Hyper 快照 `731637e` 在 OrbStack 中完成 64 个双 worker 压测窗口，累计 6,471.7 万次请求，wrk 报告零错误。Nginx 1.28.0 在八组场景中的六组吞吐中位数更高，rgnix 在两档 16 KiB 流式代理场景领先。八组场景的吞吐和 P99 均未通过重复性门槛。[测试条件与实测结果](docs/validation-release-0.6.0.md#nginx-benchmark)
+
+[性能指南](docs/performance.md)区分已实现改动、历史测试产物和历史 Pingora 实验。第九轮双 worker、64 连接 HTTP/1 对照中，1 KiB 普通代理中位数为 **rgnix 103,596 req/s、NGINX 1.30.5 194,876 req/s**。64 连接相同二进制 A/A 校准仍失败（配对差异 **12.23%**），另有一个 256 连接窗口出现 **40.911 ms P99**。这些观测不能证明稳定容量或小幅百分比收益。
 
 后续[单 worker 诊断](docs/validation-pingora-audit-2026-09-28.md)发现，使用我们**修改过的 vendor 依赖**的最小代理也明显慢于 NGINX；它不是官方原版 Pingora 的基准。新发现的头部数组、body 所有权和 vectored write 优化均**尚未实现，不属于 v0.5.0 的能力或收益**。
 
@@ -283,7 +282,7 @@ v0.5.0 候选版在两种架构上分别通过 **22 项 Rust 测试、340 项原
 
 ## 范围与文档
 
-rgnix 实现明确的 NGINX 子集，不包含完整 Lua/NGINX 兼容、正则及嵌套 location、`rewrite/map/if`、响应缓存、ingress-nginx 注解或自动业务请求重试。Gateway API 的范围见[独立兼容说明](docs/gateway-api.md)。不支持的配置会给出诊断。
+rgnix 实现明确的 NGINX 子集，不包含完整 Lua/NGINX 兼容、正则及嵌套 location、`rewrite/map/if`、ingress-nginx 注解或不受限制的业务请求重放。文件模式 Hyper 已支持[请求体缓冲与安全重试](docs/proxy-request.md)。Gateway API 的范围见[独立兼容说明](docs/gateway-api.md)。不支持的配置会给出诊断。
 
 | 文档 | 内容 |
 | :--- | :--- |
@@ -300,8 +299,6 @@ rgnix 实现明确的 NGINX 子集，不包含完整 Lua/NGINX 兼容、正则�
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)。Pingora 补丁及上游来源见 [vendor/README.md](vendor/README.md)。
+[Apache License 2.0](LICENSE)。Hyper 与 HTTP/3 补丁及上游来源见 [vendor/README.md](vendor/README.md)。
 
-当前 Hyper 加固增加来源/监听器连接隔离、待建连接限额、资源耗尽后的接收恢复和服务 reactor 健康探针。路由更新保留安全等价的上游池与 TLS 会话；凭据和策略变化继续隔离。构建/发布门槛让同一产物覆盖两种内核，实际实现与运行范围见[加固记录](docs/validation-hyper-primary-2026-10-01.md)；远端发行门槛尚未执行。
-
-Hyper 默认内核进一步支持受限 CONNECT、H2 WebSocket 转换、有界 h2c Upgrade、Linux sendfile、按配置版本隔离的 TLS 恢复、下游可配置超时和独立进程宿主。`http3` 特性提供 QUIC 下游、CONNECT、转发到 H1/H2 的 WebSocket、中间响应和包含 mTLS 的会话恢复，并支持 Helm UDP 暴露。H2 未完成首部块也有不受活跃流干扰的总时限。详见[支持边界](docs/hyper-experimental.md)、[部署验证](docs/validation-hyper-gaps-2026-10-01.md)及[协议验证](docs/validation-hyper-protocols-2026-10-01.md)。当前开发版本默认使用 Hyper；完整 Gateway conformance、24 小时稳定性和生产性能对等尚未确认。
+[Hyper 数据面](docs/hyper-experimental.md)支持受限 CONNECT、HTTP/2 WebSocket 转换、有界 h2c Upgrade、Linux sendfile、连接与握手限额、按配置隔离的 TLS 会话。历史运行范围见[协议验证](docs/validation-hyper-protocols-2026-10-01.md)。

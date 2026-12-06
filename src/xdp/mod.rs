@@ -1,6 +1,6 @@
 mod artifact;
-mod compiler;
-mod config;
+pub(crate) mod compiler;
+pub(crate) mod config;
 #[cfg(target_os = "linux")]
 mod diagnostics;
 #[cfg(target_os = "linux")]
@@ -20,7 +20,6 @@ mod service;
 use anyhow::{Context, Result, ensure};
 use clap::{Subcommand, ValueEnum};
 use std::{
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -153,14 +152,7 @@ pub fn run(command: Command) -> Result<()> {
                 dispatcher.then_some(&settings),
             )
             .with_context(|| source.display().to_string())?;
-            let parent = output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            std::io::Write::write_all(&mut file, &object)?;
-            file.as_file().sync_all()?;
-            file.persist(&output)?;
+            crate::controls::write_atomic(&output, &object, None, false)?;
             println!(
                 "compiled {} -> {} ({} bytes)",
                 source.display(),
@@ -230,11 +222,7 @@ pub fn run(command: Command) -> Result<()> {
                 artifact::Inputs::read(&source, config.as_deref())?.prepare(&clang, None)?,
                 None,
             )?;
-            let mut frame = Vec::new();
-            std::fs::File::open(packet)?
-                .take(65537)
-                .read_to_end(&mut frame)?;
-            ensure!(frame.len() <= 65536, "packet exceeds 64 KiB");
+            let frame = config::read_bounded(&packet, 65536)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&loaded.test(&frame, repeat)?)?
@@ -275,11 +263,7 @@ pub fn run(command: Command) -> Result<()> {
 }
 
 fn read_object(path: &Path) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(4 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 4 * 1024 * 1024, "XDP object exceeds 4 MiB");
+    let bytes = config::read_bounded(path, 4 * 1024 * 1024)?;
     ensure!(bytes.starts_with(b"\x7fELF"), "expected an eBPF ELF object");
     Ok(bytes)
 }

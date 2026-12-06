@@ -254,7 +254,7 @@ pub(super) async fn run(
     shared: Arc<Shared>,
     options: Options,
     mut reports: watch::Receiver<super::status::Report>,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
 ) {
     let reporter = super::status::Reporter::new(client.clone(), options, shared.telemetry.clone());
     let mut ticker = tokio::time::interval(Duration::from_secs(5));

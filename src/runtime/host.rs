@@ -1,87 +1,28 @@
-use super::{Limits, Shared};
-#[cfg(feature = "hyper-experimental")]
-use anyhow::Context;
-use anyhow::Result;
-use pingora::{
-    server::{Server, configuration::ServerConf},
-    services::ServiceWithDependents,
-};
-use std::sync::Arc;
-#[cfg(feature = "hyper-experimental")]
-use std::time::Duration;
+use super::{Limits, Shared, service::Service};
+use anyhow::{Context, Result};
+use std::{sync::Arc, time::Duration};
 
 pub(super) struct Host {
-    pub configuration: Arc<ServerConf>,
-    engine: Engine,
+    services: Vec<Service>,
+    shared: Arc<Shared>,
+    limits: Limits,
 }
-
-enum Engine {
-    Pingora(Server),
-    #[cfg(feature = "hyper-experimental")]
-    Native {
-        services: Vec<Box<dyn ServiceWithDependents>>,
-        shared: Arc<Shared>,
-        limits: Limits,
-    },
-}
-
 impl Host {
-    pub fn new(conf: ServerConf, shared: Arc<Shared>, limits: &Limits) -> Self {
-        #[cfg(feature = "hyper-experimental")]
-        if shared.experimental_hyper {
-            return Self {
-                configuration: Arc::new(conf),
-                engine: Engine::Native {
-                    services: Vec::new(),
-                    shared,
-                    limits: limits.clone(),
-                },
-            };
-        }
-        let mut server = Server::new_with_opt_and_conf(None, conf);
-        let max = limits.max_inflight;
-        server.set_graceful_shutdown_check(move || shared.requests.available_permits() == max);
+    pub fn new(shared: Arc<Shared>, limits: &Limits) -> Self {
         Self {
-            configuration: server.configuration.clone(),
-            engine: Engine::Pingora(server),
+            services: Vec::new(),
+            shared,
+            limits: limits.clone(),
         }
     }
-
-    pub fn add_service(&mut self, service: impl ServiceWithDependents + 'static) {
-        match &mut self.engine {
-            Engine::Pingora(server) => {
-                server.add_service(service);
-            }
-            #[cfg(feature = "hyper-experimental")]
-            Engine::Native { services, .. } => services.push(Box::new(service)),
-        }
+    pub fn add_service(&mut self, service: Service) {
+        self.services.push(service);
     }
-
-    pub fn bootstrap(&mut self) {
-        match &mut self.engine {
-            Engine::Pingora(server) => server.bootstrap(),
-            #[cfg(feature = "hyper-experimental")]
-            Engine::Native { .. } => {}
-        }
-    }
-
     pub fn run(self) -> Result<()> {
-        match self.engine {
-            Engine::Pingora(server) => {
-                server.run(Default::default());
-                Ok(())
-            }
-            #[cfg(feature = "hyper-experimental")]
-            Engine::Native {
-                services,
-                shared,
-                limits,
-            } => run(services, shared, limits),
-        }
+        run(self.services, self.shared, self.limits)
     }
 }
 
-#[cfg(feature = "hyper-experimental")]
 fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::Range<usize>) {
     // Blocking threads retire and restart; returning slots prevents their
     // replacements from consuming another listener's assigned range.
@@ -99,9 +40,7 @@ fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::R
     });
 }
 
-#[cfg(feature = "hyper-experimental")]
 fn metric_service_slots(name: &str, threads: usize) -> usize {
-    // background_service() prefixes the name exposed by ServiceWithDependents.
     let name = name.strip_prefix("BG ").unwrap_or(name);
     if name.starts_with("hyper-") {
         1
@@ -112,12 +51,7 @@ fn metric_service_slots(name: &str, threads: usize) -> usize {
     }
 }
 
-#[cfg(feature = "hyper-experimental")]
-fn run(
-    services: Vec<Box<dyn ServiceWithDependents>>,
-    shared: Arc<Shared>,
-    limits: Limits,
-) -> Result<()> {
+fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -143,13 +77,13 @@ fn run(
             )?;
             let heartbeats: Vec<_> = services
                 .iter()
-                .map(|s| shared.telemetry.data_plane.register(s.name().to_owned()))
+                .map(|s| shared.telemetry.data_plane.register(s.name.clone()))
                 .collect();
             crate::telemetry::sharded::register_worker(0);
             let mut next_metric_slot = 0;
-            for (mut service, heartbeat) in services.into_iter().zip(heartbeats) {
-                let name = service.name().to_owned();
-                let threads = service.threads().unwrap_or(limits.threads);
+            for (service, heartbeat) in services.into_iter().zip(heartbeats) {
+                let name = service.name.clone();
+                let threads = service.threads.unwrap_or(limits.threads);
                 let metric_slots = metric_service_slots(&name, threads);
                 let metric_slot = if metric_slots > 0 {
                     next_metric_slot
@@ -185,18 +119,9 @@ fn run(
                                 .enable_all()
                                 .max_blocking_threads((16 / threads).clamp(1, 2))
                                 .build()?;
-                            let (ready, _) = tokio::sync::watch::channel(false);
                             runtime.block_on(async {
                                 let heartbeat = tokio::spawn(heartbeat.run());
-                                service
-                                    .start_service(
-                                        #[cfg(unix)]
-                                        None,
-                                        watch,
-                                        1,
-                                        pingora::services::ServiceReadyNotifier::new(ready),
-                                    )
-                                    .await;
+                                service.task.start(watch).await;
                                 heartbeat.abort();
                             });
                             stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -274,13 +199,13 @@ fn run(
         .context("native Hyper runtime")
 }
 
-#[cfg(all(test, feature = "hyper-experimental"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn background_listeners_reserve_distinct_metric_slots() {
-        use pingora::services::background::{BackgroundService, background_service};
+        use crate::runtime::{BackgroundService, service::background_service};
         struct Idle;
         #[async_trait::async_trait]
         impl BackgroundService for Idle {}
@@ -296,14 +221,14 @@ mod tests {
         let ranges: Vec<_> = services
             .iter()
             .map(|service| {
-                let count = metric_service_slots(service.name(), 2);
+                let count = metric_service_slots(&service.name, 2);
                 let range = next..next + count;
                 next += count;
                 range
             })
             .collect();
         assert_eq!(ranges, [0..0, 0..1, 1..2, 2..3, 3..4, 4..9]);
-        assert_eq!(metric_service_slots("BG http3-127.0.0.1:8443", 1), 3);
+        assert_eq!(metric_service_slots("http3-127.0.0.1:8443", 1), 3);
     }
 
     #[test]

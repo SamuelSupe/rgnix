@@ -1,0 +1,1226 @@
+--- before/src/backend/selection.rs
++++ after/src/backend/selection.rs
+@@ -30,6 +30,24 @@
+ }
+ 
+ impl Backend {
++    pub fn select_excluding(self: &Arc<Self>, key: &str, excluded: &[SocketAddr]) -> Option<Lease> {
++        if excluded.is_empty() {
++            return self.select(key);
++        }
++        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
++        let endpoints = pool
++            .endpoints
++            .iter()
++            .filter(|(e, _)| !excluded.contains(&e.address))
++            .cloned()
++            .collect::<Vec<_>>();
++        let selection = Selection::new(
++            self,
++            &endpoints,
++            self.health_revision.load(Ordering::Acquire),
++        );
++        self.select_from(&selection, key)
++    }
+     pub fn select(self: &Arc<Self>, key: &str) -> Option<Lease> {
+         let fixed = self.fixed_endpoint.get_or_init(|| {
+             // Numeric origins never change membership. Reuse the pool's health
+--- before/src/backend/tests.rs
++++ after/src/backend/tests.rs
+@@ -428,3 +428,39 @@
+         assert_eq!(backend.observation().active, 0);
+     }
+ }
++
++#[test]
++fn retry_selection_excludes_peers_without_bypassing_the_backend_budget() {
++    for balance in [
++        Balance::RoundRobin,
++        Balance::LeastConnections,
++        Balance::Hash(crate::traffic::Key::Ip),
++        Balance::Sticky("route".into()),
++    ] {
++        let addresses = [
++            "127.0.0.1:8001".parse().unwrap(),
++            "127.0.0.1:8002".parse().unwrap(),
++        ];
++        let mut backend = Backend::new(
++            addresses
++                .into_iter()
++                .map(|address| Endpoint { address, weight: 5 })
++                .collect(),
++            false,
++            "app".into(),
++            "app".into(),
++        );
++        backend.options.balance = balance;
++        backend.options.max_inflight = 1;
++        let backend = Arc::new(backend);
++        let first = backend.select("tenant").unwrap();
++        let address = first.address;
++        assert!(backend.select_excluding("tenant", &[address]).is_none());
++        drop(first);
++        let next = backend.select_excluding("tenant", &[address]).unwrap();
++        assert_ne!(next.address, address);
++        drop(next);
++        assert!(backend.select_excluding("tenant", &addresses).is_none());
++        assert_eq!(backend.active.load(Ordering::Relaxed), 0);
++    }
++}
+--- before/src/config/bundle.rs
++++ after/src/config/bundle.rs
+@@ -68,6 +68,7 @@
+                         | "error_log"
+                         | "proxy_cache_path"
+                         | "proxy_temp_path"
++                        | "client_body_temp_path"
+                 ) && let Some(path) = node.args.first_mut()
+                     && path != "off"
+                     && path != "stderr"
+--- before/src/config/mod.rs
++++ after/src/config/mod.rs
+@@ -1,6 +1,7 @@
+ pub mod bundle;
+ mod cache;
+ mod policy;
++mod request;
+ mod security;
+ pub(crate) mod syntax;
+ mod upstream;
+@@ -73,6 +74,7 @@
+     let mut result = RuntimeSnapshot::empty(vec![]);
+     result.version = version;
+     let mut scope = Scope::default();
++    scope.settings.proxy_request = Default::default();
+     scope.settings.root = base.join("html");
+     for n in http {
+         if n.name != "server" && n.name != "upstream" {
+@@ -494,6 +496,7 @@
+         }
+         leaf(n)?;
+         if cache::apply(s, n, base, context)?
++            || request::apply(s, n, base)?
+             || policy::apply(s, n)?
+             || security::apply(s, n, base, context)?
+         {
+--- /dev/null
++++ after/src/config/request.rs
+@@ -0,0 +1,78 @@
++use super::{Scope, one, syntax::Directive};
++use anyhow::{Result, ensure};
++use std::path::Path;
++
++pub(super) fn apply(scope: &mut Scope, node: &Directive, base: &Path) -> Result<bool> {
++    let policy = &mut scope.settings.proxy_request;
++    match node.name.as_str() {
++        "proxy_request_buffering" => {
++            one(node)?;
++            policy.buffering = super::policy::switch(&node.args[0])?;
++        }
++        "client_body_buffer_size" => {
++            one(node)?;
++            policy.buffer_size = usize::try_from(super::size(&node.args[0])?)?;
++            ensure!(
++                policy.buffer_size <= 64 * 1024 * 1024,
++                "client_body_buffer_size must be 0..64m"
++            );
++        }
++        "client_body_temp_path" => {
++            one(node)?;
++            ensure!(
++                !node.args[0].contains('$'),
++                "client body path variables are unsupported"
++            );
++            policy.temp_path = base.join(&node.args[0]);
++        }
++        "proxy_next_upstream" => {
++            ensure!(
++                !node.args.is_empty(),
++                "proxy_next_upstream requires conditions"
++            );
++            ensure!(
++                !node.args.iter().any(|v| v == "off") || node.args.len() == 1,
++                "off cannot be combined with retry conditions"
++            );
++            policy.next.clear();
++            for value in &node.args {
++                ensure!(
++                    [
++                        "off",
++                        "error",
++                        "timeout",
++                        "invalid_header",
++                        "non_idempotent",
++                        "http_500",
++                        "http_502",
++                        "http_503",
++                        "http_504",
++                        "http_403",
++                        "http_404",
++                        "http_429"
++                    ]
++                    .contains(&value.as_str()),
++                    "unsupported retry condition {value}"
++                );
++                if value != "off" {
++                    policy.next.insert(value.clone());
++                }
++            }
++        }
++        "proxy_next_upstream_tries" => {
++            one(node)?;
++            policy.tries = node.args[0].parse()?;
++            ensure!(
++                policy.tries <= 1024,
++                "proxy_next_upstream_tries must be 0..1024"
++            );
++        }
++        "proxy_next_upstream_timeout" => {
++            one(node)?;
++            policy.timeout = super::duration(&node.args[0])?;
++        }
++        _ => return Ok(false),
++    }
++    policy.configured = true;
++    Ok(true)
++}
+--- before/src/migration/nginx.rs
++++ after/src/migration/nginx.rs
+@@ -3,7 +3,7 @@
+ use serde_json::{Value, json};
+ use std::{collections::BTreeMap, path::Path};
+ 
+-const SUPPORTED: &str = "proxy_cache_path proxy_cache proxy_cache_key proxy_cache_valid proxy_cache_bypass proxy_no_cache proxy_cache_lock proxy_cache_lock_timeout proxy_cache_use_stale proxy_buffering proxy_buffers proxy_max_temp_file_size proxy_temp_path http server upstream events listen server_name location root alias try_files index types default_type proxy_http_version proxy_ssl_certificate proxy_ssl_certificate_key proxy_ssl_name proxy_ssl_trusted_certificate proxy_ssl_verify proxy_ssl_server_name proxy_pass return proxy_set_header add_header client_max_body_size rgnix_request_body rgnix_request_body_timeout proxy_connect_timeout proxy_read_timeout proxy_send_timeout keepalive_timeout ssl_certificate ssl_certificate_key http2 rgnix_script access_log rgnix_log_rotation error_log set_real_ip_from real_ip_header real_ip_recursive allow deny least_conn ip_hash rgnix_balance rgnix_max_inflight rgnix_health_check rgnix_limit_rate rgnix_limit_conn gzip gzip_types gzip_min_length gzip_comp_level brotli brotli_comp_level rgnix_auth_request rgnix_jwt ssl_client_certificate ssl_verify_client rgnix_log_query rgnix_log_client rgnix_log_referer rgnix_log_redact rgnix_log_fields";
++const SUPPORTED: &str = "proxy_request_buffering client_body_buffer_size client_body_temp_path proxy_next_upstream proxy_next_upstream_tries proxy_next_upstream_timeout proxy_cache_path proxy_cache proxy_cache_key proxy_cache_valid proxy_cache_bypass proxy_no_cache proxy_cache_lock proxy_cache_lock_timeout proxy_cache_use_stale proxy_buffering proxy_buffers proxy_max_temp_file_size proxy_temp_path http server upstream events listen server_name location root alias try_files index types default_type proxy_http_version proxy_ssl_certificate proxy_ssl_certificate_key proxy_ssl_name proxy_ssl_trusted_certificate proxy_ssl_verify proxy_ssl_server_name proxy_pass return proxy_set_header add_header client_max_body_size rgnix_request_body rgnix_request_body_timeout proxy_connect_timeout proxy_read_timeout proxy_send_timeout keepalive_timeout ssl_certificate ssl_certificate_key http2 rgnix_script access_log rgnix_log_rotation error_log set_real_ip_from real_ip_header real_ip_recursive allow deny least_conn ip_hash rgnix_balance rgnix_max_inflight rgnix_health_check rgnix_limit_rate rgnix_limit_conn gzip gzip_types gzip_min_length gzip_comp_level brotli brotli_comp_level rgnix_auth_request rgnix_jwt ssl_client_certificate ssl_verify_client rgnix_log_query rgnix_log_client rgnix_log_referer rgnix_log_redact rgnix_log_fields";
+ const PROCESS: &[&str] = &[
+     "user",
+     "worker_processes",
+@@ -40,7 +40,7 @@
+         if ["proxy_pass", "proxy_set_header", "add_header", "location", "root", "try_files"].contains(&node.name.as_str()) {
+             findings.push(json!({"severity":"review","source":node.source,"directive":node.name,"message":"Validate URI, header inheritance and file semantics with request fixtures; syntax acceptance does not prove NGINX equivalence"}));
+         }
+-        if ["root", "alias", "ssl_certificate", "ssl_certificate_key", "rgnix_script", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_trusted_certificate", "ssl_client_certificate", "access_log", "error_log", "proxy_cache_path", "proxy_temp_path"].contains(&node.name.as_str())
++        if ["root", "alias", "ssl_certificate", "ssl_certificate_key", "rgnix_script", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_trusted_certificate", "ssl_client_certificate", "access_log", "error_log", "proxy_cache_path", "proxy_temp_path", "client_body_temp_path"].contains(&node.name.as_str())
+             && let Some(path) = node.args.first_mut()
+             && !["off", "stderr"].contains(&path.as_str()) && !path.contains('$') {
+                 *path = base.join(&*path).to_string_lossy().into_owned();
+--- before/src/model.rs
++++ after/src/model.rs
+@@ -102,6 +102,7 @@
+     pub identity: crate::identity::IdentityPolicy,
+     pub traffic: crate::traffic::Policy,
+     pub upstream: crate::upstream::Transport,
++    pub proxy_request: crate::upstream::RequestPolicy,
+     pub compression: crate::compression::Compression,
+     pub proxy: crate::cache::Policy,
+     pub alias: Option<PathBuf>,
+@@ -140,6 +141,13 @@
+             identity: Default::default(),
+             traffic: Default::default(),
+             upstream: Default::default(),
++            // Resource-generated routes retain streaming until upload/retry
++            // policies are exposed there. NGINX file loading sets its own defaults.
++            proxy_request: crate::upstream::RequestPolicy {
++                buffering: false,
++                next: Default::default(),
++                ..Default::default()
++            },
+             compression: Default::default(),
+             proxy: Default::default(),
+             alias: None,
+--- before/src/proxy/completion.rs
++++ after/src/proxy/completion.rs
+@@ -9,6 +9,7 @@
+ }
+ 
+ pub(super) struct UpstreamCompletion<'a> {
++    pub failed: bool,
+     pub lease: &'a crate::backend::Lease,
+     pub label: &'a str,
+     pub duration_metric: Option<&'a crate::telemetry::sharded::Histogram>,
+@@ -47,10 +48,11 @@
+             }
+         }
+         if let Some(upstream) = &upstream
+-            && (e.is_none()
++            && (upstream.failed
++                || e.is_none()
+                 || e.is_some_and(|error| error.esource() == &pingora::ErrorSource::Upstream))
+             && upstream.lease.record_result(
+-                e.is_some(),
++                e.is_some() || upstream.failed,
+                 self.shared.upstream_max_fails,
+                 self.shared.upstream_fail_timeout,
+             )
+@@ -83,10 +85,11 @@
+             ctx.started,
+             ctx.upstream_lease.as_ref().and_then(|lease| {
+                 Some(UpstreamCompletion {
++                    failed: ctx.upstream_attempt_failed,
+                     lease,
+                     label: ctx.upstream_label.as_deref()?,
+                     duration_metric: None,
+-                    started: ctx.upstream_started?,
++                    started: ctx.upstream_attempt_started.or(ctx.upstream_started)?,
+                 })
+             }),
+             &Completion {
+--- before/src/proxy/hyper/body.rs
++++ after/src/proxy/hyper/body.rs
+@@ -183,6 +183,15 @@
+     pub fn empty() -> Self {
+         Self { stream: None }
+     }
++    pub fn replayed(inner: Payload, counts: Arc<Counters>) -> Self {
++        Self {
++            stream: (!inner.is_end_stream()).then(|| {
++                let mut upload = Upload::new(inner, counts, 0, Duration::ZERO);
++                upload.observe = false;
++                Box::new(upload)
++            }),
++        }
++    }
+ 
+     pub fn new(inner: Payload, counts: Arc<Counters>, max: u64, timeout: Duration) -> Self {
+         // Keeping upload state inline enlarges every client request and its
+@@ -256,6 +265,7 @@
+ }
+ 
+ struct Upload {
++    observe: bool,
+     mirror: Option<Box<crate::proxy::mirror::MirrorRequest>>,
+     inner: Payload,
+     counts: Arc<Counters>,
+@@ -267,6 +277,7 @@
+ impl Upload {
+     fn new(inner: Payload, counts: Arc<Counters>, max: u64, timeout: Duration) -> Self {
+         Self {
++            observe: true,
+             inner,
+             counts,
+             max,
+@@ -344,6 +355,9 @@
+     }
+ 
+     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
++        if !self.observe {
++            return Pin::new(&mut self.inner).poll_frame(cx);
++        }
+         let frame = match Pin::new(&mut self.inner).poll_frame(cx) {
+             Poll::Pending => {
+                 if let Poll::Ready(Err(error)) = self.read.check(cx, self.timeout) {
+--- before/src/proxy/hyper/mod.rs
++++ after/src/proxy/hyper/mod.rs
+@@ -14,8 +14,10 @@
+ mod prepared;
+ mod request;
+ mod responses;
++mod retry;
+ mod tls;
+ mod tunnel;
++mod upload;
+ mod upstream;
+ mod websocket;
+ pub(crate) use prepared::Prepared;
+--- before/src/proxy/hyper/plain.rs
++++ after/src/proxy/hyper/plain.rs
+@@ -68,6 +68,13 @@
+                         crate::backend::Balance::RoundRobin
+                             | crate::backend::Balance::LeastConnections
+                     ) && s.upstream.protocol == crate::upstream::Protocol::Http1
++                        && (!s.proxy_request.retries()
++                            || (b.backend.backend.endpoints.len() == 1
++                                && b.backend
++                                    .backend
++                                    .origins
++                                    .iter()
++                                    .all(|o| o.host.parse::<std::net::IpAddr>().is_ok())))
+                 }) =>
+             {
+                 Some(Self::Proxy(target.unwrap().clone()))
+@@ -112,6 +119,7 @@
+         || listener.shared.telemetry.trace_ratio.is_some()
+         || request.headers().contains_key(&TRACEPARENT)
+         || request.headers().contains_key(header::UPGRADE)
++        || request.headers().contains_key(header::EXPECT)
+         || request
+             .headers()
+             .get(header::CONTENT_TYPE)
+@@ -133,6 +141,12 @@
+     let (h, r) = snapshot.route_position(listener.address, &host, &path)?;
+     let prepared_route = prepared.route_positions[h][r];
+     let route = prepared.routes[prepared_route].route.clone();
++    if matches!(route.action, RouteAction::Proxy { .. })
++        && route.settings.proxy_request.buffering
++        && !request.body().is_end_stream()
++    {
++        return None;
++    }
+     prepared.routes[prepared_route].plain.as_ref()?;
+     if prepared.slash_redirects
+         && !path.ends_with('/')
+@@ -227,6 +241,7 @@
+             self.started,
+             self.lease.as_ref().and_then(|lease| {
+                 Some(UpstreamCompletion {
++                    failed: self.route.settings.proxy_request.failed_status(self.status),
+                     lease,
+                     label: label?,
+                     duration_metric: metrics.map(|m| &m.duration),
+--- before/src/proxy/hyper/request.rs
++++ after/src/proxy/hyper/request.rs
+@@ -485,7 +485,7 @@
+         .headers()
+         .get(header::TE)
+         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+-    let trailer = request.headers().get(header::TRAILER).cloned();
++    let mut trailer = request.headers().get(header::TRAILER).cloned();
+     let mut request = request.map(|body| {
+         RequestBody::new(
+             body,
+@@ -530,6 +530,47 @@
+         .targets
+         .get(&name)
+         .ok_or_else(|| error(503, "backend unavailable"))?;
++    request.headers_mut().remove(header::EXPECT);
++    let buffered = settings.proxy_request.buffering
++        && !websocket
++        && !raw_connect
++        && !request
++            .headers()
++            .get(header::CONTENT_TYPE)
++            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
++    let body = std::mem::replace(request.body_mut(), RequestBody::empty());
++    let upload = super::upload::Replay::prepare(
++        body,
++        buffered,
++        &settings.proxy_request,
++        guard.counts.clone(),
++    )
++    .await?;
++    if let super::upload::Replay::Buffered(stored) = &upload {
++        if let Some(trailers) = &stored.trailers {
++            request.headers_mut().remove(header::CONTENT_LENGTH);
++            let names = trailers
++                .keys()
++                .map(|n| n.as_str())
++                .collect::<Vec<_>>()
++                .join(", ");
++            if !names.is_empty() {
++                trailer = Some(
++                    names
++                        .parse()
++                        .map_err(|_| error(400, "invalid request trailer names"))?,
++                );
++            }
++        } else if stored.length > 0
++            || request.headers().contains_key(header::CONTENT_LENGTH)
++            || request.headers().contains_key(header::TRANSFER_ENCODING)
++        {
++            request
++                .headers_mut()
++                .insert(header::CONTENT_LENGTH, stored.length.into());
++        }
++    }
++    *request.body_mut() = upload.body();
+     let empty_for_cache = if prepared.cache.is_some()
+         && !websocket
+         && !raw_connect
+@@ -725,7 +766,7 @@
+     }
+     #[cfg(feature = "http3")]
+     let deadline = guard.response_deadline().map(super::h3::ResponseDeadline);
+-    let ctx = &mut guard.ctx;
++    let informational_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+     if let Some(sender) = request
+         .extensions_mut()
+         .remove::<hyper::ext::SendInformational>()
+@@ -734,7 +775,11 @@
+             read: settings.client_body_timeout,
+             write: settings.send_timeout,
+         };
++        let sent = informational_sent.clone();
+         hyper::ext::on_informational(&mut request, move |response| {
++            if response.status() != http::StatusCode::CONTINUE {
++                sent.store(true, Ordering::Relaxed);
++            }
+             let mut interim = Response::new(());
+             *interim.status_mut() = response.status();
+             *interim.headers_mut() = response.headers().clone();
+@@ -763,67 +808,50 @@
+             write: settings.write_timeout,
+         });
+     }
+-    // Auto WebSocket upgrades require an HTTP/1 pool, rather than sending
+-    // HTTP/1 framing over a connection that might negotiate HTTP/2 via ALPN.
+-    let client = if websocket {
+-        selected.websocket_client(listener.worker)
+-    } else {
+-        selected.client(listener.worker)
+-    };
+-    let future = client.request(request);
+-    let result = match settings
+-        .gateway
+-        .as_ref()
+-        .and_then(|p| p.timeouts.backend_request)
+-    {
+-        Some(timeout) => tokio::time::timeout(timeout, future)
+-            .await
+-            .map_err(|_| error(504, "backend request deadline exceeded"))?,
+-        None => future.await,
+-    };
+-    let mut response =
+-        match result.map_err(
+-            |failure| match guard.counts.request_error.load(Ordering::Relaxed) {
+-                1 => error(413, "request body too large"),
+-                2 => error(400, "incomplete request body").into_down(),
+-                3 => error(408, "request body timed out").into_down(),
+-                _ => upstream_error(
+-                    &failure,
+-                    if failure.is_connect() {
+-                        FailurePhase::Connect
+-                    } else {
+-                        FailurePhase::Request
+-                    },
+-                ),
+-            },
+-        ) {
+-            Ok(response) => response,
+-            Err(error) => {
+-                let timeout = matches!(
+-                    error.etype(),
+-                    pingora::ErrorType::HTTPStatus(504)
+-                        | pingora::ErrorType::Custom("UpstreamTimedout")
+-                        | pingora::ErrorType::ConnectTimedout
+-                        | pingora::ErrorType::ReadTimedout
+-                        | pingora::ErrorType::WriteTimedout
+-                );
+-                if let Some(session) = cache.as_mut()
+-                    && let Some(response) = session
+-                        .stale(
+-                            &settings.proxy,
+-                            if timeout { 504 } else { 502 },
+-                            timeout,
+-                            true,
+-                        )
+-                        .await
+-                {
+-                    ctx.cache_status = Some("STALE");
+-                    ctx.cache_error = Some(error);
+-                    return Ok(super::cache::response(response, ctx, cache_sendfile).await);
+-                }
++    let result = super::retry::send(
++        request,
++        &upload,
++        selected,
++        listener,
++        guard,
++        informational_sent,
++    )
++    .await;
++    let operation_expired = guard
++        .response_deadline()
++        .is_some_and(|at| Instant::now() >= at);
++    let ctx = &mut guard.ctx;
++    let mut response = match result {
++        Ok(response) => response,
++        Err(error) => {
++            if operation_expired {
+                 return Err(error);
+             }
+-        };
++            let timeout = matches!(
++                error.etype(),
++                pingora::ErrorType::HTTPStatus(504)
++                    | pingora::ErrorType::Custom("UpstreamTimedout")
++                    | pingora::ErrorType::ConnectTimedout
++                    | pingora::ErrorType::ReadTimedout
++                    | pingora::ErrorType::WriteTimedout
++            );
++            if let Some(session) = cache.as_mut()
++                && let Some(response) = session
++                    .stale(
++                        &settings.proxy,
++                        if timeout { 504 } else { 502 },
++                        timeout,
++                        true,
++                    )
++                    .await
++            {
++                ctx.cache_status = Some("STALE");
++                ctx.cache_error = Some(error);
++                return Ok(super::cache::response(response, ctx, cache_sendfile).await);
++            }
++            return Err(error);
++        }
++    };
+     if let Some(span) = ctx.trace.as_mut().and_then(|t| t.upstream.as_mut()) {
+         span.status = Some(response.status().as_u16());
+     }
+--- /dev/null
++++ after/src/proxy/hyper/retry.rs
+@@ -0,0 +1,184 @@
++use super::{
++    Listener,
++    body::{RequestBody, RequestGuard},
++    prepared::PreparedTarget,
++    request::{FailurePhase, upstream_error},
++    upload::Replay,
++};
++use crate::proxy::error;
++use hyper::{Request, Response, body::Incoming};
++use std::{
++    sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    },
++    time::Instant,
++};
++
++pub(super) async fn send(
++    request: Request<RequestBody>,
++    replay: &Replay,
++    target: &PreparedTarget,
++    listener: &Listener,
++    guard: &mut RequestGuard,
++    informational: Arc<AtomicBool>,
++) -> pingora::Result<Response<Incoming>> {
++    let route = guard.ctx.route.as_ref().unwrap().clone();
++    let policy = &route.settings.proxy_request;
++    let deadline = guard.response_deadline();
++    let first = guard.ctx.upstream_started.unwrap();
++    let retry_until = (!policy.timeout.is_zero())
++        .then(|| first.checked_add(policy.timeout))
++        .flatten();
++    let maximum = target.backend.backend.observation().endpoints.min(1024);
++    let maximum = if policy.tries == 0 {
++        maximum
++    } else {
++        maximum.min(policy.tries)
++    };
++    let upgrade = request.method() == http::Method::CONNECT
++        || request.headers().contains_key(http::header::UPGRADE);
++    let non_idempotent = !matches!(
++        request.method().as_str(),
++        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
++    );
++    let (parts, body) = request.into_parts();
++    let template = Request::from_parts(parts, ());
++    let mut next_body = Some(body);
++    let mut attempted = vec![guard.ctx.upstream_address.unwrap()];
++    loop {
++        let mut request = Request::new(next_body.take().unwrap());
++        *request.method_mut() = template.method().clone();
++        *request.uri_mut() = template.uri().clone();
++        *request.version_mut() = template.version();
++        *request.headers_mut() = template.headers().clone();
++        *request.extensions_mut() = template.extensions().clone();
++        let address = guard.ctx.upstream_address.unwrap();
++        *request.uri_mut() = http::Uri::builder()
++            .scheme(template.uri().scheme().cloned().unwrap())
++            .authority(
++                target
++                    .backend
++                    .authority(address)
++                    .map_err(|_| error(500, "invalid retry authority"))?,
++            )
++            .path_and_query(template.uri().path_and_query().cloned().unwrap())
++            .build()
++            .map_err(|_| error(500, "invalid retry URI"))?;
++        let future = if upgrade {
++            target.websocket_client(listener.worker)
++        } else {
++            target.client(listener.worker)
++        }
++        .request(request);
++        let result = match deadline {
++            Some(at) => tokio::time::timeout_at(at.into(), future)
++                .await
++                .map_err(|_| error(504, "backend request deadline exceeded"))?,
++            None => future.await,
++        };
++        let (condition, sent, failed) = match &result {
++            Ok(response) => {
++                let condition = format!("http_{}", response.status().as_u16());
++                let failed = policy.failed_status(response.status().as_u16());
++                (condition, true, failed)
++            }
++            Err(failure) => {
++                match guard.counts.request_error.load(Ordering::Relaxed) {
++                    1 => return Err(error(413, "request body too large")),
++                    2 => return Err(error(400, "incomplete request body").into_down()),
++                    3 => return Err(error(408, "request body timed out").into_down()),
++                    4 => return Err(error(500, "request spool read failed")),
++                    _ => {}
++                }
++                let mapped = upstream_error(
++                    failure,
++                    if failure.is_connect() {
++                        FailurePhase::Connect
++                    } else {
++                        FailurePhase::Request
++                    },
++                );
++                let timeout = matches!(
++                    mapped.etype(),
++                    pingora::ErrorType::ConnectTimedout
++                        | pingora::ErrorType::Custom("UpstreamTimedout")
++                );
++                let mut source: Option<&(dyn std::error::Error + 'static)> = Some(failure);
++                let mut invalid = false;
++                while let Some(error) = source {
++                    invalid |= error
++                        .downcast_ref::<hyper::Error>()
++                        .is_some_and(hyper::Error::is_parse);
++                    source = error.source();
++                }
++                (
++                    if timeout {
++                        "timeout"
++                    } else if invalid {
++                        "invalid_header"
++                    } else {
++                        "error"
++                    }
++                    .into(),
++                    !failure.is_connect(),
++                    true,
++                )
++            }
++        };
++        guard.ctx.upstream_attempt_failed = failed;
++        let eligible = !upgrade
++            && policy.retries()
++            && policy.next.contains(&condition)
++            && (!non_idempotent || !sent || policy.next.contains("non_idempotent"))
++            && replay.can_retry()
++            && !informational.load(Ordering::Relaxed)
++            && attempted.len() < maximum
++            && retry_until.is_none_or(|at| Instant::now() < at)
++            && deadline.is_none_or(|at| Instant::now() < at);
++        if eligible {
++            // Release before acquiring another endpoint, including max_inflight=1.
++            let lease = guard.ctx.upstream_lease.take().unwrap();
++            if lease.record_result(
++                failed,
++                listener.shared.upstream_max_fails,
++                listener.shared.upstream_fail_timeout,
++            ) {
++                listener.shared.telemetry.upstream_ejections.inc();
++            }
++            if let Some(at) = guard.ctx.upstream_attempt_started {
++                listener
++                    .shared
++                    .telemetry
++                    .traffic
++                    .upstream_duration
++                    .with_label_values(&[guard.ctx.upstream_label.as_deref().unwrap()])
++                    .observe(at.elapsed().as_secs_f64());
++            }
++            drop(lease);
++            let chosen = guard
++                .proxy
++                .select_endpoint_excluding(&mut guard.ctx, &attempted);
++            if chosen.is_ok() {
++                if result.is_err() {
++                    listener.shared.telemetry.upstream_errors.inc();
++                }
++                drop(result);
++                attempted.push(guard.ctx.upstream_address.unwrap());
++                guard.ctx.upstream_attempt_failed = false;
++                next_body = Some(replay.body());
++                continue;
++            }
++        }
++        return result.map_err(|failure| {
++            upstream_error(
++                &failure,
++                if failure.is_connect() {
++                    FailurePhase::Connect
++                } else {
++                    FailurePhase::Request
++                },
++            )
++        });
++    }
++}
+--- /dev/null
++++ after/src/proxy/hyper/upload.rs
+@@ -0,0 +1,351 @@
++use super::body::{BoxError, Counters, Payload, RequestBody};
++use bytes::{Bytes, BytesMut};
++use http_body_util::BodyExt;
++use hyper::body::{Body, Frame, SizeHint};
++use std::{
++    io::{Read, Seek, SeekFrom},
++    pin::Pin,
++    sync::{Arc, Mutex, atomic::Ordering},
++    task::{Context, Poll},
++};
++use tokio::io::AsyncWriteExt;
++
++pub(super) enum Replay {
++    Empty,
++    Buffered(Arc<Stored>),
++    Streaming(Arc<Mutex<Streaming>>),
++}
++pub(super) struct Streaming {
++    body: RequestBody,
++    counts: Arc<Counters>,
++    generation: u64,
++    started: bool,
++}
++pub(super) struct Stored {
++    data: Data,
++    pub length: u64,
++    pub trailers: Option<http::HeaderMap>,
++    counts: Arc<Counters>,
++}
++enum Data {
++    Memory(Bytes),
++    Disk(Mutex<std::fs::File>),
++}
++impl Replay {
++    pub async fn prepare(
++        mut body: RequestBody,
++        buffered: bool,
++        policy: &crate::upstream::RequestPolicy,
++        counts: Arc<Counters>,
++    ) -> pingora::Result<Self> {
++        if body.is_end_stream() {
++            return Ok(Self::Empty);
++        }
++        if !buffered {
++            return Ok(Self::Streaming(Arc::new(Mutex::new(Streaming {
++                body,
++                counts,
++                generation: 0,
++                started: false,
++            }))));
++        }
++        let mut memory = BytesMut::new();
++        let mut disk: Option<tokio::fs::File> = None;
++        let mut length = 0;
++        let mut trailers = None;
++        while let Some(frame) = body.frame().await {
++            let frame = frame.map_err(|_| match counts.request_error.load(Ordering::Relaxed) {
++                1 => crate::proxy::error(413, "request body too large"),
++                3 => crate::proxy::error(408, "request body timed out").into_down(),
++                _ => crate::proxy::error(400, "incomplete request body").into_down(),
++            })?;
++            if let Some(values) = frame.trailers_ref() {
++                trailers = Some(values.clone());
++                continue;
++            }
++            let Ok(bytes) = frame.into_data() else {
++                continue;
++            };
++            length += bytes.len() as u64;
++            if disk.is_none() && memory.len().saturating_add(bytes.len()) <= policy.buffer_size {
++                memory.extend_from_slice(&bytes);
++                continue;
++            }
++            if disk.is_none() {
++                let path = policy.temp_path.clone();
++                let file = tokio::task::spawn_blocking(move || {
++                    std::fs::create_dir_all(&path)?;
++                    // tempfile_in is anonymous on Unix, including after SIGKILL.
++                    tempfile::tempfile_in(path)
++                })
++                .await
++                .map_err(|e| crate::proxy::error(500, e.to_string()))?
++                .map_err(|e| crate::proxy::error(500, format!("request spool: {e}")))?;
++                let mut file = tokio::fs::File::from_std(file);
++                file.write_all(&memory).await.map_err(spool_error)?;
++                memory.clear();
++                disk = Some(file);
++            }
++            for chunk in bytes.chunks(64 * 1024) {
++                disk.as_mut()
++                    .unwrap()
++                    .write_all(chunk)
++                    .await
++                    .map_err(spool_error)?;
++            }
++        }
++        let data = if let Some(mut file) = disk {
++            file.flush().await.map_err(spool_error)?;
++            Data::Disk(Mutex::new(file.into_std().await))
++        } else {
++            Data::Memory(memory.freeze())
++        };
++        if length == 0 && trailers.is_none() {
++            return Ok(Self::Empty);
++        }
++        Ok(Self::Buffered(Arc::new(Stored {
++            data,
++            length,
++            trailers,
++            counts,
++        })))
++    }
++    pub fn can_retry(&self) -> bool {
++        match self {
++            Self::Empty => true,
++            Self::Buffered(_) => true,
++            Self::Streaming(state) => !state.lock().unwrap().started,
++        }
++    }
++    pub fn body(&self) -> RequestBody {
++        let counts = match self {
++            Self::Empty => return RequestBody::empty(),
++            Self::Buffered(stored) => stored.counts.clone(),
++            Self::Streaming(state) => state.lock().unwrap().counts.clone(),
++        };
++        let payload = match self {
++            Self::Empty => return RequestBody::empty(),
++            Self::Buffered(stored) => {
++                let stream = futures::stream::try_unfold(
++                    (stored.clone(), 0, false),
++                    |(stored, offset, sent_trailers)| async move {
++                        if offset == stored.length {
++                            return Ok::<_, BoxError>(
++                                (!sent_trailers)
++                                    .then(|| stored.trailers.clone())
++                                    .flatten()
++                                    .map(|trailers| {
++                                        (Frame::trailers(trailers), (stored, offset, true))
++                                    }),
++                            );
++                        }
++                        let length = (stored.length - offset).min(64 * 1024) as usize;
++                        let bytes = match &stored.data {
++                            Data::Memory(bytes) => {
++                                bytes.slice(offset as usize..offset as usize + length)
++                            }
++                            Data::Disk(_) => {
++                                let file = stored.clone();
++                                let result =
++                                    tokio::task::spawn_blocking(move || -> std::io::Result<_> {
++                                        let Data::Disk(file) = &file.data else {
++                                            unreachable!()
++                                        };
++                                        // Seek+read are serialized so a cancelled attempt cannot
++                                        // change a retry's logical file offset.
++                                        let mut file = file.lock().unwrap();
++                                        file.seek(SeekFrom::Start(offset))?;
++                                        let mut bytes = vec![0; length];
++                                        file.read_exact(&mut bytes)?;
++                                        Ok(Bytes::from(bytes))
++                                    })
++                                    .await;
++                                match result {
++                                    Ok(Ok(bytes)) => bytes,
++                                    other => {
++                                        stored.counts.request_error.store(4, Ordering::Relaxed);
++                                        return Err(format!(
++                                            "request spool read failed: {other:?}"
++                                        )
++                                        .into());
++                                    }
++                                }
++                            }
++                        };
++                        Ok(Some((
++                            Frame::data(bytes),
++                            (stored, offset + length as u64, false),
++                        )))
++                    },
++                );
++                super::buffering::stream_payload(
++                    stream,
++                    stored.trailers.is_none().then_some(stored.length),
++                )
++            }
++            Self::Streaming(state) => {
++                let mut inner = state.lock().unwrap();
++                inner.generation += 1;
++                let generation = inner.generation;
++                drop(inner);
++                Payload::Stream(Box::pin(Stream {
++                    state: state.clone(),
++                    generation,
++                }))
++            }
++        };
++        // Client accounting and upload deadlines belong to the original body;
++        // replaying it must not consume the client's byte quota a second time.
++        RequestBody::replayed(payload, counts)
++    }
++}
++fn spool_error(error: std::io::Error) -> Box<pingora::Error> {
++    crate::proxy::error(500, format!("request spool: {error}"))
++}
++struct Stream {
++    state: Arc<Mutex<Streaming>>,
++    generation: u64,
++}
++impl Body for Stream {
++    type Data = Bytes;
++    type Error = BoxError;
++    fn poll_frame(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
++        let mut state = self.state.lock().unwrap();
++        if state.generation != self.generation {
++            return Poll::Ready(None);
++        }
++        let frame = std::task::ready!(Pin::new(&mut state.body).poll_frame(cx));
++        if frame.as_ref().is_some_and(|f| {
++            f.as_ref()
++                .is_ok_and(|f| f.is_trailers() || f.data_ref().is_some_and(|b| !b.is_empty()))
++        }) {
++            state.started = true;
++        }
++        Poll::Ready(frame)
++    }
++    fn size_hint(&self) -> SizeHint {
++        self.state.lock().unwrap().body.size_hint()
++    }
++    fn is_end_stream(&self) -> bool {
++        self.state.lock().unwrap().body.is_end_stream()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use http_body_util::StreamBody;
++    use std::time::Duration;
++
++    #[tokio::test]
++    async fn memory_and_disk_replays_preserve_bytes_trailers_and_client_accounting() {
++        let expected = Bytes::from((0..70 * 1024).map(|n| (n % 251) as u8).collect::<Vec<_>>());
++        for buffer_size in [512, 128 * 1024] {
++            let directory = tempfile::tempdir().unwrap();
++            let policy = crate::upstream::RequestPolicy {
++                buffer_size,
++                temp_path: directory.path().into(),
++                ..Default::default()
++            };
++            let counts = Arc::new(Counters::default());
++            let mut trailers = http::HeaderMap::new();
++            trailers.insert("x-checksum", http::HeaderValue::from_static("complete"));
++            let frames = expected
++                .chunks(511)
++                .map(|b| Ok::<_, BoxError>(Frame::data(Bytes::copy_from_slice(b))))
++                .chain(std::iter::once(Ok(Frame::trailers(trailers.clone()))))
++                .collect::<Vec<_>>();
++            let mut body = RequestBody::new(
++                Payload::Stream(Box::pin(StreamBody::new(futures::stream::iter(frames)))),
++                counts.clone(),
++                expected.len() as u64,
++                Duration::from_secs(1),
++            );
++            let inspected = body
++                .inspect(crate::body::BodyPolicy {
++                    inspection: crate::body::Inspection::Prefix(5),
++                    ..Default::default()
++                })
++                .await
++                .unwrap()
++                .unwrap();
++            assert_eq!(inspected.bytes, expected.slice(..5));
++            let replay = Replay::prepare(body, true, &policy, counts.clone())
++                .await
++                .unwrap();
++            let (a, b) = tokio::join!(replay.body().collect(), replay.body().collect());
++            for body in [a.unwrap(), b.unwrap()] {
++                assert_eq!(body.trailers(), Some(&trailers));
++                assert_eq!(body.to_bytes(), expected);
++            }
++            assert_eq!(
++                counts.request.load(Ordering::Relaxed),
++                expected.len() as u64
++            );
++            #[cfg(unix)]
++            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
++        }
++    }
++    #[tokio::test]
++    async fn streaming_can_change_attempts_only_before_consuming_body_data() {
++        let counts = Arc::new(Counters::default());
++        let body = RequestBody::new(
++            Payload::Stream(Box::pin(StreamBody::new(futures::stream::once(async {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++                Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"upload")))
++            })))),
++            counts.clone(),
++            6,
++            Duration::from_secs(1),
++        );
++        let replay = Replay::prepare(body, false, &Default::default(), counts.clone())
++            .await
++            .unwrap();
++        let old = replay.body();
++        let mut current = replay.body();
++        assert!(replay.can_retry());
++        assert!(old.collect().await.unwrap().to_bytes().is_empty());
++        assert_eq!(
++            current.frame().await.unwrap().unwrap().into_data().unwrap(),
++            b"upload"[..]
++        );
++        assert!(!replay.can_retry());
++        assert_eq!(counts.request.load(Ordering::Relaxed), 6);
++    }
++    #[tokio::test]
++    async fn buffering_retains_client_size_and_idle_timeout_failures() {
++        let counts = Arc::new(Counters::default());
++        let body = RequestBody::new(
++            Payload::Full(http_body_util::Full::new(Bytes::from_static(b"too large"))),
++            counts.clone(),
++            3,
++            Duration::from_secs(1),
++        );
++        let error = Replay::prepare(body, true, &Default::default(), counts)
++            .await
++            .err()
++            .unwrap();
++        assert!(matches!(error.etype(), pingora::ErrorType::HTTPStatus(413)));
++        let counts = Arc::new(Counters::default());
++        let body = RequestBody::new(
++            Payload::Stream(Box::pin(StreamBody::new(futures::stream::pending::<
++                Result<Frame<Bytes>, BoxError>,
++            >()))),
++            counts.clone(),
++            100,
++            Duration::from_millis(10),
++        );
++        let error = tokio::time::timeout(
++            Duration::from_secs(1),
++            Replay::prepare(body, true, &Default::default(), counts),
++        )
++        .await
++        .unwrap()
++        .err()
++        .unwrap();
++        assert!(matches!(error.etype(), pingora::ErrorType::HTTPStatus(408)));
++    }
++}
+--- before/src/proxy/mod.rs
++++ after/src/proxy/mod.rs
+@@ -51,6 +51,8 @@
+     upstream_address: Option<SocketAddr>,
+     upstream_lease: Option<crate::backend::Lease>,
+     upstream_started: Option<Instant>,
++    upstream_attempt_started: Option<Instant>,
++    upstream_attempt_failed: bool,
+     upstream_label: Option<String>,
+     original_peer: String,
+     scheme: String,
+@@ -210,6 +212,8 @@
+             upstream_address: None,
+             upstream_lease: None,
+             upstream_started: None,
++            upstream_attempt_started: None,
++            upstream_attempt_failed: false,
+             upstream_label: None,
+             original_peer: String::new(),
+             scheme: if self.tls { "https" } else { "http" }.into(),
+--- before/src/proxy/policy.rs
++++ after/src/proxy/policy.rs
+@@ -297,6 +297,13 @@
+         &self,
+         ctx: &mut Context,
+     ) -> Result<Arc<crate::backend::Backend>> {
++        self.select_endpoint_excluding(ctx, &[])
++    }
++    pub(super) fn select_endpoint_excluding(
++        &self,
++        ctx: &mut Context,
++        excluded: &[SocketAddr],
++    ) -> Result<Arc<crate::backend::Backend>> {
+         let backend = ctx
+             .snapshot
+             .as_ref()
+@@ -329,10 +336,12 @@
+             _ => String::new(),
+         };
+         let lease = backend
+-            .select(&key)
++            .select_excluding(&key, excluded)
+             .ok_or_else(|| error(503, "no ready endpoint or backend budget exhausted"))?;
+         let address = lease.address;
+-        if let Some(trace) = &mut ctx.trace {
++        if let Some(trace) = &mut ctx.trace
++            && trace.upstream.is_none()
++        {
+             trace.upstream = Some(trace.client(
+                 &ctx.request.method,
+                 ctx.backend.as_deref().unwrap_or("-"),
+@@ -341,7 +350,9 @@
+         }
+         ctx.upstream_lease = Some(lease);
+         ctx.upstream_address = Some(address);
+-        ctx.upstream_started = Some(Instant::now());
++        let now = Instant::now();
++        ctx.upstream_started.get_or_insert(now);
++        ctx.upstream_attempt_started = Some(now);
+         ctx.upstream_label = ctx
+             .backend
+             .as_ref()
+--- before/src/runtime.rs
++++ after/src/runtime.rs
+@@ -430,6 +430,10 @@
+         ensure!(
+             hyper || !route.settings.proxy.configured,
+             "proxy caching and buffering directives require --engine hyper"
++        );
++        ensure!(
++            hyper || !route.settings.proxy_request.configured,
++            "proxy request buffering and retry directives require --engine hyper"
+         );
+     }
+     Ok(())
+--- /dev/null
++++ after/src/upstream/request.rs
+@@ -0,0 +1,37 @@
++use serde::Serialize;
++use std::{collections::BTreeSet, path::PathBuf, time::Duration};
++
++/// Upload storage and retry policy for the Hyper proxy. Tries includes the first attempt.
++#[derive(Clone, Debug, Serialize)]
++pub struct RequestPolicy {
++    pub configured: bool,
++    pub buffering: bool,
++    pub buffer_size: usize,
++    pub temp_path: PathBuf,
++    pub next: BTreeSet<String>,
++    pub tries: usize,
++    pub timeout: Duration,
++}
++impl Default for RequestPolicy {
++    fn default() -> Self {
++        Self {
++            configured: false,
++            buffering: true,
++            buffer_size: 16 * 1024,
++            temp_path: std::env::temp_dir(),
++            next: ["error".into(), "timeout".into()].into(),
++            tries: 0,
++            timeout: Duration::ZERO,
++        }
++    }
++}
++impl RequestPolicy {
++    #[cfg(feature = "hyper-experimental")]
++    pub(crate) fn failed_status(&self, status: u16) -> bool {
++        matches!(status, 500 | 502 | 503 | 504 | 429)
++            && self.next.contains(&format!("http_{status}"))
++    }
++    pub fn retries(&self) -> bool {
++        self.tries != 1 && !self.next.is_empty()
++    }
++}
+--- before/src/upstream.rs
++++ after/src/upstream.rs
+@@ -1,6 +1,8 @@
+ use anyhow::{Result, ensure};
+ use serde::{Deserialize, Serialize};
+ use std::sync::Arc;
++mod request;
++pub use request::RequestPolicy;
+ 
+ #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+ pub enum Protocol {

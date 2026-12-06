@@ -5,17 +5,10 @@ use super::{
 use crate::runtime::Shared;
 use anyhow::Result;
 use futures::{StreamExt, stream};
-use k8s_openapi::{
-    api::{
-        coordination::v1::{Lease, LeaseSpec},
-        core::v1::Service,
-    },
-    apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta},
-    chrono::{TimeDelta, Utc},
-};
+use k8s_openapi::{api::core::v1::Service, chrono::Utc};
 use kube::{
     Api, Client, ResourceExt,
-    api::{Patch, PatchParams, PostParams},
+    api::{Patch, PatchParams},
     core::DynamicObject,
 };
 use serde_json::{Value, json};
@@ -79,55 +72,23 @@ fn stable_conditions(new: &mut Value, old: &Value) {
     }
 }
 
-async fn leader(client: &Client, options: &Options, shared: &Shared) -> Result<bool> {
-    let api = Api::<Lease>::namespaced(client.clone(), &options.namespace);
-    use sha2::{Digest, Sha256};
-    let digest = format!("{:x}", Sha256::digest(options.name.as_bytes()));
+async fn refresh_leadership(client: &Client, options: &Options, shared: &Shared) -> bool {
+    let digest = crate::ingress::k8s::short_digest(&options.name);
     let name = format!(
         "{}-gw-{}",
         options.name.chars().take(40).collect::<String>(),
         &digest[..12]
     );
-    let current = api.get_opt(&name).await?;
-    let now = Utc::now();
-    if let Some(spec) = current.as_ref().and_then(|l| l.spec.as_ref())
-        && spec.holder_identity.as_deref() != Some(&options.identity)
-        && spec.renew_time.as_ref().is_some_and(|t| {
-            t.0 + TimeDelta::seconds(i64::from(spec.lease_duration_seconds.unwrap_or(30))) > now
-        })
-    {
-        return Ok(false);
-    }
-    let mut lease = current.clone().unwrap_or_else(|| Lease {
-        metadata: ObjectMeta {
-            name: Some(name.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    lease.spec = Some(LeaseSpec {
-        holder_identity: Some(options.identity.clone()),
-        lease_duration_seconds: Some(30),
-        renew_time: Some(MicroTime(now)),
-        ..Default::default()
-    });
-    let result = if current.is_some() {
-        api.replace(&name, &PostParams::default(), &lease).await
-    } else {
-        api.create(&PostParams::default(), &lease).await
-    };
-    match result {
-        Ok(_) => {
-            shared
-                .telemetry
-                .controller
-                .leader_until
-                .store(now.timestamp() + 30, std::sync::atomic::Ordering::Relaxed);
-            Ok(true)
-        }
-        Err(kube::Error::Api(error)) if error.code == 409 => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    crate::ingress::k8s::claim_lease(
+        client,
+        &options.namespace,
+        &name,
+        &options.identity,
+        &shared.telemetry,
+        API_TIMEOUT,
+    )
+    .await
+    .unwrap_or(false)
 }
 
 pub(super) fn owns_parent(parent: &Value, object: &DynamicObject, options: &Options) -> bool {
@@ -198,31 +159,6 @@ async fn publish(
     )
     .await?;
     Ok(())
-}
-
-async fn refresh_leadership(client: &Client, options: &Options, shared: &Shared) -> bool {
-    let result = tokio::time::timeout(API_TIMEOUT, leader(client, options, shared)).await;
-    let outcome = match result {
-        Ok(Ok(true)) => "acquired",
-        Ok(Ok(false)) => "contended",
-        Ok(Err(_)) => "error",
-        Err(_) => "timeout",
-    };
-    let acquired = outcome == "acquired";
-    shared
-        .telemetry
-        .controller
-        .lease_results
-        .with_label_values(&[outcome])
-        .inc();
-    if !acquired {
-        shared
-            .telemetry
-            .controller
-            .leader_until
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-    acquired
 }
 
 async fn service_addresses(client: &Client, options: &Options) -> Result<Value> {
@@ -321,7 +257,7 @@ pub(super) async fn run(
     options: Options,
     mut reports: tokio::sync::watch::Receiver<Vec<Update>>,
     shared: Arc<Shared>,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
 ) {
     let mut ticker = tokio::time::interval(LEASE_RENEWAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

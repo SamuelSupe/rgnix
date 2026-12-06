@@ -63,7 +63,7 @@ Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是�
 | 副本发布（v0.4.0） | `rgnix_fleet_reporting_active`、`rgnix_fleet_converged`、`rgnix_fleet_observation_healthy`、`rgnix_fleet_observed_timestamp_seconds`、`rgnix_fleet_errors_total` | 启用 reportReplicas 或存在分阶段发布时自动上报；结合 reporting_active 与时间判断观测故障和陈旧数据 |
 | 副本分布（v0.4.0） | `rgnix_fleet_replicas{state}` | converged/drifted/rejected/reconciling/unready/stale/missing，固定七种状态，不含 Pod 名、原始路径或配置摘要标签 |
 | 实例 | `rgnix_build_info{version,mode,arch,os}` | 恒为 1；`mode` 为 standalone/ingress/gateway |
-| 运行内核 | `rgnix_engine_info{engine}` | 实际运行内核 hyper/pingora，恒为 1；用于核对切换与回退 |
+| 运行内核 | `rgnix_engine_info{engine}` | 当前运行内核 hyper，恒为 1 |
 | 可用性 | `rgnix_healthy`、`rgnix_ready` | 与 `/healthz`、`/readyz` 对应，1 正常/就绪；目标无法抓取请使用 Prometheus 的 `up` |
 | 流量 | `rgnix_requests_total{status}`、`rgnix_request_seconds` | 完成请求数、完整请求耗时 |
 | 路由 | `rgnix_route_requests_total{route,status_class}`、`rgnix_route_request_seconds{route}` | 按配置路由统计；不使用客户端原始路径 |
@@ -154,7 +154,7 @@ Admission TLS exposes `rgnix_admission_certificate_expiry_timestamp_seconds`, `r
 
 ### 实验性 Hyper 连接预算
 
-启用 `hyper-experimental` 构建后注册以下指标。仅 Hyper 业务监听器产生连接观测，管理端口不计入其预算；原生宿主服务心跳仅在启用 Hyper 运行模式后产生。
+所有构建均注册以下指标。仅 Hyper 业务监听器产生连接观测，管理端口不计入其预算；原生宿主服务心跳覆盖业务和控制服务。
 
 | 指标 | 含义 |
 |---|---|
@@ -175,7 +175,7 @@ Admission TLS exposes `rgnix_admission_certificate_expiry_timestamp_seconds`, `r
 按所有 H1/H2 监听器的 worker 数量分配独立编号；HTTP/3 运行时另有专用
 范围，线程退出时归还编号，以便阻塞线程回收后重新启动仍不碰撞。控制服务
 不写这些业务指标，因此不额外占用业务分片。每个监听器仍受 1–256 worker 限制，总分片数不再截断为 256。
-Pingora 保留按配置 worker 数量的自动映射。分片内仍用原子操作，抓取时
+控制任务使用自动映射。分片内仍用原子操作，抓取时
 合并相同标签的 counter、histogram count/sum 和累计 buckets，不增加 worker
 标签、不延迟 flush、不删除全局或路由耗时，也保留复用连接的 acquisition
 分布。抓取跨指标本来就不是全局原子快照；分片会增加随监听器和运行时线程

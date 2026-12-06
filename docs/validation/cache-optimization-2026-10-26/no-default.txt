@@ -1,0 +1,10 @@
+warning: unused import: `IntCounter`
+ --> src/telemetry/traffic.rs:2:32
+  |
+2 | use prometheus::{HistogramVec, IntCounter, IntCounterVec, Registry};
+  |                                ^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `rgnix` (lib) generated 1 warning (run `cargo fix --lib -p rgnix` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized] target(s) in 0.80s

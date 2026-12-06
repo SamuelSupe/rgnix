@@ -1,0 +1,78 @@
+PASS Pingora rejects explicit upload and retry directives
+PASS /default applies bounded and method-safe retry policy
+PASS /fault applies bounded and method-safe retry policy
+PASS /fault attempts each selected endpoint at most once
+PASS /status applies bounded and method-safe retry policy
+PASS /status attempts each selected endpoint at most once
+PASS /off applies bounded and method-safe retry policy
+PASS /off attempts each selected endpoint at most once
+PASS /one applies bounded and method-safe retry policy
+PASS /one attempts each selected endpoint at most once
+PASS /limit applies bounded and method-safe retry policy
+PASS /limit attempts each selected endpoint at most once
+PASS /window applies bounded and method-safe retry policy
+PASS /window attempts each selected endpoint at most once
+PASS /post applies bounded and method-safe retry policy
+PASS /post attempts each selected endpoint at most once
+PASS /patch applies bounded and method-safe retry policy
+PASS /patch attempts each selected endpoint at most once
+PASS /explicit applies bounded and method-safe retry policy
+PASS /explicit attempts each selected endpoint at most once
+PASS /explicit preserves the full upload across attempts
+PASS retry replay does not count client bytes twice
+PASS /put applies bounded and method-safe retry policy
+PASS /put attempts each selected endpoint at most once
+PASS /put preserves the full upload across attempts
+PASS /stream-connect applies bounded and method-safe retry policy
+PASS /stream-connect preserves the full upload across attempts
+PASS /stream-fault applies bounded and method-safe retry policy
+PASS /stream-fault attempts each selected endpoint at most once
+PASS /invalid applies bounded and method-safe retry policy
+PASS /invalid attempts each selected endpoint at most once
+PASS /read-timeout applies bounded and method-safe retry policy
+PASS /read-timeout attempts each selected endpoint at most once
+PASS /timeout-off applies bounded and method-safe retry policy
+PASS /timeout-off attempts each selected endpoint at most once
+PASS /custom applies bounded and method-safe retry policy
+PASS /custom attempts each selected endpoint at most once
+PASS /http-500 applies bounded and method-safe retry policy
+PASS /http-500 attempts each selected endpoint at most once
+PASS /http-502 applies bounded and method-safe retry policy
+PASS /http-502 attempts each selected endpoint at most once
+PASS /http-503 applies bounded and method-safe retry policy
+PASS /http-503 attempts each selected endpoint at most once
+PASS /http-504 applies bounded and method-safe retry policy
+PASS /http-504 attempts each selected endpoint at most once
+PASS /http-403 applies bounded and method-safe retry policy
+PASS /http-403 attempts each selected endpoint at most once
+PASS /http-404 applies bounded and method-safe retry policy
+PASS /http-404 attempts each selected endpoint at most once
+PASS /http-429 applies bounded and method-safe retry policy
+PASS /http-429 attempts each selected endpoint at most once
+PASS an incomplete response body is never retried after final headers
+PASS forwarded early hints prevent retrying a different response
+PASS large pending uploads use an anonymous temporary file
+PASS buffering does not contact the origin before the upload completes
+PASS disk-buffered uploads preserve every byte
+PASS proxy_request_buffering off starts forwarding before upload EOF
+PASS streamed uploads preserve the body
+PASS buffered idle uploads stop without contacting an origin
+PASS Content-Length limits reject oversized buffered uploads
+PASS chunked uploads buffer and forward their decoded bytes
+PASS buffering preserves request trailers
+PASS buffering sends 100 Continue before waiting for the upload
+PASS buffered forwarding does not ask the origin for another 100 Continue
+PASS cancelled partial uploads release their spool without contacting an origin
+PASS a client reset releases a completed upload while its origin is still blocked
+PASS HTTP/2 buffered uploads retry with the complete body
+PASS HTTP/2 upstream connect failover preserves uploads
+PASS HTTP/3 buffered uploads retry with the complete body
+PASS --request-ms retains one absolute deadline across retry attempts
+PASS the Gateway request deadline also bounds buffering before origin selection
+PASS --backend-ms retains one absolute deadline across retry attempts
+PASS the Gateway cache fixture publishes a complete representation
+PASS stale fallback cannot replace an expired Gateway backend deadline
+PASS a retried HTTP 503 marks its failed endpoint while delivering the healthy response
+PASS a single-peer fast path counts configured HTTP 503 as an endpoint failure
+PASS HTTP 403 retry does not eject an otherwise healthy endpoint
+77 checks passed

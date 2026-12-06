@@ -22,6 +22,54 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+#[derive(clap::Args)]
+struct ControllerArgs {
+    /// Restrict application watches to these namespaces; repeat for multiple namespaces.
+    #[arg(long = "watch-namespace")]
+    watch_namespaces: Vec<String>,
+    #[arg(long)]
+    publish_service: String,
+    #[arg(long, default_value = "0.0.0.0:8080")]
+    http_listen: SocketAddr,
+    #[arg(long, default_value = "0.0.0.0:8443")]
+    https_listen: SocketAddr,
+    #[arg(long, default_value = "0.0.0.0:9090")]
+    admin: SocketAddr,
+    #[arg(long, env = "POD_NAME")]
+    identity: Option<String>,
+    #[command(flatten)]
+    forwarding: rgnix::identity::Forwarding,
+    #[command(flatten)]
+    limits: runtime::Limits,
+    #[command(flatten)]
+    otlp: rgnix::otlp::Options,
+    #[command(flatten)]
+    diagnostics: rgnix::diagnostics::Options,
+}
+
+impl ControllerArgs {
+    fn listeners(&self, http2_plaintext: bool) -> Vec<Listener> {
+        [
+            (self.http_listen, false, http2_plaintext),
+            (self.https_listen, true, true),
+        ]
+        .into_iter()
+        .map(|(address, tls, http2)| Listener {
+            address,
+            tls,
+            http2,
+            proxy_protocol: self.forwarding.proxy_protocol,
+            proxy_trusted: self.forwarding.trusted_proxy.clone(),
+        })
+        .collect()
+    }
+    fn identity(&self) -> String {
+        self.identity
+            .clone()
+            .unwrap_or_else(|| format!("rgnix-{}", std::process::id()))
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Wait for all discovered controller replicas to accept the expected configuration digest.
@@ -40,30 +88,12 @@ enum Command {
     Gateway {
         #[arg(long)]
         gateway: String,
-        #[arg(long)]
-        publish_service: String,
-        #[arg(long = "watch-namespace")]
-        watch_namespaces: Vec<String>,
-        #[arg(long, default_value = "0.0.0.0:8080")]
-        http_listen: SocketAddr,
-        #[arg(long, default_value = "0.0.0.0:8443")]
-        https_listen: SocketAddr,
         #[arg(long, default_value_t = 80)]
         http_port: u16,
         #[arg(long, default_value_t = 443)]
         https_port: u16,
-        #[arg(long, default_value = "0.0.0.0:9090")]
-        admin: SocketAddr,
-        #[arg(long, env = "POD_NAME")]
-        identity: Option<String>,
         #[command(flatten)]
-        forwarding: rgnix::identity::Forwarding,
-        #[command(flatten)]
-        limits: runtime::Limits,
-        #[command(flatten)]
-        otlp: rgnix::otlp::Options,
-        #[command(flatten)]
-        diagnostics: rgnix::diagnostics::Options,
+        common: ControllerArgs,
     },
     Serve {
         #[arg(short = 'c', long)]
@@ -119,27 +149,8 @@ enum Command {
     Ingress {
         #[arg(long, default_value = "rgnix")]
         ingress_class: String,
-        /// Restrict application watches to these namespaces; repeat for multiple namespaces.
-        #[arg(long = "watch-namespace")]
-        watch_namespaces: Vec<String>,
-        #[arg(long)]
-        publish_service: String,
-        #[arg(long, default_value = "0.0.0.0:8080")]
-        http_listen: SocketAddr,
-        #[arg(long, default_value = "0.0.0.0:8443")]
-        https_listen: SocketAddr,
-        #[arg(long, default_value = "0.0.0.0:9090")]
-        admin: SocketAddr,
         #[command(flatten)]
-        forwarding: rgnix::identity::Forwarding,
-        #[arg(long, env = "POD_NAME")]
-        identity: Option<String>,
-        #[command(flatten)]
-        limits: runtime::Limits,
-        #[command(flatten)]
-        otlp: rgnix::otlp::Options,
-        #[command(flatten)]
-        diagnostics: rgnix::diagnostics::Options,
+        common: ControllerArgs,
     },
 }
 fn main() -> Result<()> {
@@ -151,29 +162,21 @@ fn main() -> Result<()> {
         Command::Migrate { command } => rgnix::migration::run(command),
         Command::Gateway {
             gateway,
-            publish_service,
-            watch_namespaces,
-            http_listen,
-            https_listen,
             http_port,
             https_port,
-            admin,
-            identity,
-            forwarding,
-            limits,
-            otlp,
-            diagnostics,
+            common,
         } => {
             let (namespace, name) = gateway
                 .split_once('/')
                 .context("gateway must be namespace/name")?;
-            let (publish_namespace, publish_service) = publish_service
+            let (publish_namespace, publish_service) = common
+                .publish_service
                 .split_once('/')
                 .context("publish-service must be namespace/name")?;
             anyhow::ensure!(
                 [namespace, name, publish_namespace, publish_service]
                     .into_iter()
-                    .chain(watch_namespaces.iter().map(String::as_str))
+                    .chain(common.watch_namespaces.iter().map(String::as_str))
                     .all(rgnix::tenancy::namespace_name),
                 "invalid Kubernetes name or namespace"
             );
@@ -181,38 +184,30 @@ fn main() -> Result<()> {
                 http_port > 0
                     && https_port > 0
                     && http_port != https_port
-                    && http_listen != https_listen,
+                    && common.http_listen != common.https_listen,
                 "HTTP and HTTPS need distinct nonzero ports and addresses"
             );
+            let listeners = common.listeners(true);
+            let identity = common.identity();
             let options = rgnix::gateway::Options {
                 namespace: namespace.into(),
                 name: name.into(),
-                namespaces: watch_namespaces,
+                namespaces: common.watch_namespaces,
                 publish_namespace: publish_namespace.into(),
                 publish_service: publish_service.into(),
-                identity: identity.unwrap_or_else(|| format!("rgnix-{}", std::process::id())),
+                identity,
                 http_port,
                 https_port,
-                identity_policy: forwarding.policy()?,
+                identity_policy: common.forwarding.policy()?,
             };
-            let listeners = [(http_listen, false), (https_listen, true)]
-                .into_iter()
-                .map(|(address, tls)| Listener {
-                    address,
-                    tls,
-                    http2: true,
-                    proxy_protocol: forwarding.proxy_protocol,
-                    proxy_trusted: forwarding.trusted_proxy.clone(),
-                })
-                .collect();
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),
-                Arc::new(Compiler::for_runtime(limits.max_plugin_instances)?),
+                Arc::new(Compiler::for_runtime(common.limits.max_plugin_instances)?),
                 Source::Gateway(options),
-                admin,
-                limits,
-                otlp,
-                diagnostics,
+                common.admin,
+                common.limits,
+                common.otlp,
+                common.diagnostics,
             )
         }
         Command::Diff { config, against } => {
@@ -339,64 +334,41 @@ fn main() -> Result<()> {
         }
         Command::Ingress {
             ingress_class,
-            watch_namespaces,
-            publish_service,
-            http_listen,
-            https_listen,
-            admin,
-            identity,
-            forwarding,
-            limits,
-            otlp,
-            diagnostics,
+            common,
         } => {
-            let (namespace, service) = publish_service
+            let (namespace, service) = common
+                .publish_service
                 .split_once('/')
                 .context("publish-service must be namespace/name")?;
             anyhow::ensure!(
                 !namespace.is_empty() && !service.is_empty(),
                 "publish-service must be namespace/name"
             );
-            let identity = identity.unwrap_or_else(|| format!("rgnix-{}", std::process::id()));
-            let identity_policy = forwarding.policy()?;
-            let listeners = vec![
-                Listener {
-                    address: http_listen,
-                    tls: false,
-                    http2: false,
-                    proxy_protocol: forwarding.proxy_protocol,
-                    proxy_trusted: forwarding.trusted_proxy.clone(),
-                },
-                Listener {
-                    address: https_listen,
-                    tls: true,
-                    http2: true,
-                    proxy_protocol: forwarding.proxy_protocol,
-                    proxy_trusted: forwarding.trusted_proxy.clone(),
-                },
-            ];
             anyhow::ensure!(
-                watch_namespaces
+                common
+                    .watch_namespaces
                     .iter()
                     .all(|n| rgnix::tenancy::namespace_name(n)),
                 "invalid watched namespace"
             );
+            let listeners = common.listeners(false);
+            let identity = common.identity();
             let options = ingress::Options {
-                namespaces: watch_namespaces,
+                namespaces: common.watch_namespaces,
                 class: ingress_class,
                 publish_namespace: namespace.into(),
                 publish_service: service.into(),
                 identity,
-                identity_policy,
+                identity_policy: common.forwarding.policy()?,
             };
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),
-                Arc::new(Compiler::for_runtime(limits.max_plugin_instances)?),
+                Arc::new(Compiler::for_runtime(common.limits.max_plugin_instances)?),
                 Source::Ingress(options),
-                admin,
-                limits,
-                otlp,
-                diagnostics,
+                common.admin,
+                common.limits,
+                common.otlp,
+                common.diagnostics,
             )
         }
     }

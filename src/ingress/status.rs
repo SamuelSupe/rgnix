@@ -4,12 +4,11 @@ use anyhow::Result;
 use futures::{StreamExt, stream};
 use k8s_openapi::{
     api::{
-        coordination::v1::{Lease, LeaseSpec},
         core::v1::{Event, EventSource, ObjectReference, Service},
         networking::v1::Ingress,
     },
-    apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta, Time},
-    chrono::{TimeDelta, Utc},
+    apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time},
+    chrono::Utc,
 };
 use kube::{
     Api, Client, ResourceExt,
@@ -28,7 +27,7 @@ pub(super) async fn run(
     options: Options,
     mut changed: tokio::sync::watch::Receiver<Report>,
     telemetry: Arc<Telemetry>,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
 ) {
     let reporter = Reporter::new(client, options, telemetry.clone());
     let mut published_events = BTreeSet::new();
@@ -151,70 +150,16 @@ impl Reporter {
         }
     }
     pub(super) async fn leader(&self, timeout: Duration) -> Result<bool> {
-        let result = tokio::time::timeout(timeout, self.claim_lease()).await;
-        let outcome = match &result {
-            Ok(Ok(true)) => "acquired",
-            Ok(Ok(false)) => {
-                self.telemetry
-                    .controller
-                    .leader_until
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                "contended"
-            }
-            Ok(Err(_)) => "error",
-            Err(_) => "timeout",
-        };
-        self.telemetry
-            .controller
-            .lease_results
-            .with_label_values(&[outcome])
-            .inc();
-        result?
-    }
-    async fn claim_lease(&self) -> Result<bool> {
-        let api = Api::<Lease>::namespaced(self.client.clone(), &self.options.publish_namespace);
         let name = format!("{}-leader", self.options.class);
-        let now = Utc::now();
-        let current = api.get_opt(&name).await?;
-        if let Some(lease) = &current
-            && let Some(spec) = &lease.spec
-        {
-            let fresh = spec.renew_time.as_ref().is_some_and(|t| {
-                t.0 + TimeDelta::seconds(i64::from(spec.lease_duration_seconds.unwrap_or(30))) > now
-            });
-            if fresh && spec.holder_identity.as_deref() != Some(&self.options.identity) {
-                return Ok(false);
-            }
-        }
-        let mut lease = current.clone().unwrap_or_else(|| Lease {
-            metadata: ObjectMeta {
-                name: Some(name.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        lease.spec = Some(LeaseSpec {
-            holder_identity: Some(self.options.identity.clone()),
-            lease_duration_seconds: Some(30),
-            renew_time: Some(MicroTime(now)),
-            ..Default::default()
-        });
-        let result = if current.is_some() {
-            api.replace(&name, &PostParams::default(), &lease).await
-        } else {
-            api.create(&PostParams::default(), &lease).await
-        };
-        match result {
-            Ok(_) => {
-                self.telemetry
-                    .controller
-                    .leader_until
-                    .store(now.timestamp() + 30, std::sync::atomic::Ordering::Relaxed);
-                Ok(true)
-            }
-            Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        super::k8s::claim_lease(
+            &self.client,
+            &self.options.publish_namespace,
+            &name,
+            &self.options.identity,
+            &self.telemetry,
+            timeout,
+        )
+        .await
     }
     async fn update_status(&self, ingresses: &[Arc<Ingress>]) -> Result<()> {
         let timeout = Duration::from_secs(5);

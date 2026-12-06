@@ -1,6 +1,6 @@
 # 入口策略、认证、调度与诊断
 
-这些功能同时使用现有不可变路由快照、编译式 RGL 和流式代理。独立模式通过 SIGHUP 发布配置；Ingress 的应用策略和脚本一起保存有效版本。默认不启用认证、限流、主动健康检查、响应压缩或 trace 导出；自动请求重试仍关闭。
+这些功能同时使用现有不可变路由快照、编译式 RGL 和流式代理。独立模式通过 SIGHUP 发布配置；Ingress 的应用策略和脚本一起保存有效版本。默认不启用认证、限流、主动健康检查、响应压缩或 trace 导出；文件模式 Hyper 默认启用有安全边界的上游切换，资源生成路由保留流式、不重试的默认值，见[请求策略](proxy-request.md)。
 
 ## 可信代理与访问控制
 
@@ -86,7 +86,7 @@ location / {
 
 黏性 Cookie 使用 Path=/、Max-Age=86400、HttpOnly、SameSite=Lax；HTTPS 增加 Secure。不同服务应使用不同 Cookie 名。后端摘除时哈希选择另一个健康节点，恢复后可能返回原节点；不是业务会话复制或永久后端绑定。
 
-主动检查默认关闭；启用后新节点在首次成功探测前不可选，之后按每次结果摘除/恢复。探测沿用路由的协议、SNI、CA 和客户端证书；不同 TLS 设置使用独立健康状态。探测为 HTTP GET，不是 gRPC Health Checking RPC。被动传输故障隔离同时生效，当前业务请求不重试。
+主动检查默认关闭；启用后新节点在首次成功探测前不可选，之后按每次结果摘除/恢复。探测沿用路由的协议、SNI、CA 和客户端证书；不同 TLS 设置使用独立健康状态。探测为 HTTP GET，不是 gRPC Health Checking RPC。被动故障隔离同时生效；文件模式 Hyper 的请求切换遵守[重试安全边界](proxy-request.md)。
 
 域名在初次加载时使用系统解析，运行期间在控制面按 DNS TTL 刷新 A/AAAA；刷新间隔限制为 1s..1h。固定 IP 不做 DNS 请求。每次查询最多等待 2s，失败后约 5s 重试，最多保留上次成功答案 60s，随后撤下过期地址。地址替换不取消已经选定旧地址的请求。Kubernetes Service 后端完全使用 EndpointSlice，不依赖这套 DNS 刷新。
 
@@ -126,7 +126,7 @@ alias 只在 location，固定路径替换匹配前缀，支持目录和精确�
 
 gzip/brotli 支持 H/S/L，默认 off。`gzip_comp_level` / `brotli_comp_level` 1..9，on 默认分别 1/4；当前实现设置 level 会启用相应算法。`gzip_min_length` 默认 1024，`gzip_types` 对两种算法共同生效，始终包含 text/html；默认另含 text/plain、text/css、application/javascript、application/json、image/svg+xml。
 
-只变换 200、允许 MIME、未压缩、满足最小已知长度的响应。HEAD、Range/206、请求或响应的 no-transform、gRPC、SSE 不压缩；即使显式把 gRPC/SSE 加入 MIME 表也不会变换。协商遵守质量权重、q=0 和通配排除。未知长度允许流式压缩；调整 Content-Length/ETag/Vary，保持背压。不增加整响应缓存或磁盘缓冲。
+只变换 200、允许 MIME、未压缩、满足最小已知长度的响应。HEAD、Range/206、请求或响应的 no-transform、gRPC、SSE 不压缩；即使显式把 gRPC/SSE 加入 MIME 表也不会变换。协商遵守质量权重、q=0 和通配排除。未知长度允许流式压缩；调整 Content-Length/ETag/Vary，保持背压。压缩自身不增加整响应聚合；Hyper 代理的可配置响应缓冲与压缩前磁盘缓存见[缓存与缓冲](proxy-cache.md)。
 
 ## 诊断与回退
 
@@ -200,6 +200,6 @@ trace 支持 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT/HEADERS/CERTIFICATE/TIMEOUT/PRO
 
 源码已加入预置数据面的 [Gateway API](gateway-api.md)、[迁移工具](migration.md)和[正式发行流水线](releases.md)。Gateway 预览支持 GatewayClass、Gateway、HTTPRoute、GRPCRoute 和 ReferenceGrant；尚未获得上游 conformance 认证，有效插件与策略已使用绑定 UID 的 ConfigMap 检查点持久化；异步写入边界及不支持的字段见兼容说明。
 
-后续范围仍包括响应缓存、HTTP/3、完整 Lua/NGINX 兼容、正则和嵌套 location、rewrite/map/if，以及 Gateway 基础设施自动置备和其余策略能力。
+Hyper 已加入可配置代理[响应缓存与缓冲](proxy-cache.md)及可选 [HTTP/3](hyper-experimental.md#可选-http3)。后续范围仍包括完整 Lua/NGINX 兼容、正则和嵌套 location、rewrite/map/if，以及 Gateway 基础设施自动置备和其余策略能力。
 
 命名空间配额、Service 灰度、镜像、自动回退、管理角色和日志字段策略参见[平台策略及变更管理](platform-policies.zh-CN.md)。

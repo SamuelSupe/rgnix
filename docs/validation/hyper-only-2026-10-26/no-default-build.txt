@@ -1,0 +1,33 @@
+   Compiling tokio v1.53.1
+   Compiling futures-io v0.3.34
+   Compiling futures-util v0.3.34
+   Compiling futures-executor v0.3.34
+   Compiling getrandom v0.4.3
+   Compiling futures v0.3.34
+   Compiling uuid v1.26.1
+   Compiling moka v0.12.16
+   Compiling opentelemetry_sdk v0.32.1
+   Compiling tokio-util v0.7.19
+   Compiling backon v1.6.0
+   Compiling h2 v0.4.19
+   Compiling tower v0.5.3
+   Compiling tower-http v0.6.11
+   Compiling tokio-native-tls v0.3.1
+   Compiling hickory-proto v0.25.2
+   Compiling hyper v1.11.1
+   Compiling hyper v1.11.1 (/Users/livesite/Documents/ChatGPT/rgnix/vendor/hyper)
+   Compiling hyper-util v0.1.20
+   Compiling hyper-openssl v0.10.2
+   Compiling hyper-timeout v0.5.2
+   Compiling hyper-tls v0.6.0
+   Compiling kube-client v2.0.1
+   Compiling hickory-resolver v0.25.2
+   Compiling reqwest v0.12.28
+   Compiling kube-runtime v2.0.1
+   Compiling opentelemetry-proto v0.32.0
+   Compiling hyper-util v0.1.20 (/Users/livesite/Documents/ChatGPT/rgnix/vendor/hyper-util)
+   Compiling kube v2.0.1
+   Compiling tokio-openssl v0.6.5
+   Compiling tempfile v3.27.0
+   Compiling rgnix v0.5.0 (/Users/livesite/Documents/ChatGPT/rgnix)
+    Finished `dev` profile [unoptimized] target(s) in 1m 24s

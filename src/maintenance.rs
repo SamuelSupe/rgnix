@@ -1,7 +1,7 @@
 use crate::runtime::Shared;
+use crate::runtime::{BackgroundService, ShutdownWatch};
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 pub struct Maintenance(pub Arc<Shared>);

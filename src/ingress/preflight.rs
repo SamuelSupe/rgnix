@@ -8,23 +8,10 @@ pub(crate) struct PreviewInput {
     pub(super) history: Arc<History>,
 }
 
-pub(crate) fn validate(shared: &Shared, mut candidate: Ingress) -> Result<serde_json::Value> {
-    let mut input = shared
-        .ingress_preview
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .context("Ingress cache is not ready")?;
-    let namespace = candidate
-        .namespace()
-        .context("Ingress namespace is required")?;
-    let name = candidate.name_any();
+fn check_managed(input: &PreviewInput, candidate: &Ingress, namespace: Option<&str>) -> Result<()> {
     ensure!(
-        crate::tenancy::namespace_name(&namespace) && !name.is_empty(),
-        "Ingress namespace/name is required"
-    );
-    ensure!(
-        input.options.namespaces.is_empty() || input.options.namespaces.contains(&namespace),
+        input.options.namespaces.is_empty()
+            || namespace.is_none_or(|ns| input.options.namespaces.iter().any(|n| n == ns)),
         "namespace is outside controller watch scope"
     );
     let spec = candidate
@@ -54,6 +41,25 @@ pub(crate) fn validate(shared: &Shared, mut candidate: Ingress) -> Result<serde_
         ),
         "Ingress selects a different class"
     );
+    Ok(())
+}
+
+pub(crate) fn validate(shared: &Shared, mut candidate: Ingress) -> Result<serde_json::Value> {
+    let mut input = shared
+        .ingress_preview
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .context("Ingress cache is not ready")?;
+    let namespace = candidate
+        .namespace()
+        .context("Ingress namespace is required")?;
+    let name = candidate.name_any();
+    ensure!(
+        crate::tenancy::namespace_name(&namespace) && !name.is_empty(),
+        "Ingress namespace/name is required"
+    );
+    check_managed(&input, &candidate, Some(&namespace))?;
     if let Some(previous) = input
         .resources
         .ingresses
@@ -101,18 +107,14 @@ pub(crate) fn validate(shared: &Shared, mut candidate: Ingress) -> Result<serde_
         .filter(|d| matches!(d.reason, "UnavailableBackend" | "TrafficRolledBack"))
         .map(|d| serde_json::json!({"reason":d.reason,"message":d.message}))
         .collect();
-    ensure!(
-        active.version == shared.snapshot.load().version
-            && controls.digest == shared.controls.active.load().digest,
-        "configuration changed during preflight; retry"
-    );
-    let scope = crate::diagnostics::auth::Principal {
-        name: "preflight".into(),
-        role: crate::diagnostics::auth::Role::Reader,
-        namespaces: Some(BTreeSet::from([namespace])),
-    };
-    Ok(
-        serde_json::json!({"valid":errors.is_empty(),"errors":errors,"warnings":warnings,"base_version":active.version,"diff":crate::diagnostics::preflight::diff(&scope.view(&active),&scope.view(&next))}),
+    super::k8s::preflight_result(
+        shared,
+        &active,
+        &controls.digest,
+        &next,
+        Some(namespace),
+        errors,
+        warnings,
     )
 }
 
@@ -122,31 +124,5 @@ pub(crate) fn managed(shared: &Shared, candidate: &Ingress) -> Result<bool> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let input = input.as_ref().context("Ingress cache is not ready")?;
-    if !input.options.namespaces.is_empty()
-        && candidate
-            .namespace()
-            .is_some_and(|ns| !input.options.namespaces.contains(&ns))
-    {
-        return Ok(false);
-    }
-    let Some(spec) = &candidate.spec else {
-        return Ok(false);
-    };
-    let Some(class) = input.resources.classes.iter().find(|c| {
-        c.name_any() == input.options.class
-            && c.spec
-                .as_ref()
-                .is_some_and(|s| s.controller.as_deref() == Some(CONTROLLER))
-    }) else {
-        return Ok(false);
-    };
-    Ok(spec.ingress_class_name.as_ref().map_or_else(
-        || {
-            class
-                .annotations()
-                .get("ingressclass.kubernetes.io/is-default-class")
-                .is_some_and(|v| v == "true")
-        },
-        |c| c == &input.options.class,
-    ))
+    Ok(check_managed(input, candidate, candidate.namespace().as_deref()).is_ok())
 }

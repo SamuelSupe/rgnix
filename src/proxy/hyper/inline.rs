@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) type Observer = Arc<dyn Fn(bool, Duration) + Send + Sync>;
+pub(crate) type Observer = Arc<dyn Fn(bool, Duration) + Send + Sync>;
 type Connection = Pin<Box<http1::InlineConnection<UpstreamIo<super::tls::Stream>, RequestBody>>>;
 
 struct Exchange {
@@ -35,7 +35,7 @@ struct Idle {
 
 type IdleBuckets = Vec<(SocketAddr, Vec<Idle>)>;
 
-pub(super) struct Client {
+pub(crate) struct Client {
     connector: Connector,
     observer: Observer,
     idle: Mutex<IdleBuckets>,
@@ -46,6 +46,16 @@ pub(super) struct Client {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(crate) fn idle_count(&self, address: SocketAddr) -> usize {
+        self.idle
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(addr, _)| *addr == address)
+            .map_or(0, |(_, entries)| entries.len())
+    }
+
     pub fn new(
         connector: Connector,
         observer: Observer,
@@ -139,6 +149,14 @@ impl Client {
             return;
         };
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let address = exchange.address;
+        if idle
+            .iter()
+            .find(|(key, _)| *key == address)
+            .is_some_and(|(_, entries)| entries.len() >= self.maximum)
+        {
+            return;
+        }
         let mut permit = self.budget.acquire();
         if permit.is_none() {
             // Match the legacy pool's eviction policy: replace this client's
@@ -161,7 +179,6 @@ impl Client {
         let Some(permit) = permit else {
             return;
         };
-        let address = exchange.address;
         let slot = idle
             .iter()
             .position(|(key, _)| *key == address)
@@ -307,7 +324,7 @@ impl Body for InlineBody {
 }
 
 #[derive(Debug)]
-pub(super) struct Failure {
+pub(crate) struct Failure {
     error: BoxError,
     connect: bool,
 }

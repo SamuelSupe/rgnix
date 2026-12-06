@@ -2,7 +2,6 @@ use super::Telemetry;
 use super::sharded::{Counter as IntCounter, Histogram};
 use std::sync::OnceLock;
 
-#[cfg(feature = "hyper-experimental")]
 pub(crate) struct BackendMetrics {
     pub connect: [Histogram; 2],
     pub headers: Histogram,
@@ -10,7 +9,6 @@ pub(crate) struct BackendMetrics {
     results: [IntCounter; 2],
 }
 
-#[cfg(feature = "hyper-experimental")]
 impl BackendMetrics {
     pub(crate) fn new(telemetry: &Telemetry, backend: &str) -> Option<Self> {
         // Overflow observations keep the original path so every observation

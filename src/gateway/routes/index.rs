@@ -1,6 +1,11 @@
 use super::{Entry, ListenerRoutes, PathMatch, RequestData, Route};
 use std::{
-    borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, net::SocketAddr, sync::Arc,
+    borrow::Cow,
+    cell::OnceCell,
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    sync::Arc,
 };
 
 type Query<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
@@ -34,21 +39,21 @@ impl Hosts {
     fn insert(&mut self, pattern: &str, id: usize) {
         if pattern.is_empty() {
             self.fallback = Some(id);
+        } else if let Some(suffix) = pattern.strip_prefix("*.") {
+            self.wildcard.insert(suffix.into(), id);
         } else {
             self.exact.insert(pattern.into(), id);
-            if let Some(suffix) = pattern.strip_prefix("*.") {
-                self.wildcard.insert(suffix.into(), id);
-            }
         }
     }
 
     fn matching<'a>(&'a self, host: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let literal_wildcard = host.starts_with("*.");
         self.exact
             .get(host)
             .copied()
             .into_iter()
-            .chain(host.match_indices('.').filter_map(|(dot, _)| {
-                (dot > 0)
+            .chain(host.match_indices('.').filter_map(move |(dot, _)| {
+                (!literal_wildcard && dot > 0)
                     .then(|| self.wildcard.get(&host[dot + 1..]).copied())
                     .flatten()
             }))
@@ -57,10 +62,162 @@ impl Hosts {
 }
 
 #[derive(Default)]
+struct Bucket {
+    // Nested maps avoid per-request tuple String allocations on lookup.
+    grpc_exact: HashMap<String, HashMap<String, Vec<usize>>>,
+    grpc_service: HashMap<String, Vec<usize>>,
+    grpc_any: Vec<usize>,
+    by_query: HashMap<String, HashMap<String, Vec<usize>>>,
+    by_header: HashMap<String, HashMap<String, Vec<usize>>>,
+    unindexed: Vec<usize>,
+}
+
+impl Bucket {
+    fn from_ids(ids: Vec<usize>, entries: &[Entry], index: &ListenerIndex) -> Self {
+        let mut bucket = Self::default();
+        let mut http_ids = Vec::new();
+        for id in ids {
+            let entry = &entries[id];
+            if entry.grpc {
+                let svc = entry
+                    .matcher
+                    .method
+                    .as_ref()
+                    .and_then(|m| m.get("service"))
+                    .and_then(|v| v.as_str());
+                let meth = entry
+                    .matcher
+                    .method
+                    .as_ref()
+                    .and_then(|m| m.get("method"))
+                    .and_then(|v| v.as_str());
+                match (svc, meth) {
+                    (Some(s), Some(m)) => bucket
+                        .grpc_exact
+                        .entry(s.into())
+                        .or_default()
+                        .entry(m.into())
+                        .or_default()
+                        .push(id),
+                    (Some(s), None) => bucket.grpc_service.entry(s.into()).or_default().push(id),
+                    _ => bucket.grpc_any.push(id),
+                }
+            } else {
+                http_ids.push(id);
+            }
+        }
+        if http_ids.len() > 16 {
+            for id in http_ids {
+                let entry = &entries[id];
+                if let Some(q) = entry.matcher.query_params.first() {
+                    bucket
+                        .by_query
+                        .entry(q.name.clone())
+                        .or_default()
+                        .entry(q.value.clone())
+                        .or_default()
+                        .push(id);
+                } else if let Some(h) = entry.matcher.headers.first() {
+                    bucket
+                        .by_header
+                        .entry(h.name.to_ascii_lowercase())
+                        .or_default()
+                        .entry(h.value.clone())
+                        .or_default()
+                        .push(id);
+                } else {
+                    bucket.unindexed.push(id);
+                }
+            }
+        } else {
+            bucket.unindexed = http_ids;
+        }
+        let sort_ids = |v: &mut Vec<usize>| {
+            v.sort_unstable_by(|a, b| index.compare(*b, *a, entries));
+        };
+        for m in bucket.grpc_exact.values_mut() {
+            for v in m.values_mut() {
+                sort_ids(v);
+            }
+        }
+        for v in bucket.grpc_service.values_mut() {
+            sort_ids(v);
+        }
+        sort_ids(&mut bucket.grpc_any);
+        for m in bucket.by_query.values_mut() {
+            for v in m.values_mut() {
+                sort_ids(v);
+            }
+        }
+        for m in bucket.by_header.values_mut() {
+            for v in m.values_mut() {
+                sort_ids(v);
+            }
+        }
+        sort_ids(&mut bucket.unindexed);
+        bucket
+    }
+
+    fn select(
+        &self,
+        listener: &ListenerIndex,
+        entries: &[Entry],
+        input: &Input<'_>,
+        best: &mut Option<usize>,
+    ) {
+        if !self.grpc_exact.is_empty() || !self.grpc_service.is_empty() || !self.grpc_any.is_empty()
+        {
+            if let Some((svc, meth)) = input
+                .request
+                .path
+                .strip_prefix('/')
+                .and_then(|p| p.split_once('/'))
+                && !svc.is_empty()
+                && !meth.is_empty()
+                && !meth.contains('/')
+            {
+                if let Some(ids) = self.grpc_exact.get(svc).and_then(|m| m.get(meth)) {
+                    listener.select(ids, entries, input, best);
+                }
+                if let Some(ids) = self.grpc_service.get(svc) {
+                    listener.select(ids, entries, input, best);
+                }
+            }
+            if !self.grpc_any.is_empty() {
+                listener.select(&self.grpc_any, entries, input, best);
+            }
+        }
+        if !self.by_query.is_empty() && !input.request.query.is_empty() {
+            for (k, v) in input.query() {
+                if let Some(ids) = self
+                    .by_query
+                    .get(k.as_ref())
+                    .and_then(|m| m.get(v.as_ref()))
+                {
+                    listener.select(ids, entries, input, best);
+                }
+            }
+        }
+        if !self.by_header.is_empty() {
+            for (name, values) in &self.by_header {
+                if let Some(val) = input.request.headers.get(name)
+                    && let Some(ids) = values.get(val)
+                {
+                    listener.select(ids, entries, input, best);
+                }
+            }
+        }
+        if !self.unindexed.is_empty() {
+            listener.select(&self.unindexed, entries, input, best);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Paths {
-    exact: BTreeMap<String, Vec<usize>>,
-    prefix: BTreeMap<String, Vec<usize>>,
-    other: Vec<usize>,
+    exact: HashMap<String, Bucket>,
+    prefix: HashMap<String, Bucket>,
+    other: Bucket,
 }
 
 struct Predicate {
@@ -98,10 +255,11 @@ impl Index {
         address: SocketAddr,
         request: &RequestData,
     ) -> Option<Arc<Route>> {
-        let host = if request.host.bytes().any(|c| c.is_ascii_uppercase()) {
-            Cow::Owned(request.host.to_ascii_lowercase())
+        let raw_host = request.host.trim_end_matches('.');
+        let host = if raw_host.bytes().any(|c| c.is_ascii_uppercase()) {
+            Cow::Owned(raw_host.to_ascii_lowercase())
         } else {
-            Cow::Borrowed(request.host.as_str())
+            Cow::Borrowed(raw_host)
         };
         let id = self.addresses.get(&address)?.matching(&host).next()?;
         let listener = &self.listeners[id];
@@ -111,7 +269,10 @@ impl Index {
             query: OnceCell::new(),
         };
         if let [entry] = entries.as_slice() {
-            return (super::host_rank(&entry.hostname, &host).is_some()
+            let host_ok = !host.starts_with("*.")
+                && super::host_rank(&entry.hostname, &host).is_some()
+                || (entry.hostname.is_empty());
+            return (host_ok
                 && entry
                     .matcher
                     .matches(entry, &input, &listener.predicates[0].headers))
@@ -120,8 +281,8 @@ impl Index {
         for host_id in listener.hosts.matching(&host) {
             let paths = &listener.paths[host_id];
             let mut best = None;
-            if let Some(ids) = paths.exact.get(&request.path) {
-                listener.select(ids, entries, &input, &mut best);
+            if let Some(bucket) = paths.exact.get(&request.path) {
+                bucket.select(listener, entries, &input, &mut best);
             }
             for prefix in std::iter::once(request.path.as_str()).chain(
                 request
@@ -131,11 +292,11 @@ impl Index {
                     .filter(|(slash, _)| *slash > 0)
                     .map(|(slash, _)| &request.path[..slash]),
             ) {
-                if let Some(ids) = paths.prefix.get(prefix) {
-                    listener.select(ids, entries, &input, &mut best);
+                if let Some(bucket) = paths.prefix.get(prefix) {
+                    bucket.select(listener, entries, &input, &mut best);
                 }
             }
-            listener.select(&paths.other, entries, &input, &mut best);
+            paths.other.select(listener, entries, &input, &mut best);
             if let Some(id) = best {
                 return Some(entries[id].route.clone());
             }
@@ -146,7 +307,13 @@ impl Index {
 
 impl ListenerIndex {
     fn build(entries: &[Entry]) -> Self {
-        let mut groups: BTreeMap<&str, Paths> = BTreeMap::new();
+        #[derive(Default)]
+        struct RawPaths {
+            exact: HashMap<String, Vec<usize>>,
+            prefix: HashMap<String, Vec<usize>>,
+            other: Vec<usize>,
+        }
+        let mut groups: BTreeMap<&str, RawPaths> = BTreeMap::new();
         let predicates = entries
             .iter()
             .enumerate()
@@ -179,15 +346,20 @@ impl ListenerIndex {
             paths: Vec::with_capacity(groups.len()),
             predicates,
         };
-        for (host, mut paths) in groups {
-            for ids in paths
-                .exact
-                .values_mut()
-                .chain(paths.prefix.values_mut())
-                .chain(std::iter::once(&mut paths.other))
-            {
-                ids.sort_unstable_by(|a, b| index.compare(*b, *a, entries));
-            }
+        for (host, raw) in groups {
+            let paths = Paths {
+                exact: raw
+                    .exact
+                    .into_iter()
+                    .map(|(k, ids)| (k, Bucket::from_ids(ids, entries, &index)))
+                    .collect(),
+                prefix: raw
+                    .prefix
+                    .into_iter()
+                    .map(|(k, ids)| (k, Bucket::from_ids(ids, entries, &index)))
+                    .collect(),
+                other: Bucket::from_ids(raw.other, entries, &index),
+            };
             index.hosts.insert(host, index.paths.len());
             index.paths.push(paths);
         }

@@ -12,13 +12,13 @@ kill -HUP PID
 kill -TERM PID
 ```
 
-SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS/HTTP2 选项变化拒绝热更新。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；网关不自动重放业务请求，非幂等请求的重试应由客户端与业务幂等契约共同决定。
+SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS/HTTP2 选项变化拒绝热更新。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
 
 相对 root、include、证书、脚本和日志路径均基于主配置文件目录。挂载示例目录只读时无需其他数据卷；日志默认写 stdout/stderr。使用文件日志时预先创建可写目录；显式错误日志在加载配置时检查可打开，访问日志按需打开，两者通过有界后台队列写入。`rgnix_log_rotation` 提供大小/UTC 时间轮转、保留份数及 gzip；SIGUSR1 重开文件，可配合外部 logrotate。独立模式成功的 SIGHUP 也应用轮转策略并重开文件，失败保留旧配置。见[本地日志与轮转](log-rotation.md)。
 
 v0.5.0 将连接任务固定在分配的 worker 上，HTTP/2 流仍分配到不同 worker；上游连接池按 worker 和 TLS 策略隔离。`--threads` 是每个数据面监听服务的 worker 数，不能当作进程总线程数。阻塞池每个 worker 最多两个线程，并在 worker 增多时继续分摊原有 16 线程预算（每个 worker 至少一个）；池按需创建线程，管理和后台服务另有运行时。进程及租户的请求/插件并发预算仍共享执行。固定 worker 减少了任务迁移，但少量长连接的负载可能不均；较小的阻塞池保护 socket 调度，冷文件存储的排队性能仍需针对部署环境验证。增加监听地址也会增加线程与连接池资源，部署时应结合 CPU、线程数、内存和请求预算调整。
 
-独立模式可用 `--shutdown-grace-seconds`（0..3600）、`--shutdown-timeout-seconds`（1..86400）调整停机预算。配置 `--drain-file /path/to/marker` 后，管理员创建该文件即可先让 `/readyz` 返回 503；`/healthz` 仍保持存活，`rgnix_draining` 变为 1。HTTP/1.1 后续响应带 `Connection: close`，已建立的 WebSocket 不因 marker 被直接中断。排空不可通过删除 marker 撤销，启动前需移除旧 marker。HTTP/2 在 SIGTERM 时沿 Pingora 的 GOAWAY/流排空流程退出；超过总停机预算的流仍会关闭。
+独立模式可用 `--shutdown-grace-seconds`（0..3600）、`--shutdown-timeout-seconds`（1..86400）调整停机预算。配置 `--drain-file /path/to/marker` 后，管理员创建该文件即可先让 `/readyz` 返回 503；`/healthz` 仍保持存活，`rgnix_draining` 变为 1。HTTP/1.1 后续响应带 `Connection: close`，已建立的 WebSocket 不因 marker 被直接中断。排空不可通过删除 marker 撤销，启动前需移除旧 marker。HTTP/2 在 SIGTERM 时沿 Hyper 的 GOAWAY/流排空流程退出；超过总停机预算的流仍会关闭。
 
 使用 v0.4.0+ 镜像并设置 `shutdown.enabled: true` 后，Helm 的 `shutdown.preStopSeconds/graceSeconds/timeoutSeconds/terminationGracePeriodSeconds` 控制相同流程；旧 v0.3.0 镜像不接受新增参数，因此开关默认关闭。preStop 在专用 emptyDir 写 marker，再等待端点撤下和存量 HTTP/1.1 连接有机会收到关闭提示，随后发送 SIGTERM。terminationGracePeriodSeconds 必须大于前三项之和。慢客户端、长期空闲连接和无限 WebSocket 不具备无期限连续性保证。
 
@@ -56,7 +56,7 @@ helm upgrade --install rgnix charts/rgnix \
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
 
-v0.6.0 Chart 和镜像默认选择 Hyper。沿用已发布的 v0.5.0 或更早镜像时，设置 `experimentalHyper.enabled=false` 并保持 `engine=null`；这些旧镜像不包含 Hyper，也不接受新的 `--engine` 参数。v0.6.0 镜像可用 `engine=pingora` 切换。验收状态见[默认内核记录](hyper-default-rollout.md)。
+v0.6.0 Chart 与镜像必须配套使用。将 `engine` 留空或设为 `hyper`，移除旧的 `experimentalHyper.enabled` 选择器。该配置段下的连接限额和 HTTP/3 字段继续有效。回滚时同时恢复旧 Chart、镜像和对应配置。历史验收见[默认内核记录](hyper-default-rollout.md)。
 
 Chart 默认：2 个副本、LoadBalancer Service 的 80→8080 / 443→8443、管理端口 9090 不由业务 Service 暴露；只读 rootfs、drop ALL capabilities、seccomp RuntimeDefault；请求 100m CPU/128Mi、限制 2 CPU/512Mi。滚动更新 maxUnavailable=0、maxSurge=1、minReadySeconds=2；preStop 等待 5 秒让端点撤销传播后再接收 SIGTERM，terminationGracePeriodSeconds 为 60，覆盖请求、OTLP logs/traces 和本地日志排空预算；PDB 至少 1 个可用副本。无需 CRD。
 
@@ -152,7 +152,7 @@ rgnix ingress --ingress-class rgnix \
 | `--upstream-max-fails` / `upstreamMaxFails` | 3 | 同一端点连续传输错误达到阈值后暂时摘除；0 关闭 |
 | `--upstream-fail-timeout-secs` / `upstreamFailTimeoutSeconds` | 10 | 摘除时长，之后重新参与加权轮询 |
 
-健康状态按端点统计；正常完成的响应清除连续失败计数，客户端取消不计为上游失败，HTTP 5xx 本身不触发摘除。相同后端配置在快照更新间保留健康状态。所有端点不可选时返回 503，失败的当前请求不会自动重试。以上为默认被动故障隔离；可另外启用主动 HTTP 健康检查。Ingress 始终检查 EndpointSlice 就绪状态。默认被动策略与 NGINX max_fails 参数不同。
+健康状态按端点统计；正常完成的响应清除连续失败计数，客户端取消本身不计为上游失败；默认 HTTP 5xx 不触发摘除，显式重试条件中的 500/502/503/504/429 则计失败，403/404 不计失败。相同后端配置在快照更新间保留健康状态。所有端点不可选时返回 503，当前请求是否切换取决于[重试策略](proxy-request.md)及能否安全重放。以上为默认被动故障隔离；可另外启用主动 HTTP 健康检查。Ingress 始终检查 EndpointSlice 就绪状态。默认被动策略与 NGINX max_fails 参数不同。
 
 v0.5.0 提供可调的上游空闲池预算，默认保持每 worker 128。每个监听服务、每种 HTTP 协议的池容量为 `--threads × --upstream-keepalive-pool-size`，各后端和传输策略共享该容量；连接按实际流量建立，不预先创建。它限制空闲连接，不限制在途连接。多个监听服务和较大的池会增加可保留的文件描述符、TLS 状态及内存；可通过 `--upstream-keepalive-pool-size 1024` 增加复用容量，但多后端轮询实测同时出现吞吐增长和 P99 回升，应按实际延迟目标评估；默认 128 保留旧预算。修改需要重启，路由热更新不会调整池容量。Helm 的 `upstreamKeepalivePoolSize` 默认留空；仅在使用 v0.5.0 或更新镜像时设置；回退到 v0.4.0 时必须清空该值，旧镜像不接受该参数。
 

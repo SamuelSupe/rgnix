@@ -6,9 +6,8 @@ results="${RGNIX_ARTIFACT_RESULTS:-.local/artifact-validation}"
 mkdir -p "$results"
 sha256sum "$binary" > "$results/SHA256SUMS"
 readelf -h -d --version-info "$binary" > "$results/ELF-INFO.txt"
-for engine in pingora hyper; do
+for engine in hyper; do
   export RGNIX_ENGINE="$engine"
-  export RGNIX_EXPERIMENTAL_HYPER=$([ "$engine" = hyper ] && echo true || echo false)
   for suite in integration ingress_recovery otlp_integration log_rotation product_features migration_integration; do
     python3 "scripts/$suite.py" "$binary"
   done

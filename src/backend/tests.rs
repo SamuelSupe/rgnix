@@ -428,3 +428,39 @@ fn single_endpoint_preserves_health_cooldown_and_capacity() {
         assert_eq!(backend.observation().active, 0);
     }
 }
+
+#[test]
+fn retry_selection_excludes_peers_without_bypassing_the_backend_budget() {
+    for balance in [
+        Balance::RoundRobin,
+        Balance::LeastConnections,
+        Balance::Hash(crate::traffic::Key::Ip),
+        Balance::Sticky("route".into()),
+    ] {
+        let addresses = [
+            "127.0.0.1:8001".parse().unwrap(),
+            "127.0.0.1:8002".parse().unwrap(),
+        ];
+        let mut backend = Backend::new(
+            addresses
+                .into_iter()
+                .map(|address| Endpoint { address, weight: 5 })
+                .collect(),
+            false,
+            "app".into(),
+            "app".into(),
+        );
+        backend.options.balance = balance;
+        backend.options.max_inflight = 1;
+        let backend = Arc::new(backend);
+        let first = backend.select("tenant").unwrap();
+        let address = first.address;
+        assert!(backend.select_excluding("tenant", &[address]).is_none());
+        drop(first);
+        let next = backend.select_excluding("tenant", &[address]).unwrap();
+        assert_ne!(next.address, address);
+        drop(next);
+        assert!(backend.select_excluding("tenant", &addresses).is_none());
+        assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+    }
+}

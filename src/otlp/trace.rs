@@ -90,7 +90,7 @@ impl Trace {
         route: (&str, Option<&str>),
         method: &str,
         result: (u16, Option<u16>),
-        error: Option<&pingora::Error>,
+        error: Option<&crate::error::Error>,
     ) {
         if !self.enabled || !self.sampled {
             return;
@@ -107,7 +107,7 @@ impl Trace {
         ));
         grpc_attribute(&mut attributes, grpc_status);
         let transport_error = error
-            .filter(|e| !matches!(e.etype(), pingora::ErrorType::HTTPStatus(_)))
+            .filter(|e| !matches!(e.etype(), crate::error::ErrorType::HTTPStatus(_)))
             .map(crate::telemetry::traffic::error_reason);
         let failure = transport_error.map(str::to_owned).or_else(|| {
             if status >= 500 {
@@ -121,7 +121,7 @@ impl Trace {
             client.export(
                 exporter,
                 error
-                    .filter(|e| e.esource() == &pingora::ErrorSource::Upstream)
+                    .filter(|e| e.esource() == &crate::error::ErrorSource::Upstream)
                     .map(crate::telemetry::traffic::error_reason),
                 grpc_status,
             );

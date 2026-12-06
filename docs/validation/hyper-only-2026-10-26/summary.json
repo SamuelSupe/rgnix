@@ -1,0 +1,48 @@
+{
+  "date": "2026-10-26",
+  "environment": {
+    "platform": "OrbStack Ubuntu 25.10 aarch64",
+    "rustc": "1.97.1",
+    "kernel": "7.2.12-orbstack-00394-gbecdd6130068"
+  },
+  "candidate_release_sha256": "553ca5ab2385b954cf79eb621aa8d04334b4a35fc23d0510a2e9e1090d27318b",
+  "no_default_debug_sha256": "e83204ecf23eb3c72fe6e745f43804257f5651b473dcd643536ae74f38ee341c",
+  "release_features": [
+    "http3"
+  ],
+  "source_files": 369,
+  "source_manifest_sha256": "98e9c7a540d1b245f3c98ff57f88cb9ce2d2f09feda294c0552502fc4eeb72fb",
+  "checks": {
+    "rust_unit": {
+      "passed": 53,
+      "ignored": 1
+    },
+    "hyper_release": 84,
+    "protocols_release": 76,
+    "product_release": 119,
+    "ingress_release": 60,
+    "request_release": 77,
+    "cache_release": 68,
+    "no_default_integration": 106,
+    "integration_debug": 106,
+    "gateway_deadlines_final": 164,
+    "rotation_debug": 20,
+    "migration_debug": 12,
+    "otlp_debug": "passed",
+    "clippy": "passed",
+    "helm_lint_and_render": "passed"
+  },
+  "pingora_build_dependencies": [],
+  "notes": [
+    "controller recovery and admission tests use a local Kubernetes API fixture",
+    "original four untracked vendor files preserved and excluded from the dependency graph",
+    "release artifact not committed, pushed or deployed"
+  ],
+  "not_run": [
+    "full Kubernetes multi-replica qualification",
+    "new capacity/P99 qualification",
+    "long duration mixed load",
+    "amd64 runtime",
+    "macOS native runtime"
+  ]
+}

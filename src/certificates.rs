@@ -10,7 +10,10 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub(crate) struct TlsIndex(BTreeMap<SocketAddr, Arc<TlsHosts>>);
+pub(crate) struct TlsIndex {
+    listeners: BTreeMap<SocketAddr, Arc<TlsHosts>>,
+    len: usize,
+}
 
 impl TlsIndex {
     pub fn build(hosts: &[TlsHost]) -> Self {
@@ -21,17 +24,39 @@ impl TlsIndex {
                 .or_default()
                 .push(host.clone());
         }
-        Self(
-            listeners
+        Self {
+            listeners: listeners
                 .into_iter()
                 .map(|(address, hosts)| (address, Arc::new(TlsHosts::new(hosts))))
                 .collect(),
-        )
+            len: hosts.len(),
+        }
     }
 
     pub fn listener(&self, address: SocketAddr) -> Option<&Arc<TlsHosts>> {
-        self.0.get(&address)
+        self.listeners.get(&address)
     }
+
+    pub fn matches_len(&self, len: usize) -> bool {
+        self.len == len
+    }
+}
+
+pub(crate) fn normalize_sni(name: &str) -> Cow<'_, str> {
+    let name = name.trim_end_matches('.');
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+pub(crate) fn tls_rank(pattern: &str, name: &str, ingress: bool) -> Option<usize> {
+    let pattern = normalize_sni(pattern);
+    if name.starts_with("*.") && pattern.starts_with("*.") {
+        return None;
+    }
+    crate::model::host_rank(&pattern, name, ingress)
 }
 
 #[derive(Default)]
@@ -54,8 +79,8 @@ impl TlsHosts {
             ..Default::default()
         };
         for (id, host) in index.hosts.iter().enumerate() {
-            index.exact.entry(host.name.clone()).or_insert(id);
-            if let Some(suffix) = host.name.strip_prefix("*.") {
+            let pattern = normalize_sni(&host.name);
+            if let Some(suffix) = pattern.strip_prefix("*.") {
                 let entry = index.wildcard.entry(suffix.into()).or_insert(Wildcard {
                     first: id,
                     multi_label: None,
@@ -63,6 +88,8 @@ impl TlsHosts {
                 if !host.ingress {
                     entry.multi_label.get_or_insert(id);
                 }
+            } else {
+                index.exact.entry(pattern.into_owned()).or_insert(id);
             }
             if host.default || (host.ingress && host.name.is_empty()) {
                 index.fallback.get_or_insert(id);
@@ -72,30 +99,32 @@ impl TlsHosts {
     }
 
     pub fn select(&self, name: &str) -> Option<(usize, &TlsHost)> {
-        let name = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
-        };
+        let name = normalize_sni(name);
         if let [host] = self.hosts.as_slice() {
-            return (host.default
-                || crate::model::host_rank(&host.name, &name, host.ingress).is_some())
-            .then_some((0, host));
+            return (host.default || tls_rank(&host.name, &name, host.ingress).is_some())
+                .then_some((0, host));
         }
-        let id = self.exact.get(name.as_ref()).copied().or_else(|| {
-            name.match_indices('.')
-                .enumerate()
-                .filter(|(_, (dot, _))| *dot > 0)
-                .find_map(|(label, (dot, _))| {
-                    let entry = self.wildcard.get(&name[dot + 1..])?;
-                    if label == 0 {
-                        Some(entry.first)
-                    } else {
-                        entry.multi_label
-                    }
+        let id = if name.starts_with("*.") {
+            self.fallback
+        } else {
+            self.exact
+                .get(name.as_ref())
+                .copied()
+                .or_else(|| {
+                    name.match_indices('.')
+                        .enumerate()
+                        .filter(|(_, (dot, _))| *dot > 0)
+                        .find_map(|(label, (dot, _))| {
+                            let entry = self.wildcard.get(&name[dot + 1..])?;
+                            if label == 0 {
+                                Some(entry.first)
+                            } else {
+                                entry.multi_label
+                            }
+                        })
                 })
                 .or(self.fallback)
-        })?;
+        }?;
         Some((id, &self.hosts[id]))
     }
 }

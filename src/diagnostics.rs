@@ -2,6 +2,7 @@ pub(crate) mod auth;
 mod outbound;
 pub mod preflight;
 mod simulation;
+use crate::runtime::http::{Handler, Session as ServerSession};
 use crate::{
     model::RuntimeSnapshot,
     runtime::Shared,
@@ -9,7 +10,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use pingora::{apps::http_app::ServeHttp, protocols::http::ServerSession};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use simulation::{Simulation, simulate};
@@ -65,9 +65,8 @@ pub struct Admin {
     pub audit: Arc<crate::audit::Audit>,
 }
 #[async_trait]
-impl ServeHttp for Admin {
+impl Handler for Admin {
     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
-        session.set_keepalive(None);
         let path = session.req_header().uri.path();
         let (status, body, content_type) = if !path.starts_with("/v1/") {
             self.shared.telemetry.render(path)
@@ -409,7 +408,6 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
     if session.req_header().method != http::Method::POST {
         return Err((405, json!({"error":"POST required"})));
     }
-    session.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         loop {

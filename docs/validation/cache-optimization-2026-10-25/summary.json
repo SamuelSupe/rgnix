@@ -1,0 +1,53 @@
+{
+  "date": "2026-10-25",
+  "baseline_release_sha256": "f91ff92551ce3c74bf341bec649644212543569a65cfdbbb73e89d45c97d7c67",
+  "candidate_release_sha256": "ec1b7f2162801863f14ad1ca12e45a3587c5722056ede1c0fde38a4edba8a208",
+  "source_manifest_sha256": "cfa49dee6e5c6959049bba69fd868195d5e36203124d6b5a9188eb9683d81d72",
+  "environment": {
+    "runtime": "OrbStack Ubuntu aarch64",
+    "rust": "1.97.1",
+    "build": "release, http3, system allocator",
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "origin_cpus": "4,5"
+  },
+  "validation": {
+    "rust_passed": 46,
+    "rust_ignored": 1,
+    "release_cache_regressions": 61,
+    "nginx_reference": 46,
+    "release_protocols": 76,
+    "release_hyper": 84,
+    "release_product": 119,
+    "debug_fixture_delivery_deadlines": 164,
+    "clippy": "passed",
+    "pingora_only_compile": "passed",
+    "rustfmt": "passed",
+    "git_diff_check": "passed"
+  },
+  "benchmark": {
+    "records": 36,
+    "requests": 12727063,
+    "errors": 0,
+    "aa_passed": false,
+    "rounds": 4,
+    "seconds_per_measurement": 5,
+    "warmup_seconds": 2,
+    "concurrency": 32
+  },
+  "interruptions": [
+    "OrbStack Linux restarted during initial compilation; serial builds resumed after recovery",
+    "Initial c32 warmup hit the default per-IP pending-connection limit; rejected run excluded and identical explicit benchmark-only admission limits applied to both binaries"
+  ],
+  "limitations": [
+    "All three throughput A/A median checks failed the 5 percent threshold; throughput/CPU/P99 changes remain observations",
+    "buffer-1m peak PSS increased by about 5 MiB at c32",
+    "Linux plaintext HTTP/1 sendfile only when compression is disabled",
+    "No cold-page-cache, slow-disk, amd64, Kubernetes or long-soak qualification"
+  ],
+  "test_script_sha256": {
+    "scripts/cache_buffering.py": "b558c11460c98a4ca035a37d4562fe124f509744ed691a3cf745f8b070606078",
+    "scripts/cache_benchmark.py": "de67312b77b486c691d3830e008b7c730b67c21d44687f8e87c047aee499d30e"
+  },
+  "benchmark_script_at_run_sha256": "9193016130b24e37ba6b70c8e30efa59a073a757ff6d100b14c813f4fd7f8c21"
+}

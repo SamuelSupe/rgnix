@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 
-pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub(super) enum Payload {
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) enum Payload {
     Incoming(Incoming),
     Full(Full<Bytes>),
     Stream(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>),
@@ -62,19 +62,44 @@ impl Body for Payload {
 }
 
 #[derive(Default)]
-pub(super) struct Counters {
+pub(crate) struct Counters {
     pub request: AtomicU64,
     pub response: AtomicU64,
     pub request_error: AtomicU8,
 }
+impl Counters {
+    pub fn request_error_status(&self) -> u16 {
+        match self.request_error.load(Ordering::Relaxed) {
+            1 => 413,
+            3 => 408,
+            4 => 500,
+            _ => 400,
+        }
+    }
+    pub fn request_error(&self, downstream: bool, incomplete: &str) -> Box<crate::error::Error> {
+        let err = match self.request_error.load(Ordering::Relaxed) {
+            1 => return super::super::error(413, "request body too large"),
+            3 => super::super::error(408, "request body timed out"),
+            4 => return super::super::error(500, "request spool read failed"),
+            _ => super::super::error(400, incomplete),
+        };
+        if downstream { err.into_down() } else { err }
+    }
+    pub fn upstream_request_error(&self) -> Option<Box<crate::error::Error>> {
+        match self.request_error.load(Ordering::Relaxed) {
+            1..=4 => Some(self.request_error(true, "incomplete request body")),
+            _ => None,
+        }
+    }
+}
 
-pub(super) struct RequestGuard {
+pub(crate) struct RequestGuard {
     pub proxy: Proxy,
     pub ctx: RequestContext,
     pub finished: bool,
     pub counts: Arc<Counters>,
     pub version: http::Version,
-    pub error: Option<Box<pingora::Error>>,
+    pub error: Option<Box<crate::error::Error>>,
     pub keepalive: Duration,
     pub io_failure: Arc<AtomicU8>,
     pub connection: Weak<Connection>,
@@ -117,12 +142,13 @@ impl RequestGuard {
         }
         if !delivered && self.error.is_none() {
             let kind = match self.io_failure.load(Ordering::Relaxed) {
-                1 => pingora::ErrorType::ReadTimedout,
-                2 | super::io::DELIVERY_TIMEOUT => pingora::ErrorType::WriteTimedout,
-                _ => pingora::ErrorType::ConnectionClosed,
+                1 => crate::error::ErrorType::ReadTimedout,
+                2 | super::io::DELIVERY_TIMEOUT => crate::error::ErrorType::WriteTimedout,
+                _ => crate::error::ErrorType::ConnectionClosed,
             };
             self.error = Some(
-                pingora::Error::explain(kind, "downstream did not complete response").into_down(),
+                crate::error::Error::explain(kind, "downstream did not complete response")
+                    .into_down(),
             );
         }
         let status = if ctx.status != 0 { ctx.status } else { 499 };
@@ -144,12 +170,50 @@ impl Drop for RequestGuard {
     }
 }
 
-pub(super) struct RequestBody {
+pub(crate) struct RequestBody {
     stream: Option<Box<Upload>>,
 }
 impl RequestBody {
+    pub async fn empty_for_cache(&mut self) -> crate::error::Result<bool> {
+        let Some(stream) = &mut self.stream else {
+            return Ok(true);
+        };
+        if stream
+            .replay
+            .iter()
+            .any(|f| f.is_trailers() || f.data_ref().is_some_and(|b| !b.is_empty()))
+        {
+            return Ok(false);
+        }
+        // QUIC request bodies have no synchronous end-of-stream hint. Observe
+        // FIN before serving a hit, retaining the first real frame for forwarding.
+        loop {
+            let frame = futures::future::poll_fn(|cx| stream.poll_inner(cx)).await;
+            let Some(frame) = frame else {
+                return Ok(true);
+            };
+            let frame = frame.map_err(|_| {
+                stream
+                    .counts
+                    .request_error(false, "incomplete request body")
+            })?;
+            if frame.is_trailers() || frame.data_ref().is_some_and(|b| !b.is_empty()) {
+                stream.replay.push_back(frame);
+                return Ok(false);
+            }
+        }
+    }
     pub fn empty() -> Self {
         Self { stream: None }
+    }
+    pub fn replayed(inner: Payload, counts: Arc<Counters>) -> Self {
+        Self {
+            stream: (!inner.is_end_stream()).then(|| {
+                let mut upload = Upload::new(inner, counts, 0, Duration::ZERO);
+                upload.observe = false;
+                Box::new(upload)
+            }),
+        }
     }
 
     pub fn new(inner: Payload, counts: Arc<Counters>, max: u64, timeout: Duration) -> Self {
@@ -164,7 +228,7 @@ impl RequestBody {
     pub async fn inspect(
         &mut self,
         policy: crate::body::BodyPolicy,
-    ) -> pingora::Result<Option<crate::body::BodyView>> {
+    ) -> crate::error::Result<Option<crate::body::BodyView>> {
         match &mut self.stream {
             Some(stream) => stream.inspect(policy).await,
             None => Ok(
@@ -178,7 +242,7 @@ impl RequestBody {
         }
     }
 
-    pub async fn reject_upgrade_body(&mut self) -> pingora::Result<()> {
+    pub async fn reject_upgrade_body(&mut self) -> crate::error::Result<()> {
         match &mut self.stream {
             Some(stream) => stream.reject_upgrade_body().await,
             None => Err(super::super::error(
@@ -224,6 +288,7 @@ impl Body for RequestBody {
 }
 
 struct Upload {
+    observe: bool,
     mirror: Option<Box<crate::proxy::mirror::MirrorRequest>>,
     inner: Payload,
     counts: Arc<Counters>,
@@ -235,6 +300,7 @@ struct Upload {
 impl Upload {
     fn new(inner: Payload, counts: Arc<Counters>, max: u64, timeout: Duration) -> Self {
         Self {
+            observe: true,
             inner,
             counts,
             max,
@@ -247,7 +313,7 @@ impl Upload {
     pub async fn inspect(
         &mut self,
         policy: crate::body::BodyPolicy,
-    ) -> pingora::Result<Option<crate::body::BodyView>> {
+    ) -> crate::error::Result<Option<crate::body::BodyView>> {
         use crate::body::Inspection;
         let (limit, full) = match policy.inspection {
             Inspection::Off => return Ok(None),
@@ -264,14 +330,8 @@ impl Upload {
                     complete = true;
                     break;
                 };
-                let frame =
-                    frame.map_err(
-                        |_| match self.counts.request_error.load(Ordering::Relaxed) {
-                            1 => super::super::error(413, "request body too large"),
-                            3 => super::super::error(408, "request body timed out"),
-                            _ => super::super::error(400, "incomplete request body"),
-                        },
-                    )?;
+                let frame = frame
+                    .map_err(|_| self.counts.request_error(false, "incomplete request body"))?;
                 if let Some(data) = frame.data_ref() {
                     total = total.saturating_add(data.len());
                     if full && total > limit {
@@ -295,15 +355,12 @@ impl Upload {
             .map_err(|_| super::super::error(408, "request body inspection timed out"))?
     }
 
-    pub async fn reject_upgrade_body(&mut self) -> pingora::Result<()> {
+    pub async fn reject_upgrade_body(&mut self) -> crate::error::Result<()> {
         while let Some(frame) = futures::future::poll_fn(|cx| self.poll_inner(cx)).await {
-            frame.map_err(
-                |_| match self.counts.request_error.load(Ordering::Relaxed) {
-                    1 => super::super::error(413, "request body too large"),
-                    3 => super::super::error(408, "request body timed out"),
-                    _ => super::super::error(400, "incomplete upgrade request body"),
-                },
-            )?;
+            frame.map_err(|_| {
+                self.counts
+                    .request_error(false, "incomplete upgrade request body")
+            })?;
         }
         Err(super::super::error(
             400,
@@ -312,6 +369,9 @@ impl Upload {
     }
 
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if !self.observe {
+            return Pin::new(&mut self.inner).poll_frame(cx);
+        }
         let frame = match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => {
                 if let Poll::Ready(Err(error)) = self.read.check(cx, self.timeout) {
@@ -401,7 +461,7 @@ impl Body for Upload {
     }
 }
 
-pub(super) struct ResponseBody {
+pub(crate) struct ResponseBody {
     inner: Payload,
     // The context stays at one address across body polling and socket completion.
     guard: Option<ResponseGuard>,
@@ -412,7 +472,7 @@ pub(super) struct ResponseBody {
     timeout: Duration,
 }
 
-pub(super) enum ResponseGuard {
+pub(crate) enum ResponseGuard {
     Full(Box<RequestGuard>),
     Plain(Box<super::plain::Guard>),
 }
@@ -435,7 +495,7 @@ impl ResponseGuard {
             Self::Plain(guard) => guard.route.settings.keepalive,
         }
     }
-    pub(super) fn set_error(&mut self, error: Box<pingora::Error>) {
+    pub(super) fn set_error(&mut self, error: Box<crate::error::Error>) {
         match self {
             Self::Full(guard) => guard.error = Some(error),
             Self::Plain(guard) => guard.error = Some(error),
@@ -466,7 +526,7 @@ impl ResponseBody {
         self.guard.as_ref().and_then(ResponseGuard::deadline)
     }
     #[cfg(feature = "http3")]
-    pub fn fail_delivery(&mut self, error: Box<pingora::Error>) {
+    pub fn fail_delivery(&mut self, error: Box<crate::error::Error>) {
         if let Some(guard) = &mut self.guard {
             guard.set_error(error);
         }
@@ -554,8 +614,8 @@ impl Body for ResponseBody {
                 if let Poll::Ready(Err(error)) = self.read.check(cx, timeout) {
                     if let Some(guard) = &mut self.guard {
                         guard.set_error(
-                            pingora::Error::explain(
-                                pingora::ErrorType::ReadTimedout,
+                            crate::error::Error::explain(
+                                crate::error::ErrorType::ReadTimedout,
                                 "upstream body timed out",
                             )
                             .into_up(),

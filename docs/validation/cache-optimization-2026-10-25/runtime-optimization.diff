@@ -1,0 +1,388 @@
+--- before/src/cache.rs
++++ after/src/cache.rs
+@@ -4,7 +4,7 @@
+ #[cfg(feature = "hyper-experimental")]
+ mod storage;
+ #[cfg(feature = "hyper-experimental")]
+-pub(crate) use storage::{Hit, Writer, Zone, digest, metadata, now};
++pub(crate) use storage::{Hit, ReaderLease, Writer, Zone, digest, metadata, now};
+ 
+ /// A process-owned disk cache zone. Its files are private to rgnix, not NGINX's cache format.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+--- before/src/proxy/mod.rs
++++ after/src/proxy/mod.rs
+@@ -65,6 +65,8 @@
+     cache_status: Option<&'static str>,
+     cache_error: Option<Box<pingora::Error>>,
+     cache_origin_failed: bool,
++    #[cfg(feature = "hyper-experimental")]
++    cache_reader: Option<crate::cache::ReaderLease>,
+     rollout_stage: usize,
+     mirror: Option<Box<mirror::MirrorRequest>>,
+ }
+@@ -222,6 +224,8 @@
+             cache_status: None,
+             cache_error: None,
+             cache_origin_failed: false,
++            #[cfg(feature = "hyper-experimental")]
++            cache_reader: None,
+             rollout_stage: 0,
+             mirror: None,
+         }
+--- before/src/proxy/hyper/cache.rs
++++ after/src/proxy/hyper/cache.rs
+@@ -18,7 +18,7 @@
+     store: bool,
+ }
+ pub(super) enum Decision {
+-    Hit(Response<Payload>),
++    Hit(Hit),
+     Forward(Option<Session>),
+ }
+ 
+@@ -96,11 +96,9 @@
+         }));
+     }
+     let mut stale = zone.lookup(&key, headers).await;
+-    if stale.as_ref().is_some_and(|hit| hit.fresh)
+-        && let Ok(response) = response(stale.take().unwrap())
+-    {
++    if stale.as_ref().is_some_and(|hit| hit.fresh) {
+         ctx.cache_status = Some("HIT");
+-        return Decision::Hit(response);
++        return Decision::Hit(stale.take().unwrap());
+     }
+     let mut store = ctx.request.method == "GET";
+     let lock = if policy.lock && store {
+@@ -110,10 +108,8 @@
+                     Ok(lock) => {
+                         let hit = zone.lookup(&key, headers).await;
+                         if hit.as_ref().is_some_and(|hit| hit.fresh) {
+-                            if let Ok(response) = response(hit.unwrap()) {
+-                                ctx.cache_status = Some("HIT");
+-                                return Decision::Hit(response);
+-                            }
++                            ctx.cache_status = Some("HIT");
++                            return Decision::Hit(hit.unwrap());
+                         } else if hit.is_some() {
+                             stale = hit;
+                         }
+@@ -176,7 +172,7 @@
+         status: u16,
+         timeout: bool,
+         failure: bool,
+-    ) -> Option<Response<Payload>> {
++    ) -> Option<Hit> {
+         let status = format!("http_{status}");
+         let allowed = policy
+             .stale
+@@ -185,7 +181,7 @@
+         if !allowed {
+             return None;
+         }
+-        self.stale.take().and_then(|hit| response(hit).ok())
++        self.stale.take()
+     }
+     pub async fn writer(
+         mut self,
+@@ -243,9 +239,9 @@
+     }
+ }
+ 
+-fn response(hit: Hit) -> anyhow::Result<Response<Payload>> {
++pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Response<Payload> {
+     let length = hit.metadata.length;
+-    let mut headers = hit.metadata.headers()?;
++    let mut headers = (*hit.headers).clone();
+     headers.remove(header::TRANSFER_ENCODING);
+     headers.remove(header::TRAILER);
+     headers.remove("x-accel-buffering");
+@@ -262,23 +258,43 @@
+             .saturating_add(cache::now().saturating_sub(hit.metadata.stored) / 1000)
+             .into(),
+     );
+-    let stream = futures::stream::try_unfold(
+-        (hit.file, length, hit.lease),
+-        |(mut file, remaining, lease)| async move {
+-            if remaining == 0 {
+-                return Ok::<_, BoxError>(None);
+-            }
+-            let mut bytes = vec![0; remaining.min(64 * 1024) as usize];
+-            file.read_exact(&mut bytes).await?;
+-            let length = bytes.len() as u64;
+-            Ok(Some((
+-                Frame::data(Bytes::from(bytes)),
+-                (file, remaining - length, lease),
+-            )))
+-        },
+-    );
+-    let mut response = Response::new(super::buffering::stream_payload(stream, Some(length)));
+-    *response.status_mut() = http::StatusCode::from_u16(hit.metadata.status)?;
++    let body = if ctx.request.method == "HEAD" || length == 0 {
++        Payload::Full(http_body_util::Full::new(Bytes::new()))
++    } else if cfg!(target_os = "linux") && sendfile {
++        #[cfg(target_os = "linux")]
++        {
++            ctx.cache_reader = Some(hit.lease);
++            Payload::SendFile(hyper::ext::SendFile {
++                file: Arc::new(hit.file.into_std().await),
++                offset: 0,
++                length,
++            })
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            unreachable!()
++        }
++    } else {
++        let stream = futures::stream::try_unfold(
++            (hit.file, length, hit.lease),
++            |(mut file, remaining, lease)| async move {
++                if remaining == 0 {
++                    return Ok::<_, BoxError>(None);
++                }
++                let mut bytes = vec![0; remaining.min(64 * 1024) as usize];
++                file.read_exact(&mut bytes).await?;
++                let length = bytes.len() as u64;
++                Ok(Some((
++                    Frame::data(Bytes::from(bytes)),
++                    (file, remaining - length, lease),
++                )))
++            },
++        );
++        super::buffering::stream_payload(stream, Some(length))
++    };
++    let mut response = Response::new(body);
++    *response.status_mut() =
++        http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
+     *response.headers_mut() = headers;
+-    Ok(response)
+-}
++    response
++}
+--- before/src/proxy/hyper/request.rs
++++ after/src/proxy/hyper/request.rs
+@@ -539,6 +539,11 @@
+     } else {
+         request.body().is_end_stream()
+     };
++    let cache_sendfile = cfg!(target_os = "linux")
++        && guard.version == http::Version::HTTP_11
++        && !connection.tls
++        && settings.compression.gzip == 0
++        && settings.compression.brotli == 0;
+     let mut cache = match super::cache::begin(
+         prepared.cache.as_ref(),
+         &settings.proxy,
+@@ -550,7 +555,9 @@
+     )
+     .await
+     {
+-        super::cache::Decision::Hit(response) => return Ok(response),
++        super::cache::Decision::Hit(hit) => {
++            return Ok(super::cache::response(hit, ctx, cache_sendfile).await);
++        }
+         super::cache::Decision::Forward(session) => session,
+     };
+     let backend = match guard.proxy.select_endpoint(ctx) {
+@@ -562,7 +569,7 @@
+             {
+                 ctx.cache_status = Some("STALE");
+                 ctx.cache_origin_failed = true;
+-                return Ok(response);
++                return Ok(super::cache::response(response, ctx, cache_sendfile).await);
+             }
+             return Err(error);
+         }
+@@ -811,7 +818,7 @@
+                 }) {
+                     ctx.cache_status = Some("STALE");
+                     ctx.cache_error = Some(error);
+-                    return Ok(response);
++                    return Ok(super::cache::response(response, ctx, cache_sendfile).await);
+                 }
+                 return Err(error);
+             }
+@@ -832,7 +839,7 @@
+     {
+         ctx.cache_status = Some("STALE");
+         ctx.cache_origin_failed = response.status().is_server_error();
+-        return Ok(stale);
++        return Ok(super::cache::response(stale, ctx, cache_sendfile).await);
+     }
+     let upstream_websocket = match &handshake {
+         Some(handshake) => handshake.accept(&mut response)?,
+--- before/src/proxy/hyper/buffering.rs
++++ after/src/proxy/hyper/buffering.rs
+@@ -269,18 +269,26 @@
+     ) -> Result<(), BoxError> {
+         while !bytes.is_empty() {
+             let length = bytes.len().min(policy.buffer_size);
+-            let bytes = bytes.split_to(length);
+             if !buffering {
++                let bytes = bytes.split_to(length);
+                 send.send(Chunk::Memory(bytes, None))
+                     .await
+                     .map_err(|_| "downstream cancelled")?;
+                 continue;
+             }
+             if let Ok(permit) = self.memory.clone().try_acquire_many_owned(length as u32) {
++                let bytes = bytes.split_to(length);
+                 send.send(Chunk::Memory(Bytes::copy_from_slice(&bytes), Some(permit)))
+                     .await
+                     .map_err(|_| "downstream cancelled")?;
+-            } else if self.disk_written + length as u64 <= policy.max_temp_file_size {
++            } else if self.disk_written < policy.max_temp_file_size {
++                // Disk I/O need not use the smaller memory-buffer granularity.
++                // Publish each completed write before allowing its reader to run.
++                let length = bytes
++                    .len()
++                    .min(64 * 1024)
++                    .min((policy.max_temp_file_size - self.disk_written) as usize);
++                let bytes = bytes.split_to(length);
+                 let mut first = None;
+                 if self.spool.is_none() {
+                     let path = policy.temp_path.clone();
+@@ -318,6 +326,7 @@
+                     .clone()
+                     .acquire_many_owned(length as u32)
+                     .await?;
++                let bytes = bytes.split_to(length);
+                 send.send(Chunk::Memory(Bytes::copy_from_slice(&bytes), Some(permit)))
+                     .await
+                     .map_err(|_| "downstream cancelled")?;
+@@ -331,6 +340,31 @@
+ mod tests {
+     use super::*;
+     use http_body_util::{Full, StreamBody};
++    #[tokio::test]
++    async fn mixed_memory_and_disk_preserve_order_at_an_unaligned_spool_limit() {
++        let directory = tempfile::tempdir().unwrap();
++        let policy = crate::cache::Policy {
++            buffers: 2,
++            buffer_size: 1024,
++            max_temp_file_size: 6145,
++            temp_path: directory.path().into(),
++            ..Default::default()
++        };
++        let expected = Bytes::from((0..128 * 1024).map(|n| (n % 251) as u8).collect::<Vec<_>>());
++        let response = wrap(
++            Response::new(Payload::Full(Full::new(expected.clone()))),
++            &policy,
++            Duration::from_secs(1),
++            None,
++            None,
++        );
++        tokio::time::sleep(Duration::from_millis(20)).await;
++        assert_eq!(
++            response.into_body().collect().await.unwrap().to_bytes(),
++            expected
++        );
++        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
++    }
+     #[tokio::test]
+     async fn disk_spill_is_bounded_and_cancelled_consumers_release_it() {
+         let directory = tempfile::tempdir().unwrap();
+--- before/src/cache/storage.rs
++++ after/src/cache/storage.rs
+@@ -59,6 +59,7 @@
+ }
+ 
+ struct Entry {
++    headers: Arc<HeaderMap>,
+     readers: Arc<AtomicUsize>,
+     metadata: Arc<Metadata>,
+     path: PathBuf,
+@@ -82,6 +83,7 @@
+ }
+ 
+ pub(crate) struct Hit {
++    pub headers: Arc<HeaderMap>,
+     pub lease: ReaderLease,
+     pub metadata: Arc<Metadata>,
+     pub file: tokio::fs::File,
+@@ -185,7 +187,8 @@
+                     meta.length == size - length - 8 && meta.id() == id && meta.key.len() == 64,
+                     "invalid cache metadata"
+                 );
+-                meta.headers()?;
++                let headers = Arc::new(meta.headers()?);
++                http::StatusCode::from_u16(meta.status)?;
+                 for (name, _) in &meta.vary {
+                     HeaderName::from_bytes(name.as_bytes())?;
+                 }
+@@ -200,6 +203,7 @@
+                     "inactive cache entry"
+                 );
+                 Ok(Entry {
++                    headers,
+                     readers: Arc::new(AtomicUsize::new(0)),
+                     metadata: Arc::new(meta),
+                     path: path.clone(),
+@@ -262,22 +266,10 @@
+                         .iter()
+                         .enumerate()
+                         .filter(|(_, e)| e.readers.load(Ordering::Relaxed) == 0)
+-                        .map(move |(i, e)| (key.clone(), i, e.accessed))
++                        .map(move |(i, e)| (key, i, e.accessed))
+                 })
+-                .min_by_key(|(_, _, at)| *at);
+-            let expired = oldest.as_ref().is_some_and(|(_, _, at)| {
+-                now().saturating_sub(*at) >= self.config.inactive.as_millis() as u64
+-            });
+-            if !expired
+-                && index
+-                    .used
+-                    .saturating_add(index.reserved)
+-                    .saturating_add(disk)
+-                    <= self.config.max_size
+-                && index.index_used.saturating_add(memory) <= self.config.keys_size
+-            {
+-                return true;
+-            }
++                .min_by_key(|(_, _, at)| *at)
++                .map(|(key, i, at)| (key.clone(), i, at));
+             let Some((key, i, _)) = oldest else {
+                 return false;
+             };
+@@ -293,7 +285,7 @@
+     }
+ 
+     pub async fn lookup(&self, key: &str, headers: &HeaderMap) -> Option<Hit> {
+-        let (metadata, path, lease) = {
++        let (metadata, cached_headers, path, lease) = {
+             let mut index = self.index.lock().unwrap();
+             let entry = index
+                 .entries
+@@ -307,6 +299,7 @@
+             entry.readers.fetch_add(1, Ordering::Relaxed);
+             (
+                 entry.metadata.clone(),
++                entry.headers.clone(),
+                 entry.path.clone(),
+                 ReaderLease(entry.readers.clone()),
+             )
+@@ -314,6 +307,7 @@
+         let file = tokio::fs::File::open(path).await.ok()?;
+         let fresh = now() < metadata.expires;
+         Some(Hit {
++            headers: cached_headers,
+             lease,
+             metadata,
+             file,
+@@ -417,6 +411,7 @@
+         }
+         let zone = self.zone.clone();
+         let meta = Arc::new(self.metadata.clone());
++        let headers = Arc::new(meta.headers()?);
+         let temporary = self.temporary.take().unwrap();
+         let reserved = self.reserved;
+         self.reserved = 0;
+@@ -455,6 +450,7 @@
+                 .entry(meta.key.clone())
+                 .or_default()
+                 .push(Entry {
++                    headers,
+                     readers: Arc::new(AtomicUsize::new(0)),
+                     metadata: meta,
+                     path,

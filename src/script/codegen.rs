@@ -557,6 +557,7 @@ impl FunctionCompiler<'_> {
                 Ok(Nil)
             }
             Expr::Str(s) => {
+                ensure!(s.len() <= 65536, "string literal exceeds 64 KiB");
                 let offset = self.builder.data.len();
                 self.builder.data.extend_from_slice(s.as_bytes());
                 ensure!(

@@ -37,8 +37,8 @@ Adjust CPU sets to the available machine. Include TLS, HTTP/2, RGL and policies 
 python3 scripts/pgo.py use --work-dir /var/tmp/rgnix-pgo
 ```
 
-This merges counters and produces `/var/tmp/rgnix-pgo/rgnix-pgo-use`, with compiler diagnostics in `pgo-use.log`. `pgo.json` records source, compiler, flags, profile and binary digests plus build commands. `--target-dir` reuses an existing Cargo cache; `--offline` uses only cached dependencies. Both stages must use identical `--features` (default: `hyper-experimental,jemalloc`). No host-specific CPU instruction flags are added.
+This merges counters and produces `/var/tmp/rgnix-pgo/rgnix-pgo-use`, with compiler diagnostics in `pgo-use.log`. `pgo.json` records source, compiler, flags, profile and binary digests plus build commands. `--target-dir` reuses an existing Cargo cache; `--offline` uses only cached dependencies. Both stages must use identical `--features` (default: `jemalloc`). No host-specific CPU instruction flags are added.
 
 Verify the optimized binary's actual behavior and compare it with an ordinary release binary using the same configuration and CPU sets. Repeat identical binaries at each concurrency before attributing throughput changes to PGO. Keep all measurement windows and errors. A profile that helps one workload does not establish a gain for other protocols or deployments.
 
-The Hyper engine still requires `--experimental-hyper`; building with PGO does not select it automatically. Recollect profiles after changing compilation inputs. PGO binaries and counters are build artifacts, and are not committed as a portable release.
+Hyper is the only engine; no runtime selection flag is needed. Recollect profiles after changing compilation inputs. PGO binaries and counters are build artifacts, and are not committed as a portable release.

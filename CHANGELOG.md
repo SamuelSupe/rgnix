@@ -1,14 +1,26 @@
 # Changelog
 
-## 0.6.0 — 2026-12-02 · Preview
+## 0.6.0 — 2026-12-06 · Preview
 
-- Make Hyper/OpenSSL the default engine. Keep Pingora as an explicit fallback. Native release packages and the container image enable HTTP/3 and jemalloc.
+- Use Hyper and OpenSSL for the native TCP data plane. Linux release packages and the container image enable HTTP/3 and jemalloc.
 - Apply route and namespace rate limits per process. Remove Redis coordination and reject legacy coordinator configuration to make the quota change explicit.
 - Isolate Ingress rollout writes from endpoint and route reconciliation. Background rollout updates compare the watch stage with the published stage and use the same stage for sample lookup.
 - Retry a rejected Ingress or Gateway publication without restarting. The replica withdraws readiness and rejects new requests until it can apply a valid snapshot. Invalid Ingress rollout policies are reported on the affected route.
 - Retain published Gateway addresses on temporary Service read failures. Bound concurrent status updates, stop queued updates after Lease loss, and skip unchanged checkpoint notifications while keeping periodic retries.
 - Index Kubernetes Services and EndpointSlices by namespace and name. Index TLS certificate claims by listener and match the same certificate on TCP and HTTP/3, including when an SNI name is configured more than once.
-- Add a searchable documentation site and publish the [v0.6.0 validation scope](docs/validation-release-0.6.0.md).
+- Add a documentation index and the [v0.6.0 validation scope](docs/validation-release-0.6.0.md).
+
+- Remove the Pingora engine and dependencies. Hyper is always built, including with `--no-default-features`; management/admission HTTP, background tasks and streaming compression now use native Hyper/Tokio and direct codec dependencies. Remove the legacy `--experimental-hyper` selector. Existing released artifacts are unchanged.
+- Reuse admission TLS contexts while retaining per-connection certificates and disabling resumption; share the existing TLS error-queue isolation. Skip empty compression frames and finish known terminal frames without an extra flush/poll, preserving trailers and full gzip/Brotli streams.
+
+- Add Hyper NGINX-file request memory/disk buffering and bounded, method-aware upstream retries. Preserve client byte accounting, trailers, cancellation, endpoint budgets and Gateway deadlines; resource-generated routes retain their streaming defaults. See [request policies](docs/proxy-request.md).
+
+- Release expired cache readers before refresh-lock waits, retire conflicting representations when Vary fields change, and coalesce cache-fill writes in a bounded 64 KiB buffer.
+
+- Reuse parsed proxy-cache response headers, send eligible Linux HTTP/1 cache hits through the existing sendfile path, and batch disk response buffering into up to 64 KiB writes while retaining file-reader and timeout guards.
+- Release the cache directory lock when its owning zone is dropped, including when a concurrent subprocess briefly inherits the lock descriptor.
+
+- Add Hyper proxy response disk caching with Vary isolation, atomic complete-response publication, shared fill budgets, cache locks, expiry and explicit stale fallback. Add bounded response memory/disk buffering with NGINX-style directives and X-Accel-Buffering overrides; see the [supported subset](docs/proxy-cache.md).
 
 - Preserve generated 504 responses with a bounded error-delivery budget after Gateway operation deadlines expire; keep writable HTTP/2 sibling streams independent.
 - Apply original Gateway deadlines to HTTP/3 informational headers, and propagate CONNECT/WebSocket cancellation to blocked QUIC bridge writes so expired buffered data cannot resume.
