@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
-pub(super) struct Update {
+pub(crate) struct Update {
     pub kind: String,
     pub object: Arc<DynamicObject>,
     pub status: Value,

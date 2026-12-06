@@ -305,6 +305,7 @@ async fn forward(
     };
     let mut redirect = false;
     if snapshot.hyper.as_ref().is_some_and(|p| p.slash_redirects)
+        && ctx.edits.path.is_none()
         && !ctx.request.path.ends_with('/')
         && !matches!(route.matcher, PathMatch::Exact(_))
         && !route.matcher.is_regex()

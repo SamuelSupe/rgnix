@@ -42,7 +42,7 @@ pub(super) fn resource(kind: &str) -> ApiResource {
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
 }
-pub(super) type Resources = BTreeMap<String, Vec<Arc<DynamicObject>>>;
+pub(crate) type Resources = BTreeMap<String, Vec<Arc<DynamicObject>>>;
 #[derive(Default)]
 struct Cache {
     ready: bool,

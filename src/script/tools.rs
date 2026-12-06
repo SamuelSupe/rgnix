@@ -880,7 +880,7 @@ fn utf16_to_byte_idx(line: &str, utf16_col: usize) -> usize {
     line.len()
 }
 
-fn word_at(text: &str, line: usize, character: usize) -> String {
+pub(crate) fn word_at(text: &str, line: usize, character: usize) -> String {
     let Some(row) = text.lines().nth(line) else {
         return String::new();
     };

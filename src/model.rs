@@ -131,58 +131,76 @@ pub enum ResolvedRoute {
     Matched(Arc<Route>),
 }
 
+fn external_redirect(mut target: String, query: &str, flag: RewriteFlag) -> Result<RewriteOutcome> {
+    anyhow::ensure!(
+        !target.contains(['\r', '\n', '\0']),
+        "rewrite redirect contains invalid control characters"
+    );
+    let status = match flag {
+        RewriteFlag::Permanent => 301,
+        _ => 302,
+    };
+    if target.ends_with('?') {
+        target.pop();
+    } else if !query.is_empty() {
+        anyhow::ensure!(
+            !query.contains(['\r', '\n', '\0']),
+            "rewrite query contains invalid control characters"
+        );
+        target.push(if target.contains('?') { '&' } else { '?' });
+        target.push_str(query);
+    }
+    anyhow::ensure!(
+        target.len() <= crate::regex_util::MAX_REWRITE_OUTPUT,
+        "rewrite redirect exceeds 8 KiB"
+    );
+    Ok(RewriteOutcome::Redirect {
+        status,
+        location: target,
+    })
+}
+
 pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<RewriteOutcome> {
     for rule in rules {
-        let Some(mut target) = rule.regex.replace_first(path, &rule.replacement)? else {
-            continue;
-        };
-        let external = target.starts_with("http://") || target.starts_with("https://");
-        if external {
-            let status = match rule.flag {
-                RewriteFlag::Permanent => 301,
-                _ => 302,
+        if rule.replacement.starts_with("http://") || rule.replacement.starts_with("https://") {
+            let Some(target) = rule.regex.replace_first(path, &rule.replacement)? else {
+                continue;
             };
-            let drop_query = target.ends_with('?');
-            if drop_query {
-                target.pop();
-            } else if !query.is_empty() {
-                if target.contains('?') {
-                    target.push('&');
-                } else {
-                    target.push('?');
-                }
-                target.push_str(query);
-            }
-            return Ok(RewriteOutcome::Redirect {
-                status,
-                location: target,
-            });
+            return external_redirect(target, query, rule.flag);
         }
-        let drop_original_query = target.ends_with('?');
-        if drop_original_query {
-            target.pop();
-        }
-        let (raw_path, new_query) = match target.split_once('?') {
-            Some((p, q)) => {
+
+        // Split rule replacement on literal `?` *before* capture substitution so a percent-decoded
+        // `%3F` captured in `$1` stays path data and cannot inject or wipe query parameters (CE-14).
+        let (raw_path, new_query) =
+            if let Some((rep_path, rep_query)) = rule.replacement.split_once('?') {
+                let drop_original_query = rule.replacement.ends_with('?');
+                let q_tmpl = rep_query.strip_suffix('?').unwrap_or(rep_query);
+                let Some((p, q)) = rule.regex.replace_first_split(path, rep_path, q_tmpl)? else {
+                    continue;
+                };
                 let combined = if drop_original_query || query.is_empty() {
-                    q.to_owned()
+                    q
                 } else if q.is_empty() {
                     query.to_owned()
                 } else {
                     format!("{q}&{query}")
                 };
+                anyhow::ensure!(
+                    combined.len() <= crate::regex_util::MAX_REWRITE_OUTPUT,
+                    "rewrite query exceeds 8 KiB"
+                );
                 (p, Some(combined))
-            }
-            None => (
-                target.as_str(),
-                if drop_original_query {
-                    Some(String::new())
-                } else {
-                    None
-                },
-            ),
-        };
-        let normalized = crate::proxy::normalized_path(raw_path)?;
+            } else {
+                let Some(p) = rule.regex.replace_first(path, &rule.replacement)? else {
+                    continue;
+                };
+                // Guard against dynamically matched scheme captures becoming external redirects.
+                if p.starts_with("http://") || p.starts_with("https://") {
+                    return external_redirect(p, query, rule.flag);
+                }
+                (p, None)
+            };
+        let normalized = crate::proxy::normalized_path(&raw_path)?;
         match rule.flag {
             RewriteFlag::Redirect | RewriteFlag::Permanent => {
                 let status = if rule.flag == RewriteFlag::Permanent {
@@ -193,9 +211,17 @@ pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<
                 let effective_query = new_query.as_deref().unwrap_or(query);
                 let mut location = crate::proxy::encode_path(&normalized);
                 if !effective_query.is_empty() {
+                    anyhow::ensure!(
+                        !effective_query.contains(['\r', '\n', '\0']),
+                        "rewrite query contains invalid control characters"
+                    );
                     location.push('?');
                     location.push_str(effective_query);
                 }
+                anyhow::ensure!(
+                    location.len() <= crate::regex_util::MAX_REWRITE_OUTPUT,
+                    "rewrite redirect exceeds 8 KiB"
+                );
                 return Ok(RewriteOutcome::Redirect { status, location });
             }
             RewriteFlag::Break | RewriteFlag::Last => {

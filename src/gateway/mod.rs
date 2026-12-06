@@ -1,12 +1,12 @@
 mod build;
 pub(crate) mod checkpoint;
-mod controller;
+pub(crate) mod controller;
 mod preflight;
 mod references;
 pub(crate) mod route_policy;
 pub(crate) mod routes;
 pub(crate) mod spec;
-mod status;
+pub(crate) mod status;
 pub(crate) mod timeouts;
 mod tls_policy;
 pub use controller::{Options, run};

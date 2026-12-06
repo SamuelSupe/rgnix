@@ -18,6 +18,7 @@ struct Paths {
     nginx_priority: BTreeMap<String, usize>,
     nginx: BTreeMap<String, usize>,
     regexes: Vec<(crate::regex_util::BoundedRegex, usize)>,
+    regex_set: Option<regex::RegexSet>,
     ingress: BTreeMap<String, usize>,
     fallback: Option<usize>,
     prefix_lengths: Vec<usize>,
@@ -77,6 +78,7 @@ impl Index {
                 .into_iter()
                 .rev()
                 .collect();
+            paths.regex_set = crate::regex_util::compile_set(paths.regexes.iter().map(|(r, _)| r));
             index.paths.push(paths);
         }
         index
@@ -192,9 +194,15 @@ impl Paths {
             }
         }
         // NGINX evaluates regex locations in declaration order; first match overrides plain prefix.
-        for (re, route) in &self.regexes {
-            if re.is_match(path) {
-                return Some(*route);
+        if let Some(set) = &self.regex_set {
+            if let Some(idx) = set.matches(path).into_iter().next() {
+                return Some(self.regexes[idx].1);
+            }
+        } else {
+            for (re, route) in &self.regexes {
+                if re.is_match(path) {
+                    return Some(*route);
+                }
             }
         }
         longest_prefix.or(self.fallback)

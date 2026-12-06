@@ -301,7 +301,7 @@ fn extract_grpc_status(headers: &HeaderMap) -> Option<i32> {
         .and_then(|s| s.parse::<i32>().ok())
 }
 
-fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, String)> {
+pub(crate) fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, String)> {
     headers
         .iter()
         .take(16)

@@ -81,16 +81,27 @@ fn linear_vhost_route(
                 return Some((vi, ridx));
             }
         }
-        let mut best: Option<(usize, bool, usize)> = None;
+        let mut best: Option<(usize, bool, bool, usize)> = None;
         let mut fallback = None;
         for (ridx, route) in vh.routes.iter().enumerate() {
             match &route.matcher {
                 PathMatch::Exact(_) => {}
-                PathMatch::NginxPrefix(p) | PathMatch::NginxPrefixPriority(p) => {
+                PathMatch::NginxPrefix(p) => {
                     if path.starts_with(p.as_str()) {
                         let key = (p.len(), true);
-                        if best.is_none_or(|(len, nginx, _)| (len, nginx) < key) {
-                            best = Some((p.len(), true, ridx));
+                        if best.is_none_or(|(len, nginx, _, _)| (len, nginx) < key) {
+                            best = Some((p.len(), true, false, ridx));
+                        }
+                    }
+                }
+                PathMatch::NginxPrefixPriority(p) => {
+                    if path.starts_with(p.as_str()) {
+                        // For identical prefix lengths, `^~` overrides plain prefix.
+                        let beats = best.is_none_or(|(len, nginx, prio, _)| {
+                            (len, nginx, prio) < (p.len(), true, true)
+                        });
+                        if beats {
+                            best = Some((p.len(), true, true, ridx));
                         }
                     }
                 }
@@ -103,8 +114,8 @@ fn linear_vhost_route(
                             .is_some_and(|rest| rest.starts_with('/'));
                     if matched {
                         let key = (norm.len(), false);
-                        if best.is_none_or(|(len, nginx, _)| (len, nginx) < key) {
-                            best = Some((norm.len(), false, ridx));
+                        if best.is_none_or(|(len, nginx, _, _)| (len, nginx) < key) {
+                            best = Some((norm.len(), false, false, ridx));
                         }
                     }
                 }
@@ -114,7 +125,17 @@ fn linear_vhost_route(
                 }
             }
         }
-        best.map(|(_, _, r)| (vi, r))
+        if let Some((_, _, true, ridx)) = best {
+            return Some((vi, ridx));
+        }
+        for (ridx, route) in vh.routes.iter().enumerate() {
+            if let PathMatch::NginxRegex(re) | PathMatch::GatewayRegex(re) = &route.matcher
+                && re.is_match(path)
+            {
+                return Some((vi, ridx));
+            }
+        }
+        best.map(|(_, _, _, r)| (vi, r))
             .or_else(|| fallback.map(|r| (vi, r)))
     };
     match_in(vh_idx).or_else(|| {
@@ -696,6 +717,337 @@ fn prop_b20_b21_gateway_replace_prefix_and_invalid_backend_weight() {
                 return Err(format!(
                     "weight preservation failed: good={good}/{w_valid} none={none}/{w_invalid}"
                 ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[derive(Clone, Debug)]
+struct RegexRoutingCase {
+    routes: Vec<(u8, String, bool)>,
+    paths: Vec<String>,
+}
+impl Shrink for RegexRoutingCase {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.routes.len() > 2 {
+            out.push(Self {
+                routes: self.routes[..self.routes.len() / 2].to_vec(),
+                paths: self.paths.clone(),
+            });
+        }
+        if self.paths.len() > 1 {
+            out.push(Self {
+                routes: self.routes.clone(),
+                paths: self.paths[..self.paths.len() / 2].to_vec(),
+            });
+        }
+        out
+    }
+}
+
+#[test]
+fn prop_v06_nginx_regex_and_preferential_prefix_matches_oracle() {
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let prefix_pool = ["/", "/api", "/api/v1", "/assets/", "/images/"];
+    let regex_pool = [
+        r"^/api/v([0-9]+)/",
+        r"\.(png|jpg|svg)$",
+        r"^/images/thumb/",
+        r"^/USERS/[a-z]+$",
+        r"^/alpha|beta/",
+        r"\.wasm$",
+    ];
+    let path_pool = [
+        "/",
+        "/api",
+        "/api/v1/items",
+        "/api/v2/orders",
+        "/assets/LOGO.PNG",
+        "/images/thumb/pic.jpg",
+        "/users/alice",
+        "/beta/run",
+        "/app/plugin.WASM",
+        "/other",
+    ];
+    forall(
+        "v06_nginx_regex_preferential_oracle",
+        cases(256),
+        |rng: &mut Rng| {
+            let n_routes = rng.range_usize(3, 24);
+            let mut routes = Vec::with_capacity(n_routes);
+            for _ in 0..n_routes {
+                let kind = rng.range_u64(0, 4) as u8;
+                let pat = if kind == 4 {
+                    (*rng.pick(&regex_pool)).to_string()
+                } else {
+                    (*rng.pick(&prefix_pool)).to_string()
+                };
+                let ci = rng.bool();
+                routes.push((kind, pat, ci));
+            }
+            let paths = (0..10)
+                .map(|_| (*rng.pick(&path_pool)).to_string())
+                .collect();
+            RegexRoutingCase { routes, paths }
+        },
+        |case| {
+            let routes: Vec<Arc<Route>> = case
+                .routes
+                .iter()
+                .enumerate()
+                .map(|(i, (kind, pat, ci))| {
+                    let matcher = match kind {
+                        0 => PathMatch::Exact(pat.clone()),
+                        1 => PathMatch::NginxPrefix(pat.clone()),
+                        2 => PathMatch::NginxPrefixPriority(pat.clone()),
+                        3 => PathMatch::IngressPrefix(pat.clone()),
+                        _ => PathMatch::NginxRegex(
+                            crate::regex_util::BoundedRegex::compile(pat, *ci).unwrap(),
+                        ),
+                    };
+                    dummy_route(&format!("r{i}"), matcher)
+                })
+                .collect();
+            let vhosts = vec![VirtualHost {
+                listener: addr,
+                names: vec!["example.test".into()],
+                default: true,
+                ingress: false,
+                routes,
+                rewrites: vec![],
+            }];
+            let index = Index::build(&vhosts);
+            for p in &case.paths {
+                let got = index.route(&vhosts, addr, "example.test", p);
+                let want = linear_vhost_route(&vhosts, addr, "example.test", p);
+                if got != want {
+                    return Err(format!(
+                        "regex routing mismatch for path={p:?}: got={got:?} want={want:?}"
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_v06_rewrite_bounds_and_hop_limit() {
+    use crate::model::{ResolvedRoute, RewriteFlag, RewriteOutcome, RewriteRule, apply_rewrites};
+    use crate::regex_util::BoundedRegex;
+
+    let patterns = [
+        (r"^/old/(.*)$", "/new/$1"),
+        (r"^/swap/(.*)$", "/swap/$1"),
+        (r"^/q/(.*)$", "/api/$1?page=1"),
+        (r"^/drop/(.*)$", "/clean/$1?"),
+        (r"^/ext/(.*)$", "https://cdn.example.com/$1"),
+    ];
+    let flags = [
+        RewriteFlag::Last,
+        RewriteFlag::Break,
+        RewriteFlag::Redirect,
+        RewriteFlag::Permanent,
+    ];
+    let paths = [
+        "/old/hello",
+        "/old/what?",
+        "/swap/loop",
+        "/q/orders?item",
+        "/drop/secret",
+        "/ext/file.png",
+        "/old/../../etc/passwd",
+        "/unmatched",
+    ];
+    let queries = ["", "keep=1", "a=1&b=2"];
+
+    forall(
+        "v06_rewrite_invariants",
+        cases(256),
+        |rng: &mut Rng| {
+            let n = rng.range_usize(1, 5);
+            let rules: Vec<(usize, u8)> = (0..n)
+                .map(|_| (rng.next_usize(patterns.len()), rng.next_usize(4) as u8))
+                .collect();
+            let path = (*rng.pick(&paths)).to_string();
+            let query = (*rng.pick(&queries)).to_string();
+            (rules, path, query)
+        },
+        |(specs, path, query)| {
+            let rules: Vec<RewriteRule> = specs
+                .iter()
+                .map(|(pi, fi)| RewriteRule {
+                    regex: BoundedRegex::compile(patterns[*pi].0, false).unwrap(),
+                    replacement: patterns[*pi].1.into(),
+                    flag: flags[usize::from(*fi)],
+                })
+                .collect();
+
+            match apply_rewrites(&rules, path, query) {
+                Err(_) => Ok::<(), String>(()),
+                Ok(RewriteOutcome::None) => Ok(()),
+                Ok(RewriteOutcome::Redirect { status, location }) => {
+                    if ![301, 302].contains(&status) {
+                        return Err(format!("invalid redirect status {status}"));
+                    }
+                    if location.contains(['\r', '\n', '\0']) || location.len() > 8192 {
+                        return Err(format!("unsafe redirect location {location:?}"));
+                    }
+                    Ok(())
+                }
+                Ok(RewriteOutcome::Continue {
+                    path: new_p,
+                    query: new_q,
+                    ..
+                }) => {
+                    if !new_p.starts_with('/')
+                        || new_p.contains(['\r', '\n', '\0'])
+                        || new_p.contains("..")
+                    {
+                        return Err(format!("unsafe rewritten path {new_p:?}"));
+                    }
+                    // If raw incoming path had decoded `?` (`%3F`) and no rule had `?`, query must stay None.
+                    if path == "/old/what?"
+                        && !rules[0].replacement.contains('?')
+                        && new_q.is_some()
+                    {
+                        return Err(format!(
+                            "CE-14 violated: query corrupted on %3F capture: {new_q:?}"
+                        ));
+                    }
+                    Ok(())
+                }
+            }?;
+
+            // Self-loop `last` rules must always terminate cleanly with Err (never hang).
+            let loop_rule = RewriteRule {
+                regex: BoundedRegex::compile("^/swap/(.*)$", false).unwrap(),
+                replacement: "/swap/$1".into(),
+                flag: RewriteFlag::Last,
+            };
+            let addr: SocketAddr = "127.0.0.1:8088".parse().unwrap();
+            let mut route = (*dummy_route("loop", PathMatch::NginxPrefix("/swap/".into()))).clone();
+            route.settings.rewrites = vec![loop_rule];
+            let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+            snap.hosts.push(VirtualHost {
+                listener: addr,
+                names: vec!["loop.test".into()],
+                default: true,
+                ingress: false,
+                routes: vec![Arc::new(route)],
+                rewrites: vec![],
+            });
+            snap.reindex();
+            let mut req = RequestData {
+                host: "loop.test".into(),
+                path: "/swap/x".into(),
+                ..Default::default()
+            };
+            let mut edits = crate::script::Edits::default();
+            if snap
+                .resolve_with_rewrites(addr, &mut req, &mut edits)
+                .is_ok()
+            {
+                return Err("self-looping `rewrite last` failed to abort after 4 hops".into());
+            }
+            let _ = ResolvedRoute::NotFound;
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_v06_rgl_lsp_utf16_never_panics_and_fmt_idempotent() {
+    use crate::script::tools::{format_rgl, word_at};
+    let tokens = [
+        "-- 中文注释 🚀\n",
+        "function on_request()\n",
+        "local p = req.path()\n",
+        "if str.regex_match(p, \"^[a-z]+$\") then\n",
+        "req.set_header(\"x-k\", str.trim(\"  中文值  \"))\n",
+        "return route.proxy(\"vip\")\n",
+        "else\n",
+        "return route.pass()\n",
+        "end\n",
+    ];
+    forall(
+        "v06_rgl_lsp_utf16_and_fmt",
+        cases(200),
+        |rng: &mut Rng| {
+            let lines = rng.range_usize(1, 10);
+            let mut src = String::new();
+            for _ in 0..lines {
+                src.push_str(rng.pick::<&str>(&tokens));
+            }
+            let line_idx = rng.next_usize(lines + 2);
+            let utf16_col = rng.next_usize(64);
+            (src, line_idx, utf16_col)
+        },
+        |(src, line_idx, utf16_col)| {
+            // Must never panic on any UTF-8/UTF-16 cursor combination.
+            let _word = word_at(src, *line_idx, *utf16_col);
+            let once = format_rgl(src).map_err(|e| e.to_string())?;
+            let twice = format_rgl(&once).map_err(|e| e.to_string())?;
+            if once != twice {
+                return Err(format!(
+                    "format_rgl is not idempotent:\nonce:\n{once}\ntwice:\n{twice}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_v06_rls_header_sanitizer_and_bounds() {
+    use crate::traffic::rls::{EnvoyHeaderValue, sanitize_headers};
+    let names = [
+        "Retry-After",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+        "Set-Cookie",
+        "Content-Length",
+        "Host",
+        "X-Custom-Bad",
+        "bad header",
+    ];
+    let vals = ["0", "60", "evil\r\nInjected: 1", &"a".repeat(1500)];
+    forall(
+        "v06_rls_header_sanitizer",
+        cases(200),
+        |rng: &mut Rng| {
+            let n = rng.range_usize(0, 24);
+            (0..n)
+                .map(|_| {
+                    (
+                        (*rng.pick(&names)).to_string(),
+                        (*rng.pick(&vals)).to_string(),
+                    )
+                })
+                .collect::<Vec<(String, String)>>()
+        },
+        |raw| {
+            let entries: Vec<EnvoyHeaderValue> = raw
+                .iter()
+                .map(|(k, v)| EnvoyHeaderValue {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect();
+            let safe = sanitize_headers(&entries);
+            if safe.len() > 16 {
+                return Err(format!("sanitized headers exceeded 16: {}", safe.len()));
+            }
+            for (k, v) in &safe {
+                if k != "retry-after" && !k.starts_with("x-ratelimit-") {
+                    return Err(format!("unsafe header leaked: {k}"));
+                }
+                if v.len() > 1024 || v.contains(['\r', '\n']) {
+                    return Err(format!("invalid header value leaked for {k}: {v:?}"));
+                }
             }
             Ok(())
         },

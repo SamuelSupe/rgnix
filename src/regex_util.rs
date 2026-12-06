@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use regex::{Captures, Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -63,6 +63,35 @@ impl BoundedRegex {
             "rewrite output exceeds 8 KiB",
         )?;
         Ok(Some(out))
+    }
+
+    /// Apply split path + query substitution in a single regex match (`CE-14`).
+    pub fn replace_first_split(
+        &self,
+        text: &str,
+        path_repl: &str,
+        query_repl: &str,
+    ) -> Result<Option<(String, String)>> {
+        let Some(captures) = self.compiled.captures(text) else {
+            return Ok(None);
+        };
+        let mut path_out = String::with_capacity(path_repl.len().min(MAX_REWRITE_OUTPUT));
+        append_captures(
+            &mut path_out,
+            &captures,
+            path_repl,
+            MAX_REWRITE_OUTPUT,
+            "rewrite output exceeds 8 KiB",
+        )?;
+        let mut query_out = String::with_capacity(query_repl.len().min(MAX_REWRITE_OUTPUT));
+        append_captures(
+            &mut query_out,
+            &captures,
+            query_repl,
+            MAX_REWRITE_OUTPUT,
+            "rewrite output exceeds 8 KiB",
+        )?;
+        Ok(Some((path_out, query_out)))
     }
 
     /// Replace all non-overlapping matches inside `text` with `replacement` (for RGL `str.regex_replace`).
@@ -205,6 +234,28 @@ pub fn compile_raw(pattern: &str, case_insensitive: bool) -> Result<Regex> {
         .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
         .build()
         .with_context(|| format!("invalid regular expression {pattern:?}"))
+}
+
+/// Compile a bounded multi-pattern `RegexSet` so multi-regex routes scan paths in a single DFA pass.
+pub fn compile_set<'a>(items: impl IntoIterator<Item = &'a BoundedRegex>) -> Option<RegexSet> {
+    let patterns: Vec<String> = items
+        .into_iter()
+        .map(|re| {
+            if re.case_insensitive {
+                format!("(?i:{})", re.pattern)
+            } else {
+                re.pattern.clone()
+            }
+        })
+        .collect();
+    if patterns.len() < 2 {
+        return None;
+    }
+    RegexSetBuilder::new(patterns)
+        .size_limit(REGEX_SIZE_LIMIT * 4)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT * 4)
+        .build()
+        .ok()
 }
 
 #[derive(Default)]

@@ -22,10 +22,10 @@ pub const POLICY_KIND: &str = "RoutePolicy";
 
 type Target = (String, String, String); // (namespace, kind, name)
 
-pub(super) struct Policies(BTreeMap<Target, std::result::Result<ValidatedPolicy, String>>);
+pub(crate) struct Policies(BTreeMap<Target, std::result::Result<ValidatedPolicy, String>>);
 
 #[derive(Clone)]
-pub(super) struct ValidatedPolicy {
+pub(crate) struct ValidatedPolicy {
     pub spec: Spec,
     pub rollout: Option<rollout::Policy>,
 }
@@ -737,13 +737,21 @@ fn apply_spec_fields(
 }
 
 impl Policies {
-    pub(super) fn build(
+    pub(crate) fn build(
         resources: &Resources,
         options: &Options,
         updates: &mut Vec<Update>,
     ) -> Self {
         let mut policies: Vec<_> = objects(resources, POLICY_KIND).iter().collect();
-        policies.sort_by_key(|p| (p.creation_timestamp(), p.namespace(), p.name_any()));
+        // Timestamped cluster policies strictly sort ahead of untimestamped drafts (CE-13).
+        policies.sort_by_key(|p| {
+            (
+                p.creation_timestamp().is_none(),
+                p.creation_timestamp(),
+                p.namespace(),
+                p.name_any(),
+            )
+        });
         let mut targets = BTreeMap::new();
         for object in policies {
             let namespace = object.namespace().unwrap_or_default();
@@ -761,10 +769,17 @@ impl Policies {
                 let group = text(target, "group", GROUP);
                 let kind = text(target, "kind", "");
                 let name = text(target, "name", "");
-                if group == GROUP && matches!(kind, "HTTPRoute" | "GRPCRoute") && !name.is_empty() {
+                let same_ns_route = target.get("namespace").is_none()
+                    && target.get("sectionName").is_none()
+                    && target.get("port").is_none();
+                if same_ns_route
+                    && group == GROUP
+                    && matches!(kind, "HTTPRoute" | "GRPCRoute")
+                    && !name.is_empty()
+                {
                     found |= find(resources, kind, &namespace, name).is_some();
                     let key = (namespace.clone(), kind.to_owned(), name.to_owned());
-                    // Even an invalid policy claims its target: routes fail closed.
+                    // Even an invalid same-namespace policy claims its target: routes fail closed.
                     if let std::collections::btree_map::Entry::Vacant(entry) = targets.entry(key) {
                         entry.insert(parsed.clone());
                     } else {
@@ -821,7 +836,7 @@ impl Policies {
         Some(format!("{}/{}", script.config_map_ref, script.key))
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &self,
         target: (&str, &str, &str),
         settings: &mut Settings,

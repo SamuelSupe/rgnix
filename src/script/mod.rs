@@ -896,11 +896,12 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             Ok(i64::from(re.is_match(text)))
         }
         "str.regex_replace" => {
-            let text = host.string(args[0])?.to_owned();
-            let pattern = host.string(args[1])?.to_owned();
-            let replacement = host.string(args[2])?.to_owned();
-            let re = crate::regex_util::cached(&pattern, false)?;
-            let replaced = re.replace_all(&text, &replacement, 65536)?;
+            let replaced = {
+                let text = host.string(args[0])?;
+                let pattern = host.string(args[1])?;
+                let replacement = host.string(args[2])?;
+                crate::regex_util::cached(pattern, false)?.replace_all(text, replacement, 65536)?
+            };
             host.put(replaced)
         }
         "str.contains" => Ok(i64::from(
