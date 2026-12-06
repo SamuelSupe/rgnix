@@ -13,11 +13,13 @@ pub struct Audit {
 }
 impl Audit {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
+        let file = crate::logging::inherited_stdio(path).unwrap_or_else(|| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)
+        })?;
         let durable = file.metadata()?.is_file();
         Ok(Self {
             file: Mutex::new(file),

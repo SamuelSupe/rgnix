@@ -13,7 +13,7 @@ helm lint charts/rgnix
 helm template rgnix charts/rgnix > /dev/null
 ```
 
-`scripts/check.sh` runs formatting, Rust tests, a build, HTTP and simulated Kubernetes API recovery, OTLP, log rotation, and product feature suites. They use local temporary servers and require Python 3, curl, OpenSSL, logrotate, python3-grpcio and python3-brotli (Debian/Ubuntu package names). They do not need a live Kubernetes cluster.
+`scripts/check.sh` runs formatting, Rust tests, a build, HTTP and simulated Kubernetes API recovery, OTLP, log rotation, and product feature suites. They use local temporary servers and require Python 3, curl, OpenSSL, logrotate, Clang, python3-grpcio and python3-brotli (Debian/Ubuntu package names). They do not need a live Kubernetes cluster.
 
 NGINX differential checks require **NGINX 1.28.0**:
 

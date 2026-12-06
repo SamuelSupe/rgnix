@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::{fd::AsFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -92,13 +92,8 @@ pub(super) struct FileSink {
 }
 
 pub(super) fn open_file(path: &Path) -> io::Result<File> {
-    // Inherited stdout/stderr may remain writable after a supervisor drops privileges,
-    // even when reopening /proc/self/fd through /dev/std* would fail permission checks.
-    match path.to_str() {
-        Some("/dev/stdout") => Ok(std::io::stdout().as_fd().try_clone_to_owned()?.into()),
-        Some("/dev/stderr") => Ok(std::io::stderr().as_fd().try_clone_to_owned()?.into()),
-        _ => OpenOptions::new().create(true).append(true).open(path),
-    }
+    super::inherited_stdio(path)
+        .unwrap_or_else(|| OpenOptions::new().create(true).append(true).open(path))
 }
 
 impl FileSink {

@@ -8,9 +8,22 @@ use anyhow::Result;
 use arc_swap::ArcSwapOption;
 use log::{LevelFilter, Log, Metadata, Record};
 use std::{
+    fs::File,
+    io,
+    os::fd::AsFd,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+
+pub(crate) fn inherited_stdio(path: &Path) -> Option<io::Result<File>> {
+    // Duplicating an inherited descriptor keeps it usable after a privilege drop.
+    let descriptor = match path.to_str()? {
+        "/dev/stdout" => std::io::stdout().as_fd().try_clone_to_owned(),
+        "/dev/stderr" => std::io::stderr().as_fd().try_clone_to_owned(),
+        _ => return None,
+    };
+    Some(descriptor.map(File::from))
+}
 
 pub struct ErrorOutput {
     level: LevelFilter,
