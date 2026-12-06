@@ -507,8 +507,18 @@ finally: connection.close()
         wait("Revoked checkpoint is pruned", lambda: not saved_script())
         command(*kubectl, "-n", ns, "delete", "httproute", "script")
         wait("Route deletion takes effect", lambda: request("/script")[2].get("backend") == "a")
-        apply(route("unsupported", [{"matches": [{"path": {"type": "RegularExpression", "value": "/.*"}}], "backendRefs": [{"name": "a", "port": 80}]}]))
-        wait("Unsupported expressions reported in status", lambda: condition("httproute", "unsupported", "Accepted", "False"))
+        regex_host = "regex.example.test"
+        regex_rule = rule(backend="b")
+        regex_rule["matches"][0]["path"] = {"type": "RegularExpression", "value": r"^/regex/[0-9]+$"}
+        apply(route("regex-path", [regex_rule], hosts=[regex_host]))
+        wait("Gateway accepts and serves a regular expression path", lambda:
+             condition("httproute", "regex-path", "Accepted", "True")
+             and request("/regex/42", host=regex_host)[2].get("backend") == "b"
+             and request("/regex/text", host=regex_host)[0] == 404)
+        regex_rule["matches"][0]["path"]["value"] = "/regex/("
+        apply(route("invalid-regex-path", [regex_rule], hosts=[regex_host]))
+        wait("Invalid regular expressions are rejected in route status", lambda:
+             condition("httproute", "invalid-regex-path", "Accepted", "False"))
         apply(route("foreign", [rule()], hosts=["foreign.example.test"], namespace=peer))
         wait("AllowedRoutes admits another namespace", lambda: request(host="foreign.example.test")[0] == 200)
         command(*kubectl, "-n", ns, "patch", "gateway", "gateway", "--type=json", "-p", json.dumps([{"op": "replace", "path": "/spec/listeners/0/allowedRoutes/namespaces", "value": {"from": "Same"}}]))
