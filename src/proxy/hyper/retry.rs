@@ -164,6 +164,21 @@ pub(super) async fn send(
                     listener.shared.telemetry.upstream_errors.inc();
                 }
                 drop(result);
+                if !policy.backoff.is_zero() {
+                    let now = Instant::now();
+                    let limit = [retry_until, deadline].into_iter().flatten().min();
+                    if let Some(until) = limit {
+                        if now >= until {
+                            return Err(error(504, "backend request deadline exceeded"));
+                        }
+                        let wait = policy.backoff.min(until.saturating_duration_since(now));
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                    } else {
+                        tokio::time::sleep(policy.backoff).await;
+                    }
+                }
                 attempted.push(guard.ctx.upstream_address.unwrap());
                 guard.ctx.upstream_attempt_failed = false;
                 next_body = Some(replay.body());

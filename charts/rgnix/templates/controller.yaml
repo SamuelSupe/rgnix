@@ -12,7 +12,9 @@
 {{- if ne $engine "hyper" }}
 {{- fail "Hyper is the only supported engine; set engine=hyper or leave it unset" }}
 {{- end }}
-{{- if eq (.Values.experimentalHyper.enabled | toString) "false" }}
+{{- $hyper := mergeOverwrite (dict "maxConnections" 16384 "maxConnectionsPerIp" 0 "maxConnectionsPerListener" 0 "maxHandshakes" 0 "maxHandshakesPerIp" 0 "workerStallTimeoutSeconds" 5 "http3" false) (default dict .Values.hyper) (default dict .Values.experimentalHyper) }}
+{{- $storage := mergeOverwrite (dict "cache" (dict "enabled" false "maxSizeBytes" 268435456 "inactiveSeconds" 600) "uploadTemp" (dict "enabled" false)) (default dict .Values.storage) }}
+{{- if eq (dig "enabled" "" (default dict .Values.experimentalHyper) | toString) "false" }}
 {{- fail "Hyper is required; remove experimentalHyper.enabled=false" }}
 {{- end }}
 {{- if and .Values.requireMultipleNodes (lt (int .Values.replicaCount) 2) }}
@@ -44,6 +46,12 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
+    verbs: [get, patch]
+  - apiGroups: [rgnix.io]
+    resources: [routepolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [rgnix.io]
+    resources: [routepolicies/status]
     verbs: [get, patch]
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes, grpcroutes]
@@ -95,6 +103,12 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
     verbs: [get, patch]
+  - apiGroups: [rgnix.io]
+    resources: [routepolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [rgnix.io]
+    resources: [routepolicies/status]
+    verbs: [get, patch]
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes, grpcroutes]
     verbs: [patch]
@@ -138,6 +152,12 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
+    verbs: [get, patch]
+  - apiGroups: [rgnix.io]
+    resources: [routepolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [rgnix.io]
+    resources: [routepolicies/status]
     verbs: [get, patch]
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes, grpcroutes]
@@ -284,15 +304,23 @@ spec:
             - --engine={{ $engine }}
             {{- end }}
             {{- if eq $engine "hyper" }}
-            - --hyper-max-connections={{ .Values.experimentalHyper.maxConnections }}
-            - --hyper-max-connections-per-ip={{ .Values.experimentalHyper.maxConnectionsPerIp | default 0 }}
-            - --hyper-max-connections-per-listener={{ .Values.experimentalHyper.maxConnectionsPerListener | default 0 }}
-            - --hyper-max-handshakes={{ .Values.experimentalHyper.maxHandshakes | default 0 }}
-            - --hyper-max-handshakes-per-ip={{ .Values.experimentalHyper.maxHandshakesPerIp | default 0 }}
-            - --hyper-worker-stall-timeout-seconds={{ .Values.experimentalHyper.workerStallTimeoutSeconds | default 5 }}
-            {{- if .Values.experimentalHyper.http3 }}
+            - --hyper-max-connections={{ $hyper.maxConnections }}
+            - --hyper-max-connections-per-ip={{ $hyper.maxConnectionsPerIp | default 0 }}
+            - --hyper-max-connections-per-listener={{ $hyper.maxConnectionsPerListener | default 0 }}
+            - --hyper-max-handshakes={{ $hyper.maxHandshakes | default 0 }}
+            - --hyper-max-handshakes-per-ip={{ $hyper.maxHandshakesPerIp | default 0 }}
+            - --hyper-worker-stall-timeout-seconds={{ $hyper.workerStallTimeoutSeconds | default 5 }}
+            {{- if $hyper.http3 }}
             - --hyper-http3
             {{- end }}
+            {{- end }}
+            {{- if $storage.cache.enabled }}
+            - --cache-dir=/var/cache/rgnix/proxy
+            - --cache-max-size={{ $storage.cache.maxSizeBytes }}
+            - --cache-inactive-secs={{ $storage.cache.inactiveSeconds }}
+            {{- end }}
+            {{- if $storage.uploadTemp.enabled }}
+            - --upload-temp-dir=/var/cache/rgnix/uploads
             {{- end }}
             {{- if ne .Values.upstreamKeepalivePoolSize nil }}
             - --upstream-keepalive-pool-size={{ .Values.upstreamKeepalivePoolSize }}
@@ -390,7 +418,7 @@ spec:
               containerPort: 8080
             - name: https
               containerPort: 8443
-            {{- if .Values.experimentalHyper.http3 }}
+            {{- if $hyper.http3 }}
             - name: http3
               containerPort: 8443
               protocol: UDP
@@ -426,6 +454,10 @@ spec:
           volumeMounts:
             - name: drain
               mountPath: /var/run/rgnix
+            {{- if or $storage.cache.enabled $storage.uploadTemp.enabled }}
+            - name: cache-storage
+              mountPath: /var/cache/rgnix
+            {{- end }}
             {{- if .Values.admission.enabled }}
             - name: admission-tls
               mountPath: /etc/rgnix/admission
@@ -530,6 +562,10 @@ spec:
               - key: {{ .Values.admin.tokenSecret.key | quote }}
                 path: token
         {{- end }}
+        {{- if or $storage.cache.enabled $storage.uploadTemp.enabled }}
+        - name: cache-storage
+          emptyDir: {}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -556,7 +592,7 @@ spec:
     - name: https
       port: {{ .Values.service.httpsPort }}
       targetPort: https
-    {{- if .Values.experimentalHyper.http3 }}
+    {{- if $hyper.http3 }}
     - name: http3
       port: {{ .Values.service.httpsPort }}
       targetPort: http3
@@ -647,4 +683,11 @@ webhooks:
         operations: [CREATE, UPDATE]
         resources: {{ if eq .Values.mode "gateway" }}[gateways, httproutes, grpcroutes]{{ else }}[ingresses]{{ end }}
         scope: Namespaced
+      {{- if eq .Values.mode "gateway" }}
+      - apiGroups: [rgnix.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [routepolicies]
+        scope: Namespaced
+      {{- end }}
 {{- end }}

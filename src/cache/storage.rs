@@ -131,6 +131,16 @@ pub(crate) struct Zone {
     _owner: File,
 }
 
+#[cfg(unix)]
+impl Drop for Zone {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::flock(self._owner.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 pub(crate) struct Hit {
     pub headers: Arc<HeaderMap>,
     pub lease: ReaderLease,

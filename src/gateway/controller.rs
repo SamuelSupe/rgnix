@@ -26,12 +26,18 @@ pub struct Options {
     pub http_port: u16,
     pub https_port: u16,
     pub identity_policy: crate::identity::IdentityPolicy,
+    pub cache_zone: Option<crate::cache::ZoneConfig>,
+    pub upload_temp_dir: Option<std::path::PathBuf>,
 }
 
 pub(super) fn resource(kind: &str) -> ApiResource {
     let (group, version) = match kind {
         "Service" | "Secret" | "ConfigMap" | "Namespace" => ("", "v1"),
         "EndpointSlice" => ("discovery.k8s.io", "v1"),
+        super::route_policy::POLICY_KIND => (
+            super::route_policy::POLICY_GROUP,
+            super::route_policy::POLICY_VERSION,
+        ),
         _ => (GROUP, "v1"),
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
@@ -135,7 +141,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             shared.clone(),
         ),
     ));
-    for kind in [
+    let mut kinds = vec![
         "HTTPRoute",
         "GRPCRoute",
         "ReferenceGrant",
@@ -144,7 +150,26 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         "EndpointSlice",
         "Secret",
         "ConfigMap",
-    ] {
+    ];
+    // Watch RoutePolicy (rgnix.io/v1alpha1) when the CRD is installed in the cluster;
+    // keep existing clusters without the CRD running cleanly without watch degradation.
+    let policy_api: Api<DynamicObject> = Api::namespaced_with(
+        client.clone(),
+        &options.namespace,
+        &resource(super::route_policy::POLICY_KIND),
+    );
+    if policy_api
+        .list(&kube::api::ListParams::default().limit(1))
+        .await
+        .is_ok()
+    {
+        kinds.push(super::route_policy::POLICY_KIND);
+    } else {
+        log::info!(
+            "RoutePolicy CRD (rgnix.io/v1alpha1) not installed or inaccessible; running with standard Gateway resources and annotations"
+        );
+    }
+    for kind in kinds {
         if options.namespaces.is_empty() {
             stores.push((
                 kind,

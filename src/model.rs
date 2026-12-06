@@ -23,22 +23,47 @@ pub use crate::backend::Backend;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum PathMatch {
     Exact(String),
+    NginxPrefixPriority(String),
     NginxPrefix(String),
+    NginxRegex(crate::regex_util::BoundedRegex),
     IngressPrefix(String),
+    GatewayRegex(crate::regex_util::BoundedRegex),
     IngressDefault,
 }
 
 impl PathMatch {
     pub fn path(&self) -> &str {
         match self {
-            Self::Exact(p) | Self::NginxPrefix(p) | Self::IngressPrefix(p) => p,
+            Self::Exact(p)
+            | Self::NginxPrefixPriority(p)
+            | Self::NginxPrefix(p)
+            | Self::IngressPrefix(p) => p,
+            Self::NginxRegex(re) | Self::GatewayRegex(re) => re.pattern(),
             Self::IngressDefault => "/",
+        }
+    }
+    pub fn is_regex(&self) -> bool {
+        matches!(self, Self::NginxRegex(_) | Self::GatewayRegex(_))
+    }
+    pub fn identity_key(&self) -> (u8, String) {
+        match self {
+            Self::Exact(p) => (0, p.clone()),
+            Self::NginxPrefixPriority(p) => (1, p.clone()),
+            Self::NginxPrefix(p) => (2, p.clone()),
+            Self::NginxRegex(re) => (
+                if re.case_insensitive() { 4 } else { 3 },
+                re.pattern().to_owned(),
+            ),
+            Self::IngressPrefix(p) => (5, p.clone()),
+            Self::GatewayRegex(re) => (6, re.pattern().to_owned()),
+            Self::IngressDefault => (7, String::new()),
         }
     }
     pub fn matches(&self, path: &str) -> bool {
         match self {
             Self::Exact(p) => path == p,
-            Self::NginxPrefix(p) => path.starts_with(p),
+            Self::NginxPrefixPriority(p) | Self::NginxPrefix(p) => path.starts_with(p),
+            Self::NginxRegex(re) | Self::GatewayRegex(re) => re.is_match(path),
             Self::IngressPrefix(p) => {
                 let p = p.trim_end_matches('/');
                 p.is_empty()
@@ -51,9 +76,138 @@ impl PathMatch {
     pub fn rank(&self) -> (usize, bool) {
         match self {
             Self::IngressDefault => (0, false),
+            Self::NginxRegex(re) | Self::GatewayRegex(re) => (re.pattern().len(), false),
             _ => (self.path().len(), matches!(self, Self::Exact(_))),
         }
     }
+    /// Gateway API v1.6.1 match precedence tier: Exact (3) > PathPrefix (2) > RegularExpression (1) > Default (0).
+    pub fn gateway_tier(&self) -> u8 {
+        match self {
+            Self::Exact(_) => 3,
+            Self::IngressPrefix(_) | Self::NginxPrefix(_) | Self::NginxPrefixPriority(_) => 2,
+            Self::GatewayRegex(_) | Self::NginxRegex(_) => 1,
+            Self::IngressDefault => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum RewriteFlag {
+    Last,
+    Break,
+    Redirect,
+    Permanent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct RewriteRule {
+    pub regex: crate::regex_util::BoundedRegex,
+    pub replacement: String,
+    pub flag: RewriteFlag,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewriteOutcome {
+    None,
+    Continue {
+        path: String,
+        query: Option<String>,
+        last: bool,
+    },
+    Redirect {
+        status: u16,
+        location: String,
+    },
+}
+
+#[derive(Clone)]
+pub enum ResolvedRoute {
+    NotFound,
+    Redirect {
+        status: u16,
+        location: String,
+        route: Option<Arc<Route>>,
+    },
+    Matched(Arc<Route>),
+}
+
+pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<RewriteOutcome> {
+    for rule in rules {
+        let Some(mut target) = rule.regex.replace_first(path, &rule.replacement)? else {
+            continue;
+        };
+        let external = target.starts_with("http://") || target.starts_with("https://");
+        if external {
+            let status = match rule.flag {
+                RewriteFlag::Permanent => 301,
+                _ => 302,
+            };
+            let drop_query = target.ends_with('?');
+            if drop_query {
+                target.pop();
+            } else if !query.is_empty() {
+                if target.contains('?') {
+                    target.push('&');
+                } else {
+                    target.push('?');
+                }
+                target.push_str(query);
+            }
+            return Ok(RewriteOutcome::Redirect {
+                status,
+                location: target,
+            });
+        }
+        let drop_original_query = target.ends_with('?');
+        if drop_original_query {
+            target.pop();
+        }
+        let (raw_path, new_query) = match target.split_once('?') {
+            Some((p, q)) => {
+                let combined = if drop_original_query || query.is_empty() {
+                    q.to_owned()
+                } else if q.is_empty() {
+                    query.to_owned()
+                } else {
+                    format!("{q}&{query}")
+                };
+                (p, Some(combined))
+            }
+            None => (
+                target.as_str(),
+                if drop_original_query {
+                    Some(String::new())
+                } else {
+                    None
+                },
+            ),
+        };
+        let normalized = crate::proxy::normalized_path(raw_path)?;
+        match rule.flag {
+            RewriteFlag::Redirect | RewriteFlag::Permanent => {
+                let status = if rule.flag == RewriteFlag::Permanent {
+                    301
+                } else {
+                    302
+                };
+                let effective_query = new_query.as_deref().unwrap_or(query);
+                let mut location = crate::proxy::encode_path(&normalized);
+                if !effective_query.is_empty() {
+                    location.push('?');
+                    location.push_str(effective_query);
+                }
+                return Ok(RewriteOutcome::Redirect { status, location });
+            }
+            RewriteFlag::Break | RewriteFlag::Last => {
+                return Ok(RewriteOutcome::Continue {
+                    path: normalized,
+                    query: new_query,
+                    last: rule.flag == RewriteFlag::Last,
+                });
+            }
+        }
+    }
+    Ok(RewriteOutcome::None)
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -109,6 +263,7 @@ pub struct Settings {
     pub try_files: Vec<String>,
     pub security: crate::security::Security,
     pub https_redirect_port: Option<u16>,
+    pub rewrites: Vec<RewriteRule>,
 }
 
 impl Default for Settings {
@@ -154,6 +309,7 @@ impl Default for Settings {
             try_files: vec![],
             security: Default::default(),
             https_redirect_port: None,
+            rewrites: vec![],
         }
     }
 }
@@ -178,6 +334,7 @@ pub struct VirtualHost {
     pub default: bool,
     pub ingress: bool,
     pub routes: Vec<Arc<Route>>,
+    pub rewrites: Vec<RewriteRule>,
 }
 
 pub struct Certificate {
@@ -338,7 +495,10 @@ impl RuntimeSnapshot {
         serde_json::to_writer(&mut out, &self.gateway)?;
         serde_json::to_writer(&mut out, &self.listeners)?;
         for h in &self.hosts {
-            serde_json::to_writer(&mut out, &(h.listener, &h.names, h.default, h.ingress))?;
+            serde_json::to_writer(
+                &mut out,
+                &(h.listener, &h.names, h.default, h.ingress, &h.rewrites),
+            )?;
             for r in &h.routes {
                 serde_json::to_writer(
                     &mut out,
@@ -427,6 +587,9 @@ impl RuntimeSnapshot {
     ) -> Option<(usize, usize)> {
         self.routing.route(&self.hosts, listener, host, path)
     }
+    pub(crate) fn host_index(&self, listener: SocketAddr, host: &str) -> Option<usize> {
+        self.routing.host_index(&self.hosts, listener, host)
+    }
     pub fn route_request(
         &self,
         listener: SocketAddr,
@@ -437,6 +600,78 @@ impl RuntimeSnapshot {
         } else {
             self.route(listener, &request.host, &request.path)
         }
+    }
+    pub fn resolve_with_rewrites(
+        &self,
+        listener: SocketAddr,
+        request: &mut crate::script::RequestData,
+        edits: &mut crate::script::Edits,
+    ) -> Result<ResolvedRoute> {
+        if let Some(gateway) = &self.gateway {
+            return Ok(match gateway.route(listener, request) {
+                Some(route) => ResolvedRoute::Matched(route),
+                None => ResolvedRoute::NotFound,
+            });
+        }
+        let Some(host_idx) = self.host_index(listener, &request.host) else {
+            return Ok(ResolvedRoute::NotFound);
+        };
+        if !self.hosts[host_idx].rewrites.is_empty() {
+            match apply_rewrites(
+                &self.hosts[host_idx].rewrites,
+                &request.path,
+                &request.query,
+            )? {
+                RewriteOutcome::None => {}
+                RewriteOutcome::Redirect { status, location } => {
+                    return Ok(ResolvedRoute::Redirect {
+                        status,
+                        location,
+                        route: self.hosts[host_idx].routes.first().cloned(),
+                    });
+                }
+                RewriteOutcome::Continue { path, query, .. } => {
+                    request.path = path.clone();
+                    edits.path = Some(path);
+                    if let Some(q) = query {
+                        request.query = q.clone();
+                        edits.query = Some(q);
+                    }
+                }
+            }
+        }
+        for hop in 0..=4 {
+            let Some((h, r)) = self.route_position(listener, &request.host, &request.path) else {
+                return Ok(ResolvedRoute::NotFound);
+            };
+            let route = self.hosts[h].routes[r].clone();
+            if route.settings.rewrites.is_empty() {
+                return Ok(ResolvedRoute::Matched(route));
+            }
+            match apply_rewrites(&route.settings.rewrites, &request.path, &request.query)? {
+                RewriteOutcome::None => return Ok(ResolvedRoute::Matched(route)),
+                RewriteOutcome::Redirect { status, location } => {
+                    return Ok(ResolvedRoute::Redirect {
+                        status,
+                        location,
+                        route: Some(route),
+                    });
+                }
+                RewriteOutcome::Continue { path, query, last } => {
+                    request.path = path.clone();
+                    edits.path = Some(path);
+                    if let Some(q) = query {
+                        request.query = q.clone();
+                        edits.query = Some(q);
+                    }
+                    if !last {
+                        return Ok(ResolvedRoute::Matched(route));
+                    }
+                    anyhow::ensure!(hop < 4, "rewrite loop exceeded 4 internal hops");
+                }
+            }
+        }
+        anyhow::bail!("rewrite loop exceeded 4 internal hops")
     }
     pub fn hostless_server_name(&self, listener: SocketAddr) -> Option<&str> {
         self.routing.hostless_server_name(&self.hosts, listener)

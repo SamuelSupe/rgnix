@@ -312,7 +312,7 @@ fn prop_b46_json_pointer_matches_serde_value_oracle() {
             let mut pointer = String::new();
             for _ in 0..depth {
                 pointer.push('/');
-                pointer.push_str(rng.pick(&segs));
+                pointer.push_str(rng.pick::<&str>(&segs));
             }
             JsonPtrCase { doc, pointer }
         },

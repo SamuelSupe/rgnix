@@ -15,7 +15,9 @@ struct Hosts {
 #[derive(Clone, Default)]
 struct Paths {
     exact: BTreeMap<String, usize>,
+    nginx_priority: BTreeMap<String, usize>,
     nginx: BTreeMap<String, usize>,
+    regexes: Vec<(crate::regex_util::BoundedRegex, usize)>,
     ingress: BTreeMap<String, usize>,
     fallback: Option<usize>,
     prefix_lengths: Vec<usize>,
@@ -45,8 +47,14 @@ impl Index {
                     PathMatch::Exact(path) => {
                         paths.exact.entry(path.clone()).or_insert(route_id);
                     }
+                    PathMatch::NginxPrefixPriority(path) => {
+                        paths.nginx_priority.entry(path.clone()).or_insert(route_id);
+                    }
                     PathMatch::NginxPrefix(path) => {
                         paths.nginx.entry(path.clone()).or_insert(route_id);
+                    }
+                    PathMatch::NginxRegex(re) | PathMatch::GatewayRegex(re) => {
+                        paths.regexes.push((re.clone(), route_id));
                     }
                     PathMatch::IngressPrefix(path) => {
                         paths
@@ -60,8 +68,9 @@ impl Index {
                 }
             }
             paths.prefix_lengths = paths
-                .nginx
+                .nginx_priority
                 .keys()
+                .chain(paths.nginx.keys())
                 .chain(paths.ingress.keys())
                 .map(String::len)
                 .collect::<std::collections::BTreeSet<_>>()
@@ -83,13 +92,12 @@ impl Index {
         hosts[selected].names.first().map(String::as_str)
     }
 
-    pub(crate) fn route(
+    pub(crate) fn host_index(
         &self,
         hosts: &[VirtualHost],
         listener: SocketAddr,
         host: &str,
-        path: &str,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<usize> {
         let names = self.listeners.get(&listener)?;
         let host = host.trim_end_matches('.');
         let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -97,7 +105,7 @@ impl Index {
         } else {
             Cow::Borrowed(host)
         };
-        let selected = names
+        names
             .exact
             .get(host.as_ref())
             .copied()
@@ -110,7 +118,18 @@ impl Index {
                     (dot > 0 && (!hosts[id].ingress || !host[..dot].contains('.'))).then_some(id)
                 })
             })
-            .or(names.default)?;
+            .or(names.default)
+    }
+
+    pub(crate) fn route(
+        &self,
+        hosts: &[VirtualHost],
+        listener: SocketAddr,
+        host: &str,
+        path: &str,
+    ) -> Option<(usize, usize)> {
+        let names = self.listeners.get(&listener)?;
+        let selected = self.host_index(hosts, listener, host)?;
         self.paths[selected]
             .route(path)
             .map(|route| (selected, route))
@@ -144,18 +163,31 @@ impl Paths {
             .chain(path.char_indices().rev().map(|(i, _)| i))
             .take(if configured { 0 } else { usize::MAX });
         let ends = lengths.chain(characters);
+        let mut longest_prefix: Option<usize> = None;
         for end in ends {
             let prefix = &path[..end];
-            if let Some(route) = self.nginx.get(prefix) {
+            // Preferential prefix (^~) stops regex search immediately on longest match.
+            if let Some(route) = self.nginx_priority.get(prefix) {
                 return Some(*route);
+            }
+            if let Some(route) = self.nginx.get(prefix) {
+                longest_prefix = Some(*route);
+                break;
             }
             if (end == path.len() || path[end..].starts_with('/'))
                 && let Some(route) = self.ingress.get(prefix)
             {
+                longest_prefix = Some(*route);
+                break;
+            }
+        }
+        // NGINX evaluates regex locations in declaration order; first match overrides plain prefix.
+        for (re, route) in &self.regexes {
+            if re.is_match(path) {
                 return Some(*route);
             }
         }
-        self.fallback
+        longest_prefix.or(self.fallback)
     }
 }
 
@@ -189,6 +221,7 @@ mod tests {
             names: vec!["test".into()],
             ingress: false,
             default: true,
+            rewrites: vec![],
             routes: vec![
                 route("root", PathMatch::NginxPrefix("/".into())),
                 route("exact", PathMatch::Exact("/a".into())),
@@ -222,6 +255,113 @@ mod tests {
                 &hosts[h].routes[r].id
             },
             "segment"
+        );
+    }
+
+    #[test]
+    fn nginx_location_precedence_honors_exact_priority_prefix_regex_order_and_plain_prefix() {
+        let route = |id: &str, matcher| {
+            Arc::new(Route {
+                id: id.into(),
+                metrics: Default::default(),
+                tenant: None,
+                rollout: None,
+                matcher,
+                action: crate::model::Action::Return {
+                    status: 200,
+                    text: id.into(),
+                },
+                settings: Default::default(),
+                script: None,
+                allowed_backends: Default::default(),
+            })
+        };
+        let listener = "127.0.0.1:8080".parse().unwrap();
+        let hosts = vec![VirtualHost {
+            listener,
+            names: vec!["test".into()],
+            ingress: false,
+            default: true,
+            rewrites: vec![],
+            routes: vec![
+                route("root", PathMatch::NginxPrefix("/".into())),
+                route("exact", PathMatch::Exact("/static/logo.png".into())),
+                route(
+                    "prio-static",
+                    PathMatch::NginxPrefixPriority("/static/".into()),
+                ),
+                route("plain-api", PathMatch::NginxPrefix("/api/".into())),
+                route(
+                    "re-v2",
+                    PathMatch::NginxRegex(
+                        crate::regex_util::BoundedRegex::compile(r"^/api/v2/", false).unwrap(),
+                    ),
+                ),
+                route(
+                    "re-img",
+                    PathMatch::NginxRegex(
+                        crate::regex_util::BoundedRegex::compile(r"\.(png|jpg)$", true).unwrap(),
+                    ),
+                ),
+            ],
+        }];
+        let index = Index::build(&hosts);
+        for (path, expected) in [
+            ("/static/logo.png", "exact"),
+            ("/static/hero.PNG", "prio-static"),
+            ("/api/v2/items.png", "re-v2"),
+            ("/api/v1/pic.JPG", "re-img"),
+            ("/api/v1/orders", "plain-api"),
+            ("/other", "root"),
+        ] {
+            let (h, r) = index.route(&hosts, listener, "test", path).unwrap();
+            assert_eq!(hosts[h].routes[r].id, expected, "path={path}");
+        }
+    }
+
+    #[test]
+    fn rewrite_rules_support_break_last_redirect_permanent_and_loop_limit() {
+        use crate::model::{RewriteFlag, RewriteOutcome, RewriteRule, apply_rewrites};
+        let rules = vec![
+            RewriteRule {
+                regex: crate::regex_util::BoundedRegex::compile(r"^/old/(.*)$", false).unwrap(),
+                replacement: "/new/$1".into(),
+                flag: RewriteFlag::Permanent,
+            },
+            RewriteRule {
+                regex: crate::regex_util::BoundedRegex::compile(r"^/api/v([0-9]+)/(.*)$", false)
+                    .unwrap(),
+                replacement: "/internal/$2?ver=$1".into(),
+                flag: RewriteFlag::Break,
+            },
+            RewriteRule {
+                regex: crate::regex_util::BoundedRegex::compile(r"^/drop-q/(.*)$", false).unwrap(),
+                replacement: "/clean/$1?".into(),
+                flag: RewriteFlag::Break,
+            },
+        ];
+        assert_eq!(
+            apply_rewrites(&rules, "/old/docs", "a=1").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 301,
+                location: "/new/docs?a=1".into(),
+            }
+        );
+        assert_eq!(
+            apply_rewrites(&rules, "/api/v3/orders", "limit=5").unwrap(),
+            RewriteOutcome::Continue {
+                path: "/internal/orders".into(),
+                query: Some("ver=3&limit=5".into()),
+                last: false,
+            }
+        );
+        assert_eq!(
+            apply_rewrites(&rules, "/drop-q/page", "secret=1").unwrap(),
+            RewriteOutcome::Continue {
+                path: "/clean/page".into(),
+                query: Some(String::new()),
+                last: false,
+            }
         );
     }
 }

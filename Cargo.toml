@@ -1,9 +1,9 @@
 [package]
 name = "rgnix"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.90"
-description = "A programmable Rust HTTP server and Kubernetes Ingress controller"
+description = "Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy"
 license = "Apache-2.0"
 repository = "https://github.com/SamuelSupe/rgnix"
 readme = "README.md"
@@ -52,6 +52,7 @@ percent-encoding = "2"
 prometheus = { version = "0.14", features = ["process"] }
 prost = "0.14"
 rand = "0.8"
+regex = "1.13.1"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "blocking", "http2"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }

@@ -77,7 +77,7 @@ end
 
 独立模式可选配置中的 upstream 名。名称在所有 location 加载后绑定到 `proxy_pass` 使用的协议，不依赖声明顺序；仅通过 HTTPS 引用的 upstream 在脚本选择后仍使用 TLS，并验证证书及主机名。未被 `proxy_pass` 引用的 upstream 默认使用 HTTP。配置中存在插件时，同一 upstream 名同时被 HTTP 和 HTTPS 引用会导致加载失败，应为两种协议配置不同名称。Ingress 模式只能选择**当前 Ingress 声明**的 `Service:port`，例如 `app:http` 或 `app:80`，且只能在同命名空间。
 
-插件不能修改 Connection、Transfer-Encoding、Content-Length、Upgrade、Trailer、TE、Keep-Alive、Proxy-Connection；它们属于传输协议状态。不能绕过配置任意创建网络后端。头部表示为字符串视图，重复同名头只暴露一个值，非文本值不暴露；传输仍由 Pingora 保留原始 HTTP 头语义。
+插件不能修改 Connection、Transfer-Encoding、Content-Length、Upgrade、Trailer、TE、Keep-Alive、Proxy-Connection；它们属于传输协议状态。不能绕过配置任意创建网络后端。头部表示为字符串视图，重复同名头只暴露一个值，非文本值不暴露；传输仍由 Hyper 保留原始 HTTP 头语义。
 
 ## 响应阶段 API
 
@@ -92,7 +92,14 @@ end
 
 请求体读取需显式开启 `rgnix_request_body full SIZE` 或 `prefix SIZE`，最多 256 KiB；默认关闭。预读发生在请求钩子前；响应钩子可读取同一视图，不继续读取客户端。截断只影响插件视图，完整请求体仍原样转发。不开放请求体修改和响应体读取/修改。详见[请求体路由、限制与 Ingress 注解](request-body.md)。协议解析失败或在路由/插件之前生成的错误响应不保证运行响应钩子。
 
-字符串函数：`str.concat(a,b)`、`str.eq(a,b)`（允许 nil 比较）、`str.starts_with(a,b)`、`str.contains(a,b)`、`str.len(a)`（UTF-8 字节数）、`str.lower(a)`（ASCII 小写）、`str.hash(a)`（SHA-256 前 8 字节的大端整数，清除符号位，跨进程稳定）。除了相等比较，nil 传给字符串操作会 trap，先做非空判断。hash 不是签名或身份验证；认证由 [JWT/外部认证策略](product-features.md#jwt外部认证及客户端证书)完成。
+字符串函数：`str.concat(a,b)`、`str.eq(a,b)`（允许 nil 比较）、`str.starts_with(a,b)`、`str.ends_with(a,b)`、`str.contains(a,b)`、`str.len(a)`（UTF-8 字节数）、`str.lower(a)`（ASCII 小写）、`str.trim(a)`、`str.int_to_str(n)`、`str.hash(a)`（SHA-256 前 8 字节的大端整数，清除符号位，跨进程稳定）、`str.regex_match(text, pattern)` 与 `str.regex_replace(text, pattern, replacement)`（有界线性时间 RE2 正则，无回溯 DoS，按长度扣 fuel）。除了相等比较，nil 传给字符串操作会 trap，先做非空判断。hash 不是签名或身份验证；认证由 [JWT/外部认证策略](product-features.md#jwt外部认证及客户端证书)完成。
+
+### 开发者工具链与 Rust Wasm SDK
+
+- **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`**：离线单元测试运行器，支持同时测试 `.rgl` 与标准 `.wasm` 插件。
+- **`rgnix fmt <file.rgl> [--check]`**：规范化 RGL 代码格式。
+- **`rgnix lsp` + [VS Code 插件](../editors/vscode-rgl/)**：内置 JSON-RPC Language Server，提供实时编译诊断、内置 API 自动补全、悬停文档与格式化。
+- **[官方 Rust Wasm SDK](../sdk/rust/README.md)**：`#![no_std]` `rgnix-sdk` crate，可直接用标准 Rust 编写插件并编译为约 2 KiB 的 `rgnix_v1` `.wasm` 二进制（新增 `str.read(handle, ptr, cap)` 供 guest 线性内存安全读取字符串句柄）。
 
 typed JSON getter 同样要求完整有效 JSON，截断前缀不能当成完整文档；query/cookie/hash 扫描按输入长度扣 fuel。示例见 [typed-body.rgl](../examples/typed-body.rgl)，可用 `rgnix simulate` 离线执行路由和插件。
 

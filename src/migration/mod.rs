@@ -28,6 +28,9 @@ pub enum Command {
         gateway_name: String,
         #[arg(long, default_value = "default")]
         namespace: String,
+        /// Emit typed rgnix.io/v1alpha1 RoutePolicy CRDs instead of route annotations where applicable.
+        #[arg(long)]
+        emit_policy_crd: bool,
     },
     /// Compare observable offline simulation results for a JSON array of request fixtures.
     Compare {
@@ -53,12 +56,14 @@ pub fn run(command: Command) -> Result<()> {
             gateway_class,
             gateway_name,
             namespace,
+            emit_policy_crd,
         } => ingress::convert(
             &file,
             output.as_deref(),
             &gateway_class,
             &gateway_name,
             &namespace,
+            emit_policy_crd,
         )?,
         Command::Compare {
             before,

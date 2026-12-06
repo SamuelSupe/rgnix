@@ -291,11 +291,11 @@ fn prop_b72_b76_traceparent_grpc_access_log_and_sharded_metrics() {
                 headers.insert("tracestate", HeaderValue::from_str(ts).unwrap());
             }
             let extracted = Trace::new(&headers, None);
-            let should_accept = case.version != 255
-                && !case.trace_zero
-                && !case.parent_zero
-                && !case.uppercase
-                && !(case.version == 0 && case.extra.is_some());
+            let should_accept = !(case.version == 255
+                || case.trace_zero
+                || case.parent_zero
+                || case.uppercase
+                || (case.version == 0 && case.extra.is_some()));
             if should_accept && extracted.is_none() {
                 return Err(format!("valid traceparent rejected: {tp:?}"));
             }

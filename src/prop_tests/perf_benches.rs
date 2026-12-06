@@ -104,6 +104,7 @@ fn bench_p02_limiter_at_capacity() {
             key: Key::Ip,
         }),
         concurrency: None,
+        external_rate: None,
     };
     let claims = BTreeMap::new();
     // Saturate all 16,384 slots with fresh keys.

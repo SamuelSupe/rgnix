@@ -383,6 +383,7 @@ fn prop_ce08_p02_limiter_budget_conservation_and_atomic_rejection() {
                     burst: case.rate_burst,
                     key: Key::Ip,
                 }),
+                external_rate: None,
             };
             let claims = BTreeMap::new();
             let mut active_by_ip: BTreeMap<usize, Vec<crate::traffic::Permit>> = BTreeMap::new();

@@ -57,24 +57,63 @@ impl Proxy {
             Action::Static => Ok(Dispatch::Static(route.clone())),
         }
     }
-    fn acquire_traffic(
+    async fn acquire_traffic_phase(
         &self,
         route: &Route,
-        ctx: &Context,
+        ctx: &mut Context,
         pre_auth: bool,
         message: &str,
     ) -> Result<Option<crate::traffic::Permit>> {
+        let phase = route.settings.traffic.phase(pre_auth);
+        let local_policy = if let Some(ext) = &phase.external_rate {
+            match self
+                .shared
+                .rls_client
+                .check(
+                    ext,
+                    &route.id,
+                    &ctx.request,
+                    &ctx.claims,
+                    ctx.trace.as_deref(),
+                    self.shared.telemetry.traces.as_ref(),
+                )
+                .await
+            {
+                crate::traffic::rls::Verdict::Allowed { request_headers } => {
+                    for (name, value) in request_headers {
+                        ctx.request.headers.insert(name.clone(), value.clone());
+                        ctx.edits.headers.insert(name, Some(value));
+                    }
+                    phase.concurrency_only()
+                }
+                crate::traffic::rls::Verdict::OverLimit { .. } => {
+                    self.shared
+                        .telemetry
+                        .rejected
+                        .with_label_values(&["rate"])
+                        .inc();
+                    return Err(error(429, "external rate limit exceeded"));
+                }
+                crate::traffic::rls::Verdict::FailClosed => {
+                    self.shared
+                        .telemetry
+                        .rejected
+                        .with_label_values(&["rate"])
+                        .inc();
+                    return Err(error(503, "external rate-limit service unavailable"));
+                }
+                crate::traffic::rls::Verdict::FallbackOpen => phase.concurrency_only(),
+                crate::traffic::rls::Verdict::FallbackLocal => phase.local_only(),
+            }
+        } else {
+            phase.local_only()
+        };
         let traffic = route
             .tenant
             .as_ref()
             .map_or(&self.shared.traffic, |t| &t.traffic);
         traffic
-            .acquire(
-                &route.id,
-                &route.settings.traffic.phase(pre_auth),
-                &ctx.request,
-                &ctx.claims,
-            )
+            .acquire(&route.id, &local_policy, &ctx.request, &ctx.claims)
             .map_err(|status| {
                 self.shared
                     .telemetry
@@ -117,12 +156,14 @@ impl Proxy {
                 error(s, "namespace rate quota exhausted")
             })?;
         }
-        ctx.pre_auth_permit = self.acquire_traffic(
-            &route,
-            ctx,
-            true,
-            "pre-authentication traffic budget exhausted",
-        )?;
+        ctx.pre_auth_permit = self
+            .acquire_traffic_phase(
+                &route,
+                ctx,
+                true,
+                "pre-authentication traffic budget exhausted",
+            )
+            .await?;
         if let Some(jwt) = &route.settings.security.jwt {
             let mut tokens = headers.get_all("authorization").iter();
             let token = tokens
@@ -167,8 +208,9 @@ impl Proxy {
                 ctx.edits.headers.insert(name, Some(value));
             }
         }
-        ctx.traffic_permit =
-            self.acquire_traffic(&route, ctx, false, "route traffic budget exhausted")?;
+        ctx.traffic_permit = self
+            .acquire_traffic_phase(&route, ctx, false, "route traffic budget exhausted")
+            .await?;
         Ok(())
     }
     pub(super) fn acquire_plugin(&self, ctx: &mut Context) -> Result<()> {

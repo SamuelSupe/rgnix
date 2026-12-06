@@ -257,6 +257,156 @@ pub(crate) fn parse(
                     _ => bail!("compression expects off, gzip, br or gzip br"),
                 };
             }
+            "external-rate-limit" => {
+                if value == "off" {
+                    settings.traffic.external_rate = None;
+                } else {
+                    let args: Vec<&str> = value.split_whitespace().collect();
+                    settings.traffic.external_rate =
+                        Some(crate::traffic::ExternalRateLimit::parse_args(&args)?);
+                }
+            }
+            "proxy-request-buffering" => {
+                settings.proxy_request.configured = true;
+                settings.proxy_request.buffering = match value.as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => bail!("proxy-request-buffering expects on or off"),
+                };
+            }
+            "client-body-buffer-size" => {
+                let bytes = usize::try_from(crate::config::size(value)?)?;
+                ensure!(
+                    bytes <= 64 * 1024 * 1024,
+                    "client-body-buffer-size must be 0..=64m"
+                );
+                settings.proxy_request.configured = true;
+                settings.proxy_request.buffer_size = bytes;
+            }
+            "proxy-next-upstream" => {
+                let parts: Vec<&str> = value
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                ensure!(!parts.is_empty(), "proxy-next-upstream requires conditions");
+                ensure!(
+                    !parts.contains(&"off") || parts.len() == 1,
+                    "off cannot be combined with retry conditions"
+                );
+                settings.proxy_request.configured = true;
+                settings.proxy_request.next.clear();
+                for cond in parts {
+                    ensure!(
+                        [
+                            "off",
+                            "error",
+                            "timeout",
+                            "invalid_header",
+                            "non_idempotent",
+                            "http_500",
+                            "http_502",
+                            "http_503",
+                            "http_504",
+                            "http_403",
+                            "http_404",
+                            "http_429",
+                        ]
+                        .contains(&cond),
+                        "unsupported retry condition {cond}"
+                    );
+                    if cond != "off" {
+                        settings.proxy_request.next.insert(cond.to_owned());
+                    }
+                }
+            }
+            "proxy-next-upstream-tries" => {
+                let tries: usize = value.parse()?;
+                ensure!(tries <= 1024, "proxy-next-upstream-tries must be 0..=1024");
+                settings.proxy_request.configured = true;
+                settings.proxy_request.tries = tries;
+            }
+            "proxy-next-upstream-timeout" => {
+                settings.proxy_request.configured = true;
+                settings.proxy_request.timeout = crate::config::duration(value)?;
+            }
+            "proxy-buffering" => {
+                settings.proxy.configured = true;
+                settings.proxy.buffering = match value.as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => bail!("proxy-buffering expects on or off"),
+                };
+            }
+            "proxy-cache-valid" => {
+                settings.proxy.configured = true;
+                settings.proxy.cache = Some("controller".into());
+                settings.proxy.valid.clear();
+                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some((code_str, dur_str)) = entry.split_once('=') {
+                        let dur = crate::config::duration(dur_str.trim())?;
+                        if code_str.trim() == "any" {
+                            for code in [200u16, 301, 302, 307, 308, 404] {
+                                settings.proxy.valid.insert(code, dur);
+                            }
+                        } else {
+                            let code: u16 = code_str.trim().parse()?;
+                            ensure!((200..=599).contains(&code), "invalid cache status code");
+                            settings.proxy.valid.insert(code, dur);
+                        }
+                    } else {
+                        let dur = crate::config::duration(entry)?;
+                        for code in [200u16, 301, 302] {
+                            settings.proxy.valid.insert(code, dur);
+                        }
+                    }
+                }
+            }
+            "proxy-cache-key" => {
+                ensure!(
+                    !value.is_empty() && value.len() <= 2048,
+                    "invalid proxy-cache-key"
+                );
+                settings.proxy.configured = true;
+                settings.proxy.key = value.clone();
+            }
+            "proxy-cache-lock" => {
+                settings.proxy.configured = true;
+                settings.proxy.lock = match value.as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => bail!("proxy-cache-lock expects on or off"),
+                };
+            }
+            "proxy-cache-lock-timeout" => {
+                let d = crate::config::duration(value)?;
+                ensure!(
+                    d <= Duration::from_secs(60),
+                    "proxy-cache-lock-timeout must be <= 60s"
+                );
+                settings.proxy.configured = true;
+                settings.proxy.lock_timeout = d;
+            }
+            "proxy-cache-use-stale" => {
+                let parts: Vec<&str> = value
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                settings.proxy.configured = true;
+                settings.proxy.stale.clear();
+                for cond in parts {
+                    ensure!(
+                        [
+                            "off", "error", "timeout", "http_500", "http_502", "http_503",
+                            "http_504", "http_403", "http_404", "http_429",
+                        ]
+                        .contains(&cond),
+                        "unsupported cache stale condition {cond}"
+                    );
+                    if cond != "off" {
+                        settings.proxy.stale.push(cond.to_owned());
+                    }
+                }
+            }
             _ => bail!("unsupported rgnix annotation {key}"),
         }
     }
@@ -298,6 +448,23 @@ pub(crate) fn parse(
         );
     }
     Ok((settings, upstream, tls))
+}
+
+pub(crate) fn bind_controller_storage(
+    settings: &mut Settings,
+    cache_zone: Option<&crate::cache::ZoneConfig>,
+    upload_temp_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Some(dir) = upload_temp_dir {
+        settings.proxy_request.temp_path = dir.to_path_buf();
+    }
+    if settings.proxy.cache.is_some() && settings.proxy.zone.is_none() {
+        let zone = cache_zone
+            .context("route enables proxy caching, but controller has no --cache-dir configured")?;
+        settings.proxy.cache = Some(zone.name.clone());
+        settings.proxy.zone = Some(zone.clone());
+    }
+    Ok(())
 }
 
 pub(crate) fn apply_resources(

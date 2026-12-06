@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-06
+
+Focused Kubernetes Gateway & Hyper-only release addressing core migration, policy-attachment, distributed rate-limiting, and plugin developer-experience gaps. See [v0.6.0 release notes](docs/releases/v0.6.0.md).
+
+- Add bounded linear-time RE2 regular expression routing (`location ^~`, `location ~`, `location ~*`, and Gateway API `RegularExpression` path/header/query/gRPC matchers) plus `server`/`location` `rewrite` (`last`/`break`/`redirect`/`permanent`, max 4 internal hops). Update `rgnix migrate nginx` and `rgnix migrate ingress` (safe common `ingress-nginx` annotations + `--emit-policy-crd`).
+- Add typed Gateway API Policy Attachment CRD `RoutePolicy` (`rgnix.io/v1alpha1`, `charts/rgnix/crds/rgnix.io_routepolicies.yaml`) with older-wins conflict resolution, fail-closed validation, `status.ancestors`, and `POST /v1/validate-gateway` preflight support.
+- Add native `HTTPRoute` `rule.retry` (`codes`, `attempts`, `backoff`) and bring Hyper proxy disk caching and request buffering/retries to Ingress and Gateway modes (`--cache-dir`, `--upload-temp-dir`, Helm `storage.*`, `RoutePolicy`, and `rgnix.io/proxy-*` annotations).
+- Add a standard **Envoy RateLimitService (`envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit`)** gRPC HTTP/2 client (`rgnix_external_rate_limit`, `RoutePolicy.spec.rateLimit.external`, `rgnix.io/external-rate-limit`) with `open`/`closed`/`local` failure fallback, OTLP tracing, and offline simulation fixtures.
+- Extend `rgnix_v1` with `str.regex_match`, `str.regex_replace`, `str.ends_with`, `str.trim`, `str.int_to_str`, and `str.read`; add `rgnix test`, `rgnix fmt`, `rgnix lsp`, a VS Code extension (`editors/vscode-rgl/`), and an official `#![no_std]` Rust Wasm SDK (`sdk/rust/rgnix-sdk/`).
+- Upgrade Helm chart to `0.6.0` with first-class `hyper.*` and `storage.*` values (retaining `experimentalHyper` as a deprecated alias), rewrite bilingual READMEs around the core Gateway positioning, and archive historical validation reports under `docs/archive/validations/`.
+
+### Included from Hyper-only mainline work
 
 - Remove the Pingora engine and dependencies. Hyper is always built, including with `--no-default-features`; management/admission HTTP, background tasks and streaming compression now use native Hyper/Tokio and direct codec dependencies. Remove the legacy `--experimental-hyper` selector. Existing released artifacts are unchanged.
 - Reuse admission TLS contexts while retaining per-connection certificates and disabling resumption; share the existing TLS error-queue isolation. Skip empty compression frames and finish known terminal frames without an extra flush/poll, preserving trailers and full gzip/Brotli streams.

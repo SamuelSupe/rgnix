@@ -102,7 +102,7 @@ impl Config {
             "malformed/unsupported must be pass or drop"
         );
         ensure!(
-            !(matches!(value.fragments, Action::Drop) && !value.scope.ports.is_empty()),
+            !matches!(value.fragments, Action::Drop) || value.scope.ports.is_empty(),
             "fragments: drop cannot be combined with scope.ports because fragments do not populate L4 ports; use IP/protocol scope instead"
         );
         ensure!(

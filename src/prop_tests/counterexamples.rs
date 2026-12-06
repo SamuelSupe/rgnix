@@ -138,6 +138,7 @@ async fn ce01_failed_retry_preserves_backend_lease_for_live_response() {
         ingress: false,
         default: true,
         routes: vec![Arc::new(route)],
+        rewrites: vec![],
     });
 
     let shared = Shared::for_test(snapshot);
@@ -504,6 +505,7 @@ async fn ce04_failed_h2c_upgrade_does_not_latch_multiplexed_or_disable_timeouts(
         names: vec!["example.test".into()],
         ingress: false,
         default: true,
+        rewrites: vec![],
         routes: vec![simple_route(
             "only-ok",
             PathMatch::Exact("/ok".into()),
@@ -600,6 +602,7 @@ fn ce05_repeated_request_headers_preserved_for_compression_and_cookies() {
         ingress: false,
         default: true,
         routes: vec![route.clone()],
+        rewrites: vec![],
     });
     let shared = Shared::for_test(snapshot);
     let proxy = Proxy {
@@ -787,6 +790,7 @@ async fn ce06_cache_vary_uses_effective_headers_and_no_cache_has_no_double_expan
         ingress: false,
         default: true,
         routes: vec![Arc::new(route)],
+        rewrites: vec![],
     });
 
     let shared = Shared::for_test(snapshot);
@@ -893,6 +897,7 @@ fn ce08_rejected_limiter_acquire_does_not_leak_zero_active_bucket() {
             burst: 1,
             key: Key::Ip,
         }),
+        external_rate: None,
     };
     let req1 = RequestData {
         remote_addr: "10.0.0.1".into(),
@@ -907,6 +912,7 @@ fn ce08_rejected_limiter_acquire_does_not_leak_zero_active_bucket() {
     let single_rate = TrafficPolicy {
         rate: policy.rate.clone(),
         concurrency: None,
+        external_rate: None,
     };
     assert!(limiter.acquire("r", &single_rate, &req1, &claims).is_ok());
     assert_eq!(limiter.observation().0, 1);
@@ -984,6 +990,7 @@ async fn ce10_plain_fast_path_preserves_http3_alt_svc_advertisement() {
         ingress: false,
         default: true,
         routes: vec![Arc::new(route)],
+        rewrites: vec![],
     });
 
     let shared = Shared::for_test(snapshot);

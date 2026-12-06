@@ -39,6 +39,16 @@ pub struct Rule {
     #[serde(default)]
     pub backend_refs: Vec<BackendRef>,
     pub timeouts: Option<super::timeouts::Timeouts>,
+    pub retry: Option<Retry>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Retry {
+    #[serde(default)]
+    pub codes: Vec<u16>,
+    pub attempts: Option<u32>,
+    pub backoff: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

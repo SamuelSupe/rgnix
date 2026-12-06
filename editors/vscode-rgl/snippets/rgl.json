@@ -1,0 +1,56 @@
+{
+  "RGL Request & Response Hook": {
+    "prefix": "rgl-hooks",
+    "body": [
+      "function on_request()",
+      "    if req.header(\"${1:x-canary}\") == \"${2:1}\" then",
+      "        return route.proxy(\"${3:canary}\")",
+      "    end",
+      "    return route.pass()",
+      "end",
+      "",
+      "function on_response()",
+      "    resp.set_header(\"${4:x-gateway}\", \"rgnix\")",
+      "end"
+    ],
+    "description": "Standard rgnix on_request and on_response hooks"
+  },
+  "RGL JSON Body Routing": {
+    "prefix": "rgl-json-route",
+    "body": [
+      "function on_request()",
+      "    local tenant = req.json_string(\"/${1:tenant}\")",
+      "    if tenant ~= nil and tenant == \"${2:vip}\" then",
+      "        return route.proxy(\"${3:vip-backend}\")",
+      "    end",
+      "    return route.pass()",
+      "end"
+    ],
+    "description": "Route POST requests by JSON Pointer field"
+  },
+  "RGL Regex Path Rewrite": {
+    "prefix": "rgl-regex-rewrite",
+    "body": [
+      "local p = req.path()",
+      "if str.regex_match(p, \"${1:^/api/v[0-9]+/}\") then",
+      "    req.set_path(str.regex_replace(p, \"${2:^/api/v[0-9]+(/.*)$}\", \"${3:$1}\"))",
+      "end"
+    ],
+    "description": "Bounded linear-time RE2 path rewrite in RGL"
+  },
+  "RGL XDP Packet Policy": {
+    "prefix": "rgl-xdp",
+    "body": [
+      "function on_xdp()",
+      "    if pkt.src_in_set(\"${1:blocked}\") then",
+      "        return xdp.drop(\"blocklist\")",
+      "    end",
+      "    if pkt.tcp_syn() and not xdp.allow(\"syn-limit\", \"src_ip\", ${2:100}, ${3:200}) then",
+      "        return xdp.drop(\"syn-rate\")",
+      "    end",
+      "    return xdp.pass(\"accepted\")",
+      "end"
+    ],
+    "description": "Administrator-owned Linux XDP packet policy"
+  }
+}

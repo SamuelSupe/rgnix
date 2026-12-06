@@ -374,6 +374,8 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
         publish_service: "rgnix".into(),
         identity: "pod-0".into(),
         identity_policy: Default::default(),
+        cache_zone: None,
+        upload_temp_dir: None,
     };
     let accepted = ingress::checkpoint::Accepted {
         schema: 1,
@@ -436,6 +438,8 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
         http_port: 80,
         https_port: 443,
         identity_policy: Default::default(),
+        cache_zone: None,
+        upload_temp_dir: None,
     };
     let route_obj: DynamicObject = serde_json::from_value(json!({
         "apiVersion": "gateway.networking.k8s.io/v1",

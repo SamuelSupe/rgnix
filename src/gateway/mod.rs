@@ -3,6 +3,7 @@ pub(crate) mod checkpoint;
 mod controller;
 mod preflight;
 mod references;
+pub(crate) mod route_policy;
 pub(crate) mod routes;
 pub(crate) mod spec;
 mod status;

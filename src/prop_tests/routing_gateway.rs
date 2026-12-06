@@ -86,7 +86,7 @@ fn linear_vhost_route(
         for (ridx, route) in vh.routes.iter().enumerate() {
             match &route.matcher {
                 PathMatch::Exact(_) => {}
-                PathMatch::NginxPrefix(p) => {
+                PathMatch::NginxPrefix(p) | PathMatch::NginxPrefixPriority(p) => {
                     if path.starts_with(p.as_str()) {
                         let key = (p.len(), true);
                         if best.is_none_or(|(len, nginx, _)| (len, nginx) < key) {
@@ -108,6 +108,7 @@ fn linear_vhost_route(
                         }
                     }
                 }
+                PathMatch::NginxRegex(_) | PathMatch::GatewayRegex(_) => {}
                 PathMatch::IngressDefault => {
                     fallback.get_or_insert(ridx);
                 }
@@ -240,6 +241,7 @@ fn prop_b16_b18_routing_index_matches_linear_oracle() {
                         default: *default,
                         ingress: *ingress,
                         routes,
+                        rewrites: vec![],
                     }
                 })
                 .collect();

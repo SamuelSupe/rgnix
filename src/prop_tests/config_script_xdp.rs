@@ -143,6 +143,7 @@ http {
                     limit: 5,
                     key: conn_key.clone(),
                 }),
+                external_rate: None,
             };
             let pre = policy.phase(true);
             let post = policy.phase(false);

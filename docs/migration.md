@@ -23,12 +23,12 @@ The candidate expands includes, rewrites file paths to the original main configu
 kubectl -n app get ingress,service -o yaml > ingress-and-services.yaml
 rgnix migrate ingress -f ingress-and-services.yaml \
   --gateway-class edge --gateway-name edge --namespace app \
-  -o gateway-candidate.yaml > migration-report.json
+  --emit-policy-crd -o gateway-candidate.yaml > migration-report.json
 ```
 
-Input accepts multi-document YAML, JSON objects and Kubernetes Lists. Named Service ports require matching Service manifests in the input. Numeric ports do not require access to the cluster. The output contains a GatewayClass, one Gateway per input namespace and HTTPRoutes; referenced Services, Secrets and plugin ConfigMaps remain external dependencies.
+Input accepts multi-document YAML, JSON objects and Kubernetes Lists. Named Service ports require matching Service manifests in the input. Numeric ports do not require access to the cluster. The output contains a GatewayClass, one Gateway per input namespace, HTTPRoutes, and (when `--emit-policy-crd` is set) typed [`RoutePolicy`](route-policy.md) CRDs; referenced Services, Secrets and plugin ConfigMaps remain external dependencies.
 
-Unknown annotations block conversion, including ingress-nginx authentication/rewrite annotations: their behavior must not disappear silently. Ingress wildcard hosts block conversion because Gateway wildcards can authorize deeper subdomains. ImplementationSpecific becomes rgnix's segment-prefix interpretation and produces a review finding. A legacy ingress.class annotation is removed because the target Gateway binding replaces class selection.
+Common safe `ingress-nginx` annotations (`rewrite-target` without capture variables, `proxy-body-size`, `proxy-connect/read/send-timeout`, `whitelist-source-range`, `ssl-redirect`) are converted with explicit review findings. Unknown or unmapped security/authentication annotations (such as `nginx.ingress.kubernetes.io/auth-url`) continue to block conversion so protection never disappears silently. Ingress wildcard hosts block conversion because Gateway wildcards can authorize deeper subdomains. ImplementationSpecific becomes rgnix's segment-prefix interpretation and produces a review finding. A legacy ingress.class annotation is removed because the target Gateway binding replaces class selection.
 
 This first converter does not integrate ingress2gateway or implement its provider-specific annotation translations. It produces conservative candidates for rgnix's supported scope. Conflicting source routes and overlapping default/hostless fallback rules block conversion because creation order and fallback priority cannot be copied reliably to new resources. Generated route names include a source-identity digest to prevent truncation collisions.
 

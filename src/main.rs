@@ -16,7 +16,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[command(
     name = "rgnix",
     version,
-    about = "Programmable HTTP server and Kubernetes Ingress controller"
+    about = "Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,6 +37,18 @@ struct ControllerArgs {
     admin: SocketAddr,
     #[arg(long, env = "POD_NAME")]
     identity: Option<String>,
+    /// Optional writable directory enabling Hyper proxy disk caching for Ingress/Gateway routes.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    /// Maximum disk cache size in bytes when --cache-dir is set (default 256 MiB).
+    #[arg(long, default_value_t = 256 * 1024 * 1024)]
+    cache_max_size: u64,
+    /// Inactive cache entry expiry in seconds when --cache-dir is set (default 600s).
+    #[arg(long, default_value_t = 600)]
+    cache_inactive_secs: u64,
+    /// Optional writable directory for buffered request upload spool files in Ingress/Gateway mode.
+    #[arg(long)]
+    upload_temp_dir: Option<PathBuf>,
     #[command(flatten)]
     forwarding: rgnix::identity::Forwarding,
     #[command(flatten)]
@@ -62,6 +74,27 @@ impl ControllerArgs {
             proxy_trusted: self.forwarding.trusted_proxy.clone(),
         })
         .collect()
+    }
+    fn cache_zone(&self) -> Result<Option<rgnix::cache::ZoneConfig>> {
+        let Some(path) = &self.cache_dir else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            self.cache_max_size >= 128 * 1024,
+            "--cache-max-size must be at least 128 KiB"
+        );
+        anyhow::ensure!(
+            self.cache_inactive_secs >= 1 && self.cache_inactive_secs <= 30 * 86400,
+            "--cache-inactive-secs must be 1..=2592000"
+        );
+        Ok(Some(rgnix::cache::ZoneConfig {
+            name: "controller".into(),
+            path: path.clone(),
+            keys_size: 16 * 1024 * 1024,
+            max_size: self.cache_max_size,
+            inactive: std::time::Duration::from_secs(self.cache_inactive_secs),
+            levels: vec![1, 2],
+        }))
     }
     fn identity(&self) -> String {
         self.identity
@@ -146,6 +179,24 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Run offline unit tests against an RGL (.rgl) or compiled Wasm (.wasm) plugin.
+    Test {
+        plugin: PathBuf,
+        #[arg(short = 's', long)]
+        suite: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Format an RGL source file canonically (or verify formatting with --check).
+    Fmt {
+        source: PathBuf,
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        stdout: bool,
+    },
+    /// Start the built-in RGL Language Server (JSON-RPC over stdio) for editors such as VS Code.
+    Lsp,
     Ingress {
         #[arg(long, default_value = "rgnix")]
         ingress_class: String,
@@ -189,6 +240,7 @@ fn main() -> Result<()> {
             );
             let listeners = common.listeners(true);
             let identity = common.identity();
+            let cache_zone = common.cache_zone()?;
             let options = rgnix::gateway::Options {
                 namespace: namespace.into(),
                 name: name.into(),
@@ -199,6 +251,8 @@ fn main() -> Result<()> {
                 http_port,
                 https_port,
                 identity_policy: common.forwarding.policy()?,
+                cache_zone,
+                upload_temp_dir: common.upload_temp_dir,
             };
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),
@@ -284,6 +338,61 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Test {
+            plugin,
+            suite,
+            json: as_json,
+        } => {
+            let report = script::tools::run_tests(&plugin, &suite)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for case in &report.cases {
+                    if case.passed {
+                        println!("PASS  {} [{}]", case.name, case.decision);
+                    } else {
+                        println!("FAIL  {} [{}]", case.name, case.decision);
+                        for err in &case.failures {
+                            println!("      - {err}");
+                        }
+                    }
+                }
+                println!(
+                    "\n{} passed, {} failed ({} total) — {}",
+                    report.passed, report.failed, report.total, report.plugin
+                );
+            }
+            anyhow::ensure!(
+                report.failed == 0,
+                "{} plugin test(s) failed",
+                report.failed
+            );
+            Ok(())
+        }
+        Command::Fmt {
+            source,
+            check,
+            stdout,
+        } => {
+            let original = script::read_source(&source)?;
+            let formatted = script::tools::format_rgl(&original)?;
+            if check {
+                anyhow::ensure!(
+                    original == formatted,
+                    "{} is not formatted; run `rgnix fmt {}`",
+                    source.display(),
+                    source.display()
+                );
+                return Ok(());
+            }
+            if stdout {
+                print!("{formatted}");
+            } else if original != formatted {
+                std::fs::write(&source, formatted)?;
+            }
+            Ok(())
+        }
+        Command::Lsp => script::tools::run_lsp(),
         Command::Check {
             config: path,
             engine,
@@ -353,6 +462,7 @@ fn main() -> Result<()> {
             );
             let listeners = common.listeners(false);
             let identity = common.identity();
+            let cache_zone = common.cache_zone()?;
             let options = ingress::Options {
                 namespaces: common.watch_namespaces,
                 class: ingress_class,
@@ -360,6 +470,8 @@ fn main() -> Result<()> {
                 publish_service: service.into(),
                 identity,
                 identity_policy: common.forwarding.policy()?,
+                cache_zone,
+                upload_temp_dir: common.upload_temp_dir,
             };
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),

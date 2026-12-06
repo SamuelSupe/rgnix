@@ -207,6 +207,36 @@ pub const BUILTINS: &[Builtin] = &[
         args: &[String],
         result: Int,
     },
+    Builtin {
+        name: "str.ends_with",
+        args: &[String, String],
+        result: Bool,
+    },
+    Builtin {
+        name: "str.trim",
+        args: &[String],
+        result: String,
+    },
+    Builtin {
+        name: "str.int_to_str",
+        args: &[Int],
+        result: String,
+    },
+    Builtin {
+        name: "str.regex_match",
+        args: &[String, String],
+        result: Bool,
+    },
+    Builtin {
+        name: "str.regex_replace",
+        args: &[String, String, String],
+        result: String,
+    },
+    Builtin {
+        name: "str.read",
+        args: &[String, Int, Int],
+        result: Int,
+    },
 ];
 
 pub fn compile(source: &str) -> Result<Vec<u8>> {

@@ -39,6 +39,8 @@ pub struct Options {
     pub publish_service: String,
     pub identity: String,
     pub identity_policy: crate::identity::IdentityPolicy,
+    pub cache_zone: Option<crate::cache::ZoneConfig>,
+    pub upload_temp_dir: Option<std::path::PathBuf>,
 }
 struct Stores {
     ingresses: Vec<Store<Ingress>>,
@@ -456,7 +458,7 @@ fn build(
         let mut groups: BTreeMap<(std::net::SocketAddr, String), Vec<Arc<Route>>> = BTreeMap::new();
         let mut group_matchers: std::collections::HashMap<
             (std::net::SocketAddr, String),
-            std::collections::HashSet<PathMatch>,
+            std::collections::HashSet<(u8, String)>,
         > = std::collections::HashMap::new();
         let secrets_by_key: std::collections::HashMap<(Option<String>, String), &Arc<Secret>> =
             resources
@@ -834,6 +836,18 @@ fn build(
                 }
             }
             let tenant = quota.map(|q| shared.tenants.tenant(&ns, q));
+            if let Err(error) = policy::bind_controller_storage(
+                &mut settings,
+                options.cache_zone.as_ref(),
+                options.upload_temp_dir.as_deref(),
+            ) {
+                invalid = true;
+                diagnostics.push(Diagnostic {
+                    ingress: ingress.clone(),
+                    reason: "InvalidCachePolicy",
+                    message: error.to_string(),
+                });
+            }
             settings.identity.trusted = options.identity_policy.trusted.clone();
             settings.identity.header = options.identity_policy.header.clone();
             settings.identity.recursive = options.identity_policy.recursive;
@@ -1044,7 +1058,7 @@ fn build(
                 for listener in &listeners {
                     let key = (listener.address, host.clone());
                     let seen = group_matchers.entry(key.clone()).or_default();
-                    if !seen.insert(matcher.clone()) {
+                    if !seen.insert(matcher.identity_key()) {
                         diagnostics.push(Diagnostic {
                             ingress: ingress.clone(),
                             reason: "RouteConflict",
@@ -1148,6 +1162,7 @@ fn build(
                 default: name.is_empty(),
                 ingress: true,
                 routes,
+                rewrites: vec![],
             })
             .collect();
         Ok((snapshot, diagnostics, selected))

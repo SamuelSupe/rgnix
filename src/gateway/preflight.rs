@@ -22,10 +22,13 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
         .types
         .as_ref()
         .context("apiVersion and kind are required")?;
+    if types.api_version == "rgnix.io/v1alpha1" && types.kind == super::route_policy::POLICY_KIND {
+        return Ok(&types.kind);
+    }
     ensure!(
         types.api_version == "gateway.networking.k8s.io/v1"
             && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()),
-        "expected a v1 Gateway, HTTPRoute or GRPCRoute"
+        "expected a v1 Gateway, HTTPRoute, GRPCRoute or rgnix.io/v1alpha1 RoutePolicy"
     );
     Ok(&types.kind)
 }
@@ -45,6 +48,9 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
     }
     if !input.options.namespaces.is_empty() && !input.options.namespaces.contains(&namespace) {
         return Ok(false);
+    }
+    if kind == super::route_policy::POLICY_KIND {
+        return Ok(true);
     }
     let parents: Vec<super::spec::Reference> =
         serde_json::from_value(candidate.data["spec"]["parentRefs"].clone()).unwrap_or_default();
@@ -73,7 +79,9 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         crate::tenancy::namespace_name(&namespace) && !name.is_empty(),
         "namespace/name is required"
     );
-    if kind != "Gateway" {
+    if kind == super::route_policy::POLICY_KIND {
+        serde_json::from_value::<super::route_policy::Spec>(candidate.data["spec"].clone())?;
+    } else if kind != "Gateway" {
         serde_json::from_value::<RouteSpec>(candidate.data["spec"].clone())?;
     }
     if let Some(previous) = find(&input.resources, &kind, &namespace, &name) {

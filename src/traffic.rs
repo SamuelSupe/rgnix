@@ -1,3 +1,5 @@
+pub mod rls;
+
 use crate::script::RequestData;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,10 +11,110 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum FailureMode {
+    Open,
+    Closed,
+    #[default]
+    Local,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExternalRateLimit {
+    pub endpoint: String,
+    pub domain: String,
+    pub timeout: Duration,
+    pub failure: FailureMode,
+    pub key: Key,
+    pub descriptor_key: String,
+    pub headers_passthrough: bool,
+}
+
+impl ExternalRateLimit {
+    pub fn parse_args(args: &[&str]) -> Result<Self> {
+        ensure!(
+            args.len() >= 2,
+            "external rate limit expects ENDPOINT domain=NAME [timeout=50ms] [failure=open|closed|local] [key=...] [descriptor=...] [headers=on|off]"
+        );
+        let endpoint = args[0].to_owned();
+        let mut domain = String::new();
+        let mut timeout = Duration::from_millis(50);
+        let mut failure = FailureMode::Local;
+        let mut key = Key::Ip;
+        let mut descriptor_key: Option<String> = None;
+        let mut headers_passthrough = true;
+        for arg in &args[1..] {
+            if let Some(v) = arg.strip_prefix("domain=") {
+                domain = v.to_owned();
+            } else if let Some(v) = arg.strip_prefix("timeout=") {
+                timeout = crate::config::duration(v)?;
+            } else if let Some(v) = arg.strip_prefix("failure=") {
+                failure = match v {
+                    "open" => FailureMode::Open,
+                    "closed" => FailureMode::Closed,
+                    "local" => FailureMode::Local,
+                    _ => bail!("failure mode expects open, closed or local"),
+                };
+            } else if let Some(v) = arg.strip_prefix("key=") {
+                key = Key::parse(v)?;
+            } else if let Some(v) = arg.strip_prefix("descriptor=") {
+                descriptor_key = Some(v.to_owned());
+            } else if let Some(v) = arg.strip_prefix("headers=") {
+                headers_passthrough = match v {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => bail!("headers expects on or off"),
+                };
+            } else {
+                bail!("unknown external rate-limit option {arg}");
+            }
+        }
+        let descriptor_key = descriptor_key.unwrap_or_else(|| key.default_descriptor_key());
+        let policy = Self {
+            endpoint,
+            domain,
+            timeout,
+            failure,
+            key,
+            descriptor_key,
+            headers_passthrough,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let uri: http::Uri = self
+            .endpoint
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid external rate-limit endpoint: {e}"))?;
+        ensure!(
+            uri.scheme_str() == Some("http") && uri.authority().is_some(),
+            "external rate-limit endpoint must be an http://host:port h2c URL"
+        );
+        ensure!(
+            !self.domain.is_empty() && self.domain.len() <= 128,
+            "external rate-limit domain must be 1..=128 bytes"
+        );
+        ensure!(
+            !self.descriptor_key.is_empty() && self.descriptor_key.len() <= 128,
+            "external rate-limit descriptor_key must be 1..=128 bytes"
+        );
+        ensure!(
+            self.timeout >= Duration::from_millis(5) && self.timeout <= Duration::from_secs(5),
+            "external rate-limit timeout must be 5ms..=5s"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Policy {
     pub rate: Option<Rate>,
     pub concurrency: Option<Concurrency>,
+    #[serde(default)]
+    pub external_rate: Option<ExternalRateLimit>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Rate {
@@ -56,6 +158,15 @@ impl Key {
             }
         }
     }
+    pub fn default_descriptor_key(&self) -> String {
+        match self {
+            Self::Route => "route_key".into(),
+            Self::Ip => "remote_address".into(),
+            Self::Header(name) => format!("header_{}", name.replace('-', "_")),
+            Self::Cookie(name) => format!("cookie_{name}"),
+            Self::Claim(name) => format!("jwt_{name}"),
+        }
+    }
     pub fn value(
         &self,
         request: &RequestData,
@@ -86,6 +197,24 @@ impl Policy {
                 .concurrency
                 .clone()
                 .filter(|c| before(&c.key) == before_auth),
+            external_rate: self
+                .external_rate
+                .clone()
+                .filter(|r| before(&r.key) == before_auth),
+        }
+    }
+    pub fn local_only(&self) -> Self {
+        Self {
+            rate: self.rate.clone(),
+            concurrency: self.concurrency.clone(),
+            external_rate: None,
+        }
+    }
+    pub fn concurrency_only(&self) -> Self {
+        Self {
+            rate: None,
+            concurrency: self.concurrency.clone(),
+            external_rate: None,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -100,6 +229,9 @@ impl Policy {
                 (1..=1_000_000).contains(&c.limit),
                 "concurrency must be 1..1000000"
             );
+        }
+        if let Some(ext) = &self.external_rate {
+            ext.validate()?;
         }
         Ok(())
     }

@@ -79,7 +79,7 @@ Unix 响应临时文件在创建独立读写句柄后立即 unlink，进程被�
 
 ## 本轮范围
 
-请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。Kubernetes 注解和 Gateway API 缓存策略尚未接入；当前通过独立模式的 NGINX 风格配置启用。
+请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。Kubernetes Ingress 和 Gateway 模式在控制器开启 `--cache-dir`（或 Helm `storage.cache.enabled=true`）后，可通过 [`RoutePolicy` CRD](route-policy.md) `spec.cache` 或 `rgnix.io/proxy-cache-*` 注解启用同一 Hyper 磁盘缓存与响应缓冲能力。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。
 
 验证脚本：
 
