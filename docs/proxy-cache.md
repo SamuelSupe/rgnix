@@ -79,7 +79,7 @@ Unix 响应临时文件在创建独立读写句柄后立即 unlink，进程被�
 
 ## 本轮范围
 
-请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。Kubernetes 注解和 Gateway API 缓存策略尚未接入；当前通过独立模式的 NGINX 风格配置启用。
+请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。代理缓存与磁盘响应缓冲通过独立模式的 NGINX 风格配置启用。Ingress 与 Gateway API 路由默认流式转发。上游要求缓冲时，控制器生成的路由仅使用有界内存，容器可保持只读根文件系统。
 
 验证脚本：
 

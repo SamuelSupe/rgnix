@@ -141,15 +141,19 @@ impl Default for Settings {
             identity: Default::default(),
             traffic: Default::default(),
             upstream: Default::default(),
-            // Resource-generated routes retain streaming until upload/retry
-            // policies are exposed there. NGINX file loading sets its own defaults.
+            // Controllers keep uploads and responses streaming on their read-only root filesystems.
+            // The NGINX file loader sets its own buffering defaults.
             proxy_request: crate::upstream::RequestPolicy {
                 buffering: false,
                 next: Default::default(),
                 ..Default::default()
             },
             compression: Default::default(),
-            proxy: Default::default(),
+            proxy: crate::cache::Policy {
+                buffering: false,
+                max_temp_file_size: 0,
+                ..Default::default()
+            },
             alias: None,
             try_files: vec![],
             security: Default::default(),

@@ -75,6 +75,7 @@ pub(crate) fn load_nodes(
     result.version = version;
     let mut scope = Scope::default();
     scope.settings.proxy_request = Default::default();
+    scope.settings.proxy = Default::default();
     scope.settings.root = base.join("html");
     for n in http {
         if n.name != "server" && n.name != "upstream" {

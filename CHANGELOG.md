@@ -20,7 +20,7 @@
 - Reuse parsed proxy-cache response headers, send eligible Linux HTTP/1 cache hits through the existing sendfile path, and batch disk response buffering into up to 64 KiB writes while retaining file-reader and timeout guards.
 - Release the cache directory lock when its owning zone is dropped, including when a concurrent subprocess briefly inherits the lock descriptor.
 
-- Add Hyper proxy response disk caching with Vary isolation, atomic complete-response publication, shared fill budgets, cache locks, expiry and explicit stale fallback. Add bounded response memory/disk buffering with NGINX-style directives and X-Accel-Buffering overrides; see the [supported subset](docs/proxy-cache.md).
+- Add Hyper proxy response disk caching with Vary isolation, atomic complete-response publication, shared fill budgets, cache locks, expiry and explicit stale fallback. Add bounded response memory/disk buffering with NGINX-style directives and X-Accel-Buffering overrides; see the [supported subset](docs/proxy-cache.md). Kubernetes-generated routes keep streaming responses by default and use memory only when the origin requests buffering.
 
 - Preserve generated 504 responses with a bounded error-delivery budget after Gateway operation deadlines expire; keep writable HTTP/2 sibling streams independent.
 - Apply original Gateway deadlines to HTTP/3 informational headers, and propagate CONNECT/WebSocket cancellation to blocked QUIC bridge writes so expired buffered data cannot resume.
