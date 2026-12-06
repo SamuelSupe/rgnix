@@ -696,6 +696,15 @@ pub fn run_lsp() -> Result<()> {
                     publish_diagnostics(&mut writer, uri, text)?;
                 }
             }
+            "textDocument/didClose" => {
+                if let Some(uri) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                {
+                    docs.remove(uri);
+                    publish_diagnostics_list(&mut writer, uri, Vec::new())?;
+                }
+            }
             "textDocument/completion" => {
                 if let Some(id) = id {
                     let prefix = msg
@@ -824,6 +833,14 @@ pub fn diagnose_source(source: &str) -> Vec<Value> {
 
 fn publish_diagnostics(writer: &mut impl Write, uri: &str, source: &str) -> Result<()> {
     let diagnostics = diagnose_source(source);
+    publish_diagnostics_list(writer, uri, diagnostics)
+}
+
+fn publish_diagnostics_list(
+    writer: &mut impl Write,
+    uri: &str,
+    diagnostics: Vec<Value>,
+) -> Result<()> {
     write_lsp_message(
         writer,
         &json!({
@@ -852,12 +869,23 @@ fn extract_line_col(msg: &str) -> Option<(usize, usize)> {
     None
 }
 
+fn utf16_to_byte_idx(line: &str, utf16_col: usize) -> usize {
+    let mut units = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if units >= utf16_col {
+            return byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    line.len()
+}
+
 fn word_at(text: &str, line: usize, character: usize) -> String {
     let Some(row) = text.lines().nth(line) else {
         return String::new();
     };
     let bytes = row.as_bytes();
-    let pos = character.min(bytes.len());
+    let pos = utf16_to_byte_idx(row, character);
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
     let mut start = pos;
     while start > 0 && is_ident(bytes[start - 1]) {
@@ -981,9 +1009,16 @@ end
     }
 
     #[test]
-    fn lsp_diagnostics_report_valid_and_invalid_rgl() {
+    fn lsp_diagnostics_and_utf16_word_lookup_handle_multibyte_lines() {
         assert!(diagnose_source("function on_request() return route.pass() end").is_empty());
         let errs = diagnose_source("function on_request()\n    return 42\nend");
         assert_eq!(errs.len(), 1);
+
+        let src = "-- 中文注释\nlocal ok = str.regex_match(\"中文\", \"^[a-z]+\")\n";
+        // UTF-16 offset 2 on line 0 lands inside multi-byte UTF-8 without panicking.
+        assert_eq!(word_at(src, 0, 2), "");
+        // Line 1: `local ok = str.regex_match(...)` -> UTF-16 col 16 points inside `str.regex_match`.
+        assert_eq!(word_at(src, 1, 16), "str.regex_match");
+        assert_eq!(word_at(src, 1, 4), "local");
     }
 }

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{Hash, Hasher},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -55,12 +55,67 @@ impl BoundedRegex {
             return Ok(None);
         };
         let mut out = String::with_capacity(replacement.len().min(MAX_REWRITE_OUTPUT));
-        let bytes = replacement.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'$' && i + 1 < bytes.len() {
+        append_captures(
+            &mut out,
+            &captures,
+            replacement,
+            MAX_REWRITE_OUTPUT,
+            "rewrite output exceeds 8 KiB",
+        )?;
+        Ok(Some(out))
+    }
+
+    /// Replace all non-overlapping matches inside `text` with `replacement` (for RGL `str.regex_replace`).
+    pub fn replace_all(&self, text: &str, replacement: &str, max_output: usize) -> Result<String> {
+        let mut out = String::with_capacity(text.len().min(max_output));
+        let mut last = 0;
+        for caps in self.compiled.captures_iter(text) {
+            let m = caps.get(0).unwrap();
+            let prefix = &text[last..m.start()];
+            ensure!(
+                out.len() + prefix.len() <= max_output,
+                "regex replacement exceeds size limit"
+            );
+            out.push_str(prefix);
+            append_captures(
+                &mut out,
+                &caps,
+                replacement,
+                max_output,
+                "regex replacement exceeds size limit",
+            )?;
+            last = m.end();
+        }
+        let tail = &text[last..];
+        ensure!(
+            out.len() + tail.len() <= max_output,
+            "regex replacement exceeds size limit"
+        );
+        out.push_str(tail);
+        Ok(out)
+    }
+}
+
+fn append_captures(
+    out: &mut String,
+    captures: &Captures<'_>,
+    replacement: &str,
+    max_output: usize,
+    err_msg: &'static str,
+) -> Result<()> {
+    if !replacement.as_bytes().contains(&b'$') {
+        ensure!(out.len() + replacement.len() <= max_output, "{err_msg}");
+        out.push_str(replacement);
+        return Ok(());
+    }
+    let bytes = replacement.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() {
                 let next = bytes[i + 1];
                 if next == b'$' {
+                    ensure!(out.len() < max_output, "{err_msg}");
                     out.push('$');
                     i += 2;
                     continue;
@@ -68,10 +123,7 @@ impl BoundedRegex {
                 if next.is_ascii_digit() {
                     let idx = usize::from(next - b'0');
                     if let Some(m) = captures.get(idx) {
-                        ensure!(
-                            out.len() + m.as_str().len() <= MAX_REWRITE_OUTPUT,
-                            "rewrite output exceeds 8 KiB"
-                        );
+                        ensure!(out.len() + m.as_str().len() <= max_output, "{err_msg}");
                         out.push_str(m.as_str());
                     }
                     i += 2;
@@ -85,10 +137,7 @@ impl BoundedRegex {
                         && idx <= 9
                     {
                         if let Some(m) = captures.get(idx) {
-                            ensure!(
-                                out.len() + m.as_str().len() <= MAX_REWRITE_OUTPUT,
-                                "rewrite output exceeds 8 KiB"
-                            );
+                            ensure!(out.len() + m.as_str().len() <= max_output, "{err_msg}");
                             out.push_str(m.as_str());
                         }
                         i += 3 + end;
@@ -96,74 +145,21 @@ impl BoundedRegex {
                     }
                 }
             }
-            let ch = replacement[i..].chars().next().unwrap();
-            ensure!(
-                out.len() + ch.len_utf8() <= MAX_REWRITE_OUTPUT,
-                "rewrite output exceeds 8 KiB"
-            );
-            out.push(ch);
-            i += ch.len_utf8();
+            ensure!(out.len() < max_output, "{err_msg}");
+            out.push('$');
+            i += 1;
+            continue;
         }
-        Ok(Some(out))
+        let next_dollar = bytes[i..]
+            .iter()
+            .position(|&b| b == b'$')
+            .map_or(bytes.len(), |pos| i + pos);
+        let lit = &replacement[i..next_dollar];
+        ensure!(out.len() + lit.len() <= max_output, "{err_msg}");
+        out.push_str(lit);
+        i = next_dollar;
     }
-
-    /// Replace all non-overlapping matches inside `text` with `replacement` (for RGL `str.regex_replace`).
-    pub fn replace_all(&self, text: &str, replacement: &str, max_output: usize) -> Result<String> {
-        let mut out = String::new();
-        let mut last = 0;
-        for caps in self.compiled.captures_iter(text) {
-            let m = caps.get(0).unwrap();
-            let prefix = &text[last..m.start()];
-            ensure!(
-                out.len() + prefix.len() <= max_output,
-                "regex replacement exceeds size limit"
-            );
-            out.push_str(prefix);
-            let bytes = replacement.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'$' && i + 1 < bytes.len() {
-                    let next = bytes[i + 1];
-                    if next == b'$' {
-                        ensure!(
-                            out.len() < max_output,
-                            "regex replacement exceeds size limit"
-                        );
-                        out.push('$');
-                        i += 2;
-                        continue;
-                    }
-                    if next.is_ascii_digit() {
-                        let idx = usize::from(next - b'0');
-                        if let Some(g) = caps.get(idx) {
-                            ensure!(
-                                out.len() + g.as_str().len() <= max_output,
-                                "regex replacement exceeds size limit"
-                            );
-                            out.push_str(g.as_str());
-                        }
-                        i += 2;
-                        continue;
-                    }
-                }
-                let ch = replacement[i..].chars().next().unwrap();
-                ensure!(
-                    out.len() + ch.len_utf8() <= max_output,
-                    "regex replacement exceeds size limit"
-                );
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            last = m.end();
-        }
-        let tail = &text[last..];
-        ensure!(
-            out.len() + tail.len() <= max_output,
-            "regex replacement exceeds size limit"
-        );
-        out.push_str(tail);
-        Ok(out)
-    }
+    Ok(())
 }
 
 impl PartialEq for BoundedRegex {
@@ -211,20 +207,69 @@ pub fn compile_raw(pattern: &str, case_insensitive: bool) -> Result<Regex> {
         .with_context(|| format!("invalid regular expression {pattern:?}"))
 }
 
-/// Cached compilation for RGL runtime regex functions. Bounded to prevent unbounded memory use.
+#[derive(Default)]
+struct RuntimeCache {
+    exact: HashMap<Arc<str>, BoundedRegex>,
+    nocase: HashMap<Arc<str>, BoundedRegex>,
+    order: VecDeque<(Arc<str>, bool)>,
+}
+
+impl RuntimeCache {
+    fn get(&self, pattern: &str, case_insensitive: bool) -> Option<BoundedRegex> {
+        let map = if case_insensitive {
+            &self.nocase
+        } else {
+            &self.exact
+        };
+        map.get(pattern).cloned()
+    }
+
+    fn insert(&mut self, pattern: &str, case_insensitive: bool, compiled: BoundedRegex) {
+        let map = if case_insensitive {
+            &mut self.nocase
+        } else {
+            &mut self.exact
+        };
+        if map.contains_key(pattern) {
+            return;
+        }
+        while self.exact.len() + self.nocase.len() >= RUNTIME_CACHE_CAPACITY {
+            let Some((old_pat, old_ci)) = self.order.pop_front() else {
+                break;
+            };
+            if old_ci {
+                self.nocase.remove(old_pat.as_ref());
+            } else {
+                self.exact.remove(old_pat.as_ref());
+            }
+        }
+        let key: Arc<str> = Arc::from(pattern);
+        if case_insensitive {
+            self.nocase.insert(key.clone(), compiled);
+        } else {
+            self.exact.insert(key.clone(), compiled);
+        }
+        self.order.push_back((key, case_insensitive));
+    }
+}
+
+/// Cached compilation for RGL runtime regex functions. Bounded FIFO cache with zero-allocation hits.
 pub fn cached(pattern: &str, case_insensitive: bool) -> Result<BoundedRegex> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, bool), BoundedRegex>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (pattern.to_owned(), case_insensitive);
-    if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(existing.clone());
+    static CACHE: OnceLock<Mutex<RuntimeCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(RuntimeCache::default()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pattern, case_insensitive)
+    {
+        return Ok(existing);
     }
     let compiled = BoundedRegex::compile(pattern, case_insensitive)?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= RUNTIME_CACHE_CAPACITY {
-        guard.clear();
-    }
-    guard.insert(key, compiled.clone());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        pattern,
+        case_insensitive,
+        compiled.clone(),
+    );
     Ok(compiled)
 }
 
@@ -243,10 +288,19 @@ mod tests {
                 .as_deref(),
             Some("/internal/orders/42?ver=2")
         );
+        assert_eq!(
+            re.replace_all("/api/v2/orders/42", "/internal/${1}_$2$$", 256)
+                .unwrap(),
+            "/internal/2_orders/42$"
+        );
         assert_eq!(re.replace_first("/other", "/x").unwrap(), None);
 
         let ci = BoundedRegex::compile(r"\.(png|jpg)$", true).unwrap();
         assert!(ci.is_match("/assets/LOGO.PNG"));
+
+        let cached_a = cached("^/cached/([0-9]+)$", false).unwrap();
+        let cached_b = cached("^/cached/([0-9]+)$", false).unwrap();
+        assert_eq!(cached_a, cached_b);
 
         assert!(BoundedRegex::compile("", false).is_err());
         assert!(BoundedRegex::compile(&"a".repeat(MAX_PATTERN_LEN + 1), false).is_err());

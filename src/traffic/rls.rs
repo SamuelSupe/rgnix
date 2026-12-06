@@ -138,16 +138,21 @@ impl Client {
         trace: Option<&crate::otlp::trace::Trace>,
         traces: Option<&crate::otlp::Exporter>,
     ) -> Verdict {
-        let host = policy
-            .endpoint
-            .parse::<Uri>()
+        let parsed_uri: Result<Uri, _> =
+            format!("{}{GRPC_PATH}", policy.endpoint.trim_end_matches('/')).parse();
+        let host = parsed_uri
+            .as_ref()
             .ok()
-            .and_then(|u| u.host().map(str::to_owned))
-            .unwrap_or_else(|| "ratelimit".into());
-        let mut span = trace.map(|t| t.client("POST", &host, "rate_limit"));
-        let rpc = self
-            .call_rpc(policy, route_id, request, claims, span.as_ref())
-            .await;
+            .and_then(|u| u.host())
+            .unwrap_or("ratelimit");
+        let mut span = trace.map(|t| t.client("POST", host, "rate_limit"));
+        let rpc = match parsed_uri {
+            Ok(uri) => {
+                self.call_rpc(policy, uri, route_id, request, claims, span.as_ref())
+                    .await
+            }
+            Err(err) => Err(anyhow::Error::from(err).context("invalid rate-limit service URI")),
+        };
         if let (Some(span), Some(exporter)) = (&mut span, traces) {
             let error = match &rpc {
                 Ok(resp) if resp.overall_code == CODE_OK => {
@@ -193,6 +198,7 @@ impl Client {
     async fn call_rpc(
         &self,
         policy: &ExternalRateLimit,
+        uri: Uri,
         route_id: &str,
         request: &RequestData,
         claims: &BTreeMap<String, String>,
@@ -203,6 +209,10 @@ impl Client {
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("external rate-limit concurrency budget exhausted"))?;
+        ensure!(
+            uri.scheme_str() == Some("http"),
+            "external rate-limit endpoint currently supports h2c http:// URLs"
+        );
         let key_value = policy.key.value(request, claims);
         let req_msg = RateLimitRequest {
             domain: policy.domain.clone(),
@@ -221,48 +231,42 @@ impl Client {
             hits_addend: 1,
         };
         let frame = encode_grpc_frame(&req_msg);
-        let uri: Uri = format!("{}{GRPC_PATH}", policy.endpoint.trim_end_matches('/'))
-            .parse()
-            .context("invalid rate-limit service URI")?;
-        ensure!(
-            uri.scheme_str() == Some("http"),
-            "external rate-limit endpoint currently supports h2c http:// URLs"
-        );
-        let mut builder = Request::post(uri)
+        let mut http_req = Request::post(uri)
             .header("content-type", "application/grpc")
-            .header("te", "trailers");
+            .header("te", "trailers")
+            .body(Full::new(frame))?;
         if let Some(span) = span {
-            let mut headers = HeaderMap::new();
-            span.inject(&mut headers);
-            for (k, v) in headers {
-                if let Some(name) = k {
-                    builder = builder.header(name, v);
-                }
-            }
+            span.inject(http_req.headers_mut());
         }
-        let http_req = builder.body(Full::new(frame))?;
-        let response = tokio::time::timeout(policy.timeout, self.h2c.request(http_req))
-            .await
-            .context("rate-limit service RPC timed out")?
-            .context("rate-limit service transport error")?;
-        ensure!(
-            response.status() == http::StatusCode::OK,
-            "rate-limit service returned HTTP {}",
-            response.status()
-        );
-        let header_grpc_status = extract_grpc_status(response.headers());
-        let collected = tokio::time::timeout(policy.timeout, response.into_body().collect())
-            .await
-            .context("rate-limit service body timed out")?
-            .context("rate-limit service body error")?;
-        let trailer_grpc_status = collected.trailers().and_then(extract_grpc_status);
-        let grpc_status = trailer_grpc_status.or(header_grpc_status).unwrap_or(0);
-        ensure!(
-            grpc_status == 0,
-            "rate-limit service returned grpc-status {grpc_status}"
-        );
-        let bytes = collected.to_bytes();
-        decode_grpc_frame(&bytes)
+        // Apply a single end-to-end deadline across request headers and gRPC frame collection.
+        tokio::time::timeout(policy.timeout, async {
+            let response = self
+                .h2c
+                .request(http_req)
+                .await
+                .context("rate-limit service transport error")?;
+            ensure!(
+                response.status() == http::StatusCode::OK,
+                "rate-limit service returned HTTP {}",
+                response.status()
+            );
+            let header_grpc_status = extract_grpc_status(response.headers());
+            let collected = response
+                .into_body()
+                .collect()
+                .await
+                .context("rate-limit service body error")?;
+            let trailer_grpc_status = collected.trailers().and_then(extract_grpc_status);
+            let grpc_status = trailer_grpc_status.or(header_grpc_status).unwrap_or(0);
+            ensure!(
+                grpc_status == 0,
+                "rate-limit service returned grpc-status {grpc_status}"
+            );
+            let bytes = collected.to_bytes();
+            decode_grpc_frame(&bytes)
+        })
+        .await
+        .context("rate-limit service RPC timed out")?
     }
 }
 

@@ -128,8 +128,18 @@ impl Index {
         host: &str,
         path: &str,
     ) -> Option<(usize, usize)> {
-        let names = self.listeners.get(&listener)?;
         let selected = self.host_index(hosts, listener, host)?;
+        self.route_for_host(hosts, listener, selected, path)
+    }
+
+    pub(crate) fn route_for_host(
+        &self,
+        hosts: &[VirtualHost],
+        listener: SocketAddr,
+        selected: usize,
+        path: &str,
+    ) -> Option<(usize, usize)> {
+        let names = self.listeners.get(&listener)?;
         self.paths[selected]
             .route(path)
             .map(|route| (selected, route))

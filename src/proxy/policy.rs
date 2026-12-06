@@ -86,13 +86,15 @@ impl Proxy {
                     }
                     phase.concurrency_only()
                 }
-                crate::traffic::rls::Verdict::OverLimit { .. } => {
+                crate::traffic::rls::Verdict::OverLimit { response_headers } => {
                     self.shared
                         .telemetry
                         .rejected
                         .with_label_values(&["rate"])
                         .inc();
-                    return Err(error(429, "external rate limit exceeded"));
+                    return Err(
+                        error(429, "external rate limit exceeded").with_headers(response_headers)
+                    );
                 }
                 crate::traffic::rls::Verdict::FailClosed => {
                     self.shared

@@ -641,7 +641,10 @@ impl RuntimeSnapshot {
             }
         }
         for hop in 0..=4 {
-            let Some((h, r)) = self.route_position(listener, &request.host, &request.path) else {
+            let Some((h, r)) =
+                self.routing
+                    .route_for_host(&self.hosts, listener, host_idx, &request.path)
+            else {
                 return Ok(ResolvedRoute::NotFound);
             };
             let route = self.hosts[h].routes[r].clone();
