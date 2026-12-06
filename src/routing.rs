@@ -102,6 +102,9 @@ impl Index {
             .get(host.as_ref())
             .copied()
             .or_else(|| {
+                if host.starts_with("*.") {
+                    return None;
+                }
                 host.match_indices('.').find_map(|(dot, _)| {
                     let id = *names.wildcard.get(&host[dot + 1..])?;
                     (dot > 0 && (!hosts[id].ingress || !host[..dot].contains('.'))).then_some(id)

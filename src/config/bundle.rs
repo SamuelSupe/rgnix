@@ -20,10 +20,16 @@ impl Bundle {
             nodes: Vec::new(),
             assets: BTreeMap::new(),
         };
-        fn visit(nodes: &mut [Directive], base: &Path, bundle: &mut Bundle) -> Result<()> {
+        let mut asset_bytes = 0usize;
+        fn visit(
+            nodes: &mut [Directive],
+            base: &Path,
+            bundle: &mut Bundle,
+            asset_bytes: &mut usize,
+        ) -> Result<()> {
             for node in nodes {
                 if let Some(children) = &mut node.children {
-                    visit(children, base, bundle)?;
+                    visit(children, base, bundle, asset_bytes)?;
                 }
                 let asset = matches!(
                     node.name.as_str(),
@@ -44,6 +50,7 @@ impl Bundle {
                     let name = format!("asset-{}.{}", bundle.assets.len(), ext);
                     let bytes =
                         std::fs::read(&original).with_context(|| original.display().to_string())?;
+                    *asset_bytes = asset_bytes.saturating_add(bytes.len());
                     bundle.assets.insert(name.clone(), bytes);
                     node.args[0] = name;
                 }
@@ -53,16 +60,22 @@ impl Bundle {
                             && !path.starts_with("https://")
                         {
                             let name = format!("asset-{}.json", bundle.assets.len());
-                            bundle
-                                .assets
-                                .insert(name.clone(), std::fs::read(base.join(path))?);
+                            let bytes = std::fs::read(base.join(path))?;
+                            *asset_bytes = asset_bytes.saturating_add(bytes.len());
+                            bundle.assets.insert(name.clone(), bytes);
                             *arg = format!("jwks={name}");
                         }
                     }
                 }
                 if matches!(
                     node.name.as_str(),
-                    "root" | "alias" | "access_log" | "error_log"
+                    "root"
+                        | "alias"
+                        | "access_log"
+                        | "error_log"
+                        | "proxy_cache_path"
+                        | "proxy_temp_path"
+                        | "client_body_temp_path"
                 ) && let Some(path) = node.args.first_mut()
                     && path != "off"
                     && path != "stderr"
@@ -70,13 +83,13 @@ impl Bundle {
                     *path = base.join(&*path).to_string_lossy().into();
                 }
                 ensure!(
-                    bundle.assets.values().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024,
+                    *asset_bytes <= 16 * 1024 * 1024,
                     "configuration assets exceed 16 MiB"
                 );
             }
             Ok(())
         }
-        visit(&mut nodes, base, &mut bundle)?;
+        visit(&mut nodes, base, &mut bundle, &mut asset_bytes)?;
         if let Some(http) = nodes.iter_mut().find(|n| n.name == "http")
             && let Some(children) = &mut http.children
         {

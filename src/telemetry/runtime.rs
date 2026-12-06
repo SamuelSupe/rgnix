@@ -156,21 +156,7 @@ impl Collector for RuntimeCollector {
             metrics[name].with_label_values(labels).set(value);
         };
         let snapshot = shared.snapshot.load_full();
-        let hyper = {
-            #[cfg(feature = "hyper-experimental")]
-            {
-                shared.experimental_hyper
-            }
-            #[cfg(not(feature = "hyper-experimental"))]
-            {
-                false
-            }
-        };
-        set(
-            "rgnix_engine_info",
-            &[if hyper { "hyper" } else { "pingora" }],
-            1.0,
-        );
+        set("rgnix_engine_info", &["hyper"], 1.0);
         set(
             "rgnix_build_info",
             &[

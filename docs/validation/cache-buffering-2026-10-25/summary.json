@@ -1,0 +1,63 @@
+{
+  "date": "2026-10-25",
+  "base_head": "1d359b64159bef60912ba633771d3025ac8900d0",
+  "workspace": "experiment/replace-pingora with uncommitted cache/buffer changes",
+  "environment": {
+    "runtime": "OrbStack Ubuntu Linux guest",
+    "architecture": "aarch64",
+    "kernel": "7.2.9-orbstack-00391-g2b298d05fbd4",
+    "rust": "1.97.1",
+    "nginx": "1.28.0 (Ubuntu)",
+    "profile": "dev",
+    "features": [
+      "default",
+      "http3"
+    ]
+  },
+  "artifact_sha256": {
+    "rgnix": "036b46c16f8657c842b1a8739cc84ae1cdbff379a9a570d55d7eb05f8e348b20",
+    "gateway_deadlines": "e9ebb005990e13a4a8b0363a07cae30fc172f866f41a98599dbb623f966cfcf7"
+  },
+  "source_manifest_sha256": "f43168a7ba95fb3ab83c55c33ff0f4e12f5951d969cc07b08cdf121a05f1a8c5",
+  "results": {
+    "rust_unit_passed": 45,
+    "rust_unit_ignored": 1,
+    "cache_buffer_targeted": 52,
+    "cache_buffer_configuration_checks": 2,
+    "nginx_reference": 43,
+    "hyper_http1": 84,
+    "product": 119,
+    "migration": 11,
+    "extended_protocols": 76,
+    "delivery_deadlines": 164,
+    "clippy": "passed",
+    "pingora_only_compile": "passed",
+    "rustfmt": "passed",
+    "git_diff_check": "passed"
+  },
+  "existing_warnings": [
+    "9 vendored h3 warnings during http3 build/clippy",
+    "1 unused IntCounter import warning in telemetry/traffic.rs in the no-default-features compile"
+  ],
+  "limits": [
+    "Hyper-only cache/buffer directive subset",
+    "No request-body disk buffering, background cache refresh, 304 revalidation, purge or Kubernetes cache policies",
+    "No new performance/capacity/P99 benchmark, long soak or multi-Pod cache qualification",
+    "Original untracked vendor files retained; no commit or push in this task"
+  ],
+  "test_scripts_sha256": {
+    "scripts/cache_buffering.py": "2ce83d380c0707b1470c6aa2c925f00af63dcce10ee2472360370c81b681258b",
+    "scripts/migration_integration.py": "b0330f743d8768065629cec2cf3d93e7813d171c5f74e6174ac50e9da7796355",
+    "scripts/hyper_integration.py": "c42d78dd3fd3fd514ac925da3181da4c6d617b3557990c5ad95a6fd5e5fe2360",
+    "scripts/product_features.py": "948e7c409a7014089f88d9c9ad2fdd0d17cf2456281890ce8102ffd12bbaa050",
+    "scripts/hyper_protocols.py": "eca75dffe3344c6dddba5c504787a04990fd5d4b91b67a8c2f9055699a35e8cc",
+    "scripts/deadline_regressions.py": "4b8da064db9fc11c092bc2da21c3efc5ee064acdb3a5a29fe528dfea7260886c",
+    ".github/workflows/ci.yml": "a46179b0d252331cdb3b4abdeac9a02209911995f1f7132c3c28d7ba82fd1532"
+  },
+  "preserved_original_untracked_files": [
+    "vendor/pingora-proxy/examples/connection_filter 2.rs",
+    "vendor/pingora-proxy/examples/rate_limiter 2.rs",
+    "vendor/pingora-proxy/src/subrequest/mod 2.rs",
+    "vendor/pingora-proxy/src/subrequest/pipe 2.rs"
+  ]
+}

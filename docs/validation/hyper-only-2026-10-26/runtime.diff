@@ -1,0 +1,3498 @@
+--- before/src/admission/tls.rs
++++ after/src/admission/tls.rs
+@@ -1,13 +1,9 @@
+ use crate::model::Certificate;
++use crate::runtime::{BackgroundService, ShutdownWatch};
+ use anyhow::{Result, ensure};
+ use arc_swap::ArcSwap;
+ use async_trait::async_trait;
+-use pingora::{
+-    listeners::TlsAccept,
+-    server::ShutdownWatch,
+-    services::background::BackgroundService,
+-    tls::{ext, ssl::SslRef},
+-};
++use openssl::ssl::SslRef;
+ use prometheus::{IntCounter, IntGauge, Registry};
+ use sha2::{Digest, Sha256};
+ use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
+@@ -68,22 +64,16 @@
+         Ok((hash.finalize().into(), Certificate::parse(&cert, &key)?))
+     }
+ }
+-#[async_trait]
+-impl TlsAccept for ReloadingCertificate {
+-    async fn certificate_callback(&self, ssl: &mut SslRef) {
++impl ReloadingCertificate {
++    pub(crate) fn install(&self, ssl: &mut SslRef) -> Result<()> {
+         let cert = self.active.load();
+-        let result = (|| -> Result<()> {
+-            cert.valid_time()?;
+-            ext::ssl_use_certificate(ssl, &cert.leaf)?;
+-            ext::ssl_use_private_key(ssl, &cert.key)?;
+-            for chain in &cert.chain {
+-                ext::ssl_add_chain_cert(ssl, chain)?;
+-            }
+-            Ok(())
+-        })();
+-        if let Err(error) = result {
+-            log::error!("admission TLS: {error}");
++        cert.valid_time()?;
++        ssl.set_certificate(&cert.leaf)?;
++        ssl.set_private_key(&cert.key)?;
++        for chain in &cert.chain {
++            ssl.add_chain_cert(chain.clone())?;
+         }
++        Ok(())
+     }
+ }
+ #[async_trait]
+--- before/src/admission.rs
++++ after/src/admission.rs
+@@ -1,6 +1,6 @@
++use crate::runtime::http::{Handler, Session as ServerSession};
+ use crate::{diagnostics::read_json, runtime::Shared};
+ use async_trait::async_trait;
+-use pingora::{apps::http_app::ServeHttp, protocols::http::ServerSession};
+ use serde_json::{Value, json};
+ use std::sync::Arc;
+ 
+@@ -9,9 +9,8 @@
+     pub controller_user: Option<String>,
+ }
+ #[async_trait]
+-impl ServeHttp for Admission {
++impl Handler for Admission {
+     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
+-        session.set_keepalive(None);
+         if !matches!(
+             session.req_header().uri.path(),
+             "/admission/ingress" | "/admission/gateway"
+--- before/src/cache.rs
++++ after/src/cache.rs
+@@ -1,9 +1,7 @@
+ use serde::Serialize;
+ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+ 
+-#[cfg(feature = "hyper-experimental")]
+ mod storage;
+-#[cfg(feature = "hyper-experimental")]
+ pub(crate) use storage::{Hit, ReaderLease, Writer, Zone, digest, metadata, now};
+ 
+ /// A process-owned disk cache zone. Its files are private to rgnix, not NGINX's cache format.
+--- before/src/compression.rs
++++ after/src/compression.rs
+@@ -1,8 +1,88 @@
+-use pingora::{
+-    http::ResponseHeader, modules::http::compression::ResponseCompression,
+-    protocols::http::compression::Algorithm, proxy::Session,
+-};
++use crate::headers::ResponseHeader;
+ use serde::{Deserialize, Serialize};
++use std::io::Write;
++
++pub(crate) struct Encoder(Option<Writer>);
++enum Writer {
++    Gzip(flate2::write::GzEncoder<Vec<u8>>),
++    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
++}
++impl Encoder {
++    pub fn new(
++        encoding: &str,
++        policy: &Compression,
++        head: &mut ResponseHeader,
++    ) -> crate::error::Result<Self> {
++        use crate::headers::HeaderExt;
++        let writer = if encoding == "br" {
++            Writer::Brotli(Box::new(brotli::CompressorWriter::new(
++                Vec::new(),
++                4096,
++                policy.brotli,
++                22,
++            )))
++        } else {
++            Writer::Gzip(flate2::write::GzEncoder::new(
++                Vec::new(),
++                flate2::Compression::new(policy.gzip),
++            ))
++        };
++        head.insert_header("Content-Encoding", encoding)?;
++        head.remove_header("content-length");
++        head.remove_header("accept-ranges");
++        head.remove_header("transfer-encoding");
++        let varies = head
++            .headers
++            .get_all("vary")
++            .iter()
++            .filter_map(|v| v.to_str().ok())
++            .flat_map(|v| v.split(','))
++            .any(|v| v.trim() == "*" || v.trim().eq_ignore_ascii_case("accept-encoding"));
++        if !varies {
++            head.append_header("Vary", "Accept-Encoding")?;
++        }
++        if let Some(tag) = head.headers.get("etag") {
++            let tag = tag.as_bytes();
++            if tag.starts_with(b"\"") {
++                head.insert_header("ETag", [b"W/", tag].concat())?;
++            } else if !tag.starts_with(b"W/") {
++                head.remove_header("etag");
++            }
++        }
++        Ok(Self(Some(writer)))
++    }
++    pub fn encode(
++        &mut self,
++        data: Option<&bytes::Bytes>,
++        end: bool,
++    ) -> std::io::Result<bytes::Bytes> {
++        let writer = self.0.as_mut().expect("compression already finished");
++        if let Some(data) = data {
++            match writer {
++                Writer::Gzip(w) => w.write_all(data)?,
++                Writer::Brotli(w) => w.write_all(data)?,
++            }
++        }
++        let output = if end {
++            match self.0.take().unwrap() {
++                Writer::Gzip(w) => w.finish()?,
++                Writer::Brotli(w) => w.into_inner(),
++            }
++        } else {
++            match writer {
++                Writer::Gzip(w) => {
++                    w.flush()?;
++                    std::mem::take(w.get_mut())
++                }
++                Writer::Brotli(w) => {
++                    w.flush()?;
++                    std::mem::take(w.get_mut())
++                }
++            }
++        };
++        Ok(bytes::Bytes::from(output))
++    }
++}
+ 
+ #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+ pub struct Compression {
+@@ -28,40 +108,6 @@
+         }
+     }
+ }
+-pub fn prepare(session: &mut Session, response: &ResponseHeader, policy: &Compression) {
+-    if response.status.is_informational() {
+-        return;
+-    }
+-    let Some(compression) = session
+-        .downstream_modules_ctx
+-        .get_mut::<ResponseCompression>()
+-    else {
+-        return;
+-    };
+-    if !compression.is_header_phase() {
+-        return;
+-    }
+-    compression.adjust_level(0);
+-    if policy.gzip == 0 && policy.brotli == 0 {
+-        return;
+-    }
+-    let req = session.req_header();
+-    let Some(encoding) = selected_encoding(&req.method, &req.headers, response, policy) else {
+-        return;
+-    };
+-    // Pingora's parser ignores quality values. Pass only the negotiated coding
+-    // to the compression module, without changing the upstream request headers.
+-    let mut req = req.clone();
+-    req.insert_header("accept-encoding", encoding).unwrap();
+-    let compression = session
+-        .downstream_modules_ctx
+-        .get_mut::<ResponseCompression>()
+-        .unwrap();
+-    compression.adjust_algorithm_level(Algorithm::Gzip, policy.gzip);
+-    compression.adjust_algorithm_level(Algorithm::Brotli, policy.brotli);
+-    compression.request_filter(&req);
+-}
+-
+ pub(crate) fn selected_encoding(
+     method: &http::Method,
+     headers: &http::HeaderMap,
+@@ -188,3 +234,59 @@
+         _ => None,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::headers::HeaderExt;
++    use std::io::Read;
++
++    #[test]
++    fn streaming_encoders_finish_complete_representations_and_keep_header_contracts() {
++        let expected = (0..70 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
++        let policy = Compression {
++            gzip: 3,
++            brotli: 4,
++            ..Default::default()
++        };
++        for encoding in ["gzip", "br"] {
++            let mut head = crate::headers::response(200).unwrap();
++            head.insert_header("ETag", "\"representation\"").unwrap();
++            head.insert_header("Content-Length", expected.len().to_string())
++                .unwrap();
++            head.append_header("Vary", "Origin").unwrap();
++            let mut encoder = Encoder::new(encoding, &policy, &mut head).unwrap();
++            let mut encoded = Vec::new();
++            for chunk in expected.chunks(511) {
++                encoded.extend_from_slice(
++                    &encoder
++                        .encode(Some(&bytes::Bytes::copy_from_slice(chunk)), false)
++                        .unwrap(),
++                );
++            }
++            encoded.extend_from_slice(&encoder.encode(None, true).unwrap());
++            let mut decoded = Vec::new();
++            if encoding == "gzip" {
++                flate2::read::GzDecoder::new(&encoded[..])
++                    .read_to_end(&mut decoded)
++                    .unwrap();
++            } else {
++                brotli::Decompressor::new(&encoded[..], 4096)
++                    .read_to_end(&mut decoded)
++                    .unwrap();
++            }
++            assert_eq!(decoded, expected);
++            assert_eq!(head.headers["content-encoding"], encoding);
++            assert!(!head.headers.contains_key("content-length"));
++            assert_eq!(head.headers["etag"], "W/\"representation\"");
++            assert_eq!(
++                head.headers
++                    .get_all("vary")
++                    .iter()
++                    .map(|v| v.to_str().unwrap())
++                    .collect::<Vec<_>>(),
++                ["Origin", "Accept-Encoding"]
++            );
++        }
++    }
++}
+--- before/src/controls.rs
++++ after/src/controls.rs
+@@ -1,7 +1,7 @@
++use crate::runtime::{BackgroundService, ShutdownWatch};
+ use anyhow::{Result, ensure};
+ use arc_swap::ArcSwap;
+ use async_trait::async_trait;
+-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
+ use sha2::{Digest, Sha256};
+ use std::{io::Read, path::Path, sync::Arc, time::Duration};
+ 
+--- before/src/diagnostics.rs
++++ after/src/diagnostics.rs
+@@ -2,6 +2,7 @@
+ mod outbound;
+ pub mod preflight;
+ mod simulation;
++use crate::runtime::http::{Handler, Session as ServerSession};
+ use crate::{
+     model::RuntimeSnapshot,
+     runtime::Shared,
+@@ -9,7 +10,6 @@
+ };
+ use anyhow::{Result, ensure};
+ use async_trait::async_trait;
+-use pingora::{apps::http_app::ServeHttp, protocols::http::ServerSession};
+ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+ pub use simulation::{Simulation, simulate};
+@@ -65,9 +65,8 @@
+     pub audit: Arc<crate::audit::Audit>,
+ }
+ #[async_trait]
+-impl ServeHttp for Admin {
++impl Handler for Admin {
+     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
+-        session.set_keepalive(None);
+         let path = session.req_header().uri.path();
+         let (status, body, content_type) = if !path.starts_with("/v1/") {
+             self.shared.telemetry.render(path)
+@@ -409,7 +408,6 @@
+     if session.req_header().method != http::Method::POST {
+         return Err((405, json!({"error":"POST required"})));
+     }
+-    session.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+     let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+         let mut bytes = Vec::new();
+         loop {
+--- /dev/null
++++ after/src/error.rs
+@@ -0,0 +1,60 @@
++use std::fmt;
++
++pub type Result<T> = std::result::Result<T, Box<Error>>;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ErrorSource {
++    Internal,
++    Upstream,
++    Downstream,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ErrorType {
++    HTTPStatus(u16),
++    ConnectError,
++    ConnectTimedout,
++    TLSHandshakeTimedout,
++    ReadTimedout,
++    WriteTimedout,
++    ReadError,
++    WriteError,
++    ConnectionClosed,
++    Custom(&'static str),
++}
++
++#[derive(Debug)]
++pub struct Error {
++    kind: ErrorType,
++    source: ErrorSource,
++    message: String,
++}
++impl Error {
++    pub fn explain(kind: ErrorType, message: impl Into<String>) -> Box<Self> {
++        Box::new(Self {
++            kind,
++            source: ErrorSource::Internal,
++            message: message.into(),
++        })
++    }
++    pub fn etype(&self) -> &ErrorType {
++        &self.kind
++    }
++    pub fn esource(&self) -> &ErrorSource {
++        &self.source
++    }
++    pub fn into_up(mut self: Box<Self>) -> Box<Self> {
++        self.source = ErrorSource::Upstream;
++        self
++    }
++    pub fn into_down(mut self: Box<Self>) -> Box<Self> {
++        self.source = ErrorSource::Downstream;
++        self
++    }
++}
++impl fmt::Display for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{:?} {:?}: {}", self.source, self.kind, self.message)
++    }
++}
++impl std::error::Error for Error {}
+--- before/src/fleet.rs
++++ after/src/fleet.rs
+@@ -1,4 +1,5 @@
+ use crate::runtime::Shared;
++use crate::runtime::ShutdownWatch;
+ use anyhow::{Context, Result, ensure};
+ use k8s_openapi::{
+     api::{
+@@ -12,7 +13,6 @@
+     Api, Client, ResourceExt,
+     api::{ListParams, PostParams},
+ };
+-use pingora::server::ShutdownWatch;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+--- before/src/gateway/checkpoint.rs
++++ after/src/gateway/checkpoint.rs
+@@ -273,7 +273,7 @@
+     options: Options,
+     mut desired: tokio::sync::watch::Receiver<BTreeMap<String, Accepted>>,
+     shared: Arc<Shared>,
+-    mut shutdown: pingora::server::ShutdownWatch,
++    mut shutdown: crate::runtime::ShutdownWatch,
+ ) {
+     let mut tick = tokio::time::interval(Duration::from_secs(15));
+     loop {
+--- before/src/gateway/controller.rs
++++ after/src/gateway/controller.rs
+@@ -1,5 +1,6 @@
+ use super::{GROUP, build, checkpoint, status};
+ use crate::runtime::Shared;
++use crate::runtime::ShutdownWatch;
+ use anyhow::Result;
+ use futures::StreamExt;
+ use kube::{
+@@ -7,7 +8,6 @@
+     core::{ApiResource, DynamicObject, GroupVersionKind},
+     runtime::{WatchStreamExt, watcher},
+ };
+-use pingora::server::ShutdownWatch;
+ use std::{
+     collections::BTreeMap,
+     sync::{Arc, Mutex, atomic::Ordering},
+--- before/src/gateway/routes.rs
++++ after/src/gateway/routes.rs
+@@ -1,3 +1,4 @@
++use crate::headers::HeaderExt;
+ mod index;
+ 
+ use super::spec::*;
+@@ -132,7 +133,7 @@
+         }
+         Ok(())
+     }
+-    pub fn request(&self, headers: &mut pingora::http::RequestHeader) -> pingora::Result<()> {
++    pub fn request(&self, headers: &mut crate::headers::RequestHeader) -> crate::error::Result<()> {
+         for name in &self.remove {
+             headers.remove_header(name);
+         }
+@@ -144,7 +145,10 @@
+         }
+         Ok(())
+     }
+-    pub fn response(&self, headers: &mut pingora::http::ResponseHeader) -> pingora::Result<()> {
++    pub fn response(
++        &self,
++        headers: &mut crate::headers::ResponseHeader,
++    ) -> crate::error::Result<()> {
+         for name in &self.remove {
+             headers.remove_header(name);
+         }
+--- before/src/gateway/status.rs
++++ after/src/gateway/status.rs
+@@ -196,7 +196,7 @@
+     options: Options,
+     mut reports: tokio::sync::watch::Receiver<Vec<Update>>,
+     shared: Arc<Shared>,
+-    mut shutdown: pingora::server::ShutdownWatch,
++    mut shutdown: crate::runtime::ShutdownWatch,
+ ) {
+     let mut ticker = tokio::time::interval(Duration::from_secs(10));
+     loop {
+--- before/src/gateway/tls_policy.rs
++++ after/src/gateway/tls_policy.rs
+@@ -201,7 +201,6 @@
+         };
+         let mut transport = policy.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?.clone();
+         transport.protocol = backend.profile.protocol.clone();
+-        transport.identity = backend.profile.identity.clone();
+         transport.identity_pem = backend.profile.identity_pem.clone();
+         transport.identity_digest = backend.profile.identity_digest.clone();
+         backend.tls = true;
+--- /dev/null
++++ after/src/headers.rs
+@@ -0,0 +1,44 @@
++use crate::error::{Error, ErrorType, Result};
++pub(crate) type RequestHeader = http::request::Parts;
++pub(crate) type ResponseHeader = http::response::Parts;
++
++pub(crate) fn response(status: u16) -> Result<ResponseHeader> {
++    http::Response::builder()
++        .status(status)
++        .body(())
++        .map(|r| r.into_parts().0)
++        .map_err(|e| Error::explain(ErrorType::HTTPStatus(500), e.to_string()))
++}
++
++pub(crate) trait HeaderExt {
++    fn headers_mut(&mut self) -> &mut http::HeaderMap;
++    fn insert_header(&mut self, name: impl AsRef<str>, value: impl AsRef<[u8]>) -> Result<()> {
++        let name = http::HeaderName::try_from(name.as_ref())
++            .map_err(|e| Error::explain(ErrorType::HTTPStatus(500), e.to_string()))?;
++        let value = http::HeaderValue::from_bytes(value.as_ref())
++            .map_err(|e| Error::explain(ErrorType::HTTPStatus(500), e.to_string()))?;
++        self.headers_mut().insert(name, value);
++        Ok(())
++    }
++    fn append_header(&mut self, name: impl AsRef<str>, value: impl AsRef<[u8]>) -> Result<()> {
++        let name = http::HeaderName::try_from(name.as_ref())
++            .map_err(|e| Error::explain(ErrorType::HTTPStatus(500), e.to_string()))?;
++        let value = http::HeaderValue::from_bytes(value.as_ref())
++            .map_err(|e| Error::explain(ErrorType::HTTPStatus(500), e.to_string()))?;
++        self.headers_mut().append(name, value);
++        Ok(())
++    }
++    fn remove_header(&mut self, name: impl AsRef<str>) {
++        self.headers_mut().remove(name.as_ref());
++    }
++}
++impl HeaderExt for RequestHeader {
++    fn headers_mut(&mut self) -> &mut http::HeaderMap {
++        &mut self.headers
++    }
++}
++impl HeaderExt for ResponseHeader {
++    fn headers_mut(&mut self) -> &mut http::HeaderMap {
++        &mut self.headers
++    }
++}
+--- before/src/ingress/mod.rs
++++ after/src/ingress/mod.rs
+@@ -74,7 +74,7 @@
+ fn observe<K>(
+     api: Api<K>,
+     changed: watch::Sender<()>,
+-    mut shutdown: pingora::server::ShutdownWatch,
++    mut shutdown: crate::runtime::ShutdownWatch,
+     telemetry: Arc<crate::telemetry::Telemetry>,
+ ) -> Store<K>
+ where
+@@ -127,7 +127,7 @@
+     client: Client,
+     namespaces: &[String],
+     changed: watch::Sender<()>,
+-    shutdown: pingora::server::ShutdownWatch,
++    shutdown: crate::runtime::ShutdownWatch,
+     telemetry: Arc<crate::telemetry::Telemetry>,
+ ) -> Vec<Store<K>>
+ where
+@@ -181,7 +181,7 @@
+ pub async fn run(
+     shared: Arc<Shared>,
+     options: Options,
+-    mut shutdown: pingora::server::ShutdownWatch,
++    mut shutdown: crate::runtime::ShutdownWatch,
+ ) -> Result<()> {
+     let client = Client::try_default().await?;
+     crate::fleet::start(
+--- before/src/ingress/status.rs
++++ after/src/ingress/status.rs
+@@ -26,7 +26,7 @@
+     options: Options,
+     mut changed: tokio::sync::watch::Receiver<(Vec<Diagnostic>, Vec<Arc<Ingress>>)>,
+     telemetry: Arc<Telemetry>,
+-    mut shutdown: pingora::server::ShutdownWatch,
++    mut shutdown: crate::runtime::ShutdownWatch,
+ ) {
+     let reporter = Reporter::new(client, options, telemetry.clone());
+     let mut published_events = BTreeSet::new();
+--- before/src/lib.rs
++++ after/src/lib.rs
+@@ -10,8 +10,10 @@
+ pub mod config;
+ pub(crate) mod controls;
+ pub mod diagnostics;
++pub mod error;
+ pub mod fleet;
+ pub mod gateway;
++mod headers;
+ pub mod history;
+ pub mod identity;
+ pub mod ingress;
+--- before/src/maintenance.rs
++++ after/src/maintenance.rs
+@@ -1,7 +1,7 @@
+ use crate::runtime::Shared;
++use crate::runtime::{BackgroundService, ShutdownWatch};
+ use async_trait::async_trait;
+ use futures::{StreamExt, stream};
+-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
+ use std::{collections::BTreeSet, sync::Arc, time::Duration};
+ 
+ pub struct Maintenance(pub Arc<Shared>);
+--- before/src/model.rs
++++ after/src/model.rs
+@@ -199,7 +199,6 @@
+ 
+ #[derive(Clone)]
+ pub struct RuntimeSnapshot {
+-    #[cfg(feature = "hyper-experimental")]
+     pub(crate) hyper: Option<Arc<crate::proxy::hyper::Prepared>>,
+     pub gateway: Option<crate::gateway::Routing>,
+     pub version: u64,
+@@ -229,7 +228,6 @@
+     }
+     pub fn empty(listeners: Vec<Listener>) -> Self {
+         Self {
+-            #[cfg(feature = "hyper-experimental")]
+             hyper: None,
+             gateway: None,
+             version: 0,
+--- before/src/otlp/mod.rs
++++ after/src/otlp/mod.rs
+@@ -188,7 +188,7 @@
+         }
+     }
+ 
+-    /// Called after Pingora finishes draining requests, with a five-second export deadline.
++    /// Called after the runtime finishes draining requests, with a five-second export deadline.
+     pub fn shutdown(&self) {
+         self.sender.store(None);
+         if let Some((stop, worker)) = self.worker.lock().unwrap().take() {
+--- before/src/otlp/trace.rs
++++ after/src/otlp/trace.rs
+@@ -90,7 +90,7 @@
+         route: (&str, Option<&str>),
+         method: &str,
+         result: (u16, Option<u16>),
+-        error: Option<&pingora::Error>,
++        error: Option<&crate::error::Error>,
+     ) {
+         if !self.enabled || !self.sampled {
+             return;
+@@ -107,7 +107,7 @@
+         ));
+         grpc_attribute(&mut attributes, grpc_status);
+         let transport_error = error
+-            .filter(|e| !matches!(e.etype(), pingora::ErrorType::HTTPStatus(_)))
++            .filter(|e| !matches!(e.etype(), crate::error::ErrorType::HTTPStatus(_)))
+             .map(crate::telemetry::traffic::error_reason);
+         let failure = transport_error.map(str::to_owned).or_else(|| {
+             if status >= 500 {
+@@ -121,7 +121,7 @@
+             client.export(
+                 exporter,
+                 error
+-                    .filter(|e| e.esource() == &pingora::ErrorSource::Upstream)
++                    .filter(|e| e.esource() == &crate::error::ErrorSource::Upstream)
+                     .map(crate::telemetry::traffic::error_reason),
+                 grpc_status,
+             );
+--- before/src/proxy/completion.rs
++++ after/src/proxy/completion.rs
+@@ -1,11 +1,12 @@
+ use super::*;
++use std::time::SystemTime;
+ 
+ pub(super) struct Completion<'a> {
+     pub version: http::Version,
+     pub status: u16,
+     pub request_bytes: usize,
+     pub response_bytes: usize,
+-    pub error: Option<&'a pingora::Error>,
++    pub error: Option<&'a crate::error::Error>,
+ }
+ 
+ pub(super) struct UpstreamCompletion<'a> {
+@@ -50,7 +51,7 @@
+         if let Some(upstream) = &upstream
+             && (upstream.failed
+                 || e.is_none()
+-                || e.is_some_and(|error| error.esource() == &pingora::ErrorSource::Upstream))
++                || e.is_some_and(|error| error.esource() == &crate::error::ErrorSource::Upstream))
+             && upstream.lease.record_result(
+                 e.is_some() || upstream.failed,
+                 self.shared.upstream_max_fails,
+@@ -101,7 +102,8 @@
+             },
+         );
+         let route_id = ctx.route.as_ref().map_or("_unmatched", |r| r.id.as_str());
+-        let upstream_failed = e.is_some_and(|e| e.esource() == &pingora::ErrorSource::Upstream);
++        let upstream_failed =
++            e.is_some_and(|e| e.esource() == &crate::error::ErrorSource::Upstream);
+         let grpc = ctx
+             .request
+             .headers
+@@ -159,7 +161,7 @@
+             );
+         }
+         if let Some(e) = e {
+-            if e.esource() == &pingora::ErrorSource::Upstream {
++            if e.esource() == &crate::error::ErrorSource::Upstream {
+                 self.shared.telemetry.upstream_errors.inc();
+             }
+             log::warn!(
+@@ -222,8 +224,8 @@
+                         .map_or("-", |s| s.content_hash.as_str()),
+                     config_version: ctx.snapshot.as_ref().map_or(0, |s| s.version),
+                     error_source: e.map(|e| match e.esource() {
+-                        pingora::ErrorSource::Upstream => "upstream",
+-                        pingora::ErrorSource::Downstream => "downstream",
++                        crate::error::ErrorSource::Upstream => "upstream",
++                        crate::error::ErrorSource::Downstream => "downstream",
+                         _ => "internal",
+                     }),
+                 });
+--- before/src/proxy/hyper/body.rs
++++ after/src/proxy/hyper/body.rs
+@@ -74,7 +74,7 @@
+     pub finished: bool,
+     pub counts: Arc<Counters>,
+     pub version: http::Version,
+-    pub error: Option<Box<pingora::Error>>,
++    pub error: Option<Box<crate::error::Error>>,
+     pub keepalive: Duration,
+     pub io_failure: Arc<AtomicU8>,
+     pub connection: Weak<Connection>,
+@@ -117,12 +117,13 @@
+         }
+         if !delivered && self.error.is_none() {
+             let kind = match self.io_failure.load(Ordering::Relaxed) {
+-                1 => pingora::ErrorType::ReadTimedout,
+-                2 | super::io::DELIVERY_TIMEOUT => pingora::ErrorType::WriteTimedout,
+-                _ => pingora::ErrorType::ConnectionClosed,
++                1 => crate::error::ErrorType::ReadTimedout,
++                2 | super::io::DELIVERY_TIMEOUT => crate::error::ErrorType::WriteTimedout,
++                _ => crate::error::ErrorType::ConnectionClosed,
+             };
+             self.error = Some(
+-                pingora::Error::explain(kind, "downstream did not complete response").into_down(),
++                crate::error::Error::explain(kind, "downstream did not complete response")
++                    .into_down(),
+             );
+         }
+         let status = if ctx.status != 0 { ctx.status } else { 499 };
+@@ -148,7 +149,7 @@
+     stream: Option<Box<Upload>>,
+ }
+ impl RequestBody {
+-    pub async fn empty_for_cache(&mut self) -> pingora::Result<bool> {
++    pub async fn empty_for_cache(&mut self) -> crate::error::Result<bool> {
+         let Some(stream) = &mut self.stream else {
+             return Ok(true);
+         };
+@@ -205,7 +206,7 @@
+     pub async fn inspect(
+         &mut self,
+         policy: crate::body::BodyPolicy,
+-    ) -> pingora::Result<Option<crate::body::BodyView>> {
++    ) -> crate::error::Result<Option<crate::body::BodyView>> {
+         match &mut self.stream {
+             Some(stream) => stream.inspect(policy).await,
+             None => Ok(
+@@ -219,7 +220,7 @@
+         }
+     }
+ 
+-    pub async fn reject_upgrade_body(&mut self) -> pingora::Result<()> {
++    pub async fn reject_upgrade_body(&mut self) -> crate::error::Result<()> {
+         match &mut self.stream {
+             Some(stream) => stream.reject_upgrade_body().await,
+             None => Err(super::super::error(
+@@ -290,7 +291,7 @@
+     pub async fn inspect(
+         &mut self,
+         policy: crate::body::BodyPolicy,
+-    ) -> pingora::Result<Option<crate::body::BodyView>> {
++    ) -> crate::error::Result<Option<crate::body::BodyView>> {
+         use crate::body::Inspection;
+         let (limit, full) = match policy.inspection {
+             Inspection::Off => return Ok(None),
+@@ -338,7 +339,7 @@
+             .map_err(|_| super::super::error(408, "request body inspection timed out"))?
+     }
+ 
+-    pub async fn reject_upgrade_body(&mut self) -> pingora::Result<()> {
++    pub async fn reject_upgrade_body(&mut self) -> crate::error::Result<()> {
+         while let Some(frame) = futures::future::poll_fn(|cx| self.poll_inner(cx)).await {
+             frame.map_err(
+                 |_| match self.counts.request_error.load(Ordering::Relaxed) {
+@@ -481,7 +482,7 @@
+             Self::Plain(guard) => guard.route.settings.keepalive,
+         }
+     }
+-    pub(super) fn set_error(&mut self, error: Box<pingora::Error>) {
++    pub(super) fn set_error(&mut self, error: Box<crate::error::Error>) {
+         match self {
+             Self::Full(guard) => guard.error = Some(error),
+             Self::Plain(guard) => guard.error = Some(error),
+@@ -512,7 +513,7 @@
+         self.guard.as_ref().and_then(ResponseGuard::deadline)
+     }
+     #[cfg(feature = "http3")]
+-    pub fn fail_delivery(&mut self, error: Box<pingora::Error>) {
++    pub fn fail_delivery(&mut self, error: Box<crate::error::Error>) {
+         if let Some(guard) = &mut self.guard {
+             guard.set_error(error);
+         }
+@@ -600,8 +601,8 @@
+                 if let Poll::Ready(Err(error)) = self.read.check(cx, timeout) {
+                     if let Some(guard) = &mut self.guard {
+                         guard.set_error(
+-                            pingora::Error::explain(
+-                                pingora::ErrorType::ReadTimedout,
++                            crate::error::Error::explain(
++                                crate::error::ErrorType::ReadTimedout,
+                                 "upstream body timed out",
+                             )
+                             .into_up(),
+--- before/src/proxy/hyper/h2c.rs
++++ after/src/proxy/hyper/h2c.rs
+@@ -23,7 +23,7 @@
+     mut request: Request<Incoming>,
+     peer: SocketAddr,
+     state: Arc<Connection>,
+-    mut shutdown: pingora::server::ShutdownWatch,
++    mut shutdown: crate::runtime::ShutdownWatch,
+ ) -> Response<ResponseBody> {
+     let attempt = prepare(&request);
+     let settings = match attempt {
+--- before/src/proxy/hyper/h3.rs
++++ after/src/proxy/hyper/h3.rs
+@@ -3,6 +3,7 @@
+     body::{BoxError, Payload, ResponseBody},
+     io::Connection,
+ };
++use crate::runtime::{BackgroundService, ShutdownWatch};
+ use crate::{
+     model,
+     runtime::{Limits, Shared},
+@@ -12,7 +13,6 @@
+ use bytes::{Buf, Bytes};
+ use http_body_util::BodyExt;
+ use hyper::body::Frame;
+-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
+ use std::{
+     sync::{Arc, Mutex},
+     time::Duration,
+--- before/src/proxy/hyper/mod.rs
++++ after/src/proxy/hyper/mod.rs
+@@ -22,6 +22,7 @@
+ mod websocket;
+ pub(crate) use prepared::Prepared;
+ 
++use crate::runtime::{BackgroundService, ShutdownWatch};
+ use crate::{
+     model::*,
+     runtime::{Limits, Shared},
+@@ -29,7 +30,6 @@
+ use anyhow::{Result, ensure};
+ use async_trait::async_trait;
+ use hyper_util::{client::legacy::Client, rt::TokioTimer};
+-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
+ use std::{
+     net::SocketAddr,
+     sync::{Arc, Mutex},
+@@ -69,7 +69,7 @@
+             let s = &route.settings;
+             ensure!(
+                 !matches!(route.action, Action::Return { status, .. } if status < 200),
+-                "experimental Hyper cannot use informational status as a final response: {}",
++                "Hyper cannot use informational status as a final response: {}",
+                 route.id
+             );
+             ensure!(
+@@ -81,7 +81,7 @@
+                     "trailer"
+                 ]
+                 .contains(&k.to_ascii_lowercase().as_str())),
+-                "experimental Hyper cannot override request framing headers: {}",
++                "Hyper cannot override request framing headers: {}",
+                 route.id
+             );
+             ensure!(
+@@ -93,7 +93,7 @@
+                     "trailer"
+                 ]
+                 .contains(&h.name.to_ascii_lowercase().as_str())),
+-                "experimental Hyper cannot override response framing headers: {}",
++                "Hyper cannot override response framing headers: {}",
+                 route.id
+             );
+         }
+--- before/src/proxy/hyper/plain.rs
++++ after/src/proxy/hyper/plain.rs
+@@ -183,7 +183,7 @@
+     backend_attempted: bool,
+     pub upstream_started: Option<Instant>,
+     pub lease: Option<crate::backend::Lease>,
+-    pub error: Option<Box<pingora::Error>>,
++    pub error: Option<Box<crate::error::Error>>,
+     pub status: u16,
+     pub io_failure: Arc<std::sync::atomic::AtomicU8>,
+     finished: bool,
+@@ -197,12 +197,13 @@
+         self.finished = true;
+         if !delivered && self.error.is_none() {
+             let kind = match self.io_failure.load(Ordering::Relaxed) {
+-                1 => pingora::ErrorType::ReadTimedout,
+-                2 => pingora::ErrorType::WriteTimedout,
+-                _ => pingora::ErrorType::ConnectionClosed,
++                1 => crate::error::ErrorType::ReadTimedout,
++                2 => crate::error::ErrorType::WriteTimedout,
++                _ => crate::error::ErrorType::ConnectionClosed,
+             };
+             self.error = Some(
+-                pingora::Error::explain(kind, "downstream did not complete response").into_down(),
++                crate::error::Error::explain(kind, "downstream did not complete response")
++                    .into_down(),
+             );
+         }
+         let backend = match &self.route.action {
+@@ -253,7 +254,7 @@
+         let upstream_failed = self
+             .error
+             .as_ref()
+-            .is_some_and(|e| e.esource() == &pingora::ErrorSource::Upstream);
++            .is_some_and(|e| e.esource() == &crate::error::ErrorSource::Upstream);
+         if let Some(metrics) = metrics {
+             telemetry.route_completed(Some(&self.route), self.status, duration.as_secs_f64(), None);
+             if self.backend_attempted {
+@@ -373,7 +374,7 @@
+     listener: &Listener,
+     mut request: Request<Payload>,
+     guard: &mut Guard,
+-) -> pingora::Result<Response<Payload>> {
++) -> crate::error::Result<Response<Payload>> {
+     let settings = &guard.route.settings;
+     if settings.max_body > 0
+         && request
+--- before/src/proxy/hyper/prepared.rs
++++ after/src/proxy/hyper/prepared.rs
+@@ -155,7 +155,7 @@
+         })
+     }
+ 
+-    pub fn expand(&self, ctx: &Context, host: &str) -> pingora::Result<HeaderValue> {
++    pub fn expand(&self, ctx: &Context, host: &str) -> crate::error::Result<HeaderValue> {
+         match self {
+             Self::Constant(value) => Ok(value.clone()),
+             Self::Variable(value) => expand(value, ctx, false, host)
+--- before/src/proxy/hyper/request.rs
++++ after/src/proxy/hyper/request.rs
+@@ -13,7 +13,6 @@
+ use http::header;
+ use http_body_util::Full;
+ use hyper::{Request, Response, body::Body};
+-use pingora::proxy::ProxyHttp;
+ use std::{
+     convert::Infallible,
+     net::SocketAddr,
+@@ -241,7 +240,7 @@
+     peer: SocketAddr,
+     guard: &mut RequestGuard,
+     connection: &Connection,
+-) -> pingora::Result<Response<Payload>> {
++) -> crate::error::Result<Response<Payload>> {
+     let ctx = &mut guard.ctx;
+     ctx.request_permit = Some(
+         listener
+@@ -363,7 +362,7 @@
+     guard: &mut RequestGuard,
+     connection: &Connection,
+     redirect: bool,
+-) -> pingora::Result<Response<Payload>> {
++) -> crate::error::Result<Response<Payload>> {
+     let ctx = &mut guard.ctx;
+     let snapshot = ctx.snapshot.as_ref().unwrap().clone();
+     let route = ctx.route.as_ref().unwrap().clone();
+@@ -664,9 +663,9 @@
+     if route.script.is_some() || settings.gateway.is_some() || settings.security.external.is_some()
+     {
+         let (parts, body) = request.into_parts();
+-        let mut header = pingora::http::RequestHeader::from(parts);
++        let mut header = parts;
+         guard.proxy.upstream_headers(&mut header, ctx)?;
+-        request = Request::from_parts(header.as_owned_parts(), body);
++        request = Request::from_parts(header, body);
+     } else {
+         if ctx.uri.is_some() {
+             let path = planning::outbound_uri(
+@@ -757,12 +756,12 @@
+     {
+         let empty = request.body().is_end_stream();
+         let (parts, mut body) = request.into_parts();
+-        let header = pingora::http::RequestHeader::from(parts);
++        let header = parts;
+         guard
+             .proxy
+             .prepare_mirror_headers(&header, ctx, websocket, empty);
+         body.set_mirror(ctx.mirror.take());
+-        request = Request::from_parts(header.as_owned_parts(), body);
++        request = Request::from_parts(header, body);
+     }
+     #[cfg(feature = "http3")]
+     let deadline = guard.response_deadline().map(super::h3::ResponseDeadline);
+@@ -829,11 +828,11 @@
+             }
+             let timeout = matches!(
+                 error.etype(),
+-                pingora::ErrorType::HTTPStatus(504)
+-                    | pingora::ErrorType::Custom("UpstreamTimedout")
+-                    | pingora::ErrorType::ConnectTimedout
+-                    | pingora::ErrorType::ReadTimedout
+-                    | pingora::ErrorType::WriteTimedout
++                crate::error::ErrorType::HTTPStatus(504)
++                    | crate::error::ErrorType::Custom("UpstreamTimedout")
++                    | crate::error::ErrorType::ConnectTimedout
++                    | crate::error::ErrorType::ReadTimedout
++                    | crate::error::ErrorType::WriteTimedout
+             );
+             if let Some(session) = cache.as_mut()
+                 && let Some(response) = session
+@@ -1001,13 +1000,13 @@
+     }
+ }
+ 
+-pub(super) fn failure_response(failure: &pingora::Error) -> Response<Payload> {
++pub(super) fn failure_response(failure: &crate::error::Error) -> Response<Payload> {
+     let status = match failure.etype() {
+-        pingora::ErrorType::HTTPStatus(status) => *status,
+-        pingora::ErrorType::Custom("UpstreamTimedout")
+-        | pingora::ErrorType::ConnectTimedout
+-        | pingora::ErrorType::ReadTimedout
+-        | pingora::ErrorType::WriteTimedout => 504,
++        crate::error::ErrorType::HTTPStatus(status) => *status,
++        crate::error::ErrorType::Custom("UpstreamTimedout")
++        | crate::error::ErrorType::ConnectTimedout
++        | crate::error::ErrorType::ReadTimedout
++        | crate::error::ErrorType::WriteTimedout => 504,
+         _ => 502,
+     };
+     let mut response = reply(status, String::new(), None);
+@@ -1034,7 +1033,7 @@
+ pub(super) fn upstream_error(
+     error: &(dyn std::error::Error + 'static),
+     phase: FailurePhase,
+-) -> Box<pingora::Error> {
++) -> Box<crate::error::Error> {
+     let mut source = Some(error);
+     let mut timeout = false;
+     while let Some(error) = source {
+@@ -1044,12 +1043,12 @@
+         source = error.source();
+     }
+     let kind = match (phase, timeout) {
+-        (FailurePhase::Connect, true) => pingora::ErrorType::ConnectTimedout,
+-        (FailurePhase::Connect, false) => pingora::ErrorType::ConnectError,
+-        (FailurePhase::Response, true) => pingora::ErrorType::ReadTimedout,
++        (FailurePhase::Connect, true) => crate::error::ErrorType::ConnectTimedout,
++        (FailurePhase::Connect, false) => crate::error::ErrorType::ConnectError,
++        (FailurePhase::Response, true) => crate::error::ErrorType::ReadTimedout,
+         // Hyper's request future covers both upload and response headers; do not mislabel writes as reads.
+-        (FailurePhase::Request, true) => pingora::ErrorType::Custom("UpstreamTimedout"),
+-        _ => pingora::ErrorType::ReadError,
+-    };
+-    pingora::Error::explain(kind, error.to_string()).into_up()
++        (FailurePhase::Request, true) => crate::error::ErrorType::Custom("UpstreamTimedout"),
++        _ => crate::error::ErrorType::ReadError,
++    };
++    crate::error::Error::explain(kind, error.to_string()).into_up()
+ }
+--- before/src/proxy/hyper/responses.rs
++++ after/src/proxy/hyper/responses.rs
+@@ -5,10 +5,6 @@
+ use hyper::{
+     Response,
+     body::{Body, Frame, SizeHint},
+-};
+-use pingora::{
+-    http::{RequestHeader, ResponseHeader},
+-    protocols::http::compression::{Algorithm, ResponseCompressionCtx},
+ };
+ use std::{
+     pin::Pin,
+@@ -47,7 +43,7 @@
+     proxy: &Proxy,
+     ctx: &mut Context,
+     response: &mut Response<Payload>,
+-) -> pingora::Result<()> {
++) -> crate::error::Result<()> {
+     ctx.status = response.status().as_u16();
+     if let Some(route) = &ctx.route
+         && ctx.execution.is_none()
+@@ -76,7 +72,7 @@
+     }
+     let empty = Response::new(Payload::Full(Full::new(Bytes::new())));
+     let (parts, mut body) = std::mem::replace(response, empty).into_parts();
+-    let mut head = ResponseHeader::from(parts);
++    let mut head = parts;
+     proxy.response_headers(&mut head, ctx)?;
+     let policy = ctx.route.as_ref().map(|r| &r.settings.compression);
+     if let Some(policy) = policy.filter(|p| p.gzip > 0 || p.brotli > 0) {
+@@ -95,25 +91,17 @@
+         if let Some(encoding) =
+             crate::compression::selected_encoding(&method, &headers, &head, policy)
+         {
+-            let mut compression = ResponseCompressionCtx::new(0, false, false);
+-            compression.adjust_algorithm_level(Algorithm::Gzip, policy.gzip);
+-            compression.adjust_algorithm_level(Algorithm::Brotli, policy.brotli);
+-            let mut request = RequestHeader::build(method.as_str(), b"/", None)?;
+-            request.insert_header("accept-encoding", encoding)?;
+-            compression.request_filter(&request);
+-            compression.response_header_filter(&mut head, body.is_end_stream());
+-            if compression.is_enabled() {
+-                let inner = std::mem::replace(&mut body, Payload::Full(Full::new(Bytes::new())));
+-                body = Payload::Stream(Box::pin(Encoded {
+-                    inner,
+-                    compression,
+-                    trailer: None,
+-                    ended: false,
+-                }));
+-            }
+-        }
+-    }
+-    *response = Response::from_parts(head.as_owned_parts(), body);
++            let compression = crate::compression::Encoder::new(encoding, policy, &mut head)?;
++            let inner = std::mem::replace(&mut body, Payload::Full(Full::new(Bytes::new())));
++            body = Payload::Stream(Box::pin(Encoded {
++                inner,
++                compression,
++                trailer: None,
++                ended: false,
++            }));
++        }
++    }
++    *response = Response::from_parts(head, body);
+     Ok(())
+ }
+ 
+@@ -121,7 +109,7 @@
+     ctx: &Context,
+     route: Arc<crate::model::Route>,
+     sendfile: bool,
+-) -> pingora::Result<Response<Payload>> {
++) -> crate::error::Result<Response<Payload>> {
+     if !["GET", "HEAD"].contains(&ctx.request.method.as_str()) {
+         return Ok(reply(405, "method not allowed\n".into(), None));
+     }
+@@ -260,7 +248,7 @@
+ 
+ struct Encoded {
+     inner: Payload,
+-    compression: ResponseCompressionCtx,
++    compression: crate::compression::Encoder,
+     trailer: Option<Frame<Bytes>>,
+     ended: bool,
+ }
+@@ -298,12 +286,14 @@
+                 }
+             };
+             let ended = self.ended;
+-            let encoded = self.compression.response_body_filter(data.as_ref(), ended);
+-            if !self.compression.is_enabled() {
+-                self.ended = true;
+-                return Poll::Ready(Some(Err("response compression failed".into())));
+-            }
+-            if let Some(encoded) = encoded.filter(|b| !b.is_empty()) {
++            let encoded = match self.compression.encode(data.as_ref(), ended) {
++                Ok(encoded) => encoded,
++                Err(error) => {
++                    self.ended = true;
++                    return Poll::Ready(Some(Err(error.into())));
++                }
++            };
++            if !encoded.is_empty() {
+                 return Poll::Ready(Some(Ok(Frame::data(encoded))));
+             }
+             if self.ended {
+--- before/src/proxy/hyper/retry.rs
++++ after/src/proxy/hyper/retry.rs
+@@ -22,7 +22,7 @@
+     listener: &Listener,
+     guard: &mut RequestGuard,
+     informational: Arc<AtomicBool>,
+-) -> pingora::Result<Response<Incoming>> {
++) -> crate::error::Result<Response<Incoming>> {
+     let route = guard.ctx.route.as_ref().unwrap().clone();
+     let policy = &route.settings.proxy_request;
+     let deadline = guard.response_deadline();
+@@ -101,8 +101,8 @@
+                 );
+                 let timeout = matches!(
+                     mapped.etype(),
+-                    pingora::ErrorType::ConnectTimedout
+-                        | pingora::ErrorType::Custom("UpstreamTimedout")
++                    crate::error::ErrorType::ConnectTimedout
++                        | crate::error::ErrorType::Custom("UpstreamTimedout")
+                 );
+                 let mut source: Option<&(dyn std::error::Error + 'static)> = Some(failure);
+                 let mut invalid = false;
+--- before/src/proxy/hyper/tunnel.rs
++++ after/src/proxy/hyper/tunnel.rs
+@@ -39,7 +39,7 @@
+     pub write: std::time::Duration,
+ }
+ 
+-pub(super) fn downstream<B>(request: &mut http::Request<B>) -> pingora::Result<Downstream> {
++pub(super) fn downstream<B>(request: &mut http::Request<B>) -> crate::error::Result<Downstream> {
+     #[cfg(feature = "http3")]
+     if request.version() == http::Version::HTTP_3 {
+         return request
+@@ -129,14 +129,14 @@
+     };
+     if let Err(error) = &result {
+         guard.error = Some(
+-            pingora::Error::explain(
++            crate::error::Error::explain(
+                 if error
+                     .downcast_ref::<std::io::Error>()
+                     .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+                 {
+-                    pingora::ErrorType::ReadTimedout
++                    crate::error::ErrorType::ReadTimedout
+                 } else {
+-                    pingora::ErrorType::ConnectionClosed
++                    crate::error::ErrorType::ConnectionClosed
+                 },
+                 error.to_string(),
+             )
+--- before/src/proxy/hyper/upload.rs
++++ after/src/proxy/hyper/upload.rs
+@@ -37,7 +37,7 @@
+         buffered: bool,
+         policy: &crate::upstream::RequestPolicy,
+         counts: Arc<Counters>,
+-    ) -> pingora::Result<Self> {
++    ) -> crate::error::Result<Self> {
+         if body.is_end_stream() {
+             return Ok(Self::Empty);
+         }
+@@ -199,7 +199,7 @@
+         RequestBody::replayed(payload, counts)
+     }
+ }
+-fn spool_error(error: std::io::Error) -> Box<pingora::Error> {
++fn spool_error(error: std::io::Error) -> Box<crate::error::Error> {
+     crate::proxy::error(500, format!("request spool: {error}"))
+ }
+ struct Stream {
+@@ -328,7 +328,10 @@
+             .await
+             .err()
+             .unwrap();
+-        assert!(matches!(error.etype(), pingora::ErrorType::HTTPStatus(413)));
++        assert!(matches!(
++            error.etype(),
++            crate::error::ErrorType::HTTPStatus(413)
++        ));
+         let counts = Arc::new(Counters::default());
+         let body = RequestBody::new(
+             Payload::Stream(Box::pin(StreamBody::new(futures::stream::pending::<
+@@ -346,6 +349,9 @@
+         .unwrap()
+         .err()
+         .unwrap();
+-        assert!(matches!(error.etype(), pingora::ErrorType::HTTPStatus(408)));
+-    }
+-}
++        assert!(matches!(
++            error.etype(),
++            crate::error::ErrorType::HTTPStatus(408)
++        ));
++    }
++}
+--- before/src/proxy/hyper/websocket.rs
++++ after/src/proxy/hyper/websocket.rs
+@@ -13,7 +13,7 @@
+         request: &mut Request<RequestBody>,
+         extended: bool,
+         protocol: &Protocol,
+-    ) -> pingora::Result<Self> {
++    ) -> crate::error::Result<Self> {
+         let mut websocket_key = None;
+         if *protocol == Protocol::Http2 {
+             *request.method_mut() = http::Method::CONNECT;
+@@ -47,7 +47,7 @@
+             key: websocket_key,
+         })
+     }
+-    pub fn accept(&self, response: &mut Response<Incoming>) -> pingora::Result<bool> {
++    pub fn accept(&self, response: &mut Response<Incoming>) -> crate::error::Result<bool> {
+         let upstream_websocket = if self.upstream_h2 {
+             response.status() == http::StatusCode::OK
+         } else {
+@@ -100,7 +100,7 @@
+     }
+ }
+ 
+-fn websocket_accept(key: &http::HeaderValue) -> pingora::Result<http::HeaderValue> {
++fn websocket_accept(key: &http::HeaderValue) -> crate::error::Result<http::HeaderValue> {
+     let mut value = key.as_bytes().to_vec();
+     value.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+     http::HeaderValue::from_str(&openssl::base64::encode_block(&openssl::sha::sha1(&value)))
+--- before/src/proxy/mirror.rs
++++ after/src/proxy/mirror.rs
+@@ -1,5 +1,5 @@
+ use super::*;
+-use bytes::BytesMut;
++use bytes::{Bytes, BytesMut};
+ 
+ pub(super) struct MirrorRequest {
+     route: Arc<Route>,
+@@ -16,14 +16,6 @@
+     _tenant: Option<crate::tenancy::Permit>,
+ }
+ impl Proxy {
+-    pub(super) fn prepare_mirror(
+-        &self,
+-        session: &mut Session,
+-        header: &RequestHeader,
+-        ctx: &mut Context,
+-    ) {
+-        self.prepare_mirror_headers(header, ctx, session.was_upgraded(), session.is_body_empty());
+-    }
+     pub(super) fn prepare_mirror_headers(
+         &self,
+         header: &RequestHeader,
+@@ -128,9 +120,6 @@
+         if empty {
+             self.send_mirror(ctx);
+         }
+-    }
+-    pub(super) fn mirror_body(&self, body: &Option<Bytes>, end: bool, ctx: &mut Context) {
+-        feed(&mut ctx.mirror, body.as_ref(), end);
+     }
+     fn send_mirror(&self, ctx: &mut Context) {
+         if let Some(mirror) = ctx.mirror.take() {
+--- before/src/proxy/mod.rs
++++ after/src/proxy/mod.rs
+@@ -1,6 +1,4 @@
+-mod body;
+ mod completion;
+-#[cfg(feature = "hyper-experimental")]
+ pub(crate) mod hyper;
+ mod mirror;
+ pub(crate) mod planning;
+@@ -8,23 +6,15 @@
+ mod responses;
+ mod static_files;
+ use crate::{
++    error::Result,
++    headers::{HeaderExt, RequestHeader},
++};
++use crate::{
+     model::*,
+     runtime::Shared,
+     script::{self, RequestData},
+ };
+-use async_trait::async_trait;
+-use bytes::Bytes;
+-use pingora::{
+-    http::{RequestHeader, ResponseHeader},
+-    prelude::*,
+-};
+-use std::{
+-    collections::BTreeMap,
+-    hash::{Hash, Hasher},
+-    net::SocketAddr,
+-    sync::Arc,
+-    time::{Instant, SystemTime},
+-};
++use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Instant};
+ 
+ pub struct Proxy {
+     pub shared: Arc<Shared>,
+@@ -33,8 +23,6 @@
+ }
+ pub struct Context {
+     snapshot: Option<Arc<RuntimeSnapshot>>,
+-    prepared: bool,
+-    prepared_route: Option<Arc<Route>>,
+     route: Option<Arc<Route>>,
+     request: RequestData,
+     server_name: String,
+@@ -43,7 +31,6 @@
+     uri: Option<String>,
+     edits: script::Edits,
+     execution: Option<script::Execution>,
+-    body_bytes: u64,
+     started: Instant,
+     status: u16,
+     request_permit: Option<crate::runtime::RequestPermit>,
+@@ -65,15 +52,14 @@
+     trace: Option<Box<crate::otlp::trace::Trace>>,
+     affinity_cookie: Option<String>,
+     cache_status: Option<&'static str>,
+-    cache_error: Option<Box<pingora::Error>>,
++    cache_error: Option<Box<crate::error::Error>>,
+     cache_origin_failed: bool,
+-    #[cfg(feature = "hyper-experimental")]
+     cache_reader: Option<crate::cache::ReaderLease>,
+     rollout_stage: usize,
+     mirror: Option<Box<mirror::MirrorRequest>>,
+ }
+-fn error(status: u16, message: impl Into<String>) -> Box<pingora::Error> {
+-    pingora::Error::explain(pingora::ErrorType::HTTPStatus(status), message.into())
++fn error(status: u16, message: impl Into<String>) -> Box<crate::error::Error> {
++    crate::error::Error::explain(crate::error::ErrorType::HTTPStatus(status), message.into())
+ }
+ 
+ pub fn normalized_path(path: &str) -> anyhow::Result<String> {
+@@ -139,63 +125,10 @@
+     Ok(normalized)
+ }
+ 
+-#[async_trait]
+-impl ProxyHttp for Proxy {
+-    type CTX = Context;
+-    fn downstream_header_timeout(&self) -> Option<std::time::Duration> {
+-        Some(self.shared.snapshot.load().header_timeout(self.listener))
+-    }
+-    fn request_deadline(&self, session: &Session, ctx: &mut Context) -> Option<Instant> {
+-        let snapshot = self.shared.snapshot.load_full();
+-        ctx.snapshot = Some(snapshot.clone());
+-        snapshot.gateway.as_ref()?;
+-        let header = session.req_header();
+-        let request = RequestData {
+-            method: header.method.to_string(),
+-            path: normalized_path(header.uri.path()).ok()?,
+-            query: header.uri.query().unwrap_or_default().into(),
+-            host: request_host(header).ok()?,
+-            headers: header
+-                .headers
+-                .keys()
+-                .filter_map(|name| {
+-                    header.headers.get(name).map(|value| {
+-                        (
+-                            name.as_str().into(),
+-                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+-                        )
+-                    })
+-                })
+-                .collect(),
+-            ..Default::default()
+-        };
+-        let route = snapshot.route_request(self.listener, &request);
+-        let timeout = route
+-            .as_ref()
+-            .and_then(|route| route.settings.gateway.as_ref()?.timeouts.request);
+-        ctx.request = request;
+-        ctx.prepared = true;
+-        ctx.prepared_route = route;
+-        ctx.started.checked_add(timeout?)
+-    }
+-    fn backend_request_timeout(
+-        &self,
+-        _session: &Session,
+-        ctx: &Context,
+-    ) -> Option<std::time::Duration> {
+-        ctx.route
+-            .as_ref()?
+-            .settings
+-            .gateway
+-            .as_ref()?
+-            .timeouts
+-            .backend_request
+-    }
++impl Proxy {
+     fn new_ctx(&self) -> Context {
+         Context {
+             snapshot: None,
+-            prepared: false,
+-            prepared_route: None,
+             route: None,
+             request: RequestData::default(),
+             server_name: String::new(),
+@@ -204,7 +137,6 @@
+             uri: None,
+             edits: script::Edits::default(),
+             execution: None,
+-            body_bytes: 0,
+             started: Instant::now(),
+             status: 0,
+             request_permit: None,
+@@ -228,414 +160,10 @@
+             cache_status: None,
+             cache_error: None,
+             cache_origin_failed: false,
+-            #[cfg(feature = "hyper-experimental")]
+             cache_reader: None,
+             rollout_stage: 0,
+             mirror: None,
+         }
+-    }
+-    async fn request_filter(&self, session: &mut Session, ctx: &mut Context) -> Result<bool> {
+-        ctx.trace = crate::otlp::trace::Trace::new(
+-            &session.req_header().headers,
+-            self.shared.telemetry.trace_ratio,
+-        )
+-        .map(Box::new);
+-        if ctx.snapshot.is_none() {
+-            ctx.snapshot = Some(self.shared.snapshot.load_full());
+-        }
+-        ctx.original_uri = session
+-            .req_header()
+-            .uri
+-            .path_and_query()
+-            .map_or("/", |p| p.as_str())
+-            .to_string();
+-        if !ctx.prepared {
+-            ctx.request.method = session.req_header().method.to_string();
+-        }
+-        ctx.request.remote_addr = session
+-            .client_addr()
+-            .and_then(|a| a.as_inet())
+-            .map(|a| a.ip().to_string())
+-            .unwrap_or_default();
+-        ctx.request_permit = Some(self.shared.requests.clone().try_acquire_owned().map_err(
+-            |_| {
+-                self.shared
+-                    .telemetry
+-                    .rejected
+-                    .with_label_values(&["inflight"])
+-                    .inc();
+-                error(503, "in-flight request budget exhausted")
+-            },
+-        )?);
+-        let snapshot = ctx.snapshot.as_ref().unwrap().clone();
+-        let request = session.req_header();
+-        validate_connection_header(&request.headers)?;
+-        if !ctx.prepared {
+-            ctx.request.path =
+-                normalized_path(request.uri.path()).map_err(|e| error(400, e.to_string()))?;
+-            ctx.request.host = request_host(request)?;
+-            ctx.request.query = request.uri.query().unwrap_or("").to_string();
+-            ctx.request.headers = script::RequestHeaders::from_http(&request.headers);
+-        }
+-        if ctx.request.host.is_empty() {
+-            ctx.server_name = snapshot
+-                .hostless_server_name(self.listener)
+-                .unwrap_or_default()
+-                .to_owned();
+-        }
+-        let route = if ctx.prepared {
+-            ctx.prepared_route.take()
+-        } else {
+-            snapshot.route_request(self.listener, &ctx.request)
+-        };
+-        let Some(mut route) = route else {
+-            return self
+-                .reply(session, ctx, 404, "not found\n".into(), None)
+-                .await;
+-        };
+-        let mut redirect = false;
+-        if !ctx.request.path.ends_with('/') && !matches!(route.matcher, PathMatch::Exact(_)) {
+-            let slash_path = format!("{}/", ctx.request.path);
+-            if let Some(with_slash) = snapshot.route(self.listener, &ctx.request.host, &slash_path)
+-                && matches!(&with_slash.matcher, PathMatch::NginxPrefix(p) if p == &slash_path)
+-                && matches!(with_slash.action, Action::Proxy { .. })
+-            {
+-                route = with_slash;
+-                redirect = true;
+-            }
+-        }
+-        ctx.route = Some(route.clone());
+-        ctx.original_peer = ctx.request.remote_addr.clone();
+-        if let Ok(peer) = ctx.original_peer.parse() {
+-            let policy = &route.settings.identity;
+-            let proxy = session
+-                .digest()
+-                .and_then(|d| d.socket_digest.as_ref())
+-                .and_then(|d| d.proxy_protocol_addr.get())
+-                .and_then(|a| *a)
+-                .map(|a| a.ip());
+-            let client = policy.resolve(peer, &session.req_header().headers, proxy);
+-            ctx.request.remote_addr = client.to_string();
+-            ctx.scheme = policy
+-                .scheme(peer, &session.req_header().headers, self.tls)
+-                .into();
+-            if !policy.allows(client) {
+-                return Err(error(403, "client address denied"));
+-            }
+-        }
+-        if ctx.scheme != "https"
+-            && let Some(port) = route.settings.https_redirect_port
+-        {
+-            let location = https_redirect(&ctx.request.host, &ctx.original_uri, port);
+-            return self
+-                .reply(session, ctx, 308, String::new(), Some(location))
+-                .await;
+-        }
+-        let client_certificate = session
+-            .digest()
+-            .and_then(|d| d.ssl_digest.as_ref())
+-            .and_then(|d| d.extension.get::<crate::security::mtls::Peer>());
+-        self.authorize(&session.req_header().headers, client_certificate, ctx)
+-            .await?;
+-        let keepalive = route.settings.keepalive;
+-        let keepalive_seconds = keepalive
+-            .as_secs()
+-            .saturating_add(u64::from(keepalive.subsec_nanos() > 0));
+-        // Preserve parser decisions such as disabling reuse for ambiguous body framing.
+-        if session.get_keepalive().is_some() {
+-            session.set_keepalive(
+-                (!keepalive.is_zero() && self.shared.telemetry.draining.get() == 0)
+-                    .then_some(keepalive_seconds),
+-            );
+-        }
+-        session.set_read_timeout(Some(route.settings.client_body_timeout));
+-        session.set_write_timeout(Some(route.settings.send_timeout));
+-        if redirect {
+-            let query = if ctx.request.query.is_empty() {
+-                String::new()
+-            } else {
+-                format!("?{}", ctx.request.query)
+-            };
+-            return self
+-                .reply(
+-                    session,
+-                    ctx,
+-                    301,
+-                    String::new(),
+-                    Some(format!(
+-                        "{}{query}",
+-                        encode_path(&format!("{}/", ctx.request.path))
+-                    )),
+-                )
+-                .await;
+-        }
+-        if route.settings.max_body > 0
+-            && session
+-                .req_header()
+-                .headers
+-                .get("content-length")
+-                .and_then(|v| v.to_str().ok())
+-                .and_then(|v| v.parse::<u64>().ok())
+-                .is_some_and(|n| n > route.settings.max_body)
+-        {
+-            return Err(error(413, "request body too large"));
+-        }
+-        ctx.rollout_stage = route.rollout.as_ref().map_or(0, |r| r.stage());
+-        if route.script.is_some() {
+-            self.acquire_plugin(ctx)?;
+-            let started = Instant::now();
+-            let inspected =
+-                body::inspect(session, route.settings.body_policy, route.settings.max_body).await;
+-            self.observe_inspection(ctx, started, &inspected);
+-            let inspected = inspected?;
+-            if let Some((status, body)) = self.request_plugin(ctx, inspected)? {
+-                return self.reply(session, ctx, status, body, None).await;
+-            }
+-        }
+-
+-        match self.dispatch(ctx)? {
+-            policy::Dispatch::Proxy => Ok(false),
+-            policy::Dispatch::Reply(status, body, location) => {
+-                self.reply(session, ctx, status, body, location).await
+-            }
+-            policy::Dispatch::Static(route) => self.serve_file(session, ctx, &route).await,
+-        }
+-    }
+-    async fn upstream_peer(
+-        &self,
+-        _session: &mut Session,
+-        ctx: &mut Context,
+-    ) -> Result<Box<HttpPeer>> {
+-        let backend = self.select_endpoint(ctx)?;
+-        let settings = &ctx.route.as_ref().unwrap().settings;
+-        let transport = if settings.gateway.is_some() {
+-            &backend.profile
+-        } else {
+-            &settings.upstream
+-        };
+-        let mut peer = HttpPeer::new(
+-            ctx.upstream_address.unwrap(),
+-            backend.tls,
+-            transport
+-                .server_name
+-                .clone()
+-                .unwrap_or_else(|| backend.hostname.clone()),
+-        );
+-        let (max, min) = transport.protocol.versions();
+-        peer.options.set_http_version(max, min);
+-        peer.options.ca = transport.ca.clone();
+-        peer.client_cert_key = transport.identity.clone();
+-        // Pingora's reuse key omits the custom CA and ALPN policy. Keep pools
+-        // separate so a CA withdrawal cannot reuse a previously trusted socket.
+-        // Connection tasks stay on one worker. Reuse on that worker keeps the
+-        // socket reactor and idle monitor local while retaining TLS isolation.
+-        let mut pool_key = std::collections::hash_map::DefaultHasher::new();
+-        transport.pool_key().hash(&mut pool_key);
+-        std::thread::current().id().hash(&mut pool_key);
+-        peer.group_key = pool_key.finish();
+-        peer.options.connection_timeout = Some(settings.connect_timeout);
+-        peer.options.read_timeout = Some(settings.read_timeout);
+-        peer.options.write_timeout = Some(settings.write_timeout);
+-        peer.options.idle_timeout = Some(settings.keepalive);
+-        peer.options.verify_cert = true;
+-        peer.options.verify_hostname = true;
+-        Ok(Box::new(peer))
+-    }
+-    async fn connected_to_upstream(
+-        &self,
+-        _session: &mut Session,
+-        reused: bool,
+-        _peer: &HttpPeer,
+-        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+-        #[cfg(windows)] _socket: std::os::windows::io::RawSocket,
+-        _digest: Option<&pingora::protocols::Digest>,
+-        ctx: &mut Context,
+-    ) -> Result<()> {
+-        if let (Some(started), Some(backend)) = (ctx.upstream_started, &ctx.upstream_label) {
+-            self.shared
+-                .telemetry
+-                .traffic
+-                .upstream_connect
+-                .with_label_values(&[backend.as_str(), if reused { "true" } else { "false" }])
+-                .observe(started.elapsed().as_secs_f64());
+-        }
+-        Ok(())
+-    }
+-    async fn upstream_response_filter(
+-        &self,
+-        _session: &mut Session,
+-        response: &mut ResponseHeader,
+-        ctx: &mut Context,
+-    ) -> Result<()> {
+-        if response.status.is_informational()
+-            && response.status != http::StatusCode::SWITCHING_PROTOCOLS
+-        {
+-            return Ok(());
+-        }
+-        if let Some(span) = ctx.trace.as_mut().and_then(|t| t.upstream.as_mut()) {
+-            span.status = Some(response.status.as_u16());
+-        }
+-        if let (Some(started), Some(backend)) = (ctx.upstream_started, &ctx.upstream_label) {
+-            self.shared
+-                .telemetry
+-                .traffic
+-                .upstream_headers
+-                .with_label_values(&[backend])
+-                .observe(started.elapsed().as_secs_f64());
+-        }
+-        Ok(())
+-    }
+-    async fn upstream_request_filter(
+-        &self,
+-        session: &mut Session,
+-        request: &mut RequestHeader,
+-        ctx: &mut Context,
+-    ) -> Result<()> {
+-        self.upstream_headers(request, ctx)?;
+-        self.prepare_mirror(session, request, ctx);
+-        Ok(())
+-    }
+-    async fn request_body_filter(
+-        &self,
+-        session: &mut Session,
+-        body: &mut Option<Bytes>,
+-        end: bool,
+-        ctx: &mut Context,
+-    ) -> Result<()> {
+-        // Pingora also delivers upgraded protocol frames through this hook.
+-        if session.was_upgraded() {
+-            return Ok(());
+-        }
+-        ctx.body_bytes = ctx
+-            .body_bytes
+-            .saturating_add(body.as_ref().map_or(0, |b| b.len() as u64));
+-        if ctx
+-            .route
+-            .as_ref()
+-            .is_some_and(|r| r.settings.max_body > 0 && ctx.body_bytes > r.settings.max_body)
+-        {
+-            return Err(error(413, "request body too large"));
+-        }
+-        self.mirror_body(body, end, ctx);
+-        Ok(())
+-    }
+-    async fn response_filter(
+-        &self,
+-        session: &mut Session,
+-        response: &mut ResponseHeader,
+-        ctx: &mut Context,
+-    ) -> Result<()> {
+-        if let Some(value) = response.headers.get("grpc-status") {
+-            ctx.grpc_status = Some(
+-                value
+-                    .to_str()
+-                    .ok()
+-                    .and_then(|v| v.parse::<u16>().ok())
+-                    .filter(|v| *v <= 16)
+-                    .unwrap_or(2),
+-            );
+-        }
+-        self.response_headers(response, ctx)?;
+-        if self.shared.telemetry.draining.get() != 0
+-            && !session.is_http2()
+-            && response.status.as_u16() != 101
+-        {
+-            session.set_keepalive(None);
+-            response.insert_header("Connection", "close")?;
+-        }
+-        if let Some(route) = &ctx.route {
+-            crate::compression::prepare(session, response, &route.settings.compression);
+-        }
+-        Ok(())
+-    }
+-    async fn response_trailer_filter(
+-        &self,
+-        _session: &mut Session,
+-        trailers: &mut http::HeaderMap,
+-        ctx: &mut Context,
+-    ) -> Result<Option<Bytes>> {
+-        if let Some(value) = trailers.get("grpc-status") {
+-            ctx.grpc_status = Some(
+-                value
+-                    .to_str()
+-                    .ok()
+-                    .and_then(|v| v.parse::<u16>().ok())
+-                    .filter(|v| *v <= 16)
+-                    .unwrap_or(2),
+-            );
+-        }
+-        Ok(None)
+-    }
+-    async fn fail_to_proxy(
+-        &self,
+-        session: &mut Session,
+-        e: &pingora::Error,
+-        ctx: &mut Context,
+-    ) -> pingora::proxy::FailToProxy {
+-        use pingora::{ErrorSource, ErrorType};
+-        let mut code = match e.etype() {
+-            ErrorType::HTTPStatus(code) => *code,
+-            _ => match e.esource() {
+-                ErrorSource::Upstream => match e.etype() {
+-                    ErrorType::ConnectTimedout
+-                    | ErrorType::TLSHandshakeTimedout
+-                    | ErrorType::ReadTimedout
+-                    | ErrorType::WriteTimedout => 504,
+-                    _ => 502,
+-                },
+-                ErrorSource::Downstream => match e.etype() {
+-                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
+-                    _ => 400,
+-                },
+-                _ => 500,
+-            },
+-        };
+-        session.set_keepalive(None);
+-        if code > 0 && session.response_written().is_none() {
+-            let mut response = ResponseHeader::build(code, None).unwrap();
+-            response.insert_header("Content-Length", "0").unwrap();
+-            if code == 429 || code == 503 {
+-                response.insert_header("Retry-After", "1").unwrap();
+-            }
+-            if code == 401 {
+-                response
+-                    .insert_header("WWW-Authenticate", "Bearer")
+-                    .unwrap();
+-            }
+-            if self.response_headers(&mut response, ctx).is_err() {
+-                code = 500;
+-                // Failed hooks must not be retried or leak their staged changes.
+-                response = ResponseHeader::build(code, None).unwrap();
+-                response.insert_header("Content-Length", "0").unwrap();
+-                let _ = self.response_headers(&mut response, ctx);
+-            }
+-            ctx.status = code;
+-            if let Err(error) = session
+-                .write_response_header(Box::new(response), true)
+-                .await
+-            {
+-                log::debug!("error response write: {error}");
+-            }
+-        }
+-        pingora::proxy::FailToProxy {
+-            error_code: code,
+-            can_reuse_downstream: false,
+-        }
+-    }
+-    async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Context) {
+-        self.complete(
+-            ctx,
+-            completion::Completion {
+-                version: session.req_header().version,
+-                status: session
+-                    .response_written()
+-                    .map(|r| r.status.as_u16())
+-                    .unwrap_or(if ctx.status != 0 { ctx.status } else { 502 }),
+-                request_bytes: session.body_bytes_read(),
+-                response_bytes: session.body_bytes_sent(),
+-                error: e,
+-            },
+-        );
+     }
+ }
+ 
+@@ -657,11 +185,6 @@
+         ));
+     }
+     Ok(())
+-}
+-
+-fn request_host(request: &RequestHeader) -> Result<String> {
+-    request_host_parts(&request.headers, &request.uri, request.version)
+-        .map(std::borrow::Cow::into_owned)
+ }
+ 
+ fn request_host_parts<'a>(
+--- before/src/proxy/policy.rs
++++ after/src/proxy/policy.rs
+@@ -1,4 +1,5 @@
+ use super::*;
++use crate::headers::HeaderExt;
+ 
+ pub(super) enum Dispatch {
+     Proxy,
+@@ -224,8 +225,8 @@
+                         "truncated"
+                     }
+                 }
+-                Err(e) if e.etype() == &pingora::ErrorType::HTTPStatus(408) => "timeout",
+-                Err(e) if e.etype() == &pingora::ErrorType::HTTPStatus(413) => "too_large",
++                Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(408) => "timeout",
++                Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(413) => "too_large",
+                 _ => "error",
+             };
+             self.shared
+@@ -394,7 +395,7 @@
+             let target: http::Uri = target
+                 .parse()
+                 .map_err(|_| error(500, "invalid rewritten URI"))?;
+-            request.set_uri(target);
++            request.uri = target;
+         }
+         strip_hop_headers(request);
+         if ctx.request.headers.get("te").is_some_and(|v| {
+--- before/src/proxy/responses.rs
++++ after/src/proxy/responses.rs
+@@ -1,11 +1,8 @@
+-use super::{
+-    Context, Proxy, encode_path, error, expand, header_map, normalize_decoded_path, static_files,
++use super::{Context, Proxy, error, expand, header_map};
++use crate::{
++    error::Result,
++    headers::{HeaderExt, ResponseHeader},
+ };
+-use crate::model::Route;
+-use bytes::Bytes;
+-use pingora::{http::ResponseHeader, prelude::*};
+-use std::sync::Arc;
+-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+ 
+ impl Proxy {
+     pub(super) fn response_headers(
+@@ -59,191 +56,4 @@
+         }
+         Ok(())
+     }
+-    pub(super) async fn reply(
+-        &self,
+-        session: &mut Session,
+-        ctx: &mut Context,
+-        status: u16,
+-        body: String,
+-        location: Option<String>,
+-    ) -> Result<bool> {
+-        let body = if [204, 304].contains(&status) {
+-            String::new()
+-        } else {
+-            body
+-        };
+-        let mut response = ResponseHeader::build(status, None)?;
+-        response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+-        if status != 204 && status != 304 {
+-            response.insert_header("Content-Length", body.len().to_string())?;
+-        }
+-        if let Some(location) = location {
+-            response.insert_header("Location", location)?;
+-        }
+-        self.response_headers(&mut response, ctx)?;
+-        if let Some(route) = &ctx.route {
+-            crate::compression::prepare(session, &response, &route.settings.compression);
+-        }
+-        let head = ctx.request.method == "HEAD";
+-        let empty = body.is_empty() || head;
+-        session
+-            .write_response_header(Box::new(response), empty)
+-            .await?;
+-        if !empty {
+-            session
+-                .write_response_body(Some(Bytes::from(body)), true)
+-                .await?;
+-        }
+-        Ok(true)
+-    }
+-    pub(super) async fn serve_file(
+-        &self,
+-        session: &mut Session,
+-        ctx: &mut Context,
+-        route: &Arc<Route>,
+-    ) -> Result<bool> {
+-        if !["GET", "HEAD"].contains(&ctx.request.method.as_str()) {
+-            return self
+-                .reply(session, ctx, 405, "method not allowed\n".into(), None)
+-                .await;
+-        }
+-        let path = match &ctx.edits.path {
+-            Some(path) => normalize_decoded_path(path).map_err(|e| error(400, e.to_string()))?,
+-            None => ctx.request.path.clone(),
+-        };
+-        let opened_route = route.clone();
+-        let open_path = path.clone();
+-        let send_file = cfg!(target_os = "linux")
+-            && !self.tls
+-            && !session.is_http2()
+-            && route.settings.compression.gzip == 0
+-            && route.settings.compression.brotli == 0;
+-        #[cfg(target_os = "linux")]
+-        let cached = send_file
+-            .then(|| static_files::open_cached(&route.settings, &path))
+-            .flatten();
+-        #[cfg(not(target_os = "linux"))]
+-        let cached: Option<static_files::Opened> = None;
+-        let prefetch = !send_file
+-            && ctx.request.method == "GET"
+-            && !["range", "if-none-match", "if-modified-since"]
+-                .iter()
+-                .any(|name| ctx.request.headers.contains_key(name));
+-        let (opened, initial) = if let Some(opened) = cached {
+-            (opened, None)
+-        } else {
+-            tokio::task::spawn_blocking(move || {
+-                let mut opened = static_files::open_route(
+-                    &opened_route.settings,
+-                    &open_path,
+-                    opened_route.matcher.path(),
+-                )?;
+-                // A bounded small-file read shares the open's blocking job. Large
+-                // files and conditional/range requests retain streaming reads.
+-                let initial = if prefetch
+-                    && let static_files::Opened::File(file) = &mut opened
+-                    && file.length <= 65536
+-                {
+-                    let mut buffer = vec![0; file.length as usize];
+-                    std::io::Read::read_exact(&mut file.file, &mut buffer)?;
+-                    Some(Bytes::from(buffer))
+-                } else {
+-                    None
+-                };
+-                Ok::<_, std::io::Error>((opened, initial))
+-            })
+-            .await
+-            .map_err(|e| error(500, e.to_string()))?
+-            .map_err(|e| {
+-                log::error!("static file: {e}");
+-                error(500, "file access failed")
+-            })?
+-        };
+-        let file = match opened {
+-            static_files::Opened::Status(status) => {
+-                return self.reply(session, ctx, status, String::new(), None).await;
+-            }
+-            static_files::Opened::Directory => {
+-                let query = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
+-                let query = if query.is_empty() {
+-                    String::new()
+-                } else {
+-                    format!("?{query}")
+-                };
+-                return self
+-                    .reply(
+-                        session,
+-                        ctx,
+-                        301,
+-                        String::new(),
+-                        Some(format!("{}/{query}", encode_path(&path))),
+-                    )
+-                    .await;
+-            }
+-            static_files::Opened::NotFound => {
+-                return self
+-                    .reply(session, ctx, 404, "not found\n".into(), None)
+-                    .await;
+-            }
+-            static_files::Opened::Forbidden => {
+-                return self
+-                    .reply(session, ctx, 403, "forbidden\n".into(), None)
+-                    .await;
+-            }
+-            static_files::Opened::File(file) => file,
+-        };
+-        let static_files::Selection {
+-            mut response,
+-            start,
+-            length,
+-        } = static_files::select(&file, &ctx.request.headers)?;
+-        let status = response.status.as_u16();
+-        self.response_headers(&mut response, ctx)?;
+-        if let Some(route) = &ctx.route {
+-            crate::compression::prepare(session, &response, &route.settings.compression);
+-        }
+-        let empty = ctx.request.method == "HEAD" || status == 304 || length == 0;
+-        session
+-            .write_response_header(Box::new(response), empty)
+-            .await?;
+-        if !empty {
+-            #[cfg(target_os = "linux")]
+-            if send_file
+-                && let Ok(length) = usize::try_from(length)
+-                && session
+-                    .downstream_session
+-                    .write_file_body(&file.file, start, length)
+-                    .await?
+-            {
+-                return Ok(true);
+-            }
+-            if let Some(initial) = initial {
+-                session.write_response_body(Some(initial), true).await?;
+-                return Ok(true);
+-            }
+-            let mut file = tokio::fs::File::from_std(file.file);
+-            if start != 0 {
+-                file.seek(std::io::SeekFrom::Start(start))
+-                    .await
+-                    .map_err(|e| error(500, e.to_string()))?;
+-            }
+-            let mut remaining = length;
+-            while remaining > 0 {
+-                let mut buffer = vec![0; remaining.min(65536) as usize];
+-                let n = file
+-                    .read(&mut buffer)
+-                    .await
+-                    .map_err(|e| error(500, e.to_string()))?;
+-                if n == 0 {
+-                    return Err(error(500, "file changed during transmission"));
+-                }
+-                remaining -= n as u64;
+-                buffer.truncate(n);
+-                session
+-                    .write_response_body(Some(Bytes::from(buffer)), remaining == 0)
+-                    .await?;
+-            }
+-        }
+-        Ok(true)
+-    }
+ }
+--- before/src/proxy/static_files.rs
++++ after/src/proxy/static_files.rs
+@@ -1,3 +1,4 @@
++use crate::headers::HeaderExt;
+ use crate::model::Settings;
+ use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
+ use std::{
+@@ -63,71 +64,6 @@
+         }
+     }
+     Ok(Opened::NotFound)
+-}
+-
+-// RESOLVE_CACHED refuses path walks that need I/O or revalidation. Unsupported
+-// filesystems, cache misses, directories, aliases and try_files use the existing
+-// blocking path. O_PATH lets us reject devices/FIFOs before opening for reading.
+-#[cfg(target_os = "linux")]
+-pub fn open_cached(settings: &Settings, path: &str) -> Option<Opened> {
+-    use std::ffi::CString;
+-    use std::os::fd::{AsRawFd, FromRawFd};
+-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+-    const RESOLVE_CACHED: u64 = 0x20;
+-    const RESOLVE_BENEATH: u64 = 0x08;
+-    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+-    if settings.alias.is_some() || !settings.try_files.is_empty() {
+-        return None;
+-    }
+-    #[repr(C)]
+-    struct OpenHow {
+-        flags: u64,
+-        mode: u64,
+-        resolve: u64,
+-    }
+-    fn open(dir: i32, path: &Path, flags: i32, resolve: u64) -> Option<File> {
+-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+-        let how = OpenHow {
+-            flags: (flags | libc::O_CLOEXEC) as u64,
+-            mode: 0,
+-            resolve,
+-        };
+-        // The kernel owns path resolution; a successful fd is immediately owned
+-        // by File, including all early-return and cancellation paths.
+-        let fd = unsafe {
+-            libc::syscall(
+-                libc::SYS_openat2,
+-                dir,
+-                path.as_ptr(),
+-                &how,
+-                std::mem::size_of::<OpenHow>(),
+-            )
+-        };
+-        (fd >= 0).then(|| unsafe { File::from_raw_fd(fd as i32) })
+-    }
+-    let root = open(
+-        libc::AT_FDCWD,
+-        &settings.root,
+-        libc::O_RDONLY | libc::O_DIRECTORY,
+-        RESOLVE_CACHED,
+-    )?;
+-    let pinned = open(
+-        root.as_raw_fd(),
+-        Path::new(path.trim_start_matches('/')),
+-        libc::O_PATH,
+-        RESOLVE_CACHED | RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+-    )?;
+-    let metadata = pinned.metadata().ok()?;
+-    if !metadata.is_file() {
+-        return None;
+-    }
+-    // Reopen this exact checked inode, never the user path after the type check.
+-    let file = std::fs::OpenOptions::new()
+-        .read(true)
+-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+-        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+-        .ok()?;
+-    describe(file, metadata, path, settings).ok()
+ }
+ 
+ fn open_at(root_path: &Path, settings: &Settings, path: &str) -> io::Result<Opened> {
+@@ -254,15 +190,14 @@
+ }
+ 
+ pub(super) struct Selection {
+-    pub response: pingora::http::ResponseHeader,
++    pub response: crate::headers::ResponseHeader,
+     pub start: u64,
+     pub length: u64,
+ }
+ pub(super) fn select(
+     file: &StaticFile,
+     headers: &crate::script::RequestHeaders,
+-) -> pingora::Result<Selection> {
+-    use pingora::http::ResponseHeader;
++) -> crate::error::Result<Selection> {
+     let not_modified = if let Some(tag) = headers.get("if-none-match") {
+         tag.split(',')
+             .any(|s| s.trim() == "*" || s.trim().trim_start_matches("W/") == file.etag)
+@@ -316,7 +251,7 @@
+             }
+         }
+     }
+-    let mut response = ResponseHeader::build(status, None)?;
++    let mut response = crate::headers::response(status)?;
+     response.insert_header("Content-Type", file.mime.clone())?;
+     response.insert_header("ETag", file.etag.clone())?;
+     response.insert_header("Last-Modified", httpdate::fmt_http_date(file.modified))?;
+--- before/src/proxy_protocol.rs
++++ after/src/proxy_protocol.rs
+@@ -1,45 +1,9 @@
+-use async_trait::async_trait;
+-use pingora::{
+-    listeners::PreTlsProcess,
+-    protocols::{GetSocketDigest, l4::stream::Stream},
+-};
+ use std::{
+     io,
+     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+-    time::Duration,
+ };
+ use tokio::io::AsyncReadExt;
+ 
+-pub struct ProxyProtocol {
+-    pub trusted: Vec<ipnet::IpNet>,
+-}
+-#[async_trait]
+-impl PreTlsProcess for ProxyProtocol {
+-    async fn process(&self, stream: &mut Stream) -> pingora::Result<()> {
+-        let fail =
+-            |message| pingora::Error::explain(pingora::ErrorType::InvalidHTTPHeader, message);
+-        let digest = stream
+-            .get_socket_digest()
+-            .ok_or_else(|| fail("PROXY protocol requires a TCP socket"))?;
+-        let peer = digest
+-            .peer_addr()
+-            .and_then(|a| a.as_inet())
+-            .ok_or_else(|| fail("missing PROXY socket peer"))?;
+-        if !self
+-            .trusted
+-            .iter()
+-            .any(|network| network.contains(&peer.ip()))
+-        {
+-            return Err(fail("untrusted PROXY protocol sender"));
+-        }
+-        let address = tokio::time::timeout(Duration::from_secs(2), read(stream))
+-            .await
+-            .map_err(|_| fail("PROXY header timeout"))?
+-            .map_err(|_| fail("invalid PROXY protocol header"))?;
+-        let _ = digest.proxy_protocol_addr.set(address);
+-        Ok(())
+-    }
+-}
+ fn invalid() -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, "invalid PROXY protocol header")
+ }
+--- before/src/rollout/metrics.rs
++++ after/src/rollout/metrics.rs
+@@ -344,8 +344,8 @@
+     }).collect::<BTreeMap<_, _>>())
+ }
+ #[async_trait::async_trait]
+-impl pingora::services::background::BackgroundService for Poller {
+-    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
++impl crate::runtime::BackgroundService for Poller {
++    async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
+         use futures::{StreamExt, stream};
+         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+         loop {
+--- before/src/runtime/drain.rs
++++ after/src/runtime/drain.rs
+@@ -1,6 +1,6 @@
++use crate::runtime::{BackgroundService, ShutdownWatch};
+ use crate::telemetry::Telemetry;
+ use async_trait::async_trait;
+-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
+ use std::{path::PathBuf, sync::Arc, time::Duration};
+ 
+ pub(super) struct Drain {
+--- before/src/runtime/engine.rs
++++ after/src/runtime/engine.rs
+@@ -1,47 +1,23 @@
+-use anyhow::{Result, ensure};
++use anyhow::Result;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+ pub enum Engine {
+     Hyper,
+-    Pingora,
+ }
+-
+-pub const DEFAULT_ENGINE: Engine = if cfg!(feature = "hyper-experimental") {
+-    Engine::Hyper
+-} else {
+-    Engine::Pingora
+-};
+-
+ impl Engine {
+     pub fn name(self) -> &'static str {
+-        match self {
+-            Self::Hyper => "hyper",
+-            Self::Pingora => "pingora",
+-        }
++        "hyper"
+     }
+ }
+ 
+ #[derive(Clone, Default, clap::Args)]
+ pub struct EngineOptions {
+-    /// HTTP engine; overrides the legacy experimental flag and its environment variable.
++    /// Compatibility selector; Hyper is the only HTTP engine.
+     #[arg(long, env = "RGNIX_ENGINE")]
+     pub engine: Option<Engine>,
+-    /// Deprecated: use --engine. A false value explicitly selects Pingora.
+-    #[arg(long, env = "RGNIX_EXPERIMENTAL_HYPER", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+-    pub experimental_hyper: Option<bool>,
+ }
+-
+ impl EngineOptions {
+     pub fn resolve(&self) -> Result<Engine> {
+-        let engine = self.engine.unwrap_or(match self.experimental_hyper {
+-            Some(true) => Engine::Hyper,
+-            Some(false) => Engine::Pingora,
+-            None => DEFAULT_ENGINE,
+-        });
+-        ensure!(
+-            engine != Engine::Hyper || cfg!(feature = "hyper-experimental"),
+-            "Hyper is unavailable in this build; rebuild with the hyper-experimental feature or select --engine pingora"
+-        );
+-        Ok(engine)
++        Ok(self.engine.unwrap_or(Engine::Hyper))
+     }
+ }
+--- before/src/runtime/host.rs
++++ after/src/runtime/host.rs
+@@ -1,87 +1,28 @@
+-use super::{Limits, Shared};
+-#[cfg(feature = "hyper-experimental")]
+-use anyhow::Context;
+-use anyhow::Result;
+-use pingora::{
+-    server::{Server, configuration::ServerConf},
+-    services::ServiceWithDependents,
+-};
+-use std::sync::Arc;
+-#[cfg(feature = "hyper-experimental")]
+-use std::time::Duration;
++use super::{Limits, Shared, service::Service};
++use anyhow::{Context, Result};
++use std::{sync::Arc, time::Duration};
+ 
+ pub(super) struct Host {
+-    pub configuration: Arc<ServerConf>,
+-    engine: Engine,
+-}
+-
+-enum Engine {
+-    Pingora(Server),
+-    #[cfg(feature = "hyper-experimental")]
+-    Native {
+-        services: Vec<Box<dyn ServiceWithDependents>>,
+-        shared: Arc<Shared>,
+-        limits: Limits,
+-    },
+-}
+-
++    services: Vec<Service>,
++    shared: Arc<Shared>,
++    limits: Limits,
++}
+ impl Host {
+-    pub fn new(conf: ServerConf, shared: Arc<Shared>, limits: &Limits) -> Self {
+-        #[cfg(feature = "hyper-experimental")]
+-        if shared.experimental_hyper {
+-            return Self {
+-                configuration: Arc::new(conf),
+-                engine: Engine::Native {
+-                    services: Vec::new(),
+-                    shared,
+-                    limits: limits.clone(),
+-                },
+-            };
++    pub fn new(shared: Arc<Shared>, limits: &Limits) -> Self {
++        Self {
++            services: Vec::new(),
++            shared,
++            limits: limits.clone(),
+         }
+-        let mut server = Server::new_with_opt_and_conf(None, conf);
+-        let max = limits.max_inflight;
+-        server.set_graceful_shutdown_check(move || shared.requests.available_permits() == max);
+-        Self {
+-            configuration: server.configuration.clone(),
+-            engine: Engine::Pingora(server),
+-        }
+-    }
+-
+-    pub fn add_service(&mut self, service: impl ServiceWithDependents + 'static) {
+-        match &mut self.engine {
+-            Engine::Pingora(server) => {
+-                server.add_service(service);
+-            }
+-            #[cfg(feature = "hyper-experimental")]
+-            Engine::Native { services, .. } => services.push(Box::new(service)),
+-        }
+-    }
+-
+-    pub fn bootstrap(&mut self) {
+-        match &mut self.engine {
+-            Engine::Pingora(server) => server.bootstrap(),
+-            #[cfg(feature = "hyper-experimental")]
+-            Engine::Native { .. } => {}
+-        }
+-    }
+-
++    }
++    pub fn add_service(&mut self, service: Service) {
++        self.services.push(service);
++    }
+     pub fn run(self) -> Result<()> {
+-        match self.engine {
+-            Engine::Pingora(server) => {
+-                server.run(Default::default());
+-                Ok(())
+-            }
+-            #[cfg(feature = "hyper-experimental")]
+-            Engine::Native {
+-                services,
+-                shared,
+-                limits,
+-            } => run(services, shared, limits),
+-        }
+-    }
+-}
+-
+-#[cfg(feature = "hyper-experimental")]
++        run(self.services, self.shared, self.limits)
++    }
++}
++
+ fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::Range<usize>) {
+     // Blocking threads retire and restart; returning slots prevents their
+     // replacements from consuming another listener's assigned range.
+@@ -99,9 +40,7 @@
+     });
+ }
+ 
+-#[cfg(feature = "hyper-experimental")]
+ fn metric_service_slots(name: &str, threads: usize) -> usize {
+-    // background_service() prefixes the name exposed by ServiceWithDependents.
+     let name = name.strip_prefix("BG ").unwrap_or(name);
+     if name.starts_with("hyper-") {
+         1
+@@ -112,12 +51,7 @@
+     }
+ }
+ 
+-#[cfg(feature = "hyper-experimental")]
+-fn run(
+-    services: Vec<Box<dyn ServiceWithDependents>>,
+-    shared: Arc<Shared>,
+-    limits: Limits,
+-) -> Result<()> {
++fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()> {
+     let runtime = tokio::runtime::Builder::new_current_thread()
+         .enable_all()
+         .build()?;
+@@ -143,13 +77,13 @@
+             )?;
+             let heartbeats: Vec<_> = services
+                 .iter()
+-                .map(|s| shared.telemetry.data_plane.register(s.name().to_owned()))
++                .map(|s| shared.telemetry.data_plane.register(s.name.clone()))
+                 .collect();
+             crate::telemetry::sharded::register_worker(0);
+             let mut next_metric_slot = 0;
+-            for (mut service, heartbeat) in services.into_iter().zip(heartbeats) {
+-                let name = service.name().to_owned();
+-                let threads = service.threads().unwrap_or(limits.threads);
++            for (service, heartbeat) in services.into_iter().zip(heartbeats) {
++                let name = service.name.clone();
++                let threads = service.threads.unwrap_or(limits.threads);
+                 let metric_slots = metric_service_slots(&name, threads);
+                 let metric_slot = if metric_slots > 0 {
+                     next_metric_slot
+@@ -185,18 +119,9 @@
+                                 .enable_all()
+                                 .max_blocking_threads((16 / threads).clamp(1, 2))
+                                 .build()?;
+-                            let (ready, _) = tokio::sync::watch::channel(false);
+                             runtime.block_on(async {
+                                 let heartbeat = tokio::spawn(heartbeat.run());
+-                                service
+-                                    .start_service(
+-                                        #[cfg(unix)]
+-                                        None,
+-                                        watch,
+-                                        1,
+-                                        pingora::services::ServiceReadyNotifier::new(ready),
+-                                    )
+-                                    .await;
++                                service.task.start(watch).await;
+                                 heartbeat.abort();
+                             });
+                             stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
+@@ -274,13 +199,13 @@
+         .context("native Hyper runtime")
+ }
+ 
+-#[cfg(all(test, feature = "hyper-experimental"))]
++#[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+     #[test]
+     fn background_listeners_reserve_distinct_metric_slots() {
+-        use pingora::services::background::{BackgroundService, background_service};
++        use crate::runtime::{BackgroundService, service::background_service};
+         struct Idle;
+         #[async_trait::async_trait]
+         impl BackgroundService for Idle {}
+@@ -296,14 +221,14 @@
+         let ranges: Vec<_> = services
+             .iter()
+             .map(|service| {
+-                let count = metric_service_slots(service.name(), 2);
++                let count = metric_service_slots(&service.name, 2);
+                 let range = next..next + count;
+                 next += count;
+                 range
+             })
+             .collect();
+         assert_eq!(ranges, [0..0, 0..1, 1..2, 2..3, 3..4, 4..9]);
+-        assert_eq!(metric_service_slots("BG http3-127.0.0.1:8443", 1), 3);
++        assert_eq!(metric_service_slots("http3-127.0.0.1:8443", 1), 3);
+     }
+ 
+     #[test]
+--- /dev/null
++++ after/src/runtime/http.rs
+@@ -0,0 +1,130 @@
++use super::{BackgroundService, ShutdownWatch};
++use anyhow::Result;
++use async_trait::async_trait;
++use bytes::Bytes;
++use http_body_util::{BodyExt, Full};
++use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
++use hyper_util::rt::{TokioIo, TokioTimer};
++use std::{
++    convert::Infallible,
++    net::SocketAddr,
++    sync::{Arc, Mutex},
++    time::Duration,
++};
++
++pub(crate) struct Session {
++    head: http::request::Parts,
++    body: Incoming,
++}
++impl Session {
++    pub fn req_header(&self) -> &http::request::Parts {
++        &self.head
++    }
++    pub async fn read_request_body(&mut self) -> Result<Option<Bytes>> {
++        while let Some(frame) = self.body.frame().await {
++            if let Ok(data) = frame?.into_data() {
++                return Ok(Some(data));
++            }
++        }
++        Ok(None)
++    }
++}
++
++#[async_trait]
++pub(crate) trait Handler: Send + Sync {
++    async fn response(&self, session: &mut Session) -> Response<Vec<u8>>;
++}
++
++pub(crate) struct Listener {
++    socket: Mutex<Option<std::net::TcpListener>>,
++    handler: Arc<dyn Handler>,
++    certificate: Option<crate::admission::tls::ReloadingCertificate>,
++}
++impl Listener {
++    pub fn bind(
++        address: SocketAddr,
++        handler: impl Handler + 'static,
++        certificate: Option<crate::admission::tls::ReloadingCertificate>,
++    ) -> Result<Self> {
++        let socket = std::net::TcpListener::bind(address)?;
++        socket.set_nonblocking(true)?;
++        Ok(Self {
++            socket: Mutex::new(Some(socket)),
++            handler: Arc::new(handler),
++            certificate,
++        })
++    }
++}
++
++async fn serve(
++    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
++    handler: Arc<dyn Handler>,
++) -> Result<()> {
++    let service = service_fn(move |request: Request<Incoming>| {
++        let handler = handler.clone();
++        async move {
++            let (head, body) = request.into_parts();
++            let response = handler.response(&mut Session { head, body }).await;
++            Ok::<_, Infallible>(response.map(|body| Full::new(Bytes::from(body))))
++        }
++    });
++    http1::Builder::new()
++        .keep_alive(false)
++        .timer(TokioTimer::new())
++        .header_read_timeout(Duration::from_secs(5))
++        .serve_connection(TokioIo::new(io), service)
++        .await?;
++    Ok(())
++}
++
++#[async_trait]
++impl BackgroundService for Listener {
++    async fn start(&self, mut shutdown: ShutdownWatch) {
++        let socket = self.socket.lock().unwrap().take().unwrap();
++        let socket = tokio::net::TcpListener::from_std(socket).expect("validated control socket");
++        let permits = Arc::new(tokio::sync::Semaphore::new(128));
++        let mut connections = tokio::task::JoinSet::new();
++        loop {
++            tokio::select! {
++                _ = shutdown.changed() => break,
++                _ = connections.join_next(), if !connections.is_empty() => {},
++                accepted = socket.accept() => {
++                    let (stream, _) = match accepted {
++                        Ok(connection) => connection,
++                        Err(error) => {
++                            log::debug!("control accept: {error}");
++                            tokio::time::sleep(Duration::from_millis(50)).await;
++                            continue;
++                        }
++                    };
++                    let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
++                    let handler = self.handler.clone();
++                    let certificate = self.certificate.clone();
++                    connections.spawn(async move {
++                        let _permit = permit;
++                        // Bound TLS, request headers, handler execution and response delivery.
++                        let result = tokio::time::timeout(Duration::from_secs(30), async move {
++                            if let Some(certificate) = certificate {
++                                let mut builder = openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
++                                builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
++                                builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
++                                builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
++                                let mut ssl = openssl::ssl::Ssl::new(builder.build().context())?;
++                                certificate.install(&mut ssl)?;
++                                let mut stream = tokio_openssl::SslStream::new(ssl, stream)?;
++                                tokio::time::timeout(Duration::from_secs(5), std::pin::Pin::new(&mut stream).accept()).await??;
++                                serve(stream, handler).await
++                            } else { serve(stream, handler).await }
++                        }).await;
++                        if let Ok(Err(error)) = result { log::debug!("control HTTP: {error}"); }
++                    });
++                }
++            }
++        }
++        // Control requests are bounded; finish them while business listeners drain.
++        let _ = tokio::time::timeout(Duration::from_secs(5), async {
++            while connections.join_next().await.is_some() {}
++        })
++        .await;
++    }
++}
+--- /dev/null
++++ after/src/runtime/service.rs
+@@ -0,0 +1,23 @@
++use async_trait::async_trait;
++
++pub type ShutdownWatch = tokio::sync::watch::Receiver<bool>;
++
++#[async_trait]
++pub trait BackgroundService: Send + Sync {
++    async fn start(&self, mut shutdown: ShutdownWatch) {
++        let _ = shutdown.changed().await;
++    }
++}
++
++pub(crate) struct Service {
++    pub name: String,
++    pub threads: Option<usize>,
++    pub task: Box<dyn BackgroundService>,
++}
++pub(crate) fn background_service(name: &str, task: impl BackgroundService + 'static) -> Service {
++    Service {
++        name: format!("BG {name}"),
++        threads: None,
++        task: Box::new(task),
++    }
++}
+--- before/src/runtime.rs
++++ after/src/runtime.rs
+@@ -1,23 +1,16 @@
+-use crate::{
+-    config, ingress, model::RuntimeSnapshot, proxy::Proxy, script::Compiler, telemetry::Telemetry,
+-};
++use crate::{config, ingress, model::RuntimeSnapshot, script::Compiler, telemetry::Telemetry};
+ mod drain;
+ mod engine;
+ mod host;
+ use anyhow::{Context, Result, ensure};
+ use arc_swap::ArcSwap;
+ use async_trait::async_trait;
+-pub use engine::{DEFAULT_ENGINE, Engine, EngineOptions};
++pub use engine::{Engine, EngineOptions};
+ use futures::FutureExt;
+-use pingora::{
+-    listeners::{TlsAccept, tls::TlsSettings},
+-    server::{ShutdownWatch, configuration::ServerConf},
+-    services::{
+-        background::{BackgroundService, background_service},
+-        listening::Service,
+-    },
+-    tls::{ext, ssl::SslRef},
+-};
++pub(crate) mod http;
++mod service;
++use service::background_service;
++pub use service::{BackgroundService, ShutdownWatch};
+ use std::{
+     net::SocketAddr,
+     path::PathBuf,
+@@ -28,9 +21,6 @@
+ pub use budget::{RequestBudget, RequestPermit};
+ 
+ pub struct Shared {
+-    #[cfg(feature = "hyper-experimental")]
+-    pub(crate) experimental_hyper: bool,
+-    #[cfg(feature = "hyper-experimental")]
+     pub(crate) hyper_admission: Arc<crate::proxy::hyper::admission::Admission>,
+     pub(crate) fleet: crate::fleet::State,
+     pub audit: Arc<crate::audit::Audit>,
+@@ -60,31 +50,24 @@
+     #[command(flatten)]
+     pub engine: EngineOptions,
+     /// Maximum accepted Hyper connections across listeners, including TLS handshakes and tunnels.
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = 16384)]
+     pub hyper_max_connections: usize,
+     /// Per-source IP connection limit; 0 selects min(process limit / 4, 1024).
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = 0)]
+     pub hyper_max_connections_per_ip: usize,
+     /// Per-listener connection limit; 0 divides the process limit across listeners.
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = 0)]
+     pub hyper_max_connections_per_listener: usize,
+     /// Pending TLS/QUIC handshakes and initial TCP requests; 0 selects an automatic limit.
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = 0)]
+     pub hyper_max_handshakes: usize,
+     /// Pending handshakes/initial requests per source IP; 0 selects an automatic limit.
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = 0)]
+     pub hyper_max_handshakes_per_ip: usize,
+     /// A stale native runtime heartbeat makes healthz and readyz fail.
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = 5)]
+     pub hyper_worker_stall_timeout_seconds: u64,
+     /// Sample native reactor and independent-thread wakeup delay every 1 ms for diagnostics.
+-    #[cfg(feature = "hyper-experimental")]
+     #[arg(long, default_value_t = false)]
+     pub hyper_wakeup_probe: bool,
+     /// Enable HTTP/3 on the UDP port of each TLS listener (requires the http3 feature).
+@@ -136,9 +119,6 @@
+ impl Shared {
+     pub(crate) fn preview(&self) -> Self {
+         Self {
+-            #[cfg(feature = "hyper-experimental")]
+-            experimental_hyper: self.experimental_hyper,
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_admission: self.hyper_admission.clone(),
+             fleet: Default::default(),
+             audit: self.audit.clone(),
+@@ -205,20 +185,7 @@
+         mut snapshot: RuntimeSnapshot,
+         publication: &mut Publication,
+     ) -> Result<()> {
+-        validate_engine(&snapshot, {
+-            #[cfg(feature = "hyper-experimental")]
+-            {
+-                self.experimental_hyper
+-            }
+-            #[cfg(not(feature = "hyper-experimental"))]
+-            {
+-                false
+-            }
+-        })?;
+-        #[cfg(feature = "hyper-experimental")]
+-        if self.experimental_hyper {
+-            crate::proxy::hyper::validate(&snapshot)?;
+-        }
++        crate::proxy::hyper::validate(&snapshot)?;
+         let current = self.snapshot.load_full();
+         ensure!(
+             current.listeners == snapshot.listeners,
+@@ -232,8 +199,7 @@
+                 *backend = previous.clone();
+             }
+         }
+-        #[cfg(feature = "hyper-experimental")]
+-        if self.experimental_hyper {
++        {
+             snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
+                 &snapshot,
+                 current.hyper.as_deref(),
+@@ -281,15 +247,12 @@
+             .with_label_values(&[&snapshot.content_hash])
+             .set(1);
+         let ready = snapshot.ready;
+-        #[cfg(feature = "hyper-experimental")]
+-        let current = if self.experimental_hyper {
++        let current = {
+             // History needs configuration, not idle sockets from eight old pools.
+             // In-flight requests still own the original snapshot and its clients.
+             let mut history = (*current).clone();
+             history.hyper = None;
+             Arc::new(history)
+-        } else {
+-            current
+         };
+         publication.previous.push_back(current);
+         while publication.previous.len() > 8 {
+@@ -310,42 +273,6 @@
+         }
+         self.telemetry.ready.store(ready, Ordering::Release);
+         Ok(())
+-    }
+-}
+-struct Certificates {
+-    shared: Arc<Shared>,
+-    listener: SocketAddr,
+-}
+-#[async_trait]
+-impl TlsAccept for Certificates {
+-    async fn certificate_callback(&self, ssl: &mut SslRef) {
+-        let name = ssl
+-            .servername(openssl::ssl::NameType::HOST_NAME)
+-            .unwrap_or("");
+-        let snapshot = self.shared.snapshot.load();
+-        if let Some(host) = snapshot.tls_host(self.listener, name)
+-            && let Some(cert) = &host.certificate
+-            && cert.valid_time().is_ok()
+-        {
+-            let result = (|| -> Result<()> {
+-                host.client_auth.configure(ssl)?;
+-                ext::ssl_use_certificate(ssl, &cert.leaf)?;
+-                ext::ssl_use_private_key(ssl, &cert.key)?;
+-                for chain in &cert.chain {
+-                    ext::ssl_add_chain_cert(ssl, chain)?;
+-                }
+-                Ok(())
+-            })();
+-            if let Err(e) = result {
+-                log::error!("TLS certificate callback: {e}");
+-            }
+-        }
+-    }
+-    async fn handshake_complete_callback(
+-        &self,
+-        ssl: &SslRef,
+-    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+-        crate::security::mtls::peer(ssl)
+     }
+ }
+ struct Control {
+@@ -421,32 +348,10 @@
+     }
+ }
+ 
+-fn validate_engine(snapshot: &RuntimeSnapshot, hyper: bool) -> Result<()> {
+-    for route in snapshot.hosts.iter().flat_map(|h| &h.routes) {
+-        ensure!(
+-            hyper || (!route.settings.http3 && !route.settings.connect_tunnel),
+-            "http3 and rgnix_connect require --engine hyper"
+-        );
+-        ensure!(
+-            hyper || !route.settings.proxy.configured,
+-            "proxy caching and buffering directives require --engine hyper"
+-        );
+-        ensure!(
+-            hyper || !route.settings.proxy_request.configured,
+-            "proxy request buffering and retry directives require --engine hyper"
+-        );
+-    }
+-    Ok(())
+-}
+-
+-/// Check configuration compatibility with the selected engine without opening listeners.
++/// Validate the Hyper configuration without opening listeners.
+ pub fn check(snapshot: &RuntimeSnapshot, options: &EngineOptions) -> Result<Engine> {
+     let engine = options.resolve()?;
+-    validate_engine(snapshot, engine == Engine::Hyper)?;
+-    #[cfg(feature = "hyper-experimental")]
+-    if engine == Engine::Hyper {
+-        crate::proxy::hyper::validate(snapshot)?;
+-    }
++    crate::proxy::hyper::validate(snapshot)?;
+     Ok(engine)
+ }
+ 
+@@ -461,11 +366,6 @@
+ ) -> Result<()> {
+     let engine = check(&snapshot, &limits.engine)?;
+     log::info!("HTTP engine: {}", engine.name());
+-    #[cfg(feature = "http3")]
+-    ensure!(
+-        !limits.hyper_http3 || engine == Engine::Hyper,
+-        "--hyper-http3 requires --engine hyper"
+-    );
+     ensure!(
+         !limits.report_replicas || !matches!(source, Source::File(_)),
+         "report-replicas requires Ingress or Gateway mode"
+@@ -526,8 +426,7 @@
+         .listeners
+         .iter()
+         .filter(|listener| {
+-            engine == Engine::Hyper
+-                && listener.tls
++            listener.tls
+                 && (limits.hyper_http3
+                     || snapshot
+                         .hosts
+@@ -543,19 +442,12 @@
+         * (1 + (if threads > 1 { threads } else { 0 }) + (16 / threads).clamp(1, 2));
+     #[cfg(not(feature = "http3"))]
+     let http3_shards = 0;
+-    let metric_workers = if engine == Engine::Hyper {
+-        // Business observations come from H1/H2 workers and H3 runtime threads.
+-        snapshot.listeners.len() * threads + http3_shards
+-    } else {
+-        threads
+-    };
++    let metric_workers = snapshot.listeners.len() * threads + http3_shards;
+     let telemetry = Telemetry::with_workers(otlp, metric_workers)?;
+-    #[cfg(feature = "hyper-experimental")]
+     ensure!(
+         (1..=1_000_000).contains(&limits.hyper_max_connections),
+         "hyper-max-connections must be 1..1000000"
+     );
+-    #[cfg(feature = "hyper-experimental")]
+     ensure!(
+         [
+             limits.hyper_max_connections_per_ip,
+@@ -568,8 +460,7 @@
+             && (1..=3600).contains(&limits.hyper_worker_stall_timeout_seconds),
+         "Hyper admission limits must be 0..1000000 and worker stall timeout 1..3600 seconds"
+     );
+-    #[cfg(feature = "hyper-experimental")]
+-    if engine == Engine::Hyper {
++    {
+         snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
+             &snapshot,
+             None,
+@@ -597,11 +488,7 @@
+         .ready
+         .store(matches!(source, Source::File(_)), Ordering::Release);
+     let listeners = snapshot.listeners.clone();
+-    let pending_listeners = Arc::new(std::sync::atomic::AtomicUsize::new(listeners.len()));
+-    telemetry.listeners_ready.store(
+-        engine == Engine::Hyper || listeners.is_empty(),
+-        Ordering::Release,
+-    );
++    telemetry.listeners_ready.store(true, Ordering::Release);
+     let file_mode = matches!(source, Source::File(_));
+     if file_mode {
+         telemetry
+@@ -615,9 +502,6 @@
+         publication.durable = Some(durable);
+     }
+     let shared = Arc::new(Shared {
+-        #[cfg(feature = "hyper-experimental")]
+-        experimental_hyper: engine == Engine::Hyper,
+-        #[cfg(feature = "hyper-experimental")]
+         hyper_admission: crate::proxy::hyper::admission::Admission::new(
+             &limits,
+             listeners.len(),
+@@ -652,22 +536,7 @@
+         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
+     });
+     Telemetry::observe_runtime(&shared, &limits)?;
+-    let conf = ServerConf {
+-        threads,
+-        upstream_keepalive_pool_size: limits.upstream_keepalive_pool_size,
+-        work_stealing: false,
+-        daemon: false,
+-        // Pingora includes the first attempt in this budget.
+-        max_retries: 1,
+-        grace_period_seconds: Some(limits.shutdown_grace_seconds),
+-        graceful_shutdown_timeout_seconds: Some(limits.shutdown_timeout_seconds),
+-        // Each no-steal worker owns a blocking pool. Keep cached-file jobs from
+-        // starving socket polling on a small CPU allocation, and share the
+-        // former per-service ceiling as the worker count grows.
+-        max_blocking_threads: Some((16 / threads).clamp(1, 2)),
+-        ..ServerConf::default()
+-    };
+-    let mut server = host::Host::new(conf, shared.clone(), &limits);
++    let mut server = host::Host::new(shared.clone(), &limits);
+     server.add_service(background_service(
+         "connection-drain",
+         drain::Drain {
+@@ -675,10 +544,8 @@
+             telemetry: telemetry.clone(),
+         },
+     ));
+-    server.bootstrap();
+     for listener in listeners {
+-        #[cfg(feature = "hyper-experimental")]
+-        if engine == Engine::Hyper {
++        {
+             #[cfg(feature = "http3")]
+             if http3_listeners.contains(&listener.address) {
+                 ensure!(
+@@ -702,80 +569,39 @@
+                 service.threads = Some(1);
+                 server.add_service(service);
+             }
+-            continue;
+-        }
+-        let mut service = pingora::proxy::http_proxy_service(
+-            &server.configuration,
+-            Proxy {
++        }
++    }
++    let mut admin_service = background_service(
++        "admin",
++        http::Listener::bind(
++            admin,
++            crate::diagnostics::Admin {
+                 shared: shared.clone(),
+-                listener: listener.address,
+-                tls: listener.tls,
++                audit,
+             },
+-        );
+-        let pending = pending_listeners.clone();
+-        let listener_telemetry = telemetry.clone();
+-        service.set_on_listening(move || {
+-            if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+-                listener_telemetry
+-                    .listeners_ready
+-                    .store(true, Ordering::Release);
+-            }
+-        });
+-        if !listener.tls && listener.http2 {
+-            let mut options = pingora::apps::HttpServerOptions::default();
+-            options.h2c = true;
+-            service.app_logic_mut().unwrap().server_options = Some(options);
+-        }
+-        if listener.tls {
+-            let mut tls = TlsSettings::with_callbacks(Box::new(Certificates {
+-                shared: shared.clone(),
+-                listener: listener.address,
+-            }))?;
+-            tls.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
+-            if listener.http2 {
+-                tls.enable_h2();
+-            }
+-            service.add_tls_with_settings(&listener.address.to_string(), None, tls);
+-        } else {
+-            service.add_tcp(&listener.address.to_string());
+-        }
+-        if listener.proxy_protocol {
+-            service.endpoints().set_pre_tls_callback(Arc::new(
+-                crate::proxy_protocol::ProxyProtocol {
+-                    trusted: listener.proxy_trusted.clone(),
+-                },
+-            ));
+-        }
+-        server.add_service(service);
+-    }
+-    let mut admin_service = Service::new(
+-        "admin".into(),
+-        crate::diagnostics::Admin {
+-            shared: shared.clone(),
+-            audit,
+-        },
+-    );
+-    admin_service.add_tcp(&admin.to_string());
++            None,
++        )?,
++    );
+     admin_service.threads = Some(1);
+     server.add_service(admin_service);
+     if let Some(address) = diagnostics.admission_listen {
+-        let mut admission = Service::new(
+-            "admission".into(),
+-            crate::admission::Admission {
+-                shared: shared.clone(),
+-                controller_user: diagnostics.admission_controller_user.clone(),
+-            },
+-        );
+         let certificate = crate::admission::tls::ReloadingCertificate::new(
+             diagnostics.admission_tls_cert.clone().unwrap(),
+             diagnostics.admission_tls_key.clone().unwrap(),
+             &shared.telemetry.registry,
+         )?;
+-        admission.add_tls_with_settings(
+-            &address.to_string(),
+-            None,
+-            TlsSettings::with_callbacks(Box::new(certificate.clone()))?,
++        let mut admission = background_service(
++            "admission",
++            http::Listener::bind(
++                address,
++                crate::admission::Admission {
++                    shared: shared.clone(),
++                    controller_user: diagnostics.admission_controller_user.clone(),
++                },
++                Some(certificate.clone()),
++            )?,
+         );
++        admission.threads = Some(1);
+         server.add_service(background_service("admission-certificates", certificate));
+         server.add_service(admission);
+     }
+--- before/src/script/headers.rs
++++ after/src/script/headers.rs
+@@ -17,7 +17,6 @@
+         }
+     }
+ 
+-    #[cfg(feature = "hyper-experimental")]
+     pub(crate) fn from_selected(headers: &http::HeaderMap, names: &[http::HeaderName]) -> Self {
+         let mut selected = http::HeaderMap::new();
+         for name in names {
+--- before/src/telemetry/request.rs
++++ after/src/telemetry/request.rs
+@@ -2,7 +2,6 @@
+ use super::sharded::{Counter as IntCounter, Histogram};
+ use std::sync::OnceLock;
+ 
+-#[cfg(feature = "hyper-experimental")]
+ pub(crate) struct BackendMetrics {
+     pub connect: [Histogram; 2],
+     pub headers: Histogram,
+@@ -10,7 +9,6 @@
+     results: [IntCounter; 2],
+ }
+ 
+-#[cfg(feature = "hyper-experimental")]
+ impl BackendMetrics {
+     pub(crate) fn new(telemetry: &Telemetry, backend: &str) -> Option<Self> {
+         // Overflow observations keep the original path so every observation
+--- before/src/telemetry/runtime.rs
++++ after/src/telemetry/runtime.rs
+@@ -156,21 +156,7 @@
+             metrics[name].with_label_values(labels).set(value);
+         };
+         let snapshot = shared.snapshot.load_full();
+-        let hyper = {
+-            #[cfg(feature = "hyper-experimental")]
+-            {
+-                shared.experimental_hyper
+-            }
+-            #[cfg(not(feature = "hyper-experimental"))]
+-            {
+-                false
+-            }
+-        };
+-        set(
+-            "rgnix_engine_info",
+-            &[if hyper { "hyper" } else { "pingora" }],
+-            1.0,
+-        );
++        set("rgnix_engine_info", &["hyper"], 1.0);
+         set(
+             "rgnix_build_info",
+             &[
+--- before/src/telemetry/sharded.rs
++++ after/src/telemetry/sharded.rs
+@@ -20,13 +20,11 @@
+ }
+ 
+ /// Native runtimes register stable, disjoint writer slots before starting tasks.
+-/// Threads outside that host retain the automatic assignment used by Pingora.
+-#[cfg(any(feature = "hyper-experimental", test))]
++/// Threads outside that host retain the automatic assignment.
+ pub(crate) fn register_worker(slot: usize) {
+     SHARD.with(|shard| shard.set(slot));
+ }
+ 
+-#[cfg(feature = "hyper-experimental")]
+ pub(crate) fn unregister_worker() -> usize {
+     SHARD.with(|shard| shard.replace(0))
+ }
+--- before/src/telemetry/traffic.rs
++++ after/src/telemetry/traffic.rs
+@@ -2,17 +2,11 @@
+ use prometheus::{HistogramVec, IntCounter, IntCounterVec, Registry};
+ 
+ pub struct Traffic {
+-    #[cfg(feature = "hyper-experimental")]
+     pub hyper_connections: prometheus::IntGauge,
+-    #[cfg(feature = "hyper-experimental")]
+     pub hyper_pending: prometheus::IntGauge,
+-    #[cfg(feature = "hyper-experimental")]
+     pub hyper_admission_rejected: IntCounterVec,
+-    #[cfg(feature = "hyper-experimental")]
+     pub hyper_accept_errors: IntCounterVec,
+-    #[cfg(feature = "hyper-experimental")]
+     pub hyper_rejected: IntCounter,
+-    #[cfg(feature = "hyper-experimental")]
+     pub hyper_handshake_errors: IntCounter,
+     pub request_bytes: super::sharded::Counter,
+     pub response_bytes: super::sharded::Counter,
+@@ -71,39 +65,33 @@
+         )?;
+         registry.register(Box::new(upstream_duration.clone()))?;
+         Ok(Self {
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_connections: register_int_gauge_with_registry!(
+                 "rgnix_hyper_connections",
+                 "Accepted Hyper connections including handshakes and tunnels",
+                 registry
+             )?,
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_pending: register_int_gauge_with_registry!(
+                 "rgnix_hyper_pending_connections",
+                 "Connections waiting for handshake or initial request headers",
+                 registry
+             )?,
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_admission_rejected: register_int_counter_vec_with_registry!(
+                 "rgnix_hyper_admission_rejections_total",
+                 "Rejected connection admission by bounded policy reason",
+                 &["reason"],
+                 registry
+             )?,
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_accept_errors: register_int_counter_vec_with_registry!(
+                 "rgnix_hyper_accept_errors_total",
+                 "Listener accept failures by recovery class",
+                 &["reason"],
+                 registry
+             )?,
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_rejected: register_int_counter_with_registry!(
+                 "rgnix_hyper_connection_rejections_total",
+                 "Hyper connections rejected by the process connection budget",
+                 registry
+             )?,
+-            #[cfg(feature = "hyper-experimental")]
+             hyper_handshake_errors: register_int_counter_with_registry!(
+                 "rgnix_hyper_tls_handshake_errors_total",
+                 "Failed downstream TLS handshakes",
+@@ -135,8 +123,8 @@
+         })
+     }
+ 
+-    pub fn failure(&self, error: &pingora::Error) {
+-        use pingora::ErrorSource;
++    pub fn failure(&self, error: &crate::error::Error) {
++        use crate::error::ErrorSource;
+         let source = match error.esource() {
+             ErrorSource::Upstream => "upstream",
+             ErrorSource::Downstream => "downstream",
+@@ -148,8 +136,8 @@
+     }
+ }
+ 
+-pub(crate) fn error_reason(error: &pingora::Error) -> &'static str {
+-    use pingora::ErrorType;
++pub(crate) fn error_reason(error: &crate::error::Error) -> &'static str {
++    use crate::error::ErrorType;
+     match error.etype() {
+         ErrorType::ConnectTimedout => "connect_timeout",
+         ErrorType::TLSHandshakeTimedout => "tls_timeout",
+--- before/src/telemetry.rs
++++ after/src/telemetry.rs
+@@ -1,10 +1,8 @@
+ mod controller;
+-#[cfg(feature = "hyper-experimental")]
+ mod data_plane;
+ mod request;
+ mod runtime;
+ pub mod sharded;
+-#[cfg(feature = "hyper-experimental")]
+ pub(crate) use request::BackendMetrics;
+ pub(crate) use request::RouteMetrics;
+ pub(crate) mod traffic;
+@@ -22,7 +20,6 @@
+ };
+ 
+ pub struct Telemetry {
+-    #[cfg(feature = "hyper-experimental")]
+     pub(crate) data_plane: Arc<data_plane::DataPlane>,
+     pub traffic: traffic::Traffic,
+     pub controller: controller::Controller,
+@@ -80,7 +77,6 @@
+     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
+         let workers = workers.max(1);
+         let registry = Registry::new();
+-        #[cfg(feature = "hyper-experimental")]
+         let data_plane = data_plane::DataPlane::new(&registry)?;
+         let draining = prometheus::register_int_gauge_with_registry!(
+             "rgnix_draining",
+@@ -307,7 +303,6 @@
+             status_counts: (0..1000).map(|_| std::sync::OnceLock::new()).collect(),
+             unmatched: Default::default(),
+             labels: Default::default(),
+-            #[cfg(feature = "hyper-experimental")]
+             data_plane,
+             healthy: AtomicBool::new(true),
+             draining,
+@@ -421,7 +416,6 @@
+         metrics.completed(self, status, seconds, grpc_status);
+     }
+     pub(crate) fn runtime_healthy(&self) -> bool {
+-        #[cfg(feature = "hyper-experimental")]
+         if !self.data_plane.healthy() {
+             return false;
+         }
+@@ -450,7 +444,6 @@
+                 }
+             }
+             "/metrics" => {
+-                #[cfg(feature = "hyper-experimental")]
+                 self.data_plane.update_metrics();
+                 let mut output = vec![];
+                 match TextEncoder::new().encode(&self.registry.gather(), &mut output) {
+--- before/src/upstream/request.rs
++++ after/src/upstream/request.rs
+@@ -26,7 +26,6 @@
+     }
+ }
+ impl RequestPolicy {
+-    #[cfg(feature = "hyper-experimental")]
+     pub(crate) fn failed_status(&self, status: u16) -> bool {
+         matches!(status, 500 | 502 | 503 | 504 | 429)
+             && self.next.contains(&format!("http_{status}"))
+--- before/src/upstream.rs
++++ after/src/upstream.rs
+@@ -36,8 +36,6 @@
+     #[serde(skip)]
+     pub ca: Option<Arc<Box<[openssl::x509::X509]>>>,
+     #[serde(skip)]
+-    pub identity: Option<Arc<pingora::utils::tls::CertKey>>,
+-    #[serde(skip)]
+     pub identity_pem: Option<(String, String)>,
+     pub identity_digest: Option<String>,
+     #[serde(skip)]
+@@ -51,11 +49,6 @@
+         );
+         let parsed = crate::model::Certificate::parse(cert.as_bytes(), key.as_bytes())?;
+         let normalized_key = String::from_utf8(parsed.key.private_key_to_pem_pkcs8()?)?;
+-        let mut chain = vec![parsed.leaf];
+-        chain.extend(parsed.chain);
+-        self.identity = Some(Arc::new(pingora::utils::tls::CertKey::new(
+-            chain, parsed.key,
+-        )));
+         use sha2::Digest;
+         self.identity_digest = Some(format!(
+             "{:x}",
+--- before/src/proxy/body.rs
++++ /dev/null
+@@ -1,96 +0,0 @@
+-use super::error;
+-use crate::body::{BodyPolicy, BodyView, Inspection};
+-use bytes::Bytes;
+-use pingora::{ErrorType, Result, proxy::Session};
+-
+-pub async fn inspect(
+-    session: &mut Session,
+-    policy: BodyPolicy,
+-    max_body: u64,
+-) -> Result<Option<BodyView>> {
+-    let (limit, full) = match policy.inspection {
+-        Inspection::Off => return Ok(None),
+-        Inspection::Full(n) => (n, true),
+-        Inspection::Prefix(n) => (n, false),
+-    };
+-    let length = session
+-        .req_header()
+-        .headers
+-        .get("content-length")
+-        .and_then(|v| v.to_str().ok())
+-        .and_then(|v| v.parse::<u64>().ok());
+-    if full && length.is_some_and(|n| n > limit as u64) {
+-        return Err(error(413, "request body exceeds full inspection limit"));
+-    }
+-    if session.is_body_done() {
+-        return Ok(Some(BodyView {
+-            bytes: Bytes::new(),
+-            complete: true,
+-        }));
+-    }
+-    // Reads return transport chunks, potentially exceeding the requested prefix.
+-    // Pingora replays this entire buffer on the first attempt, then streams the rest.
+-    if !session.enable_retry_buffering_with_limit(limit + 64 * 1024) {
+-        return Err(error(500, "cannot initialize request body replay buffer"));
+-    }
+-    let read = async {
+-        if session
+-            .req_header()
+-            .headers
+-            .get("expect")
+-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+-        {
+-            session
+-                .write_continue_response()
+-                .await
+-                .map_err(|e| e.into_down())?;
+-            session.req_header_mut().remove_header("expect");
+-        }
+-        let mut read_bytes = 0usize;
+-        let mut complete = false;
+-        loop {
+-            if session.is_body_done() {
+-                complete = true;
+-                break;
+-            }
+-            if !full && read_bytes >= limit {
+-                break;
+-            }
+-            let Some(chunk) = session
+-                .read_request_body()
+-                .await
+-                .map_err(|e| e.into_down())?
+-            else {
+-                complete = true;
+-                break;
+-            };
+-            read_bytes = read_bytes.saturating_add(chunk.len());
+-            if (max_body > 0 && read_bytes as u64 > max_body) || (full && read_bytes > limit) {
+-                return Err(error(
+-                    413,
+-                    "request body exceeds inspection or client body limit",
+-                ));
+-            }
+-            if session.retry_buffer_truncated() {
+-                return Err(error(500, "request body replay buffer exceeded"));
+-            }
+-        }
+-        let bytes = session.get_retry_buffer().unwrap_or_default();
+-        let visible = bytes.len().min(limit);
+-        // Copy only the visible slice so the Wasm instance does not retain an over-read tail.
+-        Ok(Some(BodyView {
+-            bytes: Bytes::copy_from_slice(&bytes[..visible]),
+-            complete: complete && read_bytes <= limit,
+-        }))
+-    };
+-    tokio::time::timeout(policy.timeout, read)
+-        .await
+-        .map_err(|_| error(408, "request body inspection timed out"))?
+-        .map_err(|e| {
+-            if e.etype() == &ErrorType::ReadTimedout {
+-                error(408, "request body inspection timed out")
+-            } else {
+-                e
+-            }
+-        })
+-}

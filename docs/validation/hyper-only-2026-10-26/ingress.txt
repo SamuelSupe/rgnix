@@ -1,0 +1,60 @@
+PASS initial configuration is not ready before durable acknowledgement
+PASS Native admission TLS serves the current certificate
+PASS Invalid admission certificate rotation retains the last valid identity
+PASS Native admission HTTP preserves AdmissionReview UID and delete acceptance
+PASS accepted configuration is persisted outside the tenant namespace
+PASS controller metrics expose synchronized watches and cached resources
+PASS follower metrics report Lease contention without claiming leadership
+PASS watch failure and resynchronization are observable without losing ready routes
+PASS pending checkpoint retains the previously served plugin
+PASS Event API rejection is counted without withdrawing the accepted route
+PASS unchanged failed Event is retried on the periodic report
+PASS Event is delivered after permission recovery without a resource edit
+PASS successfully published Event is deduplicated
+PASS Ingress status API rejection is counted
+PASS Ingress status is retried after permission recovery
+PASS successful Lease claims are observable on the leader
+PASS stalled Events cannot block Ingress address updates
+PASS Lease renews while Event timeouts remain observable
+PASS stalled Ingress reads cannot starve another namespace status
+PASS status batches renew the Lease while progressing past stalled entries
+PASS an Ingress read rejection does not cancel other status updates
+PASS failed Ingress status catches up after API recovery
+PASS fresh replica restores accepted plugin and route
+PASS unrelated and status-only updates do not publish snapshots
+PASS endpoint withdrawal is independent of stalled Event writes
+PASS fresh replica without a usable checkpoint stays unready
+PASS existing replicas continue serving accepted configuration
+PASS a rejected tenant does not withdraw another accepted route
+PASS valid replacement unblocks initial readiness
+PASS Ingress deletion removes routing and its checkpoint
+PASS oversize checkpoint cannot block another tenant publication
+PASS reject checkpoint cannot block another tenant publication
+PASS stall checkpoint cannot block another tenant publication
+PASS earlier namespace owns its TLS hostname and rejects an overlapping wildcard claim
+PASS withdrawn TLS claim cannot fall back to an unauthorized namespace certificate
+PASS invalid certificate retains exclusive TLS ownership
+PASS valid replacement restores the owned certificate
+PASS deleting the owning Ingress releases TLS ownership
+PASS hostless root rule takes precedence over its default backend
+PASS explicit root rule overrides an older Ingress default backend
+PASS default backend applies only after explicit paths miss
+PASS recreated Service rejects slices owned by its previous UID
+PASS owner-only EndpointSlice updates restore a matching Service
+PASS stale and current slices never mix after Service recreation
+PASS Service owner name must agree with the slice label
+PASS manually managed slices without a Service owner remain supported
+PASS Ingress JSON body annotation routes to a declared Service and preserves bytes
+PASS annotation-only prefix update streams the full upload
+PASS invalid body policy retains the accepted policy and plugin
+PASS fresh replica restores the body policy with its accepted plugin
+PASS bad plugin and body policy cannot freeze endpoint withdrawal
+PASS body-inspected Ingress deletion takes effect despite invalid updates
+PASS Ingress body size policy works without a routing plugin
+PASS Ingress route timeout is configurable
+PASS invalid policy without a plugin retains its accepted configuration
+PASS new replica restores a policy-only checkpoint
+PASS invalid policy cannot freeze live endpoint withdrawal
+PASS deleting policy-only Ingress removes its route
+PASS Ingress preflight warns about unavailable endpoints without publishing a candidate
+PASS Ingress preflight rejects a class reassigned to another controller

@@ -20,13 +20,11 @@ thread_local! {
 }
 
 /// Native runtimes register stable, disjoint writer slots before starting tasks.
-/// Threads outside that host retain the automatic assignment used by Pingora.
-#[cfg(any(feature = "hyper-experimental", test))]
+/// Threads outside that host retain the automatic assignment.
 pub(crate) fn register_worker(slot: usize) {
     SHARD.with(|shard| shard.set(slot));
 }
 
-#[cfg(feature = "hyper-experimental")]
 pub(crate) fn unregister_worker() -> usize {
     SHARD.with(|shard| shard.replace(0))
 }
@@ -101,6 +99,11 @@ impl CounterVec {
                 .into(),
         }
     }
+    pub fn inc_with_label_values(&self, labels: &[&str]) {
+        self.shards[slot(self.shards.len())]
+            .with_label_values(labels)
+            .inc();
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +128,11 @@ impl HistogramVec {
                 .collect::<Vec<_>>()
                 .into(),
         }
+    }
+    pub fn observe_with_label_values(&self, labels: &[&str], value: f64) {
+        self.shards[slot(self.shards.len())]
+            .with_label_values(labels)
+            .observe(value);
     }
 }
 

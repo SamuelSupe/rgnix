@@ -86,12 +86,20 @@ pub(super) async fn accept(
     socket: TcpStream,
 ) -> Result<tokio_openssl::SslStream<TcpStream>> {
     let ssl = Ssl::new(acceptor.context())?;
+    accept_ssl(ssl, socket, Duration::from_secs(10)).await
+}
+
+pub(crate) async fn accept_ssl(
+    ssl: Ssl,
+    socket: TcpStream,
+    timeout: Duration,
+) -> Result<tokio_openssl::SslStream<TcpStream>> {
     let mut stream = tokio_openssl::SslStream::new(ssl, socket)?;
     let handshake = futures::future::poll_fn(|cx| {
         clear_errors();
         Pin::new(&mut stream).poll_accept(cx)
     });
-    tokio::time::timeout(Duration::from_secs(10), handshake).await??;
+    tokio::time::timeout(timeout, handshake).await??;
     Ok(stream)
 }
 
@@ -146,7 +154,7 @@ pub(super) async fn connect(
     Ok(Stream::Tls(Box::new(stream)))
 }
 
-pub(super) enum Stream {
+pub(crate) enum Stream {
     Plain(TcpStream),
     Tls(Box<tokio_openssl::SslStream<TcpStream>>),
 }

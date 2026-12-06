@@ -2,17 +2,11 @@ use anyhow::Result;
 use prometheus::{HistogramVec, IntCounter, IntCounterVec, Registry};
 
 pub struct Traffic {
-    #[cfg(feature = "hyper-experimental")]
     pub hyper_connections: prometheus::IntGauge,
-    #[cfg(feature = "hyper-experimental")]
     pub hyper_pending: prometheus::IntGauge,
-    #[cfg(feature = "hyper-experimental")]
     pub hyper_admission_rejected: IntCounterVec,
-    #[cfg(feature = "hyper-experimental")]
     pub hyper_accept_errors: IntCounterVec,
-    #[cfg(feature = "hyper-experimental")]
     pub hyper_rejected: IntCounter,
-    #[cfg(feature = "hyper-experimental")]
     pub hyper_handshake_errors: IntCounter,
     pub request_bytes: super::sharded::Counter,
     pub response_bytes: super::sharded::Counter,
@@ -25,101 +19,81 @@ pub struct Traffic {
 }
 
 impl Traffic {
-    pub fn new(registry: &Registry) -> Result<Self> {
-        Self::with_workers(registry, 1)
-    }
-
     pub fn with_workers(registry: &Registry, workers: usize) -> Result<Self> {
         use prometheus::*;
-        let request_bytes = super::sharded::Counter::new(
-            "rgnix_request_body_bytes_total",
-            "Downstream body bytes read, accounted when a request finishes",
-            workers,
-        )?;
-        registry.register(Box::new(request_bytes.clone()))?;
-        let response_bytes = super::sharded::Counter::new(
-            "rgnix_response_body_bytes_total",
-            "Downstream body bytes sent, accounted when a request finishes",
-            workers,
-        )?;
-        registry.register(Box::new(response_bytes.clone()))?;
-        let upstream_connect = super::sharded::HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "rgnix_upstream_connect_seconds",
-                "Successful upstream connection acquisition, including TLS or pool reuse",
-            ),
-            &["backend", "reused"],
-            workers,
-        )?;
-        registry.register(Box::new(upstream_connect.clone()))?;
-        let upstream_headers = super::sharded::HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "rgnix_upstream_header_seconds",
-                "Time from upstream selection to response headers, including request upload",
-            ),
-            &["backend"],
-            workers,
-        )?;
-        registry.register(Box::new(upstream_headers.clone()))?;
-        let upstream_duration = super::sharded::HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "rgnix_upstream_request_seconds",
-                "Time from upstream selection to request completion",
-            ),
-            &["backend"],
-            workers,
-        )?;
-        registry.register(Box::new(upstream_duration.clone()))?;
+        let reg_counter = |name, help| -> Result<super::sharded::Counter> {
+            let c = super::sharded::Counter::new(name, help, workers)?;
+            registry.register(Box::new(c.clone()))?;
+            Ok(c)
+        };
+        let reg_hist = |name, help, labels: &[&str]| -> Result<super::sharded::HistogramVec> {
+            let h =
+                super::sharded::HistogramVec::new(HistogramOpts::new(name, help), labels, workers)?;
+            registry.register(Box::new(h.clone()))?;
+            Ok(h)
+        };
         Ok(Self {
-            #[cfg(feature = "hyper-experimental")]
             hyper_connections: register_int_gauge_with_registry!(
                 "rgnix_hyper_connections",
                 "Accepted Hyper connections including handshakes and tunnels",
                 registry
             )?,
-            #[cfg(feature = "hyper-experimental")]
             hyper_pending: register_int_gauge_with_registry!(
                 "rgnix_hyper_pending_connections",
                 "Connections waiting for handshake or initial request headers",
                 registry
             )?,
-            #[cfg(feature = "hyper-experimental")]
             hyper_admission_rejected: register_int_counter_vec_with_registry!(
                 "rgnix_hyper_admission_rejections_total",
                 "Rejected connection admission by bounded policy reason",
                 &["reason"],
                 registry
             )?,
-            #[cfg(feature = "hyper-experimental")]
             hyper_accept_errors: register_int_counter_vec_with_registry!(
                 "rgnix_hyper_accept_errors_total",
                 "Listener accept failures by recovery class",
                 &["reason"],
                 registry
             )?,
-            #[cfg(feature = "hyper-experimental")]
             hyper_rejected: register_int_counter_with_registry!(
                 "rgnix_hyper_connection_rejections_total",
                 "Hyper connections rejected by the process connection budget",
                 registry
             )?,
-            #[cfg(feature = "hyper-experimental")]
             hyper_handshake_errors: register_int_counter_with_registry!(
                 "rgnix_hyper_tls_handshake_errors_total",
                 "Failed downstream TLS handshakes",
                 registry
             )?,
-            request_bytes,
-            response_bytes,
+            request_bytes: reg_counter(
+                "rgnix_request_body_bytes_total",
+                "Downstream body bytes read, accounted when a request finishes",
+            )?,
+            response_bytes: reg_counter(
+                "rgnix_response_body_bytes_total",
+                "Downstream body bytes sent, accounted when a request finishes",
+            )?,
             failures: register_int_counter_vec_with_registry!(
                 "rgnix_request_failures_total",
                 "Requests ending with a proxy error, including failures after response headers",
                 &["source", "reason"],
                 registry
             )?,
-            upstream_connect,
-            upstream_headers,
-            upstream_duration,
+            upstream_connect: reg_hist(
+                "rgnix_upstream_connect_seconds",
+                "Successful upstream connection acquisition, including TLS or pool reuse",
+                &["backend", "reused"],
+            )?,
+            upstream_headers: reg_hist(
+                "rgnix_upstream_header_seconds",
+                "Time from upstream selection to response headers, including request upload",
+                &["backend"],
+            )?,
+            upstream_duration: reg_hist(
+                "rgnix_upstream_request_seconds",
+                "Time from upstream selection to request completion",
+                &["backend"],
+            )?,
             inspection: register_histogram_vec_with_registry!(
                 "rgnix_body_inspection_seconds",
                 "Request body inspection duration and outcome",
@@ -135,8 +109,8 @@ impl Traffic {
         })
     }
 
-    pub fn failure(&self, error: &pingora::Error) {
-        use pingora::ErrorSource;
+    pub fn failure(&self, error: &crate::error::Error) {
+        use crate::error::ErrorSource;
         let source = match error.esource() {
             ErrorSource::Upstream => "upstream",
             ErrorSource::Downstream => "downstream",
@@ -148,8 +122,8 @@ impl Traffic {
     }
 }
 
-pub(crate) fn error_reason(error: &pingora::Error) -> &'static str {
-    use pingora::ErrorType;
+pub(crate) fn error_reason(error: &crate::error::Error) -> &'static str {
+    use crate::error::ErrorType;
     match error.etype() {
         ErrorType::ConnectTimedout => "connect_timeout",
         ErrorType::TLSHandshakeTimedout => "tls_timeout",

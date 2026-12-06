@@ -105,16 +105,7 @@ impl Preview<'_> {
                 headers.remove(&token.trim().to_ascii_lowercase());
             }
         }
-        for name in [
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "upgrade",
-            "te",
-            "trailer",
-        ] {
+        for name in crate::proxy::HOP_HEADER_NAMES {
             headers.remove(name);
         }
         if self.request.headers.get("te").is_some_and(|v| {

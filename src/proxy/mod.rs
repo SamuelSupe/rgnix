@@ -1,30 +1,16 @@
-mod body;
 mod completion;
-#[cfg(feature = "hyper-experimental")]
 pub(crate) mod hyper;
 mod mirror;
 pub(crate) mod planning;
 mod policy;
-mod responses;
-mod static_files;
+pub(crate) mod static_files;
+use crate::{error::Result, headers::RequestHeader};
 use crate::{
     model::*,
     runtime::Shared,
     script::{self, RequestData},
 };
-use async_trait::async_trait;
-use bytes::Bytes;
-use pingora::{
-    http::{RequestHeader, ResponseHeader},
-    prelude::*,
-};
-use std::{
-    collections::BTreeMap,
-    hash::{Hash, Hasher},
-    net::SocketAddr,
-    sync::Arc,
-    time::{Instant, SystemTime},
-};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Instant};
 
 pub struct Proxy {
     pub shared: Arc<Shared>,
@@ -32,18 +18,15 @@ pub struct Proxy {
     pub tls: bool,
 }
 pub struct Context {
-    snapshot: Option<Arc<RuntimeSnapshot>>,
-    prepared: bool,
-    prepared_route: Option<Arc<Route>>,
-    route: Option<Arc<Route>>,
-    request: RequestData,
+    pub(crate) snapshot: Option<Arc<RuntimeSnapshot>>,
+    pub(crate) route: Option<Arc<Route>>,
+    pub(crate) request: RequestData,
     server_name: String,
     original_uri: String,
     backend: Option<String>,
     uri: Option<String>,
     edits: script::Edits,
     execution: Option<script::Execution>,
-    body_bytes: u64,
     started: Instant,
     status: u16,
     request_permit: Option<crate::runtime::RequestPermit>,
@@ -51,6 +34,8 @@ pub struct Context {
     upstream_address: Option<SocketAddr>,
     upstream_lease: Option<crate::backend::Lease>,
     upstream_started: Option<Instant>,
+    upstream_attempt_started: Option<Instant>,
+    upstream_attempt_failed: bool,
     upstream_label: Option<String>,
     original_peer: String,
     scheme: String,
@@ -62,11 +47,15 @@ pub struct Context {
     tenant_plugin: Option<crate::tenancy::Permit>,
     trace: Option<Box<crate::otlp::trace::Trace>>,
     affinity_cookie: Option<String>,
+    cache_status: Option<&'static str>,
+    cache_error: Option<Box<crate::error::Error>>,
+    cache_origin_failed: bool,
+    cache_reader: Option<crate::cache::ReaderLease>,
     rollout_stage: usize,
     mirror: Option<Box<mirror::MirrorRequest>>,
 }
-fn error(status: u16, message: impl Into<String>) -> Box<pingora::Error> {
-    pingora::Error::explain(pingora::ErrorType::HTTPStatus(status), message.into())
+fn error(status: u16, message: impl Into<String>) -> Box<crate::error::Error> {
+    crate::error::Error::explain(crate::error::ErrorType::HTTPStatus(status), message.into())
 }
 
 pub fn normalized_path(path: &str) -> anyhow::Result<String> {
@@ -132,63 +121,10 @@ fn normalize_decoded_path(decoded: &str) -> anyhow::Result<String> {
     Ok(normalized)
 }
 
-#[async_trait]
-impl ProxyHttp for Proxy {
-    type CTX = Context;
-    fn downstream_header_timeout(&self) -> Option<std::time::Duration> {
-        Some(self.shared.snapshot.load().header_timeout(self.listener))
-    }
-    fn request_deadline(&self, session: &Session, ctx: &mut Context) -> Option<Instant> {
-        let snapshot = self.shared.snapshot.load_full();
-        ctx.snapshot = Some(snapshot.clone());
-        snapshot.gateway.as_ref()?;
-        let header = session.req_header();
-        let request = RequestData {
-            method: header.method.to_string(),
-            path: normalized_path(header.uri.path()).ok()?,
-            query: header.uri.query().unwrap_or_default().into(),
-            host: request_host(header).ok()?,
-            headers: header
-                .headers
-                .keys()
-                .filter_map(|name| {
-                    header.headers.get(name).map(|value| {
-                        (
-                            name.as_str().into(),
-                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                        )
-                    })
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let route = snapshot.route_request(self.listener, &request);
-        let timeout = route
-            .as_ref()
-            .and_then(|route| route.settings.gateway.as_ref()?.timeouts.request);
-        ctx.request = request;
-        ctx.prepared = true;
-        ctx.prepared_route = route;
-        ctx.started.checked_add(timeout?)
-    }
-    fn backend_request_timeout(
-        &self,
-        _session: &Session,
-        ctx: &Context,
-    ) -> Option<std::time::Duration> {
-        ctx.route
-            .as_ref()?
-            .settings
-            .gateway
-            .as_ref()?
-            .timeouts
-            .backend_request
-    }
-    fn new_ctx(&self) -> Context {
+impl Proxy {
+    pub(crate) fn new_ctx(&self) -> Context {
         Context {
             snapshot: None,
-            prepared: false,
-            prepared_route: None,
             route: None,
             request: RequestData::default(),
             server_name: String::new(),
@@ -197,7 +133,6 @@ impl ProxyHttp for Proxy {
             uri: None,
             edits: script::Edits::default(),
             execution: None,
-            body_bytes: 0,
             started: Instant::now(),
             status: 0,
             request_permit: None,
@@ -205,6 +140,8 @@ impl ProxyHttp for Proxy {
             upstream_address: None,
             upstream_lease: None,
             upstream_started: None,
+            upstream_attempt_started: None,
+            upstream_attempt_failed: false,
             upstream_label: None,
             original_peer: String::new(),
             scheme: if self.tls { "https" } else { "http" }.into(),
@@ -216,416 +153,17 @@ impl ProxyHttp for Proxy {
             tenant_plugin: None,
             trace: None,
             affinity_cookie: None,
+            cache_status: None,
+            cache_error: None,
+            cache_origin_failed: false,
+            cache_reader: None,
             rollout_stage: 0,
             mirror: None,
         }
     }
-    async fn request_filter(&self, session: &mut Session, ctx: &mut Context) -> Result<bool> {
-        ctx.trace = crate::otlp::trace::Trace::new(
-            &session.req_header().headers,
-            self.shared.telemetry.trace_ratio,
-        )
-        .map(Box::new);
-        if ctx.snapshot.is_none() {
-            ctx.snapshot = Some(self.shared.snapshot.load_full());
-        }
-        ctx.original_uri = session
-            .req_header()
-            .uri
-            .path_and_query()
-            .map_or("/", |p| p.as_str())
-            .to_string();
-        if !ctx.prepared {
-            ctx.request.method = session.req_header().method.to_string();
-        }
-        ctx.request.remote_addr = session
-            .client_addr()
-            .and_then(|a| a.as_inet())
-            .map(|a| a.ip().to_string())
-            .unwrap_or_default();
-        ctx.request_permit = Some(self.shared.requests.clone().try_acquire_owned().map_err(
-            |_| {
-                self.shared
-                    .telemetry
-                    .rejected
-                    .with_label_values(&["inflight"])
-                    .inc();
-                error(503, "in-flight request budget exhausted")
-            },
-        )?);
-        let snapshot = ctx.snapshot.as_ref().unwrap().clone();
-        let request = session.req_header();
-        validate_connection_header(&request.headers)?;
-        if !ctx.prepared {
-            ctx.request.path =
-                normalized_path(request.uri.path()).map_err(|e| error(400, e.to_string()))?;
-            ctx.request.host = request_host(request)?;
-            ctx.request.query = request.uri.query().unwrap_or("").to_string();
-            ctx.request.headers = script::RequestHeaders::from_http(&request.headers);
-        }
-        if ctx.request.host.is_empty() {
-            ctx.server_name = snapshot
-                .hostless_server_name(self.listener)
-                .unwrap_or_default()
-                .to_owned();
-        }
-        let route = if ctx.prepared {
-            ctx.prepared_route.take()
-        } else {
-            snapshot.route_request(self.listener, &ctx.request)
-        };
-        let Some(mut route) = route else {
-            return self
-                .reply(session, ctx, 404, "not found\n".into(), None)
-                .await;
-        };
-        let mut redirect = false;
-        if !ctx.request.path.ends_with('/') && !matches!(route.matcher, PathMatch::Exact(_)) {
-            let slash_path = format!("{}/", ctx.request.path);
-            if let Some(with_slash) = snapshot.route(self.listener, &ctx.request.host, &slash_path)
-                && matches!(&with_slash.matcher, PathMatch::NginxPrefix(p) if p == &slash_path)
-                && matches!(with_slash.action, Action::Proxy { .. })
-            {
-                route = with_slash;
-                redirect = true;
-            }
-        }
-        ctx.route = Some(route.clone());
-        ctx.original_peer = ctx.request.remote_addr.clone();
-        if let Ok(peer) = ctx.original_peer.parse() {
-            let policy = &route.settings.identity;
-            let proxy = session
-                .digest()
-                .and_then(|d| d.socket_digest.as_ref())
-                .and_then(|d| d.proxy_protocol_addr.get())
-                .and_then(|a| *a)
-                .map(|a| a.ip());
-            let client = policy.resolve(peer, &session.req_header().headers, proxy);
-            ctx.request.remote_addr = client.to_string();
-            ctx.scheme = policy
-                .scheme(peer, &session.req_header().headers, self.tls)
-                .into();
-            if !policy.allows(client) {
-                return Err(error(403, "client address denied"));
-            }
-        }
-        if ctx.scheme != "https"
-            && let Some(port) = route.settings.https_redirect_port
-        {
-            let location = https_redirect(&ctx.request.host, &ctx.original_uri, port);
-            return self
-                .reply(session, ctx, 308, String::new(), Some(location))
-                .await;
-        }
-        let client_certificate = session
-            .digest()
-            .and_then(|d| d.ssl_digest.as_ref())
-            .and_then(|d| d.extension.get::<crate::security::mtls::Peer>());
-        self.authorize(&session.req_header().headers, client_certificate, ctx)
-            .await?;
-        let keepalive = route.settings.keepalive;
-        let keepalive_seconds = keepalive
-            .as_secs()
-            .saturating_add(u64::from(keepalive.subsec_nanos() > 0));
-        // Preserve parser decisions such as disabling reuse for ambiguous body framing.
-        if session.get_keepalive().is_some() {
-            session.set_keepalive(
-                (!keepalive.is_zero() && self.shared.telemetry.draining.get() == 0)
-                    .then_some(keepalive_seconds),
-            );
-        }
-        session.set_read_timeout(Some(route.settings.client_body_timeout));
-        session.set_write_timeout(Some(route.settings.send_timeout));
-        if redirect {
-            let query = if ctx.request.query.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", ctx.request.query)
-            };
-            return self
-                .reply(
-                    session,
-                    ctx,
-                    301,
-                    String::new(),
-                    Some(format!(
-                        "{}{query}",
-                        encode_path(&format!("{}/", ctx.request.path))
-                    )),
-                )
-                .await;
-        }
-        if route.settings.max_body > 0
-            && session
-                .req_header()
-                .headers
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .is_some_and(|n| n > route.settings.max_body)
-        {
-            return Err(error(413, "request body too large"));
-        }
-        ctx.rollout_stage = route.rollout.as_ref().map_or(0, |r| r.stage());
-        if route.script.is_some() {
-            self.acquire_plugin(ctx)?;
-            let started = Instant::now();
-            let inspected =
-                body::inspect(session, route.settings.body_policy, route.settings.max_body).await;
-            self.observe_inspection(ctx, started, &inspected);
-            let inspected = inspected?;
-            if let Some((status, body)) = self.request_plugin(ctx, inspected)? {
-                return self.reply(session, ctx, status, body, None).await;
-            }
-        }
-
-        match self.dispatch(ctx)? {
-            policy::Dispatch::Proxy => Ok(false),
-            policy::Dispatch::Reply(status, body, location) => {
-                self.reply(session, ctx, status, body, location).await
-            }
-            policy::Dispatch::Static(route) => self.serve_file(session, ctx, &route).await,
-        }
-    }
-    async fn upstream_peer(
-        &self,
-        _session: &mut Session,
-        ctx: &mut Context,
-    ) -> Result<Box<HttpPeer>> {
-        let backend = self.select_endpoint(ctx)?;
-        let settings = &ctx.route.as_ref().unwrap().settings;
-        let transport = if settings.gateway.is_some() {
-            &backend.profile
-        } else {
-            &settings.upstream
-        };
-        let mut peer = HttpPeer::new(
-            ctx.upstream_address.unwrap(),
-            backend.tls,
-            transport
-                .server_name
-                .clone()
-                .unwrap_or_else(|| backend.hostname.clone()),
-        );
-        let (max, min) = transport.protocol.versions();
-        peer.options.set_http_version(max, min);
-        peer.options.ca = transport.ca.clone();
-        peer.client_cert_key = transport.identity.clone();
-        // Pingora's reuse key omits the custom CA and ALPN policy. Keep pools
-        // separate so a CA withdrawal cannot reuse a previously trusted socket.
-        // Connection tasks stay on one worker. Reuse on that worker keeps the
-        // socket reactor and idle monitor local while retaining TLS isolation.
-        let mut pool_key = std::collections::hash_map::DefaultHasher::new();
-        transport.pool_key().hash(&mut pool_key);
-        std::thread::current().id().hash(&mut pool_key);
-        peer.group_key = pool_key.finish();
-        peer.options.connection_timeout = Some(settings.connect_timeout);
-        peer.options.read_timeout = Some(settings.read_timeout);
-        peer.options.write_timeout = Some(settings.write_timeout);
-        peer.options.idle_timeout = Some(settings.keepalive);
-        peer.options.verify_cert = true;
-        peer.options.verify_hostname = true;
-        Ok(Box::new(peer))
-    }
-    async fn connected_to_upstream(
-        &self,
-        _session: &mut Session,
-        reused: bool,
-        _peer: &HttpPeer,
-        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
-        #[cfg(windows)] _socket: std::os::windows::io::RawSocket,
-        _digest: Option<&pingora::protocols::Digest>,
-        ctx: &mut Context,
-    ) -> Result<()> {
-        if let (Some(started), Some(backend)) = (ctx.upstream_started, &ctx.upstream_label) {
-            self.shared
-                .telemetry
-                .traffic
-                .upstream_connect
-                .with_label_values(&[backend.as_str(), if reused { "true" } else { "false" }])
-                .observe(started.elapsed().as_secs_f64());
-        }
-        Ok(())
-    }
-    async fn upstream_response_filter(
-        &self,
-        _session: &mut Session,
-        response: &mut ResponseHeader,
-        ctx: &mut Context,
-    ) -> Result<()> {
-        if response.status.is_informational()
-            && response.status != http::StatusCode::SWITCHING_PROTOCOLS
-        {
-            return Ok(());
-        }
-        if let Some(span) = ctx.trace.as_mut().and_then(|t| t.upstream.as_mut()) {
-            span.status = Some(response.status.as_u16());
-        }
-        if let (Some(started), Some(backend)) = (ctx.upstream_started, &ctx.upstream_label) {
-            self.shared
-                .telemetry
-                .traffic
-                .upstream_headers
-                .with_label_values(&[backend])
-                .observe(started.elapsed().as_secs_f64());
-        }
-        Ok(())
-    }
-    async fn upstream_request_filter(
-        &self,
-        session: &mut Session,
-        request: &mut RequestHeader,
-        ctx: &mut Context,
-    ) -> Result<()> {
-        self.upstream_headers(request, ctx)?;
-        self.prepare_mirror(session, request, ctx);
-        Ok(())
-    }
-    async fn request_body_filter(
-        &self,
-        session: &mut Session,
-        body: &mut Option<Bytes>,
-        end: bool,
-        ctx: &mut Context,
-    ) -> Result<()> {
-        // Pingora also delivers upgraded protocol frames through this hook.
-        if session.was_upgraded() {
-            return Ok(());
-        }
-        ctx.body_bytes = ctx
-            .body_bytes
-            .saturating_add(body.as_ref().map_or(0, |b| b.len() as u64));
-        if ctx
-            .route
-            .as_ref()
-            .is_some_and(|r| r.settings.max_body > 0 && ctx.body_bytes > r.settings.max_body)
-        {
-            return Err(error(413, "request body too large"));
-        }
-        self.mirror_body(body, end, ctx);
-        Ok(())
-    }
-    async fn response_filter(
-        &self,
-        session: &mut Session,
-        response: &mut ResponseHeader,
-        ctx: &mut Context,
-    ) -> Result<()> {
-        if let Some(value) = response.headers.get("grpc-status") {
-            ctx.grpc_status = Some(
-                value
-                    .to_str()
-                    .ok()
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|v| *v <= 16)
-                    .unwrap_or(2),
-            );
-        }
-        self.response_headers(response, ctx)?;
-        if self.shared.telemetry.draining.get() != 0
-            && !session.is_http2()
-            && response.status.as_u16() != 101
-        {
-            session.set_keepalive(None);
-            response.insert_header("Connection", "close")?;
-        }
-        if let Some(route) = &ctx.route {
-            crate::compression::prepare(session, response, &route.settings.compression);
-        }
-        Ok(())
-    }
-    async fn response_trailer_filter(
-        &self,
-        _session: &mut Session,
-        trailers: &mut http::HeaderMap,
-        ctx: &mut Context,
-    ) -> Result<Option<Bytes>> {
-        if let Some(value) = trailers.get("grpc-status") {
-            ctx.grpc_status = Some(
-                value
-                    .to_str()
-                    .ok()
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|v| *v <= 16)
-                    .unwrap_or(2),
-            );
-        }
-        Ok(None)
-    }
-    async fn fail_to_proxy(
-        &self,
-        session: &mut Session,
-        e: &pingora::Error,
-        ctx: &mut Context,
-    ) -> pingora::proxy::FailToProxy {
-        use pingora::{ErrorSource, ErrorType};
-        let mut code = match e.etype() {
-            ErrorType::HTTPStatus(code) => *code,
-            _ => match e.esource() {
-                ErrorSource::Upstream => match e.etype() {
-                    ErrorType::ConnectTimedout
-                    | ErrorType::TLSHandshakeTimedout
-                    | ErrorType::ReadTimedout
-                    | ErrorType::WriteTimedout => 504,
-                    _ => 502,
-                },
-                ErrorSource::Downstream => match e.etype() {
-                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
-                    _ => 400,
-                },
-                _ => 500,
-            },
-        };
-        session.set_keepalive(None);
-        if code > 0 && session.response_written().is_none() {
-            let mut response = ResponseHeader::build(code, None).unwrap();
-            response.insert_header("Content-Length", "0").unwrap();
-            if code == 429 || code == 503 {
-                response.insert_header("Retry-After", "1").unwrap();
-            }
-            if code == 401 {
-                response
-                    .insert_header("WWW-Authenticate", "Bearer")
-                    .unwrap();
-            }
-            if self.response_headers(&mut response, ctx).is_err() {
-                code = 500;
-                // Failed hooks must not be retried or leak their staged changes.
-                response = ResponseHeader::build(code, None).unwrap();
-                response.insert_header("Content-Length", "0").unwrap();
-                let _ = self.response_headers(&mut response, ctx);
-            }
-            ctx.status = code;
-            if let Err(error) = session
-                .write_response_header(Box::new(response), true)
-                .await
-            {
-                log::debug!("error response write: {error}");
-            }
-        }
-        pingora::proxy::FailToProxy {
-            error_code: code,
-            can_reuse_downstream: false,
-        }
-    }
-    async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Context) {
-        self.complete(
-            ctx,
-            completion::Completion {
-                version: session.req_header().version,
-                status: session
-                    .response_written()
-                    .map(|r| r.status.as_u16())
-                    .unwrap_or(if ctx.status != 0 { ctx.status } else { 502 }),
-                request_bytes: session.body_bytes_read(),
-                response_bytes: session.body_bytes_sent(),
-                error: e,
-            },
-        );
-    }
 }
 
-fn validate_connection_header(headers: &http::HeaderMap) -> Result<()> {
+pub(crate) fn validate_connection_header(headers: &http::HeaderMap) -> Result<()> {
     if headers
         .get_all(http::header::CONNECTION)
         .iter()
@@ -645,12 +183,7 @@ fn validate_connection_header(headers: &http::HeaderMap) -> Result<()> {
     Ok(())
 }
 
-fn request_host(request: &RequestHeader) -> Result<String> {
-    request_host_parts(&request.headers, &request.uri, request.version)
-        .map(std::borrow::Cow::into_owned)
-}
-
-fn request_host_parts<'a>(
+pub(crate) fn request_host_parts<'a>(
     headers: &'a http::HeaderMap,
     uri: &'a http::Uri,
     version: http::Version,
@@ -745,31 +278,83 @@ pub(crate) fn encode_path(path: &str) -> String {
         .add(b'}');
     percent_encoding::utf8_percent_encode(path, ESCAPE).to_string()
 }
-fn strip_hop_headers(request: &mut RequestHeader) {
-    let connection: Vec<String> = request
-        .headers
-        .get_all(http::header::CONNECTION)
+pub(crate) const HOP_HEADER_NAMES: [&str; 9] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
+    use http::header;
+    static HOP_HEADERS: [http::HeaderName; 9] = [
+        header::CONNECTION,
+        http::HeaderName::from_static("proxy-connection"),
+        http::HeaderName::from_static("keep-alive"),
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+    ];
+    let names: Vec<http::HeaderName> = headers
+        .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(',').map(|s| s.trim().to_ascii_lowercase()))
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|v| {
+            !HOP_HEADERS
+                .iter()
+                .any(|name| v.eq_ignore_ascii_case(name.as_str()))
+        })
+        .filter_map(|v| v.parse().ok())
         .collect();
-    for key in connection {
-        request.remove_header(&key);
+    for name in names {
+        headers.remove(name);
     }
-    for key in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "upgrade",
-        "te",
-        "trailer",
-    ] {
-        request.remove_header(key);
+    if headers.len() > 16 {
+        for name in &HOP_HEADERS {
+            headers.remove(name);
+        }
+        return;
+    }
+    let mut present = 0u16;
+    for name in headers.keys() {
+        let index = match name.as_str() {
+            "connection" => 0,
+            "proxy-connection" => 1,
+            "keep-alive" => 2,
+            "proxy-authenticate" => 3,
+            "proxy-authorization" => 4,
+            "te" => 5,
+            "trailer" => 6,
+            "transfer-encoding" => 7,
+            "upgrade" => 8,
+            _ => continue,
+        };
+        present |= 1 << index;
+    }
+    while present != 0 {
+        let index = present.trailing_zeros() as usize;
+        present &= present - 1;
+        headers.remove(&HOP_HEADERS[index]);
     }
 }
 fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {
+    let input = if input.contains("$upstream_cache_status") {
+        std::borrow::Cow::Owned(
+            input.replace("$upstream_cache_status", ctx.cache_status.unwrap_or("")),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
     planning::Variables {
         request: &ctx.request,
         edits: &ctx.edits,
@@ -778,7 +363,7 @@ fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {
         scheme: &ctx.scheme,
         server_name: &ctx.server_name,
     }
-    .expand(input, proxy_host)
+    .expand(&input, proxy_host)
 }
 
 pub(crate) fn https_redirect(host: &str, uri: &str, port: u16) -> String {

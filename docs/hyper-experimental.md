@@ -1,6 +1,8 @@
 # 实验性 Hyper HTTP 数据面
 
-`experiment/replace-pingora` 分支将 Hyper 接到真实 `rgnix` 二进制，不再只测独立的最小代理。普通 Cargo 构建包含两种内核，当前开发版本默认运行 Hyper；选择和剩余验收项见[切换记录](hyper-default-rollout.md)。
+当前开发源码只包含 Hyper 数据面及原生 Tokio 宿主，已移除 Pingora 引擎和依赖。普通构建和 `--no-default-features` 均使用 Hyper；HTTP/3 与 jemalloc 仍为可选特性。历史切换过程见[切换记录](hyper-default-rollout.md)。
+
+旧引擎参数、Cargo 特性和 Helm values 的调整见[单引擎迁移](hyper-only.md)。
 
 ```sh
 cargo build --locked --release
@@ -8,21 +10,23 @@ cargo build --locked --release
 ./target/release/rgnix serve -c nginx.conf --engine hyper
 ```
 
-Linux GNU 上可同时启用 `--features hyper-experimental,jemalloc`。jemalloc 静态链接为 Rust 全局分配器，不需要 `LD_PRELOAD`；本地 C 库仍使用各自的分配接口。该选项也可单独用于 Pingora 构建，其他目标继续使用系统分配器。它目前是显式启用选项，普通构建不变；内存代价和正式对照结果见[分配器验证记录](validation-allocator-2026-09-28.md)。
+Linux GNU 上可同时启用 `--features jemalloc`。jemalloc 静态链接为 Rust 全局分配器，不需要 `LD_PRELOAD`；本地 C 库仍使用各自的分配接口。其他目标继续使用系统分配器。它目前是显式启用选项，普通构建不变；内存代价和正式对照结果见[分配器验证记录](validation-allocator-2026-09-28.md)。
 
 实验构建还启用小消息读缓冲复用、预构造的 hop-by-hop 头名，以及禁止重试时的直接请求路径；旧 body 帧仍可安全持有，重试策略不变。此前两 worker / 1 KiB 对照相对仅启用 jemalloc 观测到吞吐 +3.87%、CPU/请求 −3.21%，双方 A/A 通过；16 KiB 和 NGINX 对照未通过完整校准，不能据此外推整体性能。
 
 完整内核的[后续优化与 NGINX 对照](validation-hyper-performance-2026-09-30.md)复用 HTTP/1 提示响应队列、保留已解析的普通代理 URI，并合并小文件读取。普通 1 KiB 代理分配/重分配调用从约 36.5 降到 30.6 次/请求，累计申请字节减少约 43%。最终 90 窗零错误，但没有场景同时通过优化前后或 NGINX 对照的完整校准；静态文件峰值内存也更高，不能宣布稳定吞吐收益或性能对等。
 
-使用 `--engine hyper|pingora` 或 `RGNIX_ENGINE` 选择内核，CLI 覆盖同名环境变量。该选择覆盖旧 `--experimental-hyper[=true|false]` 和 `RGNIX_EXPERIMENTAL_HYPER`；没有任何选择时走 Hyper（未编入 Hyper 的精简构建使用 Pingora）。旧参数仍可使用，显式 false 固定选择 Pingora，用于显式回退。Hyper 启动失败不会静默切换内核。`check`、`serve` 使用相同的内核兼容性校验；`check` 不绑定监听器，也不验证上游可达性。`cargo build --no-default-features` 生成 Pingora-only 二进制，显式选择 Hyper 会报告不可用。
+Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作为兼容参数；旧 `--experimental-hyper` 已移除，应从部署脚本和环境中删除。`check` 和 `serve` 使用同一配置校验；`check` 不绑定监听器，也不验证上游可达性。
 
-同一个二进制可运行两种数据面，便于排除编译器、依赖版本和构建配置差异。Hyper 使用独立的 Tokio 进程宿主负责 worker、信号和有界退出，仍复用 Pingora 的后台服务接口、管理接口和错误类型。业务 HTTP/1、HTTP/2 的协议处理、上游连接池及流式传输由 Hyper 负责；可选 HTTP/3 使用 Quinn/h3 并共享同一请求策略。认证、RGL、租户准入、后端选择和响应策略与 Pingora 共用实现。
+业务及管理/准入 HTTP 均由 Hyper 处理，后台服务、信号及有界退出由 Tokio 原生宿主管理。管理端口和准入端口不占业务连接预算，各自最多接受 128 个在途连接；首部与 TLS 握手限制 5 秒，完整控制连接限制 30 秒，JSON 正文继续限制为 1 MiB 和 5 秒总期限。控制接口使用 HTTP/1 并在响应后关闭连接。TLS 准入证书按新连接读取当前已接受版本，非法轮换保留上一有效身份。
+
+准入 TLS 共享基础上下文但禁用会话恢复，每次新 SSL 连接仍安装当前证书；异步 TLS I/O 复用业务端的线程局部错误队列隔离。详细边界见[单引擎说明](hyper-only.md)。
 
 ## 已接入的产品能力
 
 - 配置解析、不可变请求快照、虚拟主机、精确/前缀路由和 `proxy_pass` URI 语义。
 - 直接响应、请求/响应头、变量、可信代理地址解析、IP 访问控制、加权轮询/最少连接/hash 后端选择。
-- 进程、路由和后端并发预算、本地限速、请求体大小限制；流式转发，关闭自动重试。
+- 进程、路由和后端并发预算、本地限速、请求体大小限制；支持流式或完整请求缓冲，并按[请求策略](proxy-request.md)限制上游重试。
 - 上游连接及读写空闲超时、下游 keepalive、请求取消和有界优雅退出。
 - RGL/Wasm 请求和响应钩子、前缀/完整 body 检查，认证、租户隔离、灰度和有界镜像。
 - TLS/SNI、HTTP/2/h2c、gRPC/trailers、WebSocket、静态文件和压缩。
@@ -38,7 +42,7 @@ Linux GNU 上可同时启用 `--features hyper-experimental,jemalloc`。jemalloc
 ```sh
 rgnix ingress --engine hyper --ingress-class rgnix --publish-service namespace/service
 rgnix gateway --engine hyper --gateway namespace/name --publish-service namespace/service
-# Helm 使用包含 hyper-experimental 特性的镜像：
+# Helm 使用当前源码构建的镜像：
 helm upgrade --install rgnix charts/rgnix --set engine=hyper
 ```
 
@@ -54,13 +58,13 @@ CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中
 - HTTP/2 响应头和 DATA 流控分别使用每个 stream 的读写期限；其他 stream 的活动不能延长它们。当前 stream 的上传进展可以延长自己的响应头期限。
 - Hyper 请求 future 同时覆盖上传和等待响应头。无法可靠区分的上游 I/O 超时使用 `upstream_timeout` 错误标签；响应 body 读超时仍使用 `read_timeout`，来源标签为 `upstream`。没有伪造分阶段时间。
 - `rgnix_upstream_connect_seconds{backend,reused}` 记录连接获取时间和是否复用。新增 `rgnix_hyper_connections`、`rgnix_hyper_connection_rejections_total`、`rgnix_hyper_tls_handshake_errors_total`。标签不包含请求路径或任意域名。
-- Hyper 每个 worker 使用独立的单线程 Tokio reactor，连接及其显式 HTTP/1 上游池在该 worker 内推进。Linux 多 worker 使用 SO_REUSEPORT 分配新连接；其他平台共用接受 socket，但本轮只在 Linux 验证。HTTP/2 和 ALPN 自动协商继续共享客户端池以保留跨 worker 多路复用；各 stream 的超时仍独立。进程连接、请求、租户和后端预算，以及空闲上游总预算继续共享。Pingora 保留原有调度模式；对照包含这项 worker 和池归属调整，不能归因为单一 parser 优化。
+- Hyper 每个 worker 使用独立的单线程 Tokio reactor，连接及其显式 HTTP/1 上游池在该 worker 内推进。Linux 多 worker 使用 SO_REUSEPORT 分配新连接；其他平台共用接受 socket，但本轮只在 Linux 验证。HTTP/2 和 ALPN 自动协商继续共享客户端池以保留跨 worker 多路复用；各 stream 的超时仍独立。进程连接、请求、租户和后端预算，以及空闲上游总预算继续共享。历史对照包含 worker 和池归属调整，不能归因为单一 parser 优化。
 - 无策略普通 HTTP/1 代理使用 worker 归属的池，由当前请求和响应 body 共同驱动 Hyper Connection future；不为每个上游连接和流式归还额外调度任务。池内部短 mutex 只保护快照跨线程释放所需的 Send/Sync 所有权，普通数据 worker 不共享此池。取消、未完成 body、EOF 或异常连接不归还；复用前检查关闭/到期，后台按原有最小清理间隔淘汰闲置连接。HTTP/2、Auto、升级、隧道及完整策略路径继续使用 legacy client。全局闲置上限与最旧连接淘汰语义保持一致。
 - 请求并发准入使用非等待的进程级原子预算，不按 worker 平分额度。热指标以有界 producer 分片写入，scrape 同步汇总；指标名称、标签、全部耗时直方图和观察次数不变。时间仍使用精确时钟，未用粗时钟改变超时或亚毫秒时长。
 - 普通 H1 的连接目标 URI 仅在池未命中时构造；转发保持 origin-form 路径/查询串和配置 Host，绝对 URI 也只做必要的 origin-form 转换。TCP 目标和 TLS 校验名称仍由所选后端确定。无百分号路径直接借用，编码路径保留严格转义、UTF-8 和归一化检查。见[指令精简验证](validation-hyper-instructions2-2026-10-24.md)。
 - 单线程原生服务 reactor 当前每 32 次任务轮询检查外部 I/O 和定时器事件；早期尾延迟试验使用 16，后续[NGINX 对照调优](validation-hyper-nginx-tuning-2026-10-24.md)选为 32。这不能抢占单次 poll 内的同步阻塞或消除宿主暂停，默认心跳仍为 250 ms；本轮指令精简没有改动该间隔。
 - 静态文件复用安全打开、条件请求和 Range 选择逻辑。Linux 明文 H1.1 且不启用压缩时使用已安全打开的文件描述符进行 sendfile；每次最多 64 KiB，256 KiB 后让出调度。TLS/H2/H3/压缩继续流式发送。文件截断会关闭不完整响应；指标和许可在传输完成或失败时结算。
-- Hyper 顺序处理 HTTP/1 流水线请求；显式选择 Pingora 时配置关闭 pipelining，发送首个响应后关闭连接。
+- Hyper 顺序处理 HTTP/1 流水线请求。
 
 ### 连接隔离参数
 
@@ -79,7 +83,11 @@ TCP 待建预算覆盖 PROXY 解析、TLS 握手和第一份完整请求首部�
 
 可信前置代理、NAT 或压测客户端共享 IP 时，应按预期并发提高两个 IP 限额。监听器上限保留地址间容量，未用额度不会自动借给其他地址；原有租户请求预算继续执行，这不是租户级进程/内存隔离。来源计数仅保留仍有连接的 IP，表大小受总连接预算约束。
 
-源码 Docker 构建与未来原生发行包启用 `http3,jemalloc`，同一产物默认使用 Hyper，可显式选择 Pingora。发布门槛覆盖两种模式的产品流程、原生发行二进制的 Hyper/HTTP3 回归，以及相同镜像的两种 Gateway 模式。新增门槛的远端运行仍需对应版本 CI 确认；当前实现与本地范围见[主内核加固记录](validation-hyper-primary-2026-10-01.md)。
+源码 Docker 构建与未来原生发行包启用 `http3,jemalloc`，仅使用 Hyper。发布门槛覆盖产品流程、原生发行二进制的 Hyper/HTTP3 回归，以及 Gateway 模式。新增门槛的远端运行仍需对应版本 CI 确认；当前实现与本地范围见[主内核加固记录](validation-hyper-primary-2026-10-01.md)。
+
+## 代理缓存与缓冲
+
+文件模式同时支持[请求体缓冲与安全重试](proxy-request.md)。默认启用有界响应缓冲；可选 NGINX 风格磁盘缓存共享请求策略、保持 Vary 版本隔离，完整配置与资源/取消边界见[缓存与缓冲](proxy-cache.md)。HTTP/1、HTTP/2 和 HTTP/3 复用同一实现。新增缓冲默认行为后的容量/P99 需要重新测量，历史性能记录不能直接用于这一版。
 
 ## 可选 HTTP/3
 
@@ -114,11 +122,10 @@ QUIC TLS 1.3 会话恢复使用每个监听器、每个安全代次独立的 512
 
 ```sh
 python3 scripts/hyper_integration.py /path/to/rgnix
-python3 scripts/hyper_integration.py /path/to/rgnix --pingora
 python3 scripts/integration.py /path/to/rgnix
 ```
 
-使用 `scripts/benchmark_compare.py --plain-proxy --cases proxy-1k`，通过 `--rgnix-transport` 与 `--candidate-transport` 选择两种模式；两条程序路径可以指向同一个构建。A/A 时两种标签必须使用相同模式，分别校准 Pingora 和 Hyper。使用相同配置、CPU/并发、窗口长度和共同上游，门槛通过后才解释 A/B；不能用最小代理的结果代替产品路径。
+使用 `scripts/benchmark_compare.py --plain-proxy --cases proxy-1k` 对两个 Hyper 产物进行 A/A 或 A/B；保持相同配置、CPU/并发、窗口长度和共同上游，通过校准后才解释差异。
 
 [本轮实际验证记录](validation-hyper-product-2026-09-28.md)与[独立原型的历史结果](validation-hyper-prototype-2026-09-28.md)分开记录。功能接入与验收见[内核补齐验证记录](validation-hyper-kernel-2026-09-28.md)。此前性能记录对应当时的 HTTP/1 子集，不能直接代表补齐功能后的版本；当前没有新的 NGINX 性能对等或生产容量结论。
 

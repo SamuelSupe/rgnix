@@ -45,7 +45,7 @@ class Server:
                    if line.startswith(name + " ") or line.startswith(name + "{"))
 
     def drain(self, marker=None, path=None):
-        # The response can arrive before Pingora calls its completion logging hook.
+        # The response can arrive before the runtime calls its completion logging hook.
         if marker:
             wait_for(lambda: marker in (path or self.access).read_text())
         wait_for(lambda: self.metric("rgnix_file_logs_pending") == 0)

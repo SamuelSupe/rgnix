@@ -1,5 +1,7 @@
 pub mod bundle;
+mod cache;
 mod policy;
+mod request;
 mod security;
 pub(crate) mod syntax;
 mod upstream;
@@ -17,6 +19,7 @@ use syntax::Directive;
 #[derive(Clone, Default)]
 struct Scope {
     settings: Settings,
+    cache_zones: BTreeMap<String, crate::cache::ZoneConfig>,
     action: Option<Action>,
     script: Option<PathBuf>,
     cert: Option<PathBuf>,
@@ -71,6 +74,7 @@ pub(crate) fn load_nodes(
     let mut result = RuntimeSnapshot::empty(vec![]);
     result.version = version;
     let mut scope = Scope::default();
+    scope.settings.proxy_request = Default::default();
     scope.settings.root = base.join("html");
     for n in http {
         if n.name != "server" && n.name != "upstream" {
@@ -124,6 +128,7 @@ pub(crate) fn load_nodes(
             listens.push(("0.0.0.0:80".parse()?, false, false, false));
         }
         let mut routes = vec![];
+        let mut seen_matchers = std::collections::HashSet::new();
         for n in children.iter().filter(|n| n.name == "location") {
             let matcher = match n.args.as_slice() {
                 [p] if p.starts_with('/') => PathMatch::NginxPrefix(p.clone()),
@@ -134,7 +139,7 @@ pub(crate) fn load_nodes(
                 ),
             };
             ensure!(
-                !routes.iter().any(|r: &Arc<Route>| r.matcher == matcher),
+                seen_matchers.insert(matcher.clone()),
                 "{}: duplicate location",
                 n.source
             );
@@ -224,8 +229,8 @@ pub(crate) fn load_nodes(
                     server.source
                 );
             }
+            let first = !listener_map.contains_key(&address);
             listener_map.insert(address, listener);
-            let first = !result.hosts.iter().any(|h| h.listener == address);
             if explicit_default {
                 for host in &mut result.hosts {
                     if host.listener == address {
@@ -274,37 +279,56 @@ pub(crate) fn load_nodes(
         .flat_map(|host| &host.routes)
         .any(|route| route.script.is_some());
     // Bind aliases after every location is loaded, including HTTPS uses declared later.
+    let mut by_hostname: std::collections::HashMap<String, BTreeMap<bool, Arc<Backend>>> =
+        std::collections::HashMap::new();
+    for (key, backend) in &result.backends {
+        if key.contains("://") {
+            by_hostname
+                .entry(backend.hostname.clone())
+                .or_default()
+                .insert(backend.tls, backend.clone());
+        }
+    }
     for upstream in http.iter().filter(|n| n.name == "upstream") {
         let name = &upstream.args[0];
-        let transports: BTreeMap<_, _> = result
-            .backends
-            .iter()
-            .filter(|(key, backend)| key.contains("://") && &backend.hostname == name)
-            .map(|(_, backend)| (backend.tls, backend.clone()))
-            .collect();
-        ensure!(
-            !has_scripts || transports.len() <= 1,
-            "{}: upstream {name} uses both HTTP and HTTPS; its script backend alias is ambiguous",
-            upstream.source
-        );
-        if transports.len() == 1 {
-            result
-                .backends
-                .insert(name.clone(), transports.into_values().next().unwrap());
+        if let Some(transports) = by_hostname.remove(name) {
+            ensure!(
+                !has_scripts || transports.len() <= 1,
+                "{}: upstream {name} uses both HTTP and HTTPS; its script backend alias is ambiguous",
+                upstream.source
+            );
+            if transports.len() == 1 {
+                result
+                    .backends
+                    .insert(name.clone(), transports.into_values().next().unwrap());
+            }
         }
     }
     // Health and data connections must use the same identity. A named group can
     // be used with different CA/SNI/client certificates in different locations.
-    let base_backends = result.backends.clone();
-    for host in &mut result.hosts {
-        for route in &mut host.routes {
-            let route = Arc::make_mut(route);
-            for key in route.allowed_backends.values_mut() {
-                if let Some(backend) = base_backends.get(key)
-                    && backend.options.health.is_some()
-                {
-                    let profile = &route.settings.upstream;
-                    let configured_key = format!("{key}#tls-{:016x}", profile.pool_key());
+    let health_backends: std::collections::HashMap<String, Arc<Backend>> = result
+        .backends
+        .iter()
+        .filter(|(_, b)| b.options.health.is_some())
+        .map(|(k, b)| (k.clone(), b.clone()))
+        .collect();
+    if !health_backends.is_empty() {
+        for host in &mut result.hosts {
+            for route in &mut host.routes {
+                let needs_action = matches!(&route.action, Action::Proxy { backend, .. } if health_backends.contains_key(backend));
+                let needs_allowed = route
+                    .allowed_backends
+                    .values()
+                    .any(|k| health_backends.contains_key(k));
+                if !needs_action && !needs_allowed {
+                    continue;
+                }
+                let route = Arc::make_mut(route);
+                let profile = route.settings.upstream.clone();
+                let pool_key = profile.pool_key();
+                let mut ensure_configured = |key: &str| -> Option<String> {
+                    let backend = health_backends.get(key)?;
+                    let configured_key = format!("{key}#tls-{pool_key:016x}");
                     result
                         .backends
                         .entry(configured_key.clone())
@@ -317,12 +341,17 @@ pub(crate) fn load_nodes(
                             configured.profile = profile.clone();
                             Arc::new(configured)
                         });
-                    if let Action::Proxy { backend, .. } = &mut route.action
-                        && backend == key
-                    {
-                        *backend = configured_key.clone();
+                    Some(configured_key)
+                };
+                if let Action::Proxy { backend, .. } = &mut route.action
+                    && let Some(configured_key) = ensure_configured(backend)
+                {
+                    *backend = configured_key;
+                }
+                for key in route.allowed_backends.values_mut() {
+                    if let Some(configured_key) = ensure_configured(key) {
+                        *key = configured_key;
                     }
-                    *key = configured_key;
                 }
             }
         }
@@ -340,6 +369,7 @@ fn build_route(
     compiler: &Compiler,
     snapshot: &mut RuntimeSnapshot,
 ) -> Result<Arc<Route>> {
+    cache::resolve(&mut scope)?;
     ensure!(
         scope.settings.security.mtls.mode == crate::security::mtls::Mode::Off
             || scope.settings.security.mtls.store.is_some(),
@@ -411,11 +441,15 @@ fn build_route(
         .as_ref()
         .map(|p| compiler.load(p))
         .transpose()?;
-    let allowed_backends = snapshot
-        .backends
-        .keys()
-        .map(|key| (key.clone(), key.clone()))
-        .collect();
+    let allowed_backends = if script.is_some() {
+        snapshot
+            .backends
+            .keys()
+            .map(|key| (key.clone(), key.clone()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     Ok(Arc::new(Route {
         metrics: Default::default(),
         id,
@@ -450,6 +484,15 @@ fn proxy_url(value: &str) -> Result<url::Url> {
 }
 
 fn reset_header_inheritance(scope: &mut Scope, nodes: &[Directive]) {
+    if nodes.iter().any(|n| n.name == "proxy_cache_valid") {
+        scope.settings.proxy.valid.clear();
+    }
+    if nodes.iter().any(|n| n.name == "proxy_cache_bypass") {
+        scope.settings.proxy.bypass.clear();
+    }
+    if nodes.iter().any(|n| n.name == "proxy_no_cache") {
+        scope.settings.proxy.no_cache.clear();
+    }
     if nodes.iter().any(|n| n.name == "set_real_ip_from") {
         scope.settings.identity.trusted.clear();
     }
@@ -481,7 +524,11 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             return Ok(());
         }
         leaf(n)?;
-        if policy::apply(s, n)? || security::apply(s, n, base, context)? {
+        if cache::apply(s, n, base, context)?
+            || request::apply(s, n, base)?
+            || policy::apply(s, n)?
+            || security::apply(s, n, base, context)?
+        {
             return Ok(());
         }
         match n.name.as_str() {
@@ -674,11 +721,7 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             }
             "rgnix_connect" => {
                 one(n)?;
-                s.settings.connect_tunnel = match n.args[0].as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => bail!("rgnix_connect expects on/off"),
-                };
+                s.settings.connect_tunnel = policy::switch(&n.args[0])?;
             }
             "ssl_certificate" => {
                 one(n)?;
@@ -693,11 +736,7 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             "http2" => {
                 one(n)?;
                 ensure!(context != "location", "http2 is not valid in location");
-                s.http2 = match n.args[0].as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => bail!("http2 expects on/off"),
-                };
+                s.http2 = policy::switch(&n.args[0])?;
             }
             "http3" => {
                 one(n)?;
@@ -706,11 +745,7 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                     "HTTP/3 requires the http3 build feature"
                 );
                 ensure!(context != "location", "http3 belongs in http or server");
-                s.settings.http3 = match n.args[0].as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => bail!("http3 expects on/off"),
-                };
+                s.settings.http3 = policy::switch(&n.args[0])?;
             }
             "rgnix_script" => {
                 one(n)?;
@@ -782,6 +817,7 @@ pub fn validate_variables(value: &str) -> Result<()> {
                     | "remote_addr"
                     | "realip_remote_addr"
                     | "proxy_host"
+                    | "upstream_cache_status"
                     | "proxy_add_x_forwarded_for"
             ) || variable.starts_with("http_") && variable.len() > 5,
             "unsupported variable ${variable}"
@@ -864,7 +900,11 @@ pub(crate) fn duration(s: &str) -> Result<Duration> {
     } else if let Some(n) = s.strip_suffix('s') {
         (n, 1000)
     } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60000)
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400_000)
     } else {
         (s, 1000)
     };

@@ -19,7 +19,7 @@ from integration import certificate, free_port, request, wait_for
 
 
 CASES = ["return", "static", "proxy-1k", "proxy-16k", "header", "body", "tls"]
-MINIMAL_ENGINES = {"pingora", "hyper", "hyper-control"}
+MINIMAL_ENGINES = {"hyper", "hyper-control"}
 PATHS = {"return": "/return", "static": "/static.bin", "proxy-1k": "/proxy-1k",
          "proxy-16k": "/proxy-16k", "header": "/route-header", "body": "/route-body", "tls": "/proxy-1k"}
 BODY_SIZE = 65536
@@ -401,12 +401,11 @@ def main():
         parser.add_argument(f"--{engine}", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, help="additional rgnix binary using exactly the same configuration")
     parser.add_argument("--plain-proxy", action="store_true", help="only common plain HTTP/1 proxy configuration; no TLS/static/RGL routes")
-    parser.add_argument("--rgnix-transport", choices=["pingora", "hyper"], default="pingora")
-    parser.add_argument("--candidate-transport", choices=["pingora", "hyper"], default="pingora")
-    parser.add_argument("--pingora", type=Path, help="minimal_proxy example; diagnostic proxy-only baseline without product policies")
+    parser.add_argument("--rgnix-transport", choices=["hyper"], default="hyper")
+    parser.add_argument("--candidate-transport", choices=["hyper"], default="hyper")
     parser.add_argument("--hyper", type=Path, help="experimental Hyper HTTP/1 proxy; no product policies")
     parser.add_argument("--hyper-control", type=Path, help="same Hyper binary for interleaved A/A calibration")
-    parser.add_argument("--engines", nargs="+", choices=["rgnix", "candidate", "nginx", "openresty", "pingora", "hyper", "hyper-control"],
+    parser.add_argument("--engines", nargs="+", choices=["rgnix", "candidate", "nginx", "openresty", "hyper", "hyper-control"],
                         help="engines to measure; defaults to all supplied binaries")
     parser.add_argument("--wrk", default="wrk")
     parser.add_argument("--work-dir", type=Path, required=True, help="new directory on a native Linux filesystem")
@@ -429,8 +428,6 @@ def main():
         parser.error("--plain-proxy requires --cases proxy-1k and/or proxy-16k")
     if args.engines and "candidate" in args.engines and not args.candidate:
         parser.error("--engines candidate requires --candidate")
-    if args.engines and "pingora" in args.engines and not args.pingora:
-        parser.error("--engines pingora requires --pingora")
     for name in ["hyper", "hyper-control"]:
         if args.engines and name in args.engines and not getattr(args, name.replace("-", "_")):
             parser.error(f"--engines {name} requires --{name}")
@@ -514,7 +511,7 @@ def main():
                                "--upstream-keepalive-pool-size", str(KEEPALIVE_PER_WORKER),
                                "--shutdown-grace-seconds", "0", "--shutdown-timeout-seconds", "5"]
                     if getattr(args, f"{engine}_transport") == "hyper":
-                        command.append("--experimental-hyper")
+                        command.extend(["--engine", "hyper"])
                         if "--hyper-max-handshakes-per-ip" in product_help[engine]:
                             # The benchmark intentionally originates all traffic from one trusted IP.
                             command += ["--hyper-max-handshakes", "4096", "--hyper-max-handshakes-per-ip", "4096",

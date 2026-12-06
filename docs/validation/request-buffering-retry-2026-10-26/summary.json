@@ -1,0 +1,39 @@
+{
+  "date": "2026-10-26",
+  "environment": {
+    "platform": "OrbStack Ubuntu 25.10 aarch64",
+    "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+    "rustc": "1.97.1",
+    "nginx": "1.28.0"
+  },
+  "baseline_binary_sha256": "50b2dc502fa31d45d7a84696e7913d4c307605fee6ae6fc98bf9c9ae34792aba",
+  "candidate_binary_sha256": "256fd4f8d1738c470f8078f52f02d7e815b11fdf7be4061aebd113c87dc30d65",
+  "source_files": 514,
+  "source_manifest_sha256": "55c065a989f405e9210099f6173698036de1d16c5364c6dbf4506cf1243187d2",
+  "checks": {
+    "rust_unit": {
+      "passed": 52,
+      "ignored": 1
+    },
+    "request_release": 77,
+    "nginx_reference": 57,
+    "cache_release": 69,
+    "cache_debug": 69,
+    "protocols_release": 76,
+    "hyper_debug": 84,
+    "product_debug": 119,
+    "gateway_debug_fixture": 164,
+    "migration_debug": 12,
+    "integration_release": 107,
+    "clippy": "passed",
+    "pingora_only_check": "passed",
+    "pingora_integration": "failed configured Date preservation; reproduced in frozen baseline"
+  },
+  "not_run": [
+    "new feature capacity/P99 qualification",
+    "new feature long duration mixed load",
+    "new feature Kubernetes multi-replica runtime",
+    "amd64",
+    "disk-full fault injection"
+  ]
+}

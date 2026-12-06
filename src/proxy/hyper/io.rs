@@ -18,7 +18,7 @@ use tokio::{
 
 pub(super) const DELIVERY_TIMEOUT: u8 = 3;
 
-pub(super) struct Connection {
+pub(crate) struct Connection {
     pub admission: Option<Arc<super::admission::Lease>>,
     pub tls: bool,
     pub proxy_address: Option<std::net::SocketAddr>,

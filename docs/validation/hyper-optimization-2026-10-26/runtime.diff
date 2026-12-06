@@ -1,0 +1,240 @@
+--- before/src/runtime/http.rs
++++ after/src/runtime/http.rs
+@@ -38,7 +38,10 @@
+ pub(crate) struct Listener {
+     socket: Mutex<Option<std::net::TcpListener>>,
+     handler: Arc<dyn Handler>,
+-    certificate: Option<crate::admission::tls::ReloadingCertificate>,
++    tls: Option<(
++        openssl::ssl::SslContext,
++        crate::admission::tls::ReloadingCertificate,
++    )>,
+ }
+ impl Listener {
+     pub fn bind(
+@@ -48,10 +51,23 @@
+     ) -> Result<Self> {
+         let socket = std::net::TcpListener::bind(address)?;
+         socket.set_nonblocking(true)?;
++        let tls = if let Some(certificate) = certificate {
++            let mut builder =
++                openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
++            builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
++            // Each new SSL installs the current certificate. Resumption must not
++            // authenticate a withdrawn identity through this shared context.
++            builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
++            builder.set_num_tickets(0)?;
++            builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
++            Some((builder.build().into_context(), certificate))
++        } else {
++            None
++        };
+         Ok(Self {
+             socket: Mutex::new(Some(socket)),
+             handler: Arc::new(handler),
+-            certificate,
++            tls,
+         })
+     }
+ }
+@@ -99,21 +115,16 @@
+                     };
+                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
+                     let handler = self.handler.clone();
+-                    let certificate = self.certificate.clone();
++                    let tls = self.tls.clone();
+                     connections.spawn(async move {
+                         let _permit = permit;
+                         // Bound TLS, request headers, handler execution and response delivery.
+                         let result = tokio::time::timeout(Duration::from_secs(30), async move {
+-                            if let Some(certificate) = certificate {
+-                                let mut builder = openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
+-                                builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
+-                                builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
+-                                builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
+-                                let mut ssl = openssl::ssl::Ssl::new(builder.build().context())?;
++                            if let Some((context, certificate)) = tls {
++                                let mut ssl = openssl::ssl::Ssl::new(&context)?;
+                                 certificate.install(&mut ssl)?;
+-                                let mut stream = tokio_openssl::SslStream::new(ssl, stream)?;
+-                                tokio::time::timeout(Duration::from_secs(5), std::pin::Pin::new(&mut stream).accept()).await??;
+-                                serve(stream, handler).await
++                                let stream = crate::proxy::hyper::tls::accept_ssl(ssl, stream, Duration::from_secs(5)).await?;
++                                serve(crate::proxy::hyper::tls::Stream::Tls(Box::new(stream)), handler).await
+                             } else { serve(stream, handler).await }
+                         }).await;
+                         if let Ok(Err(error)) = result { log::debug!("control HTTP: {error}"); }
+--- before/src/proxy/hyper/responses.rs
++++ after/src/proxy/hyper/responses.rs
+@@ -269,7 +269,13 @@
+             let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+             let data = match frame {
+                 Some(Ok(frame)) => match frame.into_data() {
+-                    Ok(data) => Some(data),
++                    Ok(data) => {
++                        self.ended = self.inner.is_end_stream();
++                        if data.is_empty() && !self.ended {
++                            continue;
++                        }
++                        Some(data)
++                    }
+                     Err(trailer) => {
+                         self.trailer = Some(trailer);
+                         self.ended = true;
+@@ -308,3 +314,88 @@
+         self.ended && self.trailer.is_none()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use http_body_util::BodyExt;
++    use std::io::Read;
++
++    fn encoded(inner: Payload, encoding: &str) -> Encoded {
++        let policy = crate::compression::Compression {
++            gzip: 3,
++            brotli: 4,
++            ..Default::default()
++        };
++        let compression = crate::compression::Encoder::new(
++            encoding,
++            &policy,
++            &mut crate::headers::response(200).unwrap(),
++        )
++        .unwrap();
++        Encoded {
++            inner,
++            compression,
++            trailer: None,
++            ended: false,
++        }
++    }
++    fn decode(encoding: &str, data: &[u8]) -> Vec<u8> {
++        let mut output = Vec::new();
++        if encoding == "gzip" {
++            flate2::read::GzDecoder::new(data)
++                .read_to_end(&mut output)
++                .unwrap();
++        } else {
++            brotli::Decompressor::new(data, 4096)
++                .read_to_end(&mut output)
++                .unwrap();
++        }
++        output
++    }
++
++    #[tokio::test]
++    async fn terminal_compressed_frame_completes_the_representation() {
++        let expected = Bytes::from(vec![b'x'; 64 * 1024]);
++        for encoding in ["gzip", "br"] {
++            let mut body = encoded(Payload::Full(Full::new(expected.clone())), encoding);
++            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
++            assert!(
++                body.is_end_stream(),
++                "{encoding} needs an unnecessary extra poll"
++            );
++            assert_eq!(decode(encoding, &frame), expected);
++            assert!(body.frame().await.is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn empty_upstream_frames_do_not_create_compressed_progress() {
++        for encoding in ["gzip", "br"] {
++            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++            let stream = futures::stream::unfold(rx, |mut rx| async {
++                rx.recv().await.map(|f| (Ok::<_, BoxError>(f), rx))
++            });
++            let mut body = encoded(
++                Payload::Stream(Box::pin(http_body_util::StreamBody::new(stream))),
++                encoding,
++            );
++            tx.send(Frame::data(Bytes::new())).unwrap();
++            assert!(
++                tokio::time::timeout(std::time::Duration::from_millis(20), body.frame())
++                    .await
++                    .is_err(),
++                "{encoding} emitted bytes for an empty upstream frame"
++            );
++            tx.send(Frame::data(Bytes::from_static(b"payload")))
++                .unwrap();
++            let mut trailers = http::HeaderMap::new();
++            trailers.insert("x-checksum", http::HeaderValue::from_static("complete"));
++            tx.send(Frame::trailers(trailers.clone())).unwrap();
++            drop(tx);
++            let received = body.collect().await.unwrap();
++            assert_eq!(received.trailers(), Some(&trailers));
++            assert_eq!(decode(encoding, &received.to_bytes()), b"payload");
++        }
++    }
++}
+--- before/src/proxy/hyper/mod.rs
++++ after/src/proxy/hyper/mod.rs
+@@ -15,7 +15,7 @@
+ mod request;
+ mod responses;
+ mod retry;
+-mod tls;
++pub(crate) mod tls;
+ mod tunnel;
+ mod upload;
+ mod upstream;
+--- before/src/proxy/hyper/tls.rs
++++ after/src/proxy/hyper/tls.rs
+@@ -86,12 +86,20 @@
+     socket: TcpStream,
+ ) -> Result<tokio_openssl::SslStream<TcpStream>> {
+     let ssl = Ssl::new(acceptor.context())?;
++    accept_ssl(ssl, socket, Duration::from_secs(10)).await
++}
++
++pub(crate) async fn accept_ssl(
++    ssl: Ssl,
++    socket: TcpStream,
++    timeout: Duration,
++) -> Result<tokio_openssl::SslStream<TcpStream>> {
+     let mut stream = tokio_openssl::SslStream::new(ssl, socket)?;
+     let handshake = futures::future::poll_fn(|cx| {
+         clear_errors();
+         Pin::new(&mut stream).poll_accept(cx)
+     });
+-    tokio::time::timeout(Duration::from_secs(10), handshake).await??;
++    tokio::time::timeout(timeout, handshake).await??;
+     Ok(stream)
+ }
+ 
+@@ -146,7 +154,7 @@
+     Ok(Stream::Tls(Box::new(stream)))
+ }
+ 
+-pub(super) enum Stream {
++pub(crate) enum Stream {
+     Plain(TcpStream),
+     Tls(Box<tokio_openssl::SslStream<TcpStream>>),
+ }
+--- before/scripts/ingress_recovery.py
++++ after/scripts/ingress_recovery.py
+@@ -291,9 +291,21 @@
+                 return hashlib.sha256(ssl.PEM_cert_to_DER_cert((admission_directory / "cert.pem").read_text())).hexdigest()
+             previous = admission_certificate()
+             check("Native admission TLS serves the current certificate", previous == expected_certificate())
++            sessions = []
++            for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
++                context = ssl._create_unverified_context()
++                context.minimum_version = context.maximum_version = version
++                with context.wrap_socket(socket.create_connection(("127.0.0.1", admission_port), timeout=3), server_hostname="admission.test") as connection:
++                    connection.sendall(b"GET /admission/ingress HTTP/1.1\r\nHost: admission.test\r\nConnection: close\r\n\r\n")
++                    response = http.client.HTTPResponse(connection)
++                    response.begin(); response.read()
++                    sessions.append((context, connection.session))
+             certificate(admission_directory, 2, ("admission.test",))
+             wait_for(admission_certificate, expected_certificate())
+             accepted = admission_certificate()
++            for context, session in sessions:
++                with context.wrap_socket(socket.create_connection(("127.0.0.1", admission_port), timeout=3), server_hostname="admission.test", session=session) as connection:
++                    check(f"Admission TLS {context.maximum_version.name} cannot resume a withdrawn certificate", not connection.session_reused and hashlib.sha256(connection.getpeercert(binary_form=True)).hexdigest() == accepted)
+             (admission_directory / "cert.pem").write_text("invalid certificate")
+             time.sleep(2.2)
+             check("Invalid admission certificate rotation retains the last valid identity", admission_certificate() == accepted)

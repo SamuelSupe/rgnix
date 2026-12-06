@@ -1,9 +1,10 @@
 use crate::script::RequestData;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -60,25 +61,19 @@ impl Key {
         request: &RequestData,
         claims: &std::collections::BTreeMap<String, String>,
     ) -> String {
+        self.value_ref(request, claims).into_owned()
+    }
+    pub(crate) fn value_ref<'a>(
+        &self,
+        request: &'a RequestData,
+        claims: &'a std::collections::BTreeMap<String, String>,
+    ) -> Cow<'a, str> {
         match self {
-            Self::Route => String::new(),
-            Self::Ip => request.remote_addr.clone(),
-            Self::Header(name) => request
-                .headers
-                .get(name)
-                .map(str::to_owned)
-                .unwrap_or_default(),
-            Self::Claim(name) => claims.get(name).cloned().unwrap_or_default(),
-            Self::Cookie(name) => request
-                .headers
-                .get("cookie")
-                .and_then(|v| {
-                    v.split(';')
-                        .filter_map(|p| p.trim().split_once('='))
-                        .find(|(k, _)| k == name)
-                        .map(|(_, v)| v.to_owned())
-                })
-                .unwrap_or_default(),
+            Self::Route => Cow::Borrowed(""),
+            Self::Ip => Cow::Borrowed(&request.remote_addr),
+            Self::Header(name) => Cow::Borrowed(request.headers.get(name).unwrap_or("")),
+            Self::Claim(name) => Cow::Borrowed(claims.get(name).map_or("", String::as_str)),
+            Self::Cookie(name) => Cow::Borrowed(request.headers.cookie(name).unwrap_or("")),
         }
     }
 }
@@ -110,30 +105,122 @@ impl Policy {
     }
 }
 
+type BucketKey = (u64, u64);
+
+fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> BucketKey {
+    fn feed<H: Hasher>(h: &mut H, route: &str, kind: u8, policy: &Policy, value: &str) {
+        route.hash(h);
+        0u8.hash(h);
+        kind.hash(h);
+        if let Some(r) = &policy.rate {
+            1u8.hash(h);
+            r.per_second.hash(h);
+            r.burst.hash(h);
+            hash_selector(&r.key, h);
+        } else {
+            0u8.hash(h);
+        }
+        if let Some(c) = &policy.concurrency {
+            1u8.hash(h);
+            c.limit.hash(h);
+            hash_selector(&c.key, h);
+        } else {
+            0u8.hash(h);
+        }
+        0u8.hash(h);
+        value.hash(h);
+    }
+    fn hash_selector<H: Hasher>(key: &Key, h: &mut H) {
+        match key {
+            Key::Route => 0u8.hash(h),
+            Key::Ip => 1u8.hash(h),
+            Key::Header(n) => {
+                2u8.hash(h);
+                n.hash(h);
+            }
+            Key::Cookie(n) => {
+                3u8.hash(h);
+                n.hash(h);
+            }
+            Key::Claim(n) => {
+                4u8.hash(h);
+                n.hash(h);
+            }
+        }
+    }
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    0x517c_c1b7_2722_0a95u64.hash(&mut h1);
+    feed(&mut h1, route, kind, policy, value);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+    feed(&mut h2, route, kind, policy, value);
+    (h1.finish(), h2.finish())
+}
+
+#[derive(Default)]
+struct Table {
+    buckets: HashMap<BucketKey, Bucket>,
+    // Ordered idle-bucket expiry index: only buckets with `active == 0` live here.
+    idle: BTreeSet<(Instant, u64, BucketKey)>,
+    next_seq: u64,
+}
+impl Table {
+    fn touch_idle(&mut self, key: BucketKey, old: Option<(Instant, u64)>, now: Instant) -> u64 {
+        if let Some((prev_t, prev_seq)) = old {
+            self.idle.remove(&(prev_t, prev_seq, key));
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.idle.insert((now, seq, key));
+        seq
+    }
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some(&(touched, seq, key)) = self.idle.first() {
+            if now.duration_since(touched) < Duration::from_secs(60) {
+                break;
+            }
+            self.idle.remove(&(touched, seq, key));
+            if self
+                .buckets
+                .get(&key)
+                .is_some_and(|b| b.active == 0 && b.seq == seq)
+            {
+                self.buckets.remove(&key);
+            }
+        }
+    }
+}
+
 pub struct Limiter {
     capacity: std::sync::atomic::AtomicUsize,
-    buckets: Mutex<HashMap<[u8; 32], Bucket>>,
+    table: Mutex<Table>,
 }
 struct Bucket {
     tokens: f64,
     active: u32,
     touched: Instant,
+    seq: u64,
 }
 pub struct Permit {
     limiter: Arc<Limiter>,
-    key: [u8; 32],
+    key: BucketKey,
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        if let Some(bucket) = self
-            .limiter
-            .buckets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.key)
-        {
+        let mut table = self.limiter.table.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let became_idle = if let Some(bucket) = table.buckets.get_mut(&self.key) {
             bucket.active = bucket.active.saturating_sub(1);
-            bucket.touched = Instant::now();
+            bucket.touched = now;
+            bucket.active == 0
+        } else {
+            false
+        };
+        if became_idle {
+            let seq = table.touch_idle(self.key, None, now);
+            if let Some(bucket) = table.buckets.get_mut(&self.key) {
+                bucket.seq = seq;
+            }
         }
     }
 }
@@ -142,14 +229,18 @@ impl Default for Limiter {
     fn default() -> Self {
         Self {
             capacity: std::sync::atomic::AtomicUsize::new(16384),
-            buckets: Default::default(),
+            table: Default::default(),
         }
     }
 }
 impl Limiter {
     pub(crate) fn observation(&self) -> (usize, usize) {
         (
-            self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            self.table
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .buckets
+                .len(),
             self.capacity.load(std::sync::atomic::Ordering::Relaxed),
         )
     }
@@ -168,61 +259,89 @@ impl Limiter {
             return Ok(None);
         }
         let capacity = self.capacity.load(std::sync::atomic::Ordering::Relaxed);
+        let conc_id = policy
+            .concurrency
+            .as_ref()
+            .map(|c| hash_bucket_key(route, 1, policy, &c.key.value_ref(request, claims)));
+        let rate_id = policy
+            .rate
+            .as_ref()
+            .map(|r| hash_bucket_key(route, 2, policy, &r.key.value_ref(request, claims)));
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if buckets.len() >= capacity {
-            buckets.retain(|_, b| {
-                b.active > 0 || now.duration_since(b.touched) < Duration::from_secs(60)
-            });
+        // Validate capacity for all required new buckets BEFORE inserting any bucket,
+        // and only scan expired idle buckets when insertion actually needs space.
+        let needed = usize::from(conc_id.is_some_and(|id| !table.buckets.contains_key(&id)))
+            + usize::from(
+                rate_id.is_some_and(|id| Some(id) != conc_id && !table.buckets.contains_key(&id)),
+            );
+        if needed > 0 && table.buckets.len() + needed > capacity {
+            table.evict_expired(now);
+            if table.buckets.len() + needed > capacity {
+                return Err(503);
+            }
         }
-        let key = |kind: &str, selector: &Key| -> [u8; 32] {
-            let policy = serde_json::to_string(policy).unwrap();
-            Sha256::digest(
-                format!(
-                    "{route}\0{kind}\0{policy}\0{}",
-                    selector.value(request, claims)
-                )
-                .as_bytes(),
-            )
-            .into()
-        };
-        let mut permit_key = None;
-        if let Some(c) = &policy.concurrency {
-            let id = key("concurrency", &c.key);
-            if !buckets.contains_key(&id) && buckets.len() >= capacity {
-                return Err(503);
-            }
-            let bucket = buckets.entry(id).or_insert(Bucket {
-                tokens: 0.0,
-                active: 0,
-                touched: now,
-            });
-            if bucket.active >= c.limit {
-                return Err(503);
-            }
-            permit_key = Some(id);
+        if let (Some(c), Some(id)) = (&policy.concurrency, conc_id)
+            && table.buckets.get(&id).is_some_and(|b| b.active >= c.limit)
+        {
+            return Err(503);
         }
-        if let Some(r) = &policy.rate {
-            let id = key("rate", &r.key);
-            if !buckets.contains_key(&id) && buckets.len() >= capacity {
-                return Err(503);
-            }
-            let bucket = buckets.entry(id).or_insert(Bucket {
+        if let (Some(r), Some(id)) = (&policy.rate, rate_id) {
+            let existed = table.buckets.contains_key(&id);
+            let old = if existed {
+                let b = &table.buckets[&id];
+                (b.active == 0).then_some((b.touched, b.seq))
+            } else {
+                None
+            };
+            let bucket = table.buckets.entry(id).or_insert(Bucket {
                 tokens: r.burst as f64,
                 active: 0,
                 touched: now,
+                seq: 0,
             });
             bucket.tokens = (bucket.tokens
                 + now.duration_since(bucket.touched).as_secs_f64() * r.per_second as f64)
                 .min(r.burst as f64);
-            bucket.touched = now;
+            let should_retrack = bucket.active == 0
+                && (!existed || now.duration_since(bucket.touched) >= Duration::from_secs(1));
+            let active_zero = bucket.active == 0;
             if bucket.tokens < 1.0 {
+                if !existed {
+                    let seq = table.touch_idle(id, None, now);
+                    let b = table.buckets.get_mut(&id).unwrap();
+                    b.touched = now;
+                    b.seq = seq;
+                } else {
+                    table.buckets.get_mut(&id).unwrap().touched = now;
+                    if should_retrack {
+                        let seq = table.touch_idle(id, old, now);
+                        table.buckets.get_mut(&id).unwrap().seq = seq;
+                    }
+                }
                 return Err(429);
             }
             bucket.tokens -= 1.0;
+            bucket.touched = now;
+            if active_zero && should_retrack {
+                let seq = table.touch_idle(id, old, now);
+                table.buckets.get_mut(&id).unwrap().seq = seq;
+            }
         }
-        Ok(permit_key.map(|key| {
-            let bucket = buckets.get_mut(&key).unwrap();
+        Ok(conc_id.map(|key| {
+            let old = table
+                .buckets
+                .get(&key)
+                .and_then(|b| (b.active == 0).then_some((b.touched, b.seq)));
+            if let Some((t, s)) = old {
+                table.idle.remove(&(t, s, key));
+            }
+            let bucket = table.buckets.entry(key).or_insert(Bucket {
+                tokens: 0.0,
+                active: 0,
+                touched: now,
+                seq: 0,
+            });
             bucket.active += 1;
             bucket.touched = now;
             Permit {

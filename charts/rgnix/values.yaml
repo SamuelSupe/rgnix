@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  # Released v0.5.0 is Pingora-only: set experimentalHyper.enabled=false for this tag.
+  # Use a development image built from this Hyper-only source tree.
   # For the default Hyper engine, override this tag with a tested development image.
   tag: "0.5.0"
   pullPolicy: IfNotPresent
@@ -54,11 +54,11 @@ shutdown:
   timeoutSeconds: 25
   terminationGracePeriodSeconds: 60
 threads: 2
-# null selects Hyper; set pingora to roll back. Hyper requires a current development image.
+# Hyper is the only engine. null retains the default.
 engine: null
-# Hyper settings require an image with the hyper-experimental Cargo feature and admission flags.
+# Hyper connection limits; this key is retained for values-file compatibility.
 experimentalHyper:
-  # Deprecated selector: true selects Hyper, false selects Pingora, null uses the chart default.
+  # Deprecated selector: leave null; false is rejected because Hyper is required.
   enabled: null
   maxConnections: 16384
   # 0 selects bounded automatic limits; override for trusted shared proxy/NAT sources.

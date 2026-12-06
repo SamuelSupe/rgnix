@@ -9,9 +9,8 @@ repository = "https://github.com/SamuelSupe/rgnix"
 readme = "README.md"
 
 [features]
-default = ["hyper-experimental"]
-hyper-experimental = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower-service", "dep:tokio-openssl", "dep:socket2"]
-http3 = ["hyper-experimental", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls"]
+default = []
+http3 = [ "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
@@ -19,6 +18,7 @@ anyhow = "1"
 arc-swap = "1"
 async-trait = "0.1"
 bytes = "1"
+brotli = "3.5"
 cap-std = "3"
 clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -28,15 +28,15 @@ futures = "0.3"
 glob = "0.3"
 http = "1"
 httpdate = "1"
-http-body-util = { version = "0.1.5", optional = true }
-hyper = { path = "vendor/hyper", version = "1.11.1", features = ["server", "client", "http1", "http2", "rgnix-full-body", "rgnix-reuse-buffer", "rgnix-extensions"], optional = true }
-hyper-util = { path = "vendor/hyper-util", version = "0.1.20", features = ["client-legacy", "server-auto", "http1", "http2", "tokio", "rgnix-sendfile"], optional = true }
+http-body-util = { version = "0.1.5" }
+hyper = { path = "vendor/hyper", version = "1.11.1", features = ["server", "client", "http1", "http2", "rgnix-full-body", "rgnix-reuse-buffer", "rgnix-extensions"] }
+hyper-util = { path = "vendor/hyper-util", version = "0.1.20", features = ["client-legacy", "server-auto", "http1", "http2", "tokio", "rgnix-sendfile"] }
 h3 = { version = "0.0.8", path = "vendor/h3", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
-tokio-openssl = { version = "0.6", optional = true }
-tower-service = { version = "0.3", optional = true }
+tokio-openssl = { version = "0.6" }
+tower-service = { version = "0.3" }
 ipnet = { version = "2", features = ["serde"] }
 hickory-resolver = "0.25"
 jsonwebtoken = "9.3"
@@ -49,7 +49,6 @@ openssl = "0.10"
 object = { version = "0.36.7", default-features = false, features = ["read", "elf"] }
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "logs", "trace"] }
 percent-encoding = "2"
-pingora = { version = "0.9", features = ["proxy", "openssl"] }
 prometheus = { version = "0.14", features = ["process"] }
 prost = "0.14"
 rand = "0.8"
@@ -68,7 +67,7 @@ wasmtime = { version = "38", default-features = false, features = ["cranelift", 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.14.0"
-socket2 = { version = "0.6", features = ["all"], optional = true }
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemallocator = { version = "0.6.1", optional = true }
@@ -78,13 +77,9 @@ tokio = { version = "1", features = ["test-util"] }
 
 [[example]]
 name = "gateway_deadlines"
-required-features = ["hyper-experimental"]
 
 [patch.crates-io]
 h3 = { path = "vendor/h3" }
-pingora-core = { path = "vendor/pingora-core" }
-pingora-proxy = { path = "vendor/pingora-proxy" }
-pingora-timeout = { path = "vendor/pingora-timeout" }
 
 [profile.release]
 lto = "thin"

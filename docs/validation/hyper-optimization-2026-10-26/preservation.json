@@ -1,0 +1,13 @@
+{
+  "preexisting_files": 403,
+  "deleted": [],
+  "modified": [
+    "src/runtime/http.rs",
+    "src/proxy/hyper/responses.rs",
+    "src/proxy/hyper/mod.rs",
+    "src/proxy/hyper/tls.rs",
+    "scripts/ingress_recovery.py"
+  ],
+  "all_vendor_files_unchanged": true,
+  "Cargo_toml_and_lock_unchanged": true
+}

@@ -1,0 +1,444 @@
+--- before/src/cache/storage.rs
++++ after/src/cache/storage.rs
+@@ -14,7 +14,7 @@
+     },
+     time::{Duration, SystemTime, UNIX_EPOCH},
+ };
+-use tokio::io::AsyncWriteExt;
++use tokio::io::{AsyncWriteExt, BufWriter};
+ 
+ const META_LIMIT: u64 = 64 * 1024;
+ const SUFFIX: &str = ".rgnix-cache";
+@@ -50,6 +50,15 @@
+                 .eq(values.iter().map(Vec::as_slice))
+         })
+     }
++    fn same_vary_fields(&self, other: &Self) -> bool {
++        self.vary
++            .iter()
++            .map(|(name, _)| name)
++            .eq(other.vary.iter().map(|(name, _)| name))
++    }
++    fn replaces(&self, old: &Self) -> bool {
++        self.vary == old.vary || !self.same_vary_fields(old)
++    }
+     fn id(&self) -> String {
+         format!(
+             "{:x}",
+@@ -59,6 +68,7 @@
+ }
+ 
+ struct Entry {
++    retired: bool,
+     headers: Arc<HeaderMap>,
+     readers: Arc<AtomicUsize>,
+     metadata: Arc<Metadata>,
+@@ -74,6 +84,21 @@
+     reserved: u64,
+     index_used: u64,
+     locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
++}
++impl Index {
++    fn remove_replaced(&mut self, metadata: &Metadata) {
++        if let Some(entries) = self.entries.get_mut(&metadata.key) {
++            entries.retain(|entry| {
++                if !metadata.replaces(&entry.metadata) {
++                    return true;
++                }
++                self.used -= entry.size;
++                self.index_used -= entry.index_size;
++                let _ = std::fs::remove_file(&entry.path);
++                false
++            });
++        }
++    }
+ }
+ 
+ pub(crate) struct Zone {
+@@ -203,6 +228,7 @@
+                     "inactive cache entry"
+                 );
+                 Ok(Entry {
++                    retired: false,
+                     headers,
+                     readers: Arc::new(AtomicUsize::new(0)),
+                     metadata: Arc::new(meta),
+@@ -215,20 +241,20 @@
+             match loaded {
+                 Ok(entry) => {
+                     let mut index = self.index.lock().unwrap();
+-                    if let Some(entries) = index.entries.get_mut(&entry.metadata.key)
+-                        && let Some(i) = entries
+-                            .iter()
+-                            .position(|e| e.metadata.vary == entry.metadata.vary)
++                    if index
++                        .entries
++                        .get(&entry.metadata.key)
++                        .is_some_and(|entries| {
++                            entries.iter().any(|old| {
++                                entry.metadata.replaces(&old.metadata)
++                                    && old.metadata.stored > entry.metadata.stored
++                            })
++                        })
+                     {
+-                        if entries[i].metadata.stored > entry.metadata.stored {
+-                            let _ = std::fs::remove_file(entry.path);
+-                            continue;
+-                        }
+-                        let old = entries.swap_remove(i);
+-                        index.used -= old.size;
+-                        index.index_used -= old.index_size;
+-                        let _ = std::fs::remove_file(old.path);
++                        let _ = std::fs::remove_file(entry.path);
++                        continue;
+                     }
++                    index.remove_replaced(&entry.metadata);
+                     index.used += entry.size;
+                     index.index_used += entry.index_size;
+                     index
+@@ -266,7 +292,7 @@
+                         .iter()
+                         .enumerate()
+                         .filter(|(_, e)| e.readers.load(Ordering::Relaxed) == 0)
+-                        .map(move |(i, e)| (key, i, e.accessed))
++                        .map(move |(i, e)| (key, i, (!e.retired, e.accessed)))
+                 })
+                 .min_by_key(|(_, _, at)| *at)
+                 .map(|(key, i, at)| (key.clone(), i, at));
+@@ -291,7 +317,7 @@
+                 .entries
+                 .get_mut(key)?
+                 .iter_mut()
+-                .find(|e| e.metadata.matches(headers))?;
++                .find(|e| !e.retired && e.metadata.matches(headers))?;
+             if now().saturating_sub(entry.accessed) >= self.config.inactive.as_millis() as u64 {
+                 return None;
+             }
+@@ -358,7 +384,12 @@
+                 .tempfile_in(path)
+         })
+         .await??;
+-        writer.file = Some(tokio::fs::File::from_std(temporary.reopen()?));
++        // Small upstream frames share a bounded write buffer; publication still
++        // waits for the body, metadata and footer to reach the underlying file.
++        writer.file = Some(BufWriter::with_capacity(
++            64 * 1024,
++            tokio::fs::File::from_std(temporary.reopen()?),
++        ));
+         writer.temporary = Some(temporary);
+         Ok(writer)
+     }
+@@ -368,7 +399,7 @@
+     zone: Arc<Zone>,
+     metadata: Metadata,
+     temporary: Option<tempfile::NamedTempFile>,
+-    file: Option<tokio::fs::File>,
++    file: Option<BufWriter<tokio::fs::File>>,
+     reserved: u64,
+     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+     pub expected: Option<u64>,
+@@ -421,10 +452,20 @@
+         tokio::task::spawn_blocking(move || -> Result<()> {
+             let mut index = zone.index.lock().unwrap();
+             index.reserved -= reserved;
++            if let Some(entries) = index.entries.get_mut(&meta.key) {
++                for entry in entries {
++                    if !entry.retired && !meta.same_vary_fields(&entry.metadata) {
++                        // An old selector must stop matching immediately, even
++                        // while its open file still counts against the budget.
++                        entry.retired = true;
++                        let _ = std::fs::remove_file(&entry.path);
++                    }
++                }
++            }
+             ensure!(
+                 !index.entries.get(&meta.key).is_some_and(|entries| entries
+                     .iter()
+-                    .any(|entry| entry.metadata.vary == meta.vary
++                    .any(|entry| meta.replaces(&entry.metadata)
+                         && entry.readers.load(Ordering::Relaxed) > 0)),
+                 "cache variant is still being read"
+             );
+@@ -435,14 +476,7 @@
+                 "cache budget exhausted"
+             );
+             temporary.persist(&path).map_err(|e| e.error)?;
+-            if let Some(entries) = index.entries.get_mut(&meta.key)
+-                && let Some(i) = entries.iter().position(|e| e.metadata.vary == meta.vary)
+-            {
+-                let old = entries.swap_remove(i);
+-                index.used -= old.size;
+-                index.index_used -= old.index_size;
+-                let _ = std::fs::remove_file(old.path);
+-            }
++            index.remove_replaced(&meta);
+             index.used += size;
+             index.index_used += index_size;
+             index
+@@ -450,6 +484,7 @@
+                 .entry(meta.key.clone())
+                 .or_default()
+                 .push(Entry {
++                    retired: false,
+                     headers,
+                     readers: Arc::new(AtomicUsize::new(0)),
+                     metadata: meta,
+@@ -668,6 +703,115 @@
+         assert_eq!(restored.index.lock().unwrap().reserved, 0);
+     }
+     #[tokio::test]
++    async fn changed_vary_fields_retire_conflicting_variants_without_unpinning_readers() {
++        let directory = tempfile::tempdir().unwrap();
++        let config = config(directory.path());
++        let zone = Zone::open(&config).unwrap();
++        let key = digest("/changing-vary");
++        let mut request = HeaderMap::new();
++        request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en"));
++        let mut headers = HeaderMap::new();
++        let mut writer = zone
++            .writer(
++                metadata(&policy(), key.clone(), &request, 200, &headers).unwrap(),
++                None,
++            )
++            .await
++            .unwrap();
++        writer.write(b"generic").await.unwrap();
++        writer.finish().await.unwrap();
++        let mut pinned = zone.lookup(&key, &request).await.unwrap();
++        headers.insert(header::VARY, HeaderValue::from_static("Accept-Language"));
++        let mut writer = zone
++            .writer(
++                metadata(&policy(), key.clone(), &request, 200, &headers).unwrap(),
++                None,
++            )
++            .await
++            .unwrap();
++        writer.write(b"blocked").await.unwrap();
++        assert!(writer.finish().await.is_err());
++        assert!(zone.lookup(&key, &request).await.is_none());
++        let mut old_body = [0; 7];
++        tokio::io::AsyncReadExt::read_exact(&mut pinned.file, &mut old_body)
++            .await
++            .unwrap();
++        assert_eq!(&old_body, b"generic");
++        assert!(zone.index.lock().unwrap().used > 0);
++        drop(pinned);
++        for language in ["en", "fr"] {
++            request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(language));
++            let mut writer = zone
++                .writer(
++                    metadata(&policy(), key.clone(), &request, 200, &headers).unwrap(),
++                    None,
++                )
++                .await
++                .unwrap();
++            writer.write(language.as_bytes()).await.unwrap();
++            writer.finish().await.unwrap();
++        }
++        assert_eq!(zone.index.lock().unwrap().entries[&key].len(), 2);
++        request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("de"));
++        assert!(zone.lookup(&key, &request).await.is_none());
++        drop(zone);
++        let zone = Zone::open(&config).unwrap();
++        assert!(zone.lookup(&key, &request).await.is_none());
++        headers.clear();
++        let mut writer = zone
++            .writer(
++                metadata(&policy(), key.clone(), &request, 200, &headers).unwrap(),
++                None,
++            )
++            .await
++            .unwrap();
++        writer.write(b"generic-again").await.unwrap();
++        writer.finish().await.unwrap();
++        drop(zone);
++        let zone = Zone::open(&config).unwrap();
++        assert_eq!(zone.index.lock().unwrap().entries[&key].len(), 1);
++        for language in ["en", "fr", "de"] {
++            request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(language));
++            let mut hit = zone.lookup(&key, &request).await.unwrap();
++            let mut bytes = vec![0; hit.metadata.length as usize];
++            tokio::io::AsyncReadExt::read_exact(&mut hit.file, &mut bytes)
++                .await
++                .unwrap();
++            assert_eq!(bytes, b"generic-again");
++        }
++        assert_eq!(zone.index.lock().unwrap().reserved, 0);
++    }
++    #[tokio::test]
++    async fn small_frame_fills_flush_body_and_footer_before_publication() {
++        let directory = tempfile::tempdir().unwrap();
++        let config = config(directory.path());
++        let zone = Zone::open(&config).unwrap();
++        let headers = HeaderMap::new();
++        let key = digest("/small-frames");
++        let body = (0..70 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
++        let mut writer = zone
++            .writer(
++                metadata(&policy(), key.clone(), &headers, 200, &headers).unwrap(),
++                None,
++            )
++            .await
++            .unwrap();
++        writer.expected = Some(body.len() as u64);
++        for frame in body.chunks(511) {
++            writer.write(frame).await.unwrap();
++        }
++        assert!(zone.lookup(&key, &headers).await.is_none());
++        writer.finish().await.unwrap();
++        drop(zone);
++        let zone = Zone::open(&config).unwrap();
++        let mut hit = zone.lookup(&key, &headers).await.unwrap();
++        let mut actual = vec![0; hit.metadata.length as usize];
++        tokio::io::AsyncReadExt::read_exact(&mut hit.file, &mut actual)
++            .await
++            .unwrap();
++        assert_eq!(actual, body);
++    }
++    #[tokio::test]
+     async fn active_readers_pin_a_complete_variant_until_replacement_is_safe() {
+         let directory = tempfile::tempdir().unwrap();
+         let zone = Zone::open(&config(directory.path())).unwrap();
+--- before/src/proxy/hyper/cache.rs
++++ after/src/proxy/hyper/cache.rs
+@@ -13,7 +13,7 @@
+     zone: Arc<Zone>,
+     key: String,
+     headers: HeaderMap,
+-    stale: Option<Hit>,
++    expired: bool,
+     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+     store: bool,
+ }
+@@ -90,7 +90,7 @@
+             zone: zone.clone(),
+             key,
+             headers: headers.clone(),
+-            stale: None,
++            expired: false,
+             lock: None,
+             store: ctx.request.method == "GET",
+         }));
+@@ -100,6 +100,10 @@
+         ctx.cache_status = Some("HIT");
+         return Decision::Hit(stale.take().unwrap());
+     }
++    let mut expired = stale.is_some();
++    // Waiters and origin requests must not pin the representation that the
++    // refresh owner needs to replace. Reopen it only if stale delivery is needed.
++    drop(stale);
+     let mut store = ctx.request.method == "GET";
+     let lock = if policy.lock && store {
+         match zone.key_lock(&key) {
+@@ -110,9 +114,8 @@
+                         if hit.as_ref().is_some_and(|hit| hit.fresh) {
+                             ctx.cache_status = Some("HIT");
+                             return Decision::Hit(hit.unwrap());
+-                        } else if hit.is_some() {
+-                            stale = hit;
+                         }
++                        expired |= hit.is_some();
+                         Some(lock)
+                     }
+                     Err(_) => {
+@@ -129,12 +132,12 @@
+     } else {
+         None
+     };
+-    ctx.cache_status = Some(if stale.is_some() { "EXPIRED" } else { "MISS" });
++    ctx.cache_status = Some(if expired { "EXPIRED" } else { "MISS" });
+     Decision::Forward(Some(Session {
+         zone: zone.clone(),
+         key,
+         headers: headers.clone(),
+-        stale,
++        expired,
+         lock,
+         store,
+     }))
+@@ -166,7 +169,7 @@
+     })
+ }
+ impl Session {
+-    pub fn stale(
++    pub async fn stale(
+         &mut self,
+         policy: &Policy,
+         status: u16,
+@@ -178,10 +181,11 @@
+             .stale
+             .iter()
+             .any(|s| s == &status || (failure && s == if timeout { "timeout" } else { "error" }));
+-        if !allowed {
+-            return None;
+-        }
+-        self.stale.take()
++        if !allowed || !self.expired {
++            return None;
++        }
++        self.expired = false;
++        self.zone.lookup(&self.key, &self.headers).await
+     }
+     pub async fn writer(
+         mut self,
+@@ -191,7 +195,6 @@
+         status: u16,
+         headers: &HeaderMap,
+     ) -> Option<cache::Writer> {
+-        self.stale.take();
+         let buffering = match headers
+             .get("x-accel-buffering")
+             .and_then(|v| v.to_str().ok())
+--- before/src/proxy/hyper/request.rs
++++ after/src/proxy/hyper/request.rs
+@@ -563,9 +563,8 @@
+     let backend = match guard.proxy.select_endpoint(ctx) {
+         Ok(backend) => backend,
+         Err(error) => {
+-            if let Some(response) = cache
+-                .as_mut()
+-                .and_then(|c| c.stale(&settings.proxy, 503, false, true))
++            if let Some(session) = cache.as_mut()
++                && let Some(response) = session.stale(&settings.proxy, 503, false, true).await
+             {
+                 ctx.cache_status = Some("STALE");
+                 ctx.cache_origin_failed = true;
+@@ -808,14 +807,16 @@
+                         | pingora::ErrorType::ReadTimedout
+                         | pingora::ErrorType::WriteTimedout
+                 );
+-                if let Some(response) = cache.as_mut().and_then(|c| {
+-                    c.stale(
+-                        &settings.proxy,
+-                        if timeout { 504 } else { 502 },
+-                        timeout,
+-                        true,
+-                    )
+-                }) {
++                if let Some(session) = cache.as_mut()
++                    && let Some(response) = session
++                        .stale(
++                            &settings.proxy,
++                            if timeout { 504 } else { 502 },
++                            timeout,
++                            true,
++                        )
++                        .await
++                {
+                     ctx.cache_status = Some("STALE");
+                     ctx.cache_error = Some(error);
+                     return Ok(super::cache::response(response, ctx, cache_sendfile).await);
+@@ -833,9 +834,10 @@
+         .upstream_headers
+         .with_label_values(&[ctx.upstream_label.as_deref().unwrap()])
+         .observe(ctx.upstream_started.unwrap().elapsed().as_secs_f64());
+-    if let Some(stale) = cache
+-        .as_mut()
+-        .and_then(|c| c.stale(&settings.proxy, response.status().as_u16(), false, false))
++    if let Some(session) = cache.as_mut()
++        && let Some(stale) = session
++            .stale(&settings.proxy, response.status().as_u16(), false, false)
++            .await
+     {
+         ctx.cache_status = Some("STALE");
+         ctx.cache_origin_failed = response.status().is_server_error();

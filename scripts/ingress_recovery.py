@@ -3,6 +3,7 @@
 import base64
 import copy
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -245,13 +246,21 @@ def main():
         admin_token = os.urandom(32).hex()
         (directory / "admin.token").write_text(admin_token)
 
+        admission_directory = directory / "admission"
+        admission_directory.mkdir()
+        certificate(admission_directory, 1, ("admission.test",))
+        admission_port = free_port()
+
         def start(name, ready=200):
             port, tls, admin = free_port(), free_port(), free_port()
             log = (directory / f"{name}.log").open("w")
             logs.append(log)
             process = subprocess.Popen([binary, "ingress", "--identity", name, "--publish-service", "system/publish",
                 "--http-listen", f"127.0.0.1:{port}", "--https-listen", f"127.0.0.1:{tls}", "--admin", f"127.0.0.1:{admin}",
-                "--admin-token-file", str(directory / "admin.token")],
+                "--admin-token-file", str(directory / "admin.token"),
+                *(["--admission-listen", f"127.0.0.1:{admission_port}",
+                   "--admission-tls-cert", str(admission_directory / "cert.pem"),
+                   "--admission-tls-key", str(admission_directory / "key.pem")] if name == "first" else [])],
                 stdout=log, stderr=log, env={**os.environ, "KUBECONFIG": str(config)})
             processes.append(process)
             wait_for(lambda: request(admin, "/readyz")[0], ready)
@@ -274,6 +283,39 @@ def main():
             checkpoint_release.set()
             wait_for(lambda: request(admin, "/readyz")[0], 200)
             wait_for(lambda: request(first, "/api")[1].get("x-version"), "old")
+            def admission_certificate():
+                context = ssl._create_unverified_context()
+                with context.wrap_socket(socket.create_connection(("127.0.0.1", admission_port), timeout=3), server_hostname="admission.test") as connection:
+                    return hashlib.sha256(connection.getpeercert(binary_form=True)).hexdigest()
+            def expected_certificate():
+                return hashlib.sha256(ssl.PEM_cert_to_DER_cert((admission_directory / "cert.pem").read_text())).hexdigest()
+            previous = admission_certificate()
+            check("Native admission TLS serves the current certificate", previous == expected_certificate())
+            sessions = []
+            for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
+                context = ssl._create_unverified_context()
+                context.minimum_version = context.maximum_version = version
+                with context.wrap_socket(socket.create_connection(("127.0.0.1", admission_port), timeout=3), server_hostname="admission.test") as connection:
+                    connection.sendall(b"GET /admission/ingress HTTP/1.1\r\nHost: admission.test\r\nConnection: close\r\n\r\n")
+                    response = http.client.HTTPResponse(connection)
+                    response.begin(); response.read()
+                    sessions.append((context, connection.session))
+            certificate(admission_directory, 2, ("admission.test",))
+            wait_for(admission_certificate, expected_certificate())
+            accepted = admission_certificate()
+            for context, session in sessions:
+                with context.wrap_socket(socket.create_connection(("127.0.0.1", admission_port), timeout=3), server_hostname="admission.test", session=session) as connection:
+                    check(f"Admission TLS {context.maximum_version.name} cannot resume a withdrawn certificate", not connection.session_reused and hashlib.sha256(connection.getpeercert(binary_form=True)).hexdigest() == accepted)
+            (admission_directory / "cert.pem").write_text("invalid certificate")
+            time.sleep(2.2)
+            check("Invalid admission certificate rotation retains the last valid identity", admission_certificate() == accepted)
+            connection = http.client.HTTPSConnection("127.0.0.1", admission_port, timeout=5, context=ssl._create_unverified_context())
+            review = {"request": {"uid": "native-admission-delete", "kind": {"group": "networking.k8s.io", "kind": "Ingress"}, "operation": "DELETE"}}
+            connection.request("POST", "/admission/ingress", json.dumps(review), {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            payload = json.loads(response.read())
+            check("Native admission HTTP preserves AdmissionReview UID and delete acceptance", response.status == 200 and payload["response"]["uid"] == "native-admission-delete" and payload["response"]["allowed"])
+            connection.close()
             wait_for(lambda: any(ns == "system" for ns, _ in objects["configmaps"]))
             check("accepted configuration is persisted outside the tenant namespace", True)
             metrics = request(admin, "/metrics")[2].decode()

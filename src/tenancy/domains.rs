@@ -33,9 +33,20 @@ fn overlap(left: &str, right: &str) -> bool {
     covers(left, right) || covers(right, left)
 }
 
+fn parent_wildcard(host: &str) -> Option<String> {
+    if host.is_empty() || host.starts_with("*.") {
+        return None;
+    }
+    let (label, suffix) = host.split_once('.')?;
+    (!label.is_empty()).then(|| format!("*.{suffix}"))
+}
+
 impl Domains {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.0.len() <= 4096, "at most 4096 domain grants");
+        // Distinct single-label wildcards never overlap each other, and distinct exact
+        // hosts never overlap each other. Every overlapping pair consists of one exact
+        // host `label.suffix` and its unique parent wildcard `*.suffix`.
         for (host, namespaces) in &self.0 {
             ensure!(
                 valid_host(host)
@@ -43,9 +54,11 @@ impl Domains {
                     && namespaces.iter().all(|n| namespace_name(n)),
                 "invalid domain grant"
             );
-            for (other, owners) in self.0.range(..host.clone()) {
+            if let Some(wildcard) = parent_wildcard(host)
+                && let Some(owners) = self.0.get(&wildcard)
+            {
                 ensure!(
-                    !overlap(host, other) || namespaces == owners,
+                    namespaces == owners,
                     "overlapping domain grants must authorize the same namespaces"
                 );
             }
@@ -54,10 +67,13 @@ impl Domains {
     }
     pub fn authorize(&self, namespace: &str, spec: &IngressSpec) -> Result<()> {
         for host in hosts(spec) {
+            let direct = self.0.get(&host).is_some_and(|o| o.contains(namespace));
+            let via_wildcard = !direct
+                && parent_wildcard(&host)
+                    .and_then(|w| self.0.get(&w))
+                    .is_some_and(|o| o.contains(namespace));
             ensure!(
-                self.0
-                    .iter()
-                    .any(|(grant, owners)| covers(grant, &host) && owners.contains(namespace)),
+                direct || via_wildcard,
                 "namespace {namespace} is not authorized for domain {host:?}"
             );
         }
@@ -96,10 +112,18 @@ pub fn claim(
     }
     let names = hosts(spec);
     for host in &names {
-        ensure!(
-            !owners
+        let conflict = if host.starts_with("*.") {
+            owners
                 .iter()
-                .any(|(other, owner)| owner != namespace && overlap(host, other)),
+                .any(|(other, owner)| owner != namespace && overlap(host, other))
+        } else {
+            owners.get(host).is_some_and(|owner| owner != namespace)
+                || parent_wildcard(host)
+                    .and_then(|w| owners.get(&w))
+                    .is_some_and(|owner| owner != namespace)
+        };
+        ensure!(
+            !conflict,
             "domain {host:?} belongs to another namespace; configure an explicit shared domain grant"
         );
     }

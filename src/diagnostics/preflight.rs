@@ -69,65 +69,73 @@ impl Admin {
         let Ok(_permit) = self.shared.simulations.try_acquire() else {
             return (429, json!({"error":"preflight budget exhausted"}));
         };
-        if session.req_header().uri.path() == "/v1/validate-gateway" {
-            let candidate: kube::core::DynamicObject = match read_json(session).await {
+        async fn run_namespaced<T, F>(
+            session: &mut ServerSession,
+            principal: &auth::Principal,
+            shared: &Arc<Shared>,
+            extra: impl FnOnce(&T) -> Option<(u16, Value)>,
+            wrap_err: impl FnOnce(anyhow::Error) -> Value,
+            validate: F,
+        ) -> (u16, Value)
+        where
+            T: serde::de::DeserializeOwned + kube::Resource + Send + 'static,
+            F: FnOnce(&Shared, T) -> Result<Value> + Send + 'static,
+        {
+            let candidate: T = match read_json(session).await {
                 Ok(v) => v,
                 Err(e) => return e,
             };
             if !candidate
-                .metadata
+                .meta()
                 .namespace
                 .as_deref()
                 .is_some_and(|ns| principal.allows(ns))
             {
                 return (403, json!({"error":"namespace outside identity scope"}));
             }
-            if candidate
-                .types
-                .as_ref()
-                .is_some_and(|t| t.kind == "Gateway")
-                && !(principal.global() && principal.writer())
-            {
-                return (
-                    403,
-                    json!({"error":"Gateway preflight requires a global writer"}),
-                );
+            if let Some(err) = extra(&candidate) {
+                return err;
             }
-            let shared = self.shared.clone();
-            return match tokio::task::spawn_blocking(move || {
-                crate::gateway::validate(&shared, candidate)
-            })
-            .await
-            {
+            let shared = shared.clone();
+            match tokio::task::spawn_blocking(move || validate(&shared, candidate)).await {
                 Ok(Ok(result)) => (200, result),
-                Ok(Err(error)) => (400, json!({"valid":false,"error":error.to_string()})),
+                Ok(Err(error)) => (400, wrap_err(error)),
                 Err(_) => (500, json!({"error":"preflight task failed"})),
-            };
+            }
+        }
+        if session.req_header().uri.path() == "/v1/validate-gateway" {
+            return run_namespaced(
+                session,
+                principal,
+                &self.shared,
+                |candidate: &kube::core::DynamicObject| {
+                    (candidate
+                        .types
+                        .as_ref()
+                        .is_some_and(|t| t.kind == "Gateway")
+                        && !(principal.global() && principal.writer()))
+                    .then(|| {
+                        (
+                            403,
+                            json!({"error":"Gateway preflight requires a global writer"}),
+                        )
+                    })
+                },
+                |e| json!({"valid":false,"error":e.to_string()}),
+                crate::gateway::validate,
+            )
+            .await;
         }
         if session.req_header().uri.path() == "/v1/validate-ingress" {
-            let candidate: k8s_openapi::api::networking::v1::Ingress =
-                match read_json(session).await {
-                    Ok(v) => v,
-                    Err(e) => return e,
-                };
-            if !candidate
-                .metadata
-                .namespace
-                .as_deref()
-                .is_some_and(|ns| principal.allows(ns))
-            {
-                return (403, json!({"error":"namespace outside identity scope"}));
-            }
-            let shared = self.shared.clone();
-            return match tokio::task::spawn_blocking(move || {
-                crate::ingress::validate(&shared, candidate)
-            })
-            .await
-            {
-                Ok(Ok(result)) => (200, result),
-                Ok(Err(e)) => (400, json!({"error":e.to_string()})),
-                Err(_) => (500, json!({"error":"preflight task failed"})),
-            };
+            return run_namespaced(
+                session,
+                principal,
+                &self.shared,
+                |_: &k8s_openapi::api::networking::v1::Ingress| None,
+                |e| json!({"error":e.to_string()}),
+                crate::ingress::validate,
+            )
+            .await;
         }
         if !self.shared.file_mode || !principal.global() || !principal.writer() {
             return (

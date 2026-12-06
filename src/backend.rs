@@ -82,6 +82,7 @@ pub struct Backend {
     pub profile: crate::upstream::Transport,
     cursor: AtomicU64,
     active: AtomicUsize,
+    endpoint_count: AtomicUsize,
     health_revision: AtomicU64,
     pool: Mutex<Pool>,
     fixed_endpoint: OnceLock<Option<(Endpoint, Arc<State>)>>,
@@ -211,6 +212,7 @@ impl Backend {
             profile: Default::default(),
             cursor: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            endpoint_count: AtomicUsize::new(pool.endpoints.len()),
             health_revision: AtomicU64::new(0),
             pool: Mutex::new(pool),
             fixed_endpoint: OnceLock::new(),
@@ -252,6 +254,13 @@ impl Backend {
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"active":self.active.load(Ordering::Relaxed),
             "endpoints":pool.endpoints.iter().map(|(e,s)| { let h=s.health.lock().unwrap_or_else(|e|e.into_inner()); serde_json::json!({"address":e.address,"weight":e.weight,"active":s.active.load(Ordering::Relaxed),"failures":h.failures,"active_health":h.active_ok,"ejected":h.blocked_until.is_some_and(|t|t>Instant::now())}) }).collect::<Vec<_>>()})
+    }
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+    pub(crate) fn endpoint_count(&self) -> usize {
+        self.endpoint_count.load(Ordering::Relaxed)
     }
     pub(crate) fn observation(&self) -> Observation {
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -344,11 +353,14 @@ impl Backend {
                         )
                     })
                     .collect();
+                self.endpoint_count
+                    .store(pool.endpoints.len(), Ordering::Relaxed);
                 pool.selection = None;
                 pool.next_dns = until.max(now + Duration::from_secs(1));
                 pool.dns_success = now;
             } else if now.duration_since(pool.dns_success) > Duration::from_secs(60) {
                 pool.endpoints = Arc::from([]);
+                self.endpoint_count.store(0, Ordering::Relaxed);
                 pool.selection = None;
             }
         }

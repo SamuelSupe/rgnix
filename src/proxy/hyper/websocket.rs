@@ -13,7 +13,7 @@ impl Handshake {
         request: &mut Request<RequestBody>,
         extended: bool,
         protocol: &Protocol,
-    ) -> pingora::Result<Self> {
+    ) -> crate::error::Result<Self> {
         let mut websocket_key = None;
         if *protocol == Protocol::Http2 {
             *request.method_mut() = http::Method::CONNECT;
@@ -47,7 +47,7 @@ impl Handshake {
             key: websocket_key,
         })
     }
-    pub fn accept(&self, response: &mut Response<Incoming>) -> pingora::Result<bool> {
+    pub fn accept(&self, response: &mut Response<Incoming>) -> crate::error::Result<bool> {
         let upstream_websocket = if self.upstream_h2 {
             response.status() == http::StatusCode::OK
         } else {
@@ -100,7 +100,7 @@ impl Handshake {
     }
 }
 
-fn websocket_accept(key: &http::HeaderValue) -> pingora::Result<http::HeaderValue> {
+fn websocket_accept(key: &http::HeaderValue) -> crate::error::Result<http::HeaderValue> {
     let mut value = key.as_bytes().to_vec();
     value.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     http::HeaderValue::from_str(&openssl::base64::encode_block(&openssl::sha::sha1(&value)))

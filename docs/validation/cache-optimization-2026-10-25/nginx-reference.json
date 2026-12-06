@@ -1,0 +1,190 @@
+{
+  "engine": "nginx",
+  "checks": [
+    {
+      "name": "complete response MISS then HIT without another origin request",
+      "passed": true
+    },
+    {
+      "name": "HTTP/2 cache fill and hit preserve stream responses",
+      "passed": true
+    },
+    {
+      "name": "HTTP/1 and HTTP/2 share complete cache representations",
+      "passed": true
+    },
+    {
+      "name": "compressed cache fills preserve the uncompressed representation for later hits",
+      "passed": true
+    },
+    {
+      "name": "compression remains active on cache hits",
+      "passed": true
+    },
+    {
+      "name": "per-request compression edits do not mutate shared cached headers",
+      "passed": true
+    },
+    {
+      "name": "/empty complete representation is cached",
+      "passed": true
+    },
+    {
+      "name": "proxy_buffering off streams without publishing new cache entries",
+      "passed": true
+    },
+    {
+      "name": "proxy_cache_bypass skips lookup but still permits storage",
+      "passed": true
+    },
+    {
+      "name": "HEAD reuses a GET representation without sending a body",
+      "passed": true
+    },
+    {
+      "name": "query strings have independent cache keys",
+      "passed": true
+    },
+    {
+      "name": "Vary keeps en representation isolated at attempt 1",
+      "passed": true
+    },
+    {
+      "name": "Vary keeps fr representation isolated at attempt 2",
+      "passed": true
+    },
+    {
+      "name": "Vary keeps en representation isolated at attempt 2",
+      "passed": true
+    },
+    {
+      "name": "Vary keeps fr representation isolated at attempt 2",
+      "passed": true
+    },
+    {
+      "name": "Vary variants each fetch once",
+      "passed": true
+    },
+    {
+      "name": "/private response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/no-store response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/no-cache response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/set-cookie response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/vary-star response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/no-cache-header response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/accel-zero response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "/empty-accel response is never published to shared cache",
+      "passed": true
+    },
+    {
+      "name": "Authorization request bypasses shared representation",
+      "passed": true
+    },
+    {
+      "name": "Cookie request bypasses shared representation",
+      "passed": true
+    },
+    {
+      "name": "Range request bypasses shared representation",
+      "passed": true
+    },
+    {
+      "name": "If-None-Match request bypasses shared representation",
+      "passed": true
+    },
+    {
+      "name": "proxy_no_cache request expression prevents publication",
+      "passed": true
+    },
+    {
+      "name": "cache lock coalesces concurrent misses across workers",
+      "passed": true
+    },
+    {
+      "name": "lock timeout allows bounded waiting and publishes only the lock owner",
+      "passed": true
+    },
+    {
+      "name": "origin freshness overrides proxy_cache_valid and expired content is replaced",
+      "passed": true
+    },
+    {
+      "name": "configured upstream status failure serves a complete stale representation",
+      "passed": true
+    },
+    {
+      "name": "transport failure can serve configured stale content",
+      "passed": true
+    },
+    {
+      "name": "truncated upstream responses never enter the cache",
+      "passed": true
+    },
+    {
+      "name": "on buffering controls whether slow client holds upstream",
+      "passed": true
+    },
+    {
+      "name": "on buffered transfer preserves every byte",
+      "passed": true
+    },
+    {
+      "name": "off buffering controls whether slow client holds upstream",
+      "passed": true
+    },
+    {
+      "name": "off buffered transfer preserves every byte",
+      "passed": true
+    },
+    {
+      "name": "cap buffering controls whether slow client holds upstream",
+      "passed": true
+    },
+    {
+      "name": "cap buffered transfer preserves every byte",
+      "passed": true
+    },
+    {
+      "name": "override buffering controls whether slow client holds upstream",
+      "passed": true
+    },
+    {
+      "name": "override buffered transfer preserves every byte",
+      "passed": true
+    },
+    {
+      "name": "temporary response spools are released after delivery",
+      "passed": true
+    },
+    {
+      "name": "complete disk cache survives a process restart",
+      "passed": true
+    },
+    {
+      "name": "unchanged cache zone survives configuration reload",
+      "passed": true
+    }
+  ],
+  "passed": 46
+}

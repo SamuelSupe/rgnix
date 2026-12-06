@@ -31,7 +31,7 @@ pub(crate) struct Admission {
     telemetry: Arc<Telemetry>,
 }
 
-pub(super) struct Lease {
+pub(crate) struct Lease {
     admission: Arc<Admission>,
     peer: IpAddr,
     listener: SocketAddr,

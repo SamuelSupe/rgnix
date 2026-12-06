@@ -1,0 +1,26 @@
+{
+  "preexisting_files": 542,
+  "deleted_files": [],
+  "modified_files": [
+    "scripts/hyper_integration.py",
+    "scripts/integration.py",
+    "scripts/migration_integration.py",
+    "src/backend/selection.rs",
+    "src/backend/tests.rs",
+    "src/config/bundle.rs",
+    "src/config/mod.rs",
+    "src/migration/nginx.rs",
+    "src/model.rs",
+    "src/proxy/completion.rs",
+    "src/proxy/hyper/body.rs",
+    "src/proxy/hyper/mod.rs",
+    "src/proxy/hyper/plain.rs",
+    "src/proxy/hyper/request.rs",
+    "src/proxy/mod.rs",
+    "src/proxy/policy.rs",
+    "src/runtime.rs",
+    "src/upstream.rs"
+  ],
+  "vendor_files_unchanged": 345,
+  "existing_cache_implementation_and_scripts_unchanged": true
+}

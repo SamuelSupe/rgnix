@@ -15,7 +15,7 @@ The scanner expands includes, inventories directives and records source location
 
 `--accept-process-differences` explicitly allows dropping NGINX process/event directives such as user, worker_processes and worker_connections. Set rgnix threads, container limits and OS file-descriptor limits separately. The report continues to list each dropped directive. It does not discard unsupported routing, security or caching directives.
 
-The candidate expands includes, rewrites file paths to the original main configuration directory and makes the original default `html` root explicit. It remains dependent on those files. This is not a self-contained deployment bundle. Review proxy_pass URI replacement, header inheritance and file behavior against [the compatibility matrix](compatibility.md).
+The candidate expands includes, rewrites file paths to the original main configuration directory and makes the original default `html` root explicit. It remains dependent on those files. This is not a self-contained deployment bundle. Supported cache and response-buffer directives are preserved, and their directory paths remain relative to the original configuration. Review the Hyper-only [cache and buffer boundary](proxy-cache.md), proxy_pass URI replacement, header inheritance and file behavior against [the compatibility matrix](compatibility.md).
 
 ## Standard Ingress to Gateway API
 
@@ -49,3 +49,5 @@ rgnix migrate compare --before old-rgnix.conf --after candidate.conf \
 ```
 
 Both files must be valid rgnix configurations. Comparison uses the existing authentication, rate admission and RGL simulator, including authentication fixtures. It compares normalized results and excludes generated route identifiers. Private outbound header values remain redacted and therefore are not suitable for proving equality of those values. Upstream response behavior, timing, live external authentication and real NGINX semantics require runtime differential tests. Request fixture files are limited to 4 MiB and 1,000 cases; individual simulation limits still apply.
+
+Request buffering/retry directives are supported in Hyper file mode. Migration preserves the original `client_body_temp_path` when relocating configuration, including its configuration-bundle representation; see [request policies](proxy-request.md).

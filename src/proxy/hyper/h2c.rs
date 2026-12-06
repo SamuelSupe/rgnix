@@ -18,12 +18,12 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
-pub(super) async fn upgrade(
+pub(crate) async fn upgrade(
     listener: Arc<Listener>,
     mut request: Request<Incoming>,
     peer: SocketAddr,
     state: Arc<Connection>,
-    mut shutdown: pingora::server::ShutdownWatch,
+    mut shutdown: crate::runtime::ShutdownWatch,
 ) -> Response<ResponseBody> {
     let attempt = prepare(&request);
     let settings = match attempt {
@@ -70,11 +70,7 @@ pub(super) async fn upgrade(
         Err(_) => {
             return failure_status(
                 state,
-                match counts.request_error.load(Ordering::Relaxed) {
-                    1 => 413,
-                    3 => 408,
-                    _ => 400,
-                },
+                counts.request_error_status(),
                 "invalid h2c initial body",
             );
         }
@@ -98,12 +94,34 @@ pub(super) async fn upgrade(
             futures::stream::iter(frames),
         ))),
     );
-    let response = super::request::serve(&listener, request, peer, state.clone())
+    // Isolate HTTP/2 stream-state mutation until the upgrade succeeds so a non-2xx
+    // rejection leaves the HTTP/1.1 connection non-multiplexed with intact send_timeout.
+    let mut detached = Connection::default();
+    detached.admission = state.admission.clone();
+    detached.tls = state.tls;
+    detached.proxy_address = state.proxy_address;
+    detached.client_certificate = state.client_certificate.clone();
+    let upgrade_state = Arc::new(detached);
+    let mut response = super::request::serve(&listener, request, peer, upgrade_state.clone())
         .await
         .unwrap();
     if !response.status().is_success() {
+        let draining = listener.shared.telemetry.draining.get() != 0;
+        let no_keepalive = route
+            .as_ref()
+            .is_some_and(|r| r.settings.keepalive.is_zero());
+        if response.status().is_client_error()
+            || response.status().is_server_error()
+            || draining
+            || no_keepalive
+        {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         return response;
     }
+    state.multiplexed.store(true, Ordering::Relaxed);
     let (mut parts, body) = response.into_parts();
     super::request::strip_hop_headers(&mut parts.headers);
     let response = Arc::new(Mutex::new(Some(Response::from_parts(parts, body))));

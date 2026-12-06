@@ -1,6 +1,6 @@
+use crate::runtime::http::{Handler, Session as ServerSession};
 use crate::{diagnostics::read_json, runtime::Shared};
 use async_trait::async_trait;
-use pingora::{apps::http_app::ServeHttp, protocols::http::ServerSession};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -9,9 +9,8 @@ pub struct Admission {
     pub controller_user: Option<String>,
 }
 #[async_trait]
-impl ServeHttp for Admission {
+impl Handler for Admission {
     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
-        session.set_keepalive(None);
         if !matches!(
             session.req_header().uri.path(),
             "/admission/ingress" | "/admission/gateway"
@@ -41,6 +40,23 @@ impl ServeHttp for Admission {
     }
 }
 impl Admission {
+    fn is_managed(
+        &self,
+        gateway: bool,
+        value: &Value,
+        prefix: &str,
+    ) -> Result<bool, (u16, String)> {
+        if gateway {
+            let candidate = serde_json::from_value(value.clone())
+                .map_err(|_| (400, format!("invalid {prefix}Gateway resource")))?;
+            crate::gateway::managed(&self.shared, &candidate)
+        } else {
+            let candidate = serde_json::from_value(value.clone())
+                .map_err(|_| (400, format!("invalid {prefix}Ingress")))?;
+            crate::ingress::managed(&self.shared, &candidate)
+        }
+        .map_err(|error| (503, error.to_string()))
+    }
     async fn validate(&self, request: &Value) -> Result<Vec<String>, (u16, String)> {
         let gateway = request["kind"]["group"] == "gateway.networking.k8s.io"
             && matches!(
@@ -63,37 +79,11 @@ impl Admission {
         if object["metadata"]["namespace"].is_null() {
             object["metadata"]["namespace"] = request["namespace"].clone();
         }
-        let selected = if gateway {
-            let candidate = serde_json::from_value(object.clone())
-                .map_err(|_| (400, "invalid Gateway resource".into()))?;
-            crate::gateway::managed(&self.shared, &candidate)
-        } else {
-            let candidate = serde_json::from_value(object.clone())
-                .map_err(|_| (400, "invalid Ingress".into()))?;
-            crate::ingress::managed(&self.shared, &candidate)
-        }
-        .map_err(|error| (503, error.to_string()))?;
-        if !selected {
+        if !self.is_managed(gateway, &object, "")? {
             return Ok(vec![]);
         }
         let old = &request["oldObject"];
-        let previously_selected = if old.is_null() {
-            false
-        } else if gateway {
-            crate::gateway::managed(
-                &self.shared,
-                &serde_json::from_value(old.clone())
-                    .map_err(|_| (400, "invalid previous Gateway resource".into()))?,
-            )
-            .map_err(|error| (503, error.to_string()))?
-        } else {
-            crate::ingress::managed(
-                &self.shared,
-                &serde_json::from_value(old.clone())
-                    .map_err(|_| (400, "invalid previous Ingress".into()))?,
-            )
-            .map_err(|error| (503, error.to_string()))?
-        };
+        let previously_selected = !old.is_null() && self.is_managed(gateway, old, "previous ")?;
         let controlled = ["rgnix.io/rollout-state", "rgnix.io/rolled-back-revision"];
         let changed = controlled.iter().any(|key| {
             old["metadata"]["annotations"][key] != request["object"]["metadata"]["annotations"][key]

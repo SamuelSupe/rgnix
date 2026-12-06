@@ -344,8 +344,8 @@ pub fn diagnostic<'a>(
     }).collect::<BTreeMap<_, _>>())
 }
 #[async_trait::async_trait]
-impl pingora::services::background::BackgroundService for Poller {
-    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
+impl crate::runtime::BackgroundService for Poller {
+    async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
         use futures::{StreamExt, stream};
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {

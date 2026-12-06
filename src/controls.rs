@@ -1,17 +1,52 @@
+use crate::runtime::{BackgroundService, ShutdownWatch};
 use anyhow::{Result, ensure};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path, sync::Arc, time::Duration};
 
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use anyhow::Context;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    std::fs::File::open(path)
+        .with_context(|| path.display().to_string())?
         .take((limit + 1) as u64)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "control file exceeds size limit");
+    ensure!(
+        bytes.len() <= limit,
+        "{} exceeds {} bytes",
+        path.display(),
+        limit
+    );
     Ok(bytes)
+}
+
+pub(crate) fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    sync_dir: bool,
+) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    if sync_dir {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 pub struct State {
     pub credentials: crate::diagnostics::auth::Credentials,

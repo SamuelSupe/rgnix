@@ -3,7 +3,6 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -32,13 +31,7 @@ fn read(directory: &Path) -> Result<Option<Journal>> {
     if !path.exists() {
         return Ok(None);
     }
-    let file = File::open(path)?;
-    ensure!(
-        file.metadata()?.len() <= 64 * 1024 * 1024,
-        "history exceeds 64 MiB"
-    );
-    let mut bytes = Vec::new();
-    file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    let bytes = crate::controls::read_bounded(&path, 64 * 1024 * 1024)?;
     let journal: Journal = serde_json::from_slice(&bytes)?;
     ensure!(journal.revisions.len() <= 9, "invalid history length");
     Ok(Some(journal))
@@ -137,14 +130,12 @@ impl History {
             source: self.journal.source.clone(),
             revisions,
         };
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        serde_json::to_writer(&mut file, &journal)?;
-        file.flush()?;
-        file.as_file().sync_all()?;
-        file.persist(self.directory.join("history.json"))?;
-        File::open(&self.directory)?.sync_all()?;
+        crate::controls::write_atomic(
+            &self.directory.join("history.json"),
+            &serde_json::to_vec(&journal)?,
+            Some(0o600),
+            true,
+        )?;
         self.journal = journal;
         Ok(())
     }

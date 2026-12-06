@@ -3,6 +3,7 @@ use super::{
     body::{BoxError, Payload, ResponseBody},
     io::Connection,
 };
+use crate::runtime::{BackgroundService, ShutdownWatch};
 use crate::{
     model,
     runtime::{Limits, Shared},
@@ -12,7 +13,6 @@ use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use hyper::body::Frame;
-use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,

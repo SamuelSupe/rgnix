@@ -6,16 +6,12 @@ use hyper::{
     Response,
     body::{Body, Frame, SizeHint},
 };
-use pingora::{
-    http::{RequestHeader, ResponseHeader},
-    protocols::http::compression::{Algorithm, ResponseCompressionCtx},
-};
 use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncSeekExt;
 
 pub(super) fn reply(status: u16, text: String, location: Option<String>) -> Response<Payload> {
     let text = if [204, 304].contains(&status) {
@@ -43,11 +39,11 @@ pub(super) fn reply(status: u16, text: String, location: Option<String>) -> Resp
     response
 }
 
-pub(super) fn prepare(
+pub(crate) fn prepare(
     proxy: &Proxy,
     ctx: &mut Context,
     response: &mut Response<Payload>,
-) -> pingora::Result<()> {
+) -> crate::error::Result<()> {
     ctx.status = response.status().as_u16();
     if let Some(route) = &ctx.route
         && ctx.execution.is_none()
@@ -76,44 +72,26 @@ pub(super) fn prepare(
     }
     let empty = Response::new(Payload::Full(Full::new(Bytes::new())));
     let (parts, mut body) = std::mem::replace(response, empty).into_parts();
-    let mut head = ResponseHeader::from(parts);
+    let mut head = parts;
     proxy.response_headers(&mut head, ctx)?;
     let policy = ctx.route.as_ref().map(|r| &r.settings.compression);
     if let Some(policy) = policy.filter(|p| p.gzip > 0 || p.brotli > 0) {
-        let headers: http::HeaderMap = ctx
-            .request
-            .headers
-            .iter()
-            .filter_map(|(k, v)| {
-                Some((
-                    k.parse::<http::HeaderName>().ok()?,
-                    v.parse::<http::HeaderValue>().ok()?,
-                ))
-            })
-            .collect();
+        let headers = ctx.request.headers.http_headers();
         let method = ctx.request.method.parse().unwrap_or(http::Method::GET);
         if let Some(encoding) =
             crate::compression::selected_encoding(&method, &headers, &head, policy)
         {
-            let mut compression = ResponseCompressionCtx::new(0, false, false);
-            compression.adjust_algorithm_level(Algorithm::Gzip, policy.gzip);
-            compression.adjust_algorithm_level(Algorithm::Brotli, policy.brotli);
-            let mut request = RequestHeader::build(method.as_str(), b"/", None)?;
-            request.insert_header("accept-encoding", encoding)?;
-            compression.request_filter(&request);
-            compression.response_header_filter(&mut head, body.is_end_stream());
-            if compression.is_enabled() {
-                let inner = std::mem::replace(&mut body, Payload::Full(Full::new(Bytes::new())));
-                body = Payload::Stream(Box::pin(Encoded {
-                    inner,
-                    compression,
-                    trailer: None,
-                    ended: false,
-                }));
-            }
+            let compression = crate::compression::Encoder::new(encoding, policy, &mut head)?;
+            let inner = std::mem::replace(&mut body, Payload::Full(Full::new(Bytes::new())));
+            body = Payload::Stream(Box::pin(Encoded {
+                inner,
+                compression,
+                trailer: None,
+                ended: false,
+            }));
         }
     }
-    *response = Response::from_parts(head.as_owned_parts(), body);
+    *response = Response::from_parts(head, body);
     Ok(())
 }
 
@@ -121,7 +99,7 @@ pub(super) async fn file(
     ctx: &Context,
     route: Arc<crate::model::Route>,
     sendfile: bool,
-) -> pingora::Result<Response<Payload>> {
+) -> crate::error::Result<Response<Payload>> {
     if !["GET", "HEAD"].contains(&ctx.request.method.as_str()) {
         return Ok(reply(405, "method not allowed\n".into(), None));
     }
@@ -202,28 +180,7 @@ pub(super) async fn file(
                 .await
                 .map_err(|e| error(500, e.to_string()))?;
         }
-        let stream = futures::stream::try_unfold(
-            (file, selected.length),
-            |(mut file, remaining)| async move {
-                if remaining == 0 {
-                    return Ok::<_, BoxError>(None);
-                }
-                let mut buffer = vec![0; remaining.min(65536) as usize];
-                let n = file.read(&mut buffer).await?;
-                if n == 0 {
-                    return Err("file changed during transmission".into());
-                }
-                buffer.truncate(n);
-                Ok(Some((
-                    Frame::data(Bytes::from(buffer)),
-                    (file, remaining - n as u64),
-                )))
-            },
-        );
-        Payload::Stream(Box::pin(FileBody {
-            inner: Box::pin(http_body_util::StreamBody::new(stream)),
-            remaining: selected.length,
-        }))
+        super::buffering::file_payload(file, selected.length, ())
     };
     let mut response = Response::new(body);
     *response.status_mut() = selected.response.status;
@@ -231,36 +188,9 @@ pub(super) async fn file(
     Ok(response)
 }
 
-struct FileBody {
-    inner: Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>,
-    remaining: u64,
-}
-impl Body for FileBody {
-    type Data = Bytes;
-    type Error = BoxError;
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let frame = std::task::ready!(self.inner.as_mut().poll_frame(cx));
-        if let Some(Ok(frame)) = &frame
-            && let Some(data) = frame.data_ref()
-        {
-            self.remaining = self.remaining.saturating_sub(data.len() as u64);
-        }
-        Poll::Ready(frame)
-    }
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.remaining)
-    }
-    fn is_end_stream(&self) -> bool {
-        self.remaining == 0
-    }
-}
-
 struct Encoded {
     inner: Payload,
-    compression: ResponseCompressionCtx,
+    compression: crate::compression::Encoder,
     trailer: Option<Frame<Bytes>>,
     ended: bool,
 }
@@ -281,7 +211,13 @@ impl Body for Encoded {
             let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
             let data = match frame {
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => Some(data),
+                    Ok(data) => {
+                        self.ended = self.inner.is_end_stream();
+                        if data.is_empty() && !self.ended {
+                            continue;
+                        }
+                        Some(data)
+                    }
                     Err(trailer) => {
                         self.trailer = Some(trailer);
                         self.ended = true;
@@ -298,12 +234,14 @@ impl Body for Encoded {
                 }
             };
             let ended = self.ended;
-            let encoded = self.compression.response_body_filter(data.as_ref(), ended);
-            if !self.compression.is_enabled() {
-                self.ended = true;
-                return Poll::Ready(Some(Err("response compression failed".into())));
-            }
-            if let Some(encoded) = encoded.filter(|b| !b.is_empty()) {
+            let encoded = match self.compression.encode(data.as_ref(), ended) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.ended = true;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+            };
+            if !encoded.is_empty() {
                 return Poll::Ready(Some(Ok(Frame::data(encoded))));
             }
             if self.ended {
@@ -316,5 +254,90 @@ impl Body for Encoded {
     }
     fn is_end_stream(&self) -> bool {
         self.ended && self.trailer.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::io::Read;
+
+    fn encoded(inner: Payload, encoding: &str) -> Encoded {
+        let policy = crate::compression::Compression {
+            gzip: 3,
+            brotli: 4,
+            ..Default::default()
+        };
+        let compression = crate::compression::Encoder::new(
+            encoding,
+            &policy,
+            &mut crate::headers::response(200).unwrap(),
+        )
+        .unwrap();
+        Encoded {
+            inner,
+            compression,
+            trailer: None,
+            ended: false,
+        }
+    }
+    fn decode(encoding: &str, data: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        if encoding == "gzip" {
+            flate2::read::GzDecoder::new(data)
+                .read_to_end(&mut output)
+                .unwrap();
+        } else {
+            brotli::Decompressor::new(data, 4096)
+                .read_to_end(&mut output)
+                .unwrap();
+        }
+        output
+    }
+
+    #[tokio::test]
+    async fn terminal_compressed_frame_completes_the_representation() {
+        let expected = Bytes::from(vec![b'x'; 64 * 1024]);
+        for encoding in ["gzip", "br"] {
+            let mut body = encoded(Payload::Full(Full::new(expected.clone())), encoding);
+            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert!(
+                body.is_end_stream(),
+                "{encoding} needs an unnecessary extra poll"
+            );
+            assert_eq!(decode(encoding, &frame), expected);
+            assert!(body.frame().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_upstream_frames_do_not_create_compressed_progress() {
+        for encoding in ["gzip", "br"] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let stream = futures::stream::unfold(rx, |mut rx| async {
+                rx.recv().await.map(|f| (Ok::<_, BoxError>(f), rx))
+            });
+            let mut body = encoded(
+                Payload::Stream(Box::pin(http_body_util::StreamBody::new(stream))),
+                encoding,
+            );
+            tx.send(Frame::data(Bytes::new())).unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), body.frame())
+                    .await
+                    .is_err(),
+                "{encoding} emitted bytes for an empty upstream frame"
+            );
+            tx.send(Frame::data(Bytes::from_static(b"payload")))
+                .unwrap();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-checksum", http::HeaderValue::from_static("complete"));
+            tx.send(Frame::trailers(trailers.clone())).unwrap();
+            drop(tx);
+            let received = body.collect().await.unwrap();
+            assert_eq!(received.trailers(), Some(&trailers));
+            assert_eq!(decode(encoding, &received.to_bytes()), b"payload");
+        }
     }
 }

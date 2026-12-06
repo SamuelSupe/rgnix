@@ -75,34 +75,53 @@ impl Policy {
         if !self.query {
             return path.into();
         }
-        let pairs = query
-            .split('&')
-            .map(|pair| {
-                let key = pair.split_once('=').map_or(pair, |p| p.0);
-                let decoded = url::form_urlencoded::parse(format!("{key}=").as_bytes())
+        let mut out = String::with_capacity(value.len() + 16);
+        out.push_str(path);
+        out.push('?');
+        for (idx, pair) in query.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            let key = pair.split_once('=').map_or(pair, |p| p.0);
+            let redact = if key.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+                let decoded = url::form_urlencoded::parse(key.as_bytes())
                     .next()
-                    .map(|(k, _)| k.to_ascii_lowercase())
+                    .map(|(k, _)| k)
                     .unwrap_or_default();
-                if self.redact.iter().any(|r| r.eq_ignore_ascii_case(&decoded)) {
-                    format!("{key}=[REDACTED]")
-                } else {
-                    pair.into()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        format!("{path}?{pairs}")
+                self.redact
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(decoded.as_ref()))
+            } else {
+                self.redact.iter().any(|r| r.eq_ignore_ascii_case(key))
+            };
+            if redact {
+                out.push_str(key);
+                out.push_str("=[REDACTED]");
+            } else {
+                out.push_str(pair);
+            }
+        }
+        out
     }
+
     pub fn render(&self, mut value: Value) -> String {
         if let Some(uri) = value["uri"].as_str() {
-            value["uri"] = json!(self.uri(uri));
+            let redacted = self.uri(uri);
+            if redacted != uri {
+                value["uri"] = json!(redacted);
+            }
         }
         if let Some(uri) = value["referer"].as_str() {
-            value["referer"] = json!(if self.referer {
-                self.uri(uri)
+            if !self.referer {
+                if uri != "-" {
+                    value["referer"] = json!("-");
+                }
             } else {
-                "-".into()
-            });
+                let redacted = self.uri(uri);
+                if redacted != uri {
+                    value["referer"] = json!(redacted);
+                }
+            }
         }
         if !self.client {
             value["client"] = json!("-");
@@ -116,39 +135,144 @@ impl Policy {
             }
             return value.to_string();
         }
-        let text = |key: &str| -> String {
-            value[key]
-                .as_str()
-                .map_or_else(|| value[key].to_string(), str::to_owned)
-                .chars()
-                .flat_map(|c| match c {
-                    '"' => "\\\"".chars().collect::<Vec<_>>(),
-                    '\\' => "\\\\".chars().collect(),
-                    c if c.is_control() => " ".chars().collect(),
-                    c => vec![c],
-                })
-                .collect()
-        };
-        format!(
-            "{} - - [{}] \"{} {} {}\" {} {} \"{}\" \"{}\" route=\"{}\" backend=\"{}\" upstream=\"{}\" config=\"{}\" trace_id=\"{}\" span_id=\"{}\" parent_span_id=\"{}\" upstream_span_id=\"{}\" trace_sampled={}",
-            text("client"),
-            text("timestamp"),
-            text("method"),
-            text("uri"),
-            text("protocol"),
-            text("status"),
-            text("bytes"),
-            text("referer"),
-            text("user_agent"),
-            text("route"),
-            text("backend"),
-            text("upstream"),
-            text("config"),
-            text("trace_id"),
-            text("span_id"),
-            text("parent_span_id"),
-            text("upstream_span_id"),
-            text("trace_sampled")
-        )
+        let mut out = String::with_capacity(256);
+        write_value_escaped(&mut out, &value["client"]);
+        out.push_str(" - - [");
+        write_value_escaped(&mut out, &value["timestamp"]);
+        out.push_str("] \"");
+        write_value_escaped(&mut out, &value["method"]);
+        out.push(' ');
+        write_value_escaped(&mut out, &value["uri"]);
+        out.push(' ');
+        write_value_escaped(&mut out, &value["protocol"]);
+        out.push_str("\" ");
+        write_value_escaped(&mut out, &value["status"]);
+        out.push(' ');
+        write_value_escaped(&mut out, &value["bytes"]);
+        out.push_str(" \"");
+        write_value_escaped(&mut out, &value["referer"]);
+        out.push_str("\" \"");
+        write_value_escaped(&mut out, &value["user_agent"]);
+        out.push_str("\" route=\"");
+        write_value_escaped(&mut out, &value["route"]);
+        out.push_str("\" backend=\"");
+        write_value_escaped(&mut out, &value["backend"]);
+        out.push_str("\" upstream=\"");
+        write_value_escaped(&mut out, &value["upstream"]);
+        out.push_str("\" config=\"");
+        write_value_escaped(&mut out, &value["config"]);
+        out.push_str("\" trace_id=\"");
+        write_value_escaped(&mut out, &value["trace_id"]);
+        out.push_str("\" span_id=\"");
+        write_value_escaped(&mut out, &value["span_id"]);
+        out.push_str("\" parent_span_id=\"");
+        write_value_escaped(&mut out, &value["parent_span_id"]);
+        out.push_str("\" upstream_span_id=\"");
+        write_value_escaped(&mut out, &value["upstream_span_id"]);
+        out.push_str("\" trace_sampled=");
+        write_value_escaped(&mut out, &value["trace_sampled"]);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_combined(
+        &self,
+        timestamp: &str,
+        client: &str,
+        method: &str,
+        uri: &str,
+        protocol: &str,
+        status: u16,
+        bytes: usize,
+        referer: &str,
+        user_agent: &str,
+        route: &str,
+        backend: &str,
+        upstream: &str,
+        config: &str,
+        trace_id: &str,
+        span_id: &str,
+        parent_span_id: &str,
+        upstream_span_id: &str,
+        trace_sampled: bool,
+    ) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(256);
+        write_str_escaped(&mut out, if self.client { client } else { "-" });
+        out.push_str(" - - [");
+        write_str_escaped(&mut out, timestamp);
+        out.push_str("] \"");
+        write_str_escaped(&mut out, method);
+        out.push(' ');
+        if uri.contains('?') {
+            let redacted = self.uri(uri);
+            write_str_escaped(&mut out, &redacted);
+        } else {
+            write_str_escaped(&mut out, uri);
+        }
+        out.push(' ');
+        write_str_escaped(&mut out, protocol);
+        let _ = write!(&mut out, "\" {status} {bytes} \"");
+        if !self.referer {
+            out.push('-');
+        } else if referer.contains('?') {
+            let redacted = self.uri(referer);
+            write_str_escaped(&mut out, &redacted);
+        } else {
+            write_str_escaped(&mut out, referer);
+        }
+        out.push_str("\" \"");
+        write_str_escaped(&mut out, user_agent);
+        out.push_str("\" route=\"");
+        write_str_escaped(&mut out, route);
+        out.push_str("\" backend=\"");
+        write_str_escaped(&mut out, backend);
+        out.push_str("\" upstream=\"");
+        write_str_escaped(&mut out, upstream);
+        out.push_str("\" config=\"");
+        write_str_escaped(&mut out, config);
+        out.push_str("\" trace_id=\"");
+        write_str_escaped(&mut out, trace_id);
+        out.push_str("\" span_id=\"");
+        write_str_escaped(&mut out, span_id);
+        out.push_str("\" parent_span_id=\"");
+        write_str_escaped(&mut out, parent_span_id);
+        out.push_str("\" upstream_span_id=\"");
+        write_str_escaped(&mut out, upstream_span_id);
+        out.push_str("\" trace_sampled=");
+        out.push_str(if trace_sampled { "true" } else { "false" });
+        out
+    }
+}
+
+fn write_str_escaped(out: &mut String, text: &str) {
+    // Fast path when no escaping or control characters exist.
+    if !text
+        .bytes()
+        .any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f || b >= 0x80)
+    {
+        out.push_str(text);
+        return;
+    }
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
+fn write_value_escaped(out: &mut String, value: &Value) {
+    use std::fmt::Write;
+    match value {
+        Value::String(s) => write_str_escaped(out, s),
+        Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.push_str("null"),
+        other => write_str_escaped(out, &other.to_string()),
     }
 }

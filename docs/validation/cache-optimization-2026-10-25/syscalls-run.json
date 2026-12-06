@@ -1,0 +1,89 @@
+{
+  "binaries": {
+    "baseline": {
+      "path": "/home/livesite/rgnix-cache-opt-20261025/bin/baseline",
+      "sha256": "f91ff92551ce3c74bf341bec649644212543569a65cfdbbb73e89d45c97d7c67"
+    },
+    "candidate": {
+      "path": "/home/livesite/rgnix-cache-opt-20261025/bin/candidate",
+      "sha256": "ec1b7f2162801863f14ad1ca12e45a3587c5722056ede1c0fde38a4edba8a208"
+    }
+  },
+  "settings": {
+    "seconds": 5,
+    "rounds": 1,
+    "concurrency": 2,
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "origin_cpus": "4,5",
+    "syscalls": true,
+    "hyper_max_handshakes": 4096,
+    "hyper_max_handshakes_per_ip": 4096,
+    "hyper_max_connections_per_ip": 16384
+  },
+  "records": [
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "cache-1k",
+      "requests": 100,
+      "seconds": 0.01720316599994476
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "cache-1m",
+      "requests": 100,
+      "seconds": 0.23038954900016506
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "case": "buffer-1m",
+      "requests": 100,
+      "seconds": 11.010935676000145
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "cache-1k",
+      "requests": 100,
+      "seconds": 0.009825356999954238
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "cache-1m",
+      "requests": 100,
+      "seconds": 0.11399731300002713
+    },
+    {
+      "round": 0,
+      "engine": "control",
+      "case": "buffer-1m",
+      "requests": 100,
+      "seconds": 11.383829147999904
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "cache-1k",
+      "requests": 100,
+      "seconds": 0.015150660999779575
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "cache-1m",
+      "requests": 100,
+      "seconds": 0.05856943100002354
+    },
+    {
+      "round": 0,
+      "engine": "candidate",
+      "case": "buffer-1m",
+      "requests": 100,
+      "seconds": 0.5082014600000093
+    }
+  ]
+}

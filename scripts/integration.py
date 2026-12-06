@@ -179,6 +179,9 @@ location /balanced {{ proxy_pass http://balanced; }}
 location /single {{ proxy_pass http://single; }}
 location / {{ proxy_pass http://app; }}
 }} }}''')
+    if "engine=hyper" in subprocess.check_output([binary, "check", "-c", str(conf)], text=True):
+        # Isolate passive ejection here; request_buffering.py checks failover.
+        conf.write_text(conf.read_text().replace("proxy_pass http://balanced;", "proxy_pass http://balanced; proxy_next_upstream off;"))
     recovered = None
     with (directory / "budget.log").open("w") as log:
         process = subprocess.Popen([binary, "serve", "-c", str(conf), "--admin", f"127.0.0.1:{admin}",
@@ -266,6 +269,7 @@ location / {{ proxy_pass http://app; }}
                     switched = request(port, "/switch")
                     wait_for(lambda: metric_value(request(admin, "/metrics")[2].decode(), "rgnix_budget_in_use", budget="inflight"), 1)
                     check("reload adds a traffic policy to a previously plain return", switched[2] == b"new" and request(port, "/switch")[0] == 429)
+                    wait_for(lambda: metric_value(request(admin, "/metrics")[2].decode(), "rgnix_budget_in_use", budget="inflight"), 1)
                     check("reload adds a prepared route while the old response is still in flight", request(port, "/new-prepared-route-before-existing-plans")[2] == b"inserted")
                 finally:
                     HELD_RELEASE.set()
@@ -346,7 +350,7 @@ def exercise_body_routing(port, tls_port, upstream, canary, directory, admin):
         assert result["port"] == upstream
     check("invalid JSON, incomplete JSON and non-string fields do not match", True)
     result, _ = upload("/body-large/", json.dumps({"tenant": "vip", "padding": "a" * 100000}).encode())
-    check("full inspection can replay bodies larger than Pingora's original 64 KiB buffer", result["port"] == canary)
+    check("full inspection forwards bodies larger than 64 KiB", result["port"] == canary)
     payload = b"route=vip;" + bytes(range(256)) * 4096
     # Reading the response can precede the previous request's completion hook.
     # Wait for its permit to be released before taking an exact byte baseline.
@@ -444,50 +448,26 @@ def exercise_engines(binary, directory):
     config = directory / "engine.conf"
     port, admin = free_port(), free_port()
     config.write_text(f"events {{}} http {{ server {{ listen 127.0.0.1:{port}; return 200 engine; }} }}")
-    help_text = subprocess.check_output([binary, "serve", "--help"], text=True, env=environment)
-    has_hyper = "--hyper-max-connections" in help_text
-    cases = [(["--engine", "pingora"], {"RGNIX_ENGINE": "hyper"}, "pingora"),
-             (["--experimental-hyper=false"], {"RGNIX_EXPERIMENTAL_HYPER": "true"}, "pingora"),
-             (["--engine", "pingora", "--experimental-hyper"], {}, "pingora")]
-    if has_hyper:
-        cases += [(["--engine", "hyper"], {"RGNIX_ENGINE": "pingora"}, "hyper"),
-                  (["--experimental-hyper"], {}, "hyper"),
-                  ([], {"RGNIX_ENGINE": "hyper", "RGNIX_EXPERIMENTAL_HYPER": "false"}, "hyper")]
-    else:
-        result = subprocess.run([binary, "check", "-c", str(config), "--engine", "hyper"],
-                                env=environment, capture_output=True, text=True)
-        check("Pingora-only builds reject unavailable Hyper explicitly", result.returncode != 0 and "unavailable" in result.stderr)
-    for options, variables, expected in cases:
-        result = subprocess.run([binary, "check", "-c", str(config), *options],
-                                env=environment | variables, capture_output=True, text=True)
-        assert result.returncode == 0 and f"engine={expected}" in result.stdout, result.stderr or result.stdout
-    check("Engine selection preserves explicit rollback, CLI precedence and legacy compatibility", True)
-    default = subprocess.check_output([binary, "check", "-c", str(config)], text=True, env=environment)
-    selected_default = "hyper" if has_hyper else "pingora"
-    assert default.strip().rsplit("engine=", 1)[1] == selected_default, default
-    for options, expected in [([], selected_default), (["--engine", "pingora"], "pingora")] + (
-            [(["--engine", "hyper"], "hyper")] if has_hyper else []):
-        with (directory / f"engine-{expected}.log").open("w") as log:
+    for options in [[], ["--engine", "hyper"]]:
+        result = subprocess.run([binary, "check", "-c", str(config), *options], env=environment, capture_output=True, text=True)
+        assert result.returncode == 0 and "engine=hyper" in result.stdout, result.stderr or result.stdout
+        with (directory / "engine.log").open("w") as log:
             process = subprocess.Popen([binary, "serve", "-c", str(config), *options,
                 "--admin", f"127.0.0.1:{admin}", "--shutdown-grace-seconds", "0"],
                 env=environment, stdout=log, stderr=log)
             try:
                 wait_for(lambda: request(admin, "/readyz")[0] == 200)
                 assert request(port)[2] == b"engine"
-                metrics = request(admin, "/metrics")[2].decode()
-                assert metric_value(metrics, "rgnix_engine_info", engine=expected) == 1, metrics
+                assert metric_value(request(admin, "/metrics")[2].decode(), "rgnix_engine_info", engine="hyper") == 1
             finally:
                 process.terminate()
                 process.wait(timeout=10)
-    check("Serve uses the checked engine and exposes its selection in metrics", True)
-    if "--hyper-http3" in help_text:
-        config.write_text("events {} http { server { listen 127.0.0.1:0; http3 on; return 200 invalid; } }")
-        for engine in ("hyper", "pingora"):
-            for command in ("check", "serve"):
-                result = subprocess.run([binary, command, "-c", str(config), "--engine", engine],
-                    env=environment, capture_output=True, text=True, timeout=10)
-                assert result.returncode != 0, (engine, command, result.stdout)
-        check("Check rejects incompatible HTTP/3 listeners before serve for both engines", True)
+    check("Configuration check and startup use Hyper and expose the running engine", True)
+    config.write_text("events {} http { server { listen 127.0.0.1:0; http3 on; return 200 invalid; } }")
+    for command in ("check", "serve"):
+        result = subprocess.run([binary, command, "-c", str(config)], env=environment, capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0, (command, result.stdout)
+    check("Check and serve reject incompatible HTTP/3 listeners", True)
 
 
 def main():
@@ -731,7 +711,7 @@ function on_response() resp.set_header("x-partial", "must-not-escape") while tru
                 check("inherited response header", request(port, "/api/a")[1].get("x-inherited") == "yes")
                 payload = b"rgnix-data" * 100000
                 reply = json.loads(request(port, "/api/upload", "POST", body=payload)[2])
-                check("streaming request body", reply["size"] == len(payload) and reply["sha256"] == hashlib.sha256(payload).hexdigest())
+                check("request body preserves every byte", reply["size"] == len(payload) and reply["sha256"] == hashlib.sha256(payload).hexdigest())
                 for ambiguous in (False, True):
                     with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
                         framing = b"Transfer-Encoding: chunked\r\n" + (b"Content-Length: 5\r\n" if ambiguous else b"")
@@ -740,7 +720,9 @@ function on_response() resp.set_header("x-partial", "must-not-escape") while tru
                         response.begin()
                         reply = json.loads(response.read())
                         assert response.status == 200 and reply["size"] == 3
-                        assert "content-length" not in {key.lower() for key in reply["headers"]}
+                        upstream_headers = {key.lower(): value for key, value in reply["headers"].items()}
+                        assert upstream_headers.get("content-length") in (None, "3")
+                        assert not {"content-length", "transfer-encoding"} <= upstream_headers.keys()
                         if ambiguous:
                             check("TE plus Content-Length cannot re-enable connection reuse", response.will_close and sock.recv(1) == b"")
                         else:

@@ -11,16 +11,6 @@ pub enum Expr {
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
 }
-impl Expr {
-    fn depth(&self) -> usize {
-        1 + match self {
-            Self::Unary(_, value) => value.depth(),
-            Self::Binary(_, left, right) => left.depth().max(right.depth()),
-            Self::Call(_, args) => args.iter().map(Self::depth).max().unwrap_or(0),
-            _ => 0,
-        }
-    }
-}
 #[derive(Clone, Debug)]
 pub enum Stmt {
     Local(String, Expr),
@@ -66,11 +56,12 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
         locations: vec![],
     };
     let mut functions = vec![];
+    let mut seen_functions = std::collections::HashSet::new();
     while !parser.at("<eof>") {
         parser.expect("function")?;
         let name = parser.ident()?;
         ensure!(
-            !functions.iter().any(|f: &Function| f.name == name),
+            seen_functions.insert(name.clone()),
             "duplicate function {name}"
         );
         parser.expect("(")?;
@@ -310,30 +301,35 @@ impl Parser {
         Ok(Stmt::Call(e))
     }
     fn expr(&mut self, min: u8) -> Result<Expr> {
+        Ok(self.expr_with_depth(min)?.0)
+    }
+    fn expr_with_depth(&mut self, min: u8) -> Result<(Expr, usize)> {
         self.depth += 1;
         ensure!(self.depth <= 128, "expression nesting exceeds 128");
-        let mut left = if self.eat("not") {
-            Expr::Unary("not".into(), Box::new(self.expr(7)?))
+        let (mut left, mut left_depth) = if self.eat("not") {
+            let (e, d) = self.expr_with_depth(7)?;
+            (Expr::Unary("not".into(), Box::new(e)), d + 1)
         } else if self.eat("-") {
-            Expr::Unary("-".into(), Box::new(self.expr(7)?))
+            let (e, d) = self.expr_with_depth(7)?;
+            (Expr::Unary("-".into(), Box::new(e)), d + 1)
         } else if self.eat("(") {
-            let e = self.expr(0)?;
+            let pair = self.expr_with_depth(0)?;
             self.expect(")")?;
-            e
+            pair
         } else {
             let t = self.tokens[self.pos].clone();
             if t.string {
                 self.pos += 1;
-                Expr::Str(t.value)
+                (Expr::Str(t.value), 1)
             } else if let Ok(n) = t.value.parse::<i64>() {
                 self.pos += 1;
-                Expr::Int(n)
+                (Expr::Int(n), 1)
             } else if self.eat("true") {
-                Expr::Bool(true)
+                (Expr::Bool(true), 1)
             } else if self.eat("false") {
-                Expr::Bool(false)
+                (Expr::Bool(false), 1)
             } else if self.eat("nil") {
-                Expr::Nil
+                (Expr::Nil, 1)
             } else {
                 let mut name = self.ident()?;
                 if self.eat(".") {
@@ -342,49 +338,57 @@ impl Parser {
                 }
                 if self.eat("(") {
                     let mut args = vec![];
+                    let mut max_arg_depth = 0usize;
                     if !self.at(")") {
                         loop {
-                            args.push(self.expr(0)?);
+                            let (arg, d) = self.expr_with_depth(0)?;
+                            max_arg_depth = max_arg_depth.max(d);
+                            args.push(arg);
                             if !self.eat(",") {
                                 break;
                             }
                         }
                     }
                     self.expect(")")?;
-                    Expr::Call(name, args)
+                    (Expr::Call(name, args), 1 + max_arg_depth)
                 } else {
-                    Expr::Var(name)
+                    (Expr::Var(name), 1)
                 }
             }
         };
-        self.check_expr_depth(&left)?;
+        self.check_depth(left_depth)?;
         loop {
-            let op = self.tokens[self.pos].value.clone();
-            let precedence = match op.as_str() {
-                "or" => 1,
-                "and" => 2,
-                "==" | "~=" | "<" | ">" | "<=" | ">=" => 3,
-                ".." => 4,
-                "+" | "-" => 5,
-                "*" | "/" | "%" => 6,
-                _ => 0,
+            let precedence = if self.tokens[self.pos].string {
+                0
+            } else {
+                match self.tokens[self.pos].value.as_str() {
+                    "or" => 1,
+                    "and" => 2,
+                    "==" | "~=" | "<" | ">" | "<=" | ">=" => 3,
+                    ".." => 4,
+                    "+" | "-" => 5,
+                    "*" | "/" | "%" => 6,
+                    _ => 0,
+                }
             };
-            if self.tokens[self.pos].string || precedence == 0 || precedence < min {
+            if precedence == 0 || precedence < min {
                 break;
             }
+            let op = self.tokens[self.pos].value.clone();
             self.pos += 1;
-            let right = self.expr(precedence + 1)?;
+            let (right, right_depth) = self.expr_with_depth(precedence + 1)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
+            left_depth = 1 + left_depth.max(right_depth);
             // Flat operator chains grow the AST without increasing Pratt parser recursion.
-            self.check_expr_depth(&left)?;
+            self.check_depth(left_depth)?;
         }
         self.depth -= 1;
-        Ok(left)
+        Ok((left, left_depth))
     }
-    fn check_expr_depth(&self, expr: &Expr) -> Result<()> {
+    fn check_depth(&self, depth: usize) -> Result<()> {
         let token = &self.tokens[self.pos];
         ensure!(
-            expr.depth() <= 128,
+            depth <= 128,
             "{}:{}: expression tree depth exceeds 128",
             token.line,
             token.col

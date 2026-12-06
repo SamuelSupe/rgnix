@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Remove the Pingora engine and dependencies. Hyper is always built, including with `--no-default-features`; management/admission HTTP, background tasks and streaming compression now use native Hyper/Tokio and direct codec dependencies. Remove the legacy `--experimental-hyper` selector. Existing released artifacts are unchanged.
+- Reuse admission TLS contexts while retaining per-connection certificates and disabling resumption; share the existing TLS error-queue isolation. Skip empty compression frames and finish known terminal frames without an extra flush/poll, preserving trailers and full gzip/Brotli streams.
+
+- Add Hyper NGINX-file request memory/disk buffering and bounded, method-aware upstream retries. Preserve client byte accounting, trailers, cancellation, endpoint budgets and Gateway deadlines; resource-generated routes retain their streaming defaults. See [request policies](docs/proxy-request.md).
+
+- Release expired cache readers before refresh-lock waits, retire conflicting representations when Vary fields change, and coalesce cache-fill writes in a bounded 64 KiB buffer.
+
+- Reuse parsed proxy-cache response headers, send eligible Linux HTTP/1 cache hits through the existing sendfile path, and batch disk response buffering into up to 64 KiB writes while retaining file-reader and timeout guards.
+
+- Add Hyper proxy response disk caching with Vary isolation, atomic complete-response publication, shared fill budgets, cache locks, expiry and explicit stale fallback. Add bounded response memory/disk buffering with NGINX-style directives and X-Accel-Buffering overrides; see the [supported subset](docs/proxy-cache.md).
+
 - Preserve generated 504 responses with a bounded error-delivery budget after Gateway operation deadlines expire; keep writable HTTP/2 sibling streams independent.
 - Apply original Gateway deadlines to HTTP/3 informational headers, and propagate CONNECT/WebSocket cancellation to blocked QUIC bridge writes so expired buffered data cannot resume.
   See the [deadline-boundary validation](docs/validation-deadline-boundaries-2026-10-25.md) for socket regressions and frozen-binary failure controls.

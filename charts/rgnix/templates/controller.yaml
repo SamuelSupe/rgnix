@@ -8,18 +8,12 @@
 {{- if not (has .Values.mode (list "ingress" "gateway")) }}
 {{- fail "mode must be ingress or gateway" }}
 {{- end }}
-{{- if and (ne .Values.engine nil) (not (kindIs "string" .Values.engine)) }}
-{{- fail "engine must be hyper or pingora, or null for the chart default" }}
-{{- end }}
 {{- $engine := default "hyper" .Values.engine }}
-{{- if and (not .Values.engine) (ne .Values.experimentalHyper.enabled nil) }}
-{{- $engine = ternary "hyper" "pingora" .Values.experimentalHyper.enabled }}
+{{- if ne $engine "hyper" }}
+{{- fail "Hyper is the only supported engine; set engine=hyper or leave it unset" }}
 {{- end }}
-{{- if not (has $engine (list "hyper" "pingora")) }}
-{{- fail "engine must be hyper or pingora" }}
-{{- end }}
-{{- if and .Values.experimentalHyper.http3 (ne $engine "hyper") }}
-{{- fail "HTTP/3 requires engine=hyper" }}
+{{- if eq (.Values.experimentalHyper.enabled | toString) "false" }}
+{{- fail "Hyper is required; remove experimentalHyper.enabled=false" }}
 {{- end }}
 {{- if and .Values.requireMultipleNodes (lt (int .Values.replicaCount) 2) }}
 {{- fail "requireMultipleNodes requires at least two replicas" }}
@@ -290,7 +284,6 @@ spec:
             - --engine={{ $engine }}
             {{- end }}
             {{- if eq $engine "hyper" }}
-            - --experimental-hyper
             - --hyper-max-connections={{ .Values.experimentalHyper.maxConnections }}
             - --hyper-max-connections-per-ip={{ .Values.experimentalHyper.maxConnectionsPerIp | default 0 }}
             - --hyper-max-connections-per-listener={{ .Values.experimentalHyper.maxConnectionsPerListener | default 0 }}
@@ -341,8 +334,6 @@ spec:
           env:
             - name: RGNIX_ENGINE
               value: {{ $engine | quote }}
-            - name: RGNIX_EXPERIMENTAL_HYPER
-              value: {{ eq $engine "hyper" | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:

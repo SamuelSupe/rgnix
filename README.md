@@ -16,7 +16,7 @@
   <a href="#quick-start">Quick start</a> 路 <a href="#programmable-routing">Routing</a> 路 <a href="#kubernetes-ingress">Kubernetes</a> 路 <a href="#logs-and-observability">Observability</a> 路 <a href="#validation">Validation</a>
 </p>
 
-**rgnix** is a Rust HTTP server, reverse proxy, and Kubernetes Ingress/Gateway API controller in one binary. The current development version uses Hyper and OpenSSL by default, with [Pingora](https://github.com/cloudflare/pingora) available for explicit rollback. **RGL**, a small Lua-style language, compiles to WebAssembly and then to native code through Wasmtime/Cranelift when configuration is loaded.
+**rgnix** is a Rust HTTP server, reverse proxy, and Kubernetes Ingress/Gateway API controller in one binary. The current development version uses Hyper and OpenSSL as its only HTTP runtime. **RGL**, a small Lua-style language, compiles to WebAssembly and then to native code through Wasmtime/Cranelift when configuration is loaded.
 
 > **v0.5.0 Preview** updates HTTP/1 execution, backend selection, Gateway route indexing, RGL request state and Linux static-file delivery. It publishes the measured NGINX/OpenResty gap and unresolved performance limits; it does not claim performance parity. [Download](https://github.com/SamuelSupe/rgnix/releases/tag/v0.5.0) 路 [Release notes](docs/releases/v0.5.0.md) 路 [Changelog](CHANGELOG.md). Review the [validation scope](#validation) and [NGINX compatibility matrix](docs/compatibility.md) before deployment.
 
@@ -85,7 +85,7 @@ cargo build --release --locked
 
 Linux GNU builds can opt into jemalloc with `cargo build --release --locked --features jemalloc`.
 This links the Rust allocator into the binary; no `LD_PRELOAD` or runtime allocator package is needed.
-Plain Cargo builds include both engines and keep the system allocator. Hyper is the default; roll back with `--engine pingora`; `check` validates the selected engine before startup. On the current development branch, Docker builds and future native release packages enable `http3,jemalloc`; override `CARGO_FEATURES` when building a different feature set. The [rollout record](docs/hyper-default-rollout.md) tracks remaining qualification: the 24-hour test has not passed. Historical shared Redis rate limiting produced 503 errors; the current development version uses local rate limits. These development defaults do not change the existing v0.5.0 artifacts. See the [allocator comparison](docs/validation-allocator-2026-09-28.md) for measured CPU, memory and calibration limits.
+Plain Cargo builds use Hyper and keep the system allocator. `check` validates the Hyper configuration before startup; `--no-default-features` also builds Hyper. On the current development branch, Docker builds and future native release packages enable `http3,jemalloc`; override `CARGO_FEATURES` when building a different feature set. The [rollout record](docs/hyper-default-rollout.md) tracks remaining qualification: the 24-hour test has not passed. Historical shared Redis rate limiting produced 503 errors; the current development version uses local rate limits. These development defaults do not change the existing v0.5.0 artifacts. See the [allocator comparison](docs/validation-allocator-2026-09-28.md) for measured CPU, memory and calibration limits.
 
 The Hyper-default build passed native Bookworm artifact and image checks on both architectures. The historical 24-hour mixed load failed on shared rate limiting; the [validation record](docs/validation-hyper-default-2026-10-01.md) retains that failure. Redis coordination has since been removed; the current version still requires a new soak run.
 
@@ -136,7 +136,7 @@ Each request has its own Wasm instance, with defaults of **100,000 fuel per hook
 | `rgnix_request_body full 64k;` | `req.json_string("/tenant") == "vip"` | Buffer within the configured limit, then forward the complete body |
 | `rgnix_request_body prefix 4k;` | `req.body_contains("route=vip;")` | Inspect only the first 4096 bytes, then forward those bytes and the remaining stream |
 
-Truncation affects only the plugin's decision input. **The original request body is forwarded in full, once.** Inspection is opt-in, bounded by size/time/concurrency limits, and available in both standalone and Ingress modes. [Body API](docs/request-body.md) 路 [Runnable example](examples/body-routing.conf).
+Truncation affects only the plugin's decision input. **Inspection preserves the complete original body; network retries follow the upstream request policy.** Inspection is opt-in, bounded by size/time/concurrency limits, and available in both standalone and Ingress modes. [Body API](docs/request-body.md) 路 [Runnable example](examples/body-routing.conf).
 
 ## Kubernetes Ingress
 
@@ -253,7 +253,7 @@ flowchart LR
     Request[HTTP request] --> Router[Host and path matching]
     Snapshot --> Router
     Router --> Policy[Auth, budgets and request hook]
-    Policy --> Proxy[Hyper proxy / Pingora rollback]
+    Policy --> Proxy[Hyper proxy]
     Policy --> Local[Static file or direct response]
     Proxy --> Response[Response hook and telemetry]
     Local --> Response
@@ -271,11 +271,11 @@ The pre-release round-nine source passed **640 distinct checks** across applicat
 
 ### Performance: measured gap, remaining work
 
-The [performance guide](docs/performance.md) separates implemented changes, historical benchmark artifacts and pending Pingora experiments. In the round-nine, two-worker / 64-connection HTTP/1 comparison, ordinary 1 KiB proxy medians were **103,596 req/s for rgnix vs 194,876 for NGINX 1.30.5**. The same-binary A/A control failed at 64 connections (**12.23%** paired difference), and a separate 256-connection window had **40.911 ms P99**. These observations establish neither stable capacity nor a small percentage improvement.
+The [performance guide](docs/performance.md) separates implemented changes, historical benchmark artifacts and prior Pingora experiments. In the round-nine, two-worker / 64-connection HTTP/1 comparison, ordinary 1 KiB proxy medians were **103,596 req/s for rgnix vs 194,876 for NGINX 1.30.5**. The same-binary A/A control failed at 64 connections (**12.23%** paired difference), and a separate 256-connection window had **40.911 ms P99**. These observations establish neither stable capacity nor a small percentage improvement.
 
 A later [one-worker diagnosis](docs/validation-pingora-audit-2026-09-28.md) found that the minimal proxy using our **modified vendor dependencies** also remained behind NGINX. It is not an unmodified upstream Pingora benchmark. The newly identified header-array, body-ownership and vectored-write ideas are **not implemented in v0.5.0**.
 
-On `experiment/replace-pingora`, the default [Hyper transport](docs/hyper-experimental.md) now shares TLS/SNI, HTTP/2/h2c/gRPC, WebSocket, compiled plugins, body inspection, authentication, static files/compression and Ingress/Gateway policy with the product runtime. It adds a process-wide connection cap and an idle pool budget shared across clients and snapshot generations. Pingora remains available through `--engine pingora`. See the [kernel validation record](docs/validation-hyper-kernel-2026-09-28.md); historical HTTP/1 benchmark results do not qualify this expanded implementation.
+The [Hyper transport](docs/hyper-experimental.md) now shares TLS/SNI, HTTP/2/h2c/gRPC, WebSocket, compiled plugins, body inspection, authentication, static files/compression and Ingress/Gateway policy with the product runtime. It adds a process-wide connection cap and an idle pool budget shared across clients and snapshot generations. Pingora has been removed from the current development source and dependency graph. See the [kernel validation record](docs/validation-hyper-kernel-2026-09-28.md); historical HTTP/1 benchmark results do not qualify this expanded implementation.
 
 An earlier [NGINX-aligned optimization](docs/validation-nginx-aligned-2026-09-28.md) reduces measured allocation calls from about **42.3 to 30.5 per 1 KiB proxy request**, through selective context capture and direct delivery of already-buffered small responses. This is an operation-count result; throughput and NGINX parity remain unqualified.
 
@@ -285,9 +285,11 @@ The [original NGINX/OpenResty comparison](docs/validation-nginx-openresty-2026-0
 
 **Outside acceptance scope:** stable production capacity, full upstream Gateway conformance, 24-hour soak, physical-node/network failures, cloud load balancers, production CNI interoperability. Earlier [Gateway](docs/validation-gateway-hardening-2026-09-26.md), [tracing](docs/validation-tracing-2026-09-25.md) and [metrics](docs/validation-metrics-2026-09-25.md) records retain their original version and scope.
 
+Hyper also supports [proxy response disk caching and bounded buffering](docs/proxy-cache.md), including Vary, cache locks, expiry, explicit stale fallback and temporary-file limits. Hyper NGINX-file mode also supports [request memory/disk buffering and safe retries](docs/proxy-request.md). Advanced cache policies remain outside the supported subset.
+
 ## Scope and documentation
 
-rgnix implements an explicit NGINX subset. It does not implement full Lua/NGINX compatibility, regex/nested locations, `rewrite/map/if`, response caching, ingress-nginx annotations or automatic business-request retries. Gateway API has a separately documented [support boundary](docs/gateway-api.md). Unsupported configuration fails with diagnostics.
+rgnix implements an explicit NGINX subset. It does not implement full Lua/NGINX compatibility, regex/nested locations, `rewrite/map/if`, ingress-nginx annotations or unrestricted business-request replay. Gateway API has a separately documented [support boundary](docs/gateway-api.md). Unsupported configuration fails with diagnostics.
 
 | Guide | Contents |
 | :--- | :--- |
@@ -306,7 +308,7 @@ Most detailed references and validation reports are currently in Chinese. [绠�浣
 
 ## License
 
-[Apache License 2.0](LICENSE). The bounded Pingora modifications and upstream provenance are documented in [vendor/README.md](vendor/README.md).
+[Apache License 2.0](LICENSE). Vendored Hyper and HTTP/3 modifications and upstream provenance are documented in [vendor/README.md](vendor/README.md).
 
 The current Hyper hardening adds per-source/listener connection and pending-handshake limits, accept recovery after resource exhaustion, and native-reactor health probes. Route-only publication retains compatible upstream pools and TLS sessions; credential and policy changes isolate them. Build/release gates select both runtimes from the same feature-enabled artifact. See [the implementation and executed scope](docs/validation-hyper-primary-2026-10-01.md); remote release gates remain unexecuted.
 

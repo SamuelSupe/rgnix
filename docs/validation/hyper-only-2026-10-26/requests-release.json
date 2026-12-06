@@ -1,0 +1,579 @@
+{
+  "engine": "rgnix-hyper",
+  "passed": 77,
+  "checks": [
+    "Hyper validates upload and retry configuration",
+    "/default applies bounded and method-safe retry policy",
+    "/fault applies bounded and method-safe retry policy",
+    "/fault attempts each selected endpoint at most once",
+    "/status applies bounded and method-safe retry policy",
+    "/status attempts each selected endpoint at most once",
+    "/off applies bounded and method-safe retry policy",
+    "/off attempts each selected endpoint at most once",
+    "/one applies bounded and method-safe retry policy",
+    "/one attempts each selected endpoint at most once",
+    "/limit applies bounded and method-safe retry policy",
+    "/limit attempts each selected endpoint at most once",
+    "/window applies bounded and method-safe retry policy",
+    "/window attempts each selected endpoint at most once",
+    "/post applies bounded and method-safe retry policy",
+    "/post attempts each selected endpoint at most once",
+    "/patch applies bounded and method-safe retry policy",
+    "/patch attempts each selected endpoint at most once",
+    "/explicit applies bounded and method-safe retry policy",
+    "/explicit attempts each selected endpoint at most once",
+    "/explicit preserves the full upload across attempts",
+    "retry replay does not count client bytes twice",
+    "/put applies bounded and method-safe retry policy",
+    "/put attempts each selected endpoint at most once",
+    "/put preserves the full upload across attempts",
+    "/stream-connect applies bounded and method-safe retry policy",
+    "/stream-connect preserves the full upload across attempts",
+    "/stream-fault applies bounded and method-safe retry policy",
+    "/stream-fault attempts each selected endpoint at most once",
+    "/invalid applies bounded and method-safe retry policy",
+    "/invalid attempts each selected endpoint at most once",
+    "/read-timeout applies bounded and method-safe retry policy",
+    "/read-timeout attempts each selected endpoint at most once",
+    "/timeout-off applies bounded and method-safe retry policy",
+    "/timeout-off attempts each selected endpoint at most once",
+    "/custom applies bounded and method-safe retry policy",
+    "/custom attempts each selected endpoint at most once",
+    "/http-500 applies bounded and method-safe retry policy",
+    "/http-500 attempts each selected endpoint at most once",
+    "/http-502 applies bounded and method-safe retry policy",
+    "/http-502 attempts each selected endpoint at most once",
+    "/http-503 applies bounded and method-safe retry policy",
+    "/http-503 attempts each selected endpoint at most once",
+    "/http-504 applies bounded and method-safe retry policy",
+    "/http-504 attempts each selected endpoint at most once",
+    "/http-403 applies bounded and method-safe retry policy",
+    "/http-403 attempts each selected endpoint at most once",
+    "/http-404 applies bounded and method-safe retry policy",
+    "/http-404 attempts each selected endpoint at most once",
+    "/http-429 applies bounded and method-safe retry policy",
+    "/http-429 attempts each selected endpoint at most once",
+    "an incomplete response body is never retried after final headers",
+    "forwarded early hints prevent retrying a different response",
+    "large pending uploads use an anonymous temporary file",
+    "buffering does not contact the origin before the upload completes",
+    "disk-buffered uploads preserve every byte",
+    "proxy_request_buffering off starts forwarding before upload EOF",
+    "streamed uploads preserve the body",
+    "buffered idle uploads stop without contacting an origin",
+    "Content-Length limits reject oversized buffered uploads",
+    "chunked uploads buffer and forward their decoded bytes",
+    "buffering preserves request trailers",
+    "buffering sends 100 Continue before waiting for the upload",
+    "buffered forwarding does not ask the origin for another 100 Continue",
+    "cancelled partial uploads release their spool without contacting an origin",
+    "a client reset releases a completed upload while its origin is still blocked",
+    "HTTP/2 buffered uploads retry with the complete body",
+    "HTTP/2 upstream connect failover preserves uploads",
+    "HTTP/3 buffered uploads retry with the complete body",
+    "--request-ms retains one absolute deadline across retry attempts",
+    "the Gateway request deadline also bounds buffering before origin selection",
+    "--backend-ms retains one absolute deadline across retry attempts",
+    "the Gateway cache fixture publishes a complete representation",
+    "stale fallback cannot replace an expired Gateway backend deadline",
+    "a retried HTTP 503 marks its failed endpoint while delivering the healthy response",
+    "a single-peer fast path counts configured HTTP 503 as an endpoint failure",
+    "HTTP 403 retry does not eject an otherwise healthy endpoint"
+  ],
+  "origin_records": {
+    "/default": [
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/fault": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/status": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/off": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/one": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/limit": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/window": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/post": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/patch": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/explicit": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/put": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/stream-connect": [
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/stream-fault": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/invalid": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/read-timeout": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/timeout-off": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/custom": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-500": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-502": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-503": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-504": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-403": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-404": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/http-429": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/truncated": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/hints": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/large": [
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/streaming": [
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/chunked": [
+      {
+        "role": "good",
+        "length": 6,
+        "sha256": "25b6746d5172ed6352966a013d93ac846e1110d5a25e8f183b5931f4688842a1",
+        "trailers": {
+          "x-checksum": "complete"
+        },
+        "expect": null
+      }
+    ],
+    "/expect": [
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/hold": [
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/h2": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/h3": [
+      {
+        "role": "bad",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "good",
+        "length": 32128,
+        "sha256": "7a117bf835b53d7c938e1ff8c7422cfb4e3caf2cac8cc11ae9a17669020985c2",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/deadline": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/cache-deadline": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      },
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ],
+    "/single-503": [
+      {
+        "role": "bad",
+        "length": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trailers": {},
+        "expect": null
+      }
+    ]
+  }
+}

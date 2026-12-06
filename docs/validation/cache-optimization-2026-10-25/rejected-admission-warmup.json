@@ -1,0 +1,351 @@
+{
+  "binaries": {
+    "baseline": {
+      "path": "/home/livesite/rgnix-cache-opt-20261025/bin/baseline",
+      "sha256": "f91ff92551ce3c74bf341bec649644212543569a65cfdbbb73e89d45c97d7c67"
+    },
+    "candidate": {
+      "path": "/home/livesite/rgnix-cache-opt-20261025/bin/candidate",
+      "sha256": "ec1b7f2162801863f14ad1ca12e45a3587c5722056ede1c0fde38a4edba8a208"
+    }
+  },
+  "settings": {
+    "seconds": 1,
+    "rounds": 1,
+    "concurrency": 32,
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "origin_cpus": "4,5",
+    "syscalls": false
+  },
+  "records": [],
+  "warmups": [
+    {
+      "engine": "baseline",
+      "case": "cache-1k",
+      "requests": 353306,
+      "seconds": 2.099516,
+      "bytes": 445872410,
+      "connect_errors": 0,
+      "read_errors": 40,
+      "write_errors": 0,
+      "status_errors": 0,
+      "timeout_errors": 0,
+      "bad": 0,
+      "checked": 353306,
+      "p50_ms": 0.156,
+      "p95_ms": 0.564,
+      "p99_ms": 0.909,
+      "errors": 40,
+      "rps": 168279.73685363674,
+      "server_cpu_cores": 1.962357038479345,
+      "server_cpu_us_per_request": 11.661279457467465,
+      "server_user_cpu_us_per_request": 6.085376415911419,
+      "server_system_cpu_us_per_request": 5.575903041556045,
+      "origin_cpu_cores": 0.0,
+      "client_cpu_cores": 0.8936326277103867,
+      "peak_pss_kib": 27506,
+      "peak_rss_kib": 28924,
+      "server_pids": [
+        2061
+      ],
+      "host_cpu_ticks": {
+        "cpu": [
+          349,
+          0,
+          631,
+          2573,
+          1,
+          0,
+          121,
+          0
+        ],
+        "cpu0": [
+          107,
+          0,
+          66,
+          14,
+          0,
+          0,
+          32,
+          0
+        ],
+        "cpu1": [
+          108,
+          0,
+          67,
+          13,
+          0,
+          0,
+          33,
+          0
+        ],
+        "cpu2": [
+          30,
+          0,
+          39,
+          123,
+          0,
+          0,
+          24,
+          0
+        ],
+        "cpu3": [
+          29,
+          0,
+          39,
+          114,
+          0,
+          0,
+          21,
+          0
+        ],
+        "cpu4": [
+          18,
+          0,
+          94,
+          95,
+          0,
+          0,
+          4,
+          0
+        ],
+        "cpu5": [
+          9,
+          0,
+          49,
+          129,
+          0,
+          0,
+          4,
+          0
+        ],
+        "cpu6": [
+          4,
+          0,
+          17,
+          168,
+          0,
+          0,
+          2,
+          0
+        ],
+        "cpu7": [
+          6,
+          0,
+          31,
+          170,
+          0,
+          0,
+          1,
+          0
+        ],
+        "cpu8": [
+          3,
+          0,
+          8,
+          192,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu9": [
+          4,
+          0,
+          17,
+          160,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu10": [
+          3,
+          0,
+          5,
+          141,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu11": [
+          10,
+          0,
+          77,
+          124,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu12": [
+          7,
+          0,
+          61,
+          134,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu13": [
+          4,
+          0,
+          16,
+          191,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu14": [
+          4,
+          0,
+          37,
+          155,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu15": [
+          1,
+          0,
+          6,
+          211,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu16": [
+          1,
+          0,
+          1,
+          218,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu17": [
+          0,
+          0,
+          0,
+          221,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "server_threads": {
+        "2061": {
+          "name": "baseline",
+          "cpu_seconds": 0.0,
+          "last_cpu": 0
+        },
+        "2062": {
+          "name": "file-logs",
+          "cpu_seconds": 0.0,
+          "last_cpu": 0
+        },
+        "2063": {
+          "name": "BG connection-d",
+          "cpu_seconds": 0.0,
+          "last_cpu": 1
+        },
+        "2064": {
+          "name": "BG hyper-127.0.",
+          "cpu_seconds": 1.58,
+          "last_cpu": 1
+        },
+        "2065": {
+          "name": "BG hyper-127.0.",
+          "cpu_seconds": 1.71,
+          "last_cpu": 0
+        },
+        "2066": {
+          "name": "admin",
+          "cpu_seconds": 0.0,
+          "last_cpu": 0
+        },
+        "2067": {
+          "name": "BG upstream-mai",
+          "cpu_seconds": 0.0,
+          "last_cpu": 1
+        },
+        "2068": {
+          "name": "BG access-polic",
+          "cpu_seconds": 0.0,
+          "last_cpu": 1
+        },
+        "2069": {
+          "name": "BG rollout-metr",
+          "cpu_seconds": 0.0,
+          "last_cpu": 0
+        },
+        "2070": {
+          "name": "BG control",
+          "cpu_seconds": 0.0,
+          "last_cpu": 0
+        },
+        "2071": {
+          "name": "tokio-rt-worker",
+          "cpu_seconds": 0.0,
+          "last_cpu": 1
+        },
+        "2072": {
+          "name": "Timer thread",
+          "cpu_seconds": 0.0,
+          "last_cpu": 1
+        },
+        "2073": {
+          "name": "tokio-rt-worker",
+          "cpu_seconds": 0.17,
+          "last_cpu": 1
+        },
+        "2074": {
+          "name": "tokio-rt-worker",
+          "cpu_seconds": 0.18,
+          "last_cpu": 1
+        },
+        "2078": {
+          "name": "tokio-rt-worker",
+          "cpu_seconds": 0.2,
+          "last_cpu": 0
+        },
+        "2079": {
+          "name": "tokio-rt-worker",
+          "cpu_seconds": 0.23,
+          "last_cpu": 0
+        }
+      },
+      "load_before": "0.83 2.43 2.71 2/1360 2074",
+      "load_after": "1.40 2.52 2.74 3/1371 2103",
+      "command": [
+        "taskset",
+        "-c",
+        "2,3",
+        "wrk",
+        "-t",
+        "2",
+        "-c",
+        "32",
+        "-d",
+        "2s",
+        "--timeout",
+        "5s",
+        "--latency",
+        "-s",
+        "/home/livesite/rgnix-cache-opt-20261025/benchmark-diagnostic/cache-1k.lua",
+        "-H",
+        "Host: localhost",
+        "http://127.0.0.1:43431/cache-1k"
+      ],
+      "wrk_output": "Running 2s test @ http://127.0.0.1:43431/cache-1k\n  2 threads and 32 connections\n  Thread Stats   Avg      Stdev     Max   +/- Stdev\n    Latency   214.43us  189.48us   4.19ms   88.30%\n    Req/Sec    84.68k    16.29k  106.79k    59.52%\n  Latency Distribution\n     50%  156.00us\n     75%  261.00us\n     90%  431.00us\n     99%    0.91ms\n  353306 requests in 2.10s, 425.22MB read\n  Socket errors: connect 0, read 40, write 0, timeout 0\nRequests/sec: 168279.74\nTransfer/sec:    202.53MB\nBENCH_RESULT {\"requests\":353306,\"seconds\":2.099516,\"bytes\":445872410,\"connect_errors\":0,\"read_errors\":40,\"write_errors\":0,\"status_errors\":0,\"timeout_errors\":0,\"bad\":0,\"checked\":353306,\"p50_ms\":0.156000,\"p95_ms\":0.564000,\"p99_ms\":0.909000}\n"
+    }
+  ]
+}

@@ -3,19 +3,10 @@ use super::{
     config::{self, Config},
 };
 use anyhow::{Context, Result, ensure};
-use std::{io::Write, path::Path};
+use std::path::Path;
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    crate::controls::write_atomic(path, bytes, None, true)
 }
 pub fn save(directory: &Path, candidate: &Candidate) -> Result<()> {
     std::fs::create_dir_all(directory)?;

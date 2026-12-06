@@ -1,0 +1,39 @@
+{
+  "date": "2026-10-26",
+  "scope": "second cache/buffering performance and bug pass",
+  "baseline_sha256": "ec1b7f2162801863f14ad1ca12e45a3587c5722056ede1c0fde38a4edba8a208",
+  "candidate_sha256": "50b2dc502fa31d45d7a84696e7913d4c307605fee6ae6fc98bf9c9ae34792aba",
+  "source_manifest_sha256": "6e00a70f7169639c0bd8743f2bdd0ba65174191492e1f55368574e07dbaf39c0",
+  "runtime_changed": [
+    "src/cache/storage.rs",
+    "src/proxy/hyper/cache.rs",
+    "src/proxy/hyper/request.rs"
+  ],
+  "tests": {
+    "rust_passed": 48,
+    "rust_ignored": 1,
+    "cache_release": 69,
+    "cache_debug": 69,
+    "nginx_reference": 52,
+    "protocols_debug": 76,
+    "hyper_release": 84,
+    "product_release": 119,
+    "deadlines_debug": 164,
+    "baseline_failed_checks": 7
+  },
+  "static_checks": {
+    "clippy_http3_all_targets_D_warnings": "passed",
+    "no_default_features": "passed",
+    "rustfmt": "passed",
+    "python_compile": "passed",
+    "git_diff_check": "passed"
+  },
+  "preserved_vendor_files": 345,
+  "committed": false,
+  "pushed": false,
+  "notes": [
+    "Protocol/deadline fixtures use the same final source, dev profile; network cache/Hyper/product checks use the final release binary.",
+    "Median A/A gate passes only cache-1m; per-round A/A remains unstable in all five cases, so no stable throughput/P99 qualification.",
+    "Cache fills allocate at most 64 KiB additional buffering each."
+  ]
+}

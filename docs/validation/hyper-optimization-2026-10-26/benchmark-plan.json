@@ -1,0 +1,29 @@
+{
+  "requests_per_window": 4000,
+  "warmup_requests": 100,
+  "rounds": 3,
+  "odd_round_order": [
+    "baseline",
+    "control",
+    "candidate"
+  ],
+  "even_round_order": [
+    "candidate",
+    "control",
+    "baseline"
+  ],
+  "server_cpus": [
+    0,
+    1
+  ],
+  "client_cpus": [
+    2,
+    3
+  ],
+  "cpu_repeatability_gate": {
+    "median_AA_relative_difference_max": 0.05,
+    "every_round_AA_relative_difference_max": 0.05
+  },
+  "scope": "fixed-work TLS1.2 full-handshake AdmissionReview DELETE benchmark; per-process CPU, not production capacity or P99 qualification",
+  "baseline_sha256": "553ca5ab2385b954cf79eb621aa8d04334b4a35fc23d0510a2e9e1090d27318b"
+}

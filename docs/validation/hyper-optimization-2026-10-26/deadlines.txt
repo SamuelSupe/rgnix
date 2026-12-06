@@ -1,0 +1,610 @@
+PASS HTTP/2 TCP final flush releases permits at the absolute deadline
+PASS HTTP/2 TCP expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/2 TLS final flush releases permits at the absolute deadline
+PASS HTTP/2 TLS expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TLS listener serves fresh connections after stalled delivery
+PASS HTTP/1 TCP GET preserves the delayed-header response
+PASS HTTP/2 TCP GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after GET timeout
+PASS HTTP/1 TCP HEAD preserves the delayed-header response
+PASS HTTP/2 TCP HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after HEAD timeout
+PASS HTTP/1 TLS GET preserves the delayed-header response
+PASS HTTP/2 TLS GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after GET timeout
+PASS HTTP/1 TLS HEAD preserves the delayed-header response
+PASS HTTP/2 TLS HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after HEAD timeout
+PASS HTTP/2 TCP stalled 504 retains its permit during the bounded error delivery
+PASS HTTP/2 TCP stalled 504 releases permits at its send deadline
+PASS HTTP/2 TCP expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/3 blocked delivery leaves sibling streams independent
+PASS HTTP/3 send wait obeys the absolute deadline and releases permits
+PASS HTTP/3 timeout sends RESET_STREAM instead of successful FIN
+PASS HTTP/3 connection remains usable after the affected stream ends
+PASS HTTP/3 GET /slow completes its response and preserves siblings
+PASS HTTP/3 HEAD /slow-empty completes its response and preserves siblings
+PASS HTTP/3 GET /hint-slow completes its response and preserves siblings
+PASS HTTP/3 blocked hints preserves sibling responses
+PASS HTTP/3 hints resets at the original deadline and releases permits
+PASS HTTP/3 expired hints sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after hints
+PASS HTTP/3 blocked connect preserves sibling responses
+PASS HTTP/3 connect resets at the original deadline and releases permits
+PASS HTTP/3 expired connect sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after connect
+PASS HTTP/3 blocked websocket preserves sibling responses
+PASS HTTP/3 websocket resets at the original deadline and releases permits
+PASS HTTP/3 expired websocket sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after websocket
+PASS HTTP/2 TCP final flush releases permits at the absolute deadline
+PASS HTTP/2 TCP expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/2 TLS final flush releases permits at the absolute deadline
+PASS HTTP/2 TLS expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TLS listener serves fresh connections after stalled delivery
+PASS HTTP/1 TCP GET preserves the delayed-header response
+PASS HTTP/2 TCP GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after GET timeout
+PASS HTTP/1 TCP HEAD preserves the delayed-header response
+PASS HTTP/2 TCP HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after HEAD timeout
+PASS HTTP/1 TLS GET preserves the delayed-header response
+PASS HTTP/2 TLS GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after GET timeout
+PASS HTTP/1 TLS HEAD preserves the delayed-header response
+PASS HTTP/2 TLS HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after HEAD timeout
+PASS HTTP/2 TCP stalled 504 retains its permit during the bounded error delivery
+PASS HTTP/2 TCP stalled 504 releases permits at its send deadline
+PASS HTTP/2 TCP expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/3 blocked delivery leaves sibling streams independent
+PASS HTTP/3 send wait obeys the absolute deadline and releases permits
+PASS HTTP/3 timeout sends RESET_STREAM instead of successful FIN
+PASS HTTP/3 connection remains usable after the affected stream ends
+PASS HTTP/3 GET /slow completes its response and preserves siblings
+PASS HTTP/3 HEAD /slow-empty completes its response and preserves siblings
+PASS HTTP/3 GET /hint-slow completes its response and preserves siblings
+PASS HTTP/3 blocked hints preserves sibling responses
+PASS HTTP/3 hints resets at the original deadline and releases permits
+PASS HTTP/3 expired hints sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after hints
+PASS HTTP/3 blocked connect preserves sibling responses
+PASS HTTP/3 connect resets at the original deadline and releases permits
+PASS HTTP/3 expired connect sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after connect
+PASS HTTP/3 blocked websocket preserves sibling responses
+PASS HTTP/3 websocket resets at the original deadline and releases permits
+PASS HTTP/3 expired websocket sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after websocket
+PASS HTTP/2 TCP final flush releases permits at the absolute deadline
+PASS HTTP/2 TCP expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/2 TLS final flush releases permits at the absolute deadline
+PASS HTTP/2 TLS expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TLS listener serves fresh connections after stalled delivery
+PASS HTTP/1 TCP GET preserves the delayed-header response
+PASS HTTP/2 TCP GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after GET timeout
+PASS HTTP/1 TCP HEAD preserves the delayed-header response
+PASS HTTP/2 TCP HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after HEAD timeout
+PASS HTTP/1 TLS GET preserves the delayed-header response
+PASS HTTP/2 TLS GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after GET timeout
+PASS HTTP/1 TLS HEAD preserves the delayed-header response
+PASS HTTP/2 TLS HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after HEAD timeout
+PASS HTTP/2 TCP stalled 504 retains its permit during the bounded error delivery
+PASS HTTP/2 TCP stalled 504 releases permits at its send deadline
+PASS HTTP/2 TCP expired output cannot finish successfully after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/3 blocked delivery leaves sibling streams independent
+PASS HTTP/3 send wait obeys the absolute deadline and releases permits
+PASS HTTP/3 timeout sends RESET_STREAM instead of successful FIN
+PASS HTTP/3 connection remains usable after the affected stream ends
+PASS HTTP/3 GET /slow completes its response and preserves siblings
+PASS HTTP/3 HEAD /slow-empty completes its response and preserves siblings
+PASS HTTP/3 GET /hint-slow completes its response and preserves siblings
+PASS HTTP/3 blocked hints preserves sibling responses
+PASS HTTP/3 hints resets at the original deadline and releases permits
+PASS HTTP/3 expired hints sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after hints
+PASS HTTP/3 blocked connect preserves sibling responses
+PASS HTTP/3 connect resets at the original deadline and releases permits
+PASS HTTP/3 expired connect sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after connect
+PASS HTTP/3 blocked websocket preserves sibling responses
+PASS HTTP/3 websocket resets at the original deadline and releases permits
+PASS HTTP/3 expired websocket sends no more data after credit resumes
+PASS HTTP/3 accepts another stream after websocket
+PASS HTTP/2 TCP disabled deadlines retain stalled work
+PASS HTTP/2 TCP disabled deadlines allow delivery after reading resumes
+PASS HTTP/2 TCP listener serves fresh connections after stalled delivery
+PASS HTTP/2 TLS disabled deadlines retain stalled work
+PASS HTTP/2 TLS disabled deadlines allow delivery after reading resumes
+PASS HTTP/2 TLS listener serves fresh connections after stalled delivery
+PASS HTTP/1 TCP GET preserves the delayed-header response
+PASS HTTP/2 TCP GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after GET timeout
+PASS HTTP/1 TCP HEAD preserves the delayed-header response
+PASS HTTP/2 TCP HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TCP accepts another stream after HEAD timeout
+PASS HTTP/1 TLS GET preserves the delayed-header response
+PASS HTTP/2 TLS GET completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after GET timeout
+PASS HTTP/1 TLS HEAD preserves the delayed-header response
+PASS HTTP/2 TLS HEAD completes the timeout response and unexpired sibling
+PASS HTTP/2 TLS accepts another stream after HEAD timeout
+PASS HTTP/3 blocked delivery leaves sibling streams independent
+PASS HTTP/3 disabled deadlines keep blocked delivery active
+PASS HTTP/3 disabled deadlines allow complete delivery after credit resumes
+PASS HTTP/3 disabled absolute deadlines retain the independent send timeout
+PASS HTTP/3 connection remains usable after the affected stream ends
+PASS HTTP/3 GET /slow completes its response and preserves siblings
+PASS HTTP/3 HEAD /slow-empty completes its response and preserves siblings
+PASS HTTP/3 GET /hint-slow completes its response and preserves siblings
+PASS HTTP/3 blocked hints preserves sibling responses
+PASS HTTP/3 disabled deadlines retain blocked hints
+PASS HTTP/3 disabled deadlines allow hints to complete
+PASS HTTP/3 disabled absolute deadlines retain the hints send timeout
+PASS HTTP/3 accepts another stream after hints
+PASS HTTP/3 blocked connect preserves sibling responses
+PASS HTTP/3 disabled deadlines retain blocked connect
+PASS HTTP/3 disabled deadlines allow connect to complete
+PASS HTTP/3 disabled absolute deadlines retain the connect send timeout
+PASS HTTP/3 accepts another stream after connect
+PASS HTTP/3 blocked websocket preserves sibling responses
+PASS HTTP/3 disabled deadlines retain blocked websocket
+PASS HTTP/3 disabled deadlines allow websocket to complete
+PASS HTTP/3 disabled absolute deadlines retain the websocket send timeout
+PASS HTTP/3 accepts another stream after websocket
+{
+  "passed": 164,
+  "checks": [
+    "HTTP/2 TCP final flush releases permits at the absolute deadline",
+    "HTTP/2 TCP expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/2 TLS final flush releases permits at the absolute deadline",
+    "HTTP/2 TLS expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TLS listener serves fresh connections after stalled delivery",
+    "HTTP/1 TCP GET preserves the delayed-header response",
+    "HTTP/2 TCP GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after GET timeout",
+    "HTTP/1 TCP HEAD preserves the delayed-header response",
+    "HTTP/2 TCP HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after HEAD timeout",
+    "HTTP/1 TLS GET preserves the delayed-header response",
+    "HTTP/2 TLS GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after GET timeout",
+    "HTTP/1 TLS HEAD preserves the delayed-header response",
+    "HTTP/2 TLS HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after HEAD timeout",
+    "HTTP/2 TCP stalled 504 retains its permit during the bounded error delivery",
+    "HTTP/2 TCP stalled 504 releases permits at its send deadline",
+    "HTTP/2 TCP expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/3 blocked delivery leaves sibling streams independent",
+    "HTTP/3 send wait obeys the absolute deadline and releases permits",
+    "HTTP/3 timeout sends RESET_STREAM instead of successful FIN",
+    "HTTP/3 connection remains usable after the affected stream ends",
+    "HTTP/3 GET /slow completes its response and preserves siblings",
+    "HTTP/3 HEAD /slow-empty completes its response and preserves siblings",
+    "HTTP/3 GET /hint-slow completes its response and preserves siblings",
+    "HTTP/3 blocked hints preserves sibling responses",
+    "HTTP/3 hints resets at the original deadline and releases permits",
+    "HTTP/3 expired hints sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after hints",
+    "HTTP/3 blocked connect preserves sibling responses",
+    "HTTP/3 connect resets at the original deadline and releases permits",
+    "HTTP/3 expired connect sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after connect",
+    "HTTP/3 blocked websocket preserves sibling responses",
+    "HTTP/3 websocket resets at the original deadline and releases permits",
+    "HTTP/3 expired websocket sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after websocket",
+    "HTTP/2 TCP final flush releases permits at the absolute deadline",
+    "HTTP/2 TCP expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/2 TLS final flush releases permits at the absolute deadline",
+    "HTTP/2 TLS expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TLS listener serves fresh connections after stalled delivery",
+    "HTTP/1 TCP GET preserves the delayed-header response",
+    "HTTP/2 TCP GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after GET timeout",
+    "HTTP/1 TCP HEAD preserves the delayed-header response",
+    "HTTP/2 TCP HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after HEAD timeout",
+    "HTTP/1 TLS GET preserves the delayed-header response",
+    "HTTP/2 TLS GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after GET timeout",
+    "HTTP/1 TLS HEAD preserves the delayed-header response",
+    "HTTP/2 TLS HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after HEAD timeout",
+    "HTTP/2 TCP stalled 504 retains its permit during the bounded error delivery",
+    "HTTP/2 TCP stalled 504 releases permits at its send deadline",
+    "HTTP/2 TCP expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/3 blocked delivery leaves sibling streams independent",
+    "HTTP/3 send wait obeys the absolute deadline and releases permits",
+    "HTTP/3 timeout sends RESET_STREAM instead of successful FIN",
+    "HTTP/3 connection remains usable after the affected stream ends",
+    "HTTP/3 GET /slow completes its response and preserves siblings",
+    "HTTP/3 HEAD /slow-empty completes its response and preserves siblings",
+    "HTTP/3 GET /hint-slow completes its response and preserves siblings",
+    "HTTP/3 blocked hints preserves sibling responses",
+    "HTTP/3 hints resets at the original deadline and releases permits",
+    "HTTP/3 expired hints sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after hints",
+    "HTTP/3 blocked connect preserves sibling responses",
+    "HTTP/3 connect resets at the original deadline and releases permits",
+    "HTTP/3 expired connect sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after connect",
+    "HTTP/3 blocked websocket preserves sibling responses",
+    "HTTP/3 websocket resets at the original deadline and releases permits",
+    "HTTP/3 expired websocket sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after websocket",
+    "HTTP/2 TCP final flush releases permits at the absolute deadline",
+    "HTTP/2 TCP expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/2 TLS final flush releases permits at the absolute deadline",
+    "HTTP/2 TLS expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TLS listener serves fresh connections after stalled delivery",
+    "HTTP/1 TCP GET preserves the delayed-header response",
+    "HTTP/2 TCP GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after GET timeout",
+    "HTTP/1 TCP HEAD preserves the delayed-header response",
+    "HTTP/2 TCP HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after HEAD timeout",
+    "HTTP/1 TLS GET preserves the delayed-header response",
+    "HTTP/2 TLS GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after GET timeout",
+    "HTTP/1 TLS HEAD preserves the delayed-header response",
+    "HTTP/2 TLS HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after HEAD timeout",
+    "HTTP/2 TCP stalled 504 retains its permit during the bounded error delivery",
+    "HTTP/2 TCP stalled 504 releases permits at its send deadline",
+    "HTTP/2 TCP expired output cannot finish successfully after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/3 blocked delivery leaves sibling streams independent",
+    "HTTP/3 send wait obeys the absolute deadline and releases permits",
+    "HTTP/3 timeout sends RESET_STREAM instead of successful FIN",
+    "HTTP/3 connection remains usable after the affected stream ends",
+    "HTTP/3 GET /slow completes its response and preserves siblings",
+    "HTTP/3 HEAD /slow-empty completes its response and preserves siblings",
+    "HTTP/3 GET /hint-slow completes its response and preserves siblings",
+    "HTTP/3 blocked hints preserves sibling responses",
+    "HTTP/3 hints resets at the original deadline and releases permits",
+    "HTTP/3 expired hints sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after hints",
+    "HTTP/3 blocked connect preserves sibling responses",
+    "HTTP/3 connect resets at the original deadline and releases permits",
+    "HTTP/3 expired connect sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after connect",
+    "HTTP/3 blocked websocket preserves sibling responses",
+    "HTTP/3 websocket resets at the original deadline and releases permits",
+    "HTTP/3 expired websocket sends no more data after credit resumes",
+    "HTTP/3 accepts another stream after websocket",
+    "HTTP/2 TCP disabled deadlines retain stalled work",
+    "HTTP/2 TCP disabled deadlines allow delivery after reading resumes",
+    "HTTP/2 TCP listener serves fresh connections after stalled delivery",
+    "HTTP/2 TLS disabled deadlines retain stalled work",
+    "HTTP/2 TLS disabled deadlines allow delivery after reading resumes",
+    "HTTP/2 TLS listener serves fresh connections after stalled delivery",
+    "HTTP/1 TCP GET preserves the delayed-header response",
+    "HTTP/2 TCP GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after GET timeout",
+    "HTTP/1 TCP HEAD preserves the delayed-header response",
+    "HTTP/2 TCP HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TCP accepts another stream after HEAD timeout",
+    "HTTP/1 TLS GET preserves the delayed-header response",
+    "HTTP/2 TLS GET completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after GET timeout",
+    "HTTP/1 TLS HEAD preserves the delayed-header response",
+    "HTTP/2 TLS HEAD completes the timeout response and unexpired sibling",
+    "HTTP/2 TLS accepts another stream after HEAD timeout",
+    "HTTP/3 blocked delivery leaves sibling streams independent",
+    "HTTP/3 disabled deadlines keep blocked delivery active",
+    "HTTP/3 disabled deadlines allow complete delivery after credit resumes",
+    "HTTP/3 disabled absolute deadlines retain the independent send timeout",
+    "HTTP/3 connection remains usable after the affected stream ends",
+    "HTTP/3 GET /slow completes its response and preserves siblings",
+    "HTTP/3 HEAD /slow-empty completes its response and preserves siblings",
+    "HTTP/3 GET /hint-slow completes its response and preserves siblings",
+    "HTTP/3 blocked hints preserves sibling responses",
+    "HTTP/3 disabled deadlines retain blocked hints",
+    "HTTP/3 disabled deadlines allow hints to complete",
+    "HTTP/3 disabled absolute deadlines retain the hints send timeout",
+    "HTTP/3 accepts another stream after hints",
+    "HTTP/3 blocked connect preserves sibling responses",
+    "HTTP/3 disabled deadlines retain blocked connect",
+    "HTTP/3 disabled deadlines allow connect to complete",
+    "HTTP/3 disabled absolute deadlines retain the connect send timeout",
+    "HTTP/3 accepts another stream after connect",
+    "HTTP/3 blocked websocket preserves sibling responses",
+    "HTTP/3 disabled deadlines retain blocked websocket",
+    "HTTP/3 disabled deadlines allow websocket to complete",
+    "HTTP/3 disabled absolute deadlines retain the websocket send timeout",
+    "HTTP/3 accepts another stream after websocket"
+  ],
+  "measurements": [
+    {
+      "mode": "request",
+      "tcp": {
+        "seconds": 0.6567782570054987,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "tls": {
+        "seconds": 0.6628705410039402,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "error_flush": {
+        "seconds": 2.4609186830057297,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "quic": {
+        "seconds": 0.6677579850002076,
+        "reset_seconds": 0.155510411997966,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "bytes": 943,
+        "boundaries": [
+          {
+            "kind": "hints",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 0,
+            "bytes_after_resume": 0,
+            "reset_seconds": 0.15264060300251003
+          },
+          {
+            "kind": "connect",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 990,
+            "bytes_after_resume": 990,
+            "reset_seconds": 0.15412931999890134
+          },
+          {
+            "kind": "websocket",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 949,
+            "bytes_after_resume": 949,
+            "reset_seconds": 0.1526872709946474
+          }
+        ]
+      }
+    },
+    {
+      "mode": "backend",
+      "tcp": {
+        "seconds": 0.6581084310018923,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "tls": {
+        "seconds": 0.6609633219995885,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "error_flush": {
+        "seconds": 2.4616806019985233,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "quic": {
+        "seconds": 0.6672174810009892,
+        "reset_seconds": 0.15403944400168257,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "bytes": 943,
+        "boundaries": [
+          {
+            "kind": "hints",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 0,
+            "bytes_after_resume": 0,
+            "reset_seconds": 0.15189293299772544
+          },
+          {
+            "kind": "connect",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 993,
+            "bytes_after_resume": 993,
+            "reset_seconds": 0.15330689899565186
+          },
+          {
+            "kind": "websocket",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 949,
+            "bytes_after_resume": 949,
+            "reset_seconds": 0.15281181300088065
+          }
+        ]
+      }
+    },
+    {
+      "mode": "earlier-backend",
+      "tcp": {
+        "seconds": 0.657879888000025,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "tls": {
+        "seconds": 0.6627172070002416,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "error_flush": {
+        "seconds": 2.458105956997315,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "connection_closed": true,
+        "small_completed": false
+      },
+      "quic": {
+        "seconds": 0.664439340995159,
+        "reset_seconds": 0.15305627299676416,
+        "permits_before_resume": [
+          0.0,
+          0.0
+        ],
+        "bytes": 943,
+        "boundaries": [
+          {
+            "kind": "hints",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 0,
+            "bytes_after_resume": 0,
+            "reset_seconds": 0.1527726049971534
+          },
+          {
+            "kind": "connect",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 993,
+            "bytes_after_resume": 993,
+            "reset_seconds": 0.15468316199985566
+          },
+          {
+            "kind": "websocket",
+            "permits_before_resume": [
+              0.0,
+              0.0
+            ],
+            "bytes_before_resume": 949,
+            "bytes_after_resume": 949,
+            "reset_seconds": 0.15226878100656904
+          }
+        ]
+      }
+    },
+    {
+      "mode": "disabled",
+      "tcp": {
+        "seconds": 0.7179518140037544,
+        "permits_before_resume": [
+          2.0,
+          2.0
+        ],
+        "connection_closed": false,
+        "small_completed": true
+      },
+      "tls": {
+        "seconds": 0.6632986810000148,
+        "permits_before_resume": [
+          2.0,
+          2.0
+        ],
+        "connection_closed": false,
+        "small_completed": true
+      },
+      "quic": {
+        "seconds": 3.0654432000010274,
+        "reset_seconds": null,
+        "permits_before_resume": [
+          1.0,
+          1.0
+        ],
+        "bytes": 16777216,
+        "boundaries": [
+          {
+            "kind": "hints",
+            "permits_before_resume": [
+              1.0,
+              1.0
+            ],
+            "bytes_before_resume": 0,
+            "bytes_after_resume": 32,
+            "reset_seconds": null
+          },
+          {
+            "kind": "connect",
+            "permits_before_resume": [
+              1.0,
+              1.0
+            ],
+            "bytes_before_resume": 993,
+            "bytes_after_resume": 16777334,
+            "reset_seconds": null
+          },
+          {
+            "kind": "websocket",
+            "permits_before_resume": [
+              1.0,
+              1.0
+            ],
+            "bytes_before_resume": 949,
+            "bytes_after_resume": 16777216,
+            "reset_seconds": null
+          }
+        ]
+      }
+    }
+  ]
+}

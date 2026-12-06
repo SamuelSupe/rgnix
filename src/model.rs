@@ -12,7 +12,7 @@ pub struct Listener {
     pub proxy_trusted: Vec<ipnet::IpNet>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Endpoint {
     pub address: SocketAddr,
     pub weight: u32,
@@ -20,7 +20,7 @@ pub struct Endpoint {
 
 pub use crate::backend::Backend;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum PathMatch {
     Exact(String),
     NginxPrefix(String),
@@ -102,7 +102,9 @@ pub struct Settings {
     pub identity: crate::identity::IdentityPolicy,
     pub traffic: crate::traffic::Policy,
     pub upstream: crate::upstream::Transport,
+    pub proxy_request: crate::upstream::RequestPolicy,
     pub compression: crate::compression::Compression,
+    pub proxy: crate::cache::Policy,
     pub alias: Option<PathBuf>,
     pub try_files: Vec<String>,
     pub security: crate::security::Security,
@@ -139,7 +141,15 @@ impl Default for Settings {
             identity: Default::default(),
             traffic: Default::default(),
             upstream: Default::default(),
+            // Resource-generated routes retain streaming until upload/retry
+            // policies are exposed there. NGINX file loading sets its own defaults.
+            proxy_request: crate::upstream::RequestPolicy {
+                buffering: false,
+                next: Default::default(),
+                ..Default::default()
+            },
             compression: Default::default(),
+            proxy: Default::default(),
             alias: None,
             try_files: vec![],
             security: Default::default(),
@@ -187,9 +197,80 @@ pub struct TlsHost {
     pub client_auth: crate::security::mtls::Policy,
 }
 
+#[derive(Clone, Default)]
+struct TlsListenerIndex {
+    exact: std::collections::HashMap<String, usize>,
+    // suffix -> (first_any_cert_idx, first_non_ingress_cert_idx)
+    wildcard: std::collections::HashMap<String, (Option<usize>, Option<usize>)>,
+    default: Option<usize>,
+}
+
+#[derive(Clone, Default)]
+struct TlsIndex {
+    listeners: std::collections::HashMap<SocketAddr, TlsListenerIndex>,
+    indexed_len: usize,
+}
+
+impl TlsIndex {
+    fn build(certificates: &[TlsHost]) -> Self {
+        let mut listeners: std::collections::HashMap<SocketAddr, TlsListenerIndex> =
+            std::collections::HashMap::new();
+        for (idx, cert) in certificates.iter().enumerate() {
+            let entry = listeners.entry(cert.listener).or_default();
+            if cert.default || (cert.name.is_empty() && cert.ingress) {
+                entry.default.get_or_insert(idx);
+            }
+            if let Some(suffix) = cert.name.strip_prefix("*.") {
+                let slot = entry
+                    .wildcard
+                    .entry(suffix.to_ascii_lowercase())
+                    .or_default();
+                slot.0.get_or_insert(idx);
+                if !cert.ingress {
+                    slot.1.get_or_insert(idx);
+                }
+            } else if !cert.name.is_empty() {
+                entry
+                    .exact
+                    .entry(cert.name.to_ascii_lowercase())
+                    .or_insert(idx);
+            }
+        }
+        Self {
+            listeners,
+            indexed_len: certificates.len(),
+        }
+    }
+
+    fn lookup(&self, listener: SocketAddr, host: &str) -> Option<usize> {
+        let entry = self.listeners.get(&listener)?;
+        let literal_wildcard = host.starts_with("*.");
+        if !literal_wildcard && let Some(&idx) = entry.exact.get(host) {
+            return Some(idx);
+        }
+        if !literal_wildcard {
+            for (dot, _) in host.match_indices('.') {
+                if dot == 0 {
+                    continue;
+                }
+                if let Some(&(any_idx, non_ingress_idx)) = entry.wildcard.get(&host[dot + 1..]) {
+                    let chosen = if host[..dot].contains('.') {
+                        non_ingress_idx
+                    } else {
+                        any_idx
+                    };
+                    if let Some(idx) = chosen {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        entry.default
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeSnapshot {
-    #[cfg(feature = "hyper-experimental")]
     pub(crate) hyper: Option<Arc<crate::proxy::hyper::Prepared>>,
     pub gateway: Option<crate::gateway::Routing>,
     pub version: u64,
@@ -197,6 +278,7 @@ pub struct RuntimeSnapshot {
     pub ready: bool,
     pub content_hash: String,
     routing: crate::routing::Index,
+    tls_index: TlsIndex,
     pub listeners: Vec<Listener>,
     pub hosts: Vec<VirtualHost>,
     pub backends: BTreeMap<String, Arc<Backend>>,
@@ -219,7 +301,6 @@ impl RuntimeSnapshot {
     }
     pub fn empty(listeners: Vec<Listener>) -> Self {
         Self {
-            #[cfg(feature = "hyper-experimental")]
             hyper: None,
             gateway: None,
             version: 0,
@@ -227,6 +308,7 @@ impl RuntimeSnapshot {
             ready: true,
             content_hash: String::new(),
             routing: crate::routing::Index::default(),
+            tls_index: TlsIndex::default(),
             listeners,
             hosts: vec![],
             backends: BTreeMap::new(),
@@ -237,54 +319,87 @@ impl RuntimeSnapshot {
         }
     }
     pub fn fingerprint(&self) -> Result<String> {
-        if let Some(bundle) = &self.source_bundle {
-            return Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(bundle)?)));
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        let certificates = self
-            .certificates
-            .iter()
-            .map(|c| {
-                let digest = if let Some(cert) = &c.certificate {
-                    let mut certificate = Sha256::new();
-                    certificate.update(cert.leaf.to_der()?);
-                    for intermediate in &cert.chain {
-                        certificate.update(intermediate.to_der()?);
-                    }
-                    Some(format!("{:x}", certificate.finalize()))
-                } else {
-                    None
-                };
-                Ok(serde_json::json!([
+        let mut out = HashWriter(Sha256::new());
+        if let Some(bundle) = &self.source_bundle {
+            serde_json::to_writer(&mut out, bundle)?;
+            return Ok(format!("{:x}", out.0.finalize()));
+        }
+        // Stream canonical fields directly into Sha256 without materializing a DOM tree.
+        serde_json::to_writer(&mut out, &self.gateway)?;
+        serde_json::to_writer(&mut out, &self.listeners)?;
+        for h in &self.hosts {
+            serde_json::to_writer(&mut out, &(h.listener, &h.names, h.default, h.ingress))?;
+            for r in &h.routes {
+                serde_json::to_writer(
+                    &mut out,
+                    &(
+                        &r.id,
+                        &r.matcher,
+                        &r.action,
+                        &r.settings,
+                        r.script.as_ref().map(|s| &s.digest),
+                        &r.allowed_backends,
+                        r.rollout.as_ref().map(|rollout| &rollout.policy),
+                        r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),
+                    ),
+                )?;
+            }
+        }
+        for (name, b) in &self.backends {
+            serde_json::to_writer(
+                &mut out,
+                &(
+                    name,
+                    &b.endpoints,
+                    b.tls,
+                    &b.hostname,
+                    &b.host_header,
+                    &b.options,
+                    &b.origins,
+                    &b.ca_pem,
+                    &b.profile,
+                ),
+            )?;
+        }
+        for c in &self.certificates {
+            let digest = if let Some(cert) = &c.certificate {
+                let mut certificate = Sha256::new();
+                certificate.update(cert.leaf.to_der()?);
+                for intermediate in &cert.chain {
+                    certificate.update(intermediate.to_der()?);
+                }
+                Some(format!("{:x}", certificate.finalize()))
+            } else {
+                None
+            };
+            serde_json::to_writer(
+                &mut out,
+                &(
                     c.listener,
-                    c.name,
+                    &c.name,
                     c.ingress,
                     c.default,
                     digest,
-                    c.client_auth,
-                ]))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let config = serde_json::json!({
-            "gateway": self.gateway,
-            "listeners": self.listeners,
-            "hosts": self.hosts.iter().map(|h| serde_json::json!([
-                h.listener, h.names, h.default, h.ingress,
-                h.routes.iter().map(|r| serde_json::json!([r.id, r.matcher, r.action, r.settings,
-                    r.script.as_ref().map(|s| &s.digest), r.allowed_backends,
-                    r.rollout.as_ref().map(|rollout|&rollout.policy), r.tenant.as_ref().map(|tenant|tenant.quota.load_full())])).collect::<Vec<_>>()
-            ])).collect::<Vec<_>>(),
-            "backends": self.backends.iter().map(|(name, b)| serde_json::json!([name, b.endpoints, b.tls, b.hostname, b.host_header, b.options, b.origins, b.ca_pem, b.profile])).collect::<Vec<_>>(),
-            "certificates": certificates,
-            "log_rotation": self.log_rotation,
-            "default_access_log": self.default_access_log,
-        });
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(config.to_string().as_bytes())
-        ))
+                    &c.client_auth,
+                ),
+            )?;
+        }
+        serde_json::to_writer(&mut out, &(&self.log_rotation, &self.default_access_log))?;
+        Ok(format!("{:x}", out.0.finalize()))
     }
     pub fn reindex(&mut self) {
         self.routing = crate::routing::Index::build(&self.hosts);
+        self.tls_index = TlsIndex::build(&self.certificates);
         if let Some(gateway) = &mut self.gateway {
             gateway.reindex();
         }
@@ -331,13 +446,30 @@ impl RuntimeSnapshot {
             .and_then(|c| c.certificate.clone())
     }
     pub fn tls_host(&self, listener: SocketAddr, host: &str) -> Option<&TlsHost> {
+        let trimmed = host.trim_end_matches('.');
+        let normalized = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        if self.tls_index.indexed_len == self.certificates.len() {
+            return self
+                .tls_index
+                .lookup(listener, &normalized)
+                .map(|idx| &self.certificates[idx]);
+        }
+        let literal_wildcard = normalized.starts_with("*.");
         self.certificates
             .iter()
             .rev()
             .filter(|c| c.listener == listener)
             .filter_map(|c| {
-                host_rank(&c.name, &host.to_ascii_lowercase(), c.ingress)
-                    .or(if c.default { Some(0) } else { None })
+                let rank = if literal_wildcard && c.name.starts_with("*.") {
+                    None
+                } else {
+                    host_rank(&c.name, &normalized, c.ingress)
+                };
+                rank.or(if c.default { Some(0) } else { None })
                     .map(|rank| (rank, c))
             })
             .max_by_key(|(rank, _)| *rank)

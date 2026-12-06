@@ -1,0 +1,2 @@
+    Checking rgnix v0.5.0 (/Users/livesite/Documents/ChatGPT/rgnix)
+    Finished `dev` profile [unoptimized] target(s) in 1.29s

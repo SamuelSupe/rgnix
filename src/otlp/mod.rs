@@ -188,7 +188,7 @@ impl Exporter {
         }
     }
 
-    /// Called after Pingora finishes draining requests, with a five-second export deadline.
+    /// Called after the runtime finishes draining requests, with a five-second export deadline.
     pub fn shutdown(&self) {
         self.sender.store(None);
         if let Some((stop, worker)) = self.worker.lock().unwrap().take() {

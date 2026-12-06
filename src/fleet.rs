@@ -1,4 +1,5 @@
 use crate::runtime::Shared;
+use crate::runtime::ShutdownWatch;
 use anyhow::{Context, Result, ensure};
 use k8s_openapi::{
     api::{
@@ -12,7 +13,6 @@ use kube::{
     Api, Client, ResourceExt,
     api::{ListParams, PostParams},
 };
-use pingora::server::ShutdownWatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

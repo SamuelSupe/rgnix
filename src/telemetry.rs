@@ -1,10 +1,8 @@
 mod controller;
-#[cfg(feature = "hyper-experimental")]
 mod data_plane;
 mod request;
 mod runtime;
 pub mod sharded;
-#[cfg(feature = "hyper-experimental")]
 pub(crate) use request::BackendMetrics;
 pub(crate) use request::RouteMetrics;
 pub(crate) mod traffic;
@@ -22,7 +20,6 @@ use std::{
 };
 
 pub struct Telemetry {
-    #[cfg(feature = "hyper-experimental")]
     pub(crate) data_plane: Arc<data_plane::DataPlane>,
     pub traffic: traffic::Traffic,
     pub controller: controller::Controller,
@@ -73,69 +70,21 @@ pub struct Telemetry {
     pub control_reload_errors: IntCounter,
 }
 impl Telemetry {
-    pub fn new(otlp: crate::otlp::Options) -> Result<Arc<Self>> {
-        Self::with_workers(otlp, 1)
-    }
-
     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
+        use prometheus::*;
         let workers = workers.max(1);
         let registry = Registry::new();
-        #[cfg(feature = "hyper-experimental")]
+        let reg = |c: sharded::CounterVec| -> Result<sharded::CounterVec> {
+            registry.register(Box::new(c.clone()))?;
+            Ok(c)
+        };
         let data_plane = data_plane::DataPlane::new(&registry)?;
-        let draining = prometheus::register_int_gauge_with_registry!(
-            "rgnix_draining",
-            "Process has begun connection draining",
-            registry
-        )?;
         #[cfg(target_os = "linux")]
         registry.register(Box::new(
             prometheus::process_collector::ProcessCollector::for_self(),
         ))?;
         let traffic = traffic::Traffic::with_workers(&registry, workers)?;
         let controller = controller::Controller::new(&registry)?;
-        let config_updated = prometheus::register_gauge_with_registry!(
-            "rgnix_config_last_success_timestamp_seconds",
-            "Last successful snapshot publication, including standalone startup",
-            registry
-        )?;
-        let config_update_seconds = prometheus::register_histogram_vec_with_registry!(
-            "rgnix_config_update_seconds",
-            "Configuration build and publication duration",
-            &["source", "result"],
-            registry
-        )?;
-        let label_overflow = prometheus::register_int_counter_vec_with_registry!(
-            "rgnix_metric_label_overflow_total",
-            "Metric observations assigned to the overflow label",
-            &["kind"],
-            registry
-        )?;
-        let certificate_expiry = IntGaugeVec::new(
-            prometheus::Opts::new(
-                "rgnix_certificate_expiry_timestamp_seconds",
-                "Certificate expiration time",
-            ),
-            &["listener", "host"],
-        )?;
-        let certificate_valid = IntGaugeVec::new(
-            prometheus::Opts::new(
-                "rgnix_certificate_valid",
-                "Certificate time and hostname validity",
-            ),
-            &["listener", "host"],
-        )?;
-        registry.register(Box::new(certificate_expiry.clone()))?;
-        registry.register(Box::new(certificate_valid.clone()))?;
-        let control_reloads = IntCounter::new(
-            "rgnix_control_reloads_total",
-            "Access and tenant policy updates",
-        )?;
-        let control_reload_errors = IntCounter::new(
-            "rgnix_control_reload_errors_total",
-            "Rejected access and tenant policy updates",
-        )?;
-        registry.register(Box::new(control_reloads.clone()))?;
-        registry.register(Box::new(control_reload_errors.clone()))?;
         anyhow::ensure!(
             otlp.trace_sample_ratio.is_finite() && (0.0..=1.0).contains(&otlp.trace_sample_ratio),
             "trace sample ratio must be 0..1"
@@ -143,198 +92,209 @@ impl Telemetry {
         let traces = crate::otlp::Exporter::start_traces(otlp.clone(), &registry)?;
         let trace_ratio = traces.as_ref().map(|_| otlp.trace_sample_ratio);
         let otlp = crate::otlp::Exporter::start(otlp, &registry)?;
-        let grpc_requests = sharded::CounterVec::new(
-            prometheus::Opts::new(
-                "rgnix_grpc_requests_total",
-                "Completed RPCs by route and gRPC status",
-            ),
-            &["route", "grpc_status"],
-            workers,
-        )?;
-        registry.register(Box::new(grpc_requests.clone()))?;
-        let route_requests = sharded::CounterVec::new(
-            prometheus::Opts::new(
-                "rgnix_route_requests_total",
-                "Completed requests by configured route",
-            ),
-            &["route", "status_class"],
-            workers,
-        )?;
         let route_duration = sharded::HistogramVec::new(
-            prometheus::HistogramOpts::new(
+            HistogramOpts::new(
                 "rgnix_route_request_seconds",
                 "Request duration by configured route",
             ),
             &["route"],
             workers,
         )?;
-        let backend_requests = sharded::CounterVec::new(
-            prometheus::Opts::new(
-                "rgnix_backend_requests_total",
-                "Completed requests by configured backend",
-            ),
-            &["backend", "result"],
-            workers,
-        )?;
-        registry.register(Box::new(route_requests.clone()))?;
         registry.register(Box::new(route_duration.clone()))?;
-        registry.register(Box::new(backend_requests.clone()))?;
-        let tenant_rejected = IntCounterVec::new(
-            prometheus::Opts::new(
-                "rgnix_namespace_rejections_total",
-                "Requests rejected by namespace budgets",
-            ),
-            &["namespace", "resource"],
-        )?;
-        registry.register(Box::new(tenant_rejected.clone()))?;
-        let rollbacks = IntCounter::new(
-            "rgnix_traffic_rollbacks_total",
-            "Automatic traffic rollbacks",
-        )?;
-        let mirror_results = IntCounterVec::new(
-            prometheus::Opts::new("rgnix_mirror_requests_total", "Mirror outcomes"),
-            &["result"],
-        )?;
-        registry.register(Box::new(rollbacks.clone()))?;
-        registry.register(Box::new(mirror_results.clone()))?;
-        let upstream_ejections = IntCounter::new(
-            "rgnix_upstream_ejections_total",
-            "Endpoints excluded after repeated transport failures",
-        )?;
-        registry.register(Box::new(upstream_ejections.clone()))?;
-        let config_info = IntGaugeVec::new(
-            prometheus::Opts::new("rgnix_config_info", "Active configuration fingerprint"),
-            &["sha256"],
-        )?;
-        let rejected = IntCounterVec::new(
-            prometheus::Opts::new(
-                "rgnix_rejected_requests_total",
-                "Requests rejected by process resource budgets",
-            ),
-            &["budget"],
-        )?;
-        registry.register(Box::new(config_info.clone()))?;
-        registry.register(Box::new(rejected.clone()))?;
-        let requests = sharded::CounterVec::new(
-            prometheus::Opts::new("rgnix_requests_total", "Completed requests"),
-            &["status"],
-            workers,
-        )?;
         let duration = sharded::Histogram::with_opts(
-            prometheus::HistogramOpts::new("rgnix_request_seconds", "Request duration"),
+            HistogramOpts::new("rgnix_request_seconds", "Request duration"),
             workers,
         )?;
-        let plugin_errors = IntCounter::new(
-            "rgnix_plugin_errors_total",
-            "Plugin traps or invalid actions",
-        )?;
-        let plugin_calls = IntCounter::new(
-            "rgnix_plugin_calls_total",
-            "Request and response plugin evaluations",
-        )?;
-        let plugin_duration = Histogram::with_opts(
-            prometheus::HistogramOpts::new(
-                "rgnix_plugin_seconds",
-                "Plugin evaluation duration including request instantiation",
-            )
-            .buckets(vec![
-                0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1,
-            ]),
-        )?;
-        let upstream_errors = IntCounter::new("rgnix_upstream_errors_total", "Upstream errors")?;
-        let reload_errors = IntCounter::new(
-            "rgnix_reload_errors_total",
-            "Rejected configuration updates",
-        )?;
-        let reloads = IntCounter::new("rgnix_reloads_total", "Published configuration updates")?;
-        let version = IntGauge::new("rgnix_config_version", "Current configuration version")?;
-        let dropped_logs = IntCounter::new(
+        registry.register(Box::new(duration.clone()))?;
+        let dropped_logs = register_int_counter_with_registry!(
             "rgnix_access_logs_dropped_total",
             "Access records dropped by queue overflow or file I/O failure",
+            registry
         )?;
-        let config_degraded = IntGauge::new(
-            "rgnix_config_diagnostics",
-            "Current configuration diagnostics",
-        )?;
-        let checkpoint_healthy = IntGauge::new(
-            "rgnix_checkpoint_healthy",
-            "Last checkpoint persistence succeeded",
-        )?;
-        let checkpoint_errors = IntCounter::new(
-            "rgnix_checkpoint_errors_total",
-            "Checkpoint persistence failures",
-        )?;
-        let report_errors = IntCounter::new(
-            "rgnix_report_errors_total",
-            "Kubernetes reporting failures or timeouts",
-        )?;
-        registry.register(Box::new(config_degraded.clone()))?;
-        registry.register(Box::new(checkpoint_healthy.clone()))?;
-        registry.register(Box::new(requests.clone()))?;
-        registry.register(Box::new(duration.clone()))?;
-        registry.register(Box::new(plugin_duration.clone()))?;
-        for counter in [
-            &plugin_errors,
-            &plugin_calls,
-            &upstream_errors,
-            &reload_errors,
-            &reloads,
-            &dropped_logs,
-            &checkpoint_errors,
-            &report_errors,
-        ] {
-            registry.register(Box::new(counter.clone()))?;
-        }
-        registry.register(Box::new(version.clone()))?;
         let files = crate::logging::FileLogs::start(&registry, dropped_logs.clone())?;
         Ok(Arc::new(Self {
             traffic,
             controller,
-            config_updated,
-            config_update_seconds,
-            label_overflow,
-            certificate_expiry,
-            certificate_valid,
-            control_reloads,
-            control_reload_errors,
+            config_updated: register_gauge_with_registry!(
+                "rgnix_config_last_success_timestamp_seconds",
+                "Last successful snapshot publication, including standalone startup",
+                registry
+            )?,
+            config_update_seconds: register_histogram_vec_with_registry!(
+                "rgnix_config_update_seconds",
+                "Configuration build and publication duration",
+                &["source", "result"],
+                registry
+            )?,
+            label_overflow: register_int_counter_vec_with_registry!(
+                "rgnix_metric_label_overflow_total",
+                "Metric observations assigned to the overflow label",
+                &["kind"],
+                registry
+            )?,
+            certificate_expiry: register_int_gauge_vec_with_registry!(
+                "rgnix_certificate_expiry_timestamp_seconds",
+                "Certificate expiration time",
+                &["listener", "host"],
+                registry
+            )?,
+            certificate_valid: register_int_gauge_vec_with_registry!(
+                "rgnix_certificate_valid",
+                "Certificate time and hostname validity",
+                &["listener", "host"],
+                registry
+            )?,
+            control_reloads: register_int_counter_with_registry!(
+                "rgnix_control_reloads_total",
+                "Access and tenant policy updates",
+                registry
+            )?,
+            control_reload_errors: register_int_counter_with_registry!(
+                "rgnix_control_reload_errors_total",
+                "Rejected access and tenant policy updates",
+                registry
+            )?,
             otlp,
             traces,
             trace_ratio,
-            route_requests,
-            grpc_requests,
+            route_requests: reg(sharded::CounterVec::new(
+                Opts::new(
+                    "rgnix_route_requests_total",
+                    "Completed requests by configured route",
+                ),
+                &["route", "status_class"],
+                workers,
+            )?)?,
+            grpc_requests: reg(sharded::CounterVec::new(
+                Opts::new(
+                    "rgnix_grpc_requests_total",
+                    "Completed RPCs by route and gRPC status",
+                ),
+                &["route", "grpc_status"],
+                workers,
+            )?)?,
             route_duration,
-            backend_requests,
+            backend_requests: reg(sharded::CounterVec::new(
+                Opts::new(
+                    "rgnix_backend_requests_total",
+                    "Completed requests by configured backend",
+                ),
+                &["backend", "result"],
+                workers,
+            )?)?,
             status_counts: (0..1000).map(|_| std::sync::OnceLock::new()).collect(),
             unmatched: Default::default(),
             labels: Default::default(),
-            #[cfg(feature = "hyper-experimental")]
             data_plane,
             healthy: AtomicBool::new(true),
-            draining,
+            draining: register_int_gauge_with_registry!(
+                "rgnix_draining",
+                "Process has begun connection draining",
+                registry
+            )?,
             ready: AtomicBool::new(false),
             listeners_ready: AtomicBool::new(true),
-            registry,
-            requests,
+            requests: reg(sharded::CounterVec::new(
+                Opts::new("rgnix_requests_total", "Completed requests"),
+                &["status"],
+                workers,
+            )?)?,
             duration,
-            plugin_errors,
-            plugin_calls,
-            plugin_duration,
-            upstream_errors,
-            reload_errors,
-            reloads,
-            version,
+            plugin_errors: register_int_counter_with_registry!(
+                "rgnix_plugin_errors_total",
+                "Plugin traps or invalid actions",
+                registry
+            )?,
+            plugin_calls: register_int_counter_with_registry!(
+                "rgnix_plugin_calls_total",
+                "Request and response plugin evaluations",
+                registry
+            )?,
+            plugin_duration: register_histogram_with_registry!(
+                "rgnix_plugin_seconds",
+                "Plugin evaluation duration including request instantiation",
+                vec![
+                    0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1
+                ],
+                registry
+            )?,
+            upstream_errors: register_int_counter_with_registry!(
+                "rgnix_upstream_errors_total",
+                "Upstream errors",
+                registry
+            )?,
+            reload_errors: register_int_counter_with_registry!(
+                "rgnix_reload_errors_total",
+                "Rejected configuration updates",
+                registry
+            )?,
+            reloads: register_int_counter_with_registry!(
+                "rgnix_reloads_total",
+                "Published configuration updates",
+                registry
+            )?,
+            version: register_int_gauge_with_registry!(
+                "rgnix_config_version",
+                "Current configuration version",
+                registry
+            )?,
             dropped_logs,
-            config_degraded,
-            checkpoint_healthy,
-            checkpoint_errors,
-            report_errors,
-            config_info,
-            rejected,
-            upstream_ejections,
-            rollbacks,
-            mirror_results,
-            tenant_rejected,
+            config_degraded: register_int_gauge_with_registry!(
+                "rgnix_config_diagnostics",
+                "Current configuration diagnostics",
+                registry
+            )?,
+            checkpoint_healthy: register_int_gauge_with_registry!(
+                "rgnix_checkpoint_healthy",
+                "Last checkpoint persistence succeeded",
+                registry
+            )?,
+            checkpoint_errors: register_int_counter_with_registry!(
+                "rgnix_checkpoint_errors_total",
+                "Checkpoint persistence failures",
+                registry
+            )?,
+            report_errors: register_int_counter_with_registry!(
+                "rgnix_report_errors_total",
+                "Kubernetes reporting failures or timeouts",
+                registry
+            )?,
+            config_info: register_int_gauge_vec_with_registry!(
+                "rgnix_config_info",
+                "Active configuration fingerprint",
+                &["sha256"],
+                registry
+            )?,
+            rejected: register_int_counter_vec_with_registry!(
+                "rgnix_rejected_requests_total",
+                "Requests rejected by process resource budgets",
+                &["budget"],
+                registry
+            )?,
+            upstream_ejections: register_int_counter_with_registry!(
+                "rgnix_upstream_ejections_total",
+                "Endpoints excluded after repeated transport failures",
+                registry
+            )?,
+            rollbacks: register_int_counter_with_registry!(
+                "rgnix_traffic_rollbacks_total",
+                "Automatic traffic rollbacks",
+                registry
+            )?,
+            mirror_results: register_int_counter_vec_with_registry!(
+                "rgnix_mirror_requests_total",
+                "Mirror outcomes",
+                &["result"],
+                registry
+            )?,
+            tenant_rejected: register_int_counter_vec_with_registry!(
+                "rgnix_namespace_rejections_total",
+                "Requests rejected by namespace budgets",
+                &["namespace", "resource"],
+                registry
+            )?,
             files,
+            registry,
         }))
     }
     pub fn access(&self, path: PathBuf, line: String) {
@@ -398,8 +358,7 @@ impl Telemetry {
         if let Some(backend) = backend {
             let backend = self.label("backend", backend);
             self.backend_requests
-                .with_label_values(&[backend, if failed { "error" } else { "ok" }])
-                .inc();
+                .inc_with_label_values(&[backend, if failed { "error" } else { "ok" }]);
         }
     }
 
@@ -421,7 +380,6 @@ impl Telemetry {
         metrics.completed(self, status, seconds, grpc_status);
     }
     pub(crate) fn runtime_healthy(&self) -> bool {
-        #[cfg(feature = "hyper-experimental")]
         if !self.data_plane.healthy() {
             return false;
         }
@@ -450,7 +408,6 @@ impl Telemetry {
                 }
             }
             "/metrics" => {
-                #[cfg(feature = "hyper-experimental")]
                 self.data_plane.update_metrics();
                 let mut output = vec![];
                 match TextEncoder::new().encode(&self.registry.gather(), &mut output) {

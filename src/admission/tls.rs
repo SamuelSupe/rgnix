@@ -1,13 +1,9 @@
 use crate::model::Certificate;
+use crate::runtime::{BackgroundService, ShutdownWatch};
 use anyhow::{Result, ensure};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use pingora::{
-    listeners::TlsAccept,
-    server::ShutdownWatch,
-    services::background::BackgroundService,
-    tls::{ext, ssl::SslRef},
-};
+use openssl::ssl::SslRef;
 use prometheus::{IntCounter, IntGauge, Registry};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
@@ -68,22 +64,16 @@ impl ReloadingCertificate {
         Ok((hash.finalize().into(), Certificate::parse(&cert, &key)?))
     }
 }
-#[async_trait]
-impl TlsAccept for ReloadingCertificate {
-    async fn certificate_callback(&self, ssl: &mut SslRef) {
+impl ReloadingCertificate {
+    pub(crate) fn install(&self, ssl: &mut SslRef) -> Result<()> {
         let cert = self.active.load();
-        let result = (|| -> Result<()> {
-            cert.valid_time()?;
-            ext::ssl_use_certificate(ssl, &cert.leaf)?;
-            ext::ssl_use_private_key(ssl, &cert.key)?;
-            for chain in &cert.chain {
-                ext::ssl_add_chain_cert(ssl, chain)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            log::error!("admission TLS: {error}");
+        cert.valid_time()?;
+        ssl.set_certificate(&cert.leaf)?;
+        ssl.set_private_key(&cert.key)?;
+        for chain in &cert.chain {
+            ssl.add_chain_cert(chain.clone())?;
         }
+        Ok(())
     }
 }
 #[async_trait]

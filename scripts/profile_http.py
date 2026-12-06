@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--matrix", type=Path, required=True, help="completed --plain-proxy benchmark JSON")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--prototype", type=Path)
-    parser.add_argument("--engines", nargs="+", choices=["pingora", "hyper", "prototype", "nginx"], default=["pingora", "hyper", "nginx"])
+    parser.add_argument("--engines", nargs="+", choices=["hyper", "prototype", "nginx"], default=["hyper", "nginx"])
     parser.add_argument("--mode", choices=["profile", "syscalls", "ipc", "c2c"], default="profile")
     parser.add_argument("--workers", type=int, choices=[1, 2], help="override frontend workers for the same fixture")
     parser.add_argument("--case", choices=["proxy-1k", "proxy-16k"], default="proxy-1k")
@@ -51,7 +51,7 @@ def main():
         path = fixture / "nginx/nginx.conf"
         path.write_text(re.sub(r"worker_processes \d+;", f"worker_processes {workers};", path.read_text()))
     ports = matrix["ports"]
-    binaries = {"pingora": str(args.binary.resolve()), "hyper": str(args.binary.resolve()),
+    binaries = {"hyper": str(args.binary.resolve()),
                 "nginx": matrix["binaries"]["nginx"]["path"], "origin": matrix["binaries"]["openresty"]["path"]}
     if args.prototype:
         binaries["prototype"] = str(args.prototype.resolve())
@@ -76,11 +76,11 @@ def main():
         origin = start(["taskset", "-c", matrix["settings"]["origin_cpus"], binaries["origin"], "-p", str(fixture / "origin"), "-c", str(fixture / "origin/nginx.conf"), "-g", "daemon off;"], work / "origin.log")
         wait_for(lambda: request(ports["primary"], "/proxy-1k")[0], 200)
         for engine in args.engines:
-            product = engine in ["pingora", "hyper"]
+            product = engine == "hyper"
             if product:
                 command = [binaries[engine], "serve", "-c", str(fixture / "rgnix/nginx.conf"), "--admin", f"127.0.0.1:{ports['admin']}", "--threads", str(workers), "--max-inflight", "4096", "--max-plugin-instances", "512", "--upstream-keepalive-pool-size", str(KEEPALIVE_PER_WORKER), "--shutdown-grace-seconds", "0", "--shutdown-timeout-seconds", "5"]
                 if engine == "hyper":
-                    command.append("--experimental-hyper")
+                    command.extend(["--engine", "hyper"])
                     help_text = subprocess.check_output([binaries[engine], "serve", "--help"], text=True)
                     if "--hyper-max-handshakes-per-ip" in help_text:
                         # Match the benchmark's trusted single-IP load generator.

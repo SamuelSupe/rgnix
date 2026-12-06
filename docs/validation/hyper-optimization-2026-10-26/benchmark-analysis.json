@@ -1,0 +1,34 @@
+{
+  "windows": 9,
+  "requests": 36000,
+  "errors": 0,
+  "cpu_us_per_request": {
+    "baseline": [
+      805.0,
+      615.0,
+      615.0
+    ],
+    "control": [
+      565.0,
+      655.0,
+      827.5
+    ],
+    "candidate": [
+      617.4999999999999,
+      635.0,
+      652.5000000000001
+    ]
+  },
+  "cpu_medians": {
+    "baseline": 615.0,
+    "control": 655.0,
+    "candidate": 635.0
+  },
+  "AA_per_round": [
+    0.2981366459627329,
+    0.06504065040650397,
+    0.3455284552845528
+  ],
+  "AA_median_relative_difference": 0.06504065040650397,
+  "cpu_gate_pass": false
+}

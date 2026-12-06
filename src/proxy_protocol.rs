@@ -1,45 +1,9 @@
-use async_trait::async_trait;
-use pingora::{
-    listeners::PreTlsProcess,
-    protocols::{GetSocketDigest, l4::stream::Stream},
-};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
 };
 use tokio::io::AsyncReadExt;
 
-pub struct ProxyProtocol {
-    pub trusted: Vec<ipnet::IpNet>,
-}
-#[async_trait]
-impl PreTlsProcess for ProxyProtocol {
-    async fn process(&self, stream: &mut Stream) -> pingora::Result<()> {
-        let fail =
-            |message| pingora::Error::explain(pingora::ErrorType::InvalidHTTPHeader, message);
-        let digest = stream
-            .get_socket_digest()
-            .ok_or_else(|| fail("PROXY protocol requires a TCP socket"))?;
-        let peer = digest
-            .peer_addr()
-            .and_then(|a| a.as_inet())
-            .ok_or_else(|| fail("missing PROXY socket peer"))?;
-        if !self
-            .trusted
-            .iter()
-            .any(|network| network.contains(&peer.ip()))
-        {
-            return Err(fail("untrusted PROXY protocol sender"));
-        }
-        let address = tokio::time::timeout(Duration::from_secs(2), read(stream))
-            .await
-            .map_err(|_| fail("PROXY header timeout"))?
-            .map_err(|_| fail("invalid PROXY protocol header"))?;
-        let _ = digest.proxy_protocol_addr.set(address);
-        Ok(())
-    }
-}
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid PROXY protocol header")
 }

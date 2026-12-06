@@ -201,7 +201,6 @@ impl Policies {
         };
         let mut transport = policy.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?.clone();
         transport.protocol = backend.profile.protocol.clone();
-        transport.identity = backend.profile.identity.clone();
         transport.identity_pem = backend.profile.identity_pem.clone();
         transport.identity_digest = backend.profile.identity_digest.clone();
         backend.tls = true;
