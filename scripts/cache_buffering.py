@@ -77,8 +77,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body) + (100 if path == "/truncated" else 0)))
         if path == "/vary":
             self.send_header("Vary", "Accept-Language")
-        if path == "/vary-change" and self.vary_field:
-            self.send_header("Vary", self.vary_field)
+        if path == "/vary-change":
+            # Slow-reader cases can outlive the default TTL before the restart check.
+            self.send_header("Cache-Control", "max-age=3600")
+            if self.vary_field:
+                self.send_header("Vary", self.vary_field)
         if path == "/cache-pin" and self.pin_vary_field:
             self.send_header("Vary", self.pin_vary_field)
         if path == "/vary-star":
@@ -487,7 +490,8 @@ http {{
                 time.sleep(1)
                 restored = fetch(address, "/restart")
             check("complete disk cache survives a process restart", restored[1]["x-cache"] == "HIT" and restored[2] == before[2])
-            check("the latest Vary schema survives restart", all(fetch(address, "/vary-change", {"Accept-Language": language})[2] == generic[2] for language in ["en", "fr"]))
+            restored_variants = [fetch(address, "/vary-change", {"Accept-Language": language}) for language in ["en", "fr"]]
+            check("the latest Vary schema survives restart", all(headers["x-cache"] == "HIT" and body == generic[2] for _, headers, body in restored_variants))
             os.kill(process.pid, signal.SIGHUP)
             time.sleep(0.3)
             check("unchanged cache zone survives configuration reload", fetch(address, "/restart")[2] == before[2])
