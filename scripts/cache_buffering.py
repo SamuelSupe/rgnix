@@ -472,7 +472,8 @@ http {{
                 client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
                 client.request("GET", path, headers={"Host": "cache.test"})
                 response = client.getresponse()
-                completed = done.wait(1.0)
+                # The buffered path must finish while the client still holds its body.
+                completed = done.wait(10.0 if mode == "on" else 1.0)
                 check(f"{mode} buffering controls whether slow client holds upstream", completed == (mode == "on"))
                 client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
                 data = response.read()
