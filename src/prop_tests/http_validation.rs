@@ -210,7 +210,7 @@ fn prop_b03_b04_b05_path_normalization_raw_preservation_and_encode() {
             let count = rng.range_usize(1, 8);
             let mut raw = String::from("/");
             for _ in 0..count {
-                raw.push_str(rng.pick(&tokens));
+                raw.push_str(rng.pick::<&str>(&tokens));
             }
             let new_query = rng
                 .bool()

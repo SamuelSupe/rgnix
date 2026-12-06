@@ -1,6 +1,6 @@
 # 请求体缓冲与安全重试
 
-当前开发版本在 **Hyper 的 NGINX 配置文件模式**支持请求体内存/磁盘缓冲及上游切换。默认 `proxy_request_buffering on`、`proxy_next_upstream error timeout`。当前源码只包含 Hyper。Ingress/Gateway 资源生成的路由继续默认流式且不自动重试，尚未提供相应注解或策略字段；不能把文件模式的新默认值套用到资源模式。
+当前版本在 **Hyper 独立配置文件模式**默认开启 `proxy_request_buffering on`、`proxy_next_upstream error timeout`。Kubernetes Ingress/Gateway 路由默认保持流式、不自动重试，同时支持通过标准 `HTTPRoute` `rule.retry`、[`RoutePolicy` CRD](route-policy.md) `spec.request` 或 `rgnix.io/proxy-request-*`/`proxy-next-upstream*` 注解显式开启（建议配合 `--upload-temp-dir` 或 Helm `storage.uploadTemp.enabled=true`）。
 
 ```nginx
 http {
@@ -68,7 +68,7 @@ http {
 
 ## 验证
 
-本轮 OrbStack 构建身份、回归结果与已知边界见[验证报告](validation-request-buffering-retry-2026-10-26.md)。
+本轮 OrbStack 构建身份、回归结果与已知边界见[验证报告](archive/validations/validation-request-buffering-retry-2026-10-26.md)。
 
 ```sh
 cargo test --locked --features http3 --lib

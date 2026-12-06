@@ -1,0 +1,247 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: routepolicies.rgnix.io
+  annotations:
+    gateway.networking.k8s.io/policy: direct
+spec:
+  group: rgnix.io
+  names:
+    kind: RoutePolicy
+    listKind: RoutePolicyList
+    plural: routepolicies
+    singular: routepolicy
+    shortNames:
+      - rpol
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Target
+          type: string
+          jsonPath: .spec.targetRefs[0].name
+        - name: Accepted
+          type: string
+          jsonPath: .status.ancestors[0].conditions[?(@.type=="Accepted")].status
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Direct Gateway API Policy Attachment targeting a same-namespace HTTPRoute or GRPCRoute.
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - targetRefs
+              properties:
+                targetRefs:
+                  type: array
+                  minItems: 1
+                  maxItems: 1
+                  items:
+                    type: object
+                    required:
+                      - kind
+                      - name
+                    properties:
+                      group:
+                        type: string
+                        default: gateway.networking.k8s.io
+                      kind:
+                        type: string
+                        enum: [HTTPRoute, GRPCRoute]
+                      name:
+                        type: string
+                        minLength: 1
+                traffic:
+                  type: object
+                  description: Progressive rollout, weighted split, stable cohort, mirroring and automatic rollback.
+                  required:
+                    - revision
+                    - backends
+                  properties:
+                    revision:
+                      type: string
+                    backends:
+                      type: array
+                      items:
+                        type: object
+                        required: [service, weight]
+                        properties:
+                          service: { type: string }
+                          weight: { type: integer, minimum: 0 }
+                    cohort:
+                      type: string
+                    mirror:
+                      type: object
+                      required: [service, percent]
+                      properties:
+                        service: { type: string }
+                        percent: { type: integer, minimum: 0, maximum: 100 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 65536 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 5000 }
+                    rollback:
+                      type: object
+                      required: [fallback, minRequests, errorPercent, windowSeconds]
+                      properties:
+                        fallback: { type: string }
+                        minRequests: { type: integer, minimum: 1 }
+                        errorPercent: { type: number, minimum: 0, maximum: 100 }
+                        windowSeconds: { type: integer, minimum: 1 }
+                        maxP95Ms: { type: integer, minimum: 1 }
+                    steps:
+                      type: array
+                      items:
+                        type: object
+                        required: [weights, durationSeconds]
+                        properties:
+                          weights:
+                            type: object
+                            additionalProperties:
+                              type: integer
+                              minimum: 0
+                          durationSeconds: { type: integer, minimum: 0 }
+                          minRequests: { type: integer, minimum: 0 }
+                          approval: { type: boolean }
+                    metricGates:
+                      type: array
+                      items: { type: string }
+                    metricRollback:
+                      type: object
+                      required: [consecutiveFailures]
+                      properties:
+                        consecutiveFailures: { type: integer, minimum: 1, maximum: 120 }
+                        failureSeconds: { type: integer, minimum: 0, maximum: 3600 }
+                        unavailable: { type: string, enum: [pause, rollback] }
+                rateLimit:
+                  type: object
+                  properties:
+                    local:
+                      type: object
+                      required: [requestsPerSecond]
+                      properties:
+                        requestsPerSecond: { type: integer, minimum: 1, maximum: 1000000 }
+                        burst: { type: integer, minimum: 1, maximum: 1000000 }
+                        key: { type: string, default: ip }
+                    external:
+                      type: object
+                      description: Standard Envoy RateLimitService (envoy.service.ratelimit.v3) gRPC endpoint.
+                      required: [endpoint, domain]
+                      properties:
+                        endpoint: { type: string }
+                        domain: { type: string, minLength: 1, maxLength: 128 }
+                        timeout: { type: string, default: 50ms }
+                        failureMode: { type: string, enum: [open, closed, local], default: local }
+                        key: { type: string, default: ip }
+                        descriptorKey: { type: string }
+                        headersPassthrough: { type: boolean, default: true }
+                concurrency:
+                  type: object
+                  required: [limit]
+                  properties:
+                    limit: { type: integer, minimum: 1, maximum: 1000000 }
+                    key: { type: string, default: ip }
+                security:
+                  type: object
+                  properties:
+                    allowCidrs:
+                      type: array
+                      items: { type: string }
+                    jwt:
+                      type: object
+                      required: [secretName, issuer, audience]
+                      properties:
+                        secretName: { type: string }
+                        issuer: { type: string }
+                        audience: { type: string }
+                        algorithm: { type: string, enum: [RS256, ES256], default: RS256 }
+                    externalAuth:
+                      type: object
+                      required: [service]
+                      properties:
+                        service: { type: string }
+                        timeout: { type: string, default: 3s }
+                        responseHeaders:
+                          type: array
+                          items: { type: string }
+                request:
+                  type: object
+                  description: Request body memory/disk buffering and method-aware safe upstream retries.
+                  properties:
+                    buffering: { type: boolean, default: true }
+                    bufferSize: { type: string }
+                    nextUpstream:
+                      type: array
+                      items: { type: string }
+                    tries: { type: integer, minimum: 0, maximum: 1024 }
+                    timeout: { type: string }
+                    backoff: { type: string }
+                cache:
+                  type: object
+                  description: Process-owned Hyper proxy disk cache and response buffering.
+                  properties:
+                    enabled: { type: boolean, default: false }
+                    key: { type: string }
+                    valid:
+                      type: object
+                      additionalProperties: { type: string }
+                    bypass:
+                      type: array
+                      items: { type: string }
+                    noCache:
+                      type: array
+                      items: { type: string }
+                    lock: { type: boolean, default: false }
+                    lockTimeout: { type: string }
+                    useStale:
+                      type: array
+                      items: { type: string }
+                    buffering: { type: boolean }
+                upstream:
+                  type: object
+                  properties:
+                    balance: { type: string }
+                    maxInflight: { type: integer, minimum: 0, maximum: 1000000 }
+                    healthPath: { type: string }
+                    protocol: { type: string, enum: ["1.1", "2", "auto"] }
+                    serverName: { type: string }
+                    caSecret: { type: string }
+                    clientSecret: { type: string }
+                body:
+                  type: object
+                  required: [mode]
+                  properties:
+                    mode: { type: string, enum: [off, full, prefix] }
+                    maxSize: { type: string }
+                    timeout: { type: string }
+                script:
+                  type: object
+                  required: [configMapRef, key]
+                  properties:
+                    configMapRef: { type: string }
+                    key: { type: string }
+                compression:
+                  type: array
+                  items: { type: string, enum: [gzip, br] }
+                maxBodySize:
+                  type: string
+                timeouts:
+                  type: object
+                  properties:
+                    connect: { type: string }
+                    read: { type: string }
+                    send: { type: string }
+                    keepalive: { type: string }
+                accessLog:
+                  type: boolean
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

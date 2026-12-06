@@ -3,7 +3,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
-const SUPPORTED: &str = "proxy_request_buffering client_body_buffer_size client_body_temp_path proxy_next_upstream proxy_next_upstream_tries proxy_next_upstream_timeout proxy_cache_path proxy_cache proxy_cache_key proxy_cache_valid proxy_cache_bypass proxy_no_cache proxy_cache_lock proxy_cache_lock_timeout proxy_cache_use_stale proxy_buffering proxy_buffers proxy_max_temp_file_size proxy_temp_path http server upstream events listen server_name location root alias try_files index types default_type proxy_http_version proxy_ssl_certificate proxy_ssl_certificate_key proxy_ssl_name proxy_ssl_trusted_certificate proxy_ssl_verify proxy_ssl_server_name proxy_pass return proxy_set_header add_header client_max_body_size rgnix_request_body rgnix_request_body_timeout proxy_connect_timeout proxy_read_timeout proxy_send_timeout keepalive_timeout ssl_certificate ssl_certificate_key http2 rgnix_script access_log rgnix_log_rotation error_log set_real_ip_from real_ip_header real_ip_recursive allow deny least_conn ip_hash rgnix_balance rgnix_max_inflight rgnix_health_check rgnix_limit_rate rgnix_limit_conn gzip gzip_types gzip_min_length gzip_comp_level brotli brotli_comp_level rgnix_auth_request rgnix_jwt ssl_client_certificate ssl_verify_client rgnix_log_query rgnix_log_client rgnix_log_referer rgnix_log_redact rgnix_log_fields";
+const SUPPORTED: &str = "rewrite rgnix_external_rate_limit proxy_request_buffering client_body_buffer_size client_body_temp_path proxy_next_upstream proxy_next_upstream_tries proxy_next_upstream_timeout proxy_cache_path proxy_cache proxy_cache_key proxy_cache_valid proxy_cache_bypass proxy_no_cache proxy_cache_lock proxy_cache_lock_timeout proxy_cache_use_stale proxy_buffering proxy_buffers proxy_max_temp_file_size proxy_temp_path http server upstream events listen server_name location root alias try_files index types default_type proxy_http_version proxy_ssl_certificate proxy_ssl_certificate_key proxy_ssl_name proxy_ssl_trusted_certificate proxy_ssl_verify proxy_ssl_server_name proxy_pass return proxy_set_header add_header client_max_body_size rgnix_request_body rgnix_request_body_timeout proxy_connect_timeout proxy_read_timeout proxy_send_timeout keepalive_timeout ssl_certificate ssl_certificate_key http2 rgnix_script access_log rgnix_log_rotation error_log set_real_ip_from real_ip_header real_ip_recursive allow deny least_conn ip_hash rgnix_balance rgnix_max_inflight rgnix_health_check rgnix_limit_rate rgnix_limit_conn gzip gzip_types gzip_min_length gzip_comp_level brotli brotli_comp_level rgnix_auth_request rgnix_jwt ssl_client_certificate ssl_verify_client rgnix_log_query rgnix_log_client rgnix_log_referer rgnix_log_redact rgnix_log_fields";
 const PROCESS: &[&str] = &[
     "user",
     "worker_processes",
@@ -34,8 +34,11 @@ fn walk(
         if context != "types" && !SUPPORTED.split_whitespace().any(|name| name == node.name) {
             findings.push(json!({"severity":"blocker","source":node.source,"directive":node.name,"message":"Directive is not in the migration compatibility inventory; manual review required"}));
         }
-        if node.name == "location" && (node.args.first().is_some_and(|s| ["~", "~*", "^~", "@"].contains(&s.as_str())) || context == "location") {
-            findings.push(json!({"severity":"blocker","source":node.source,"directive":node.name,"message":"Regular expression, named and nested locations cannot be converted automatically"}));
+        if node.name == "location" && (node.args.first().is_some_and(|s| s.starts_with('@')) || context == "location") {
+            findings.push(json!({"severity":"blocker","source":node.source,"directive":node.name,"message":"Named (@) and nested locations cannot be converted automatically"}));
+        }
+        if node.name == "rewrite" {
+            findings.push(json!({"severity":"review","source":node.source,"directive":node.name,"message":"Rewrite uses bounded linear-time RE2 semantics (max 4 last-hops); verify capture behavior with rgnix migrate compare"}));
         }
         if ["proxy_pass", "proxy_set_header", "add_header", "location", "root", "try_files"].contains(&node.name.as_str()) {
             findings.push(json!({"severity":"review","source":node.source,"directive":node.name,"message":"Validate URI, header inheritance and file semantics with request fixtures; syntax acceptance does not prove NGINX equivalence"}));

@@ -290,14 +290,31 @@ async fn forward(
         .hostless_server_name(listener.address)
         .unwrap_or_default()
         .into();
-    let Some(mut route) = snapshot.route_request(listener.address, &ctx.request) else {
-        ctx.request.headers = script::RequestHeaders::from_http(request.headers());
-        return Ok(reply(404, "not found\n".into(), None));
+    let resolved = snapshot
+        .resolve_with_rewrites(listener.address, &mut ctx.request, &mut ctx.edits)
+        .map_err(|e| error(500, e.to_string()))?;
+    let mut route = match resolved {
+        crate::model::ResolvedRoute::NotFound => {
+            ctx.request.headers = script::RequestHeaders::from_http(request.headers());
+            return Ok(reply(404, "not found\n".into(), None));
+        }
+        crate::model::ResolvedRoute::Redirect {
+            status,
+            location,
+            route,
+        } => {
+            ctx.request.headers = script::RequestHeaders::from_http(request.headers());
+            ctx.route = route;
+            return Ok(reply(status, String::new(), Some(location)));
+        }
+        crate::model::ResolvedRoute::Matched(route) => route,
     };
     let mut redirect = false;
     if snapshot.hyper.as_ref().is_some_and(|p| p.slash_redirects)
+        && ctx.edits.path.is_none()
         && !ctx.request.path.ends_with('/')
         && !matches!(route.matcher, PathMatch::Exact(_))
+        && !route.matcher.is_regex()
     {
         let slash = format!("{}/", ctx.request.path);
         if let Some(other) = snapshot.route(listener.address, &ctx.request.host, &slash)
@@ -693,7 +710,7 @@ async fn route_request(
         guard.proxy.upstream_headers(&mut header, ctx)?;
         request = Request::from_parts(header, body);
     } else {
-        if ctx.uri.is_some() {
+        if ctx.uri.is_some() || ctx.edits.path.is_some() || ctx.edits.query.is_some() {
             let path = planning::outbound_uri(
                 &ctx.original_uri,
                 &ctx.request,
@@ -983,13 +1000,21 @@ pub(crate) fn failure_response(failure: &crate::error::Error) -> Response<Payloa
         _ => 502,
     };
     let mut response = reply(status, String::new(), None);
+    for (name, value) in failure.headers() {
+        if let (Ok(hname), Ok(hval)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            response.headers_mut().insert(hname, hval);
+        }
+    }
     if status == 401 {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             http::HeaderValue::from_static("Bearer"),
         );
     }
-    if status == 429 || status == 503 {
+    if (status == 429 || status == 503) && !response.headers().contains_key(header::RETRY_AFTER) {
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, http::HeaderValue::from_static("1"));
@@ -1024,4 +1049,32 @@ pub(super) fn upstream_error(
         _ => crate::error::ErrorType::ReadError,
     };
     crate::error::Error::explain(kind, error.to_string()).into_up()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_response_propagates_rls_headers_before_default_retry_after() {
+        let err = crate::error::Error::explain(
+            crate::error::ErrorType::HTTPStatus(429),
+            "external rate limit exceeded",
+        )
+        .with_headers(vec![
+            ("x-ratelimit-remaining".into(), "0".into()),
+            ("retry-after".into(), "42".into()),
+        ]);
+        let resp = failure_response(&err);
+        assert_eq!(resp.status(), 429);
+        assert_eq!(resp.headers().get("x-ratelimit-remaining").unwrap(), "0");
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "42");
+
+        let plain_429 = crate::error::Error::explain(
+            crate::error::ErrorType::HTTPStatus(429),
+            "local limit exceeded",
+        );
+        let fallback = failure_response(&plain_429);
+        assert_eq!(fallback.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
 }

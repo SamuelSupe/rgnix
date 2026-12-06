@@ -112,4 +112,4 @@ SIGTERM 先让 Pingora 排空请求，再给导出队列最多 **5 秒** 刷新�
 
 平台 endpoint 必须接收 OTLP **logs**，不能用 traces/metrics URL 或普通 JSON 日志接口代替。先确认 `rgnix_otlp_logs_exported_total` 增长，再在平台按 `service.name` 搜索。这个计数表示接收方确认接受；平台的后续处理、保留和索引仍由平台决定。
 
-协议依据：[OTLP HTTP 请求与响应](https://opentelemetry.io/docs/specs/otlp/#otlphttp)、[Exporter 环境变量和 URL 规则](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)。实际验证与边界见 [OTLP 验证记录](validation-otlp.md)。
+协议依据：[OTLP HTTP 请求与响应](https://opentelemetry.io/docs/specs/otlp/#otlphttp)、[Exporter 环境变量和 URL 规则](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)。实际验证与边界见 [OTLP 验证记录](archive/validations/validation-otlp.md)。

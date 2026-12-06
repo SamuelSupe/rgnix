@@ -24,6 +24,7 @@ pub mod model;
 pub mod otlp;
 pub mod proxy;
 mod proxy_protocol;
+pub mod regex_util;
 pub mod rollout;
 mod routing;
 pub mod runtime;

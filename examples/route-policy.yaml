@@ -1,0 +1,69 @@
+apiVersion: rgnix.io/v1alpha1
+kind: RoutePolicy
+metadata:
+  name: checkout-policy
+  namespace: payments
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: checkout
+  traffic:
+    revision: checkout-v4
+    backends:
+      - service: checkout-stable:80
+        weight: 90
+      - service: checkout-canary:80
+        weight: 10
+    cohort: cookie:release-user
+    rollback:
+      fallback: checkout-stable:80
+      minRequests: 100
+      errorPercent: 5
+      windowSeconds: 60
+      maxP95Ms: 500
+    steps:
+      - weights:
+          checkout-stable:80: 90
+          checkout-canary:80: 10
+        durationSeconds: 60
+        minRequests: 100
+        approval: true
+      - weights:
+          checkout-stable:80: 0
+          checkout-canary:80: 100
+        durationSeconds: 120
+        minRequests: 100
+        approval: false
+  rateLimit:
+    local:
+      requestsPerSecond: 200
+      burst: 400
+      key: ip
+    external:
+      endpoint: http://ratelimit.platform.svc:8081
+      domain: payments-checkout
+      timeout: 50ms
+      failureMode: local
+      key: header:x-tenant
+  request:
+    buffering: true
+    bufferSize: 16k
+    nextUpstream: [error, timeout, http_502, http_503, http_504]
+    tries: 2
+    timeout: 3s
+    backoff: 50ms
+  cache:
+    enabled: true
+    key: "$scheme$host$request_uri"
+    valid:
+      "200": 30s
+      "404": 5s
+    lock: true
+    lockTimeout: 5s
+    useStale: [error, timeout, http_502, http_503, http_504]
+  upstream:
+    balance: least_conn
+    maxInflight: 200
+    healthPath: /healthz
+  compression: [gzip, br]

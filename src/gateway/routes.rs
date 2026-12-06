@@ -370,10 +370,13 @@ impl Match {
             "too many match predicates"
         );
         for m in self.headers.iter().chain(&self.query_params) {
-            ensure!(
-                m.type_ == "Exact",
-                "only Exact header/query matches are supported"
-            );
+            match m.type_.as_str() {
+                "Exact" => {}
+                "RegularExpression" => {
+                    crate::regex_util::BoundedRegex::compile(&m.value, false)?;
+                }
+                other => anyhow::bail!("unsupported header/query match type {other}"),
+            }
         }
         for m in &self.headers {
             http::header::HeaderName::from_bytes(m.name.as_bytes())?;
@@ -391,22 +394,24 @@ impl Match {
                         .all(|k| ["type", "service", "method"].contains(&k.as_str())),
                     "unknown gRPC match field"
                 );
+                let kind = method
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Exact");
                 ensure!(
-                    method
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Exact")
-                        == "Exact",
-                    "gRPC regular expressions are unsupported"
+                    matches!(kind, "Exact" | "RegularExpression"),
+                    "unsupported gRPC match type {kind}"
                 );
                 for key in ["service", "method"] {
                     if let Some(value) = object.get(key) {
+                        let s = value.as_str().context("invalid gRPC method component")?;
                         ensure!(
-                            value
-                                .as_str()
-                                .is_some_and(|s| !s.is_empty() && !s.contains('/')),
+                            !s.is_empty() && !s.contains('/'),
                             "invalid gRPC method component"
                         );
+                        if kind == "RegularExpression" {
+                            crate::regex_util::BoundedRegex::compile(s, false)?;
+                        }
                     }
                 }
             }
@@ -418,19 +423,38 @@ impl Match {
         let Some(path) = &self.path else {
             return Ok(PathMatch::IngressPrefix("/".into()));
         };
-        ensure!(
-            path.value.starts_with('/')
-                && !path.value.contains(['?', '#'])
-                && path.value.len() <= 1024,
-            "invalid path match"
-        );
         match path.type_.as_str() {
-            "Exact" => Ok(PathMatch::Exact(path.value.clone())),
-            "PathPrefix" => Ok(PathMatch::IngressPrefix(path.value.clone())),
-            _ => anyhow::bail!("regular expression paths are unsupported"),
+            "Exact" => {
+                ensure!(
+                    path.value.starts_with('/')
+                        && !path.value.contains(['?', '#'])
+                        && path.value.len() <= 1024,
+                    "invalid path match"
+                );
+                Ok(PathMatch::Exact(path.value.clone()))
+            }
+            "PathPrefix" => {
+                ensure!(
+                    path.value.starts_with('/')
+                        && !path.value.contains(['?', '#'])
+                        && path.value.len() <= 1024,
+                    "invalid path match"
+                );
+                Ok(PathMatch::IngressPrefix(path.value.clone()))
+            }
+            "RegularExpression" => {
+                let re = crate::regex_util::BoundedRegex::compile(&path.value, false)?;
+                Ok(PathMatch::GatewayRegex(re))
+            }
+            other => anyhow::bail!("unsupported path match type {other}"),
         }
     }
-    fn matches(&self, entry: &Entry, input: &index::Input<'_>, headers: &[String]) -> bool {
+    fn matches(
+        &self,
+        entry: &Entry,
+        input: &index::Input<'_>,
+        predicate: &index::Predicate,
+    ) -> bool {
         let request = input.request;
         if !entry.route.matcher.matches(&request.path) {
             return false;
@@ -452,14 +476,25 @@ impl Match {
             else {
                 return false;
             };
-            if let Some(m) = &self.method
-                && (m
-                    .get("service")
+            if let Some(re) = &predicate.grpc_service {
+                if !re.is_match(service) {
+                    return false;
+                }
+            } else if let Some(m) = &self.method
+                && m.get("service")
                     .and_then(|v| v.as_str())
                     .is_some_and(|v| v != service)
-                    || m.get("method")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|v| v != method))
+            {
+                return false;
+            }
+            if let Some(re) = &predicate.grpc_method {
+                if !re.is_match(method) {
+                    return false;
+                }
+            } else if let Some(m) = &self.method
+                && m.get("method")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v != method)
             {
                 return false;
             }
@@ -474,8 +509,14 @@ impl Match {
         if self
             .headers
             .iter()
-            .zip(headers)
-            .any(|(h, name)| request.headers.get(name) != Some(h.value.as_str()))
+            .zip(&predicate.headers)
+            .any(|(h, (name, re))| match request.headers.get(name) {
+                Some(actual) => match re {
+                    Some(regex) => !regex.is_match(actual),
+                    None => actual != h.value.as_str(),
+                },
+                None => true,
+            })
         {
             return false;
         }
@@ -483,17 +524,30 @@ impl Match {
             return true;
         }
         let query = input.query();
-        self.query_params.iter().all(|q| {
-            query
-                .iter()
-                .find(|(name, _)| name == &q.name)
-                .is_some_and(|(_, value)| value == &q.value)
-        })
+        self.query_params
+            .iter()
+            .zip(&predicate.queries)
+            .all(|(q, re)| {
+                query
+                    .iter()
+                    .find(|(name, _)| name == &q.name)
+                    .is_some_and(|(_, value)| match re {
+                        Some(regex) => regex.is_match(value),
+                        None => value == &q.value,
+                    })
+            })
     }
 }
 impl Entry {
-    fn priority(&self) -> (bool, usize, usize, usize, usize) {
-        let (length, exact) = self.route.matcher.rank();
+    fn priority(&self) -> (u8, usize, usize, usize, usize) {
+        let (length, _) = self.route.matcher.rank();
+        let tier = self.route.matcher.gateway_tier();
+        // Per Gateway API spec, RegularExpression path matches do not rank by regex length.
+        let path_len = if self.route.matcher.is_regex() {
+            0
+        } else {
+            length
+        };
         let method = if self.grpc {
             self.matcher.method.as_ref().map_or(0, |m| {
                 usize::from(m.get("service").is_some()) + usize::from(m.get("method").is_some())
@@ -502,8 +556,8 @@ impl Entry {
             usize::from(self.matcher.method.is_some())
         };
         (
-            exact,
-            length,
+            tier,
+            path_len,
             method,
             self.matcher.headers.len(),
             self.matcher.query_params.len(),

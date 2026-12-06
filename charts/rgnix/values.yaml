@@ -52,12 +52,8 @@ shutdown:
   timeoutSeconds: 25
   terminationGracePeriodSeconds: 60
 threads: 2
-# Hyper is the only engine. null retains the default.
-engine: null
-# Hyper connection limits; this key is retained for values-file compatibility.
-experimentalHyper:
-  # Deprecated selector: leave null; false is rejected because Hyper is required.
-  enabled: null
+# Hyper is the single built-in HTTP/TLS/QUIC runtime.
+hyper:
   maxConnections: 16384
   # 0 selects bounded automatic limits; override for trusted shared proxy/NAT sources.
   maxConnectionsPerIp: 0
@@ -67,7 +63,16 @@ experimentalHyper:
   workerStallTimeoutSeconds: 5
   # Requires an image built with the http3 Cargo feature; exposes HTTPS over UDP.
   http3: false
-# Available in v0.5.0+; leave unset when using a v0.4.0 image.
+# Deprecated compatibility alias for older values files; prefer `hyper.*`.
+experimentalHyper: {}
+# Optional process-owned cache and upload spool storage for Ingress/Gateway routes.
+storage:
+  cache:
+    enabled: false
+    maxSizeBytes: 268435456
+    inactiveSeconds: 600
+  uploadTemp:
+    enabled: false
 upstreamKeepalivePoolSize: null
 maxInflight: 1024
 maxPluginInstances: 32

@@ -79,6 +79,17 @@ impl Bucket {
         for id in ids {
             let entry = &entries[id];
             if entry.grpc {
+                let is_regex = entry
+                    .matcher
+                    .method
+                    .as_ref()
+                    .and_then(|m| m.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("RegularExpression");
+                if is_regex {
+                    bucket.grpc_any.push(id);
+                    continue;
+                }
                 let svc = entry
                     .matcher
                     .method
@@ -109,7 +120,12 @@ impl Bucket {
         if http_ids.len() > 16 {
             for id in http_ids {
                 let entry = &entries[id];
-                if let Some(q) = entry.matcher.query_params.first() {
+                if let Some(q) = entry
+                    .matcher
+                    .query_params
+                    .iter()
+                    .find(|q| q.type_ == "Exact")
+                {
                     bucket
                         .by_query
                         .entry(q.name.clone())
@@ -117,7 +133,7 @@ impl Bucket {
                         .entry(q.value.clone())
                         .or_default()
                         .push(id);
-                } else if let Some(h) = entry.matcher.headers.first() {
+                } else if let Some(h) = entry.matcher.headers.iter().find(|h| h.type_ == "Exact") {
                     bucket
                         .by_header
                         .entry(h.name.to_ascii_lowercase())
@@ -220,9 +236,12 @@ struct Paths {
     other: Bucket,
 }
 
-struct Predicate {
-    priority: (bool, usize, usize, usize, usize),
-    headers: Vec<String>,
+pub(super) struct Predicate {
+    pub priority: (u8, usize, usize, usize, usize),
+    pub headers: Vec<(String, Option<crate::regex_util::BoundedRegex>)>,
+    pub queries: Vec<Option<crate::regex_util::BoundedRegex>>,
+    pub grpc_service: Option<crate::regex_util::BoundedRegex>,
+    pub grpc_method: Option<crate::regex_util::BoundedRegex>,
 }
 
 struct ListenerIndex {
@@ -275,7 +294,7 @@ impl Index {
             return (host_ok
                 && entry
                     .matcher
-                    .matches(entry, &input, &listener.predicates[0].headers))
+                    .matches(entry, &input, &listener.predicates[0]))
             .then(|| entry.route.clone());
         }
         for host_id in listener.hosts.matching(&host) {
@@ -330,14 +349,65 @@ impl ListenerIndex {
                     _ => &mut paths.other,
                 }
                 .push(id);
+                let grpc_is_regex = entry.grpc
+                    && entry
+                        .matcher
+                        .method
+                        .as_ref()
+                        .and_then(|m| m.get("type"))
+                        .and_then(|v| v.as_str())
+                        == Some("RegularExpression");
+                let grpc_service = if grpc_is_regex {
+                    entry
+                        .matcher
+                        .method
+                        .as_ref()
+                        .and_then(|m| m.get("service"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| crate::regex_util::BoundedRegex::compile(p, false).ok())
+                } else {
+                    None
+                };
+                let grpc_method = if grpc_is_regex {
+                    entry
+                        .matcher
+                        .method
+                        .as_ref()
+                        .and_then(|m| m.get("method"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| crate::regex_util::BoundedRegex::compile(p, false).ok())
+                } else {
+                    None
+                };
                 Predicate {
                     priority: entry.priority(),
                     headers: entry
                         .matcher
                         .headers
                         .iter()
-                        .map(|h| h.name.to_ascii_lowercase())
+                        .map(|h| {
+                            let re = (h.type_ == "RegularExpression")
+                                .then(|| {
+                                    crate::regex_util::BoundedRegex::compile(&h.value, false).ok()
+                                })
+                                .flatten();
+                            (h.name.to_ascii_lowercase(), re)
+                        })
                         .collect(),
+                    queries: entry
+                        .matcher
+                        .query_params
+                        .iter()
+                        .map(|q| {
+                            (q.type_ == "RegularExpression")
+                                .then(|| {
+                                    crate::regex_util::BoundedRegex::compile(&q.value, false).ok()
+                                })
+                                .flatten()
+                        })
+                        .collect(),
+                    grpc_service,
+                    grpc_method,
                 }
             })
             .collect();
@@ -386,10 +456,7 @@ impl ListenerIndex {
                 break;
             }
             let entry = &entries[id];
-            if entry
-                .matcher
-                .matches(entry, input, &self.predicates[id].headers)
-            {
+            if entry.matcher.matches(entry, input, &self.predicates[id]) {
                 *best = Some(id);
                 break;
             }

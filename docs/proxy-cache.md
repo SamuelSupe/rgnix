@@ -79,7 +79,7 @@ Unix 响应临时文件在创建独立读写句柄后立即 unlink，进程被�
 
 ## 本轮范围
 
-请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。代理缓存与磁盘响应缓冲通过独立模式的 NGINX 风格配置启用。Ingress 与 Gateway API 路由默认流式转发。上游要求缓冲时，控制器生成的路由仅使用有界内存，容器可保持只读根文件系统。
+请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。Kubernetes Ingress 和 Gateway 模式在控制器开启 `--cache-dir`（或 Helm `storage.cache.enabled=true`）后，可通过 [`RoutePolicy` CRD](route-policy.md) `spec.cache` 或 `rgnix.io/proxy-cache-*` 注解启用同一 Hyper 磁盘缓存与响应缓冲能力。控制器路由默认流式转发。显式启用缓冲时，有缓存卷的路由可使用卷内的临时文件；无缓存卷时使用有界内存与背压。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。
 
 验证脚本：
 
@@ -92,6 +92,6 @@ python3 scripts/cache_buffering.py /usr/sbin/nginx --nginx --output nginx-result
 
 HTTP/3 脚本依赖见 `scripts/requirements-protocols.txt`。NGINX 对照覆盖两者共同的 HTTP/1/2 子集；rgnix 的额外保守旁路、配置检查与 HTTP/3 检查单独记录。该验证不构成性能对等、24 小时长测或多 Pod 缓存资格证明。
 
-实现验收见[OrbStack 验证记录](validation-cache-buffering-2026-10-25.md)，性能与资源调整见[第一轮缓存优化](validation-cache-optimization-2026-10-25.md)及[第二轮缺陷与性能优化](validation-cache-optimization-2026-10-26.md)。
+实现验收见[OrbStack 验证记录](archive/validations/validation-cache-buffering-2026-10-25.md)，性能与资源调整见[第一轮缓存优化](archive/validations/validation-cache-optimization-2026-10-25.md)及[第二轮缺陷与性能优化](archive/validations/validation-cache-optimization-2026-10-26.md)。
 
 参考：[NGINX proxy 模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。

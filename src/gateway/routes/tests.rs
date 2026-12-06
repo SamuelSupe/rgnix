@@ -484,3 +484,172 @@ fn linear_route(
         .max_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| b.order.cmp(&a.order)))
         .map(|(_, e)| e.route.clone())
 }
+
+#[test]
+fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let make_entry = |id: &str, matcher: Match, grpc: bool, rule_idx: usize| {
+        let pm = matcher.path_match(grpc).unwrap();
+        let route = Arc::new(Route {
+            id: id.into(),
+            metrics: Default::default(),
+            tenant: None,
+            rollout: None,
+            matcher: pm,
+            action: crate::model::Action::Unavailable,
+            settings: Default::default(),
+            script: None,
+            allowed_backends: Default::default(),
+        });
+        Entry {
+            hostname: "api.example.test".into(),
+            matcher,
+            grpc,
+            order: (
+                "2026-01-01T00:00:00Z".into(),
+                "app".into(),
+                "r".into(),
+                rule_idx,
+                0,
+            ),
+            route_id: id.into(),
+            route,
+        }
+    };
+    let mut routing = Routing {
+        listeners: vec![ListenerRoutes {
+            address: addr,
+            hostname: "api.example.test".into(),
+            entries: vec![
+                make_entry(
+                    "prefix",
+                    Match {
+                        path: Some(Path {
+                            type_: "PathPrefix".into(),
+                            value: "/api".into(),
+                        }),
+                        ..Default::default()
+                    },
+                    false,
+                    0,
+                ),
+                make_entry(
+                    "regex-path",
+                    Match {
+                        path: Some(Path {
+                            type_: "RegularExpression".into(),
+                            value: r"^/orders/[0-9]+$".into(),
+                        }),
+                        ..Default::default()
+                    },
+                    false,
+                    1,
+                ),
+                make_entry(
+                    "regex-header",
+                    Match {
+                        path: Some(Path {
+                            type_: "RegularExpression".into(),
+                            value: r"^/orders/[0-9]+$".into(),
+                        }),
+                        headers: vec![NamedMatch {
+                            type_: "RegularExpression".into(),
+                            name: "x-region".into(),
+                            value: r"^(us|eu)-.*$".into(),
+                        }],
+                        query_params: vec![NamedMatch {
+                            type_: "RegularExpression".into(),
+                            name: "ver".into(),
+                            value: r"^v[12]$".into(),
+                        }],
+                        ..Default::default()
+                    },
+                    false,
+                    2,
+                ),
+                make_entry(
+                    "exact",
+                    Match {
+                        path: Some(Path {
+                            type_: "Exact".into(),
+                            value: "/orders/999".into(),
+                        }),
+                        ..Default::default()
+                    },
+                    false,
+                    3,
+                ),
+                make_entry(
+                    "grpc-regex",
+                    Match {
+                        method: Some(serde_json::json!({
+                            "type": "RegularExpression",
+                            "service": "^payments\\..*$",
+                            "method": "^Charge.*$"
+                        })),
+                        ..Default::default()
+                    },
+                    true,
+                    4,
+                ),
+            ],
+        }],
+        index: Default::default(),
+    };
+    routing.reindex();
+
+    let req = |path: &str, query: &str, hdrs: &[(&str, &str)]| {
+        let mut h = std::collections::BTreeMap::new();
+        for (k, v) in hdrs {
+            h.insert((*k).to_owned(), (*v).to_owned());
+        }
+        RequestData {
+            method: "GET".into(),
+            host: "api.example.test".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: h.into(),
+            ..Default::default()
+        }
+    };
+    // Exact beats RegularExpression
+    assert_eq!(
+        routing
+            .route(addr, &req("/orders/999", "", &[]))
+            .unwrap()
+            .id,
+        "exact"
+    );
+    // Regex + header + query beats plain Regex
+    assert_eq!(
+        routing
+            .route(
+                addr,
+                &req("/orders/42", "ver=v2", &[("x-region", "eu-west")])
+            )
+            .unwrap()
+            .id,
+        "regex-header"
+    );
+    // Plain regex matches when header/query don't match
+    assert_eq!(
+        routing.route(addr, &req("/orders/42", "", &[])).unwrap().id,
+        "regex-path"
+    );
+    // PathPrefix beats RegularExpression when both match
+    assert_eq!(
+        routing.route(addr, &req("/api/v1", "", &[])).unwrap().id,
+        "prefix"
+    );
+    // gRPC regex matching
+    let mut grpc_headers = std::collections::BTreeMap::new();
+    grpc_headers.insert("content-type".into(), "application/grpc".into());
+    let grpc_req = RequestData {
+        method: "POST".into(),
+        host: "api.example.test".into(),
+        path: "/payments.v1.Billing/ChargeCard".into(),
+        headers: grpc_headers.into(),
+        ..Default::default()
+    };
+    assert_eq!(routing.route(addr, &grpc_req).unwrap().id, "grpc-regex");
+}

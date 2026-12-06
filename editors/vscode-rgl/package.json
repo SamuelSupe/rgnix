@@ -1,0 +1,53 @@
+{
+  "name": "rgnix-rgl",
+  "displayName": "rgnix RGL",
+  "description": "Syntax highlighting, snippets, formatting, diagnostics, hover docs, and autocompletion for rgnix Routing Language (.rgl) via `rgnix lsp`.",
+  "version": "0.6.0",
+  "publisher": "rgnix",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Formatters",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:rgl"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "rgl",
+        "aliases": ["RGL", "rgnix Routing Language"],
+        "extensions": [".rgl"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rgl",
+        "scopeName": "source.rgl",
+        "path": "./syntaxes/rgl.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "rgl",
+        "path": "./snippets/rgl.json"
+      }
+    ],
+    "configuration": {
+      "title": "rgnix RGL",
+      "properties": {
+        "rgnix.executablePath": {
+          "type": "string",
+          "default": "rgnix",
+          "description": "Path to the rgnix binary used for `rgnix lsp` diagnostics, completion, hover, and formatting."
+        }
+      }
+    }
+  }
+}

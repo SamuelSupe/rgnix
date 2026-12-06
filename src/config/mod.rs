@@ -75,7 +75,6 @@ pub(crate) fn load_nodes(
     result.version = version;
     let mut scope = Scope::default();
     scope.settings.proxy_request = Default::default();
-    scope.settings.proxy = Default::default();
     scope.settings.root = base.join("html");
     for n in http {
         if n.name != "server" && n.name != "upstream" {
@@ -130,17 +129,29 @@ pub(crate) fn load_nodes(
         }
         let mut routes = vec![];
         let mut seen_matchers = std::collections::HashSet::new();
+        let server_rewrites = std::mem::take(&mut local.settings.rewrites);
         for n in children.iter().filter(|n| n.name == "location") {
             let matcher = match n.args.as_slice() {
                 [p] if p.starts_with('/') => PathMatch::NginxPrefix(p.clone()),
                 [eq, p] if eq == "=" && p.starts_with('/') => PathMatch::Exact(p.clone()),
+                [prio, p] if prio == "^~" && p.starts_with('/') => {
+                    PathMatch::NginxPrefixPriority(p.clone())
+                }
+                [op, pat] if op == "~" => PathMatch::NginxRegex(
+                    crate::regex_util::BoundedRegex::compile(pat, false)
+                        .with_context(|| n.source.clone())?,
+                ),
+                [op, pat] if op == "~*" => PathMatch::NginxRegex(
+                    crate::regex_util::BoundedRegex::compile(pat, true)
+                        .with_context(|| n.source.clone())?,
+                ),
                 _ => bail!(
-                    "{}: only plain-prefix and exact locations are supported",
+                    "{}: location expects /prefix, = /path, ^~ /prefix, ~ pattern or ~* pattern",
                     n.source
                 ),
             };
             ensure!(
-                seen_matchers.insert(matcher.clone()),
+                seen_matchers.insert(matcher.identity_key()),
                 "{}: duplicate location",
                 n.source
             );
@@ -148,6 +159,22 @@ pub(crate) fn load_nodes(
             reset_header_inheritance(&mut location, block(n)?);
             for d in block(n)? {
                 apply(&mut location, d, base, "location")?;
+            }
+            if matcher.is_regex() {
+                ensure!(
+                    location.settings.alias.is_none(),
+                    "{}: alias is unsupported in regular expression locations",
+                    n.source
+                );
+                if let Some(Action::Proxy { backend, .. }) = &location.action {
+                    let parsed = proxy_url(backend).with_context(|| n.source.clone())?;
+                    let authority = &backend[backend.find("://").unwrap() + 3..];
+                    ensure!(
+                        authority.find('/').is_none() && parsed.query().is_none(),
+                        "{}: proxy_pass inside a regex location cannot include a URI path; use rewrite ... break",
+                        n.source
+                    );
+                }
             }
             routes.push(
                 build_route(
@@ -267,6 +294,7 @@ pub(crate) fn load_nodes(
                 default,
                 ingress: false,
                 routes: routes.clone(),
+                rewrites: server_rewrites.clone(),
             });
         }
     }
@@ -538,6 +566,45 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                 ensure!(!n.args[0].contains('$'), "root variables are unsupported");
                 s.settings.root = base.join(&n.args[0]);
                 s.settings.alias = None;
+            }
+            "rewrite" => {
+                ensure!(
+                    matches!(context, "server" | "location"),
+                    "rewrite is only supported in server or location"
+                );
+                ensure!(
+                    matches!(n.args.len(), 2 | 3),
+                    "rewrite expects PATTERN REPLACEMENT [last|break|redirect|permanent]"
+                );
+                ensure!(
+                    s.settings.rewrites.len() < 16,
+                    "at most 16 rewrite rules are allowed per block"
+                );
+                let regex = crate::regex_util::BoundedRegex::compile(&n.args[0], false)?;
+                let replacement = n.args[1].clone();
+                ensure!(
+                    !replacement.is_empty()
+                        && replacement.len() <= 1024
+                        && !replacement.contains(['\0', '\r', '\n'])
+                        && (replacement.starts_with('/')
+                            || replacement.starts_with("http://")
+                            || replacement.starts_with("https://")),
+                    "rewrite replacement must start with /, http:// or https:// and be at most 1024 bytes"
+                );
+                let flag = match n.args.get(2).map(String::as_str) {
+                    Some("last") => RewriteFlag::Last,
+                    Some("break") => RewriteFlag::Break,
+                    Some("redirect") => RewriteFlag::Redirect,
+                    Some("permanent") => RewriteFlag::Permanent,
+                    None if context == "server" => RewriteFlag::Last,
+                    None => RewriteFlag::Break,
+                    Some(other) => bail!("unsupported rewrite flag {other}"),
+                };
+                s.settings.rewrites.push(RewriteRule {
+                    regex,
+                    replacement,
+                    flag,
+                });
             }
             "alias" => {
                 one(n)?;

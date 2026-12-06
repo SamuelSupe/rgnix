@@ -19,7 +19,7 @@ const LEASE_RENEWAL: Duration = Duration::from_secs(10);
 const STATUS_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
-pub(super) struct Update {
+pub(crate) struct Update {
     pub kind: String,
     pub object: Arc<DynamicObject>,
     pub status: Value,

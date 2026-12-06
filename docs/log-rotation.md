@@ -91,4 +91,4 @@ rgnix_log_rotation off;
 
 Ingress 模式及 Helm 仍默认输出 stdout/stderr，由容器运行时负责轮转；本次未添加 Ingress 文件路径参数或日志 PVC。独立模式在容器内写文件时，需要挂载可写目录，镜像运行用户为 UID/GID 10101。
 
-实际测试和未验证边界见[轮转验证记录](validation-log-rotation.md)。
+实际测试和未验证边界见[轮转验证记录](archive/validations/validation-log-rotation.md)。

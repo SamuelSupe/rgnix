@@ -46,6 +46,7 @@ pub struct Shared {
     pub(crate) ingress_preview: Mutex<Option<crate::ingress::PreviewInput>>,
     pub(crate) gateway_preview: Mutex<Option<crate::gateway::PreviewInput>>,
     pub auth_client: reqwest::Client,
+    pub rls_client: Arc<crate::traffic::rls::Client>,
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
 }
@@ -213,6 +214,7 @@ impl Shared {
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
             auth_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            rls_client: Arc::new(crate::traffic::rls::Client::new()),
             upstream_max_fails: 1,
             upstream_fail_timeout: std::time::Duration::from_secs(60),
             controller_publication_failed: AtomicBool::new(false),
@@ -242,6 +244,7 @@ impl Shared {
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
             auth_client: self.auth_client.clone(),
+            rls_client: self.rls_client.clone(),
             upstream_max_fails: self.upstream_max_fails,
             upstream_fail_timeout: self.upstream_fail_timeout,
         }
@@ -657,6 +660,7 @@ pub fn serve(
             .timeout(std::time::Duration::from_secs(5))
             .pool_max_idle_per_host(8)
             .build()?,
+        rls_client: Arc::new(crate::traffic::rls::Client::new()),
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
     });

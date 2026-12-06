@@ -1,6 +1,6 @@
 # 实验性 Hyper HTTP 数据面
 
-当前开发源码只包含 Hyper 数据面及原生 Tokio 宿主，已移除 Pingora 引擎和依赖。普通构建和 `--no-default-features` 均使用 Hyper；HTTP/3 与 jemalloc 仍为可选特性。历史切换过程见[切换记录](hyper-default-rollout.md)。
+当前开发源码只包含 Hyper 数据面及原生 Tokio 宿主，已移除 Pingora 引擎和依赖。普通构建和 `--no-default-features` 均使用 Hyper；HTTP/3 与 jemalloc 仍为可选特性。历史切换过程见[切换记录](archive/validations/hyper-default-rollout.md)。
 
 旧引擎参数、Cargo 特性和 Helm values 的调整见[单引擎迁移](hyper-only.md)。
 
@@ -10,11 +10,11 @@ cargo build --locked --release
 ./target/release/rgnix serve -c nginx.conf --engine hyper
 ```
 
-Linux GNU 上可同时启用 `--features jemalloc`。jemalloc 静态链接为 Rust 全局分配器，不需要 `LD_PRELOAD`；本地 C 库仍使用各自的分配接口。其他目标继续使用系统分配器。它目前是显式启用选项，普通构建不变；内存代价和正式对照结果见[分配器验证记录](validation-allocator-2026-09-28.md)。
+Linux GNU 上可同时启用 `--features jemalloc`。jemalloc 静态链接为 Rust 全局分配器，不需要 `LD_PRELOAD`；本地 C 库仍使用各自的分配接口。其他目标继续使用系统分配器。它目前是显式启用选项，普通构建不变；内存代价和正式对照结果见[分配器验证记录](archive/validations/validation-allocator-2026-09-28.md)。
 
 实验构建还启用小消息读缓冲复用、预构造的 hop-by-hop 头名，以及禁止重试时的直接请求路径；旧 body 帧仍可安全持有，重试策略不变。此前两 worker / 1 KiB 对照相对仅启用 jemalloc 观测到吞吐 +3.87%、CPU/请求 −3.21%，双方 A/A 通过；16 KiB 和 NGINX 对照未通过完整校准，不能据此外推整体性能。
 
-完整内核的[后续优化与 NGINX 对照](validation-hyper-performance-2026-09-30.md)复用 HTTP/1 提示响应队列、保留已解析的普通代理 URI，并合并小文件读取。普通 1 KiB 代理分配/重分配调用从约 36.5 降到 30.6 次/请求，累计申请字节减少约 43%。最终 90 窗零错误，但没有场景同时通过优化前后或 NGINX 对照的完整校准；静态文件峰值内存也更高，不能宣布稳定吞吐收益或性能对等。
+完整内核的[后续优化与 NGINX 对照](archive/validations/validation-hyper-performance-2026-09-30.md)复用 HTTP/1 提示响应队列、保留已解析的普通代理 URI，并合并小文件读取。普通 1 KiB 代理分配/重分配调用从约 36.5 降到 30.6 次/请求，累计申请字节减少约 43%。最终 90 窗零错误，但没有场景同时通过优化前后或 NGINX 对照的完整校准；静态文件峰值内存也更高，不能宣布稳定吞吐收益或性能对等。
 
 Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作为兼容参数；旧 `--experimental-hyper` 已移除，应从部署脚本和环境中删除。`check` 和 `serve` 使用同一配置校验；`check` 不绑定监听器，也不验证上游可达性。
 
@@ -37,7 +37,7 @@ Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作
 
 ## 支持边界与差异
 
-可用于独立文件配置、Ingress 和 Gateway 模式。已接入 HTTPS/SNI 热更新、客户端 HTTP/2、h2c、HTTP/HTTPS 上游、gRPC 双向流及 trailers、WebSocket、PROXY protocol、RGL 请求/响应钩子与 body 检查、JWT/外部认证/mTLS、静态文件、gzip/Brotli、sticky cookie、本地租户配额与限流和发布策略。三种模式复用同一数据面；当前默认内核和启动方式见[切换记录](hyper-default-rollout.md)。
+可用于独立文件配置、Ingress 和 Gateway 模式。已接入 HTTPS/SNI 热更新、客户端 HTTP/2、h2c、HTTP/HTTPS 上游、gRPC 双向流及 trailers、WebSocket、PROXY protocol、RGL 请求/响应钩子与 body 检查、JWT/外部认证/mTLS、静态文件、gzip/Brotli、sticky cookie、本地租户配额与限流和发布策略。三种模式复用同一数据面；当前默认内核和启动方式见[切换记录](archive/validations/hyper-default-rollout.md)。
 
 ```sh
 rgnix ingress --engine hyper --ingress-class rgnix --publish-service namespace/service
@@ -61,8 +61,8 @@ CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中
 - Hyper 每个 worker 使用独立的单线程 Tokio reactor，连接及其显式 HTTP/1 上游池在该 worker 内推进。Linux 多 worker 使用 SO_REUSEPORT 分配新连接；其他平台共用接受 socket，但本轮只在 Linux 验证。HTTP/2 和 ALPN 自动协商继续共享客户端池以保留跨 worker 多路复用；各 stream 的超时仍独立。进程连接、请求、租户和后端预算，以及空闲上游总预算继续共享。历史对照包含 worker 和池归属调整，不能归因为单一 parser 优化。
 - 无策略普通 HTTP/1 代理使用 worker 归属的池，由当前请求和响应 body 共同驱动 Hyper Connection future；不为每个上游连接和流式归还额外调度任务。池内部短 mutex 只保护快照跨线程释放所需的 Send/Sync 所有权，普通数据 worker 不共享此池。取消、未完成 body、EOF 或异常连接不归还；复用前检查关闭/到期，后台按原有最小清理间隔淘汰闲置连接。HTTP/2、Auto、升级、隧道及完整策略路径继续使用 legacy client。全局闲置上限与最旧连接淘汰语义保持一致。
 - 请求并发准入使用非等待的进程级原子预算，不按 worker 平分额度。热指标以有界 producer 分片写入，scrape 同步汇总；指标名称、标签、全部耗时直方图和观察次数不变。时间仍使用精确时钟，未用粗时钟改变超时或亚毫秒时长。
-- 普通 H1 的连接目标 URI 仅在池未命中时构造；转发保持 origin-form 路径/查询串和配置 Host，绝对 URI 也只做必要的 origin-form 转换。TCP 目标和 TLS 校验名称仍由所选后端确定。无百分号路径直接借用，编码路径保留严格转义、UTF-8 和归一化检查。见[指令精简验证](validation-hyper-instructions2-2026-10-24.md)。
-- 单线程原生服务 reactor 当前每 32 次任务轮询检查外部 I/O 和定时器事件；早期尾延迟试验使用 16，后续[NGINX 对照调优](validation-hyper-nginx-tuning-2026-10-24.md)选为 32。这不能抢占单次 poll 内的同步阻塞或消除宿主暂停，默认心跳仍为 250 ms；本轮指令精简没有改动该间隔。
+- 普通 H1 的连接目标 URI 仅在池未命中时构造；转发保持 origin-form 路径/查询串和配置 Host，绝对 URI 也只做必要的 origin-form 转换。TCP 目标和 TLS 校验名称仍由所选后端确定。无百分号路径直接借用，编码路径保留严格转义、UTF-8 和归一化检查。见[指令精简验证](archive/validations/validation-hyper-instructions2-2026-10-24.md)。
+- 单线程原生服务 reactor 当前每 32 次任务轮询检查外部 I/O 和定时器事件；早期尾延迟试验使用 16，后续[NGINX 对照调优](archive/validations/validation-hyper-nginx-tuning-2026-10-24.md)选为 32。这不能抢占单次 poll 内的同步阻塞或消除宿主暂停，默认心跳仍为 250 ms；本轮指令精简没有改动该间隔。
 - 静态文件复用安全打开、条件请求和 Range 选择逻辑。Linux 明文 H1.1 且不启用压缩时使用已安全打开的文件描述符进行 sendfile；每次最多 64 KiB，256 KiB 后让出调度。TLS/H2/H3/压缩继续流式发送。文件截断会关闭不完整响应；指标和许可在传输完成或失败时结算。
 - Hyper 顺序处理 HTTP/1 流水线请求。
 
@@ -83,7 +83,7 @@ TCP 待建预算覆盖 PROXY 解析、TLS 握手和第一份完整请求首部�
 
 可信前置代理、NAT 或压测客户端共享 IP 时，应按预期并发提高两个 IP 限额。监听器上限保留地址间容量，未用额度不会自动借给其他地址；原有租户请求预算继续执行，这不是租户级进程/内存隔离。来源计数仅保留仍有连接的 IP，表大小受总连接预算约束。
 
-源码 Docker 构建与未来原生发行包启用 `http3,jemalloc`，仅使用 Hyper。发布门槛覆盖产品流程、原生发行二进制的 Hyper/HTTP3 回归，以及 Gateway 模式。新增门槛的远端运行仍需对应版本 CI 确认；当前实现与本地范围见[主内核加固记录](validation-hyper-primary-2026-10-01.md)。
+源码 Docker 构建与未来原生发行包启用 `http3,jemalloc`，仅使用 Hyper。发布门槛覆盖产品流程、原生发行二进制的 Hyper/HTTP3 回归，以及 Gateway 模式。新增门槛的远端运行仍需对应版本 CI 确认；当前实现与本地范围见[主内核加固记录](archive/validations/validation-hyper-primary-2026-10-01.md)。
 
 ## 代理缓存与缓冲
 
@@ -114,7 +114,7 @@ HTTP/3 宣告 Extended CONNECT，支持 [RFC 9220 WebSocket](https://www.rfc-edi
 
 QUIC TLS 1.3 会话恢复使用每个监听器、每个安全代次独立的 512 条内存会话缓存。路由/插件变化可保留票据；证书、CA、SNI 归属或客户端认证策略变化使旧票据失效。恢复握手仍检查证书有效期和撤销状态；mTLS 恢复保留原客户端身份，每个请求按当前主机策略重新验证。0-RTT 保持关闭，避免重复执行有副作用的请求。
 
-仍不宣告 WebTransport，也没有 HTTP/3 上游或主动迁移策略配置。TCP 多 SNI/mTLS 会话恢复仍受上面的安全限制。跨物理主机、原生 amd64、浏览器 HTTP/3 和长时间压力资格尚未完成；这些边界不能用协议冒烟测试替代。新增协议验证见[补充记录](validation-hyper-protocols-2026-10-01.md)。
+仍不宣告 WebTransport，也没有 HTTP/3 上游或主动迁移策略配置。TCP 多 SNI/mTLS 会话恢复仍受上面的安全限制。跨物理主机、原生 amd64、浏览器 HTTP/3 和长时间压力资格尚未完成；这些边界不能用协议冒烟测试替代。新增协议验证见[补充记录](archive/validations/validation-hyper-protocols-2026-10-01.md)。
 
 ## 验证与比较
 
@@ -127,30 +127,30 @@ python3 scripts/integration.py /path/to/rgnix
 
 使用 `scripts/benchmark_compare.py --plain-proxy --cases proxy-1k` 对两个 Hyper 产物进行 A/A 或 A/B；保持相同配置、CPU/并发、窗口长度和共同上游，通过校准后才解释差异。
 
-[本轮实际验证记录](validation-hyper-product-2026-09-28.md)与[独立原型的历史结果](validation-hyper-prototype-2026-09-28.md)分开记录。功能接入与验收见[内核补齐验证记录](validation-hyper-kernel-2026-09-28.md)。此前性能记录对应当时的 HTTP/1 子集，不能直接代表补齐功能后的版本；当前没有新的 NGINX 性能对等或生产容量结论。
+[本轮实际验证记录](archive/validations/validation-hyper-product-2026-09-28.md)与[独立原型的历史结果](archive/validations/validation-hyper-prototype-2026-09-28.md)分开记录。功能接入与验收见[内核补齐验证记录](archive/validations/validation-hyper-kernel-2026-09-28.md)。此前性能记录对应当时的 HTTP/1 子集，不能直接代表补齐功能后的版本；当前没有新的 NGINX 性能对等或生产容量结论。
 
-后续 [CPU 剖析与上下文搬移优化](validation-hyper-profile-2026-09-28.md)将请求状态放在固定堆位置，减少它在异步状态和完成队列中的按值复制。捕获的 libc 拷贝字节下降约 58.6%，代价是每请求增加一次分配；该操作计数不等同于吞吐提升。
+后续 [CPU 剖析与上下文搬移优化](archive/validations/validation-hyper-profile-2026-09-28.md)将请求状态放在固定堆位置，减少它在异步状态和完成队列中的按值复制。捕获的 libc 拷贝字节下降约 58.6%，代价是每请求增加一次分配；该操作计数不等同于吞吐提升。
 
-后续 [请求状态、客户端与计时器优化](validation-hyper-prepared-2026-09-28.md)进一步缩小共享请求上下文，并将固定配置处理移到发布阶段。实验性客户端使用隔离的 `vendor/hyper-util` 路径依赖；reqwest/kube 仍使用注册表版本。读取成功只清除计时状态，实际上传进展才延长上游读取期限，空 flush 不会延长期限。镜像和 trace 状态仅在使用时分配；开启这些功能时各增加一次小对象分配。
+后续 [请求状态、客户端与计时器优化](archive/validations/validation-hyper-prepared-2026-09-28.md)进一步缩小共享请求上下文，并将固定配置处理移到发布阶段。实验性客户端使用隔离的 `vendor/hyper-util` 路径依赖；reqwest/kube 仍使用注册表版本。读取成功只清除计时状态，实际上传进展才延长上游读取期限，空 flush 不会延长期限。镜像和 trace 状态仅在使用时分配；开启这些功能时各增加一次小对象分配。
 
-后续 [连接复用路径优化](validation-hyper-pool-2026-09-28.md)共享不可变客户端状态，先取空闲连接，仅在未命中时创建连接竞争状态。持久连接 fixture 中捕获的复制字节再减少约 15.5%，每请求少约一次分配；上游每次关闭连接时则多约一次分配。原有连接过期、取消和禁用重试规则保留，吞吐资格单独记录。
+后续 [连接复用路径优化](archive/validations/validation-hyper-pool-2026-09-28.md)共享不可变客户端状态，先取空闲连接，仅在未命中时创建连接竞争状态。持久连接 fixture 中捕获的复制字节再减少约 15.5%，每请求少约一次分配；上游每次关闭连接时则多约一次分配。原有连接过期、取消和禁用重试规则保留，吞吐资格单独记录。
 
-后续 [NGINX 实现对照优化](validation-nginx-aligned-2026-09-28.md)在发布时准备原始请求头的保留列表。固定配置只保留限流/hash、日志和指标实际需要的头；包含变量的配置保留完整原始视图。转发请求头、重复值和变量读取修改前值的语义保持不变。
+后续 [NGINX 实现对照优化](archive/validations/validation-nginx-aligned-2026-09-28.md)在发布时准备原始请求头的保留列表。固定配置只保留限流/hash、日志和指标实际需要的头；包含变量的配置保留完整原始视图。转发请求头、重复值和变量读取修改前值的语义保持不变。
 
 实验依赖现在同时隔离 `vendor/hyper` 与 `vendor/hyper-util`，不修改 reqwest/kube 的注册表副本。上游 Content-Length 为 1～8192 字节、且 body 已全部在现有读缓冲区时，复用原 decoder 完成 framing 后直接交付 `Bytes`，省去 body 通道。不会为了命中而等待或额外读取；未完整响应、chunked、未知长度、trailer 和升级继续原路径。请求 dispatch 和响应回调通道仍存在。
 
 独立测量中，1 KiB 代理分配从约 42.3 降至 30.5 次/请求；这不是吞吐提升百分比。当时固定 worker/独立池试验未通过校准，已撤下，试验补丁和全部窗口保存在验证记录中。当前 worker 归属方案见下方的新验证记录。
 
-后续[精简执行路径验证](validation-hyper-plain-2026-09-30.md)在发布时准备适用的 HTTP/1.1 固定响应和不带 URI 的普通代理计划，减少完整上下文和逐请求字符串构造。访问日志、trace、认证、限流、租户、RGL、Gateway、灰度、压缩和动态变量仍走完整路径；已配置的功能不会被跳过。保留方案的 1 KiB 代理分配降至约 17.6 次/请求，但吞吐对照未通过完整校准。前台借用上游连接驱动也做了独立试验，修复了负载下的唤醒遗漏后仍没有保留收益依据，已撤下并归档；该阶段没有消除请求通道，也没有切换 worker 模型。
+后续[精简执行路径验证](archive/validations/validation-hyper-plain-2026-09-30.md)在发布时准备适用的 HTTP/1.1 固定响应和不带 URI 的普通代理计划，减少完整上下文和逐请求字符串构造。访问日志、trace、认证、限流、租户、RGL、Gateway、灰度、压缩和动态变量仍走完整路径；已配置的功能不会被跳过。保留方案的 1 KiB 代理分配降至约 17.6 次/请求，但吞吐对照未通过完整校准。前台借用上游连接驱动也做了独立试验，修复了负载下的唤醒遗漏后仍没有保留收益依据，已撤下并归档；该阶段没有消除请求通道，也没有切换 worker 模型。
 
-后续[深度剖析与连接期限修复](validation-hyper-deep-2026-10-01.md)缩小上传状态，禁止重放时使用不携带待恢复请求的响应回调，自动 Date 仅在编码时检查。同时修复 HTTP/1 空闲探测错误运行响应读取期限的问题；活动请求的超时和取消规则保留。捕获的复制字节、分配和正式吞吐分别记录，不能将复制下降比例当成吞吐收益。该阶段验证时默认数据面仍为 Pingora；当前开发版本已切为 Hyper。
+后续[深度剖析与连接期限修复](archive/validations/validation-hyper-deep-2026-10-01.md)缩小上传状态，禁止重放时使用不携带待恢复请求的响应回调，自动 Date 仅在编码时检查。同时修复 HTTP/1 空闲探测错误运行响应读取期限的问题；活动请求的超时和取消规则保留。捕获的复制字节、分配和正式吞吐分别记录，不能将复制下降比例当成吞吐收益。该阶段验证时默认数据面仍为 Pingora；当前开发版本已切为 Hyper。
 
-后续[worker 归属与 NGINX 对照](validation-hyper-workers-2026-10-01.md)保留独立 reactor 和显式 HTTP/1 独立池，HTTP/2 / Auto 继续共享复用客户端。最终 327 项运行检查通过，独立计数中的 futex 调用和上下文切换明显减少。双 worker 的 1 KiB 代理观测吞吐提高约 33% / 23%，但旧版、候选和 NGINX 的校准均失败，候选也有尾延迟尖峰；该数字不是已确认的稳定提升或生产容量。该轮的 mTLS CA 轮换偶发 reset 在旧版也复现；后续已定位为验收客户端的 OpenSSL 线程错误残留，见本轮补齐验证记录。
+后续[worker 归属与 NGINX 对照](archive/validations/validation-hyper-workers-2026-10-01.md)保留独立 reactor 和显式 HTTP/1 独立池，HTTP/2 / Auto 继续共享复用客户端。最终 327 项运行检查通过，独立计数中的 futex 调用和上下文切换明显减少。双 worker 的 1 KiB 代理观测吞吐提高约 33% / 23%，但旧版、候选和 NGINX 的校准均失败，候选也有尾延迟尖峰；该数字不是已确认的稳定提升或生产容量。该轮的 mTLS CA 轮换偶发 reset 在旧版也复现；后续已定位为验收客户端的 OpenSSL 线程错误残留，见本轮补齐验证记录。
 
-后续[空闲接收探测与请求 future 试验](validation-hyper-dispatch-2026-10-01.md)保留一字节空闲探测，减少响应仍持有缓冲区时的提前分配；活动读取及异常数据拒绝规则保留。1 KiB 代理独立计数中累计申请字节减少约 44%，复制开销基本不变。去装箱请求 API 增加了复制且没有一致吞吐收益，已撤下。保留方案的 271 项产品运行检查通过；最终 36 窗、65,322,867 请求零错误，但所有组未通过完整校准，观测吞吐变化 -1.36% / +3.92% 不能作为稳定提升。独立 owned 原型的截断响应处理已修复，未接入产品。
+后续[空闲接收探测与请求 future 试验](archive/validations/validation-hyper-dispatch-2026-10-01.md)保留一字节空闲探测，减少响应仍持有缓冲区时的提前分配；活动读取及异常数据拒绝规则保留。1 KiB 代理独立计数中累计申请字节减少约 44%，复制开销基本不变。去装箱请求 API 增加了复制且没有一致吞吐收益，已撤下。保留方案的 271 项产品运行检查通过；最终 36 窗、65,322,867 请求零错误，但所有组未通过完整校准，观测吞吐变化 -1.36% / +3.92% 不能作为稳定提升。独立 owned 原型的截断响应处理已修复，未接入产品。
 
-后续[固定后端计划与指标句柄缓存](validation-hyper-forward-2026-10-01.md)将固定后端直接放入普通代理计划，并缓存后端指标句柄。500 次完整响应校验中的已生成指标查找调用由每请求 4 次降至 0 次；分配和复制基本持平，273 项运行检查通过。单 worker 产品对照完成 36 窗、34,367,831 请求零错误，但所有组校准失败，吞吐中位数变化 -1.97% / -0.13%，尚未确认收益。双 worker 连接绑定原型另外完成 36 窗，其校准也全部失败，未接入产品。这两种运行条件不同，不能跨矩阵比较绝对吞吐；PGO 和 worker 内指标聚合尚未实施。
+后续[固定后端计划与指标句柄缓存](archive/validations/validation-hyper-forward-2026-10-01.md)将固定后端直接放入普通代理计划，并缓存后端指标句柄。500 次完整响应校验中的已生成指标查找调用由每请求 4 次降至 0 次；分配和复制基本持平，273 项运行检查通过。单 worker 产品对照完成 36 窗、34,367,831 请求零错误，但所有组校准失败，吞吐中位数变化 -1.97% / -0.13%，尚未确认收益。双 worker 连接绑定原型另外完成 36 窗，其校准也全部失败，未接入产品。这两种运行条件不同，不能跨矩阵比较绝对吞吐；PGO 和 worker 内指标聚合尚未实施。
 
-后续[请求准备成本与 NGINX 再对照](validation-hyper-closegap-2026-10-01.md)共享监听器对象、借用已小写域名并避免为已知逐跳字段分配名字。分配由每请求约 16.05 次降到 14.05 次，捕获的复制字节减少约 7.4%；372 项运行检查通过。正式 36 窗和针对尾延迟的 18 窗均零错误，但产品同版本校准未通过，同步 CPU 诊断也未确认收益，仍未建立接近 NGINX 的稳定性能结论。PGO [构建流程](pgo.md)已跑通，本次训练未取得明确收益，没有用于保留候选或默认构建；访问日志、预算及其他已配置功能没有被跳过。
+后续[请求准备成本与 NGINX 再对照](archive/validations/validation-hyper-closegap-2026-10-01.md)共享监听器对象、借用已小写域名并避免为已知逐跳字段分配名字。分配由每请求约 16.05 次降到 14.05 次，捕获的复制字节减少约 7.4%；372 项运行检查通过。正式 36 窗和针对尾延迟的 18 窗均零错误，但产品同版本校准未通过，同步 CPU 诊断也未确认收益，仍未建立接近 NGINX 的稳定性能结论。PGO [构建流程](pgo.md)已跑通，本次训练未取得明确收益，没有用于保留候选或默认构建；访问日志、预算及其他已配置功能没有被跳过。
 
-本轮进一步补齐协议和传输边界，见[2026-10-01 验证记录](validation-hyper-gaps-2026-10-01.md)。上游 Gateway conformance、跨物理主机、长时间 soak 和稳定性能仍需各自证据；该阶段验证时默认数据面仍为 Pingora；当前开发版本已切为 Hyper。
+本轮进一步补齐协议和传输边界，见[2026-10-01 验证记录](archive/validations/validation-hyper-gaps-2026-10-01.md)。上游 Gateway conformance、跨物理主机、长时间 soak 和稳定性能仍需各自证据；该阶段验证时默认数据面仍为 Pingora；当前开发版本已切为 Hyper。

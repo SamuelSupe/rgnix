@@ -158,7 +158,7 @@ See [the standalone DaemonSet example](../examples/xdp-daemonset.yaml). Seccomp 
 
 ## Replay and verification
 
-See the [executed ABI 2 validation and performance record](validation-xdp-enhancements-2026-09-26.md).
+See the [executed ABI 2 validation and performance record](archive/validations/validation-xdp-enhancements-2026-09-26.md).
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000
@@ -175,6 +175,6 @@ Replay accepts classic Ethernet PCAP (micro/nanosecond, either byte order), at m
 
 Integration uses only its own veth/network namespace. The benchmark compares no XDP, pass-only and filtering, with and without a UDP flood, while measuring real rgnix HTTP throughput/p99, process CPU/RSS, system softirq time, offered PPS and XDP counters. Virtual-interface results are a repeatable local baseline, not physical-NIC capacity or a promised speedup. Physical NIC, amd64 kernel, production CNI and multi-node rollout remain separate qualification targets.
 
-Use CPU lists available on the test VM, and install `wrk` before selecting the native client. The kernel comparison alternates binaries and validates verdict, rule packet count and byte count in every run; its ns values describe a repeated warm frame with fresh maps per run, not wire latency. See the [performance comparison using release builds](validation-performance-2026-09-26.md) for the measured optimization and its limits.
+Use CPU lists available on the test VM, and install `wrk` before selecting the native client. The kernel comparison alternates binaries and validates verdict, rule packet count and byte count in every run; its ns values describe a repeated warm frame with fresh maps per run, not wire latency. See the [performance comparison using release builds](archive/validations/validation-performance-2026-09-26.md) for the measured optimization and its limits.
 
 References: [Linux BPF maps](https://docs.kernel.org/bpf/map_hash.html), [Aya 0.14](https://docs.rs/aya/0.14.0/aya/), [libxdp dispatcher contract](https://github.com/xdp-project/xdp-tools/blob/main/lib/libxdp/README.org).

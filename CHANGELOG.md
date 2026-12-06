@@ -2,8 +2,19 @@
 
 ## 0.6.0 — 2026-12-06 · Preview
 
+Focused Kubernetes Gateway & Hyper-only release addressing core migration, policy-attachment, distributed rate-limiting, and plugin developer-experience gaps. See [v0.6.0 release notes](docs/releases/v0.6.0.md).
+
+- Add bounded linear-time RE2 regular expression routing (`location ^~`, `location ~`, `location ~*`, and Gateway API `RegularExpression` path/header/query/gRPC matchers) plus `server`/`location` `rewrite` (`last`/`break`/`redirect`/`permanent`, max 4 internal hops). Update `rgnix migrate nginx` and `rgnix migrate ingress` (safe common `ingress-nginx` annotations + `--emit-policy-crd`).
+- Add typed Gateway API Policy Attachment CRD `RoutePolicy` (`rgnix.io/v1alpha1`, `charts/rgnix/crds/rgnix.io_routepolicies.yaml`) with older-wins conflict resolution, fail-closed validation, `status.ancestors`, and `POST /v1/validate-gateway` preflight support.
+- Add native `HTTPRoute` `rule.retry` (`codes`, `attempts`, `backoff`) and bring Hyper proxy disk caching and request buffering/retries to Ingress and Gateway modes (`--cache-dir`, `--upload-temp-dir`, Helm `storage.*`, `RoutePolicy`, and `rgnix.io/proxy-*` annotations).
+- Add a standard **Envoy RateLimitService (`envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit`)** gRPC HTTP/2 client (`rgnix_external_rate_limit`, `RoutePolicy.spec.rateLimit.external`, `rgnix.io/external-rate-limit`) with `open`/`closed`/`local` failure fallback, OTLP tracing, and offline simulation fixtures.
+- Extend `rgnix_v1` with `str.regex_match`, `str.regex_replace`, `str.ends_with`, `str.trim`, `str.int_to_str`, and `str.read`; add `rgnix test`, `rgnix fmt`, `rgnix lsp`, a VS Code extension (`editors/vscode-rgl/`), and an official `#![no_std]` Rust Wasm SDK (`sdk/rust/rgnix-sdk/`).
+- Upgrade Helm chart to `0.6.0` with first-class `hyper.*` and `storage.*` values (retaining `experimentalHyper` as a deprecated alias), rewrite bilingual READMEs around the core Gateway positioning, and archive historical validation reports under `docs/archive/validations/`.
+
+### Included from Hyper-only mainline work
+
 - Use Hyper and OpenSSL for the native TCP data plane. Linux release packages and the container image enable HTTP/3 and jemalloc.
-- Apply route and namespace rate limits per process. Remove Redis coordination and reject legacy coordinator configuration to make the quota change explicit.
+- Apply default route and namespace rate limits per process. Remove Redis coordination and reject its legacy configuration.
 - Isolate Ingress rollout writes from endpoint and route reconciliation. Background rollout updates compare the watch stage with the published stage and use the same stage for sample lookup.
 - Retry a rejected Ingress or Gateway publication without restarting. The replica withdraws readiness and rejects new requests until it can apply a valid snapshot. Invalid Ingress rollout policies are reported on the affected route.
 - Retain published Gateway addresses on temporary Service read failures. Bound concurrent status updates, stop queued updates after Lease loss, and skip unchanged checkpoint notifications while keeping periodic retries.
@@ -20,39 +31,39 @@
 - Reuse parsed proxy-cache response headers, send eligible Linux HTTP/1 cache hits through the existing sendfile path, and batch disk response buffering into up to 64 KiB writes while retaining file-reader and timeout guards.
 - Release the cache directory lock when its owning zone is dropped, including when a concurrent subprocess briefly inherits the lock descriptor.
 
-- Add Hyper proxy response disk caching with Vary isolation, atomic complete-response publication, shared fill budgets, cache locks, expiry and explicit stale fallback. Add bounded response memory/disk buffering with NGINX-style directives and X-Accel-Buffering overrides; see the [supported subset](docs/proxy-cache.md). Kubernetes-generated routes keep streaming responses by default and use memory only when the origin requests buffering.
+- Add Hyper proxy response disk caching with Vary isolation, atomic complete-response publication, shared fill budgets, cache locks, expiry and explicit stale fallback. Add bounded response memory/disk buffering with NGINX-style directives and X-Accel-Buffering overrides; see the [supported subset](docs/proxy-cache.md). Kubernetes routes keep streaming by default. Explicit controller buffering uses memory unless a cache volume is configured for response spools.
 
 - Preserve generated 504 responses with a bounded error-delivery budget after Gateway operation deadlines expire; keep writable HTTP/2 sibling streams independent.
 - Apply original Gateway deadlines to HTTP/3 informational headers, and propagate CONNECT/WebSocket cancellation to blocked QUIC bridge writes so expired buffered data cannot resume.
-  See the [deadline-boundary validation](docs/validation-deadline-boundaries-2026-10-25.md) for socket regressions and frozen-binary failure controls.
+  See the [deadline-boundary validation](docs/archive/validations/validation-deadline-boundaries-2026-10-25.md) for socket regressions and frozen-binary failure controls.
 
 - Retain Gateway absolute deadlines through the final TCP/TLS flush; abort stalled connections, discard queued socket output and release pending request/backend permits on expiry.
 - Enforce the earlier Gateway request/backend deadline across ordinary HTTP/3 response delivery, including blocked QUIC writes; reset failed streams and preserve sibling streams.
-  See the [response-delivery validation](docs/validation-delivery-deadlines-2026-10-25.md) for regression coverage and cancellation scope.
+  See the [response-delivery validation](docs/archive/validations/validation-delivery-deadlines-2026-10-25.md) for regression coverage and cancellation scope.
 
 - Enforce Gateway absolute deadlines while HTTP/2 responses wait for downstream flow-control capacity, resetting only the expired stream and recording its timeout.
 - Bound authenticated simulation uploads by a 5-second total body deadline so slow uploads release the shared simulation slots; retain the 1 MiB limit and two-request concurrency cap.
-  See the [executed follow-up validation](docs/validation-review-followups-2026-10-25.md) for regressions and scope.
+  See the [executed follow-up validation](docs/archive/validations/validation-review-followups-2026-10-25.md) for regressions and scope.
 
 - Reject conflicting absolute-form or HTTP/2/3 authority and Host values before routing, preventing Gateway forwarding from selecting a different upstream virtual host.
 - Preserve Gateway absolute request/backend deadlines after Hyper WebSocket upgrades; active traffic cannot renew them, and expiry releases tunnel resources.
 - Replace per-request rollout window scans and p95 sorting with incremental counts while preserving nearest-rank thresholds, expiry, capacity eviction and stage resets.
-  See the [executed review-fix validation](docs/validation-review-fixes-2026-10-25.md) for regression coverage and scope.
+  See the [executed review-fix validation](docs/archive/validations/validation-review-fixes-2026-10-25.md) for regression coverage and scope.
 
-- Assign distinct native metric producer slots across listeners, reclaim runtime-thread slots, use snapshot route positions without a request-time hash lookup and share final-header timestamps. Cache repeated HTTP/1 header names within a bounded connection cache; see the [follow-up record](docs/validation-hyper-instructions5-2026-10-24.md).
+- Assign distinct native metric producer slots across listeners, reclaim runtime-thread slots, use snapshot route positions without a request-time hash lookup and share final-header timestamps. Cache repeated HTTP/1 header names within a bounded connection cache; see the [follow-up record](docs/archive/validations/validation-hyper-instructions5-2026-10-24.md).
 
-- Construct ordinary Hyper upstream connection URIs only on pool misses and bypass percent decoding for literal paths. Matched user instructions fall a further 2.34% / 2.32% for 1 KiB / 16 KiB against the preceding optimized candidate; see the [instruction reduction record](docs/validation-hyper-instructions2-2026-10-24.md). Throughput and P99 were not requalified.
-- Drive eligible ordinary HTTP/1 upstream exchanges inline with Hyper's existing codec and bounded worker pools; reduce common Host/header setup and empty-body allocations. Matched single-worker instructions fall 9.13% for 1 KiB and 10.68% for 16 KiB against main `3a44af7`; capacity and P99 remain subject to the [complete execution-path validation](docs/validation-hyper-execution-2026-10-24.md).
+- Construct ordinary Hyper upstream connection URIs only on pool misses and bypass percent decoding for literal paths. Matched user instructions fall a further 2.34% / 2.32% for 1 KiB / 16 KiB against the preceding optimized candidate; see the [instruction reduction record](docs/archive/validations/validation-hyper-instructions2-2026-10-24.md). Throughput and P99 were not requalified.
+- Drive eligible ordinary HTTP/1 upstream exchanges inline with Hyper's existing codec and bounded worker pools; reduce common Host/header setup and empty-body allocations. Matched single-worker instructions fall 9.13% for 1 KiB and 10.68% for 16 KiB against main `3a44af7`; capacity and P99 remain subject to the [complete execution-path validation](docs/archive/validations/validation-hyper-execution-2026-10-24.md).
 - Replace the nonwaiting process request semaphore with an exact atomic budget, and shard hot cumulative request metrics while preserving public labels, histogram observations and synchronous scrape aggregation.
-- Batch Hyper pool-key hashing and defer unused HTTP/3 metadata on ordinary HTTP requests. Matched user-space instructions fall 3.855%; throughput and P99 improvements remain unqualified. See the [execution-chain study](docs/validation-hyper-chain-2026-10-24.md).
+- Batch Hyper pool-key hashing and defer unused HTTP/3 metadata on ordinary HTTP requests. Matched user-space instructions fall 3.855%; throughput and P99 improvements remain unqualified. See the [execution-chain study](docs/archive/validations/validation-hyper-chain-2026-10-24.md).
 - Reuse HTTP/1 request-header timers on keepalive connections while resetting a fresh absolute deadline for every new request head.
-- Prioritize I/O and timer event checks on single-thread native reactors. The [focused tail-latency study](docs/validation-hyper-tail-2026-10-24.md) records the observed P99 reduction and unresolved throughput tradeoff.
+- Prioritize I/O and timer event checks on single-thread native reactors. The [focused tail-latency study](docs/archive/validations/validation-hyper-tail-2026-10-24.md) records the observed P99 reduction and unresolved throughput tradeoff.
 - Add a single-worker Cachegrind instruction harness with matched startup controls, per-function deltas and repeated A/A calibration.
 - Reuse the selected immutable prepared-route index through plain HTTP/1 forwarding and completion, removing three repeated map lookups without extra request-time Arc clones.
 - Add opt-in `--hyper-wakeup-probe` reactor/reference-thread wakeup histograms; the default heartbeat period remains 250 ms.
 - Remove the Redis coordinator, shared rate-limit CLI/Helm configuration, coordinator metrics and dependency. Route and namespace rates now use per-process token buckets; replicas have independent quotas. See [migration requirements](docs/shared-rate-limits.md).
 - Cache fixed single-endpoint selection state while preserving health checks, passive cooldowns and backend concurrency admission.
-- Record [matched-build performance comparisons](docs/validation-hyper-fixed-costs-2026-10-23.md). CPU and throughput calibration failed; no stable end-to-end gain is claimed.
+- Record [matched-build performance comparisons](docs/archive/validations/validation-hyper-fixed-costs-2026-10-23.md). CPU and throughput calibration failed; no stable end-to-end gain is claimed.
 
 ## 0.5.0 — 2026-09-28 · Preview
 
@@ -79,9 +90,9 @@ Optional RGL XDP packet policies, Gateway publication controls and resilient lif
 - Add staged admission registration so Gateway installation can start its TLS validator before registering the fail-closed webhook.
 - Add opt-in Ingress/Gateway replica publication reports, fixed-label metrics/alerts, authenticated `/v1/fleet` and `rgnix wait` expected-digest/minimum-replica gates.
 - Add opt-in revision-aware hard spreading across multiple nodes; scope business/admission Services and PDBs to HTTP controller Pods so same-release XDP agents cannot pollute discovery or availability counts.
-- Extend release acceptance with three-node kind configuration, configurable route scale, mixed HTTP/TLS/RGL/body/OTLP load, publication during in-flight requests and Pod replacement. See the [production gate](docs/production-readiness.md) and [executed scope](docs/validation-product-2026-09-26.md); full Gateway conformance is not claimed.
+- Extend release acceptance with three-node kind configuration, configurable route scale, mixed HTTP/TLS/RGL/body/OTLP load, publication during in-flight requests and Pod replacement. See the [production gate](docs/production-readiness.md) and [executed scope](docs/archive/validations/validation-product-2026-09-26.md); full Gateway conformance is not claimed.
 
-- Pool Wasmtime resources within the runtime plugin budget while keeping fresh request instances; short-circuit XDP scope scans and avoid clock reads for non-expiring address sets. Add native wrk, paired binary and verified kernel benchmarks with an [executed performance record](docs/validation-performance-2026-09-26.md).
+- Pool Wasmtime resources within the runtime plugin budget while keeping fresh request instances; short-circuit XDP scope scans and avoid clock reads for non-expiring address sets. Add native wrk, paired binary and verified kernel benchmarks with an [executed performance record](docs/archive/validations/validation-performance-2026-09-26.md).
 - Fix standalone boolean XDP predicates rejected by Clang; make the product health-metrics regression wait for the named pool's probe convergence.
 - Add XDP ABI 2: scoped observation/enforcement, named per-source/subnet/port token buckets and byte budgets, independent global ceilings, bounded LRU state, expiring LPM address sets and stable rule counters.
 - Add sampled OTLP packet events using the existing bounded exporter; automatic content-based configuration/object watch, desired/applied status, readiness convergence, integrity checks and durable 20-revision rollback.
@@ -118,7 +129,7 @@ Gateway API, shared request-rate quotas, durable recovery and business-metric ro
 
 ## 0.2.0 — 2026-09-25 · Preview
 
-Request-body routing, observability, traffic policies, multi-tenant governance and staged releases. The release includes a Linux arm64 binary archive, a Helm chart and SHA-256 checksums. See the [release validation](docs/validation-release-0.2.0.md) for exact artifact identity and test coverage. No public registry image is included.
+Request-body routing, observability, traffic policies, multi-tenant governance and staged releases. The release includes a Linux arm64 binary archive, a Helm chart and SHA-256 checksums. See the [release validation](docs/archive/validations/validation-release-0.2.0.md) for exact artifact identity and test coverage. No public registry image is included.
 
 ### Tenant and release governance
 
@@ -177,10 +188,10 @@ First public preview of rgnix, a programmable Rust HTTP server and Kubernetes In
 - Date-based If-Range requires exact Last-Modified equality.
 - `$host` falls back to the selected server's primary name when the request has no authority.
 
-Earlier corrections and their evidence are linked from the [latest validation record](docs/validation-semantics.md).
+Earlier corrections and their evidence are linked from the [latest validation record](docs/archive/validations/validation-semantics.md).
 
 ### Validation and artifacts
 
-The Linux arm64 binary is the verified qa14 artifact: 5 Rust tests, 59 HTTP checks, 46 NGINX 1.28.0 comparisons, 39 mock API recovery scenarios, and 41 real Kubernetes lifecycle checks passed. A two-replica rolling upgrade completed 300 successful requests. Artifact identity is recorded in [semantics-artifact.json](docs/validation/semantics-artifact.json).
+The Linux arm64 binary is the verified qa14 artifact: 5 Rust tests, 59 HTTP checks, 46 NGINX 1.28.0 comparisons, 39 mock API recovery scenarios, and 41 real Kubernetes lifecycle checks passed. A two-replica rolling upgrade completed 300 successful requests. Artifact identity is recorded in [semantics-artifact.json](docs/archive/validations/raw/semantics-artifact.json).
 
 Release downloads include a Linux arm64 archive, its runtime requirements, examples, and SHA-256 checksums. No amd64 runtime acceptance, multi-node/cloud load-balancer validation, or long-duration production load test is claimed. No public container image is published with this preview.

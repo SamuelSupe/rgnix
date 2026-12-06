@@ -49,12 +49,14 @@ impl Action {
             || !s.identity.access.is_empty()
             || s.traffic.rate.is_some()
             || s.traffic.concurrency.is_some()
+            || s.traffic.external_rate.is_some()
             || s.security.jwt.is_some()
             || s.security.external.is_some()
             || s.security.mtls.mode != crate::security::mtls::Mode::Off
             || s.https_redirect_port.is_some()
             || s.compression.gzip > 0
             || s.compression.brotli > 0
+            || !s.rewrites.is_empty()
             || s.request_headers.iter().any(|(_, v)| v.contains('$'))
             || s.response_headers.iter().any(|h| h.value.contains('$'))
         {
@@ -147,6 +149,9 @@ pub(super) fn select(
             .ok()?;
     let path = crate::proxy::normalized_path_view(request.uri().path()).ok()?;
     let (h, r) = snapshot.route_position(listener.address, &host, &path)?;
+    if !snapshot.hosts[h].rewrites.is_empty() {
+        return None;
+    }
     let prepared_route = prepared.route_positions[h][r];
     let route = prepared.routes[prepared_route].route.clone();
     if matches!(route.action, RouteAction::Proxy { .. })
@@ -159,6 +164,7 @@ pub(super) fn select(
     if prepared.slash_redirects
         && !path.ends_with('/')
         && !matches!(route.matcher, PathMatch::Exact(_))
+        && !route.matcher.is_regex()
     {
         let slash = format!("{path}/");
         if snapshot

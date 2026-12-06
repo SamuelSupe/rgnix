@@ -5,6 +5,7 @@ mod codegen;
 pub(crate) mod json;
 mod queue;
 pub(crate) mod syntax;
+pub mod tools;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -280,7 +281,9 @@ impl Compiler {
                 ));
             }
         }
-        let requires_memory = module.imports().any(|import| import.name() == "literal");
+        let requires_memory = module
+            .imports()
+            .any(|import| matches!(import.name(), "literal" | "str.read"));
         let linker = make_linker(&self.engine)?;
         let script = Arc::new(CompiledScript {
             digest: format!("{:x}", Sha256::digest(&binary)),
@@ -346,6 +349,13 @@ fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
                 name,
                 move |mut caller: Caller<'_, Host>, a: i64, b: i64| {
                     host_call(&mut caller, name, &[a, b])
+                },
+            )?,
+            3 => linker.func_wrap(
+                "rgnix_v1",
+                name,
+                move |mut caller: Caller<'_, Host>, a: i64, b: i64, c: i64| {
+                    host_call(&mut caller, name, &[a, b, c])
                 },
             )?,
             count => bail!("unsupported host ABI arity: {name}/{count}"),
@@ -562,9 +572,39 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
         .to_owned();
         return caller.data_mut().put(text);
     }
-    if matches!(name, "str.hash" | "str.contains" | "req.arg" | "req.cookie") {
+    if name == "str.read" {
+        let text = caller.data().string(args[0])?.to_owned();
+        let ptr = usize::try_from(args[1])?;
+        let cap = usize::try_from(args[2])?;
+        ensure!(cap <= 65536, "str.read capacity exceeds 64 KiB");
+        let n = text.len().min(cap);
+        let end = ptr.checked_add(n).context("invalid str.read destination")?;
+        let memory = caller
+            .get_export("memory")
+            .and_then(|e| e.into_memory())
+            .context("missing memory")?;
+        let slice = memory
+            .data_mut(&mut *caller)
+            .get_mut(ptr..end)
+            .context("str.read out of bounds")?;
+        slice.copy_from_slice(&text.as_bytes()[..n]);
+        return Ok(n as i64);
+    }
+    if matches!(
+        name,
+        "str.hash"
+            | "str.contains"
+            | "str.regex_match"
+            | "str.regex_replace"
+            | "req.arg"
+            | "req.cookie"
+    ) {
         let bytes = match name {
             "str.hash" | "str.contains" => caller.data().string(args[0])?.len(),
+            "str.regex_match" | "str.regex_replace" => {
+                caller.data().string(args[0])?.len()
+                    + caller.data().string(args[1])?.len().saturating_mul(4)
+            }
             "req.arg" => caller
                 .data()
                 .outcome
@@ -685,17 +725,15 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 url::form_urlencoded::parse(query.as_bytes())
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.into_owned())
+            } else if let Some(edited) = host.outcome.edits.headers.get("cookie") {
+                edited.as_deref().and_then(|v| {
+                    v.split(';')
+                        .filter_map(|part| part.trim().split_once('='))
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| v.to_owned())
+                })
             } else {
-                if let Some(edited) = host.outcome.edits.headers.get("cookie") {
-                    edited.as_deref().and_then(|v| {
-                        v.split(';')
-                            .filter_map(|part| part.trim().split_once('='))
-                            .find(|(k, _)| *k == key)
-                            .map(|(_, v)| v.to_owned())
-                    })
-                } else {
-                    host.request.headers.cookie(key).map(str::to_owned)
-                }
+                host.request.headers.cookie(key).map(str::to_owned)
             };
             value.map_or(Ok(0), |v| host.put(v))
         }
@@ -843,6 +881,29 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
         "str.starts_with" => Ok(i64::from(
             host.string(args[0])?.starts_with(host.string(args[1])?),
         )),
+        "str.ends_with" => Ok(i64::from(
+            host.string(args[0])?.ends_with(host.string(args[1])?),
+        )),
+        "str.trim" => {
+            let trimmed = host.string(args[0])?.trim().to_owned();
+            host.put(trimmed)
+        }
+        "str.int_to_str" => host.put(args[0].to_string()),
+        "str.regex_match" => {
+            let text = host.string(args[0])?;
+            let pattern = host.string(args[1])?;
+            let re = crate::regex_util::cached(pattern, false)?;
+            Ok(i64::from(re.is_match(text)))
+        }
+        "str.regex_replace" => {
+            let replaced = {
+                let text = host.string(args[0])?;
+                let pattern = host.string(args[1])?;
+                let replacement = host.string(args[2])?;
+                crate::regex_util::cached(pattern, false)?.replace_all(text, replacement, 65536)?
+            };
+            host.put(replaced)
+        }
         "str.contains" => Ok(i64::from(
             host.string(args[0])?.contains(host.string(args[1])?),
         )),

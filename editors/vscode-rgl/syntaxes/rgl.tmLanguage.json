@@ -1,0 +1,88 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "RGL",
+  "scopeName": "source.rgl",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-dash.rgl",
+          "match": "--.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.rgl",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.rgl", "match": "\\\\[nrt\\\\\"']" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.rgl",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "name": "constant.character.escape.rgl", "match": "\\\\[nrt\\\\\"']" }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.rgl",
+          "match": "\\b(function|if|then|elseif|else|while|do|end|return|local|and|or|not)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.rgl",
+          "match": "\\b(req|resp|route|str|pkt|xdp)\\.[a-z_][a-z0-9_]*\\b"
+        },
+        {
+          "name": "entity.name.function.entry.rgl",
+          "match": "\\b(on_request|on_response|on_xdp)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.rgl",
+          "match": "\\b(true|false|nil)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.integer.rgl",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.rgl",
+          "match": "==|~=|<=|>=|\\.\\.|[+\\-*/%<>]"
+        }
+      ]
+    }
+  }
+}

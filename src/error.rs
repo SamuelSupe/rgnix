@@ -28,6 +28,7 @@ pub struct Error {
     kind: ErrorType,
     source: ErrorSource,
     message: String,
+    headers: Vec<(String, String)>,
 }
 impl Error {
     pub fn explain(kind: ErrorType, message: impl Into<String>) -> Box<Self> {
@@ -35,7 +36,15 @@ impl Error {
             kind,
             source: ErrorSource::Internal,
             message: message.into(),
+            headers: Vec::new(),
         })
+    }
+    pub fn with_headers(mut self: Box<Self>, headers: Vec<(String, String)>) -> Box<Self> {
+        self.headers = headers;
+        self
+    }
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
     }
     pub fn etype(&self) -> &ErrorType {
         &self.kind

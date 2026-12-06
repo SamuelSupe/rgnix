@@ -14,7 +14,8 @@
 | upstream `server ADDRESS [weight=N]` | upstream，1–2 个参数 | 默认端口 80、权重 1；权重 1..65535；IPv4/IPv6，域名按 TTL 刷新；不支持 backup/down/max_fails 等 |
 | `listen PORT\|IP:PORT [ssl] [default_server] [proxy_protocol]` | S | 默认 `0.0.0.0:80`；IPv6 使用 `[::]:8080`；PROXY 须声明可信 CIDR；不支持主机名、Unix socket、reuseport、旧式 `listen ... http2` 等 |
 | `server_name NAME...` | S | 精确、前导 `*.` 通配名、`_`；大小写不敏感；NGINX 通配名可跨多个标签；无 regex、尾部通配或 `.example.com` 特殊语义 |
-| `location PATH {}` / `location = PATH {}` | S | PATH 必须以 `/` 开头；精确优先，其次最长字符串前缀；无嵌套、正则、`^~`、命名 location |
+| `location PATH {}` / `= PATH` / `^~ PATH` / `~ PAT` / `~* PAT` | S | 精确 (`=`) 优先，其次最长前缀；若最长前缀为 `^~` 则跳过正则；否则按声明顺序评估线性时间 RE2 正则 (`~`/`~*`，`<= 512` 字节)，未命中再回退最长普通前缀；无嵌套或命名 `@` location |
+| `rewrite PAT REPL [last\|break\|redirect\|permanent]` | S/L | 每块最多 16 条；线性时间 RE2，支持 `$1..$9` 捕获与查询串规则；`last` 最多 4 次内部重匹配防死循环；`redirect`/`permanent` 返回 302/301 |
 
 同地址 server 的 TLS 和 http2 选项必须一致。默认虚拟主机为该监听的第一个 server，或显式 `default_server`；重复 default_server 报错。同监听上重复的 server_name 保留先定义的主机。Host 精确匹配优先于最长通配后缀。未命中 location 时使用 server 的隐式 `/` 路由。
 
@@ -126,11 +127,11 @@ ETag 包含长度和高精度修改时间，与 NGINX ETag 的文字格式不同
 | `$proxy_add_x_forwarded_for` | 原始 X-Forwarded-For 加解析后的客户端 IP |
 | `$http_NAME` | 大小写不敏感请求头，`_` 转成 `-`；不存在为空字符串 |
 
-不支持 `${...}`、变量赋值或动态 proxy_pass。无 worker/master/daemon/pid 指令，工作线程通过 CLI 配置。无 `rewrite/map/if`、stream、mail 或第三方模块。缓存与缓冲指令仅用于 Hyper，见[独立兼容说明](proxy-cache.md)。
+不支持 `${...}`、变量赋值或动态 proxy_pass。无 worker/master/daemon/pid 指令，工作线程通过 CLI 配置。无 `map/if`、stream、mail 或第三方模块。外置标准 Envoy RateLimitService 限流使用 `rgnix_external_rate_limit`（见 [RoutePolicy 与外置限流](route-policy.md)）。缓存与缓冲指令同时支持独立文件模式与 Kubernetes（见[缓存与缓冲](proxy-cache.md)）。
 
 可信代理指令 `set_real_ip_from`、`real_ip_header`、`real_ip_recursive`、CIDR `allow/deny` 支持 H/S/L；JWT、外部认证、限流也在 H/S/L 覆盖继承。`least_conn`、`ip_hash`、`rgnix_balance`、`rgnix_max_inflight`、`rgnix_health_check` 在 upstream。各参数范围、默认值、组继承规则、NGINX 差异及 Ingress 对应注解详见[入口策略、认证、调度与诊断](product-features.md)。
 
-参考：[NGINX proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)、[HTTP core](https://nginx.org/en/docs/http/ngx_http_core_module.html)。行为对照固定 NGINX 1.28.0；具体证据见 [最新验证记录](validation-semantics.md)。
+参考：[NGINX proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)、[HTTP core](https://nginx.org/en/docs/http/ngx_http_core_module.html)。行为对照固定 NGINX 1.28.0；具体证据见 [最新验证记录](archive/validations/validation-semantics.md)。
 
 ## 平台策略增量
 

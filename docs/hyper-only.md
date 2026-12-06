@@ -27,4 +27,4 @@ gzip 和 Brotli 直接使用 flate2 与 brotli 的流式编码器；完整流结
 
 压缩不为非终止的空 DATA 帧生成额外输出；正文已经确认结束时，将压缩尾部合并到最后一次编码，不再额外 flush 和轮询收尾。未知长度流及 trailers 仍按实际结束事件完成。
 
-历史验证报告中对 Pingora 的描述和旧版对照命令继续保留为历史证据，不代表当前源码支持双引擎。本次验证见[Hyper 单引擎验证](validation-hyper-only-2026-10-26.md)。
+历史验证报告中对 Pingora 的描述和旧版对照命令继续保留为历史证据，不代表当前源码支持双引擎。本次验证见[Hyper 单引擎验证](archive/validations/validation-hyper-only-2026-10-26.md)。

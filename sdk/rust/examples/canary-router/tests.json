@@ -1,0 +1,54 @@
+{
+  "cases": [
+    {
+      "name": "blocks /admin without admin JWT claim",
+      "request": {
+        "path": "/admin/settings",
+        "claims": { "role": "viewer" }
+      },
+      "expect": {
+        "decision": "reply",
+        "status": 403,
+        "body_contains": "admin role required"
+      }
+    },
+    {
+      "name": "rewrites versioned API path and routes x-canary header to canary",
+      "request": {
+        "path": "/api/v2/orders",
+        "headers": { "x-canary": "1" }
+      },
+      "response": { "status": 200 },
+      "expect": {
+        "decision": "proxy",
+        "backend": "canary",
+        "path": "/orders",
+        "request_headers": { "x-routed-by": "rust-sdk" },
+        "response_headers": { "x-powered-by": "rgnix-rust-sdk" }
+      }
+    },
+    {
+      "name": "routes VIP JSON body tenant using str.read into guest buffer",
+      "request": {
+        "method": "POST",
+        "path": "/checkout",
+        "body": "{\"tenant\":\"vip\"}"
+      },
+      "expect": {
+        "decision": "proxy",
+        "backend": "canary",
+        "request_headers": { "x-tenant-echo": "vip" }
+      }
+    },
+    {
+      "name": "ordinary traffic passes through to default upstream",
+      "request": {
+        "path": "/health",
+        "remote_addr": "10.0.0.2"
+      },
+      "expect": {
+        "decision": "pass"
+      }
+    }
+  ]
+}

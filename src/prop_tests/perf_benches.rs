@@ -104,6 +104,7 @@ fn bench_p02_limiter_at_capacity() {
             key: Key::Ip,
         }),
         concurrency: None,
+        external_rate: None,
     };
     let claims = BTreeMap::new();
     // Saturate all 16,384 slots with fresh keys.
@@ -523,5 +524,65 @@ fn bench_p11_rgl_json_and_parser() {
         "BENCH P11b rgl_parser_chain (120 binary ops, {m} parses): {:.3} ms ({:.2} us/op)",
         dt_parse.as_secs_f64() * 1e3,
         dt_parse.as_secs_f64() * 1e6 / m as f64
+    );
+}
+
+/// P12: Multi-regex route matching (sequential `O(N * |path|)` scan vs single-pass `RegexSet`).
+#[ignore]
+#[test]
+fn bench_p12_multi_regex_routing() {
+    use crate::model::VirtualHost;
+    use crate::regex_util::BoundedRegex;
+    use crate::routing::Index;
+
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let mut routes = Vec::with_capacity(128);
+    let mut regexes = Vec::with_capacity(128);
+    for i in 0..127 {
+        let re =
+            BoundedRegex::compile(&format!(r"^/svc-{i:03}/v([0-9]+)/.*$"), i % 2 == 1).unwrap();
+        regexes.push((re.clone(), i));
+        routes.push(dummy_route(&format!("rx-{i}"), PathMatch::NginxRegex(re)));
+    }
+    let tail_re = BoundedRegex::compile(r"\.(webp|avif)$", true).unwrap();
+    regexes.push((tail_re.clone(), 127));
+    routes.push(dummy_route("rx-tail", PathMatch::NginxRegex(tail_re)));
+
+    let vhosts = vec![VirtualHost {
+        listener: addr,
+        names: vec!["bench.test".into()],
+        default: true,
+        ingress: false,
+        routes,
+        rewrites: vec![],
+    }];
+    let index = Index::build(&vhosts);
+    let probe = "/assets/hero/BANNER.AVIF";
+    let iters = 20_000usize;
+
+    let t_seq = Instant::now();
+    for _ in 0..iters {
+        let mut matched = None;
+        for (re, id) in &regexes {
+            if re.is_match(black_box(probe)) {
+                matched = Some(*id);
+                break;
+            }
+        }
+        black_box(matched);
+    }
+    let dt_seq = t_seq.elapsed();
+
+    let t_set = Instant::now();
+    for _ in 0..iters {
+        black_box(index.route(&vhosts, addr, "bench.test", black_box(probe)));
+    }
+    let dt_set = t_set.elapsed();
+    let speedup = dt_seq.as_secs_f64() / dt_set.as_secs_f64().max(1e-12);
+    println!(
+        "BENCH P12 multi_regex_routing (128 regexes, {iters} lookups): seq={:.3} ms vs RegexSet={:.3} ms ({:.2}x speedup)",
+        dt_seq.as_secs_f64() * 1e3,
+        dt_set.as_secs_f64() * 1e3,
+        speedup
     );
 }

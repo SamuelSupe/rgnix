@@ -80,10 +80,15 @@ fn script(
     shared: &Shared,
     history: &mut History,
     quota: Option<&crate::tenancy::Quota>,
-    owner: (&Options, &str),
+    owner: (&Options, &str, Option<String>),
 ) -> Result<(RouteSpec, Option<Arc<CompiledScript>>, bool)> {
     let uid = object.uid().unwrap_or_default();
-    let Some(reference) = object.annotations().get("rgnix.io/script") else {
+    let ann_ref = object.annotations().get("rgnix.io/script").cloned();
+    ensure!(
+        ann_ref.is_none() || owner.2.is_none(),
+        "RoutePolicy script cannot be combined with rgnix.io/script annotation"
+    );
+    let Some(reference) = ann_ref.or(owner.2) else {
         history.scripts.remove(&uid);
         return Ok((spec, None, false));
     };
@@ -112,7 +117,7 @@ fn script(
     if history.strict.as_ref() != Some(&uid)
         && !history.scripts.contains_key(&uid)
         && let Some(accepted) = super::checkpoint::restore(resources, owner.0, object, owner.1)
-        && accepted.reference == *reference
+        && accepted.reference == reference
         && accepted.configmap_uid == map_uid
         && accepted.source.len() <= quota.map_or(256 * 1024, |q| q.max_script_bytes)
     {
@@ -194,7 +199,7 @@ fn script(
             let previous = history
                 .scripts
                 .get(&uid)
-                .filter(|s| s.reference == *reference && s.configmap_uid == map_uid)
+                .filter(|s| s.reference == reference && s.configmap_uid == map_uid)
                 .with_context(|| format!("plugin compilation failed: {error:#}"))?;
             ensure!(
                 quota.is_none_or(|q| previous.source_bytes <= q.max_script_bytes),
@@ -403,6 +408,7 @@ pub(super) fn build(
     let backend_index =
         crate::ingress::BackendResources::new(&dependencies.services, &dependencies.slices);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
+    let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
     let mut counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
@@ -465,6 +471,7 @@ pub(super) fn build(
                 spec.hostnames.iter().all(|h| routes::valid_hostname(h)),
                 "invalid route hostname"
             );
+            let policy_script = route_policies.script_ref(&ns, kind, &object.name_any());
             let (spec, script, retained) = script(
                 resources,
                 object,
@@ -472,7 +479,7 @@ pub(super) fn build(
                 shared,
                 &mut history,
                 quota,
-                (options, kind),
+                (options, kind, policy_script),
             )?;
             stale = retained;
             let ingress_spec = k8s_openapi::api::networking::v1::IngressSpec {
@@ -536,6 +543,13 @@ pub(super) fn build(
                     "GRPCRoute timeouts are not supported"
                 );
                 ensure!(
+                    kind != "GRPCRoute" || rule.retry.is_none(),
+                    "GRPCRoute retry is not supported"
+                );
+                if let Some(retry) = &rule.retry {
+                    validate_gateway_retry(retry)?;
+                }
+                ensure!(
                     rule.mirror().is_none() || quota.is_none_or(|q| q.allow_mirroring),
                     "administrator policy forbids mirroring"
                 );
@@ -561,7 +575,7 @@ pub(super) fn build(
             }
             // An unavailable auth dependency must not expose a broader unauthenticated route.
             rejected_spec = Some(spec.clone());
-            let settings = settings(
+            let (mut settings, mut backend_opts, backend_tls) = settings(
                 &accepted_object,
                 options,
                 quota,
@@ -569,11 +583,28 @@ pub(super) fn build(
                 &dependencies,
                 &backend_index,
             )?;
-            let traffic = accepted_object
+            let mut traffic = accepted_object
                 .annotations()
                 .get("rgnix.io/traffic-policy")
                 .map(|v| crate::rollout::Policy::parse(v))
                 .transpose()?;
+            route_policies.apply(
+                (&ns, kind, &object.name_any()),
+                &mut settings,
+                &mut backend_opts,
+                &mut traffic,
+                (&dependencies, &backend_index),
+                options,
+            )?;
+            crate::ingress::policy::bind_controller_storage(
+                &mut settings,
+                options.cache_zone.as_ref(),
+                options.upload_temp_dir.as_deref(),
+            )?;
+            if let Some(quota) = quota {
+                quota.constrain(&mut settings);
+            }
+            let settings = (settings, backend_opts, backend_tls);
             if let Some(traffic) = &traffic {
                 ensure!(
                     traffic.mirror.is_none() || spec.rules.iter().all(|r| r.mirror().is_none()),
@@ -898,6 +929,13 @@ pub(super) fn build(
                                     policy.timeouts.backend_request.map(|v| v.min(ceiling));
                             }
                             let mut settings = settings.clone();
+                            if let Some(retry) = &rule.retry {
+                                apply_gateway_retry(
+                                    retry,
+                                    &mut settings.proxy_request,
+                                    options.upload_temp_dir.as_deref(),
+                                );
+                            }
                             settings.gateway = Some(policy);
                             let id = format!(
                                 "{ns}/{}:gateway:{kind}:{listener_index}:{rule_index}:{match_index}",
@@ -943,6 +981,7 @@ pub(super) fn build(
                                     default: host.is_empty(),
                                     ingress: false,
                                     routes: vec![route.clone()],
+                                    rewrites: vec![],
                                 });
                             }
                         }
@@ -980,4 +1019,58 @@ pub(super) fn build(
     let programmed = snapshot.ready;
     updates.push(Update::new("Gateway", gateway, json!({"listeners":listener_statuses,"conditions":[condition(gateway,"Accepted",gateway_valid,if gateway_valid {"Accepted"} else {"UnsupportedValue"},"Pre-provisioned Gateway uses the configured HTTP and HTTPS ports"),condition(gateway,"Programmed",programmed,if programmed {"Programmed"} else if listeners_ready {"Pending"} else {"Invalid"},if programmed {"Configuration published"} else if listeners_ready {"Waiting for accepted plugins to restore"} else {"No valid listener"})]})));
     (Built { snapshot, updates }, history)
+}
+
+fn validate_gateway_retry(retry: &super::spec::Retry) -> Result<()> {
+    if let Some(attempts) = retry.attempts {
+        ensure!(
+            (1..=16).contains(&attempts),
+            "HTTPRoute retry.attempts must be 1..=16"
+        );
+    }
+    for &code in &retry.codes {
+        ensure!(
+            matches!(code, 403 | 404 | 429 | 500 | 502 | 503 | 504),
+            "unsupported HTTPRoute retry status code {code}"
+        );
+    }
+    if let Some(backoff) = &retry.backoff {
+        let dur = super::timeouts::duration(backoff)?;
+        ensure!(
+            dur <= std::time::Duration::from_secs(30),
+            "HTTPRoute retry.backoff must be <= 30s"
+        );
+    }
+    Ok(())
+}
+
+fn apply_gateway_retry(
+    retry: &super::spec::Retry,
+    policy: &mut crate::upstream::RequestPolicy,
+    upload_temp_dir: Option<&std::path::Path>,
+) {
+    policy.configured = true;
+    policy.buffering = true;
+    if let Some(dir) = upload_temp_dir {
+        policy.temp_path = dir.to_path_buf();
+    }
+    policy.next.clear();
+    policy.next.insert("error".into());
+    policy.next.insert("timeout".into());
+    if retry.codes.is_empty() {
+        policy.next.insert("http_502".into());
+        policy.next.insert("http_503".into());
+        policy.next.insert("http_504".into());
+    } else {
+        for &code in &retry.codes {
+            policy.next.insert(format!("http_{code}"));
+        }
+    }
+    // Gateway API `attempts` is the number of retries after the initial attempt.
+    policy.tries = retry.attempts.map_or(2, |a| a as usize + 1);
+    if let Some(backoff) = &retry.backoff
+        && let Ok(dur) = super::timeouts::duration(backoff)
+    {
+        policy.backoff = dur;
+    }
 }

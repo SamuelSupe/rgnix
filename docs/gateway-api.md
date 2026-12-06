@@ -36,9 +36,9 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 | GatewayClass | `controllerName: rgnix.io/gateway-controller`; bound classes receive Accepted status; parametersRef is rejected |
 | Gateway | HTTP and terminating HTTPS; multiple hostnames on the two configured ports; hostname-specific listener isolation |
 | Listener authorization | Same, All and namespace label Selector; allowed route kinds; parentRef sectionName and port |
-| HTTPRoute | Exact and segment PathPrefix, method, exact header/query matches; conditions within a match are AND, matches are OR |
-| Route precedence | Specific hostname, exact/longer path, method, header/query specificity, creation time, namespace/name and rule order |
-| GRPCRoute | Exact service/method and header matching; HTTP/2 and h2c, unary and bidirectional streams, trailers |
+| HTTPRoute | Exact, segment PathPrefix, and bounded linear-time `RegularExpression` path/header/query matches; method matching; native `rule.retry` (`codes`, `attempts`, `backoff`) |
+| Route precedence | Specific hostname, Exact > longest PathPrefix > RegularExpression, method, header/query specificity, creation time, namespace/name and rule order |
+| GRPCRoute | Exact and `RegularExpression` service/method and header matching; HTTP/2 and h2c, unary and bidirectional streams, trailers |
 | Backend references | Numeric Service ports, ready/non-terminating IPv4/IPv6 EndpointSlice addresses; Service UID ownership checks |
 | Traffic split | Relative Service weights independent of each Service's endpoint count; zero weight receives no traffic |
 | HTTP filters | RequestHeaderModifier, ResponseHeaderModifier, RequestRedirect, URLRewrite and one RequestMirror; validated literal header values, full/prefix path replacement |
@@ -48,7 +48,7 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 | Cross-namespace references | ReferenceGrant for Service and TLS Secret references, reevaluated on deletion or modification |
 | TLS | One Secret per HTTPS listener, multiple SNI certificates across listeners; certificate/key validation and live replacement/revocation |
 | Backend TLS | BackendTLSPolicy with Service / named-port targets, hostname verification, same-namespace CA ConfigMap/Secret or System trust |
-| Route policy | Existing JWT, external auth, rate/concurrency, upstream and logging annotations; declarative split, mirror, staged approval and rollback |
+| Route policy | Typed [`rgnix.io/v1alpha1` `RoutePolicy` CRD](route-policy.md) or `rgnix.io/*` annotations for JWT, external auth, local/Envoy RLS rate limits, caching, request buffering/retries, rollouts and logging |
 | Status | GatewayClass Accepted; Gateway/listener Accepted, Programmed, ResolvedRefs; route parent Accepted and ResolvedRefs; observedGeneration and stable transition timestamps |
 | RGL | `rgnix.io/script: configmap/main.rgl`, request-body inspection annotations, max-body annotation; aliases `service:port` and `namespace/service:port` for that rule's authorized backends |
 | Governance | Namespace watch restrictions, administrator quota/domain policies, request/plugin permits, body/time limits and existing global budgets |
@@ -149,7 +149,7 @@ The CA object contains `ca.crt`. One Service target per policy is supported; omi
 
 ## Boundaries
 
-No Gateway infrastructure provisioning, addresses override, parametersRef, ListenerSet, TCP/UDP/TLSRoute, frontend TLS client-certificate validation, HTTPRoute retries/session persistence, regular-expression matches, backend-level filters, multiple RequestMirror filters or ExtensionRef. Gateway backends use cleartext HTTP/1.1 by default; GRPCRoute and Services declaring `appProtocol: kubernetes.io/h2c` use h2c. A Service declaring `appProtocol: https` requires a usable TLS policy or explicit HTTPS backend annotation; it cannot silently fall back to plaintext. Unsupported fields and filters receive status diagnostics.
+No Gateway infrastructure provisioning, addresses override, parametersRef, ListenerSet, TCP/UDP/TLSRoute, frontend TLS client-certificate validation, session persistence, backend-level filters, multiple RequestMirror filters or ExtensionRef. See the full [Gateway API conformance matrix](gateway-conformance.md). Gateway backends use cleartext HTTP/1.1 by default; GRPCRoute and Services declaring `appProtocol: kubernetes.io/h2c` use h2c. A Service declaring `appProtocol: https` requires a usable TLS policy or explicit HTTPS backend annotation; it cannot silently fall back to plaintext. Unsupported fields and filters receive status diagnostics.
 
 The same [application annotations](product-features.md#ingress-应用注解) now apply to HTTPRoute and GRPCRoute, except frontend client-certificate annotations (rejected explicitly). JWT and external authentication resolve same-namespace dependencies; secret/endpoint withdrawal remains effective during plugin recovery. `auth-service` uses the existing HTTP auth-Service contract. With `traffic-policy`, every target and mirror must appear as a same-namespace numeric-port Service backendRef in every affected rule. A zero-weight ref may declare a mirror-only Service; traffic-policy weights govern the primary split. Missing or unauthorized rollout references fail the rule closed. Mirroring uses the existing bounded HTTP mirror implementation; gRPC/WebSocket and oversized streaming bodies are skipped, with counters. Standard RequestMirror uses the same bounded transport; it does not require a duplicate primary backendRef.
 
@@ -169,6 +169,6 @@ python3 scripts/gateway_e2e.py --context orbstack \
 
 The test owns the explicitly named namespace and a `-peer` namespace, and retains them for inspection. Use dedicated names. Release CI runs the same behavioral checks on Kind before distribution. This harness is not the upstream Gateway API conformance suite.
 
-See the [current-source validation record](validation-gateway-hardening-2026-09-26.md) for the final artifact's complete 115-check run, persistent-connection traffic during Pod replacement, gRPC drain and admission rotation. The [earlier product record](validation-product-2026-09-26.md) and [2026-09-25 record](validation-gateway-migration-release-2026-09-25.md) retain their original evidence and boundaries separately.
+See the [current-source validation record](archive/validations/validation-gateway-hardening-2026-09-26.md) for the final artifact's complete 115-check run, persistent-connection traffic during Pod replacement, gRPC drain and admission rotation. The [earlier product record](archive/validations/validation-product-2026-09-26.md) and [2026-09-25 record](archive/validations/validation-gateway-migration-release-2026-09-25.md) retain their original evidence and boundaries separately.
 
 Specification: [Gateway API v1.6.1](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.6.1), [implementer guidance](https://gateway-api.sigs.k8s.io/guides/implementers-guide/).

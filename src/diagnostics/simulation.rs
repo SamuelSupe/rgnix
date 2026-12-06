@@ -10,6 +10,11 @@ pub struct AuthFixture {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RateLimitFixture {
+    pub code: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Simulation {
     pub listener: Option<SocketAddr>,
     #[serde(default = "default_method")]
@@ -25,6 +30,7 @@ pub struct Simulation {
     pub body: String,
     pub client_certificate: Option<String>,
     pub external_auth: Option<AuthFixture>,
+    pub external_rate_limit: Option<RateLimitFixture>,
     #[serde(default = "one")]
     pub repeat: usize,
     #[serde(default)]
@@ -82,10 +88,23 @@ pub async fn simulate(
     let mut request = input.routing_request()?;
     let path = request.path.clone();
     let peer = input.client.parse()?;
-    let headers = request.headers.http_headers();
-    let Some(route) = snapshot.route_request(listener, &request) else {
-        return Ok(json!({"status":404,"matched":false}));
+    let mut rewrite_edits = crate::script::Edits::default();
+    let route = match snapshot.resolve_with_rewrites(listener, &mut request, &mut rewrite_edits)? {
+        crate::model::ResolvedRoute::NotFound => {
+            return Ok(json!({"status":404,"matched":false}));
+        }
+        crate::model::ResolvedRoute::Redirect {
+            status, location, ..
+        } => {
+            return Ok(json!({
+                "matched": true,
+                "status": status,
+                "outbound": {"kind": "redirect", "location": location}
+            }));
+        }
+        crate::model::ResolvedRoute::Matched(route) => route,
     };
+    let headers = request.headers.http_headers();
     let client = route.settings.identity.resolve(peer, &headers, None);
     request.remote_addr = client.to_string();
     let certificate = input
@@ -155,6 +174,7 @@ pub async fn simulate(
                             key: crate::traffic::Key::Route,
                         }),
                         concurrency: None,
+                        external_rate: None,
                     },
                     &run,
                     &run.claims,
@@ -198,6 +218,22 @@ pub async fn simulate(
                 };
                 run.headers.extend(identity);
             }
+            if let Some(ext) = &route.settings.traffic.external_rate {
+                if let Some(fixture) = &input.external_rate_limit {
+                    match fixture.code.as_str() {
+                        "ok" => {}
+                        "over_limit" => return Err(429),
+                        "error" => match ext.failure {
+                            crate::traffic::FailureMode::Closed => return Err(503),
+                            crate::traffic::FailureMode::Open
+                            | crate::traffic::FailureMode::Local => {}
+                        },
+                        _ => return Err(400),
+                    }
+                } else {
+                    return Err(424);
+                }
+            }
             held.extend(limiter.acquire(
                 &route.id,
                 &route.settings.traffic.phase(false),
@@ -237,7 +273,7 @@ pub async fn simulate(
                     complete: input.body.len() <= limit,
                 }),
             };
-            let mut edits = crate::script::Edits::default();
+            let mut edits = rewrite_edits.clone();
             let mut backend = None;
             let mut forwarded = true;
             if let Some(script) = &route.script {

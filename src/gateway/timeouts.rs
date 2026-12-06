@@ -32,7 +32,7 @@ impl Timeouts {
     }
 }
 
-fn duration(mut text: &str) -> Result<Duration> {
+pub(super) fn duration(mut text: &str) -> Result<Duration> {
     let mut millis = 0u64;
     let mut components = 0;
     while !text.is_empty() {

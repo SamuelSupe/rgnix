@@ -138,6 +138,7 @@ async fn ce01_failed_retry_preserves_backend_lease_for_live_response() {
         ingress: false,
         default: true,
         routes: vec![Arc::new(route)],
+        rewrites: vec![],
     });
 
     let shared = Shared::for_test(snapshot);
@@ -504,6 +505,7 @@ async fn ce04_failed_h2c_upgrade_does_not_latch_multiplexed_or_disable_timeouts(
         names: vec!["example.test".into()],
         ingress: false,
         default: true,
+        rewrites: vec![],
         routes: vec![simple_route(
             "only-ok",
             PathMatch::Exact("/ok".into()),
@@ -600,6 +602,7 @@ fn ce05_repeated_request_headers_preserved_for_compression_and_cookies() {
         ingress: false,
         default: true,
         routes: vec![route.clone()],
+        rewrites: vec![],
     });
     let shared = Shared::for_test(snapshot);
     let proxy = Proxy {
@@ -787,6 +790,7 @@ async fn ce06_cache_vary_uses_effective_headers_and_no_cache_has_no_double_expan
         ingress: false,
         default: true,
         routes: vec![Arc::new(route)],
+        rewrites: vec![],
     });
 
     let shared = Shared::for_test(snapshot);
@@ -893,6 +897,7 @@ fn ce08_rejected_limiter_acquire_does_not_leak_zero_active_bucket() {
             burst: 1,
             key: Key::Ip,
         }),
+        external_rate: None,
     };
     let req1 = RequestData {
         remote_addr: "10.0.0.1".into(),
@@ -907,6 +912,7 @@ fn ce08_rejected_limiter_acquire_does_not_leak_zero_active_bucket() {
     let single_rate = TrafficPolicy {
         rate: policy.rate.clone(),
         concurrency: None,
+        external_rate: None,
     };
     assert!(limiter.acquire("r", &single_rate, &req1, &claims).is_ok());
     assert_eq!(limiter.observation().0, 1);
@@ -984,6 +990,7 @@ async fn ce10_plain_fast_path_preserves_http3_alt_svc_advertisement() {
         ingress: false,
         default: true,
         routes: vec![Arc::new(route)],
+        rewrites: vec![],
     });
 
     let shared = Shared::for_test(snapshot);
@@ -1193,4 +1200,264 @@ async fn ce12_empty_frame_cannot_preempt_cache_publish_and_range_rejects_plus_si
         zone.lookup(&key, &headers).await.is_some(),
         "CE-12a violated: cache entry was not published before last frame"
     );
+}
+
+/// CE-13: An invalid cross-namespace `RoutePolicy` targetRef must not claim/poison a
+/// same-namespace `HTTPRoute`, and untimestamped drafts cannot preempt older timestamped policies.
+#[test]
+fn ce13_cross_namespace_route_policy_cannot_poison_or_preempt_timestamped_policy() {
+    use crate::gateway::{
+        GROUP, Options,
+        controller::Resources,
+        route_policy::{POLICY_KIND, Policies},
+    };
+    use crate::ingress::Resources as Deps;
+    use crate::model::Settings;
+    use kube::core::DynamicObject;
+    use serde_json::json;
+
+    let make = |kind: &str, ns: &str, name: &str, ts: Option<&str>, spec: serde_json::Value| {
+        let mut meta = json!({"name": name, "namespace": ns});
+        if let Some(t) = ts {
+            meta["creationTimestamp"] = json!(t);
+        }
+        Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": if kind == POLICY_KIND { "rgnix.io/v1alpha1" } else { "gateway.networking.k8s.io/v1" },
+                "kind": kind,
+                "metadata": meta,
+                "spec": spec,
+            }))
+            .unwrap(),
+        )
+    };
+
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![make(
+            "HTTPRoute",
+            "app",
+            "checkout",
+            Some("2026-01-01T00:00:00Z"),
+            json!({}),
+        )],
+    );
+    resources.insert(
+        POLICY_KIND.into(),
+        vec![
+            // Older alphabetically & missing creationTimestamp, ALSO invalid cross-ns targetRef.
+            make(
+                POLICY_KIND,
+                "app",
+                "a-cross-ns-bad",
+                None,
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "namespace": "other-ns", "name": "checkout"}],
+                    "maxBodySize": "10Mi"
+                }),
+            ),
+            // Untimestamped draft referencing same-ns checkout with alphabetically earlier name `a-draft`.
+            make(
+                POLICY_KIND,
+                "app",
+                "a-draft",
+                None,
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "checkout"}],
+                    "rateLimit": {"local": {"requestsPerSecond": 5, "key": "ip"}}
+                }),
+            ),
+            // Real older cluster policy with creationTimestamp.
+            make(
+                POLICY_KIND,
+                "app",
+                "z-real-older",
+                Some("2026-01-01T00:00:00Z"),
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "checkout"}],
+                    "rateLimit": {"local": {"requestsPerSecond": 99, "key": "ip"}}
+                }),
+            ),
+        ],
+    );
+
+    let options = Options {
+        namespace: "edge".into(),
+        name: "edge".into(),
+        namespaces: vec!["app".into()],
+        publish_namespace: "edge".into(),
+        publish_service: "edge".into(),
+        identity: "test".into(),
+        http_port: 80,
+        https_port: 443,
+        identity_policy: Default::default(),
+        cache_zone: None,
+        upload_temp_dir: None,
+    };
+    let mut updates = vec![];
+    let policies = Policies::build(&resources, &options, &mut updates);
+    let mut settings = Settings::default();
+    let mut upstream = crate::backend::Options::default();
+    let mut rollout = None;
+    let deps = Deps {
+        ingresses: vec![],
+        classes: vec![],
+        services: vec![],
+        slices: vec![],
+        secrets: vec![],
+        maps: vec![],
+    };
+    policies
+        .apply(
+            ("app", "HTTPRoute", "checkout"),
+            &mut settings,
+            &mut upstream,
+            &mut rollout,
+            (&deps, &crate::ingress::BackendResources::new(&[], &[])),
+            &options,
+        )
+        .expect("CE-13 violated: invalid cross-ns policy poisoned local route");
+    assert_eq!(
+        settings.traffic.rate.as_ref().unwrap().per_second,
+        99,
+        "CE-13 violated: untimestamped draft preempted timestamped cluster policy"
+    );
+}
+
+/// CE-14: Percent-decoded `%3F` captured from URL path must not split or drop rewrite queries,
+/// and rewrite redirects must reject control characters.
+#[test]
+fn ce14_percent3f_path_capture_cannot_inject_or_drop_rewrite_query() {
+    use crate::model::{RewriteFlag, RewriteOutcome, RewriteRule, apply_rewrites};
+    use crate::regex_util::BoundedRegex;
+
+    let rule = RewriteRule {
+        regex: BoundedRegex::compile("^/old/(.*)$", false).unwrap(),
+        replacement: "/internal/$1".into(),
+        flag: RewriteFlag::Break,
+    };
+    // Path contains decoded `?` (from `/old/item%3F?keep=1`).
+    let outcome = apply_rewrites(&[rule], "/old/item?", "keep=1").unwrap();
+    assert_eq!(
+        outcome,
+        RewriteOutcome::Continue {
+            path: "/internal/item?".into(),
+            query: None,
+            last: false,
+        },
+        "CE-14 violated: path capture `?` corrupted rewrite query"
+    );
+
+    let ext_rule = RewriteRule {
+        regex: BoundedRegex::compile("(?s)^/r/(.*)$", false).unwrap(),
+        replacement: "https://example.com/$1".into(),
+        flag: RewriteFlag::Redirect,
+    };
+    assert!(
+        apply_rewrites(&[ext_rule], "/r/bad\r\n", "").is_err(),
+        "CE-14 violated: external rewrite accepted CRLF"
+    );
+}
+
+/// CE-15: Trailing-slash redirect (`slash_redirects`) must not expose an internal rewritten path.
+#[tokio::test]
+async fn ce15_internal_rewrite_cannot_trigger_external_slash_redirect() {
+    use crate::model::{RewriteFlag, RewriteRule};
+    use crate::regex_util::BoundedRegex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = upstream_sock.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = upstream_sock.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let listen_addr: SocketAddr = "127.0.0.1:18082".parse().unwrap();
+    let mut old_route = (*simple_route(
+        "old",
+        PathMatch::NginxPrefix("/old/".into()),
+        Action::Return {
+            status: 404,
+            text: "old".into(),
+        },
+    ))
+    .clone();
+    old_route.settings.rewrites = vec![RewriteRule {
+        regex: BoundedRegex::compile("^/old/(.*)$", false).unwrap(),
+        replacement: "/internal/$1".into(),
+        flag: RewriteFlag::Last,
+    }];
+    let internal_route = simple_route(
+        "internal",
+        PathMatch::NginxPrefix("/internal".into()),
+        Action::Proxy {
+            backend: "app".into(),
+            uri: None,
+        },
+    );
+    let internal_slash_route = simple_route(
+        "internal-slash",
+        PathMatch::NginxPrefix("/internal/item/".into()),
+        Action::Proxy {
+            backend: "app".into(),
+            uri: None,
+        },
+    );
+
+    let lcfg = ListenerConfig {
+        address: listen_addr,
+        tls: false,
+        http2: false,
+        proxy_protocol: false,
+        proxy_trusted: vec![],
+    };
+    let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
+    snapshot.backends.insert(
+        "app".into(),
+        Arc::new(Backend::new(
+            vec![Endpoint {
+                address: up_addr,
+                weight: 1,
+            }],
+            false,
+            "127.0.0.1".into(),
+            up_addr.to_string(),
+        )),
+    );
+    snapshot.hosts.push(VirtualHost {
+        listener: listen_addr,
+        names: vec!["example.test".into()],
+        ingress: false,
+        default: true,
+        routes: vec![Arc::new(old_route), internal_route, internal_slash_route],
+        rewrites: vec![],
+    });
+    snapshot.reindex();
+    let shared = Shared::for_test(snapshot);
+
+    let listener = Listener::for_test(shared, lcfg);
+    let conn = Arc::new(Connection::default());
+    let req = Request::builder()
+        .method("GET")
+        .uri("/old/item")
+        .version(Version::HTTP_11)
+        .header(header::HOST, "example.test")
+        .body(Payload::Full(Full::new(Bytes::new())))
+        .unwrap();
+    let resp = request::serve(&listener, req, "127.0.0.1:40001".parse().unwrap(), conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "CE-15 violated: internal rewrite failed to proxy (or triggered external trailing-slash redirect)"
+    );
+    server.abort();
 }

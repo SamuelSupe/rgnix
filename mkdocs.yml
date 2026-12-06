@@ -52,6 +52,7 @@ hooks:
 exclude_docs: |
   /requirements.txt
   /validation/
+  /archive/validations/
   /validation-*.json
   /validation-*.md
   !/validation-release-0.6.0.md
@@ -85,10 +86,9 @@ nav:
   - 性能与验证:
       - 生产验收: production-readiness.md
       - 性能记录: performance.md
-      - Hyper 验收记录: hyper-default-rollout.md
       - PGO: pgo.md
       - v0.6.0 验证范围: validation-release-0.6.0.md
-      - 历史验证索引: validation.md
+      - 历史验证索引: archive/README.md
   - 版本:
       - v0.6.0 Preview: releases/v0.6.0.md
       - v0.5.0 Preview: releases/v0.5.0.md

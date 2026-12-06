@@ -1,6 +1,6 @@
 # 域名授权、发布流程与管理治理
 
-基础治理能力从 v0.2.0 提供，Gateway 策略及业务指标回退包含在 v0.3.0 预览版中。当前开发版本已移除 Redis 协调器，速率配额按进程执行；旧配置升级见[限流迁移说明](shared-rate-limits.md)。实现阶段的历史运行范围见[治理验证记录](validation-governance.md)。
+基础治理能力从 v0.2.0 提供，Gateway 策略及业务指标回退包含在 v0.3.0 预览版中。当前开发版本已移除 Redis 协调器，速率配额按进程执行；旧配置升级见[限流迁移说明](shared-rate-limits.md)。实现阶段的历史运行范围见[治理验证记录](archive/validations/validation-governance.md)。
 
 ## 命名空间与域名边界
 

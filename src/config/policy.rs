@@ -141,6 +141,14 @@ pub(super) fn apply(s: &mut Scope, n: &Directive) -> Result<bool> {
                 })
             };
         }
+        "rgnix_external_rate_limit" => {
+            s.settings.traffic.external_rate = if n.args == ["off"] {
+                None
+            } else {
+                let refs: Vec<&str> = n.args.iter().map(String::as_str).collect();
+                Some(crate::traffic::ExternalRateLimit::parse_args(&refs)?)
+            };
+        }
         _ => return Ok(false),
     }
     s.settings.traffic.validate()?;

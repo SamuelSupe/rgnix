@@ -128,4 +128,4 @@ otlpTraces:
 
 Secret/ConfigMap 位于控制器命名空间。使用系统信任的证书或不需要认证时，省略对应条目。两个信号共用 `otlpLogs.serviceName/resourceAttributes`，并自动附带 Pod 和 namespace 资源属性。两个副本独立导出，与 Lease 是否当选无关。JSON stdout 访问日志可设置 Ingress 注解 `rgnix.io/log-format: json`。
 
-协议参考：[W3C Trace Context](https://www.w3.org/TR/trace-context/)、[OTLP](https://opentelemetry.io/docs/specs/otlp/)、[HTTP span 状态约定](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)。实际验证见[链路验证记录](validation-tracing-2026-09-25.md)。
+协议参考：[W3C Trace Context](https://www.w3.org/TR/trace-context/)、[OTLP](https://opentelemetry.io/docs/specs/otlp/)、[HTTP span 状态约定](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)。实际验证见[链路验证记录](archive/validations/validation-tracing-2026-09-25.md)。

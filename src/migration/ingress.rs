@@ -40,6 +40,7 @@ pub(super) fn convert(
     class: &str,
     gateway: &str,
     default_ns: &str,
+    emit_policy_crd: bool,
 ) -> Result<Value> {
     ensure!(
         [class, gateway, default_ns]
@@ -132,19 +133,99 @@ pub(super) fn convert(
                 "only networking.k8s.io/v1 Ingress is supported"
             );
             let mut annotations = serde_json::Map::new();
+            let mut rewrite_target: Option<String> = None;
+            let mut policy_crd_spec = serde_json::Map::new();
             for (key, value) in ingress["metadata"]["annotations"]
                 .as_object()
                 .into_iter()
                 .flatten()
             {
+                let val_str = value.as_str().unwrap_or("");
                 match key.as_str() {
                     "kubernetes.io/ingress.class"
                     | "kubectl.kubernetes.io/last-applied-configuration" => {}
                     "rgnix.io/script"
                     | "rgnix.io/request-body"
                     | "rgnix.io/request-body-timeout"
-                    | "rgnix.io/client-max-body-size" => {
-                        annotations.insert(key.clone(), value.clone());
+                    | "rgnix.io/client-max-body-size"
+                    | "rgnix.io/proxy-connect-timeout"
+                    | "rgnix.io/proxy-read-timeout"
+                    | "rgnix.io/proxy-send-timeout"
+                    | "rgnix.io/allow-cidrs"
+                    | "rgnix.io/ssl-redirect" => {
+                        if emit_policy_crd && key == "rgnix.io/client-max-body-size" {
+                            policy_crd_spec.insert("maxBodySize".into(), value.clone());
+                        } else if emit_policy_crd && key == "rgnix.io/allow-cidrs" {
+                            let cidrs: Vec<String> = val_str
+                                .split(',')
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            policy_crd_spec.insert("security".into(), json!({"allowCidrs": cidrs}));
+                        } else {
+                            annotations.insert(key.clone(), value.clone());
+                        }
+                    }
+                    "nginx.ingress.kubernetes.io/rewrite-target" => {
+                        ensure!(
+                            val_str.starts_with('/') && !val_str.contains('$'),
+                            "ingress-nginx rewrite-target with capture groups ($1, etc.) requires an RGL script or manual review"
+                        );
+                        rewrite_target = Some(val_str.to_owned());
+                        findings.push(json!({"severity":"review","resource":identity,"message":format!("Converted nginx.ingress.kubernetes.io/rewrite-target={val_str} to Gateway URLRewrite ReplacePrefixMatch; verify exact path behavior")}));
+                    }
+                    "nginx.ingress.kubernetes.io/proxy-body-size" => {
+                        if emit_policy_crd {
+                            policy_crd_spec.insert("maxBodySize".into(), json!(val_str));
+                        } else {
+                            annotations
+                                .insert("rgnix.io/client-max-body-size".into(), json!(val_str));
+                        }
+                        findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/proxy-body-size"}));
+                    }
+                    "nginx.ingress.kubernetes.io/proxy-connect-timeout"
+                    | "nginx.ingress.kubernetes.io/proxy-read-timeout"
+                    | "nginx.ingress.kubernetes.io/proxy-send-timeout" => {
+                        let suffix = key.strip_prefix("nginx.ingress.kubernetes.io/").unwrap();
+                        let normalized = if val_str.chars().all(|c| c.is_ascii_digit()) {
+                            format!("{val_str}s")
+                        } else {
+                            val_str.to_owned()
+                        };
+                        if emit_policy_crd {
+                            let field = match suffix {
+                                "proxy-connect-timeout" => "connect",
+                                "proxy-read-timeout" => "read",
+                                _ => "send",
+                            };
+                            let timeouts = policy_crd_spec
+                                .entry("timeouts")
+                                .or_insert_with(|| json!({}));
+                            timeouts[field] = json!(normalized);
+                        } else {
+                            annotations.insert(format!("rgnix.io/{suffix}"), json!(normalized));
+                        }
+                        findings.push(json!({"severity":"review","resource":identity,"message":format!("Converted {key}")}));
+                    }
+                    "nginx.ingress.kubernetes.io/whitelist-source-range" => {
+                        if emit_policy_crd {
+                            let cidrs: Vec<String> = val_str
+                                .split(',')
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            let sec = policy_crd_spec
+                                .entry("security")
+                                .or_insert_with(|| json!({}));
+                            sec["allowCidrs"] = json!(cidrs);
+                        } else {
+                            annotations.insert("rgnix.io/allow-cidrs".into(), json!(val_str));
+                        }
+                        findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/whitelist-source-range to allow-cidrs"}));
+                    }
+                    "nginx.ingress.kubernetes.io/ssl-redirect" => {
+                        annotations.insert("rgnix.io/ssl-redirect".into(), json!(val_str));
+                        findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/ssl-redirect"}));
                     }
                     _ => anyhow::bail!(
                         "annotation {key} has no verified conversion; translate its behavior manually"
@@ -207,7 +288,17 @@ pub(super) fn convert(
                             "pathType must be Exact, Prefix or ImplementationSpecific"
                         ),
                     };
-                    gateway_rules.push(json!({"matches":[{"path":{"type":path_type,"value":path["path"].as_str().unwrap_or("/")}}],"backendRefs":[backend(&path["backend"], ns, &objects)?]}));
+                    let mut gw_rule = json!({"matches":[{"path":{"type":path_type,"value":path["path"].as_str().unwrap_or("/")}}],"backendRefs":[backend(&path["backend"], ns, &objects)?]});
+                    if let Some(target) = &rewrite_target {
+                        let modifier = if path_type == "PathPrefix" {
+                            json!({"type":"ReplacePrefixMatch","replacePrefixMatch":target})
+                        } else {
+                            json!({"type":"ReplaceFullPath","replaceFullPath":target})
+                        };
+                        gw_rule["filters"] =
+                            json!([{"type":"URLRewrite","urlRewrite":{"path":modifier}}]);
+                    }
+                    gateway_rules.push(gw_rule);
                 }
                 let mut spec = json!({"parentRefs":[{"name":gateway}],"rules":gateway_rules});
                 if !host.is_empty() {
@@ -224,6 +315,19 @@ pub(super) fn convert(
                     &identity_hash[..10]
                 );
                 routes.push(json!({"apiVersion":"gateway.networking.k8s.io/v1","kind":"HTTPRoute","metadata":{"name":route_name,"namespace":ns,"annotations":annotations},"spec":spec}));
+                if emit_policy_crd && !policy_crd_spec.is_empty() {
+                    let mut pspec = policy_crd_spec.clone();
+                    pspec.insert(
+                        "targetRefs".into(),
+                        json!([{"group":crate::gateway::GROUP,"kind":"HTTPRoute","name":route_name}]),
+                    );
+                    routes.push(json!({
+                        "apiVersion": format!("{}/{}", crate::gateway::route_policy::POLICY_GROUP, crate::gateway::route_policy::POLICY_VERSION),
+                        "kind": crate::gateway::route_policy::POLICY_KIND,
+                        "metadata": {"name": format!("{route_name}-policy"), "namespace": ns},
+                        "spec": pspec
+                    }));
+                }
             }
             Ok(routes)
         })();

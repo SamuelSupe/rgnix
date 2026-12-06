@@ -11,7 +11,7 @@ The v0.6.0 preview provides separate Linux amd64 and arm64 archives, built from 
 
 The release also includes `rgnix-0.6.0.tgz`, a Helm chart. `SHA256SUMS` lists both binary archives and the chart; the command below checks only the downloaded binary archive.
 
-See the [release workflow and signature verification guide](releases.md). Runtime compatibility on other distributions is not separately certified. The older v0.2.0 artifact identity remains in its [historical record](validation/release-0.2.0-artifact.json).
+See the [release workflow and signature verification guide](releases.md). Runtime compatibility on other distributions is not separately certified. The older v0.2.0 artifact identity remains in its [historical record](archive/validations/raw/release-0.2.0-artifact.json).
 
 ## Verify and run
 

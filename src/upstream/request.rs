@@ -11,6 +11,7 @@ pub struct RequestPolicy {
     pub next: BTreeSet<String>,
     pub tries: usize,
     pub timeout: Duration,
+    pub backoff: Duration,
 }
 impl Default for RequestPolicy {
     fn default() -> Self {
@@ -22,6 +23,7 @@ impl Default for RequestPolicy {
             next: ["error".into(), "timeout".into()].into(),
             tries: 0,
             timeout: Duration::ZERO,
+            backoff: Duration::ZERO,
         }
     }
 }

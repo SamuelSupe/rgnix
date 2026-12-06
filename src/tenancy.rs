@@ -195,6 +195,7 @@ impl Tenant {
                     key: crate::traffic::Key::Route,
                 }),
                 concurrency: None,
+                external_rate: None,
             },
             request,
             &request.claims,
