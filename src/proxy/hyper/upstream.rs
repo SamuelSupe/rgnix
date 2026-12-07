@@ -24,6 +24,7 @@ pub(crate) struct Connector {
     tls: Option<openssl::ssl::SslConnector>,
     hostname: String,
     http2: bool,
+    telemetry: Option<std::sync::Arc<crate::telemetry::Telemetry>>,
 }
 
 impl Connector {
@@ -50,12 +51,34 @@ impl Connector {
         let mut http = self.http.clone();
         let connecting = http.call(uri);
         let (read, write, timeout) = (self.read, self.write, self.connect);
-        let (tls, hostname, http2) = (self.tls.clone(), self.hostname.clone(), self.http2);
+        let (tls, hostname, http2, telemetry) = (
+            self.tls.clone(),
+            self.hostname.clone(),
+            self.http2,
+            self.telemetry.clone(),
+        );
         Box::pin(async move {
             tokio::time::timeout(timeout, async move {
                 let stream = connecting.await?.into_inner();
                 let stream = match tls {
-                    Some(tls) => super::tls::connect(&tls, &hostname, stream, http2).await?,
+                    Some(tls) => {
+                        let stream = super::tls::connect(&tls, &hostname, stream, http2).await?;
+                        if let (Some(tel), super::tls::Stream::Tls(s)) = (&telemetry, &stream) {
+                            let ssl = s.ssl();
+                            let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
+                                "h2"
+                            } else {
+                                "h1"
+                            };
+                            tel.record_tls_handshake(
+                                "upstream",
+                                proto,
+                                crate::tls_policy::openssl_version_short(ssl),
+                                crate::tls_policy::openssl_negotiated_group(ssl),
+                            );
+                        }
+                        stream
+                    }
                     None => super::tls::Stream::Plain(stream),
                 };
                 let multiplexed = http2 || stream.h2();
@@ -74,6 +97,7 @@ impl Connector {
         write: Duration,
         transport: &crate::upstream::Transport,
         backend: &crate::backend::Backend,
+        telemetry: Option<std::sync::Arc<crate::telemetry::Telemetry>>,
     ) -> anyhow::Result<Self> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
@@ -93,6 +117,7 @@ impl Connector {
                 .clone()
                 .unwrap_or_else(|| backend.hostname.clone()),
             http2: transport.protocol == crate::upstream::Protocol::Http2,
+            telemetry,
         })
     }
 }

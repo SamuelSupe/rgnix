@@ -189,6 +189,9 @@ pub(super) const DELIVERY_TIMEOUT: u8 = 3;
 pub(crate) struct Connection {
     pub admission: Option<Arc<super::admission::Lease>>,
     pub tls: bool,
+    pub tls_protocol: Option<&'static str>,
+    pub tls_cipher: Option<&'static str>,
+    pub tls_group: Option<&'static str>,
     pub proxy_address: Option<std::net::SocketAddr>,
     pub client_certificate: Option<Arc<dyn std::any::Any + Send + Sync>>,
     tunnel: Mutex<Vec<Tunnel>>,
@@ -214,6 +217,9 @@ impl Default for Connection {
         Self {
             admission: None,
             tls: false,
+            tls_protocol: None,
+            tls_cipher: None,
+            tls_group: None,
             proxy_address: None,
             client_certificate: None,
             tunnel: Mutex::new(Vec::new()),

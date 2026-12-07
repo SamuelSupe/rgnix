@@ -6,6 +6,12 @@ results="${RGNIX_ARTIFACT_RESULTS:-.local/artifact-validation}"
 mkdir -p "$results"
 sha256sum "$binary" > "$results/SHA256SUMS"
 readelf -h -d --version-info "$binary" > "$results/ELF-INFO.txt"
+pqc_conf=$(mktemp)
+trap 'rm -f "$pqc_conf"' EXIT
+printf 'events {}\nhttp { server { listen 8080; return 200 ok; } }\n' > "$pqc_conf"
+"$binary" check --require-pqc -c "$pqc_conf" > "$results/PQC-CAPABILITIES.txt"
+rm -f "$pqc_conf"
+trap - EXIT
 for engine in hyper; do
   export RGNIX_ENGINE="$engine"
   for suite in integration ingress_recovery otlp_integration log_rotation product_features migration_integration; do

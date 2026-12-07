@@ -156,6 +156,9 @@ fn serve_full<'a>(
         });
         let ctx = &mut guard.ctx;
         ctx.snapshot = Some(listener.shared.snapshot.load_full());
+        ctx.tls_protocol = connection.tls_protocol;
+        ctx.tls_cipher = connection.tls_cipher;
+        ctx.tls_group = connection.tls_group;
         ctx.trace = crate::otlp::trace::Trace::new(
             request.headers(),
             listener.shared.telemetry.trace_ratio,
@@ -1311,6 +1314,7 @@ mod tests {
             http2: false,
             proxy_protocol: false,
             proxy_trusted: vec![],
+            tls_policy: Default::default(),
         }]);
         let backend = Arc::new(crate::model::Backend::new(
             vec![crate::model::Endpoint {
@@ -1455,6 +1459,7 @@ mod tests {
                 http2: false,
                 proxy_protocol: false,
                 proxy_trusted: vec![],
+                tls_policy: Default::default(),
             },
         });
         tokio::spawn(async move {

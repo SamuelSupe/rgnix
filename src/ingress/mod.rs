@@ -186,6 +186,7 @@ pub async fn run(
     options: Options,
     mut shutdown: crate::runtime::ShutdownWatch,
 ) -> Result<()> {
+    crate::tls_policy::init_crypto_provider();
     let client = Client::try_default().await?;
     crate::fleet::start(
         shared.clone(),

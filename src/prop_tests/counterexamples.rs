@@ -130,6 +130,7 @@ async fn ce01_failed_retry_preserves_backend_lease_for_live_response() {
         http2: false,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.backends.insert("app".into(), backend.clone());
@@ -499,6 +500,7 @@ async fn ce04_failed_h2c_upgrade_does_not_latch_multiplexed_or_disable_timeouts(
         http2: true,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.hosts.push(VirtualHost {
@@ -771,6 +773,7 @@ async fn ce06_cache_vary_uses_effective_headers_and_no_cache_has_no_double_expan
         http2: false,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.backends.insert(
@@ -983,6 +986,7 @@ async fn ce10_plain_fast_path_preserves_http3_alt_svc_advertisement() {
         http2: true,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.hosts.push(VirtualHost {
@@ -1077,6 +1081,7 @@ async fn ce11_inline_pool_full_authority_does_not_evict_other_authority() {
         Duration::from_secs(2),
         &crate::upstream::Transport::default(),
         &dummy_backend,
+        None,
     )
     .unwrap();
     let client = inline::Client::new(
@@ -1422,6 +1427,7 @@ async fn ce15_internal_rewrite_cannot_trigger_external_slash_redirect() {
         http2: false,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.backends.insert(

@@ -23,6 +23,11 @@ pub(super) fn acceptor(
     let certificates = Arc::new(certificates);
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    listener.tls_policy.apply_openssl(
+        &mut builder,
+        false,
+        crate::tls_policy::CryptoCapabilities::detect(),
+    )?;
     builder.set_read_ahead(true);
     #[cfg(target_os = "linux")]
     builder.set_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
@@ -104,6 +109,11 @@ pub(crate) async fn accept_ssl(
 pub(super) fn connector(transport: &Transport) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    transport.tls_policy.apply_openssl(
+        &mut builder,
+        true,
+        crate::tls_policy::CryptoCapabilities::detect(),
+    )?;
     builder.set_read_ahead(true);
     #[cfg(target_os = "linux")]
     builder.set_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
@@ -682,5 +692,196 @@ mod tests {
         let result = Pin::new(&mut stream).poll_read(&mut cx, &mut read);
         assert!(matches!(result, Poll::Pending), "{result:?}");
         drop(client);
+    }
+
+    fn localhost_cert() -> (
+        openssl::x509::X509,
+        openssl::pkey::PKey<openssl::pkey::Private>,
+        crate::model::Certificate,
+    ) {
+        let key =
+            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut builder = openssl::x509::X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let san = openssl::x509::extension::SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder
+            .sign(&key, openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        let cert = builder.build();
+        let pem = cert.to_pem().unwrap();
+        let key_pem = key.private_key_to_pem_pkcs8().unwrap();
+        let model_cert = crate::model::Certificate::parse(&pem, &key_pem).unwrap();
+        (cert, key, model_cert)
+    }
+
+    async fn openssl_handshake_pair(
+        server_policy: crate::tls_policy::TlsPolicy,
+        client_groups: &str,
+        client_max_ver: Option<SslVersion>,
+    ) -> Result<Option<&'static str>> {
+        let (_, _, cert) = localhost_cert();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener_cfg = crate::model::Listener {
+            address: addr,
+            tls: true,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: server_policy,
+        };
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
+        snapshot.certificates.push(crate::model::TlsHost {
+            listener: addr,
+            name: "localhost".into(),
+            ingress: false,
+            default: true,
+            certificate: Some(Arc::new(cert)),
+            client_auth: crate::security::mtls::Policy::default(),
+        });
+        let acceptor = acceptor(&snapshot, &listener_cfg)?;
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = sock.local_addr().unwrap();
+        let client_tcp = TcpStream::connect(bound).await.unwrap();
+        let (server_tcp, _) = sock.accept().await.unwrap();
+
+        let mut conn_builder = SslConnector::builder(SslMethod::tls())?;
+        conn_builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        conn_builder.set_groups_list(client_groups)?;
+        if let Some(ver) = client_max_ver {
+            conn_builder.set_max_proto_version(Some(ver))?;
+        }
+        let connector = conn_builder.build();
+        let (srv, cli) = tokio::join!(
+            accept(&acceptor, server_tcp),
+            connect(&connector, "localhost", client_tcp, false)
+        );
+        let srv = srv?;
+        let _cli = cli?;
+        Ok(crate::tls_policy::openssl_negotiated_group(srv.ssl()))
+    }
+
+    #[tokio::test]
+    async fn openssl_four_mode_pqc_handshakes_and_upstream_dual_key_share() {
+        let caps = crate::tls_policy::CryptoCapabilities::detect();
+        if !caps.openssl_pqc_ready() {
+            return;
+        }
+        use crate::tls_policy::{PqcMode, TlsPolicy};
+
+        // 1. Preferred + PQC client -> X25519MLKEM768
+        let g1 = openssl_handshake_pair(
+            TlsPolicy {
+                pqc: PqcMode::Preferred,
+                groups: None,
+            },
+            "X25519MLKEM768:X25519",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(g1, Some("X25519MLKEM768"));
+
+        // 2. Preferred + classic X25519 client -> fallback X25519
+        let g2 = openssl_handshake_pair(
+            TlsPolicy {
+                pqc: PqcMode::Preferred,
+                groups: None,
+            },
+            "X25519",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(g2, Some("X25519"));
+
+        // 3. Required + classic X25519 client -> rejected, and TLS 1.2 DHE downgrade also rejected
+        assert!(
+            openssl_handshake_pair(
+                TlsPolicy {
+                    pqc: PqcMode::Required,
+                    groups: None,
+                },
+                "X25519",
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            openssl_handshake_pair(
+                TlsPolicy {
+                    pqc: PqcMode::Required,
+                    groups: None,
+                },
+                "X25519MLKEM768:X25519",
+                Some(SslVersion::TLS1_2),
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. Disabled + PQC client -> classical X25519 only
+        let g4 = openssl_handshake_pair(
+            TlsPolicy {
+                pqc: PqcMode::Disabled,
+                groups: None,
+            },
+            "X25519MLKEM768:X25519",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(g4, Some("X25519"));
+
+        // 5. Upstream connector dual key_share against both PQC and classical servers
+        let (cert, key, _) = localhost_cert();
+        let mut transport = Transport::default();
+        transport
+            .set_ca(String::from_utf8(cert.to_pem().unwrap()).unwrap())
+            .unwrap();
+        let upstream_conn = connector(&transport).unwrap();
+        for (srv_groups, expected_group) in [
+            ("X25519MLKEM768:X25519", "X25519MLKEM768"),
+            ("X25519", "X25519"),
+        ] {
+            let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cli_tcp = TcpStream::connect(sock.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (srv_tcp, _) = sock.accept().await.unwrap();
+            let mut srv_b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            srv_b.set_certificate(&cert).unwrap();
+            srv_b.set_private_key(&key).unwrap();
+            srv_b.set_groups_list(srv_groups).unwrap();
+            let srv_a = srv_b.build();
+            let (srv, cli) = tokio::join!(
+                accept(&srv_a, srv_tcp),
+                connect(&upstream_conn, "localhost", cli_tcp, false)
+            );
+            let _ = srv.unwrap();
+            let Stream::Tls(cli_tls) = cli.unwrap() else {
+                panic!("expected TLS stream");
+            };
+            assert_eq!(
+                crate::tls_policy::openssl_negotiated_group(cli_tls.ssl()),
+                Some(expected_group)
+            );
+        }
     }
 }

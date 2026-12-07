@@ -39,6 +39,7 @@ pub fn doctor(interface: &str) -> Result<()> {
     Ok(())
 }
 pub fn status(admin: SocketAddr, ready: bool, health: bool) -> Result<()> {
+    crate::tls_policy::init_crypto_provider();
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))

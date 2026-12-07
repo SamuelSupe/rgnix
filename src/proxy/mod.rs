@@ -54,6 +54,9 @@ pub struct Context {
     cache_reader: Option<crate::cache::ReaderLease>,
     rollout_stage: usize,
     mirror: Option<Box<mirror::MirrorRequest>>,
+    tls_protocol: Option<&'static str>,
+    tls_cipher: Option<&'static str>,
+    tls_group: Option<&'static str>,
 }
 fn error(status: u16, message: impl Into<String>) -> Box<crate::error::Error> {
     crate::error::Error::explain(crate::error::ErrorType::HTTPStatus(status), message.into())
@@ -186,6 +189,9 @@ impl Proxy {
             cache_reader: None,
             rollout_stage: 0,
             mirror: None,
+            tls_protocol: None,
+            tls_cipher: None,
+            tls_group: None,
         }
     }
 }
@@ -446,6 +452,9 @@ fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {
         original_peer: &ctx.original_peer,
         scheme: &ctx.scheme,
         server_name: &ctx.server_name,
+        tls_protocol: ctx.tls_protocol.unwrap_or(""),
+        tls_cipher: ctx.tls_cipher.unwrap_or(""),
+        tls_curve: ctx.tls_group.unwrap_or(""),
     }
     .expand(&input, proxy_host)
 }

@@ -96,6 +96,7 @@ impl Handler for Admin {
             } else {
                 match path {
                     "/v1/config"
+                    | "/v1/diagnostics"
                     | "/v1/fleet"
                     | "/v1/routes"
                     | "/v1/backends"
@@ -287,6 +288,7 @@ impl Admin {
                 value["metric_gates"] = crate::rollout::metrics::diagnostic(&self.shared, gates);
                 value
             }
+            "/v1/diagnostics" => describe(&snapshot),
             "/v1/routes" => routes(&snapshot),
             "/v1/backends" => backends(&snapshot),
             "/v1/history" if principal.global() => self.shared.history(),
@@ -329,8 +331,38 @@ impl Admin {
         (200, data)
     }
 }
+pub fn tls_summary(snapshot: &RuntimeSnapshot) -> Value {
+    let caps = crate::tls_policy::CryptoCapabilities::detect();
+    let listeners: Vec<Value> = snapshot
+        .listeners
+        .iter()
+        .map(|l| {
+            json!({
+                "address": l.address,
+                "tls": l.tls,
+                "http2": l.http2,
+                "tls_policy": l.tls_policy,
+            })
+        })
+        .collect();
+    let backends: BTreeMap<&str, &crate::tls_policy::TlsPolicy> = snapshot
+        .backends
+        .iter()
+        .map(|(name, backend)| (name.as_str(), &backend.profile.tls_policy))
+        .collect();
+    json!({
+        "openssl_version": caps.openssl_version,
+        "openssl_pqc_capable": caps.openssl_pqc_ready(),
+        "rustls_provider": caps.rustls_provider,
+        "rustls_pqc_capable": caps.rustls_pqc_ready(),
+        "pqc_groups": caps.pqc_groups(),
+        "listeners": listeners,
+        "backends": backends,
+    })
+}
+
 pub fn describe(snapshot: &RuntimeSnapshot) -> Value {
-    json!({"version":snapshot.version,"sha256":snapshot.content_hash,"ready":snapshot.ready,"listeners":snapshot.listeners,"routes":routes(snapshot),"backends":backends(snapshot),"certificates":snapshot.certificates.iter().map(|c|json!({"listener":c.listener,"name":c.name,"available":c.certificate.as_ref().is_some_and(|cert| cert.valid_time().is_ok()),"health":c.certificate.as_ref().map(|cert| cert.diagnostic(&c.name))})).collect::<Vec<_>>()})
+    json!({"version":snapshot.version,"sha256":snapshot.content_hash,"ready":snapshot.ready,"tls":tls_summary(snapshot),"listeners":snapshot.listeners,"routes":routes(snapshot),"backends":backends(snapshot),"certificates":snapshot.certificates.iter().map(|c|json!({"listener":c.listener,"name":c.name,"available":c.certificate.as_ref().is_some_and(|cert| cert.valid_time().is_ok()),"health":c.certificate.as_ref().map(|cert| cert.diagnostic(&c.name))})).collect::<Vec<_>>()})
 }
 fn route(route: &crate::model::Route) -> Value {
     let mut settings = serde_json::to_value(&route.settings).unwrap();

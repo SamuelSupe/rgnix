@@ -118,6 +118,9 @@ pub struct Limits {
     pub upstream_max_fails: usize,
     #[arg(long, default_value_t = 10)]
     pub upstream_fail_timeout_secs: u64,
+    /// Require OpenSSL (>= 3.5 LTS) and rustls X25519MLKEM768 support at startup.
+    #[arg(long, env = "RGNIX_REQUIRE_PQC")]
+    pub require_pqc: bool,
 }
 pub enum Source {
     File(PathBuf),
@@ -204,6 +207,7 @@ impl Shared {
             max_plugin_instances: 8,
             upstream_max_fails: 1,
             upstream_fail_timeout_secs: 60,
+            require_pqc: false,
         };
         let telemetry = Telemetry::with_workers(
             crate::otlp::Options {
@@ -271,7 +275,10 @@ impl Shared {
             file_mode: true,
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
-            auth_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            auth_client: {
+                crate::tls_policy::init_crypto_provider();
+                reqwest::Client::builder().no_proxy().build().unwrap()
+            },
             rls_client: Arc::new(crate::traffic::rls::Client::new()),
             upstream_max_fails: 1,
             upstream_fail_timeout: std::time::Duration::from_secs(60),
@@ -536,6 +543,10 @@ pub fn serve(
     diagnostics: crate::diagnostics::Options,
 ) -> Result<()> {
     let engine = check(&snapshot, &limits.engine)?;
+    let caps = crate::tls_policy::CryptoCapabilities::detect();
+    if limits.require_pqc {
+        caps.verify_require_pqc()?;
+    }
     log::info!("HTTP engine: {}", engine.name());
     ensure!(
         !limits.report_replicas || !matches!(source, Source::File(_)),
@@ -699,13 +710,16 @@ pub fn serve(
         file_mode,
         ingress_preview: Mutex::new(None),
         gateway_preview: Mutex::new(None),
-        auth_client: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(5))
-            .pool_max_idle_per_host(8)
-            .build()?,
+        auth_client: {
+            crate::tls_policy::init_crypto_provider();
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(5))
+                .pool_max_idle_per_host(8)
+                .build()?
+        },
         rls_client: Arc::new(crate::traffic::rls::Client::new()),
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
@@ -755,6 +769,7 @@ pub fn serve(
                 audit,
             },
             None,
+            None,
         )?,
     );
     admin_service.threads = Some(1);
@@ -774,6 +789,7 @@ pub fn serve(
                     controller_user: diagnostics.admission_controller_user.clone(),
                 },
                 Some(certificate.clone()),
+                Some(shared.telemetry.clone()),
             )?,
         );
         admission.threads = Some(1);
@@ -821,6 +837,7 @@ mod rcu_hot_reload_tests {
             http2: false,
             proxy_protocol: false,
             proxy_trusted: vec![],
+            tls_policy: Default::default(),
         }]);
         initial.reindex();
         let shared = Shared::for_test(initial);
@@ -859,6 +876,7 @@ mod rcu_hot_reload_tests {
                 http2: false,
                 proxy_protocol: false,
                 proxy_trusted: vec![],
+                tls_policy: Default::default(),
             }]);
             snap.hosts.push(VirtualHost {
                 listener: listener_addr,

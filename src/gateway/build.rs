@@ -589,11 +589,20 @@ pub(super) fn build(
     let class_valid = class.data["spec"].get("parametersRef").is_none();
     updates.push(Update::new("GatewayClass", class, json!({"conditions":[condition(class, "Accepted", class_valid, if class_valid {"Accepted"} else {"InvalidParameters"}, "Pre-provisioned rgnix Gateway; parametersRef is unsupported")]})));
     let spec = &gateway.data["spec"];
+    let gateway_tls_policy = crate::ingress::policy::parse_listener_tls_policy(
+        &crate::ingress::policy::annotations(gateway.annotations()),
+    );
     let gateway_valid = class_valid
+        && gateway_tls_policy.is_ok()
         && spec.as_object().is_some_and(|s| {
             s.keys()
                 .all(|k| ["gatewayClassName", "listeners"].contains(&k.as_str()))
         });
+    if let Ok(Some(policy)) = gateway_tls_policy {
+        for l in snapshot.listeners.iter_mut().filter(|l| l.tls) {
+            l.tls_policy = policy.clone();
+        }
+    }
     let listeners = spec["listeners"].as_array().cloned().unwrap_or_default();
     let mut listener_statuses = vec![];
     let mut active = vec![];
@@ -1568,6 +1577,7 @@ mod tests {
             http2: true,
             proxy_protocol: false,
             proxy_trusted: vec![],
+            tls_policy: Default::default(),
         }]));
         let opts = test_opts(Default::default());
         let good_wasm =
@@ -1653,6 +1663,7 @@ mod tests {
             http2: true,
             proxy_protocol: false,
             proxy_trusted: vec![],
+            tls_policy: Default::default(),
         }]));
         let mut res = gw_resources(&[], true, None);
         // Remove annotation from HTTPRoute; attach RoutePolicy artifact instead.

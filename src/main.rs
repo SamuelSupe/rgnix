@@ -81,6 +81,7 @@ impl ControllerArgs {
             http2,
             proxy_protocol: self.forwarding.proxy_protocol,
             proxy_trusted: self.forwarding.trusted_proxy.clone(),
+            tls_policy: Default::default(),
         })
         .collect()
     }
@@ -154,6 +155,9 @@ enum Command {
         config: PathBuf,
         #[command(flatten)]
         engine: runtime::EngineOptions,
+        /// Require runtime OpenSSL (>= 3.5 LTS) and rustls X25519MLKEM768 support.
+        #[arg(long, env = "RGNIX_REQUIRE_PQC")]
+        require_pqc: bool,
     },
     Diff {
         #[arg(short = 'c', long)]
@@ -220,6 +224,7 @@ enum Command {
     },
 }
 fn main() -> Result<()> {
+    rgnix::tls_policy::init_crypto_provider();
     rgnix::logging::init()?;
     let cli = Cli::parse();
     match cli.command {
@@ -442,7 +447,11 @@ fn main() -> Result<()> {
         Command::Check {
             config: path,
             engine,
+            require_pqc,
         } => {
+            if require_pqc {
+                rgnix::tls_policy::CryptoCapabilities::detect().verify_require_pqc()?;
+            }
             let compiler = Compiler::new()?;
             let snapshot = config::load(&path, &compiler, 1)?;
             let engine = runtime::check(&snapshot, &engine)?;

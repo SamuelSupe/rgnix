@@ -156,6 +156,13 @@ async fn serve(
     drop(snapshot);
     let mut state = Connection::default();
     state.tls = true;
+    let group = crate::tls_policy::rustls_group_label(hello.negotiated_key_exchange_group);
+    state.tls_protocol = Some("TLSv1.3");
+    state.tls_group = Some(group);
+    listener
+        .shared
+        .telemetry
+        .record_tls_handshake("downstream", "h3", "1.3", state.tls_group);
     if let Some(identity) = connection.peer_identity().and_then(|p| {
         p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
             .ok()

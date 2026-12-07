@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="rgnix-image-") as temporary:
     config.write_text("events {} http { server { listen 8080; return 200 image-ok; } }")
     config.chmod(0o644)
     default = docker("run", "--rm", "-v", f"{config}:/etc/rgnix/nginx.conf:ro", args.image,
-                     "check", "-c", "/etc/rgnix/nginx.conf").rsplit("engine=", 1)[1]
+                     "check", "--require-pqc", "-c", "/etc/rgnix/nginx.conf").rsplit("engine=", 1)[1]
     assert default == "hyper", f"packaged default must be Hyper: {default}"
     for selection, engine in ((None, default), ("hyper", "hyper")):
         options = ["--engine", selection] if selection else []
@@ -57,6 +57,8 @@ with tempfile.TemporaryDirectory(prefix="rgnix-image-") as temporary:
             assert request(port)[2] == b"image-ok"
             metrics = request(admin, "/metrics")[2].decode()
             assert f'rgnix_engine_info{{engine="{engine}"}} 1' in metrics
+            assert 'rgnix_tls_pqc_capable{engine="openssl"} 1' in metrics
+            assert 'rgnix_tls_pqc_capable{engine="rustls"} 1' in metrics
             checks.append({"selection": selection or "default", "engine": engine, "http": "PASS", "ready": "PASS", "metrics": "PASS"})
         except Exception:
             print(docker("logs", container), flush=True)

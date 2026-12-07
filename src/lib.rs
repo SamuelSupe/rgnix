@@ -32,6 +32,7 @@ pub mod script;
 pub mod security;
 pub mod telemetry;
 pub mod tenancy;
+pub mod tls_policy;
 pub mod traffic;
 pub mod upstream;
 pub mod xdp;

@@ -10,7 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
-http3 = [ "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls"]
+http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
@@ -33,15 +33,16 @@ hyper = { path = "vendor/hyper", version = "1.11.1", features = ["server", "clie
 hyper-util = { path = "vendor/hyper-util", version = "0.1.20", features = ["client-legacy", "server-auto", "http1", "http2", "tokio", "rgnix-sendfile"] }
 h3 = { version = "0.0.8", path = "vendor/h3", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "__rustls-post-quantum-test"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "prefer-post-quantum", "tls12"] }
+rustls-native-certs = "0.8"
 tokio-openssl = { version = "0.6" }
 tower-service = { version = "0.3" }
 ipnet = { version = "2", features = ["serde"] }
 hickory-resolver = "0.25"
 jsonwebtoken = "9.3"
 k8s-openapi = { version = "0.26", features = ["v1_34"] }
-kube = { version = "2", default-features = false, features = ["client", "runtime", "openssl-tls"] }
+kube = { version = "2", default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
 libc = "0.2"
 log = "0.4"
 memchr = "2"
@@ -53,7 +54,7 @@ prometheus = { version = "0.14", features = ["process"] }
 prost = "0.14"
 rand = "0.8"
 regex = "1.13.1"
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "blocking", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots-no-provider", "blocking", "http2"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml_ng = "0.10"

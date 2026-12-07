@@ -72,6 +72,8 @@ pub struct Telemetry {
     pub certificate_valid: IntGaugeVec,
     pub control_reloads: IntCounter,
     pub control_reload_errors: IntCounter,
+    pub tls_handshakes: IntCounterVec,
+    pub tls_pqc_capable: IntGaugeVec,
 }
 impl Telemetry {
     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
@@ -116,6 +118,25 @@ impl Telemetry {
             registry
         )?;
         let files = crate::logging::FileLogs::start(&registry, dropped_logs.clone())?;
+        let tls_handshakes = register_int_counter_vec_with_registry!(
+            "rgnix_tls_handshakes_total",
+            "Completed TLS handshakes by direction, protocol, TLS version, key exchange group, and PQC status",
+            &["direction", "protocol", "tls_version", "kx_group", "pqc"],
+            registry
+        )?;
+        let tls_pqc_capable = register_int_gauge_vec_with_registry!(
+            "rgnix_tls_pqc_capable",
+            "Whether runtime TLS engines support ML-KEM hybrid PQC key exchange",
+            &["engine"],
+            registry
+        )?;
+        let caps = crate::tls_policy::CryptoCapabilities::detect();
+        tls_pqc_capable
+            .with_label_values(&["openssl"])
+            .set(i64::from(caps.openssl_pqc_ready()));
+        tls_pqc_capable
+            .with_label_values(&["rustls"])
+            .set(i64::from(caps.rustls_pqc_ready()));
         Ok(Arc::new(Self {
             traffic,
             controller,
@@ -310,8 +331,27 @@ impl Telemetry {
                 registry
             )?,
             files,
+            tls_handshakes,
+            tls_pqc_capable,
             registry,
         }))
+    }
+    pub fn record_tls_handshake(
+        &self,
+        direction: &'static str,
+        protocol: &'static str,
+        tls_version: &'static str,
+        kx_group: Option<&'static str>,
+    ) {
+        let group = kx_group.unwrap_or("other");
+        let pqc = if crate::tls_policy::is_pqc_group_label(group) {
+            "true"
+        } else {
+            "false"
+        };
+        self.tls_handshakes
+            .with_label_values(&[direction, protocol, tls_version, group, pqc])
+            .inc();
     }
     pub fn access(&self, path: PathBuf, line: String) {
         self.files.access(path, line);

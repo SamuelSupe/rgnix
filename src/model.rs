@@ -10,6 +10,8 @@ pub struct Listener {
     pub http2: bool,
     pub proxy_protocol: bool,
     pub proxy_trusted: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    pub tls_policy: crate::tls_policy::TlsPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]

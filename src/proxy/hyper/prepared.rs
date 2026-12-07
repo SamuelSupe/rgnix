@@ -306,16 +306,16 @@ impl Prepared {
                             .shared_idle_budget(idle_budget.clone())
                             .retry_canceled_requests(false)
                             .http2_only(transport.protocol == crate::upstream::Protocol::Http2);
-                        let telemetry = telemetry.clone();
+                        let observer_telemetry = telemetry.clone();
                         let label = name.clone();
                         let observed = backend.clone();
                         let observer: super::inline::Observer = Arc::new(move |reused, elapsed| {
-                            if let Some(metrics) = observed.metrics(&telemetry, &label) {
+                            if let Some(metrics) = observed.metrics(&observer_telemetry, &label) {
                                 metrics.connect[usize::from(reused)].observe(elapsed.as_secs_f64());
                                 return;
                             }
-                            let label = telemetry.label("backend", &label);
-                            telemetry
+                            let label = observer_telemetry.label("backend", &label);
+                            observer_telemetry
                                 .traffic
                                 .upstream_connect
                                 .with_label_values(&[label, if reused { "true" } else { "false" }])
@@ -331,6 +331,7 @@ impl Prepared {
                             settings.write_timeout,
                             transport,
                             &backend.backend,
+                            Some(telemetry.clone()),
                         )?;
                         let websocket_connector =
                             if transport.protocol == crate::upstream::Protocol::Auto {
@@ -342,6 +343,7 @@ impl Prepared {
                                     settings.write_timeout,
                                     &transport,
                                     &backend.backend,
+                                    Some(telemetry.clone()),
                                 )?)
                             } else {
                                 None
@@ -452,7 +454,7 @@ impl Prepared {
             {
                 let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
                     Some(config) => config.clone(),
-                    None => super::h3_tls::config(snapshot, listener.address)?,
+                    None => super::h3_tls::config(snapshot, listener)?,
                 };
                 quic.insert(listener.address, config);
             }

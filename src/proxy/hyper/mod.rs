@@ -48,6 +48,7 @@ pub(crate) struct Listener {
 }
 
 pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
+    let caps = crate::tls_policy::CryptoCapabilities::detect();
     for listener in &snapshot.listeners {
         let enabled = snapshot
             .hosts
@@ -63,10 +64,22 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
             !enabled || (listener.tls && !listener.proxy_protocol && listener.address.port() != 0),
             "HTTP/3 requires TLS, a fixed UDP port, and no PROXY protocol"
         );
+        listener.tls_policy.validate(enabled && listener.tls)?;
+        if listener.tls {
+            listener.tls_policy.openssl_groups(false, caps)?;
+        }
+    }
+    for backend in snapshot.backends.values() {
+        backend.profile.tls_policy.validate(false)?;
+        if backend.tls {
+            backend.profile.tls_policy.openssl_groups(true, caps)?;
+        }
     }
     for host in &snapshot.hosts {
         for route in &host.routes {
             let s = &route.settings;
+            s.upstream.tls_policy.validate(false)?;
+            s.upstream.tls_policy.openssl_groups(true, caps)?;
             ensure!(
                 !matches!(route.action, Action::Return { status, .. } if status < 200),
                 "Hyper cannot use informational status as a final response: {}",
@@ -269,7 +282,22 @@ impl BackgroundService for Listener {
                                 let stream = if let Some(acceptor) = &acceptor {
                                     match tls::accept(acceptor, stream).await {
                                         Ok(stream) => {
-                                            state.client_certificate = crate::security::mtls::peer(stream.ssl());
+                                            let ssl = stream.ssl();
+                                            state.client_certificate = crate::security::mtls::peer(ssl);
+                                            state.tls_protocol = Some(crate::tls_policy::openssl_version_label(ssl));
+                                            state.tls_cipher = Some(crate::tls_policy::openssl_cipher_label(ssl));
+                                            state.tls_group = crate::tls_policy::openssl_negotiated_group(ssl);
+                                            let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
+                                                "h2"
+                                            } else {
+                                                "h1"
+                                            };
+                                            listener.shared.telemetry.record_tls_handshake(
+                                                "downstream",
+                                                proto,
+                                                crate::tls_policy::openssl_version_short(ssl),
+                                                state.tls_group,
+                                            );
                                             tls::Stream::Tls(Box::new(stream))
                                         }
                                         Err(error) => { listener.shared.telemetry.traffic.hyper_handshake_errors.inc(); log::debug!("Hyper TLS handshake: {error:#}"); return; }

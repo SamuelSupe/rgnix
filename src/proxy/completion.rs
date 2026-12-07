@@ -325,7 +325,10 @@ impl Proxy {
                     "parent_span_id": parent_span_id.as_ref(),
                     "upstream_span_id": upstream_span_id.as_ref(),
                     "trace_sampled": trace_sampled,
-                    "grpc_status": grpc_status
+                    "grpc_status": grpc_status,
+                    "ssl_protocol": ctx.tls_protocol.unwrap_or("-"),
+                    "ssl_cipher": ctx.tls_cipher.unwrap_or("-"),
+                    "ssl_curve": ctx.tls_group.unwrap_or("-"),
                 }))
             };
             self.shared.telemetry.access(path, line);

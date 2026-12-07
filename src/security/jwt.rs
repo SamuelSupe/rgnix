@@ -52,6 +52,7 @@ impl Jwt {
                 url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
                 "JWKS URL cannot contain credentials or fragments"
             );
+            crate::tls_policy::init_crypto_provider();
             let client = reqwest::blocking::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -139,6 +140,7 @@ impl Jwt {
             state.0 = Instant::now() + Duration::from_secs(30);
         }
         let result = async {
+            crate::tls_policy::init_crypto_provider();
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())

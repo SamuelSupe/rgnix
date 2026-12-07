@@ -169,6 +169,7 @@ impl Default for ArtifactStore {
 
 impl ArtifactStore {
     pub fn new() -> Self {
+        crate::tls_policy::init_crypto_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(FETCH_TIMEOUT)

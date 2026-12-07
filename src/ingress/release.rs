@@ -49,6 +49,7 @@ pub async fn command(shared: &Shared, command: Command) -> Result<()> {
         .owner
         .split_once('/')
         .context("owner must be namespace/name")?;
+    crate::tls_policy::init_crypto_provider();
     let api = api(Client::try_default().await?, namespace, &state.kind)?;
     let current = tokio::time::timeout(Duration::from_secs(5), api.get(name)).await??;
     ensure!(

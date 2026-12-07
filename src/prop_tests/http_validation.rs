@@ -448,6 +448,9 @@ fn prop_b09_b10_b15_variables_error_mapping_and_https_redirect() {
                 original_peer: "127.0.0.1",
                 scheme: "http",
                 server_name: &case.server_name,
+                tls_protocol: "",
+                tls_cipher: "",
+                tls_curve: "",
             };
             // B09: $host falls back to server_name when request.host is empty.
             let expanded_host = vars.expand("$host", "backend:80");

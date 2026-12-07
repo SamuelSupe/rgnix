@@ -106,6 +106,7 @@ fn observe(
 }
 
 pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWatch) -> Result<()> {
+    crate::tls_policy::init_crypto_provider();
     let client = Client::try_default().await?;
     crate::fleet::start(
         shared.clone(),
