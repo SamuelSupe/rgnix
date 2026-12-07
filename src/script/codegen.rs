@@ -254,8 +254,9 @@ pub fn compile(source: &str) -> Result<Vec<u8>> {
 fn compile_inner(source: &str) -> Result<Vec<u8>> {
     let ast = syntax::parse(source)?;
     ensure!(
-        ast.iter().all(|f| f.name != "on_xdp"),
-        "on_xdp requires a separate administrator-owned policy loaded with rgnix xdp"
+        ast.iter()
+            .all(|f| !matches!(f.name.as_str(), "on_xdp" | "on_tc_ingress" | "on_tc_egress")),
+        "on_xdp, on_tc_ingress, and on_tc_egress require a separate administrator-owned policy loaded with rgnix xdp"
     );
     let mut builder = Builder {
         ast: ast.into_iter().map(|f| (f.name.clone(), f)).collect(),
@@ -610,6 +611,12 @@ impl FunctionCompiler<'_> {
             }
             Expr::Call(name, args) => {
                 ensure!(name != "literal", "literal is reserved");
+                ensure!(
+                    !(name.starts_with("xdp.")
+                        || name.starts_with("tc.")
+                        || name.starts_with("pkt.")),
+                    "{name} requires a separate administrator-owned policy loaded with rgnix xdp"
+                );
                 let types = args
                     .iter()
                     .map(|e| self.expr(e))

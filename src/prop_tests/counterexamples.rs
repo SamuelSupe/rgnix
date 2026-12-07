@@ -241,13 +241,23 @@ fn ce02_xdp_scope_ports_does_not_bypass_fragment_malformed_or_unsupported_drops(
             "static long host_ring(void *a, void *b, u64 c, u64 d) { (void)a;(void)b;(void)c;(void)d; return 0; }\nstatic long (*ring_output)(void *, void *, u64, u64) = host_ring;",
         );
 
+    let adapted_entry = entry_c
+        .replace(
+            "u8 *data = (void *)(unsigned long)ctx->data;",
+            "u8 *data = (u8 *)ctx->data;",
+        )
+        .replace(
+            "u8 *end = (void *)(unsigned long)ctx->data_end;",
+            "u8 *end = (u8 *)ctx->data_end;",
+        );
+
     let harness = format!(
         r#"
 #include <stdio.h>
 #include <string.h>
 {adapted_packet}
 {adapted_policy}
-static struct owner g_owner = {{ .magic = 0x52474e4958584432ULL }};
+static struct owner g_owner = {{ .magic = 0x52474e4958584433ULL, .abi_version = 3 }};
 static struct settings g_cfg = {{
     .observe = 0,
     .malformed = 1,
@@ -256,18 +266,18 @@ static struct settings g_cfg = {{
     .protocol_count = 1,
     .protocols = {{ 6 }},
 }};
-static u64 g_stats[16];
+static u64 g_stats[32];
 static struct rule_count g_rules[408];
 static void *host_map_lookup(void *m, const void *k) {{
     if (m == &rgnix_owner) return &g_owner;
     if (m == &rgnix_config) return &g_cfg;
-    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 15];
+    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 31];
     if (m == &rgnix_rules) return &g_rules[*(const u32 *)k % 408];
     return 0;
 }}
 #define KEYED_RATES 0
-static __always_inline int policy(struct packet *p) {{ (void)p; return 2; }}
-{entry_c}
+static __always_inline int policy(struct packet *p, const struct settings *cfg) {{ (void)p; (void)cfg; return 2; }}
+{adapted_entry}
 
 static int run_pkt(u8 *buf, size_t len) {{
     struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};

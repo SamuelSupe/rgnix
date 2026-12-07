@@ -457,6 +457,43 @@ impl Builder {
         <S::ResBody as Body>::Error: Into<Box<dyn StdError + Send + Sync>>,
         I: Read + Write + Unpin,
     {
+        self.serve_connection_inner(io, proto::h1::dispatch::Server::new(service))
+    }
+
+    /// Bind a connection together with a [`Service`](crate::service::Service) and
+    /// an external connection-scoped informational response receiver.
+    #[cfg(feature = "rgnix-extensions")]
+    pub fn serve_connection_with_informational<I, S>(
+        &self,
+        io: I,
+        service: S,
+        informational: crate::ext::InformationalReceiver,
+    ) -> Connection<I, S>
+    where
+        S: HttpService<IncomingBody>,
+        S::Error: Into<Box<dyn StdError + Send + Sync>>,
+        S::ResBody: 'static,
+        <S::ResBody as Body>::Error: Into<Box<dyn StdError + Send + Sync>>,
+        I: Read + Write + Unpin,
+    {
+        self.serve_connection_inner(
+            io,
+            proto::h1::dispatch::Server::with_informational(service, informational),
+        )
+    }
+
+    fn serve_connection_inner<I, S>(
+        &self,
+        io: I,
+        sd: proto::h1::dispatch::Server<S, IncomingBody>,
+    ) -> Connection<I, S>
+    where
+        S: HttpService<IncomingBody>,
+        S::Error: Into<Box<dyn StdError + Send + Sync>>,
+        S::ResBody: 'static,
+        <S::ResBody as Body>::Error: Into<Box<dyn StdError + Send + Sync>>,
+        I: Read + Write + Unpin,
+    {
         let mut conn = proto::Conn::new(io);
         conn.set_h1_parser_config(self.h1_parser_config.clone());
         conn.set_timer(self.timer.clone());
@@ -495,7 +532,6 @@ impl Builder {
         if !self.date_header {
             conn.disable_date_header();
         }
-        let sd = proto::h1::dispatch::Server::new(service);
         let proto = proto::h1::Dispatcher::new(sd, conn);
         Connection { conn: proto }
     }

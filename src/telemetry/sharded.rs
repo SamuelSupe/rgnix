@@ -53,11 +53,23 @@ impl<T: Collector + Sync> Collector for Padded<T> {
     }
 }
 
+#[inline]
+fn slot_for(worker: usize, count: usize) -> usize {
+    if count <= 1 {
+        0
+    } else if count.is_power_of_two() {
+        worker & (count - 1)
+    } else {
+        worker % count
+    }
+}
+
+#[inline]
 fn slot(count: usize) -> usize {
-    if count == 1 {
+    if count <= 1 {
         0
     } else {
-        SHARD.with(|s| s.get() % count)
+        SHARD.with(|s| slot_for(s.get(), count))
     }
 }
 
@@ -74,16 +86,29 @@ impl Counter {
                 .into(),
         })
     }
+    #[inline]
     pub fn inc(&self) {
         self.inc_by(1);
     }
+    #[inline]
+    pub fn inc_at(&self, worker: usize) {
+        self.inc_by_at(worker, 1);
+    }
+    #[inline]
     pub fn inc_by(&self, value: u64) {
         self.shards[slot(self.shards.len())].0.inc_by(value);
+    }
+    #[inline]
+    pub fn inc_by_at(&self, worker: usize, value: u64) {
+        self.shards[slot_for(worker, self.shards.len())]
+            .0
+            .inc_by(value);
     }
 }
 
 struct HistCore {
     bounds: Arc<[f64]>,
+    first_bound_ns: u64,
     buckets: Box<[AtomicU64]>,
     sum_ns: AtomicU64,
     excess_sum: Mutex<f64>,
@@ -91,16 +116,35 @@ struct HistCore {
 
 impl HistCore {
     fn new(bounds: Arc<[f64]>) -> Self {
+        let first_bound_ns = bounds
+            .first()
+            .copied()
+            .filter(|&b| b > 0.0 && b < 1_000_000.0)
+            .map_or(0, |b| (b * 1_000_000_000.0) as u64);
         let buckets = (0..bounds.len() + 1)
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
             bounds,
+            first_bound_ns,
             buckets,
             sum_ns: AtomicU64::new(0),
             excess_sum: Mutex::new(0.0),
         }
+    }
+
+    #[inline]
+    fn observe_duration(&self, elapsed: std::time::Duration) {
+        let ns = elapsed.as_nanos();
+        if ns <= u128::from(self.first_bound_ns) && self.first_bound_ns > 0 {
+            self.buckets[0].fetch_add(1, Ordering::Relaxed);
+            if ns != 0 {
+                self.sum_ns.fetch_add(ns as u64, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.observe(elapsed.as_secs_f64());
     }
 
     #[inline]
@@ -198,6 +242,18 @@ impl Histogram {
     #[inline]
     pub fn observe(&self, value: f64) {
         self.shards[slot(self.shards.len())].0.observe(value);
+    }
+    #[inline]
+    pub fn observe_duration(&self, elapsed: std::time::Duration) {
+        self.shards[slot(self.shards.len())]
+            .0
+            .observe_duration(elapsed);
+    }
+    #[inline]
+    pub fn observe_duration_at(&self, worker: usize, elapsed: std::time::Duration) {
+        self.shards[slot_for(worker, self.shards.len())]
+            .0
+            .observe_duration(elapsed);
     }
 }
 

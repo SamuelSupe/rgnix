@@ -2,7 +2,7 @@ mod build;
 pub(crate) mod checkpoint;
 pub(crate) mod controller;
 mod preflight;
-mod references;
+pub(crate) mod references;
 pub(crate) mod route_policy;
 pub(crate) mod routes;
 pub(crate) mod spec;

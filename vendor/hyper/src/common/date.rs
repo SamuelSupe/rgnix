@@ -1,7 +1,18 @@
 use std::cell::RefCell;
 use std::fmt::{self, Write};
 use std::str;
+#[cfg(feature = "rgnix-extensions")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "rgnix-extensions")]
+static COARSE_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "rgnix-extensions")]
+#[inline]
+pub(crate) fn set_coarse_unix_secs(secs: u64) {
+    COARSE_UNIX_SECS.store(secs, Ordering::Relaxed);
+}
 
 #[cfg(feature = "http2")]
 use http::header::HeaderValue;
@@ -34,6 +45,8 @@ struct CachedDate {
     #[cfg(feature = "http2")]
     header_value: HeaderValue,
     next_update: SystemTime,
+    #[cfg(feature = "rgnix-extensions")]
+    coarse_unix_secs: u64,
 }
 
 thread_local!(static CACHED: RefCell<CachedDate> = RefCell::new(CachedDate::new()));
@@ -46,6 +59,8 @@ impl CachedDate {
             #[cfg(feature = "http2")]
             header_value: HeaderValue::from_static(""),
             next_update: SystemTime::now(),
+            #[cfg(feature = "rgnix-extensions")]
+            coarse_unix_secs: 0,
         };
         cache.update(cache.next_update);
         cache
@@ -56,6 +71,17 @@ impl CachedDate {
     }
 
     fn check(&mut self) {
+        #[cfg(feature = "rgnix-extensions")]
+        {
+            let coarse = COARSE_UNIX_SECS.load(Ordering::Relaxed);
+            if coarse != 0 {
+                if coarse != self.coarse_unix_secs {
+                    self.coarse_unix_secs = coarse;
+                    self.render(UNIX_EPOCH + Duration::from_secs(coarse));
+                }
+                return;
+            }
+        }
         let now = SystemTime::now();
         if now > self.next_update {
             self.update(now);

@@ -183,7 +183,14 @@ pub(crate) fn now() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 pub(crate) fn digest(key: &str) -> String {
-    format!("{:x}", Sha256::digest(key.as_bytes()))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let sum = Sha256::digest(key.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in sum {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 impl Zone {
@@ -212,11 +219,52 @@ impl Zone {
             generation: AtomicU64::new(1),
             _owner: owner,
         });
-        zone.load(&config.path)?;
+        let mut batch = Vec::new();
+        zone.load(&config.path, &mut batch)?;
+        if !batch.is_empty() {
+            let mut unlink = Vec::new();
+            {
+                let mut index = zone.index.lock().unwrap();
+                for entry in batch {
+                    if index
+                        .entries
+                        .get(&entry.metadata.key)
+                        .is_some_and(|entries| {
+                            entries.iter().any(|old| {
+                                entry.metadata.replaces(&old.metadata)
+                                    && old.metadata.stored > entry.metadata.stored
+                            })
+                        })
+                    {
+                        unlink.push(entry.path);
+                    } else {
+                        let mut entry = entry;
+                        index.remove_replaced(&entry.metadata, &mut unlink);
+                        entry.seq = index.alloc_seq();
+                        index.used += entry.size;
+                        index.index_used += entry.index_size;
+                        index.lru.insert((
+                            !entry.retired,
+                            entry.accessed,
+                            entry.seq,
+                            entry.metadata.key.clone(),
+                        ));
+                        index
+                            .entries
+                            .entry(entry.metadata.key.clone())
+                            .or_default()
+                            .push(entry);
+                    }
+                }
+                zone.evict(&mut index, 0, 0, &mut unlink);
+                zone.generation.fetch_add(1, Ordering::Release);
+            }
+            unlink_paths(unlink);
+        }
         Ok(zone)
     }
 
-    fn load(&self, directory: &std::path::Path) -> Result<()> {
+    fn load(&self, directory: &std::path::Path, out: &mut Vec<Entry>) -> Result<()> {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
             let kind = entry.file_type()?;
@@ -226,7 +274,7 @@ impl Zone {
                     .to_str()
                     .is_some_and(|s| s.len() <= 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             {
-                self.load(&entry.path())?;
+                self.load(&entry.path(), out)?;
                 continue;
             }
             if !kind.is_file() {
@@ -296,43 +344,7 @@ impl Zone {
                 })
             })();
             match loaded {
-                Ok(mut entry) => {
-                    let mut unlink = Vec::new();
-                    {
-                        let mut index = self.index.lock().unwrap();
-                        if index
-                            .entries
-                            .get(&entry.metadata.key)
-                            .is_some_and(|entries| {
-                                entries.iter().any(|old| {
-                                    entry.metadata.replaces(&old.metadata)
-                                        && old.metadata.stored > entry.metadata.stored
-                                })
-                            })
-                        {
-                            unlink.push(entry.path);
-                        } else {
-                            index.remove_replaced(&entry.metadata, &mut unlink);
-                            entry.seq = index.alloc_seq();
-                            index.used += entry.size;
-                            index.index_used += entry.index_size;
-                            index.lru.insert((
-                                !entry.retired,
-                                entry.accessed,
-                                entry.seq,
-                                entry.metadata.key.clone(),
-                            ));
-                            index
-                                .entries
-                                .entry(entry.metadata.key.clone())
-                                .or_default()
-                                .push(entry);
-                            self.evict(&mut index, 0, 0, &mut unlink);
-                            self.generation.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    unlink_paths(unlink);
-                }
+                Ok(entry) => out.push(entry),
                 Err(_) => {
                     let _ = std::fs::remove_file(path);
                 }
@@ -497,15 +509,14 @@ impl Zone {
         Some((epoch, result))
     }
 
-    pub fn touch_in_memory(&self, key: &str) {
+    pub fn touch_in_memory(&self, key: &str, headers: &HeaderMap) {
         let mut index = self.index.lock().unwrap();
         let now_ms = now();
         let update = {
-            let Some(entry) = index
-                .entries
-                .get_mut(key)
-                .and_then(|v| v.iter_mut().find(|e| !e.retired))
-            else {
+            let Some(entry) = index.entries.get_mut(key).and_then(|v| {
+                v.iter_mut()
+                    .find(|e| !e.retired && e.metadata.matches(headers))
+            }) else {
                 return;
             };
             let old_accessed = entry.accessed;
@@ -563,6 +574,7 @@ impl Zone {
             file: None,
             body: Some(Vec::new()),
             reserved: META_LIMIT + 8,
+            headroom: 0,
             lock,
             expected: None,
         };
@@ -582,6 +594,41 @@ impl Zone {
         writer.temporary = Some(temporary);
         Ok(writer)
     }
+    #[cfg(test)]
+    pub(crate) fn test_budget(&self) -> (u64, u64) {
+        let index = self.index.lock().unwrap();
+        (index.used, index.reserved)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_entry_paths(&self, key: &str) -> Vec<PathBuf> {
+        let index = self.index.lock().unwrap();
+        index
+            .entries
+            .get(key)
+            .map(|v| v.iter().map(|e| e.path.clone()).collect())
+            .unwrap_or_default()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_age_entries(&self, key: &str, delta_ms: u64) {
+        let mut index = self.index.lock().unwrap();
+        let Index { entries, lru, .. } = &mut *index;
+        lru.clear();
+        if let Some(list) = entries.get_mut(key) {
+            for e in list {
+                e.accessed = e.accessed.saturating_sub(delta_ms);
+                lru.insert((!e.retired, e.accessed, e.seq, key.to_owned()));
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_accessed_times(&self, key: &str) -> Vec<u64> {
+        let index = self.index.lock().unwrap();
+        index
+            .entries
+            .get(key)
+            .map(|v| v.iter().map(|e| e.accessed).collect())
+            .unwrap_or_default()
+    }
 }
 
 pub(crate) struct Writer {
@@ -591,25 +638,38 @@ pub(crate) struct Writer {
     file: Option<BufWriter<tokio::fs::File>>,
     body: Option<Vec<u8>>,
     reserved: u64,
+    headroom: u64,
     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     pub expected: Option<u64>,
 }
 impl Writer {
     pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let size = bytes.len() as u64;
-        let mut unlink = Vec::new();
-        {
-            let mut index = self.zone.index.lock().unwrap();
-            let ok = self.zone.evict(&mut index, size, 0, &mut unlink);
-            if !ok {
-                drop(index);
-                unlink_paths(unlink);
-                anyhow::bail!("cache disk budget exhausted");
+        if size <= self.headroom {
+            self.headroom -= size;
+        } else {
+            let extra = size - self.headroom;
+            let batch_want = extra.max((64 * 1024).min(self.zone.config.max_size / 4).max(extra));
+            let mut unlink = Vec::new();
+            {
+                let mut index = self.zone.index.lock().unwrap();
+                let granted = if batch_want > extra
+                    && self.zone.evict(&mut index, batch_want, 0, &mut unlink)
+                {
+                    batch_want
+                } else if self.zone.evict(&mut index, extra, 0, &mut unlink) {
+                    extra
+                } else {
+                    drop(index);
+                    unlink_paths(unlink);
+                    anyhow::bail!("cache disk budget exhausted");
+                };
+                index.reserved += granted;
+                self.reserved += granted;
+                self.headroom = granted - extra;
             }
-            index.reserved += size;
-            self.reserved += size;
+            unlink_paths(unlink);
         }
-        unlink_paths(unlink);
         if let Some(buf) = &mut self.body {
             if buf.len().saturating_add(bytes.len()) <= RAM_ENTRY_LIMIT {
                 buf.extend_from_slice(bytes);
@@ -660,11 +720,10 @@ impl Writer {
                 if let Some(entries) = index.entries.get_mut(&meta.key) {
                     for entry in entries {
                         if !entry.retired && !meta.same_vary_fields(&entry.metadata) {
-                            // An old selector must stop matching immediately, even
-                            // while its open file still counts against the budget.
+                            // An old selector must stop matching immediately, even while its
+                            // open file still counts against the budget and serves active readers.
                             entry.retired = true;
                             retired_updates.push((entry.accessed, entry.seq));
-                            unlink.push(entry.path.clone());
                         }
                     }
                 }
@@ -732,7 +791,13 @@ impl Writer {
 }
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.zone.index.lock().unwrap().reserved -= self.reserved;
+        if self.reserved > 0 {
+            self.zone
+                .index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserved -= self.reserved;
+        }
     }
 }
 

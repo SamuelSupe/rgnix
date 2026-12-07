@@ -1,28 +1,39 @@
 struct rate_key { u64 id; u8 address[16]; u32 version; u16 port, pad; };
 struct set_key { u32 prefix, set, version; u8 address[16]; };
 struct set_value { u64 expires; u32 prefix, pad; };
+struct ban_key { u32 prefix, version; u8 address[16]; };
+struct ban_value { u64 expires; u32 prefix, pad; };
+struct syncookie_state { u64 active_until_ns, syn_count, challenge_count, valid_count, invalid_count; };
 struct rule_count { u64 packets, bytes; };
 struct settings {
     u32 observe, malformed, unsupported, fragments;
     u32 destinations, port_count, protocol_count, sample_every;
-    u32 event_rate, ceiling_rate, ceiling_burst, pad;
+    u32 event_rate, ceiling_rate, ceiling_burst, rate_mode;
     u64 ceiling_id;
-    u16 ports[32]; u8 protocols[16];
+    u32 syncookie_enabled, syncookie_mss, dynamic_bans_enabled, encap_mode;
+    u16 vxlan_port, pad1;
+    u32 rate_divisor;
+    u16 ports[32];
+    u8 protocols[16];
 };
-struct owner { u64 magic, netns; u32 ifindex, mode; };
+struct owner { u64 magic, netns; u32 ifindex, mode, abi_version, hook_kind; };
 struct event { u64 timestamp; u32 length, rule, reason, observed; u8 src[16], dst[16]; u16 src_port, dst_port; u8 version, protocol; u16 pad; };
 MAP(rgnix_owner, 2, u32, struct owner, 1, 0);
 MAP(rgnix_config, 2, u32, struct settings, 1, 0);
 MAP(rgnix_rates, 1, u64, u64, 256, 0);
 MAP(rgnix_keys, 9, struct rate_key, u64, 65536, 0);
+MAP(rgnix_rates_pcpu, 5, u64, u64, 256, 0);
+MAP(rgnix_keys_pcpu, 10, struct rate_key, u64, 65536, 0);
 MAP(rgnix_sets, 11, struct set_key, struct set_value, 16416, 1);
+MAP(rgnix_dynamic_bans, 11, struct ban_key, struct ban_value, 65536, 1);
+MAP(rgnix_syncookie_state, 2, u32, struct syncookie_state, 1, 0);
 MAP(rgnix_rules, 6, u32, struct rule_count, 408, 0);
 struct { int (*type)[27]; int (*max_entries)[262144]; } rgnix_events SEC(".maps");
 static long (*map_update)(void *, const void *, const void *, u64) = (void *)2;
 static long (*ring_output)(void *, void *, u64, u64) = (void *)130;
 static u32 (*random_u32)(void) = (void *)7;
 
-static __always_inline int bucket(u64 *state, u64 now, u32 rate, u32 burst, u32 cost, struct packet *p, int account) {
+static __always_inline int bucket_cas(u64 *state, u64 now, u32 rate, u32 burst, u32 cost, struct packet *p, int account) {
     if (!state) { if (account) count(7); p->reason = 7; return 0; }
     // GCRA encodes the remaining token debt in one atomic timestamp. Rounding up
     // intentionally errs towards throttling; reloads share this state by rule ID.
@@ -38,12 +49,57 @@ static __always_inline int bucket(u64 *state, u64 now, u32 rate, u32 burst, u32 
     }
     if (account) count(6); p->reason = 6; return 0;
 }
-static __always_inline int token_rate(struct packet *p, u64 id, u32 kind, u32 prefix4, u32 prefix6, u32 rate, u32 burst, u32 cost, int account) {
+static __always_inline int bucket_local(u64 *state, u64 now, u32 rate, u32 burst, u32 cost, struct packet *p, int account) {
+    if (!state) { if (account) count(7); p->reason = 7; return 0; }
+    u64 interval = (1000000000ULL + rate - 1) / rate;
+    u64 allowance = (u64)burst * interval;
+    if (cost > burst) { if (account) count(3); p->reason = 4; return 0; }
+    u64 old = *state;
+    u64 next = (old > now ? old : now) + (u64)cost * interval;
+    if (next - now > allowance) { if (account) count(3); p->reason = 4; return 0; }
+    *state = next;
+    return 1;
+}
+static __noinline int token_rate(struct packet *p, const struct settings *cfg, u64 id, u64 flags_cost, u64 rate_burst) {
+    u32 kind = (u32)(flags_cost & 0xffU);
+    u32 prefix4 = (u32)((flags_cost >> 8) & 0xffU);
+    u32 prefix6 = (u32)((flags_cost >> 16) & 0xffU);
+    int account = (int)((flags_cost >> 24) & 0x1U);
+    u32 cost = (u32)(flags_cost >> 32);
+    u32 rate = (u32)(rate_burst >> 32);
+    u32 burst = (u32)(rate_burst & 0xffffffffU);
+    if (!rate || !burst) { if (account) count(7); p->reason = 7; return 0; }
     u64 now = ktime_ns(), initial = now;
+    u32 per_cpu = cfg && cfg->rate_mode == 1 && account;
+    if (per_cpu) {
+        u32 div = cfg->rate_divisor > 1 ? cfg->rate_divisor : 1;
+        rate = rate / div;
+        if (!rate) rate = 1;
+        burst = burst / div;
+        if (!burst) burst = 1;
+        if (!kind) {
+            u64 *state = map_lookup(&rgnix_rates_pcpu, &id);
+            if (!state) { map_update(&rgnix_rates_pcpu, &id, &initial, 1); state = map_lookup(&rgnix_rates_pcpu, &id); }
+            return bucket_local(state, now, rate, burst, cost, p, account);
+        }
+        struct rate_key key = { .id = id, .version = p->version };
+        if (kind == 1 || kind == 3) {
+            __builtin_memcpy(key.address, p->src, 16);
+            if (p->version == 4 && prefix4 == 24) key.address[3] = 0;
+            if (p->version == 6 && prefix6 == 64) __builtin_memset(key.address + 8, 0, 8);
+        }
+        if (kind == 2 || kind == 3) key.port = p->dst_port;
+        u64 *state = map_lookup(&rgnix_keys_pcpu, &key);
+        if (!state) {
+            if (!map_update(&rgnix_keys_pcpu, &key, &initial, 1)) count(8);
+            state = map_lookup(&rgnix_keys_pcpu, &key);
+        }
+        return bucket_local(state, now, rate, burst, cost, p, account);
+    }
     if (!kind) {
         u64 *state = map_lookup(&rgnix_rates, &id);
         if (!state) { map_update(&rgnix_rates, &id, &initial, 1); state = map_lookup(&rgnix_rates, &id); }
-        return bucket(state, now, rate, burst, cost, p, account);
+        return bucket_cas(state, now, rate, burst, cost, p, account);
     }
     struct rate_key key = { .id = id, .version = p->version };
     if (kind == 1 || kind == 3) {
@@ -57,7 +113,7 @@ static __always_inline int token_rate(struct packet *p, u64 id, u32 kind, u32 pr
         if (!map_update(&rgnix_keys, &key, &initial, 1)) count(8);
         state = map_lookup(&rgnix_keys, &key);
     }
-    return bucket(state, now, rate, burst, cost, p, account);
+    return bucket_cas(state, now, rate, burst, cost, p, account);
 }
 static __always_inline int in_set(struct packet *p, u32 set, u32 destination) {
     if (p->version != 4 && p->version != 6) return 0;
@@ -78,7 +134,24 @@ static __always_inline int in_set(struct packet *p, u32 set, u32 destination) {
     }
     return 0;
 }
-static __always_inline int in_scope(struct packet *p, const struct settings *cfg) {
+static __noinline int in_dynamic_ban(struct packet *p) {
+    if (p->version != 4 && p->version != 6) return 0;
+    struct ban_key key = { .prefix = p->version == 4 ? 64 : 160, .version = p->version };
+    __builtin_memcpy(key.address, p->src, 16);
+    u64 now = 0;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 129; i++) {
+        struct ban_value *value = map_lookup(&rgnix_dynamic_bans, &key);
+        if (!value) return 0;
+        if (!value->expires) return 1;
+        if (!now) now = ktime_ns();
+        if (value->expires > now) return 1;
+        if (value->prefix <= 32 || value->prefix > 160) return 0;
+        key.prefix = value->prefix - 1;
+    }
+    return 0;
+}
+static __noinline int in_scope(struct packet *p, const struct settings *cfg) {
     if (cfg->destinations && !in_set(p, 0xffffffff, 1)) return 0;
     if (cfg->port_count) {
         if (!p->ports) return 0;
@@ -104,10 +177,10 @@ static __always_inline void record_rule(u32 rule, u32 action, struct packet *p) 
     struct rule_count *value = map_lookup(&rgnix_rules, &key);
     if (value) { value->packets++; value->bytes += p->length; }
 }
-static __always_inline void sample_drop(struct packet *p, const struct settings *cfg, u32 rule) {
+static __noinline void sample_drop(struct packet *p, const struct settings *cfg, u32 rule) {
     if (!cfg->sample_every || !cfg->event_rate || random_u32() % cfg->sample_every) return;
     u8 reason = p->reason;
-    if (!token_rate(p, 0, 0, 0, 0, cfg->event_rate, cfg->event_rate, 1, 0)) { p->reason = reason; count(9); return; }
+    if (!token_rate(p, cfg, 0, (1ULL << 32), ((u64)cfg->event_rate << 32) | (u64)cfg->event_rate)) { p->reason = reason; count(9); return; }
     struct event event = { .timestamp = ktime_ns(), .length = p->length, .rule = rule, .reason = reason,
         .observed = cfg->observe, .src_port = p->src_port, .dst_port = p->dst_port, .version = p->version, .protocol = p->protocol };
     __builtin_memcpy(event.src, p->src, 16); __builtin_memcpy(event.dst, p->dst, 16);

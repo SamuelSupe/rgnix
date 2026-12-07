@@ -1,12 +1,12 @@
 use super::{
-    config::{self, Action},
+    config::{self, Action, EncapMode, RateMode},
     kernel::Loaded,
 };
 use anyhow::{Context, Result, ensure};
 use aya::{
     Pod,
     maps::{
-        Array, HashMap, PerCpuArray,
+        Array, HashMap, PerCpuArray, PerCpuHashMap,
         lpm_trie::{Key, LpmTrie},
     },
 };
@@ -16,7 +16,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const OWNER_MAGIC: u64 = 0x52474e4958584432;
+pub const OWNER_MAGIC: u64 = 0x52474e4958584433;
+pub const OWNER_MAGIC_V2: u64 = 0x52474e4958584432;
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct OwnerV2 {
+    pub magic: u64,
+    pub netns: u64,
+    pub ifindex: u32,
+    pub mode: u32,
+}
+unsafe impl Pod for OwnerV2 {}
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Owner {
@@ -24,29 +34,46 @@ pub struct Owner {
     pub netns: u64,
     pub ifindex: u32,
     pub mode: u32,
+    pub abi_version: u32,
+    pub hook_kind: u32,
 }
 // These ABI structs contain only initialized integers/arrays, with explicit padding.
 unsafe impl Pod for Owner {}
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Settings {
-    observe: u32,
-    malformed: u32,
-    unsupported: u32,
-    fragments: u32,
-    destinations: u32,
-    port_count: u32,
-    protocol_count: u32,
-    sample_every: u32,
-    event_rate: u32,
-    ceiling_rate: u32,
-    ceiling_burst: u32,
-    pad: u32,
-    ceiling_id: u64,
-    ports: [u16; 32],
-    protocols: [u8; 16],
+pub(super) struct Settings {
+    pub observe: u32,
+    pub malformed: u32,
+    pub unsupported: u32,
+    pub fragments: u32,
+    pub destinations: u32,
+    pub port_count: u32,
+    pub protocol_count: u32,
+    pub sample_every: u32,
+    pub event_rate: u32,
+    pub ceiling_rate: u32,
+    pub ceiling_burst: u32,
+    pub rate_mode: u32,
+    pub ceiling_id: u64,
+    pub syncookie_enabled: u32,
+    pub syncookie_mss: u32,
+    pub dynamic_bans_enabled: u32,
+    pub encap_mode: u32,
+    pub vxlan_port: u16,
+    pub pad1: u16,
+    pub rate_divisor: u32,
+    pub ports: [u16; 32],
+    pub protocols: [u8; 16],
 }
 unsafe impl Pod for Settings {}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct BanValue {
+    pub expires: u64,
+    pub prefix: u32,
+    pub pad: u32,
+}
+unsafe impl Pod for BanValue {}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SetValue {
@@ -117,10 +144,22 @@ impl Loaded {
             event_rate: config.event_max_per_second,
             ceiling_rate: config.ceiling_pps,
             ceiling_burst: config.ceiling_burst,
-            pad: 0,
+            rate_mode: u32::from(matches!(config.rate_mode, RateMode::PerCpu)),
             ceiling_id: config::id(
                 format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes(),
             ),
+            syncookie_enabled: u32::from(config.syncookie.enabled),
+            syncookie_mss: u32::from(config.syncookie.mss),
+            dynamic_bans_enabled: u32::from(config.dynamic_bans.enabled),
+            encap_mode: match config.scope.encap {
+                EncapMode::None => 0,
+                EncapMode::Ipip => 1,
+                EncapMode::Gre => 2,
+                EncapMode::Vxlan => 3,
+            },
+            vxlan_port: config.scope.vxlan_port,
+            pad1: 0,
+            rate_divisor: 1,
             ports: [0; 32],
             protocols: [0; 16],
         };
@@ -147,6 +186,7 @@ impl Loaded {
                 0,
                 Owner {
                     magic: OWNER_MAGIC,
+                    abi_version: config::ABI,
                     ..Default::default()
                 },
                 0,
@@ -204,6 +244,17 @@ impl Loaded {
         }
         Ok(())
     }
+    pub fn set_rate_divisor(&mut self, divisor: u32) -> Result<()> {
+        let mut map: Array<_, Settings> = Array::try_from(
+            self.bpf
+                .map_mut("rgnix_config")
+                .context("missing settings map")?,
+        )?;
+        let mut settings = map.get(&0, 0)?;
+        settings.rate_divisor = divisor.max(1);
+        map.set(0, settings, 0)?;
+        Ok(())
+    }
     pub fn bind_owner(&mut self, identity: Owner) -> Result<()> {
         let mut owner: Array<_, Owner> = Array::try_from(self.bpf.map_mut("rgnix_owner").unwrap())?;
         let previous = owner.get(&0, 0)?;
@@ -214,9 +265,9 @@ impl Loaded {
         owner.set(0, identity, 0)?;
         Ok(())
     }
-    pub fn all_stats(&self) -> Result<[u64; 16]> {
+    pub fn all_stats(&self) -> Result<[u64; 32]> {
         let map: PerCpuArray<_, u64> = PerCpuArray::try_from(self.bpf.map("rgnix_stats").unwrap())?;
-        let mut result = [0; 16];
+        let mut result = [0; 32];
         for (i, value) in result.iter_mut().enumerate() {
             *value = map.get(&(i as u32), 0)?.iter().copied().sum();
         }
@@ -230,8 +281,8 @@ impl Loaded {
             "unsupported",
             "fragment",
             "global_ceiling",
-            "reserved6",
-            "reserved7",
+            "syncookie",
+            "dynamic_ban",
         ];
         if slot < 8 {
             SYSTEM[slot as usize].into()
@@ -269,6 +320,18 @@ impl Loaded {
         Ok(rows)
     }
     pub fn rate_entries(&self) -> Result<usize> {
+        if matches!(self.candidate.config.rate_mode, RateMode::PerCpu) {
+            let map: PerCpuHashMap<_, [u8; 32], u64> = PerCpuHashMap::try_from(
+                self.bpf
+                    .map("rgnix_keys_pcpu")
+                    .context("missing percpu keyed rates")?,
+            )?;
+            return Ok(map
+                .keys()
+                .take(config::RATE_CAPACITY as usize)
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .len());
+        }
         let map: HashMap<_, [u8; 32], u64> =
             HashMap::try_from(self.bpf.map("rgnix_keys").context("missing keyed rates")?)?;
         // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
@@ -296,6 +359,18 @@ impl Loaded {
                 map.remove(&key)?;
             }
         }
+        if let Some(pcpu_map) = self.bpf.map_mut("rgnix_rates_pcpu") {
+            let mut pcpu: PerCpuHashMap<_, u64, u64> = PerCpuHashMap::try_from(pcpu_map)?;
+            let keys: Vec<_> = pcpu
+                .keys()
+                .take(256)
+                .collect::<std::result::Result<_, _>>()?;
+            for key in keys {
+                if !ids.contains(&key) {
+                    pcpu.remove(&key)?;
+                }
+            }
+        }
         Ok(())
     }
     pub fn events(&mut self) -> Result<Vec<Event>> {
@@ -313,4 +388,76 @@ impl Loaded {
         }
         Ok(events)
     }
+    pub fn upsert_dynamic_ban(&mut self, cidr: ipnet::IpNet, ttl_secs: u64) -> Result<()> {
+        let mut bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
+            self.bpf
+                .map_mut("rgnix_dynamic_bans")
+                .context("missing rgnix_dynamic_bans map")?,
+        )?;
+        let mono = monotonic_ns();
+        let expires = if ttl_secs == 0 {
+            0
+        } else {
+            mono.saturating_add(ttl_secs.saturating_mul(1_000_000_000))
+        };
+        let (key, prefix) = ban_lpm_key(cidr);
+        bans.insert(
+            &key,
+            BanValue {
+                expires,
+                prefix,
+                pad: 0,
+            },
+            0,
+        )?;
+        Ok(())
+    }
+    pub fn delete_dynamic_ban(&mut self, cidr: ipnet::IpNet) -> Result<()> {
+        let mut bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
+            self.bpf
+                .map_mut("rgnix_dynamic_bans")
+                .context("missing rgnix_dynamic_bans map")?,
+        )?;
+        let (key, _) = ban_lpm_key(cidr);
+        bans.remove(&key)?;
+        Ok(())
+    }
+    pub fn prune_dynamic_bans(&mut self) -> Result<(usize, usize)> {
+        let mut bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
+            self.bpf
+                .map_mut("rgnix_dynamic_bans")
+                .context("missing rgnix_dynamic_bans map")?,
+        )?;
+        let now = monotonic_ns();
+        let mut active = 0usize;
+        let mut expired = Vec::new();
+        for item in bans.iter().take(config::DYNAMIC_BAN_CAPACITY as usize) {
+            let (key, value) = item?;
+            if value.expires != 0 && value.expires <= now {
+                expired.push(key);
+            } else {
+                active += 1;
+            }
+        }
+        let purged = expired.len();
+        for key in expired {
+            let _ = bans.remove(&key);
+        }
+        Ok((active, purged))
+    }
+}
+fn ban_lpm_key(cidr: ipnet::IpNet) -> (Key<[u8; 20]>, u32) {
+    let mut bytes = [0u8; 20];
+    let bits = cidr.prefix_len() as u32;
+    match cidr.trunc() {
+        ipnet::IpNet::V4(net) => {
+            bytes[..4].copy_from_slice(&4u32.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&net.network().octets());
+        }
+        ipnet::IpNet::V6(net) => {
+            bytes[..4].copy_from_slice(&6u32.to_ne_bytes());
+            bytes[4..].copy_from_slice(&net.network().octets());
+        }
+    }
+    (Key::new(32 + bits, bytes), 32 + bits)
 }

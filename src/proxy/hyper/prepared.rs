@@ -43,6 +43,7 @@ pub(super) struct PreparedRoute {
     pub cache: Option<Arc<crate::cache::Zone>>,
     pub route: Arc<Route>,
     pub plain: Option<super::plain::Action>,
+    pub fast_scripts: Box<[Arc<crate::script::fast::FastRequestPlan>]>,
     pub targets: HashMap<String, PreparedTarget>,
     pub request_headers: Vec<(HeaderName, Value)>,
     pub response_headers: Vec<(HeaderName, Value, bool)>,
@@ -78,6 +79,7 @@ struct Clients {
     inline: Vec<OnceLock<Arc<super::inline::Client>>>,
     observer: super::inline::Observer,
     worker_budgets: Vec<hyper_util::client::legacy::IdlePoolBudget>,
+    worker_siblings: Vec<super::inline::Siblings>,
     maximum: usize,
     keepalive: std::time::Duration,
 }
@@ -91,10 +93,11 @@ impl PreparedTarget {
             worker % clients.inline.len()
         };
         clients.inline[idx].get_or_init(|| {
-            super::inline::Client::new(
+            super::inline::Client::new_with_siblings(
                 clients.connector.clone(),
                 clients.observer.clone(),
                 clients.worker_budgets[idx].clone(),
+                Some(clients.worker_siblings[idx].clone()),
                 clients.maximum,
                 clients.keepalive,
             )
@@ -221,6 +224,9 @@ impl Prepared {
                 hyper_util::client::legacy::IdlePoolBudget::new((pool_size / workers.max(1)).max(1))
             })
             .collect();
+        let worker_siblings: Vec<super::inline::Siblings> = (0..workers.max(1))
+            .map(|_| Arc::new(std::sync::Mutex::new(Vec::new())))
+            .collect();
         for host in &snapshot.hosts {
             for route in &host.routes {
                 let settings = &route.settings;
@@ -311,7 +317,7 @@ impl Prepared {
                         let observed = backend.clone();
                         let observer: super::inline::Observer = Arc::new(move |reused, elapsed| {
                             if let Some(metrics) = observed.metrics(&observer_telemetry, &label) {
-                                metrics.connect[usize::from(reused)].observe(elapsed.as_secs_f64());
+                                metrics.connect[usize::from(reused)].observe_duration(elapsed);
                                 return;
                             }
                             let label = observer_telemetry.label("backend", &label);
@@ -352,6 +358,7 @@ impl Prepared {
                             inline: (0..client_workers).map(|_| OnceLock::new()).collect(),
                             observer,
                             worker_budgets: worker_budgets[..client_workers].to_vec(),
+                            worker_siblings: worker_siblings[..client_workers].to_vec(),
                             maximum: pool_size / client_workers,
                             keepalive: settings.keepalive,
                             builder,
@@ -407,12 +414,25 @@ impl Prepared {
                         _ => None,
                     },
                     cache.as_ref(),
+                    workers,
                 )?;
+                let fast_scripts: Box<[Arc<crate::script::fast::FastRequestPlan>]> = route
+                    .script
+                    .as_ref()
+                    .and_then(|s| s.fast_request.as_deref())
+                    .map(|plan| {
+                        (0..workers.max(1))
+                            .map(|_| plan.clone_isolated())
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice()
+                    })
+                    .unwrap_or_default();
                 route_ids.insert((host.listener, Arc::as_ptr(route) as usize), routes.len());
                 routes.push(PreparedRoute {
                     cache,
                     route: route.clone(),
                     plain,
+                    fast_scripts,
                     targets,
                     request_headers,
                     response_headers,

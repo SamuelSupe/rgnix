@@ -355,7 +355,10 @@ fn prop_b34_xdp_boolean_predicate_codegen_and_config() {
                     return Err("unbalanced C delimiters in generated XDP code".into());
                 }
             }
-            if parens != 0 || braces != 0 || !c_code.contains("int policy(struct packet *p)") {
+            if parens != 0
+                || braces != 0
+                || !c_code.contains("int policy(struct packet *p, const struct settings *cfg)")
+            {
                 return Err(format!(
                     "malformed C codegen: parens={parens} braces={braces}"
                 ));

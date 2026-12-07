@@ -94,9 +94,7 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         );
     }
     input.history.strict = candidate.uid();
-    let items = input.resources.entry(kind.clone()).or_default();
-    items.retain(|o| o.namespace().as_deref() != Some(&namespace) || o.name_any() != name);
-    items.push(Arc::new(candidate));
+    input.resources.upsert(&kind, Arc::new(candidate));
     let isolated = shared.preview();
     let (built, _) = build::build(&input.resources, &input.options, &isolated, input.history);
     let mut errors = vec![];

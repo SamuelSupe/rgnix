@@ -1,8 +1,9 @@
 pub mod artifact;
-mod budget;
+pub(crate) mod budget;
 mod codegen;
 pub mod config;
 pub use config::PluginConfig;
+pub(crate) mod fast;
 mod headers;
 pub use headers::RequestHeaders;
 pub(crate) mod json;
@@ -10,7 +11,7 @@ mod queue;
 pub(crate) mod rcu;
 pub(crate) mod syntax;
 pub mod tools;
-mod v2;
+pub(crate) mod v2;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -117,6 +118,7 @@ pub struct CompiledScript {
     pub digest: String,
     pub abi: PluginAbi,
     pub has_response_hook: bool,
+    pub(crate) fast_request: Option<Arc<fast::FastRequestPlan>>,
     engine: Engine,
     instance_pre: InstancePre<Host>,
     constants: Arc<str>,
@@ -224,15 +226,51 @@ pub struct ResponseOutcome {
     pub trace_attrs: Vec<(String, String)>,
     pub metrics: Vec<(String, u64)>,
 }
+enum HookFn {
+    V1(wasmtime::TypedFunc<(), i64>),
+    V2(wasmtime::TypedFunc<(), i32>),
+}
+
+impl HookFn {
+    #[inline]
+    fn resolve(
+        instance: &Instance,
+        store: &mut Store<Host>,
+        abi: PluginAbi,
+        name: &str,
+    ) -> Result<Self> {
+        match abi {
+            PluginAbi::V1 => Ok(Self::V1(
+                instance.get_typed_func::<(), i64>(&mut *store, name)?,
+            )),
+            PluginAbi::V2 => Ok(Self::V2(
+                instance.get_typed_func::<(), i32>(&mut *store, name)?,
+            )),
+        }
+    }
+
+    #[inline]
+    fn call(&self, store: &mut Store<Host>) -> Result<i64> {
+        match self {
+            Self::V1(func) => func.call(store, ()),
+            Self::V2(func) => Ok(i64::from(func.call(store, ())?)),
+        }
+    }
+}
+
 pub struct Execution {
     abi: PluginAbi,
     store: Store<Host>,
-    instance: Instance,
+    cached_memory: Option<wasmtime::Memory>,
+    cached_globals: Vec<wasmtime::Global>,
+    on_request: HookFn,
+    on_response: Option<HookFn>,
 }
 pub struct Host {
     constants: Arc<str>,
     plugin_config: Option<Arc<PluginConfig>>,
     request: Arc<RequestData>,
+    guest_memory: Option<wasmtime::Memory>,
     outcome: RequestOutcome,
     decision_set: bool,
     reply_in_progress: Option<ReplySpec>,
@@ -413,18 +451,21 @@ impl Compiler {
         ))
     }
     fn build(&self, bytes: &[u8], wasm: bool) -> Result<Arc<CompiledScript>> {
-        let binary = if wasm {
+        let (binary, fast_request) = if wasm {
             ensure!(
                 has_wasm_magic(bytes),
                 "invalid Wasm binary: missing \\0asm magic header"
             );
-            bytes.to_vec()
+            (bytes.to_vec(), None)
         } else {
             ensure!(
                 !has_wasm_magic(bytes),
                 "RGL source cannot start with \\0asm magic header"
             );
-            compile(std::str::from_utf8(bytes)?)?
+            let source = std::str::from_utf8(bytes)?;
+            let binary = compile(source)?;
+            let fast_request = fast::FastRequestPlan::compile(source);
+            (binary, fast_request)
         };
         let mut constants = None;
         let mut declared_abi: Option<PluginAbi> = None;
@@ -558,8 +599,11 @@ impl Compiler {
                         Arc::<[u8]>::from(mem.data(&probe_store)),
                     )
                 })
-            } else {
+            } else if inspection.memories == 0 {
                 Some((0, Arc::from([])))
+            } else {
+                // Private unexported linear memory cannot be zeroed or restored across requests.
+                None
             };
             if let Some((initial_pages, initial_memory)) = mem_ok {
                 let mut snap_globals = Vec::with_capacity(global_export_names.len());
@@ -600,10 +644,13 @@ impl Compiler {
             None
         };
         let reuse_shards = (0..REUSE_SHARDS).map(|_| Mutex::new(Vec::new())).collect();
+        let has_response_hook = module.get_export("on_response").is_some();
+        let fast_request = (!has_response_hook).then_some(fast_request).flatten();
         let script = Arc::new(CompiledScript {
             digest: raw_digest,
             abi,
-            has_response_hook: module.get_export("on_response").is_some(),
+            has_response_hook,
+            fast_request,
             engine: self.engine.clone(),
             instance_pre,
             constants: constants.unwrap_or_default(),
@@ -617,39 +664,7 @@ impl Compiler {
             reg.retain(|w| w.strong_count() > 0);
             reg.push(Arc::downgrade(&script));
         }
-        let mut execution = script.instantiate(Arc::default(), None, None)?;
-        match abi {
-            PluginAbi::V1 => {
-                execution
-                    .instance
-                    .get_typed_func::<(), i64>(&mut execution.store, "on_request")
-                    .context("rgnix_v1 plugin must export on_request() -> i64")?;
-                if execution
-                    .instance
-                    .get_export(&mut execution.store, "on_response")
-                    .is_some()
-                {
-                    execution
-                        .instance
-                        .get_typed_func::<(), i64>(&mut execution.store, "on_response")?;
-                }
-            }
-            PluginAbi::V2 => {
-                execution
-                    .instance
-                    .get_typed_func::<(), i32>(&mut execution.store, "on_request")
-                    .context("rgnix_v2 plugin must export on_request() -> i32")?;
-                if execution
-                    .instance
-                    .get_export(&mut execution.store, "on_response")
-                    .is_some()
-                {
-                    execution
-                        .instance
-                        .get_typed_func::<(), i32>(&mut execution.store, "on_response")?;
-                }
-            }
-        }
+        let _execution = script.instantiate(Arc::default(), None, None)?;
         Ok(script)
     }
 }
@@ -708,6 +723,11 @@ fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
 }
 
 impl CompiledScript {
+    #[cfg(test)]
+    pub(crate) fn has_reuse_template(&self) -> bool {
+        self.reuse_template.is_some()
+    }
+
     fn fuel_for(&self, config: Option<&Arc<PluginConfig>>) -> u64 {
         config.and_then(|c| c.fuel).unwrap_or(match self.abi {
             PluginAbi::V1 => FUEL,
@@ -721,48 +741,13 @@ impl CompiledScript {
         plugin_config: Option<Arc<PluginConfig>>,
         phase_ctx: Option<Box<[u8]>>,
     ) -> Result<Execution> {
-        let initial = request.method.len()
-            + request.path.len()
-            + request.query.len()
-            + request.host.len()
-            + request.remote_addr.len()
-            + request.body.as_ref().map_or(0, |body| body.bytes.len())
-            + request
-                .claims
-                .iter()
-                .map(|(k, v)| k.len() + v.len() + 64)
-                .sum::<usize>()
-            + request.headers.host_bytes();
-        ensure!(
-            initial <= HOST_LIMIT,
-            "request metadata exceeds plugin host limit"
-        );
+        let initial = Self::request_host_bytes(&request)?;
         let fuel = self.fuel_for(plugin_config.as_ref());
-        let host = Host {
-            constants: self.constants.clone(),
-            plugin_config,
-            request,
-            outcome: RequestOutcome::default(),
-            decision_set: false,
-            reply_in_progress: None,
-            response: false,
-            status: 0,
-            response_headers: BTreeMap::new(),
-            response_header_map: None,
-            response_edits: Vec::new(),
-            phase_ctx,
-            logs: Vec::new(),
-            dropped_logs: 0,
-            strings: vec![],
-            allocated: initial,
-            limits: StoreLimitsBuilder::new()
-                .memory_size(MEMORY_LIMIT)
-                .memories(1)
-                .tables(if self.abi == PluginAbi::V2 { 1 } else { 0 })
-                .instances(1)
-                .trap_on_grow_failure(true)
-                .build(),
-        };
+        let mut host = Host::new_empty(self.constants.clone(), self.abi);
+        host.plugin_config = plugin_config;
+        host.request = request;
+        host.phase_ctx = phase_ctx;
+        host.allocated = initial;
         let mut store = Store::new(&self.engine, host);
         store.limiter(|host| &mut host.limits);
         store.set_fuel(fuel)?;
@@ -776,20 +761,46 @@ impl CompiledScript {
                 }
             }
         };
+        let cached_memory = instance.get_memory(&mut store, "memory");
         ensure!(
-            !self.requires_memory || instance.get_memory(&mut store, "memory").is_some(),
+            !self.requires_memory || cached_memory.is_some(),
             "plugin import requires an exported memory"
         );
+        let on_request = HookFn::resolve(&instance, &mut store, self.abi, "on_request")
+            .with_context(|| match self.abi {
+                PluginAbi::V1 => "rgnix_v1 plugin must export on_request() -> i64",
+                PluginAbi::V2 => "rgnix_v2 plugin must export on_request() -> i32",
+            })?;
+        let on_response = if instance.get_export(&mut store, "on_response").is_some() {
+            Some(HookFn::resolve(
+                &instance,
+                &mut store,
+                self.abi,
+                "on_response",
+            )?)
+        } else {
+            None
+        };
+        let mut cached_globals = Vec::new();
+        if let Some(tmpl) = &self.reuse_template {
+            cached_globals.reserve_exact(tmpl.mutable_globals.len());
+            for (name, _) in &tmpl.mutable_globals {
+                if let Some(g) = instance.get_global(&mut store, name) {
+                    cached_globals.push(g);
+                }
+            }
+        }
         // Instantiation may execute a start function. No start-time edits survive into a request.
-        store.data_mut().outcome = RequestOutcome::default();
-        store.data_mut().decision_set = false;
-        store.data_mut().reply_in_progress = None;
-        store.data_mut().logs.clear();
-        store.data_mut().dropped_logs = 0;
+        let host = store.data_mut();
+        host.guest_memory = cached_memory;
+        host.clear_request_state();
         Ok(Execution {
             abi: self.abi,
             store,
-            instance,
+            cached_memory,
+            cached_globals,
+            on_request,
+            on_response,
         })
     }
 
@@ -805,49 +816,8 @@ impl CompiledScript {
         request: Arc<RequestData>,
         config: Option<Arc<PluginConfig>>,
     ) -> Result<(Execution, RequestOutcome)> {
-        let fuel = self.fuel_for(config.as_ref());
         let mut execution = self.instantiate(request, config, None)?;
-        execution.store.set_fuel(fuel)?;
-        let action = match self.abi {
-            PluginAbi::V1 => {
-                let func = execution
-                    .instance
-                    .get_typed_func::<(), i64>(&mut execution.store, "on_request")?;
-                func.call(&mut execution.store, ())?
-            }
-            PluginAbi::V2 => {
-                let func = execution
-                    .instance
-                    .get_typed_func::<(), i32>(&mut execution.store, "on_request")?;
-                i64::from(func.call(&mut execution.store, ())?)
-            }
-        };
-        ensure!((0..=2).contains(&action), "invalid route action");
-        let host = execution.store.data_mut();
-        if action == 2
-            && self.abi == PluginAbi::V2
-            && let Some(reply) = host.reply_in_progress.take()
-        {
-            host.outcome.decision = Decision::Reply {
-                status: reply.status,
-                headers: reply.headers,
-                body: reply.body,
-                reason: reply.reason,
-            };
-        }
-        let mut outcome = host.outcome.clone();
-        outcome.phase_ctx = host.phase_ctx.clone();
-        outcome.logs = std::mem::take(&mut host.logs);
-        outcome.dropped_logs = std::mem::take(&mut host.dropped_logs);
-        let expected = match outcome.decision {
-            Decision::Pass => 0,
-            Decision::Proxy(_) => 1,
-            Decision::Reply { .. } => 2,
-        };
-        ensure!(
-            action == expected,
-            "returned route action does not match staged decision"
-        );
+        let outcome = execution.run_request_hook(false)?;
         Ok((execution, outcome))
     }
 
@@ -899,28 +869,28 @@ impl CompiledScript {
     ) -> Result<Execution> {
         if self.reuse_template.is_some() {
             let shard = crate::telemetry::sharded::worker_slot() % REUSE_SHARDS;
-            let popped = self.reuse_shards[shard]
+            let mut popped = self.reuse_shards[shard]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop();
+            if popped.is_none() {
+                for offset in 1..REUSE_SHARDS {
+                    if let Ok(mut guard) =
+                        self.reuse_shards[(shard + offset) % REUSE_SHARDS].try_lock()
+                        && let Some(exec) = guard.pop()
+                    {
+                        popped = Some(exec);
+                        break;
+                    }
+                }
+            }
             if let Some(mut exec) = popped {
                 let initial = Self::request_host_bytes(&request)?;
                 let fuel = self.fuel_for(config.as_ref());
                 let host = exec.store.data_mut();
                 host.plugin_config = config;
                 host.request = request;
-                host.outcome = RequestOutcome::default();
-                host.decision_set = false;
-                host.reply_in_progress = None;
-                host.response = false;
-                host.status = 0;
-                host.response_headers.clear();
-                host.response_header_map = None;
-                host.response_edits.clear();
                 host.phase_ctx = phase_ctx;
-                host.logs.clear();
-                host.dropped_logs = 0;
-                host.strings.clear();
                 host.allocated = initial;
                 exec.store.set_fuel(fuel)?;
                 return Ok(exec);
@@ -933,22 +903,21 @@ impl CompiledScript {
         let Some(tmpl) = &self.reuse_template else {
             return;
         };
-        if let Some(mem) = exec.instance.get_memory(&mut exec.store, "memory") {
+        if let Some(mem) = exec.cached_memory {
             let size = mem.size(&exec.store);
-            let data_len = mem.data_size(&exec.store);
+            let data = mem.data_mut(&mut exec.store);
             if size != tmpl.initial_pages
-                || data_len > FAST_RESET_MEMORY_LIMIT
-                || data_len != tmpl.initial_memory.len()
+                || data.len() > FAST_RESET_MEMORY_LIMIT
+                || data.len() != tmpl.initial_memory.len()
             {
                 return;
             }
-            mem.data_mut(&mut exec.store)
-                .copy_from_slice(&tmpl.initial_memory);
+            data.copy_from_slice(&tmpl.initial_memory);
         }
-        for (name, val) in &tmpl.mutable_globals {
-            let Some(g) = exec.instance.get_global(&mut exec.store, name) else {
-                return;
-            };
+        if exec.cached_globals.len() != tmpl.mutable_globals.len() {
+            return;
+        }
+        for (g, (_, val)) in exec.cached_globals.iter().zip(&tmpl.mutable_globals) {
             if g.set(&mut exec.store, *val).is_err() {
                 return;
             }
@@ -956,19 +925,9 @@ impl CompiledScript {
         let host = exec.store.data_mut();
         host.plugin_config = None;
         host.request = Arc::default();
-        host.outcome = RequestOutcome::default();
-        host.decision_set = false;
-        host.reply_in_progress = None;
-        host.response = false;
-        host.status = 0;
-        host.response_headers.clear();
-        host.response_header_map = None;
-        host.response_edits.clear();
         host.phase_ctx = None;
-        host.logs.clear();
-        host.dropped_logs = 0;
-        host.strings.clear();
         host.allocated = 0;
+        host.clear_request_state();
 
         let shard = crate::telemetry::sharded::worker_slot() % REUSE_SHARDS;
         let mut bucket = self.reuse_shards[shard]
@@ -984,49 +943,8 @@ impl CompiledScript {
         request: Arc<RequestData>,
         config: Option<Arc<PluginConfig>>,
     ) -> Result<RequestOutcome> {
-        let fuel = self.fuel_for(config.as_ref());
         let mut execution = self.borrow_fast(request, config, None)?;
-        execution.store.set_fuel(fuel)?;
-        let action = match self.abi {
-            PluginAbi::V1 => {
-                let func = execution
-                    .instance
-                    .get_typed_func::<(), i64>(&mut execution.store, "on_request")?;
-                func.call(&mut execution.store, ())?
-            }
-            PluginAbi::V2 => {
-                let func = execution
-                    .instance
-                    .get_typed_func::<(), i32>(&mut execution.store, "on_request")?;
-                i64::from(func.call(&mut execution.store, ())?)
-            }
-        };
-        ensure!((0..=2).contains(&action), "invalid route action");
-        let host = execution.store.data_mut();
-        if action == 2
-            && self.abi == PluginAbi::V2
-            && let Some(reply) = host.reply_in_progress.take()
-        {
-            host.outcome.decision = Decision::Reply {
-                status: reply.status,
-                headers: reply.headers,
-                body: reply.body,
-                reason: reply.reason,
-            };
-        }
-        let mut outcome = host.outcome.clone();
-        outcome.phase_ctx = host.phase_ctx.clone();
-        outcome.logs = std::mem::take(&mut host.logs);
-        outcome.dropped_logs = std::mem::take(&mut host.dropped_logs);
-        let expected = match outcome.decision {
-            Decision::Pass => 0,
-            Decision::Proxy(_) => 1,
-            Decision::Reply { .. } => 2,
-        };
-        ensure!(
-            action == expected,
-            "returned route action does not match staged decision"
-        );
+        let outcome = execution.run_request_hook(true)?;
         self.return_fast(execution);
         Ok(outcome)
     }
@@ -1121,6 +1039,47 @@ fn export_mutable_globals(binary: &[u8], unexported: &[u32]) -> Result<(Vec<u8>,
 }
 
 impl Execution {
+    #[inline]
+    fn run_request_hook(&mut self, consume_outcome: bool) -> Result<RequestOutcome> {
+        let action = self.on_request.call(&mut self.store)?;
+        ensure!((0..=2).contains(&action), "invalid route action");
+        let abi = self.abi;
+        let host = self.store.data_mut();
+        if action == 2
+            && abi == PluginAbi::V2
+            && let Some(reply) = host.reply_in_progress.take()
+        {
+            host.outcome.decision = Decision::Reply {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+                reason: reply.reason,
+            };
+        }
+        let expected = match host.outcome.decision {
+            Decision::Pass => 0,
+            Decision::Proxy(_) => 1,
+            Decision::Reply { .. } => 2,
+        };
+        ensure!(
+            action == expected,
+            "returned route action does not match staged decision"
+        );
+        let mut outcome = if consume_outcome {
+            let mut moved = std::mem::take(&mut host.outcome);
+            // Move only phase_ctx/logs/dropped_logs; no on_response hook follows eval_request_fast.
+            moved.phase_ctx = host.phase_ctx.take();
+            moved
+        } else {
+            let mut cloned = host.outcome.clone();
+            cloned.phase_ctx = host.phase_ctx.clone();
+            cloned
+        };
+        outcome.logs = std::mem::take(&mut host.logs);
+        outcome.dropped_logs = std::mem::take(&mut host.dropped_logs);
+        Ok(outcome)
+    }
+
     pub fn response(
         &mut self,
         status: u16,
@@ -1157,13 +1116,9 @@ impl Execution {
         headers: BTreeMap<String, String>,
         header_map: Option<http::HeaderMap>,
     ) -> Result<ResponseOutcome> {
-        if self
-            .instance
-            .get_export(&mut self.store, "on_response")
-            .is_none()
-        {
+        let Some(on_response) = &self.on_response else {
             return Ok(ResponseOutcome::default());
-        }
+        };
         let extra = match &header_map {
             Some(map) => map
                 .iter()
@@ -1193,18 +1148,7 @@ impl Execution {
         host.logs.clear();
         host.dropped_logs = 0;
         self.store.set_fuel(fuel)?;
-        match self.abi {
-            PluginAbi::V1 => {
-                self.instance
-                    .get_typed_func::<(), i64>(&mut self.store, "on_response")?
-                    .call(&mut self.store, ())?;
-            }
-            PluginAbi::V2 => {
-                self.instance
-                    .get_typed_func::<(), i32>(&mut self.store, "on_response")?
-                    .call(&mut self.store, ())?;
-            }
-        }
+        on_response.call(&mut self.store)?;
         let host = self.store.data_mut();
         Ok(ResponseOutcome {
             edits: std::mem::take(&mut host.response_edits),
@@ -1216,6 +1160,224 @@ impl Execution {
     }
 }
 
+#[inline]
+fn overlay_tail<'a>(ops: &'a [HeaderOp], name: &str) -> (bool, Option<&'a str>, &'a [HeaderOp]) {
+    for (idx, op) in ops.iter().enumerate().rev() {
+        match op {
+            HeaderOp::Set(k, v) if k.eq_ignore_ascii_case(name) => {
+                return (false, Some(v.as_str()), &ops[idx + 1..]);
+            }
+            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => {
+                return (false, None, &ops[idx + 1..]);
+            }
+            _ => {}
+        }
+    }
+    (true, None, ops)
+}
+
+#[inline]
+fn overlay_count(base_count: usize, ops: &[HeaderOp], name: &str) -> usize {
+    let (use_base, set_val, tail) = overlay_tail(ops, name);
+    let appends = tail
+        .iter()
+        .filter(|op| matches!(op, HeaderOp::Append(k, _) if k.eq_ignore_ascii_case(name)))
+        .count();
+    usize::from(use_base) * base_count + usize::from(set_val.is_some()) + appends
+}
+
+#[inline]
+fn overlay_nth<'a>(
+    base_count: usize,
+    base_nth: impl FnOnce(usize) -> Option<&'a str>,
+    ops: &'a [HeaderOp],
+    name: &str,
+    idx: usize,
+) -> Option<&'a str> {
+    let (use_base, set_val, tail) = overlay_tail(ops, name);
+    let head_len = if use_base {
+        if idx < base_count {
+            return base_nth(idx);
+        }
+        base_count
+    } else if let Some(val) = set_val {
+        if idx == 0 {
+            return Some(val);
+        }
+        1
+    } else {
+        0
+    };
+    let tail_idx = idx - head_len;
+    tail.iter()
+        .filter_map(|op| match op {
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => Some(v.as_str()),
+            _ => None,
+        })
+        .nth(tail_idx)
+}
+
+#[inline]
+pub(crate) fn effective_header_count(base: &RequestHeaders, ops: &[HeaderOp], name: &str) -> usize {
+    let base_count = if overlay_tail(ops, name).0 {
+        base.count_all(name)
+    } else {
+        0
+    };
+    overlay_count(base_count, ops, name)
+}
+
+#[inline]
+pub(crate) fn effective_header_nth<'a>(
+    base: &'a RequestHeaders,
+    ops: &'a [HeaderOp],
+    name: &str,
+    idx: usize,
+) -> Option<&'a str> {
+    let (use_base, _, _) = overlay_tail(ops, name);
+    let base_count = if use_base { base.count_all(name) } else { 0 };
+    overlay_nth(base_count, |i| base.nth_all(name, i), ops, name, idx)
+}
+
+#[inline]
+pub(crate) fn effective_header_byte_len(
+    base: &RequestHeaders,
+    ops: &[HeaderOp],
+    name: &str,
+) -> usize {
+    let (use_base, set_val, tail) = overlay_tail(ops, name);
+    let base_len: usize = if use_base {
+        base.iter_all(name).map(str::len).sum()
+    } else {
+        0
+    };
+    let set_len = set_val.map_or(0, str::len);
+    let tail_len: usize = tail
+        .iter()
+        .filter_map(|op| match op {
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => Some(v.len()),
+            _ => None,
+        })
+        .sum();
+    base_len + set_len + tail_len
+}
+
+#[inline]
+pub(crate) fn effective_cookie_find<'a>(
+    base: &'a RequestHeaders,
+    ops: &'a [HeaderOp],
+    cookie_name: &str,
+) -> Option<&'a str> {
+    fn find_in_header<'a>(header: &'a str, cookie_name: &str) -> Option<&'a str> {
+        header
+            .split(';')
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == cookie_name)
+            .map(|(_, v)| v)
+    }
+    let (use_base, set_val, tail) = overlay_tail(ops, "cookie");
+    if use_base {
+        if let Some(v) = base.cookie(cookie_name) {
+            return Some(v);
+        }
+    } else if let Some(v) = set_val.and_then(|h| find_in_header(h, cookie_name)) {
+        return Some(v);
+    }
+    tail.iter().find_map(|op| match op {
+        HeaderOp::Append(k, v) if k.eq_ignore_ascii_case("cookie") => {
+            find_in_header(v, cookie_name)
+        }
+        _ => None,
+    })
+}
+
+#[inline]
+pub(crate) fn effective_resp_header_count(
+    map: Option<&http::HeaderMap>,
+    legacy: &BTreeMap<String, String>,
+    ops: &[HeaderOp],
+    name: &str,
+) -> usize {
+    let base_count = if overlay_tail(ops, name).0 {
+        match map {
+            Some(m) => m
+                .get_all(name)
+                .iter()
+                .filter(|v| v.to_str().is_ok())
+                .count(),
+            None => usize::from(legacy.contains_key(name)),
+        }
+    } else {
+        0
+    };
+    overlay_count(base_count, ops, name)
+}
+
+#[inline]
+pub(crate) fn effective_resp_header_nth<'a>(
+    map: Option<&'a http::HeaderMap>,
+    legacy: &'a BTreeMap<String, String>,
+    ops: &'a [HeaderOp],
+    name: &str,
+    idx: usize,
+) -> Option<&'a str> {
+    let base_count = if overlay_tail(ops, name).0 {
+        match map {
+            Some(m) => m
+                .get_all(name)
+                .iter()
+                .filter(|v| v.to_str().is_ok())
+                .count(),
+            None => usize::from(legacy.contains_key(name)),
+        }
+    } else {
+        0
+    };
+    overlay_nth(
+        base_count,
+        |i| match map {
+            Some(m) => m
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .nth(i),
+            None => (i == 0)
+                .then(|| legacy.get(name).map(String::as_str))
+                .flatten(),
+        },
+        ops,
+        name,
+        idx,
+    )
+}
+
+#[inline]
+pub(crate) fn effective_resp_header_last<'a>(
+    map: Option<&'a http::HeaderMap>,
+    legacy: &'a BTreeMap<String, String>,
+    ops: &'a [HeaderOp],
+    name: &str,
+) -> Option<&'a str> {
+    for op in ops.iter().rev() {
+        match op {
+            HeaderOp::Set(k, v) | HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => {
+                return Some(v.as_str());
+            }
+            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => return None,
+            _ => {}
+        }
+    }
+    match map {
+        Some(m) => m
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .next_back(),
+        None => legacy.get(name).map(String::as_str),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn effective_header_values(
     base: &RequestHeaders,
     ops: &[HeaderOp],
@@ -1240,6 +1402,7 @@ pub(crate) fn effective_header_values(
     vals
 }
 
+#[cfg(test)]
 pub(crate) fn effective_resp_header_values(
     map: Option<&http::HeaderMap>,
     legacy: &BTreeMap<String, String>,
@@ -1274,7 +1437,7 @@ pub(crate) fn effective_resp_header_values(
 
 pub(crate) fn validate_rewrite_uri(value: &str, is_path: bool) -> Result<()> {
     ensure!(
-        value.len() <= 8192 && !value.contains(['\r', '\n', '#']),
+        value.len() <= 8192 && !value.contains(['\r', '\n', '#', '\0']),
         "invalid rewritten URI"
     );
     if is_path {
@@ -1282,6 +1445,7 @@ pub(crate) fn validate_rewrite_uri(value: &str, is_path: bool) -> Result<()> {
             value.starts_with('/') && !value.contains('?'),
             "set_path requires an absolute path without query"
         );
+        crate::proxy::normalized_decoded_path(value)?;
     }
     Ok(())
 }
@@ -1309,6 +1473,7 @@ impl Host {
             constants,
             plugin_config: None,
             request: Arc::default(),
+            guest_memory: None,
             outcome: RequestOutcome::default(),
             decision_set: false,
             reply_in_progress: None,
@@ -1330,6 +1495,29 @@ impl Host {
                 .trap_on_grow_failure(true)
                 .build(),
         }
+    }
+
+    #[inline]
+    fn clear_request_state(&mut self) {
+        self.outcome.decision = Decision::Pass;
+        self.outcome.edits.path = None;
+        self.outcome.edits.query = None;
+        self.outcome.edits.headers.clear();
+        self.outcome.phase_ctx = None;
+        self.outcome.logs.clear();
+        self.outcome.dropped_logs = 0;
+        self.outcome.trace_attrs.clear();
+        self.outcome.metrics.clear();
+        self.decision_set = false;
+        self.reply_in_progress = None;
+        self.response = false;
+        self.status = 0;
+        self.response_headers.clear();
+        self.response_header_map = None;
+        self.response_edits.clear();
+        self.logs.clear();
+        self.dropped_logs = 0;
+        self.strings.clear();
     }
     fn decide(&mut self, decision: Decision) -> Result<i64> {
         self.request_phase()?;
@@ -1436,8 +1624,9 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
         ensure!(len <= 65536, "literal exceeds 64 KiB");
         let end = ptr.checked_add(len).context("invalid literal range")?;
         let memory = caller
-            .get_export("memory")
-            .and_then(|e| e.into_memory())
+            .data()
+            .guest_memory
+            .or_else(|| caller.get_export("memory").and_then(|e| e.into_memory()))
             .context("missing memory")?;
         let text = std::str::from_utf8(
             memory
@@ -1456,8 +1645,9 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
         let n = text.len().min(cap);
         let end = ptr.checked_add(n).context("invalid str.read destination")?;
         let memory = caller
-            .get_export("memory")
-            .and_then(|e| e.into_memory())
+            .data()
+            .guest_memory
+            .or_else(|| caller.get_export("memory").and_then(|e| e.into_memory()))
             .context("missing memory")?;
         let slice = memory
             .data_mut(&mut *caller)
@@ -1489,14 +1679,11 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 .as_ref()
                 .unwrap_or(&caller.data().request.query)
                 .len(),
-            _ => effective_header_values(
+            _ => effective_header_byte_len(
                 &caller.data().request.headers,
                 &caller.data().outcome.edits.headers,
                 "cookie",
-            )
-            .into_iter()
-            .map(|s| s.len())
-            .sum(),
+            ),
         };
         let cost = (bytes / 32) as u64;
         let fuel = caller.get_fuel()?;
@@ -1643,23 +1830,28 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 }
             } else {
                 host.response_phase()?;
-                effective_resp_header_values(
+                effective_resp_header_last(
                     host.response_header_map.as_ref(),
                     &host.response_headers,
                     &host.response_edits,
                     &key,
                 )
-                .into_iter()
-                .next_back()
+                .map(str::to_owned)
             };
             value.map_or(Ok(0), |v| host.put(v))
         }
         "req.set_path" | "req.set_query" => {
             host.request_phase()?;
-            let value = host.string(args[0])?.to_owned();
-            validate_rewrite_uri(&value, name == "req.set_path")?;
+            let raw = host.string(args[0])?;
+            let is_path = name == "req.set_path";
+            validate_rewrite_uri(raw, is_path)?;
+            let value = if is_path {
+                crate::proxy::normalized_decoded_path(raw)?
+            } else {
+                raw.to_owned()
+            };
             host.charge(value.len())?;
-            if name == "req.set_path" {
+            if is_path {
                 host.outcome.edits.path = Some(value);
             } else {
                 host.outcome.edits.query = Some(value);

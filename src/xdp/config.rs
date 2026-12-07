@@ -7,11 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const ABI: u32 = 2;
+pub const ABI: u32 = 3;
 pub const MAX_RULES: usize = 128;
 pub const MAX_SETS: usize = 32;
 pub const RATE_CAPACITY: u32 = 65536;
 pub const SET_CAPACITY: usize = 16384;
+pub const DYNAMIC_BAN_CAPACITY: u32 = 65536;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,12 +22,91 @@ pub enum Action {
     Drop,
     Policy,
 }
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookKind {
+    #[default]
+    Xdp,
+    TcIngress,
+    TcEgress,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateMode {
+    #[default]
+    Exact,
+    PerCpu,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncapMode {
+    #[default]
+    None,
+    Ipip,
+    Gre,
+    Vxlan,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncookieConfig {
+    pub enabled: bool,
+    pub mss: u16,
+}
+impl Default for SyncookieConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mss: 1460,
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DynamicBanConfig {
+    pub enabled: bool,
+    pub max_entries: u32,
+    pub default_ttl_secs: u64,
+    pub min_prefix_v4: u8,
+    pub min_prefix_v6: u8,
+    pub allowlist: Vec<IpNet>,
+    pub trusted_proxies: Vec<IpNet>,
+}
+impl Default for DynamicBanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entries: DYNAMIC_BAN_CAPACITY,
+            default_ttl_secs: 300,
+            min_prefix_v4: 24,
+            min_prefix_v6: 48,
+            allowlist: Vec::new(),
+            trusted_proxies: Vec::new(),
+        }
+    }
+}
+fn default_vxlan_port() -> u16 {
+    4789
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scope {
     pub destinations: Vec<IpNet>,
     pub ports: Vec<u16>,
     pub protocols: Vec<u8>,
+    pub encap: EncapMode,
+    #[serde(default = "default_vxlan_port")]
+    pub vxlan_port: u16,
+}
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            destinations: Vec::new(),
+            ports: Vec::new(),
+            protocols: Vec::new(),
+            encap: EncapMode::None,
+            vxlan_port: default_vxlan_port(),
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +133,9 @@ pub struct Config {
     pub event_sample_every: u32,
     pub event_max_per_second: u32,
     pub sets: BTreeMap<String, Vec<SetEntry>>,
+    pub rate_mode: RateMode,
+    pub syncookie: SyncookieConfig,
+    pub dynamic_bans: DynamicBanConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -71,6 +154,9 @@ impl Default for Config {
             event_sample_every: 0,
             event_max_per_second: 100,
             sets: BTreeMap::new(),
+            rate_mode: RateMode::Exact,
+            syncookie: SyncookieConfig::default(),
+            dynamic_bans: DynamicBanConfig::default(),
         }
     }
 }
@@ -130,6 +216,24 @@ impl Config {
                 ensure!(entry.expires_at <= 253402300799, "invalid address expiry");
             }
         }
+        ensure!(
+            value.scope.vxlan_port != 0,
+            "scope.vxlan_port must be nonzero"
+        );
+        ensure!(
+            !value.syncookie.enabled || (536..=9000).contains(&value.syncookie.mss),
+            "syncookie.mss must be 536..=9000"
+        );
+        ensure!(
+            (1..=DYNAMIC_BAN_CAPACITY).contains(&value.dynamic_bans.max_entries),
+            "dynamic_bans.max_entries must be 1..={DYNAMIC_BAN_CAPACITY}"
+        );
+        ensure!(
+            value.dynamic_bans.min_prefix_v4 <= 32
+                && value.dynamic_bans.min_prefix_v6 <= 128
+                && value.dynamic_bans.default_ttl_secs <= 2_592_000,
+            "invalid dynamic_bans prefix or TTL limit"
+        );
         if let Some(hash) = &value.policy_sha256 {
             ensure!(
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -164,6 +268,8 @@ pub struct Metadata {
     pub sets: Vec<String>,
     pub keyed_rates: bool,
     pub rate_ids: Vec<u64>,
+    #[serde(default)]
+    pub hook: HookKind,
     #[serde(default)]
     pub dispatcher_config: Option<Config>,
 }

@@ -19,8 +19,10 @@ pub fn export(loaded: &mut Loaded, exporter: Option<&crate::otlp::Exporter>) -> 
                 2 => "unsupported",
                 3 => "fragment",
                 4 => "rate_budget",
+                5 => "syncookie",
                 6 => "rate_contention",
                 7 => "state_unavailable",
+                8 => "dynamic_ban",
                 _ => "policy",
             };
             let fields = [

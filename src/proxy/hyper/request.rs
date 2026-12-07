@@ -895,6 +895,7 @@ async fn route_request(
     if let Some(sender) = request
         .extensions_mut()
         .remove::<hyper::ext::SendInformational>()
+        .or_else(|| connection.informational_async())
     {
         let timeouts = hyper::ext::H2Timeouts {
             read: settings.client_body_timeout,
@@ -1429,7 +1430,7 @@ mod tests {
             allowed_backends: Default::default(),
         });
         assert!(
-            super::super::plain::Action::prepare(&r_plain, None, None)
+            super::super::plain::Action::prepare(&r_plain, None, None, 1)
                 .unwrap()
                 .is_some(),
             "lightweight rgnix_v2 request-only route must enter plain fast path"
@@ -1450,6 +1451,9 @@ mod tests {
         let listener = Arc::new(crate::proxy::hyper::Listener {
             worker: 0,
             shared: shared.clone(),
+            worker_shared: Arc::new(crate::proxy::hyper::WorkerShared {
+                shared: shared.clone(),
+            }),
             address: listen_addr,
             socket: Arc::new(std::sync::Mutex::new(None)),
             drain_timeout: Duration::from_secs(1),

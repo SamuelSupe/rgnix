@@ -7,7 +7,10 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap},
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -306,7 +309,8 @@ impl Table {
         self.idle.insert((now, seq, key));
         seq
     }
-    fn evict_expired(&mut self, now: Instant) {
+    fn evict_expired(&mut self, now: Instant) -> usize {
+        let mut removed = 0;
         while let Some(&(touched, seq, key)) = self.idle.first() {
             if now.duration_since(touched) < Duration::from_secs(60) {
                 break;
@@ -318,14 +322,28 @@ impl Table {
                 .is_some_and(|b| b.active == 0 && b.seq == seq)
             {
                 self.buckets.remove(&key);
+                removed += 1;
             }
         }
+        removed
     }
 }
 
+const SHARDS: usize = 64;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Shard(Mutex<Table>);
+
+#[inline]
+fn shard_idx(key: BucketKey) -> usize {
+    (key.0 as usize) & (SHARDS - 1)
+}
+
 pub struct Limiter {
-    capacity: std::sync::atomic::AtomicUsize,
-    table: Mutex<Table>,
+    capacity: AtomicUsize,
+    total: AtomicUsize,
+    shards: [Shard; SHARDS],
 }
 struct Bucket {
     tokens: f64,
@@ -339,7 +357,10 @@ pub struct Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut table = self.limiter.table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.limiter.shards[shard_idx(self.key)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let became_idle = if let Some(bucket) = table.buckets.get_mut(&self.key) {
             bucket.active = bucket.active.saturating_sub(1);
@@ -360,25 +381,132 @@ impl Drop for Permit {
 impl Default for Limiter {
     fn default() -> Self {
         Self {
-            capacity: std::sync::atomic::AtomicUsize::new(16384),
-            table: Default::default(),
+            capacity: AtomicUsize::new(16384),
+            total: AtomicUsize::new(0),
+            shards: std::array::from_fn(|_| Shard::default()),
         }
     }
 }
+
+struct Reservation<'a> {
+    total: &'a AtomicUsize,
+    remaining: usize,
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            self.total.fetch_sub(self.remaining, Ordering::AcqRel);
+        }
+    }
+}
+
+enum ShardLock<'a> {
+    One(usize, MutexGuard<'a, Table>),
+    Two {
+        low_idx: usize,
+        low: MutexGuard<'a, Table>,
+        high_idx: usize,
+        high: MutexGuard<'a, Table>,
+    },
+}
+impl<'a> ShardLock<'a> {
+    fn lock(shards: &'a [Shard; SHARDS], a: Option<BucketKey>, b: Option<BucketKey>) -> Self {
+        match (a.map(shard_idx), b.map(shard_idx)) {
+            (Some(i), Some(j)) if i != j => {
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                let g_lo = shards[lo].0.lock().unwrap_or_else(|e| e.into_inner());
+                let g_hi = shards[hi].0.lock().unwrap_or_else(|e| e.into_inner());
+                Self::Two {
+                    low_idx: lo,
+                    low: g_lo,
+                    high_idx: hi,
+                    high: g_hi,
+                }
+            }
+            (Some(i), _) | (None, Some(i)) => {
+                Self::One(i, shards[i].0.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+    #[inline]
+    fn contains(&self, key: BucketKey) -> bool {
+        let idx = shard_idx(key);
+        match self {
+            Self::One(_, g) => g.buckets.contains_key(&key),
+            Self::Two {
+                low_idx, low, high, ..
+            } => {
+                if idx == *low_idx {
+                    low.buckets.contains_key(&key)
+                } else {
+                    high.buckets.contains_key(&key)
+                }
+            }
+        }
+    }
+    #[inline]
+    fn table_mut(&mut self, key: BucketKey) -> &mut Table {
+        let idx = shard_idx(key);
+        match self {
+            Self::One(_, g) => g,
+            Self::Two {
+                low_idx, low, high, ..
+            } => {
+                if idx == *low_idx {
+                    low
+                } else {
+                    high
+                }
+            }
+        }
+    }
+    fn evict_locked(&mut self, now: Instant) -> usize {
+        match self {
+            Self::One(_, g) => g.evict_expired(now),
+            Self::Two { low, high, .. } => low.evict_expired(now) + high.evict_expired(now),
+        }
+    }
+    #[inline]
+    fn is_locked(&self, idx: usize) -> bool {
+        match self {
+            Self::One(i, _) => *i == idx,
+            Self::Two {
+                low_idx, high_idx, ..
+            } => idx == *low_idx || idx == *high_idx,
+        }
+    }
+}
+
 impl Limiter {
     pub(crate) fn observation(&self) -> (usize, usize) {
         (
-            self.table
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .buckets
-                .len(),
-            self.capacity.load(std::sync::atomic::Ordering::Relaxed),
+            self.total.load(Ordering::Acquire),
+            self.capacity.load(Ordering::Relaxed),
         )
     }
     pub fn set_capacity(&self, value: usize) {
-        self.capacity
-            .store(value, std::sync::atomic::Ordering::Relaxed);
+        self.capacity.store(value, Ordering::Relaxed);
+    }
+    fn try_reserve_slots(&self, needed: usize, capacity: usize) -> bool {
+        if needed == 0 {
+            return true;
+        }
+        let mut cur = self.total.load(Ordering::Acquire);
+        loop {
+            if cur.saturating_add(needed) > capacity {
+                return false;
+            }
+            match self.total.compare_exchange_weak(
+                cur,
+                cur + needed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
     }
     pub fn acquire(
         self: &Arc<Self>,
@@ -390,7 +518,7 @@ impl Limiter {
         if policy.rate.is_none() && policy.concurrency.is_none() {
             return Ok(None);
         }
-        let capacity = self.capacity.load(std::sync::atomic::Ordering::Relaxed);
+        let capacity = self.capacity.load(Ordering::Relaxed);
         let conc_id = policy
             .concurrency
             .as_ref()
@@ -399,27 +527,57 @@ impl Limiter {
             .rate
             .as_ref()
             .map(|r| hash_bucket_key(route, 2, policy, &r.key.value_ref(request, claims)));
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guards = ShardLock::lock(&self.shards, conc_id, rate_id);
         let now = Instant::now();
-        // Validate capacity for all required new buckets BEFORE inserting any bucket,
-        // and only scan expired idle buckets when insertion actually needs space.
-        let needed = usize::from(conc_id.is_some_and(|id| !table.buckets.contains_key(&id)))
-            + usize::from(
-                rate_id.is_some_and(|id| Some(id) != conc_id && !table.buckets.contains_key(&id)),
-            );
-        if needed > 0 && table.buckets.len() + needed > capacity {
-            table.evict_expired(now);
-            if table.buckets.len() + needed > capacity {
-                return Err(503);
+        let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
+        let need_rate = rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
+        let needed = usize::from(need_conc) + usize::from(need_rate);
+        if needed > 0 && !self.try_reserve_slots(needed, capacity) {
+            let freed = guards.evict_locked(now);
+            if freed > 0 {
+                self.total.fetch_sub(freed, Ordering::AcqRel);
+            }
+            if !self.try_reserve_slots(needed, capacity) {
+                for idx in 0..SHARDS {
+                    if guards.is_locked(idx) {
+                        continue;
+                    }
+                    let removed = self.shards[idx]
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .evict_expired(now);
+                    if removed > 0 {
+                        self.total.fetch_sub(removed, Ordering::AcqRel);
+                        if self.try_reserve_slots(needed, capacity) {
+                            break;
+                        }
+                    }
+                }
+                if !self.try_reserve_slots(needed, capacity) {
+                    return Err(503);
+                }
             }
         }
+        let mut reserved = Reservation {
+            total: &self.total,
+            remaining: needed,
+        };
         if let (Some(c), Some(id)) = (&policy.concurrency, conc_id)
-            && table.buckets.get(&id).is_some_and(|b| b.active >= c.limit)
+            && guards
+                .table_mut(id)
+                .buckets
+                .get(&id)
+                .is_some_and(|b| b.active >= c.limit)
         {
             return Err(503);
         }
         if let (Some(r), Some(id)) = (&policy.rate, rate_id) {
+            let table = guards.table_mut(id);
             let existed = table.buckets.contains_key(&id);
+            if !existed {
+                reserved.remaining -= 1;
+            }
             let old = if existed {
                 let b = &table.buckets[&id];
                 (b.active == 0).then_some((b.touched, b.seq))
@@ -461,6 +619,10 @@ impl Limiter {
             }
         }
         Ok(conc_id.map(|key| {
+            let table = guards.table_mut(key);
+            if !table.buckets.contains_key(&key) {
+                reserved.remaining -= 1;
+            }
             let old = table
                 .buckets
                 .get(&key)

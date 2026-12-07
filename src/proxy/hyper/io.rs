@@ -24,9 +24,16 @@ static COARSE_TICKER: OnceLock<()> = OnceLock::new();
 fn init_coarse_clock() -> std::time::Instant {
     let origin = *COARSE_ORIGIN.get_or_init(std::time::Instant::now);
     COARSE_TICKER.get_or_init(|| {
+        let publish_date = || {
+            if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                hyper::ext::set_coarse_unix_secs(d.as_secs());
+            }
+        };
+        publish_date();
         let _ = std::thread::Builder::new()
             .name("rgnix-clock".into())
             .spawn(move || {
+                let mut tick = 0u32;
                 loop {
                     std::thread::sleep(Duration::from_millis(2));
                     let ms = std::time::Instant::now()
@@ -34,6 +41,10 @@ fn init_coarse_clock() -> std::time::Instant {
                         .as_millis()
                         .min(u64::MAX as u128) as u64;
                     COARSE_OFFSET_MS.store(ms, Ordering::Relaxed);
+                    tick = tick.wrapping_add(1);
+                    if (tick & 15) == 0 {
+                        publish_date();
+                    }
                 }
             });
     });
@@ -154,6 +165,13 @@ impl hyper::rt::Timer for CoarseHyperTimer {
 
     fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, new_deadline: std::time::Instant) {
         if let Some(mut sleep) = sleep.as_mut().downcast_mut_pin::<CoarseSleep>() {
+            if sleep.coarse
+                && new_deadline <= sleep.scheduled_at
+                && sleep.scheduled_at.saturating_duration_since(new_deadline)
+                    <= Duration::from_millis(100)
+            {
+                return;
+            }
             let (origin, now_ms) = coarse_clock();
             let deadline_ms = new_deadline
                 .saturating_duration_since(origin)
@@ -194,8 +212,10 @@ pub(crate) struct Connection {
     pub tls_group: Option<&'static str>,
     pub proxy_address: Option<std::net::SocketAddr>,
     pub client_certificate: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub informational: Option<hyper::ext::SendInformational>,
     tunnel: Mutex<Vec<Tunnel>>,
     pending: Mutex<Pending>,
+    has_pending: AtomicBool,
     delivery_active: AtomicBool,
     pub failure: Arc<AtomicU8>,
     pub read_timeout_ms: AtomicU64,
@@ -222,8 +242,10 @@ impl Default for Connection {
             tls_group: None,
             proxy_address: None,
             client_certificate: None,
+            informational: None,
             tunnel: Mutex::new(Vec::new()),
             pending: Mutex::new(Pending::default()),
+            has_pending: AtomicBool::new(false),
             delivery_active: AtomicBool::new(false),
             failure: Arc::new(AtomicU8::new(0)),
             read_timeout_ms: AtomicU64::new(60_000),
@@ -237,6 +259,23 @@ impl Default for Connection {
     }
 }
 impl Connection {
+    #[inline]
+    pub fn informational_inline(
+        &self,
+        filter: fn(&mut hyper::Response<()>),
+    ) -> Option<hyper::ext::SendInformational> {
+        self.informational
+            .as_ref()
+            .and_then(|sender| sender.current_inline(filter))
+    }
+
+    #[inline]
+    pub fn informational_async(&self) -> Option<hyper::ext::SendInformational> {
+        self.informational
+            .as_ref()
+            .and_then(hyper::ext::SendInformational::current_async)
+    }
+
     pub fn start_stream(&self) {
         self.multiplexed.store(true, Ordering::Relaxed);
         self.active_streams.fetch_add(1, Ordering::Relaxed);
@@ -262,10 +301,12 @@ impl Connection {
         }))
         .await;
     }
-    pub fn queue(&self, request: ResponseGuard) {
+    pub fn queue(&self, mut request: ResponseGuard) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let pending = &mut *pending;
-        if self.failure.load(Ordering::Relaxed) != 0 {
+        let failure = self.failure.load(Ordering::Relaxed);
+        if failure != 0 {
+            request.finish(false, failure);
             return;
         }
         if let Some(at) = request.deadline() {
@@ -286,6 +327,7 @@ impl Connection {
             }
             pending.requests.push_back(request);
         }
+        self.has_pending.store(true, Ordering::Release);
     }
     #[inline(always)]
     fn check_delivery(&self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -322,9 +364,17 @@ impl Connection {
                     ));
                 }
             }
-            pending.single = None;
-            pending.requests.clear();
+            let failure = self.failure.load(Ordering::Relaxed);
+            for mut request in pending
+                .single
+                .take()
+                .into_iter()
+                .chain(pending.requests.drain(..))
+            {
+                request.finish(false, failure);
+            }
             pending.deadline = None;
+            self.has_pending.store(false, Ordering::Release);
             self.delivery_active.store(false, Ordering::Release);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -336,24 +386,32 @@ impl Connection {
     #[inline]
     fn finish_pending_request(&self, mut request: ResponseGuard) {
         if request.version() != http::Version::HTTP_2 {
-            self.read_timeout_ms.store(
-                request.keepalive().as_millis().min(u64::MAX as u128) as u64,
-                Ordering::Relaxed,
-            );
-            self.request_active.store(false, Ordering::Relaxed);
+            let ka_ms = request.keepalive().as_millis().min(u64::MAX as u128) as u64;
+            if self.read_timeout_ms.load(Ordering::Relaxed) != ka_ms {
+                self.read_timeout_ms.store(ka_ms, Ordering::Relaxed);
+            }
+            if self.request_active.load(Ordering::Relaxed) {
+                self.request_active.store(false, Ordering::Relaxed);
+            }
             if self.read_waiting.load(Ordering::Relaxed)
                 && self.read_waiting.swap(false, Ordering::Relaxed)
             {
                 self.read_waker.wake();
             }
         }
-        request.finish(true);
+        request.finish(true, 0);
     }
     fn flushed(&self) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let pending = &mut *pending;
         pending.deadline = None;
-        self.delivery_active.store(false, Ordering::Release);
+        self.has_pending.store(false, Ordering::Release);
+        if self.delivery_active.load(Ordering::Relaxed) {
+            self.delivery_active.store(false, Ordering::Release);
+        }
         if let Some(request) = pending.single.take() {
             self.finish_pending_request(request);
         }
@@ -362,21 +420,33 @@ impl Connection {
         }
     }
     fn closed(&self) {
+        if !self.has_pending.load(Ordering::Acquire)
+            && !self.delivery_active.load(Ordering::Relaxed)
+        {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let pending = &mut *pending;
-        pending.single = None;
-        pending.requests.clear();
+        let failure = self.failure.load(Ordering::Relaxed);
+        if let Some(mut request) = pending.single.take() {
+            request.finish(false, failure);
+        }
+        while let Some(mut request) = pending.requests.pop_front() {
+            request.finish(false, failure);
+        }
         pending.deadline = None;
+        self.has_pending.store(false, Ordering::Release);
         self.delivery_active.store(false, Ordering::Release);
     }
     #[cfg(target_os = "linux")]
     fn file_bytes(&self, length: usize) {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(guard) = pending.requests.back().or(pending.single.as_ref()) {
-            guard
-                .counts()
-                .response
-                .fetch_add(length as u64, Ordering::Relaxed);
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = &mut *pending;
+        if let Some(guard) = pending.requests.back_mut().or(pending.single.as_mut()) {
+            guard.add_response_bytes(length as u64);
         }
     }
 }
@@ -605,7 +675,9 @@ impl AsyncRead for TrackedIo {
                     self.read.clear();
                     return Poll::Pending;
                 }
-                self.state.read_waiting.store(false, Ordering::Relaxed);
+                if self.state.read_waiting.load(Ordering::Relaxed) {
+                    self.state.read_waiting.store(false, Ordering::Relaxed);
+                }
                 let timeout =
                     Duration::from_millis(self.state.read_timeout_ms.load(Ordering::Relaxed));
                 let result = self.read.check(cx, timeout);
@@ -615,7 +687,9 @@ impl AsyncRead for TrackedIo {
                 result
             }
             ready => {
-                self.state.read_waiting.store(false, Ordering::Relaxed);
+                if self.state.read_waiting.load(Ordering::Relaxed) {
+                    self.state.read_waiting.store(false, Ordering::Relaxed);
+                }
                 self.read.clear();
                 ready
             }

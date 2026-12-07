@@ -22,6 +22,41 @@ pub(super) enum Decision {
     Forward(Option<Session>),
 }
 
+pub(super) fn has_bypass_request_headers(
+    headers: &HeaderMap,
+    vary_headers: Option<&HeaderMap>,
+) -> bool {
+    [
+        header::AUTHORIZATION,
+        header::COOKIE,
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+    ]
+    .iter()
+    .any(|name| headers.contains_key(name))
+        || vary_headers.is_some_and(|v| {
+            v.contains_key(header::AUTHORIZATION) || v.contains_key(header::COOKIE)
+        })
+        || headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| {
+                let directive = v.trim().split('=').next().unwrap_or("");
+                directive.eq_ignore_ascii_case("no-cache")
+                    || directive.eq_ignore_ascii_case("no-store")
+            })
+        || headers
+            .get_all(header::PRAGMA)
+            .iter()
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"no-cache"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn begin(
     zone: Option<&Arc<Zone>>,
@@ -44,40 +79,7 @@ pub(super) async fn begin(
         || upgrade
         || !empty_body
         || !["GET", "HEAD"].contains(&ctx.request.method.as_str())
-        || [
-            header::AUTHORIZATION,
-            header::COOKIE,
-            header::RANGE,
-            header::IF_RANGE,
-            header::IF_NONE_MATCH,
-            header::IF_MODIFIED_SINCE,
-            header::IF_MATCH,
-            header::IF_UNMODIFIED_SINCE,
-        ]
-        .iter()
-        .any(|name| headers.contains_key(name))
-        || vary_headers.contains_key(header::AUTHORIZATION)
-        || vary_headers.contains_key(header::COOKIE)
-        || headers
-            .get_all(header::CACHE_CONTROL)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|v| {
-                matches!(
-                    v.trim()
-                        .split('=')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "no-cache" | "no-store"
-                )
-            })
-        || headers
-            .get_all(header::PRAGMA)
-            .iter()
-            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"no-cache"));
+        || has_bypass_request_headers(headers, Some(vary_headers));
     if bypass {
         ctx.cache_status = Some("BYPASS");
         return Decision::Forward(None);

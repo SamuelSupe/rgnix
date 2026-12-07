@@ -165,6 +165,10 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                     );
                 }
             }
+            Payload::StartSection { .. } => {
+                // Start functions execute side effects only on fresh instantiation.
+                has_table_mutation = true;
+            }
             Payload::ExportSection(exports) => {
                 for export in exports {
                     let export = export?;
@@ -204,7 +208,10 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                         Operator::TableSet { .. }
                         | Operator::TableGrow { .. }
                         | Operator::TableFill { .. }
-                        | Operator::TableCopy { .. } => {
+                        | Operator::TableCopy { .. }
+                        | Operator::TableInit { .. }
+                        | Operator::ElemDrop { .. }
+                        | Operator::DataDrop { .. } => {
                             has_table_mutation = true;
                         }
                         _ => {}

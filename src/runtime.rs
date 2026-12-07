@@ -59,6 +59,8 @@ pub struct Shared {
     pub rls_client: Arc<crate::traffic::rls::Client>,
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
+    pub(crate) ban_client: Arc<crate::xdp::handoff::BanClient>,
+    pub(crate) ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
 #[derive(Clone, clap::Args)]
 pub struct Limits {
@@ -121,6 +123,8 @@ pub struct Limits {
     /// Require OpenSSL (>= 3.5 LTS) and rustls X25519MLKEM768 support at startup.
     #[arg(long, env = "RGNIX_REQUIRE_PQC")]
     pub require_pqc: bool,
+    #[command(flatten)]
+    pub ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
 pub enum Source {
     File(PathBuf),
@@ -208,6 +212,7 @@ impl Shared {
             upstream_max_fails: 1,
             upstream_fail_timeout_secs: 60,
             require_pqc: false,
+            ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
         };
         let telemetry = Telemetry::with_workers(
             crate::otlp::Options {
@@ -282,6 +287,8 @@ impl Shared {
             rls_client: Arc::new(crate::traffic::rls::Client::new()),
             upstream_max_fails: 1,
             upstream_fail_timeout: std::time::Duration::from_secs(60),
+            ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
         })
     }
 
@@ -313,6 +320,8 @@ impl Shared {
             rls_client: self.rls_client.clone(),
             upstream_max_fails: self.upstream_max_fails,
             upstream_fail_timeout: self.upstream_fail_timeout,
+            ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            ebpf: self.ebpf.clone(),
         }
     }
     pub fn history(&self) -> serde_json::Value {
@@ -683,6 +692,8 @@ pub fn serve(
         durable.record(&snapshot)?;
         publication.durable = Some(durable);
     }
+    let (ban_client, ban_rx, ban_sock_path) =
+        crate::xdp::handoff::BanClient::spawn(limits.ebpf.ebpf_ban_socket.clone());
     let shared = Arc::new(Shared {
         hyper_admission: crate::proxy::hyper::admission::Admission::new(
             &limits,
@@ -723,6 +734,8 @@ pub fn serve(
         rls_client: Arc::new(crate::traffic::rls::Client::new()),
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
+        ban_client,
+        ebpf: limits.ebpf.clone(),
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);
@@ -809,6 +822,15 @@ pub fn serve(
         crate::rollout::metrics::Poller(shared.clone()),
     ));
     server.add_service(background_service("control", Control { shared, source }));
+    if let (Some(rx), Some(path)) = (ban_rx, ban_sock_path) {
+        server.add_service(background_service(
+            "ebpf-bans",
+            BanDispatcher {
+                path,
+                rx: Mutex::new(Some(rx)),
+            },
+        ));
+    }
     let result = server.run();
     if let Some(exporter) = &telemetry.otlp {
         exporter.shutdown();
@@ -819,6 +841,25 @@ pub fn serve(
     telemetry.files.shutdown();
     result?;
     Ok(())
+}
+
+struct BanDispatcher {
+    path: PathBuf,
+    rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::xdp::handoff::BanRequest>>>,
+}
+
+#[async_trait]
+impl BackgroundService for BanDispatcher {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let Some(rx) = self.rx.lock().ok().and_then(|mut g| g.take()) else {
+            let _ = shutdown.changed().await;
+            return;
+        };
+        tokio::select! {
+            _ = crate::xdp::handoff::BanClient::run_dispatcher(self.path.clone(), rx) => {}
+            _ = shutdown.changed() => {}
+        }
+    }
 }
 
 #[cfg(test)]

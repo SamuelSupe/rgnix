@@ -27,6 +27,162 @@ pub(crate) const CHECKPOINT_DATA: &str = "accepted.json";
 pub(crate) const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const CHECKPOINT_CONCURRENCY: usize = 8;
 
+pub(crate) fn read_plugin_parts(
+    text: Option<&str>,
+    bin_bytes: Option<&[u8]>,
+    bin_b64: Option<&str>,
+    key: &str,
+) -> Result<(Vec<u8>, crate::script::PluginFormat)> {
+    match (text, bin_bytes, bin_b64) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            anyhow::bail!("plugin key present in both data and binaryData")
+        }
+        (None, Some(bytes), _) => {
+            ensure!(
+                crate::script::has_wasm_magic(bytes),
+                "ConfigMap binaryData plugin missing \\0asm magic"
+            );
+            Ok((bytes.to_vec(), crate::script::PluginFormat::Wasm))
+        }
+        (None, None, Some(encoded)) => {
+            let bytes = crate::script::decode_base64(encoded)?;
+            ensure!(
+                crate::script::has_wasm_magic(&bytes),
+                "ConfigMap binaryData plugin missing \\0asm magic"
+            );
+            Ok((bytes, crate::script::PluginFormat::Wasm))
+        }
+        (Some(source), None, None) => {
+            ensure!(
+                !key.ends_with(".wasm"),
+                ".wasm plugin must be stored in ConfigMap.binaryData"
+            );
+            Ok((source.as_bytes().to_vec(), crate::script::PluginFormat::Rgl))
+        }
+        (None, None, None) => anyhow::bail!("plugin key missing"),
+    }
+}
+
+pub(crate) fn valid_checkpoint_schema(
+    schema: u8,
+    format: crate::script::PluginFormat,
+    source: &str,
+    source_b64: &str,
+    artifact_url: &str,
+    artifact_sha256: &str,
+) -> bool {
+    match schema {
+        1 => {
+            format == crate::script::PluginFormat::Rgl
+                && source_b64.is_empty()
+                && artifact_url.is_empty()
+                && artifact_sha256.is_empty()
+        }
+        2 => {
+            if !artifact_url.is_empty() {
+                format == crate::script::PluginFormat::Wasm
+                    && !artifact_sha256.is_empty()
+                    && source.is_empty()
+                    && source_b64.is_empty()
+            } else if format == crate::script::PluginFormat::Wasm {
+                !source_b64.is_empty()
+                    && source.is_empty()
+                    && crate::script::decode_base64(source_b64).is_ok()
+            } else {
+                source_b64.is_empty() && artifact_sha256.is_empty()
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn decode_checkpoint_bytes(
+    format: crate::script::PluginFormat,
+    source: &str,
+    source_b64: &str,
+) -> Result<Vec<u8>> {
+    if format.is_wasm() && !source_b64.is_empty() {
+        crate::script::decode_base64(source_b64)
+    } else {
+        Ok(source.as_bytes().to_vec())
+    }
+}
+
+pub(crate) fn configmap_matches_plugin(
+    map: &ConfigMap,
+    expected_uid: &str,
+    key: &str,
+    format: crate::script::PluginFormat,
+    source: &str,
+    source_b64: &str,
+) -> bool {
+    map.uid().as_deref() == Some(expected_uid)
+        && if format.is_wasm() {
+            map.binary_data
+                .as_ref()
+                .and_then(|d| d.get(key))
+                .zip(decode_checkpoint_bytes(format, source, source_b64).ok())
+                .is_some_and(|(actual, expected)| actual.0 == expected)
+        } else {
+            map.data
+                .as_ref()
+                .and_then(|d| d.get(key))
+                .map(String::as_str)
+                == Some(source)
+        }
+}
+
+pub(crate) fn configmap_has_plugin_key(
+    map: &ConfigMap,
+    expected_uid: &str,
+    key: &str,
+    is_wasm: bool,
+) -> bool {
+    map.uid().as_deref() == Some(expected_uid)
+        && if is_wasm {
+            map.binary_data
+                .as_ref()
+                .is_some_and(|d| d.contains_key(key))
+        } else {
+            map.data.as_ref().is_some_and(|d| d.contains_key(key))
+        }
+}
+
+pub(crate) async fn run_checkpoint_sync<A, F>(
+    kind_label: &'static str,
+    mut desired: tokio::sync::watch::Receiver<BTreeMap<String, A>>,
+    shared: std::sync::Arc<Shared>,
+    mut shutdown: crate::runtime::ShutdownWatch,
+    sync_fn: F,
+) where
+    A: Clone,
+    F: Fn(
+        BTreeMap<String, A>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>,
+{
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            r = desired.changed() => if r.is_err() { break; },
+            _ = tick.tick() => {},
+        }
+        let desired = desired.borrow_and_update().clone();
+        let result = tokio::select! {
+            _ = shutdown.changed() => break,
+            r = sync_fn(desired) => r,
+        };
+        shared
+            .telemetry
+            .checkpoint_healthy
+            .set(i64::from(result.is_ok()));
+        if let Err(error) = result {
+            shared.telemetry.checkpoint_errors.inc();
+            log::warn!("{kind_label} checkpoint: {error:#}");
+        }
+    }
+}
+
 pub(crate) fn short_digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))[..32].into()
 }

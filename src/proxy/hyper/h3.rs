@@ -35,10 +35,14 @@ impl Listener {
     ) -> Result<Self> {
         let socket = std::net::UdpSocket::bind(config.address)?;
         socket.set_nonblocking(true)?;
+        let worker_shared = Arc::new(super::WorkerShared {
+            shared: shared.clone(),
+        });
         Ok(Self {
             listener: Arc::new(RequestListener {
                 worker: 0,
                 shared,
+                worker_shared,
                 address: config.address,
                 socket: Arc::new(Mutex::new(None)),
                 drain_timeout: Duration::from_secs(limits.shutdown_timeout_seconds),

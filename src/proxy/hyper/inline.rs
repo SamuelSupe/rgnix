@@ -20,6 +20,7 @@ use std::{
 };
 
 pub(crate) type Observer = Arc<dyn Fn(bool, Duration) + Send + Sync>;
+pub(crate) type Siblings = Arc<Mutex<Vec<std::sync::Weak<Client>>>>;
 type Connection = Pin<Box<http1::InlineConnection<UpstreamIo<super::tls::Stream>, RequestBody>>>;
 
 struct Exchange {
@@ -42,6 +43,7 @@ pub(crate) struct Client {
     observer: Observer,
     idle: Mutex<IdleBuckets>,
     budget: IdlePoolBudget,
+    siblings: Option<Siblings>,
     maximum: usize,
     keepalive: Duration,
     cleanup: OnceLock<tokio::task::AbortHandle>,
@@ -58,6 +60,7 @@ impl Client {
             .map_or(0, |(_, entries)| entries.len())
     }
 
+    #[cfg(test)]
     pub fn new(
         connector: Connector,
         observer: Observer,
@@ -65,15 +68,32 @@ impl Client {
         maximum: usize,
         keepalive: Duration,
     ) -> Arc<Self> {
+        Self::new_with_siblings(connector, observer, budget, None, maximum, keepalive)
+    }
+
+    pub fn new_with_siblings(
+        connector: Connector,
+        observer: Observer,
+        budget: IdlePoolBudget,
+        siblings: Option<Siblings>,
+        maximum: usize,
+        keepalive: Duration,
+    ) -> Arc<Self> {
         let client = Arc::new(Self {
             connector,
             observer,
             budget,
+            siblings: siblings.clone(),
             maximum,
             keepalive,
             idle: Mutex::new(Vec::new()),
             cleanup: OnceLock::new(),
         });
+        if let Some(siblings) = siblings {
+            let mut reg = siblings.lock().unwrap_or_else(|e| e.into_inner());
+            reg.retain(|w| w.strong_count() > 0);
+            reg.push(Arc::downgrade(&client));
+        }
         if maximum > 0 && !keepalive.is_zero() {
             let weak = Arc::downgrade(&client);
             let task = tokio::spawn(async move {
@@ -108,9 +128,13 @@ impl Client {
         loop {
             let entry = {
                 let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                idle.iter()
-                    .position(|(key, _)| *key == address)
-                    .and_then(|i| idle[i].1.pop())
+                if idle.len() == 1 && idle[0].0 == address {
+                    idle[0].1.pop()
+                } else {
+                    idle.iter()
+                        .position(|(key, _)| *key == address)
+                        .and_then(|i| idle[i].1.pop())
+                }
             }?;
             if entry.expires > now {
                 return Some(entry.exchange);
@@ -140,6 +164,60 @@ impl Client {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn evict_one_oldest_local(&self) -> Option<Instant> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = idle
+            .iter()
+            .enumerate()
+            .flat_map(|(bucket, (_, entries))| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(move |(entry, value)| (bucket, entry, value.expires))
+            })
+            .min_by_key(|(_, _, time)| *time);
+        if let Some((bucket, entry, exp)) = oldest {
+            idle[bucket].1.swap_remove(entry);
+            Some(exp)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn evict_one_sibling(&self) -> bool {
+        let Some(siblings) = &self.siblings else {
+            return false;
+        };
+        let peers: Vec<Arc<Client>> = {
+            let reg = siblings.lock().unwrap_or_else(|e| e.into_inner());
+            reg.iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter(|c| !std::ptr::eq(Arc::as_ptr(c), self))
+                .collect()
+        };
+        // Pick the peer with the oldest idle connection and evict one entry.
+        let mut best: Option<(usize, Instant)> = None;
+        for (idx, peer) in peers.iter().enumerate() {
+            if let Ok(idle) = peer.idle.try_lock()
+                && let Some(oldest) = idle
+                    .iter()
+                    .flat_map(|(_, entries)| entries.iter().map(|e| e.expires))
+                    .min()
+                && best.is_none_or(|(_, t)| oldest < t)
+            {
+                best = Some((idx, oldest));
+            }
+        }
+        if let Some((idx, _)) = best {
+            return peers[idx].evict_one_oldest_local().is_some();
+        }
+        false
+    }
+
     fn put(&self, exchange: Exchange, finished: Instant) {
         if self.maximum == 0 || self.keepalive.is_zero() || !exchange.connection.is_ready() {
             return;
@@ -147,9 +225,13 @@ impl Client {
         let Some(expires) = finished.checked_add(self.keepalive) else {
             return;
         };
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let address = exchange.address;
-        let existing_slot = idle.iter().position(|(key, _)| *key == address);
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_slot = if idle.len() == 1 && idle[0].0 == address {
+            Some(0)
+        } else {
+            idle.iter().position(|(key, _)| *key == address)
+        };
         if let Some(pos) = existing_slot
             && idle[pos].1.len() >= self.maximum
         {
@@ -157,8 +239,7 @@ impl Client {
         }
         let mut permit = self.budget.acquire();
         if permit.is_none() {
-            // Match the legacy pool's eviction policy: replace this client's
-            // oldest idle entry before giving up a full global reservation.
+            // Evict this client's oldest idle entry first before consulting sibling clients.
             let oldest = idle
                 .iter()
                 .enumerate()
@@ -173,6 +254,48 @@ impl Client {
                 idle[bucket].1.swap_remove(entry);
                 permit = self.budget.acquire();
             }
+        }
+        if permit.is_none() {
+            // Local idle buckets are empty while a sibling client holds the shared worker budget.
+            // Drop our lock before scanning siblings to avoid nested lock acquisition.
+            drop(idle);
+            if self.evict_one_sibling() {
+                permit = self.budget.acquire();
+            }
+            let Some(permit) = permit else {
+                return;
+            };
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let existing_slot = if idle.len() == 1 && idle[0].0 == address {
+                Some(0)
+            } else {
+                idle.iter().position(|(key, _)| *key == address)
+            };
+            if let Some(pos) = existing_slot
+                && idle[pos].1.len() >= self.maximum
+            {
+                return;
+            }
+            let slot =
+                existing_slot.or_else(|| idle.iter().position(|(_, entries)| entries.is_empty()));
+            let entries = match slot {
+                Some(i) => {
+                    idle[i].0 = address;
+                    &mut idle[i].1
+                }
+                None => {
+                    idle.push((address, Vec::new()));
+                    &mut idle.last_mut().unwrap().1
+                }
+            };
+            if entries.len() < self.maximum {
+                entries.push(Idle {
+                    exchange,
+                    expires,
+                    _permit: permit,
+                });
+            }
+            return;
         }
         let Some(permit) = permit else {
             return;
@@ -237,13 +360,14 @@ impl Client {
         self: Arc<Self>,
         request: Request<RequestBody>,
         address: SocketAddr,
+        informational: Option<hyper::ext::SendInformational>,
     ) -> RequestBoxFuture {
         Box::pin(async move {
             let (mut exchange, connect_elapsed) = self.connect_new(address).await?;
             (self.observer)(false, connect_elapsed);
             exchange
                 .connection
-                .start_request(request)
+                .start_request_with_informational(request, informational)
                 .map_err(|error| Failure {
                     error: error.into(),
                     connect: false,
@@ -258,10 +382,20 @@ impl Client {
         })
     }
 
+    #[cfg(test)]
     pub fn request(
+        self: Arc<Self>,
+        request: Request<RequestBody>,
+        address: SocketAddr,
+    ) -> RequestFuture {
+        self.request_with_informational(request, address, None)
+    }
+
+    pub fn request_with_informational(
         self: Arc<Self>,
         mut request: Request<RequestBody>,
         address: SocketAddr,
+        informational: Option<hyper::ext::SendInformational>,
     ) -> RequestFuture {
         if request.uri().scheme().is_some()
             || request.uri().authority().is_some()
@@ -282,6 +416,7 @@ impl Client {
                 client: Some(self),
                 address,
                 pending: Some(request),
+                informational,
                 exchange: None,
             },
         }
@@ -302,6 +437,7 @@ enum RequestState {
         client: Option<Arc<Client>>,
         address: SocketAddr,
         pending: Option<Request<RequestBody>>,
+        informational: Option<hyper::ext::SendInformational>,
         exchange: Option<Exchange>,
     },
     Slow(RequestBoxFuture),
@@ -316,6 +452,7 @@ impl std::future::Future for RequestFuture {
                 client,
                 address,
                 pending,
+                informational,
                 exchange,
             } => {
                 if exchange.is_none() {
@@ -327,7 +464,10 @@ impl std::future::Future for RequestFuture {
                         {
                             (c.observer)(true, Duration::ZERO);
                             if let Err(error) =
-                                candidate.connection.start_request(pending.take().unwrap())
+                                candidate.connection.start_request_with_informational(
+                                    pending.take().unwrap(),
+                                    informational.take(),
+                                )
                             {
                                 return Poll::Ready(Err(Failure {
                                     error: error.into(),
@@ -339,10 +479,11 @@ impl std::future::Future for RequestFuture {
                         }
                     }
                     if exchange.is_none() {
-                        let slow = client
-                            .take()
-                            .unwrap()
-                            .connect_and_request(pending.take().unwrap(), *address);
+                        let slow = client.take().unwrap().connect_and_request(
+                            pending.take().unwrap(),
+                            *address,
+                            informational.take(),
+                        );
                         self.state = RequestState::Slow(slow);
                         let RequestState::Slow(fut) = &mut self.state else {
                             unreachable!()

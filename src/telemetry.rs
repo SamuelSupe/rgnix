@@ -31,7 +31,7 @@ pub struct Telemetry {
     route_requests: sharded::CounterVec,
     grpc_requests: sharded::CounterVec,
     route_duration: sharded::HistogramVec,
-    backend_requests: sharded::CounterVec,
+    pub(crate) backend_requests: sharded::CounterVec,
     status_counts: Vec<std::sync::OnceLock<sharded::Counter>>,
     unmatched: std::sync::OnceLock<RouteMetrics>,
     labels: std::sync::RwLock<
@@ -45,7 +45,7 @@ pub struct Telemetry {
     pub requests: sharded::CounterVec,
     pub duration: sharded::Histogram,
     pub plugin_errors: IntCounter,
-    pub plugin_calls: IntCounter,
+    pub plugin_calls: sharded::Counter,
     pub plugin_duration: Histogram,
     pub plugin_logs_dropped: IntCounter,
     pub plugin_metrics: IntCounterVec,
@@ -73,6 +73,7 @@ pub struct Telemetry {
     pub control_reloads: IntCounter,
     pub control_reload_errors: IntCounter,
     pub tls_handshakes: IntCounterVec,
+    tls_handshakes_fast: [std::sync::OnceLock<IntCounter>; 60],
     pub tls_pqc_capable: IntGaugeVec,
 }
 impl Telemetry {
@@ -112,6 +113,12 @@ impl Telemetry {
             workers,
         )?;
         registry.register(Box::new(duration.clone()))?;
+        let plugin_calls = sharded::Counter::new(
+            "rgnix_plugin_calls_total",
+            "Request and response plugin evaluations",
+            workers,
+        )?;
+        registry.register(Box::new(plugin_calls.clone()))?;
         let dropped_logs = register_int_counter_with_registry!(
             "rgnix_access_logs_dropped_total",
             "Access records dropped by queue overflow or file I/O failure",
@@ -230,11 +237,7 @@ impl Telemetry {
                 "Plugin traps or invalid actions",
                 registry
             )?,
-            plugin_calls: register_int_counter_with_registry!(
-                "rgnix_plugin_calls_total",
-                "Request and response plugin evaluations",
-                registry
-            )?,
+            plugin_calls,
             plugin_duration: register_histogram_with_registry!(
                 "rgnix_plugin_seconds",
                 "Plugin evaluation duration including request instantiation",
@@ -332,10 +335,12 @@ impl Telemetry {
             )?,
             files,
             tls_handshakes,
+            tls_handshakes_fast: std::array::from_fn(|_| std::sync::OnceLock::new()),
             tls_pqc_capable,
             registry,
         }))
     }
+    #[inline]
     pub fn record_tls_handshake(
         &self,
         direction: &'static str,
@@ -349,9 +354,56 @@ impl Telemetry {
         } else {
             "false"
         };
-        self.tls_handshakes
-            .with_label_values(&[direction, protocol, tls_version, group, pqc])
-            .inc();
+        let d_idx = match direction {
+            "downstream" => 0,
+            "upstream" => 1,
+            _ => {
+                self.tls_handshakes
+                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
+                    .inc();
+                return;
+            }
+        };
+        let p_idx = match protocol {
+            "h1" => 0,
+            "h2" => 1,
+            "h3" => 2,
+            _ => {
+                self.tls_handshakes
+                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
+                    .inc();
+                return;
+            }
+        };
+        let v_idx = match tls_version {
+            "1.3" => 0,
+            "1.2" => 1,
+            _ => {
+                self.tls_handshakes
+                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
+                    .inc();
+                return;
+            }
+        };
+        let g_idx = match group {
+            "X25519MLKEM768" => 0,
+            "X25519" => 1,
+            "SecP256r1MLKEM768" => 2,
+            "secp256r1" => 3,
+            "other" => 4,
+            _ => {
+                self.tls_handshakes
+                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
+                    .inc();
+                return;
+            }
+        };
+        let slot = ((d_idx * 3 + p_idx) * 2 + v_idx) * 5 + g_idx;
+        let counter = self.tls_handshakes_fast[slot].get_or_init(|| {
+            self.tls_handshakes
+                .with_label_values(&[direction, protocol, tls_version, group, pqc])
+        });
+        counter.inc();
     }
     pub fn access(&self, path: PathBuf, line: String) {
         self.files.access(path, line);
@@ -448,6 +500,24 @@ impl Telemetry {
         seconds: f64,
         grpc_status: Option<u16>,
     ) {
+        self.route_completed_duration_at(
+            sharded::worker_slot(),
+            route,
+            status,
+            std::time::Duration::from_secs_f64(seconds.max(0.0)),
+            grpc_status,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn route_completed_duration_at(
+        &self,
+        worker: usize,
+        route: Option<&crate::model::Route>,
+        status: u16,
+        elapsed: std::time::Duration,
+        grpc_status: Option<u16>,
+    ) {
         let metrics = match route {
             Some(route) => route
                 .metrics
@@ -456,7 +526,7 @@ impl Telemetry {
                 .unmatched
                 .get_or_init(|| RouteMetrics::new(self, "_unmatched")),
         };
-        metrics.completed(self, status, seconds, grpc_status);
+        metrics.completed_duration_at(worker, self, status, elapsed, grpc_status);
     }
     pub(crate) fn runtime_healthy(&self) -> bool {
         if !self.data_plane.healthy() {

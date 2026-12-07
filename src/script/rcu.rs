@@ -5,7 +5,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 pub struct WorkerSlot {
@@ -62,11 +61,7 @@ impl RcuDomain {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn current_epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-
+    #[allow(clippy::needless_pass_by_value)]
     pub fn register_worker(self: &Arc<Self>) -> RcuRegistration {
         let epoch = self.epoch.load(Ordering::Acquire);
         let slot = Arc::new(WorkerSlot {
@@ -83,14 +78,15 @@ impl RcuDomain {
     }
 
     pub fn advance_and_retire<T: Send + Sync + 'static>(&self, item: T) -> u64 {
-        let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        {
+        let new_epoch = {
             let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             retired.push_back(RetiredItem {
                 epoch: new_epoch,
                 _payload: Box::new(item),
             });
-        }
+            new_epoch
+        };
         self.try_reclaim();
         new_epoch
     }
@@ -123,22 +119,23 @@ impl RcuDomain {
         drop(to_drop);
         count
     }
+}
 
-    #[allow(dead_code)]
+#[cfg(test)]
+impl RcuDomain {
     pub fn retired_len(&self) -> usize {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    #[allow(dead_code)]
-    pub fn synchronize(&self, timeout: Duration) -> bool {
+    pub fn synchronize(&self, timeout: std::time::Duration) -> bool {
         let target = self.epoch.load(Ordering::Acquire);
-        let deadline = Instant::now() + timeout;
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             self.try_reclaim();
             if self.min_active_epoch() >= target && self.retired_len() == 0 {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if std::time::Instant::now() >= deadline {
                 return false;
             }
             std::thread::yield_now();

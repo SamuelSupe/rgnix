@@ -42,26 +42,17 @@ pub(crate) struct Accepted {
 }
 impl Accepted {
     pub(crate) fn is_valid_schema(&self) -> bool {
-        match self.schema {
-            1 => self.format == crate::script::PluginFormat::Rgl && self.source_b64.is_empty(),
-            2 => {
-                if self.format.is_wasm() {
-                    !self.source_b64.is_empty()
-                        && self.source.is_empty()
-                        && crate::script::decode_base64(&self.source_b64).is_ok()
-                } else {
-                    self.source_b64.is_empty()
-                }
-            }
-            _ => false,
-        }
+        super::k8s::valid_checkpoint_schema(
+            self.schema,
+            self.format,
+            &self.source,
+            &self.source_b64,
+            "",
+            "",
+        )
     }
     pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
-        if self.format.is_wasm() && !self.source_b64.is_empty() {
-            crate::script::decode_base64(&self.source_b64)
-        } else {
-            Ok(self.source.as_bytes().to_vec())
-        }
+        super::k8s::decode_checkpoint_bytes(self.format, &self.source, &self.source_b64)
     }
     pub(crate) fn source_len(&self) -> usize {
         if self.format.is_wasm() && !self.source_b64.is_empty() {
@@ -227,16 +218,14 @@ async fn persist_one(
             .get_opt(map_name)
             .await?;
         if !source.is_some_and(|m| {
-            m.uid().as_deref() == Some(&accepted.plugin_uid)
-                && if accepted.format.is_wasm() {
-                    m.binary_data
-                        .as_ref()
-                        .and_then(|d| d.get(map_key))
-                        .zip(accepted.decode_bytes().ok())
-                        .is_some_and(|(actual, expected)| actual.0 == expected)
-                } else {
-                    m.data.as_ref().and_then(|d| d.get(map_key)) == Some(&accepted.source)
-                }
+            super::k8s::configmap_matches_plugin(
+                &m,
+                &accepted.plugin_uid,
+                map_key,
+                accepted.format,
+                &accepted.source,
+                &accepted.source_b64,
+            )
         }) {
             return Ok(());
         }

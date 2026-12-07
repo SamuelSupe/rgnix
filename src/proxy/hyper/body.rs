@@ -482,10 +482,10 @@ pub(crate) enum ResponseGuard {
     Plain(super::plain::Guard),
 }
 impl ResponseGuard {
-    pub fn finish(&mut self, delivered: bool) {
+    pub fn finish(&mut self, delivered: bool, io_failure: u8) {
         match self {
             Self::Full(guard) => guard.finish(delivered),
-            Self::Plain(guard) => guard.finish(delivered),
+            Self::Plain(guard) => guard.finish(delivered, io_failure),
         }
     }
     pub fn version(&self) -> http::Version {
@@ -518,10 +518,15 @@ impl ResponseGuard {
             Self::Plain(_) => false,
         }
     }
-    pub(super) fn counts(&self) -> &Counters {
+    #[inline]
+    pub(super) fn add_response_bytes(&mut self, n: u64) {
         match self {
-            Self::Full(guard) => &guard.counts,
-            Self::Plain(guard) => &guard.counts,
+            Self::Full(guard) => {
+                guard.counts.response.fetch_add(n, Ordering::Relaxed);
+            }
+            Self::Plain(guard) => {
+                guard.response_bytes = guard.response_bytes.saturating_add(n);
+            }
         }
     }
 }
@@ -546,7 +551,7 @@ impl ResponseBody {
     #[cfg(feature = "http3")]
     pub fn delivered(&mut self) {
         if let Some(mut guard) = self.guard.take() {
-            guard.finish(true);
+            guard.finish(true, 0);
         }
     }
     pub fn new(inner: Payload, guard: Box<RequestGuard>, connection: Arc<Connection>) -> Self {
@@ -644,10 +649,7 @@ impl Body for ResponseBody {
                         guard.ctx.grpc_status = Some(super::request::grpc_status(value));
                     }
                     if let Some(data) = frame.data_ref() {
-                        guard
-                            .counts()
-                            .response
-                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        guard.add_response_bytes(data.len() as u64);
                     }
                 }
                 Some(Err(error)) => {
@@ -676,12 +678,13 @@ impl Body for ResponseBody {
 impl Drop for ResponseBody {
     fn drop(&mut self) {
         // A discarded body owns the permits until here and records cancellation once.
-        if let Some(guard) = self.guard.take()
-            && self.done
-            && !guard.deadline_reset()
-            && guard.version() != http::Version::HTTP_3
-        {
-            self.connection.queue(guard);
+        if let Some(mut guard) = self.guard.take() {
+            if self.done && !guard.deadline_reset() && guard.version() != http::Version::HTTP_3 {
+                self.connection.queue(guard);
+            } else {
+                let failure = self.connection.failure.load(Ordering::Relaxed);
+                guard.finish(false, failure);
+            }
         }
     }
 }

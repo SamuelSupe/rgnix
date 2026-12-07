@@ -110,6 +110,26 @@ impl ActiveCounter {
     }
 }
 
+#[derive(Debug, Default)]
+struct BackendCounters {
+    active: ActiveCounter,
+    health_revision: AtomicU64,
+}
+
+#[repr(align(128))]
+#[derive(Debug)]
+struct WorkerLeaseHandle {
+    state: Arc<State>,
+    counters: Arc<BackendCounters>,
+}
+
+#[derive(Debug)]
+struct FixedEndpoint {
+    endpoint: Endpoint,
+    state: Arc<State>,
+    handles: [Arc<WorkerLeaseHandle>; ACTIVE_SHARDS],
+}
+
 #[derive(Debug)]
 pub struct Backend {
     pub endpoints: Vec<Endpoint>,
@@ -121,12 +141,11 @@ pub struct Backend {
     pub ca_pem: Option<String>,
     pub profile: crate::upstream::Transport,
     cursor: AtomicU64,
-    active: ActiveCounter,
+    counters: Arc<BackendCounters>,
     inflight_gate: Mutex<()>,
     endpoint_count: AtomicUsize,
-    health_revision: AtomicU64,
     pool: Mutex<Pool>,
-    fixed_endpoint: OnceLock<Option<(Endpoint, Arc<State>)>>,
+    fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
     http_probe_client: OnceLock<reqwest::Client>,
 }
 #[derive(Debug)]
@@ -151,16 +170,31 @@ struct Health {
     blocked_until: Option<Instant>,
     active_ok: Option<bool>,
 }
+enum LeaseInner {
+    Fixed(Arc<WorkerLeaseHandle>),
+    Dynamic {
+        state: Arc<State>,
+        counters: Arc<BackendCounters>,
+    },
+}
+
 pub struct Lease {
     pub address: SocketAddr,
     slot: usize,
-    state: Arc<State>,
-    backend: Arc<Backend>,
+    inner: LeaseInner,
 }
 impl Lease {
+    #[inline]
     pub fn record_result(&self, failed: bool, max_fails: usize, cooldown: Duration) -> bool {
-        self.state
-            .record_result(failed, max_fails, cooldown, &self.backend.health_revision)
+        match &self.inner {
+            LeaseInner::Fixed(h) => {
+                h.state
+                    .record_result(failed, max_fails, cooldown, &h.counters.health_revision)
+            }
+            LeaseInner::Dynamic { state, counters } => {
+                state.record_result(failed, max_fails, cooldown, &counters.health_revision)
+            }
+        }
     }
 }
 
@@ -220,9 +254,18 @@ pub(crate) struct Observation {
     pub dns_age: Option<f64>,
 }
 impl Drop for Lease {
+    #[inline]
     fn drop(&mut self) {
-        self.state.active.dec(self.slot);
-        self.backend.active.dec(self.slot);
+        match &self.inner {
+            LeaseInner::Fixed(h) => {
+                h.state.active.dec(self.slot);
+                h.counters.active.dec(self.slot);
+            }
+            LeaseInner::Dynamic { state, counters } => {
+                state.active.dec(self.slot);
+                counters.active.dec(self.slot);
+            }
+        }
     }
 }
 
@@ -253,10 +296,9 @@ impl Backend {
             ca_pem: None,
             profile: Default::default(),
             cursor: AtomicU64::new(0),
-            active: ActiveCounter::default(),
+            counters: Arc::new(BackendCounters::default()),
             inflight_gate: Mutex::new(()),
             endpoint_count: AtomicUsize::new(pool.endpoints.len()),
-            health_revision: AtomicU64::new(0),
             pool: Mutex::new(pool),
             fixed_endpoint: OnceLock::new(),
             http_probe_client: OnceLock::new(),
@@ -291,16 +333,16 @@ impl Backend {
         let Some((_, state)) = pool.endpoints.iter().find(|(e, _)| e.address == address) else {
             return false;
         };
-        state.record_result(failed, max_fails, cooldown, &self.health_revision)
+        state.record_result(failed, max_fails, cooldown, &self.counters.health_revision)
     }
     pub fn diagnostic(&self) -> serde_json::Value {
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"active":self.active.load(),
+        serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"active":self.counters.active.load(),
             "endpoints":pool.endpoints.iter().map(|(e,s)| { let h=s.health.lock().unwrap_or_else(|e|e.into_inner()); serde_json::json!({"address":e.address,"weight":e.weight,"active":s.active.load(),"failures":h.failures,"active_health":h.active_ok,"ejected":h.blocked_until.is_some_and(|t|t>Instant::now())}) }).collect::<Vec<_>>()})
     }
     #[cfg(test)]
     pub(crate) fn active(&self) -> usize {
-        self.active.load()
+        self.counters.active.load()
     }
     pub(crate) fn endpoint_count(&self) -> usize {
         self.endpoint_count.load(Ordering::Relaxed)
@@ -313,7 +355,7 @@ impl Backend {
             eligible: 0,
             ejected: 0,
             unready: 0,
-            active: self.active.load(),
+            active: self.counters.active.load(),
             dns_age: self
                 .origins
                 .iter()
@@ -419,7 +461,7 @@ impl Backend {
                 let check = &check;
                 async move {
                     let ok = self.probe(endpoint.address, check).await;
-                    state.set_active_health(ok, &self.health_revision);
+                    state.set_active_health(ok, &self.counters.health_revision);
                 }
             }))
             .buffer_unordered(8);

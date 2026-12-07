@@ -67,6 +67,18 @@ struct History {
     proposals: BTreeMap<String, (checkpoint::Accepted, Arc<CompiledScript>)>,
     revoked: BTreeSet<String>,
 }
+#[cfg(test)]
+pub(crate) fn preview_build_for_test(
+    shared: &Shared,
+    options: &Options,
+    resources: Resources,
+) -> Result<(RuntimeSnapshot, Vec<(&'static str, String)>)> {
+    let (built, _) = build(shared, options, resources, History::default(), true);
+    let (snap, diags, _) = built?;
+    let summary = diags.into_iter().map(|d| (d.reason, d.message)).collect();
+    Ok((snap, summary))
+}
+
 #[derive(Clone)]
 pub(super) struct Diagnostic {
     pub ingress: Arc<Ingress>,
@@ -467,10 +479,17 @@ fn build(
                 .iter()
                 .map(|s| ((s.namespace(), s.name_any()), s))
                 .collect();
+        let maps_by_key: std::collections::HashMap<(String, String), &Arc<ConfigMap>> = resources
+            .maps
+            .iter()
+            .map(|m| ((m.namespace().unwrap_or_default(), m.name_any()), m))
+            .collect();
+        let svc_index = ServiceIndex::new(&resources.services, &resources.slices);
         let mut cert_names = BTreeSet::new();
         let mut uids = BTreeSet::new();
         let mut resolved = BTreeMap::new();
         let mut namespace_counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
+        let mut listener_tls_policy: Option<crate::tls_policy::TlsPolicy> = None;
         for ingress in &resources.ingresses {
             let Some(spec) = &ingress.spec else { continue };
             if !spec
@@ -499,9 +518,7 @@ fn build(
                         .get("rgnix.io/script")
                         .and_then(|v| v.split_once('/'))
                         .and_then(|(name, _)| {
-                            resources.maps.iter().find(|m| {
-                                m.namespace().as_deref() == Some(&ns) && m.name_any() == name
-                            })
+                            maps_by_key.get(&(ns.clone(), name.to_owned())).copied()
                         })
                         .and_then(|m| m.uid())
                         .unwrap_or_else(|| "builtin".into());
@@ -576,10 +593,9 @@ fn build(
                     .get("rgnix.io/script")
                     .and_then(|v| v.split_once('/'))
                     .and_then(|(name, key)| {
-                        resources
-                            .maps
-                            .iter()
-                            .find(|m| m.namespace().as_deref() == Some(&ns) && m.name_any() == name)
+                        maps_by_key
+                            .get(&(ns.clone(), name.to_owned()))
+                            .copied()
                             .map(|m| {
                                 m.binary_data
                                     .as_ref()
@@ -651,46 +667,22 @@ fn build(
                     )))
                 } else {
                     reference.split_once('/').and_then(|(name, key)| {
-                        resources
-                            .maps
-                            .iter()
-                            .find(|m| m.namespace().as_deref() == Some(&ns) && m.name_any() == name)
+                        maps_by_key
+                            .get(&(ns.clone(), name.to_owned()))
+                            .copied()
                             .and_then(|m| {
                                 let uid = m.uid().unwrap_or_default();
-                                let text = m.data.as_ref().and_then(|d| d.get(key));
-                                let bin = m.binary_data.as_ref().and_then(|d| d.get(key));
-                                match (text, bin) {
-                                    (Some(_), Some(_)) => Some(Err(anyhow::anyhow!(
-                                        "plugin key present in both ConfigMap data and binaryData"
-                                    ))),
-                                    (None, Some(b)) => {
-                                        if !crate::script::has_wasm_magic(&b.0) {
-                                            Some(Err(anyhow::anyhow!(
-                                                "ConfigMap binaryData plugin missing \\0asm magic"
-                                            )))
-                                        } else {
-                                            Some(Ok((
-                                                b.0.clone(),
-                                                crate::script::PluginFormat::Wasm,
-                                                uid,
-                                            )))
-                                        }
-                                    }
-                                    (Some(t), None) => {
-                                        if key.ends_with(".wasm") {
-                                            Some(Err(anyhow::anyhow!(
-                                                ".wasm plugin must be stored in ConfigMap.binaryData"
-                                            )))
-                                        } else {
-                                            Some(Ok((
-                                                t.as_bytes().to_vec(),
-                                                crate::script::PluginFormat::Rgl,
-                                                uid,
-                                            )))
-                                        }
-                                    }
-                                    (None, None) => None,
-                                }
+                                let text =
+                                    m.data.as_ref().and_then(|d| d.get(key)).map(String::as_str);
+                                let bin = m
+                                    .binary_data
+                                    .as_ref()
+                                    .and_then(|d| d.get(key))
+                                    .map(|b| b.0.as_slice());
+                                (text.is_some() || bin.is_some()).then(|| {
+                                    k8s::read_plugin_parts(text, bin, None, key)
+                                        .map(|(bytes, fmt)| (bytes, fmt, uid))
+                                })
                             })
                     })
                 };
@@ -970,6 +962,31 @@ fn build(
                 });
                 continue;
             }
+            if !invalid {
+                match policy::parse_listener_tls_policy(effective_policy) {
+                    Ok(Some(tls_policy)) => match &listener_tls_policy {
+                        Some(existing) if existing != &tls_policy => {
+                            invalid = true;
+                            diagnostics.push(Diagnostic {
+                                ingress: ingress.clone(),
+                                reason: "TLSPolicyConflict",
+                                message: "conflicting rgnix.io/ssl-pqc or rgnix.io/ssl-groups listener policy owned by an earlier Ingress".into(),
+                            });
+                        }
+                        None => listener_tls_policy = Some(tls_policy),
+                        Some(_) => {}
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        invalid = true;
+                        diagnostics.push(Diagnostic {
+                            ingress: ingress.clone(),
+                            reason: "InvalidTLSPolicy",
+                            message: format!("route disabled: {error:#}"),
+                        });
+                    }
+                }
+            }
             if invalid {
                 history.routes.remove(&uid);
             } else {
@@ -1020,7 +1037,7 @@ fn build(
                     format!("{ns}/{}/{}", ingress.name_any(), alias)
                 };
                 let (backend, warning) = resolved.entry(key.clone()).or_insert_with(|| {
-                    let (mut backend, warning) = resolve_backend(&resources, &ns, service);
+                    let (mut backend, warning) = service_backend_indexed(&svc_index, &ns, service);
                     backend.tls = backend_tls;
                     backend.options = backend_options.clone();
                     if let Some(name) = &settings.upstream.server_name {
@@ -1244,6 +1261,11 @@ fn build(
         history.accepted.retain(|uid, _| uids.contains(uid));
         history.proposals.retain(|uid, _| uids.contains(uid));
         history.revoked.retain(|uid| uids.contains(uid));
+        if let Some(policy) = listener_tls_policy {
+            for l in snapshot.listeners.iter_mut().filter(|l| l.tls) {
+                l.tls_policy = policy.clone();
+            }
+        }
         snapshot.hosts = groups
             .into_iter()
             .map(|((listener, name), routes)| VirtualHost {
@@ -1276,18 +1298,74 @@ fn resolve_backend(
     service_backend(&resources.services, &resources.slices, namespace, reference)
 }
 
+pub(crate) struct ServiceIndex {
+    services: std::collections::HashMap<(String, String), Arc<Service>>,
+    slices: std::collections::HashMap<(String, String), Vec<Arc<EndpointSlice>>>,
+}
+impl ServiceIndex {
+    pub(crate) fn new(services: &[Arc<Service>], slices: &[Arc<EndpointSlice>]) -> Self {
+        let services = services
+            .iter()
+            .filter_map(|s| Some(((s.namespace()?, s.name_any()), s.clone())))
+            .collect();
+        let mut by_slice: std::collections::HashMap<(String, String), Vec<Arc<EndpointSlice>>> =
+            std::collections::HashMap::new();
+        for slice in slices {
+            if let (Some(ns), Some(name)) = (
+                slice.namespace(),
+                slice.labels().get("kubernetes.io/service-name"),
+            ) {
+                by_slice
+                    .entry((ns, name.clone()))
+                    .or_default()
+                    .push(slice.clone());
+            }
+        }
+        Self {
+            services,
+            slices: by_slice,
+        }
+    }
+    pub(crate) fn get(&self, ns: &str, name: &str) -> Option<&Service> {
+        self.services
+            .get(&(ns.to_owned(), name.to_owned()))
+            .map(Arc::as_ref)
+    }
+}
+
+pub(crate) fn service_backend_indexed(
+    index: &ServiceIndex,
+    namespace: &str,
+    reference: &IngressServiceBackend,
+) -> (Backend, Option<String>) {
+    let key = (namespace.to_owned(), reference.name.clone());
+    let service = index.services.get(&key).map(Arc::as_ref);
+    let slices = index.slices.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+    service_backend_resolved(service, slices, namespace, reference)
+}
+
 pub(crate) fn service_backend(
     services: &[Arc<Service>],
     slices: &[Arc<EndpointSlice>],
     namespace: &str,
     reference: &IngressServiceBackend,
 ) -> (Backend, Option<String>) {
+    let service = services
+        .iter()
+        .find(|s| s.namespace().as_deref() == Some(namespace) && s.name_any() == reference.name)
+        .map(Arc::as_ref);
+    service_backend_resolved(service, slices, namespace, reference)
+}
+
+fn service_backend_resolved(
+    service: Option<&Service>,
+    slices: &[Arc<EndpointSlice>],
+    namespace: &str,
+    reference: &IngressServiceBackend,
+) -> (Backend, Option<String>) {
     let mut endpoints = vec![];
     let result = (|| -> Result<()> {
-        let service = services
-            .iter()
-            .find(|s| s.namespace().as_deref() == Some(namespace) && s.name_any() == reference.name)
-            .context("Service missing")?;
+        let service = service.context("Service missing")?;
         let spec = service.spec.as_ref().context("Service spec missing")?;
         ensure!(
             spec.type_.as_deref() != Some("ExternalName"),

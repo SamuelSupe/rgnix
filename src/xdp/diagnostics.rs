@@ -25,13 +25,17 @@ pub fn doctor(interface: &str) -> Result<()> {
         })
         .collect();
     let mounts = std::fs::read_to_string("/proc/mounts")?;
+    let tcp_syncookies = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_syncookies")
+        .ok()
+        .map(|s| s.trim().to_owned());
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(), "architecture": std::env::consts::ARCH,
             "interface": link, "capabilities": capabilities, "bpffs_mounted": mounts.lines().any(|l| l.split_whitespace().nth(2) == Some("bpf")),
             "kernel_btf": Path::new("/sys/kernel/btf/vmlinux").exists(),
-            "requirements": ["CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON", "bpffs writable private pin directory", "native or generic selected explicitly", "existing XDP attachment must not be overwritten"],
+            "tcp_syncookies": tcp_syncookies,
+            "requirements": ["CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON", "bpffs writable private pin directory", "native or generic selected explicitly", "existing XDP attachment must not be overwritten", "sysctl net.ipv4.tcp_syncookies=1 or 2 for XDP SYN-Cookie offload"],
             "cni": "rgnix run refuses existing attachments. For a libxdp-compatible CNI, compile --dispatcher produces an immutable BTF component for xdp-loader; it must never replace an incompatible legacy program.",
             "validation": "Read-only preflight; native NIC support and kernel verifier acceptance must be tested on the target interface/kernel."
         }))?

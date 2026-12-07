@@ -44,6 +44,13 @@ mod send_file;
 #[cfg(all(feature = "http1", feature = "rgnix-extensions", target_os = "linux"))]
 pub use send_file::SendFile;
 
+#[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+/// Publish a coarse Unix timestamp in seconds for HTTP Date header caching.
+#[inline]
+pub fn set_coarse_unix_secs(secs: u64) {
+    crate::common::date::set_coarse_unix_secs(secs);
+}
+
 #[cfg(all(feature = "http2", feature = "rgnix-extensions"))]
 /// Per-stream HTTP/2 idle limits. Read covers response headers and is extended
 /// only by this stream's upload progress; write covers blocked flow control.

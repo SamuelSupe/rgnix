@@ -496,14 +496,14 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
         "data": { "accepted.json": serde_json::to_string(&gw_acc).unwrap() }
     }))
     .unwrap();
-    let mut gw_res_good = BTreeMap::new();
+    let mut gw_res_good = gateway::controller::Resources::new();
     gw_res_good.insert("Gateway".into(), vec![Arc::new(gw_good)]);
     gw_res_good.insert("ConfigMap".into(), vec![Arc::new(gw_cm.clone())]);
     assert!(
         gateway::checkpoint::restore(&gw_res_good, &gw_opts, &route_obj, "HTTPRoute").is_some()
     );
 
-    let mut gw_res_bad = BTreeMap::new();
+    let mut gw_res_bad = gateway::controller::Resources::new();
     gw_res_bad.insert("Gateway".into(), vec![Arc::new(gw_recreated)]);
     gw_res_bad.insert("ConfigMap".into(), vec![Arc::new(gw_cm)]);
     assert!(

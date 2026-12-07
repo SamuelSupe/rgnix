@@ -66,7 +66,7 @@ pub fn normalized_path(path: &str) -> anyhow::Result<String> {
     normalized_path_view(path).map(std::borrow::Cow::into_owned)
 }
 
-fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
+pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
     anyhow::ensure!(path.len() <= 8192, "URI exceeds 8 KiB");
     let bytes = path.as_bytes();
     if bytes.first() == Some(&b'/') {
@@ -121,6 +121,10 @@ fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>>
     } else {
         normalize_decoded_path(&decoded).map(std::borrow::Cow::Owned)
     }
+}
+
+pub(crate) fn normalized_decoded_path(decoded: &str) -> anyhow::Result<String> {
+    normalize_decoded_path(decoded)
 }
 
 fn normalize_decoded_path(decoded: &str) -> anyhow::Result<String> {
@@ -226,24 +230,46 @@ pub(crate) fn request_host_from_field<'a>(
     fn parse(value: &str) -> Result<std::borrow::Cow<'_, str>> {
         // Only a strict reg-name/decimal-port subset bypasses Authority's owning
         // parser. IPv6, escapes and unusual syntax retain its validation rules.
-        let host = match value.rsplit_once(':') {
-            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-                host
+        let bytes = value.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 1024 {
+            let mut colon = None;
+            let mut upper = false;
+            let mut simple = true;
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b == b':' {
+                    if colon.is_some() {
+                        simple = false;
+                        break;
+                    }
+                    colon = Some(idx);
+                } else if colon.is_some() {
+                    if !b.is_ascii_digit() {
+                        simple = false;
+                        break;
+                    }
+                } else if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-') {
+                } else if b.is_ascii_uppercase() {
+                    upper = true;
+                } else {
+                    simple = false;
+                    break;
+                }
             }
-            None => value,
-            _ => "",
-        };
-        if !host.is_empty()
-            && value.len() <= 1024
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        {
-            return Ok(if host.bytes().any(|b| b.is_ascii_uppercase()) {
-                std::borrow::Cow::Owned(host.to_ascii_lowercase())
-            } else {
-                std::borrow::Cow::Borrowed(host)
-            });
+            if simple {
+                let host_end = match colon {
+                    Some(idx) if idx > 0 && idx + 1 < bytes.len() => idx,
+                    None => bytes.len(),
+                    _ => 0,
+                };
+                if host_end > 0 {
+                    let host = &value[..host_end];
+                    return Ok(if upper {
+                        std::borrow::Cow::Owned(host.to_ascii_lowercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(host)
+                    });
+                }
+            }
         }
         let authority = value
             .parse::<http::uri::Authority>()

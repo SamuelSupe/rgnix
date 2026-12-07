@@ -29,8 +29,9 @@ pub(super) fn acceptor(
         crate::tls_policy::CryptoCapabilities::detect(),
     )?;
     builder.set_read_ahead(true);
+    // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames.
     #[cfg(target_os = "linux")]
-    builder.set_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
+    builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
     disable_release_buffers(&mut builder);
     let address = listener.address;
     // Selection happens for each handshake, including after Secret removal.
@@ -115,8 +116,9 @@ pub(super) fn connector(transport: &Transport) -> Result<SslConnector> {
         crate::tls_policy::CryptoCapabilities::detect(),
     )?;
     builder.set_read_ahead(true);
+    // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames.
     #[cfg(target_os = "linux")]
-    builder.set_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
+    builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
     disable_release_buffers(&mut builder);
     if let Some(certs) = &transport.ca {
         let mut store = openssl::x509::store::X509StoreBuilder::new()?;
@@ -207,6 +209,7 @@ mod socket {
             written: *mut usize,
         ) -> libc::c_int;
         fn SSL_get_error(ssl: *mut libc::c_void, ret: libc::c_int) -> libc::c_int;
+        fn SSL_has_pending(ssl: *const libc::c_void) -> libc::c_int;
     }
 
     pub(crate) struct SocketSslStream {
@@ -402,26 +405,78 @@ mod socket {
                     return Poll::Ready(Ok(()));
                 }
             }
-            match self.drive(cx, false, |ssl, interest| {
-                let mut nread = 0usize;
-                let ret = unsafe {
-                    SSL_read_ex(
-                        ssl_ptr(ssl),
-                        unfilled.as_mut_ptr().cast(),
-                        unfilled.len(),
-                        &mut nread,
-                    )
+            // Fast path: attempt a direct read through try_io; on a short TLS record read
+            // where OpenSSL has no remaining buffered or decrypted bytes, clear Tokio's
+            // userspace READABLE bit (ABA-safe via readiness tick) to avoid a redundant
+            // follow-up SSL_read_ex -> read() -> EAGAIN syscall on every keepalive request.
+            let mut short_read = 0usize;
+            let cap = unfilled.len();
+            let mut wait_write = false;
+            loop {
+                let interest = if wait_write {
+                    Interest::WRITABLE
+                } else {
+                    Interest::READABLE
                 };
-                classify(ssl, ret, nread, interest)
-            }) {
-                Poll::Ready(Ok(Some(nread))) => {
-                    unsafe { buf.assume_init(nread) };
-                    buf.advance(nread);
-                    Poll::Ready(Ok(()))
+                match self.tcp.try_io(interest, || {
+                    clear_errors();
+                    let mut nread = 0usize;
+                    let ret = unsafe {
+                        SSL_read_ex(
+                            ssl_ptr(&self.ssl),
+                            unfilled.as_mut_ptr().cast(),
+                            cap,
+                            &mut nread,
+                        )
+                    };
+                    if ret > 0 {
+                        if !wait_write
+                            && nread < cap
+                            && nread < 16384
+                            && unsafe { SSL_has_pending(ssl_ptr(&self.ssl)) } == 0
+                        {
+                            short_read = nread;
+                            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                        }
+                        return Ok(Step::Done(nread));
+                    }
+                    classify(&self.ssl, ret, nread, interest)
+                }) {
+                    Ok(Step::Done(nread)) => {
+                        unsafe { buf.assume_init(nread) };
+                        buf.advance(nread);
+                        return Poll::Ready(Ok(()));
+                    }
+                    Ok(Step::ZeroReturn) => return Poll::Ready(Ok(())),
+                    Ok(Step::Want(Want::Read)) => match self.tcp.poll_read_ready(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => wait_write = false,
+                    },
+                    Ok(Step::Want(Want::Write)) => match self.tcp.poll_write_ready(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => wait_write = true,
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if short_read > 0 {
+                            unsafe { buf.assume_init(short_read) };
+                            buf.advance(short_read);
+                            return Poll::Ready(Ok(()));
+                        }
+                        let ready = if wait_write {
+                            self.tcp.poll_write_ready(cx)
+                        } else {
+                            self.tcp.poll_read_ready(cx)
+                        };
+                        match ready {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {}
+                        }
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
                 }
-                Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
             }
         }
     }

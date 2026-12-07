@@ -388,6 +388,22 @@ where
         self.inner.start_request(request)
     }
 
+    /// Submit one request with a direct informational forwarding sender.
+    #[cfg(feature = "server")]
+    pub fn start_request_with_informational(
+        &mut self,
+        request: Request<B>,
+        informational: Option<crate::ext::SendInformational>,
+    ) -> crate::Result<()> {
+        if self.closed {
+            return Err(crate::Error::new_canceled());
+        }
+        self.inner.start_request_with_informational(
+            request,
+            informational.map(crate::ext::OnInformational::forward_sender),
+        )
+    }
+
     /// Drive the connection until response headers arrive. Continue polling this
     /// connection while consuming a streaming body. Drop it on cancellation.
     pub fn poll_response(

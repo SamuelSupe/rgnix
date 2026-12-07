@@ -1,0 +1,612 @@
+{
+  "commit": "731637ef8b1ebb2b19b638702153db7a7fcdee9e",
+  "build": {
+    "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+    "args": "cargo +1.99.1 build --release --locked --features http3,jemalloc --bin rgnix -j 6",
+    "sha256": "7b59abb37d7cc75b06906352df903d7c17eb9ec6710e9c0cc9ceeb046666427e"
+  },
+  "formal": {
+    "windows": 64,
+    "completed_requests": 64717279,
+    "wrk_errors": 0,
+    "preflight_and_postflight": 64,
+    "cache_and_static_windows_with_zero_origin_requests": 16
+  },
+  "runtime_checks": {
+    "hyper_integration_threads_2": {
+      "transport": "hyper",
+      "threads": 2,
+      "passed": 84,
+      "checks": [
+        "a second server cannot join the worker listener port",
+        "idle connections share a hard budget across listeners without blocking admin",
+        "closing idle connections releases connection admission",
+        "plaintext listener accepts HTTP/2 prior knowledge",
+        "HTTP/1 response trailers survive streamed forwarding",
+        "HTTP/1 request trailers survive streamed forwarding",
+        "HTTP/2 flow-control timeout is isolated from concurrent stream traffic",
+        "HTTP/2 response header timeout expires on a busy multiplexed connection",
+        "Connection cannot strip routing or framing headers",
+        "exact route and configured response header",
+        "generated Date advances on a persistent connection",
+        "configured Date is preserved",
+        "HTTP/1 idle upstream outlives response read timeout and stays reusable",
+        "ordinary HTTP/1 reuses upstream after a streamed 16 KiB response",
+        "closed idle upstream is discarded before sending a new request",
+        "cancelled streamed upstream is never returned as reusable",
+        "ordinary HTTP/1 failure never replays a sent request",
+        "early upstream rejection arrives before the upload finishes",
+        "prepared exact and prefix routes with the same path stay distinct",
+        "virtual host selects its route",
+        "URI replacement preserves query and variable expansion",
+        "proxy_pass without URI preserves raw target",
+        "selective context capture preserves all forwarded headers",
+        "all Connection fields remove nominated headers while preserving end-to-end headers",
+        "variables retain original duplicate and UTF-8 header semantics",
+        "selective context retains X-Tenant rate keys",
+        "selective context retains Cookie rate keys",
+        "prefix trailing slash redirect",
+        "HEAD preserves response length without body",
+        "fixed-length body limit",
+        "chunked body limit",
+        "8 MiB streaming POST is intact",
+        "OTLP exports linked server and client spans with the inherited parent",
+        "W3C propagation uses the exported client span",
+        "OTLP access logs correlate with the server span",
+        "ongoing upload progress extends the upstream read deadline",
+        "upstream header timeout",
+        "upstream timeout after headers terminates incomplete stream",
+        "route rate limiter",
+        "POST is never replayed after origin commit disconnect",
+        "keepalive expires an idle connection",
+        "socket completion and guard drop count each response once",
+        "pipelined responses finish once and release permits",
+        "process budget rejects a third active request",
+        "backend budget rejects excess work without blocking local responses",
+        "upstream write stall returns a gateway timeout",
+        "response streams before origin completes",
+        "request budget remains held after response headers",
+        "route concurrency permit remains held",
+        "reload publishes prepared request headers with the new snapshot",
+        "unchanged upstream pools survive a route-only publication",
+        "old request retains snapshot across reload",
+        "old stream completes after reload",
+        "client cancellation releases request and backend budgets",
+        "invalid plugin reload preserves active valid snapshot",
+        "unsupported Upgrade fails explicitly",
+        "rollback rebuilds prepared clients and headers from retained history",
+        "selective context capture retains access log request metadata",
+        "completion logs include route/config and W3C identifiers",
+        "request and upstream failure metrics are recorded",
+        "all request and backend permits return to zero",
+        "graceful shutdown lets an admitted stream finish",
+        "graceful shutdown exits within the drain deadline",
+        "ordinary H1 preserves origin-form path/query and configured Host for /uri%20encoded?q=a%2Fb&v=one",
+        "ordinary H1 preserves origin-form path/query and configured Host for http://example.test:9999/uri%20encoded?q=a%2Fb&v=one",
+        "ordinary H1 rejects a port conflict before forwarding",
+        "ordinary HTTP/1 reuses upstream after a streamed 16 KiB response",
+        "closed idle upstream is discarded before sending a new request",
+        "cancelled streamed upstream is never returned as reusable",
+        "ordinary HTTP/1 failure never replays a sent request",
+        "early upstream rejection arrives before the upload finishes",
+        "ordinary H1 uses the selected IPv6 TLS endpoint and verifies its configured name",
+        "ordinary H1 rejects an upstream TLS hostname mismatch",
+        "policy-free ordinary H1 requests release the process budget",
+        "pending requests are bounded per source before route parsing",
+        "one slow source leaves connection capacity for another source",
+        "completed headers release pending admission but retain IP connection limits",
+        "listener admission cannot consume another listener's reservation",
+        "pending admission is shared across listeners",
+        "cancelled initial requests return all admission permits",
+        "stalled data reactors fail health and readiness while admin stays available",
+        "resumed data reactors recover without restarting the process",
+        "file descriptor exhaustion retains the native server process",
+        "listener recovers after file descriptors become available"
+      ]
+    },
+    "rgnix_cache_buffering_http3": {
+      "engine": "rgnix-hyper",
+      "checks": [
+        {
+          "name": "configuration check validates directives without creating cache storage",
+          "passed": true
+        },
+        {
+          "name": "cache hits do not count as upstream requests",
+          "passed": true
+        },
+        {
+          "name": "complete response MISS then HIT without another origin request",
+          "passed": true
+        },
+        {
+          "name": "HTTP/2 cache fill and hit preserve stream responses",
+          "passed": true
+        },
+        {
+          "name": "HTTP/1 and HTTP/2 share complete cache representations",
+          "passed": true
+        },
+        {
+          "name": "HTTP/3 cache fill and hit preserve QUIC stream responses",
+          "passed": true
+        },
+        {
+          "name": "HTTP/3 GET bodies bypass cache and preserve the first inspected frame",
+          "passed": true
+        },
+        {
+          "name": "TLS HTTP/1 cache hits use the streamed transport and preserve bytes",
+          "passed": true
+        },
+        {
+          "name": "compressed cache fills preserve the uncompressed representation for later hits",
+          "passed": true
+        },
+        {
+          "name": "compression remains active on cache hits",
+          "passed": true
+        },
+        {
+          "name": "per-request compression edits do not mutate shared cached headers",
+          "passed": true
+        },
+        {
+          "name": "large cache hit exposes only the stored body length",
+          "passed": true
+        },
+        {
+          "name": "slow cache readers keep their file pinned through transport delivery",
+          "passed": true
+        },
+        {
+          "name": "cancelled cache delivery releases its file for replacement",
+          "passed": true
+        },
+        {
+          "name": "a changed Vary selector stops matching while its old file is pinned",
+          "passed": true
+        },
+        {
+          "name": "the changed Vary representation publishes after the old delivery is cancelled",
+          "passed": true
+        },
+        {
+          "name": "cached slow delivery starts with the complete cached representation",
+          "passed": true
+        },
+        {
+          "name": "cached send timeout releases the reader without client cancellation",
+          "passed": true
+        },
+        {
+          "name": "HTTP/1 GET bodies bypass cache without losing upload data",
+          "passed": true
+        },
+        {
+          "name": "/empty complete representation is cached",
+          "passed": true
+        },
+        {
+          "name": "proxy_buffering off streams without publishing new cache entries",
+          "passed": true
+        },
+        {
+          "name": "proxy_cache_bypass skips lookup but still permits storage",
+          "passed": true
+        },
+        {
+          "name": "HEAD reuses a GET representation without sending a body",
+          "passed": true
+        },
+        {
+          "name": "query strings have independent cache keys",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps en representation isolated at attempt 1",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps fr representation isolated at attempt 2",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps en representation isolated at attempt 2",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps fr representation isolated at attempt 2",
+          "passed": true
+        },
+        {
+          "name": "Vary variants each fetch once",
+          "passed": true
+        },
+        {
+          "name": "a changed Vary field replaces an older generic representation",
+          "passed": true
+        },
+        {
+          "name": "the new Vary schema isolates requests not matched by the new variant",
+          "passed": true
+        },
+        {
+          "name": "removing Vary retires all prior language variants",
+          "passed": true
+        },
+        {
+          "name": "/private response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/no-store response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/no-cache response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/set-cookie response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/vary-star response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/no-cache-header response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/accel-zero response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/empty-accel response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "Authorization request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "Cookie request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "Range request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "If-None-Match request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "bypassed private requests do not replace public entry",
+          "passed": true
+        },
+        {
+          "name": "proxy_no_cache request expression prevents publication",
+          "passed": true
+        },
+        {
+          "name": "cache lock coalesces concurrent misses across workers",
+          "passed": true
+        },
+        {
+          "name": "/lock-refresh coalesces expired refreshes without waiters pinning the old entry",
+          "passed": true,
+          "origin_requests": 2,
+          "distinct_responses": 1,
+          "refresh_seconds": 0.2063549319282174
+        },
+        {
+          "name": "/lock-refresh-stale coalesces expired refreshes without waiters pinning the old entry",
+          "passed": true,
+          "origin_requests": 2,
+          "distinct_responses": 1,
+          "refresh_seconds": 0.20326041779480875
+        },
+        {
+          "name": "lock timeout allows bounded waiting and publishes only the lock owner",
+          "passed": true
+        },
+        {
+          "name": "origin freshness overrides proxy_cache_valid and expired content is replaced",
+          "passed": true
+        },
+        {
+          "name": "configured upstream status failure serves a complete stale representation",
+          "passed": true
+        },
+        {
+          "name": "stale HTTP success retains the upstream error outcome",
+          "passed": true
+        },
+        {
+          "name": "transport failure can serve configured stale content",
+          "passed": true
+        },
+        {
+          "name": "stale transport fallback retains passive failure accounting",
+          "passed": true
+        },
+        {
+          "name": "truncated upstream responses never enter the cache",
+          "passed": true
+        },
+        {
+          "name": "on buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "on buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "off buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "off buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "cap buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "cap buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "override buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "override buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "temporary response spools are released after delivery",
+          "passed": true
+        },
+        {
+          "name": "complete disk cache survives a process restart",
+          "passed": true
+        },
+        {
+          "name": "the latest Vary schema survives restart",
+          "passed": true
+        },
+        {
+          "name": "unchanged cache zone survives configuration reload",
+          "passed": true
+        }
+      ],
+      "passed": 68
+    },
+    "nginx_cache_buffering": {
+      "engine": "nginx",
+      "checks": [
+        {
+          "name": "complete response MISS then HIT without another origin request",
+          "passed": true
+        },
+        {
+          "name": "HTTP/2 cache fill and hit preserve stream responses",
+          "passed": true
+        },
+        {
+          "name": "HTTP/1 and HTTP/2 share complete cache representations",
+          "passed": true
+        },
+        {
+          "name": "compressed cache fills preserve the uncompressed representation for later hits",
+          "passed": true
+        },
+        {
+          "name": "compression remains active on cache hits",
+          "passed": true
+        },
+        {
+          "name": "per-request compression edits do not mutate shared cached headers",
+          "passed": true
+        },
+        {
+          "name": "/empty complete representation is cached",
+          "passed": true
+        },
+        {
+          "name": "proxy_buffering off streams without publishing new cache entries",
+          "passed": true
+        },
+        {
+          "name": "proxy_cache_bypass skips lookup but still permits storage",
+          "passed": true
+        },
+        {
+          "name": "HEAD reuses a GET representation without sending a body",
+          "passed": true
+        },
+        {
+          "name": "query strings have independent cache keys",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps en representation isolated at attempt 1",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps fr representation isolated at attempt 2",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps en representation isolated at attempt 2",
+          "passed": true
+        },
+        {
+          "name": "Vary keeps fr representation isolated at attempt 2",
+          "passed": true
+        },
+        {
+          "name": "Vary variants each fetch once",
+          "passed": true
+        },
+        {
+          "name": "a changed Vary field replaces an older generic representation",
+          "passed": true
+        },
+        {
+          "name": "the new Vary schema isolates requests not matched by the new variant",
+          "passed": true
+        },
+        {
+          "name": "removing Vary retires all prior language variants",
+          "passed": true
+        },
+        {
+          "name": "/private response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/no-store response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/no-cache response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/set-cookie response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/vary-star response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/no-cache-header response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/accel-zero response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "/empty-accel response is never published to shared cache",
+          "passed": true
+        },
+        {
+          "name": "Authorization request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "Cookie request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "Range request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "If-None-Match request bypasses shared representation",
+          "passed": true
+        },
+        {
+          "name": "proxy_no_cache request expression prevents publication",
+          "passed": true
+        },
+        {
+          "name": "cache lock coalesces concurrent misses across workers",
+          "passed": true
+        },
+        {
+          "name": "/lock-refresh publishes a complete refreshed representation",
+          "passed": true,
+          "origin_requests": 13,
+          "distinct_responses": 12,
+          "refresh_seconds": 0.20587380579672754
+        },
+        {
+          "name": "/lock-refresh-stale publishes a complete refreshed representation",
+          "passed": true,
+          "origin_requests": 13,
+          "distinct_responses": 12,
+          "refresh_seconds": 0.2053920109756291
+        },
+        {
+          "name": "lock timeout allows bounded waiting and publishes only the lock owner",
+          "passed": true
+        },
+        {
+          "name": "origin freshness overrides proxy_cache_valid and expired content is replaced",
+          "passed": true
+        },
+        {
+          "name": "configured upstream status failure serves a complete stale representation",
+          "passed": true
+        },
+        {
+          "name": "transport failure can serve configured stale content",
+          "passed": true
+        },
+        {
+          "name": "truncated upstream responses never enter the cache",
+          "passed": true
+        },
+        {
+          "name": "on buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "on buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "off buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "off buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "cap buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "cap buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "override buffering controls whether slow client holds upstream",
+          "passed": true
+        },
+        {
+          "name": "override buffered transfer preserves every byte",
+          "passed": true
+        },
+        {
+          "name": "temporary response spools are released after delivery",
+          "passed": true
+        },
+        {
+          "name": "complete disk cache survives a process restart",
+          "passed": true
+        },
+        {
+          "name": "the latest Vary schema survives restart",
+          "passed": true
+        },
+        {
+          "name": "unchanged cache zone survives configuration reload",
+          "passed": true
+        }
+      ],
+      "passed": 52
+    }
+  }
+}

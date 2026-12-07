@@ -1,12 +1,13 @@
 use super::{
-    Decision, HeaderOp, Host, MAX_HOST_BYTES_V2, ReplySpec, effective_header_values,
-    effective_resp_header_values, validate_header_edit, validate_rewrite_uri,
+    Decision, HeaderOp, Host, MAX_HOST_BYTES_V2, ReplySpec, effective_cookie_find,
+    effective_header_count, effective_header_nth, effective_resp_header_count,
+    effective_resp_header_nth, validate_header_edit, validate_rewrite_uri,
 };
 use anyhow::{Context, Result, ensure};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use wasmtime::{Caller, Engine, Linker};
+use wasmtime::{Caller, Engine, Linker, Memory};
 
 pub const MODULE: &str = "rgnix_v2";
 const BASE_HOST_FUEL: u64 = 20;
@@ -49,6 +50,18 @@ pub const APPROVED_IMPORTS: &[&str] = &[
     "host_metric_inc",
 ];
 
+#[inline]
+fn guest_memory(caller: &mut Caller<'_, Host>) -> Result<Memory> {
+    if let Some(mem) = caller.data().guest_memory {
+        return Ok(mem);
+    }
+    caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .context("rgnix_v2 import requires an exported memory")
+}
+
+#[inline]
 fn charge_fuel(caller: &mut Caller<'_, Host>, bytes_len: usize, extra: u64) -> Result<()> {
     let cost = BASE_HOST_FUEL
         .saturating_add((bytes_len as u64) / 32)
@@ -59,35 +72,72 @@ fn charge_fuel(caller: &mut Caller<'_, Host>, bytes_len: usize, extra: u64) -> R
     Ok(())
 }
 
+#[inline]
+fn guest_slice<'a>(
+    mem: Memory,
+    store: &'a Caller<'_, Host>,
+    ptr: i32,
+    len: i32,
+    max: usize,
+) -> Result<&'a [u8]> {
+    ensure!(ptr >= 0 && len >= 0, "negative guest pointer or length");
+    let ptr = ptr as usize;
+    let len = len as usize;
+    ensure!(len <= max, "guest buffer exceeds {max} byte limit");
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = ptr
+        .checked_add(len)
+        .context("guest memory read out of bounds")?;
+    mem.data(store)
+        .get(ptr..end)
+        .context("guest memory read out of bounds")
+}
+
+#[inline]
 fn read_guest_bytes(
     caller: &mut Caller<'_, Host>,
     ptr: i32,
     len: i32,
     max: usize,
 ) -> Result<Vec<u8>> {
-    ensure!(ptr >= 0 && len >= 0, "negative guest pointer or length");
-    let ptr = ptr as usize;
-    let len = len as usize;
-    ensure!(len <= max, "guest buffer exceeds {max} byte limit");
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let memory = caller
-        .get_export("memory")
-        .and_then(|e| e.into_memory())
-        .context("rgnix_v2 import requires an exported memory")?;
-    let mut buf = vec![0u8; len];
-    memory
-        .read(&*caller, ptr, &mut buf)
-        .context("guest memory read out of bounds")?;
-    Ok(buf)
+    let mem = guest_memory(caller)?;
+    Ok(guest_slice(mem, &*caller, ptr, len, max)?.to_vec())
 }
 
+#[inline]
 fn read_guest_str(caller: &mut Caller<'_, Host>, ptr: i32, len: i32, max: usize) -> Result<String> {
-    let bytes = read_guest_bytes(caller, ptr, len, max)?;
-    String::from_utf8(bytes).context("guest string is not valid UTF-8")
+    let mem = guest_memory(caller)?;
+    let bytes = guest_slice(mem, &*caller, ptr, len, max)?;
+    Ok(std::str::from_utf8(bytes)
+        .context("guest string is not valid UTF-8")?
+        .to_owned())
 }
 
+#[inline]
+fn read_guest_str_stack<'a>(
+    mem: Memory,
+    caller: &Caller<'_, Host>,
+    ptr: i32,
+    len: i32,
+    buf: &'a mut [u8],
+    lowercase_ascii: bool,
+) -> Result<&'a str> {
+    let slice = guest_slice(mem, caller, ptr, len, buf.len())?;
+    std::str::from_utf8(slice).context("guest string is not valid UTF-8")?;
+    let dst = &mut buf[..slice.len()];
+    if lowercase_ascii {
+        for (d, &b) in dst.iter_mut().zip(slice.iter()) {
+            *d = b.to_ascii_lowercase();
+        }
+    } else {
+        dst.copy_from_slice(slice);
+    }
+    Ok(unsafe { std::str::from_utf8_unchecked(dst) })
+}
+
+#[inline]
 fn write_guest_buf(
     caller: &mut Caller<'_, Host>,
     out_ptr: i32,
@@ -107,10 +157,7 @@ fn write_guest_buf(
     }
     charge_fuel(caller, bytes.len(), 0)?;
     if !bytes.is_empty() {
-        let memory = caller
-            .get_export("memory")
-            .and_then(|e| e.into_memory())
-            .context("rgnix_v2 import requires an exported memory")?;
+        let memory = guest_memory(caller)?;
         memory
             .write(caller, ptr, bytes)
             .context("guest memory write out of bounds")?;
@@ -118,16 +165,161 @@ fn write_guest_buf(
     Ok(bytes.len() as i64)
 }
 
+#[inline]
 fn write_guest_fixed(caller: &mut Caller<'_, Host>, out_ptr: i32, bytes: &[u8]) -> Result<()> {
     ensure!(out_ptr >= 0, "negative guest output pointer");
-    let memory = caller
-        .get_export("memory")
-        .and_then(|e| e.into_memory())
-        .context("rgnix_v2 import requires an exported memory")?;
+    let memory = guest_memory(caller)?;
     memory
         .write(caller, out_ptr as usize, bytes)
         .context("guest memory write out of bounds")?;
     Ok(())
+}
+
+#[allow(clippy::large_enum_variant)]
+enum StackOrVec {
+    Stack([u8; 512], usize),
+    Heap(Vec<u8>),
+}
+
+impl StackOrVec {
+    #[inline]
+    fn from_slice(s: &[u8]) -> Self {
+        if s.len() <= 512 {
+            let mut buf = [0u8; 512];
+            buf[..s.len()].copy_from_slice(s);
+            Self::Stack(buf, s.len())
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+#[inline]
+fn write_optional_bytes(
+    caller: &mut Caller<'_, Host>,
+    out_ptr: i32,
+    out_cap: i32,
+    found: Option<StackOrVec>,
+) -> Result<i64> {
+    match found {
+        Some(v) => write_guest_buf(caller, out_ptr, out_cap, v.as_slice()),
+        None => {
+            charge_fuel(caller, 0, 0)?;
+            Ok(-1)
+        }
+    }
+}
+
+fn header_count_impl(
+    caller: &mut Caller<'_, Host>,
+    name_ptr: i32,
+    name_len: i32,
+    is_response: bool,
+) -> Result<i64> {
+    charge_fuel(caller, 0, 0)?;
+    if is_response {
+        caller.data().response_phase()?;
+    }
+    let mem = guest_memory(caller)?;
+    let mut name_buf = [0u8; 256];
+    let name = read_guest_str_stack(mem, &*caller, name_ptr, name_len, &mut name_buf, true)?;
+    let d = caller.data();
+    let count = if is_response {
+        effective_resp_header_count(
+            d.response_header_map.as_ref(),
+            &d.response_headers,
+            &d.response_edits,
+            name,
+        )
+    } else {
+        effective_header_count(&d.request.headers, &d.outcome.edits.headers, name)
+    };
+    Ok(count as i64)
+}
+
+fn header_get_impl(
+    caller: &mut Caller<'_, Host>,
+    name_ptr: i32,
+    name_len: i32,
+    idx: i32,
+    out_ptr: i32,
+    out_cap: i32,
+    is_response: bool,
+) -> Result<i64> {
+    ensure!(idx >= 0, "negative header index");
+    if is_response {
+        caller.data().response_phase()?;
+    }
+    let mem = guest_memory(caller)?;
+    let mut name_buf = [0u8; 256];
+    let name = read_guest_str_stack(mem, &*caller, name_ptr, name_len, &mut name_buf, true)?;
+    let d = caller.data();
+    let found = if is_response {
+        effective_resp_header_nth(
+            d.response_header_map.as_ref(),
+            &d.response_headers,
+            &d.response_edits,
+            name,
+            idx as usize,
+        )
+    } else {
+        effective_header_nth(
+            &d.request.headers,
+            &d.outcome.edits.headers,
+            name,
+            idx as usize,
+        )
+    }
+    .map(|v| StackOrVec::from_slice(v.as_bytes()));
+    write_optional_bytes(caller, out_ptr, out_cap, found)
+}
+
+fn header_edit_impl(
+    caller: &mut Caller<'_, Host>,
+    name_ptr: i32,
+    name_len: i32,
+    val_ptr: i32,
+    val_len: i32,
+    mode: i32,
+    is_response: bool,
+) -> Result<i32> {
+    if is_response {
+        caller.data().response_phase()?;
+    } else {
+        caller.data().request_phase()?;
+    }
+    ensure!((0..=2).contains(&mode), "invalid header edit mode");
+    let name = read_guest_str(caller, name_ptr, name_len, 256)?;
+    let value = if mode == 2 {
+        None
+    } else {
+        Some(read_guest_str(caller, val_ptr, val_len, 8192)?)
+    };
+    let (key, value) = validate_header_edit(&name, value)?;
+    let op_bytes = key.len() + value.as_ref().map_or(0, String::len);
+    charge_fuel(caller, op_bytes, 0)?;
+    let host = caller.data_mut();
+    host.charge_limit(op_bytes + 32, MAX_HOST_BYTES_V2)?;
+    let op = match (mode, value) {
+        (0, Some(v)) => HeaderOp::Set(key, v),
+        (1, Some(v)) => HeaderOp::Append(key, v),
+        (2, None) => HeaderOp::Remove(key),
+        _ => unreachable!(),
+    };
+    if is_response {
+        host.response_edits.push(op);
+    } else {
+        host.outcome.edits.headers.push(op);
+    }
+    Ok(0)
 }
 
 pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
@@ -137,49 +329,71 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         MODULE,
         "req_meta",
         |mut caller: Caller<'_, Host>, out_ptr: i32, out_cap: i32| -> Result<i64> {
-            let (now_ms, tls, method, path, query, host, remote_addr) = {
+            ensure!(
+                out_ptr >= 0 && out_cap >= 0,
+                "negative guest output pointer or capacity"
+            );
+            let total = {
                 let d = caller.data();
                 let req = &d.request;
-                (
-                    req.now_ms,
-                    req.scheme == "https",
-                    req.method.clone(),
-                    d.outcome
-                        .edits
-                        .path
-                        .as_deref()
-                        .unwrap_or(&req.path)
-                        .to_owned(),
-                    d.outcome
-                        .edits
-                        .query
-                        .as_deref()
-                        .unwrap_or(&req.query)
-                        .to_owned(),
-                    req.host.clone(),
-                    req.remote_addr.clone(),
-                )
+                let p = d.outcome.edits.path.as_deref().unwrap_or(&req.path);
+                let q = d.outcome.edits.query.as_deref().unwrap_or(&req.query);
+                19 + req.method.len() + p.len() + q.len() + req.host.len() + req.remote_addr.len()
             };
-            let m = method.as_bytes();
-            let p = path.as_bytes();
-            let q = query.as_bytes();
-            let h = host.as_bytes();
-            let r = remote_addr.as_bytes();
-            let mut frame =
-                Vec::with_capacity(19 + m.len() + p.len() + q.len() + h.len() + r.len());
-            frame.extend_from_slice(&now_ms.to_le_bytes());
-            frame.push(u8::from(tls));
-            frame.extend_from_slice(&(u16::try_from(m.len())?).to_le_bytes());
-            frame.extend_from_slice(&(u16::try_from(p.len())?).to_le_bytes());
-            frame.extend_from_slice(&(u16::try_from(q.len())?).to_le_bytes());
-            frame.extend_from_slice(&(u16::try_from(h.len())?).to_le_bytes());
-            frame.extend_from_slice(&(u16::try_from(r.len())?).to_le_bytes());
-            frame.extend_from_slice(m);
-            frame.extend_from_slice(p);
-            frame.extend_from_slice(q);
-            frame.extend_from_slice(h);
-            frame.extend_from_slice(r);
-            write_guest_buf(&mut caller, out_ptr, out_cap, &frame)
+            if total > out_cap as usize {
+                charge_fuel(&mut caller, 0, 0)?;
+                let req = i64::try_from(total).context("output size overflow")?;
+                return Ok(-(req + 2));
+            }
+            let write_meta = |dst: &mut [u8], d: &Host| -> Result<()> {
+                let req = &d.request;
+                let m = req.method.as_bytes();
+                let p = d
+                    .outcome
+                    .edits
+                    .path
+                    .as_deref()
+                    .unwrap_or(&req.path)
+                    .as_bytes();
+                let q = d
+                    .outcome
+                    .edits
+                    .query
+                    .as_deref()
+                    .unwrap_or(&req.query)
+                    .as_bytes();
+                let h = req.host.as_bytes();
+                let r = req.remote_addr.as_bytes();
+                dst[0..8].copy_from_slice(&req.now_ms.to_le_bytes());
+                dst[8] = u8::from(req.scheme == "https");
+                dst[9..11].copy_from_slice(&(u16::try_from(m.len())?).to_le_bytes());
+                dst[11..13].copy_from_slice(&(u16::try_from(p.len())?).to_le_bytes());
+                dst[13..15].copy_from_slice(&(u16::try_from(q.len())?).to_le_bytes());
+                dst[15..17].copy_from_slice(&(u16::try_from(h.len())?).to_le_bytes());
+                dst[17..19].copy_from_slice(&(u16::try_from(r.len())?).to_le_bytes());
+                let mut off = 19;
+                for s in [m, p, q, h, r] {
+                    dst[off..off + s.len()].copy_from_slice(s);
+                    off += s.len();
+                }
+                Ok(())
+            };
+            if total <= 1024 {
+                let mut stack = [0u8; 1024];
+                write_meta(&mut stack[..total], caller.data())?;
+                charge_fuel(&mut caller, total, 0)?;
+                let mem = guest_memory(&mut caller)?;
+                mem.write(&mut caller, out_ptr as usize, &stack[..total])
+                    .context("guest memory write out of bounds")?;
+            } else {
+                let mut vec = vec![0u8; total];
+                write_meta(&mut vec, caller.data())?;
+                charge_fuel(&mut caller, total, 0)?;
+                let mem = guest_memory(&mut caller)?;
+                mem.write(&mut caller, out_ptr as usize, &vec)
+                    .context("guest memory write out of bounds")?;
+            }
+            Ok(total as i64)
         },
     )?;
 
@@ -187,12 +401,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         MODULE,
         "req_header_count",
         |mut caller: Caller<'_, Host>, name_ptr: i32, name_len: i32| -> Result<i64> {
-            charge_fuel(&mut caller, 0, 0)?;
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?.to_ascii_lowercase();
-            let d = caller.data();
-            let count =
-                effective_header_values(&d.request.headers, &d.outcome.edits.headers, &name).len();
-            Ok(count as i64)
+            header_count_impl(&mut caller, name_ptr, name_len, false)
         },
     )?;
 
@@ -206,21 +415,15 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out_ptr: i32,
          out_cap: i32|
          -> Result<i64> {
-            ensure!(idx >= 0, "negative header index");
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?.to_ascii_lowercase();
-            let value = {
-                let d = caller.data();
-                effective_header_values(&d.request.headers, &d.outcome.edits.headers, &name)
-                    .into_iter()
-                    .nth(idx as usize)
-            };
-            match value {
-                Some(v) => write_guest_buf(&mut caller, out_ptr, out_cap, v.as_bytes()),
-                None => {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    Ok(-1)
-                }
-            }
+            header_get_impl(
+                &mut caller,
+                name_ptr,
+                name_len,
+                idx,
+                out_ptr,
+                out_cap,
+                false,
+            )
         },
     )?;
 
@@ -233,21 +436,18 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out_ptr: i32,
          out_cap: i32|
          -> Result<i64> {
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?;
+            let mem = guest_memory(&mut caller)?;
+            let mut name_buf = [0u8; 256];
+            let name =
+                read_guest_str_stack(mem, &caller, name_ptr, name_len, &mut name_buf, false)?;
             let found = {
                 let d = caller.data();
                 let query = d.outcome.edits.query.as_deref().unwrap_or(&d.request.query);
                 url::form_urlencoded::parse(query.as_bytes())
-                    .find(|(k, _)| k == &name)
-                    .map(|(_, v)| v.into_owned())
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| StackOrVec::from_slice(v.as_bytes()))
             };
-            match found {
-                Some(v) => write_guest_buf(&mut caller, out_ptr, out_cap, v.as_bytes()),
-                None => {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    Ok(-1)
-                }
-            }
+            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
         },
     )?;
 
@@ -260,26 +460,14 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out_ptr: i32,
          out_cap: i32|
          -> Result<i64> {
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?;
-            let found = {
-                let d = caller.data();
-                let vals =
-                    effective_header_values(&d.request.headers, &d.outcome.edits.headers, "cookie");
-                vals.iter().find_map(|header| {
-                    header
-                        .split(';')
-                        .filter_map(|p| p.trim().split_once('='))
-                        .find(|(k, _)| *k == name)
-                        .map(|(_, v)| v.to_owned())
-                })
-            };
-            match found {
-                Some(v) => write_guest_buf(&mut caller, out_ptr, out_cap, v.as_bytes()),
-                None => {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    Ok(-1)
-                }
-            }
+            let mem = guest_memory(&mut caller)?;
+            let mut name_buf = [0u8; 256];
+            let name =
+                read_guest_str_stack(mem, &caller, name_ptr, name_len, &mut name_buf, false)?;
+            let d = caller.data();
+            let found = effective_cookie_find(&d.request.headers, &d.outcome.edits.headers, name)
+                .map(|v| StackOrVec::from_slice(v.as_bytes()));
+            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
         },
     )?;
 
@@ -292,15 +480,17 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out_ptr: i32,
          out_cap: i32|
          -> Result<i64> {
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?;
-            let found = caller.data().request.claims.get(&name).cloned();
-            match found {
-                Some(v) => write_guest_buf(&mut caller, out_ptr, out_cap, v.as_bytes()),
-                None => {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    Ok(-1)
-                }
-            }
+            let mem = guest_memory(&mut caller)?;
+            let mut name_buf = [0u8; 256];
+            let name =
+                read_guest_str_stack(mem, &caller, name_ptr, name_len, &mut name_buf, false)?;
+            let found = caller
+                .data()
+                .request
+                .claims
+                .get(name)
+                .map(|v| StackOrVec::from_slice(v.as_bytes()));
+            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
         },
     )?;
 
@@ -360,8 +550,9 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         "req_set_path",
         |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> Result<i32> {
             caller.data().request_phase()?;
-            let value = read_guest_str(&mut caller, ptr, len, 8192)?;
-            validate_rewrite_uri(&value, true)?;
+            let raw = read_guest_str(&mut caller, ptr, len, 8192)?;
+            validate_rewrite_uri(&raw, true)?;
+            let value = crate::proxy::normalized_decoded_path(&raw)?;
             charge_fuel(&mut caller, value.len(), 0)?;
             caller
                 .data_mut()
@@ -397,27 +588,15 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          val_len: i32,
          mode: i32|
          -> Result<i32> {
-            caller.data().request_phase()?;
-            ensure!((0..=2).contains(&mode), "invalid header edit mode");
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?;
-            let value = if mode == 2 {
-                None
-            } else {
-                Some(read_guest_str(&mut caller, val_ptr, val_len, 8192)?)
-            };
-            let (key, value) = validate_header_edit(&name, value)?;
-            let op_bytes = key.len() + value.as_ref().map_or(0, String::len);
-            charge_fuel(&mut caller, op_bytes, 0)?;
-            let host = caller.data_mut();
-            host.charge_limit(op_bytes + 32, MAX_HOST_BYTES_V2)?;
-            let op = match (mode, value) {
-                (0, Some(v)) => HeaderOp::Set(key, v),
-                (1, Some(v)) => HeaderOp::Append(key, v),
-                (2, None) => HeaderOp::Remove(key),
-                _ => unreachable!(),
-            };
-            host.outcome.edits.headers.push(op);
-            Ok(0)
+            header_edit_impl(
+                &mut caller,
+                name_ptr,
+                name_len,
+                val_ptr,
+                val_len,
+                mode,
+                false,
+            )
         },
     )?;
 
@@ -461,20 +640,16 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out_ptr: i32,
          out_cap: i32|
          -> Result<i64> {
-            let key = read_guest_str(&mut caller, key_ptr, key_len, 512)?;
+            let mem = guest_memory(&mut caller)?;
+            let mut key_buf = [0u8; 512];
+            let key = read_guest_str_stack(mem, &caller, key_ptr, key_len, &mut key_buf, false)?;
             let found = caller
                 .data()
                 .plugin_config
                 .as_ref()
-                .and_then(|c| c.lookup(&key))
-                .map(str::to_owned);
-            match found {
-                Some(v) => write_guest_buf(&mut caller, out_ptr, out_cap, v.as_bytes()),
-                None => {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    Ok(-1)
-                }
-            }
+                .and_then(|c| c.lookup(key))
+                .map(|v| StackOrVec::from_slice(v.as_bytes()));
+            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
         },
     )?;
 
@@ -622,18 +797,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         MODULE,
         "resp_header_count",
         |mut caller: Caller<'_, Host>, name_ptr: i32, name_len: i32| -> Result<i64> {
-            charge_fuel(&mut caller, 0, 0)?;
-            caller.data().response_phase()?;
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?.to_ascii_lowercase();
-            let d = caller.data();
-            let count = effective_resp_header_values(
-                d.response_header_map.as_ref(),
-                &d.response_headers,
-                &d.response_edits,
-                &name,
-            )
-            .len();
-            Ok(count as i64)
+            header_count_impl(&mut caller, name_ptr, name_len, true)
         },
     )?;
 
@@ -647,27 +811,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out_ptr: i32,
          out_cap: i32|
          -> Result<i64> {
-            ensure!(idx >= 0, "negative header index");
-            caller.data().response_phase()?;
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?.to_ascii_lowercase();
-            let value = {
-                let d = caller.data();
-                effective_resp_header_values(
-                    d.response_header_map.as_ref(),
-                    &d.response_headers,
-                    &d.response_edits,
-                    &name,
-                )
-                .into_iter()
-                .nth(idx as usize)
-            };
-            match value {
-                Some(v) => write_guest_buf(&mut caller, out_ptr, out_cap, v.as_bytes()),
-                None => {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    Ok(-1)
-                }
-            }
+            header_get_impl(&mut caller, name_ptr, name_len, idx, out_ptr, out_cap, true)
         },
     )?;
 
@@ -681,27 +825,15 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          val_len: i32,
          mode: i32|
          -> Result<i32> {
-            caller.data().response_phase()?;
-            ensure!((0..=2).contains(&mode), "invalid header edit mode");
-            let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?;
-            let value = if mode == 2 {
-                None
-            } else {
-                Some(read_guest_str(&mut caller, val_ptr, val_len, 8192)?)
-            };
-            let (key, value) = validate_header_edit(&name, value)?;
-            let op_bytes = key.len() + value.as_ref().map_or(0, String::len);
-            charge_fuel(&mut caller, op_bytes, 0)?;
-            let host = caller.data_mut();
-            host.charge_limit(op_bytes + 32, MAX_HOST_BYTES_V2)?;
-            let op = match (mode, value) {
-                (0, Some(v)) => HeaderOp::Set(key, v),
-                (1, Some(v)) => HeaderOp::Append(key, v),
-                (2, None) => HeaderOp::Remove(key),
-                _ => unreachable!(),
-            };
-            host.response_edits.push(op);
-            Ok(0)
+            header_edit_impl(
+                &mut caller,
+                name_ptr,
+                name_len,
+                val_ptr,
+                val_len,
+                mode,
+                true,
+            )
         },
     )?;
 
@@ -764,14 +896,19 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          msg_len: i32,
          out32_ptr: i32|
          -> Result<i32> {
-            let key = read_guest_bytes(&mut caller, key_ptr, key_len, 8192)?;
-            let msg = read_guest_bytes(&mut caller, msg_ptr, msg_len, 65536)?;
-            charge_fuel(&mut caller, msg.len(), 500)?;
-            let pkey = PKey::hmac(&key)?;
-            let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
-            signer.update(&msg)?;
-            let mac = signer.sign_to_vec()?;
-            ensure!(mac.len() == 32, "unexpected HMAC-SHA256 digest size");
+            let mem = guest_memory(&mut caller)?;
+            let (msg_len_usize, mac) = {
+                let key = guest_slice(mem, &caller, key_ptr, key_len, 8192)?;
+                let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
+                let pkey = PKey::hmac(key)?;
+                let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
+                signer.update(msg)?;
+                let mut out = [0u8; 32];
+                let written = signer.sign(&mut out)?;
+                ensure!(written == 32, "unexpected HMAC-SHA256 digest size");
+                (msg.len(), out)
+            };
+            charge_fuel(&mut caller, msg_len_usize, 500)?;
             write_guest_fixed(&mut caller, out32_ptr, &mac)?;
             Ok(0)
         },
@@ -781,9 +918,13 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         MODULE,
         "host_sha256",
         |mut caller: Caller<'_, Host>, msg_ptr: i32, msg_len: i32, out32_ptr: i32| -> Result<i32> {
-            let msg = read_guest_bytes(&mut caller, msg_ptr, msg_len, 65536)?;
-            charge_fuel(&mut caller, msg.len(), 200)?;
-            let digest: [u8; 32] = Sha256::digest(&msg).into();
+            let mem = guest_memory(&mut caller)?;
+            let (msg_len_usize, digest) = {
+                let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
+                let d: [u8; 32] = Sha256::digest(msg).into();
+                (msg.len(), d)
+            };
+            charge_fuel(&mut caller, msg_len_usize, 200)?;
             write_guest_fixed(&mut caller, out32_ptr, &digest)?;
             Ok(0)
         },
@@ -798,10 +939,17 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          b_ptr: i32,
          b_len: i32|
          -> Result<i32> {
-            let a = read_guest_bytes(&mut caller, a_ptr, a_len, 8192)?;
-            let b = read_guest_bytes(&mut caller, b_ptr, b_len, 8192)?;
-            charge_fuel(&mut caller, a.len() + b.len(), 0)?;
-            Ok(i32::from(a.len() == b.len() && openssl::memcmp::eq(&a, &b)))
+            let mem = guest_memory(&mut caller)?;
+            let (total_len, eq) = {
+                let a = guest_slice(mem, &caller, a_ptr, a_len, 8192)?;
+                let b = guest_slice(mem, &caller, b_ptr, b_len, 8192)?;
+                (
+                    a.len() + b.len(),
+                    a.len() == b.len() && openssl::memcmp::eq(a, b),
+                )
+            };
+            charge_fuel(&mut caller, total_len, 0)?;
+            Ok(i32::from(eq))
         },
     )?;
 

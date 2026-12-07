@@ -46,6 +46,10 @@ pub(crate) trait Dispatch {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>>;
     fn should_poll(&self) -> bool;
     fn on_flush(&mut self, _ready: bool) {}
+    #[cfg(feature = "client")]
+    fn take_on_informational(&mut self) -> Option<crate::ext::OnInformational> {
+        None
+    }
     #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
     fn poll_informational(&mut self, _cx: &mut Context<'_>) -> Poll<Option<http::Response<()>>> {
         Poll::Ready(None)
@@ -55,6 +59,10 @@ pub(crate) trait Dispatch {
     #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
     fn has_queued_informational(&self) -> bool {
         false
+    }
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    fn informational_needs_waker(&self) -> bool {
+        true
     }
 }
 
@@ -66,6 +74,8 @@ cfg_server! {
         pub(crate) service: S,
         #[cfg(feature = "rgnix-extensions")]
         informational: Option<crate::ext::send_informational::Receiver>,
+        #[cfg(feature = "rgnix-extensions")]
+        external_informational: bool,
     }
 }
 
@@ -396,7 +406,9 @@ where
             {
                 let message = Pin::new(&mut self.dispatch).poll_msg(cx);
                 #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
-                if !message.is_ready() || self.dispatch.has_queued_informational() {
+                if (self.dispatch.informational_needs_waker() && !message.is_ready())
+                    || self.dispatch.has_queued_informational()
+                {
                     for _ in 0..4 {
                         match self.dispatch.poll_informational(cx) {
                             Poll::Ready(Some(response)) => self.conn.write_informational(response),
@@ -436,6 +448,12 @@ where
                         btype
                     };
                     self.conn.write_head(head, body_type);
+                    #[cfg(feature = "client")]
+                    if let Some(info) = self.dispatch.take_on_informational() {
+                        if !self.conn.is_write_closed() {
+                            self.conn.set_on_informational(info);
+                        }
+                    }
                 } else {
                     self.close();
                     return Poll::Ready(Ok(()));
@@ -634,6 +652,21 @@ cfg_server! {
                 in_flight: Box::pin(None),
                 #[cfg(feature = "rgnix-extensions")]
                 informational: None,
+                #[cfg(feature = "rgnix-extensions")]
+                external_informational: false,
+                service,
+            }
+        }
+
+        #[cfg(feature = "rgnix-extensions")]
+        pub(crate) fn with_informational(
+            service: S,
+            informational: crate::ext::send_informational::Receiver,
+        ) -> Server<S, B> {
+            Server {
+                in_flight: Box::pin(None),
+                informational: Some(informational),
+                external_informational: true,
                 service,
             }
         }
@@ -690,7 +723,11 @@ cfg_server! {
             *req.version_mut() = msg.version;
             *req.extensions_mut() = msg.extensions;
             #[cfg(feature = "rgnix-extensions")]
-            {
+            if self.external_informational {
+                if let Some(receiver) = self.informational.as_mut() {
+                    receiver.begin_external_request();
+                }
+            } else {
                 let sender = match self.informational.as_mut() {
                     Some(receiver) => receiver.begin_request(),
                     None => {
@@ -733,6 +770,12 @@ cfg_server! {
             self.informational
                 .as_ref()
                 .is_some_and(crate::ext::send_informational::Receiver::has_queued)
+        }
+        #[cfg(feature = "rgnix-extensions")]
+        fn informational_needs_waker(&self) -> bool {
+            self.informational
+                .as_ref()
+                .is_some_and(crate::ext::send_informational::Receiver::needs_waker)
         }
     }
 }

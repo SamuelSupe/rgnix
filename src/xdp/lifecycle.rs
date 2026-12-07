@@ -1,7 +1,8 @@
 use super::{
     Mode,
+    config::{self, HookKind},
     kernel::{Attachment, Loaded, syscall},
-    maps::{OWNER_MAGIC, Owner},
+    maps::{OWNER_MAGIC, OWNER_MAGIC_V2, Owner, OwnerV2},
 };
 use anyhow::{Context, Result, ensure};
 use aya::maps::{Array, MapData};
@@ -21,6 +22,7 @@ use std::{
 pub struct Pins {
     pub path: PathBuf,
     pub owner: Owner,
+    legacy_owner_id: Option<u32>,
     _lock: File,
     keep: bool,
 }
@@ -37,6 +39,12 @@ impl Pins {
             mode: match mode {
                 Mode::Native => 4,
                 Mode::Generic => 2,
+            },
+            abi_version: config::ABI,
+            hook_kind: match HookKind::Xdp {
+                HookKind::Xdp => 0,
+                HookKind::TcIngress => 1,
+                HookKind::TcEgress => 2,
             },
         };
         let lock_directory = Path::new("/run/rgnix-xdp");
@@ -87,14 +95,32 @@ impl Pins {
                 && stat.f_type as u64 == 0xcafe4a11,
             "pin directory must be on bpffs"
         );
+        let mut legacy_owner_id = None;
         if path.join("rgnix_owner").exists() {
             let data = MapData::from_pin(path.join("rgnix_owner"))?;
-            let map: Array<_, Owner> = Array::try_from(aya::maps::Map::Array(data))?;
-            let old = map.get(&0, 0)?;
-            ensure!(
-                old == owner,
-                "pinned state owner, interface, namespace, mode or ABI mismatch"
-            );
+            let info = data.info()?;
+            if info.value_size() == std::mem::size_of::<OwnerV2>() as u32 && owner.hook_kind == 0 {
+                let map: Array<_, OwnerV2> = Array::try_from(aya::maps::Map::Array(data))?;
+                let old = map.get(&0, 0)?;
+                ensure!(
+                    old.magic == OWNER_MAGIC_V2
+                        && old.netns == owner.netns
+                        && old.ifindex == owner.ifindex
+                        && old.mode == owner.mode,
+                    "pinned v2 state owner, interface, namespace or mode mismatch"
+                );
+                legacy_owner_id = Some(info.id());
+                log::info!("upgrading pinned XDP owner map from ABI v2 to ABI v3");
+                std::fs::remove_file(path.join("rgnix_owner"))?;
+                create_owner(&path.join("rgnix_owner"), owner)?;
+            } else {
+                let map: Array<_, Owner> = Array::try_from(aya::maps::Map::Array(data))?;
+                let old = map.get(&0, 0)?;
+                ensure!(
+                    old == owner,
+                    "pinned state owner, interface, namespace, mode or ABI mismatch"
+                );
+            }
         } else {
             ensure!(
                 std::fs::read_dir(&path)?.next().is_none(),
@@ -110,6 +136,7 @@ impl Pins {
         Ok(Self {
             path,
             owner,
+            legacy_owner_id,
             _lock: lock,
             keep: existing,
         })
@@ -122,6 +149,7 @@ impl Pins {
         persist: bool,
     ) -> Result<Attachment> {
         loaded.bind_owner(self.owner)?;
+        loaded.set_rate_divisor(rate_divisor_for_interface(interface))?;
         if persist {
             self.pin_program(loaded)?;
         }
@@ -180,10 +208,12 @@ impl Pins {
             .id();
         let fd = get(&self.path.join(format!("program-{program_id}")))?;
         let program = program_info(fd.as_raw_fd())?;
+        let owner_matched = program.maps.contains(&owner_id)
+            || self
+                .legacy_owner_id
+                .is_some_and(|legacy| program.maps.contains(&legacy));
         ensure!(
-            program.id == program_id
-                && program.name[..9] == *b"rgnix_xdp"
-                && program.maps.contains(&owner_id),
+            program.id == program_id && program.name[..9] == *b"rgnix_xdp" && owner_matched,
             "pinned link is not owned by this rgnix state"
         );
         Ok((link, fd))
@@ -222,11 +252,39 @@ impl Drop for Pins {
                     }
                 }
             }
-            for name in ["rgnix_owner", "rgnix_rates", "rgnix_keys"] {
+            for name in [
+                "rgnix_owner",
+                "rgnix_rates",
+                "rgnix_keys",
+                "rgnix_rates_pcpu",
+                "rgnix_keys_pcpu",
+                "rgnix_dynamic_bans",
+            ] {
                 let _ = std::fs::remove_file(self.path.join(name));
             }
             let _ = std::fs::remove_dir(&self.path);
         }
+    }
+}
+pub fn rate_divisor_for_interface(interface: &str) -> u32 {
+    let rx_queues = std::fs::read_dir(format!("/sys/class/net/{interface}/queues"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("rx-"))
+                })
+                .count() as u32
+        })
+        .unwrap_or(0);
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32;
+    if rx_queues > 0 {
+        rx_queues.min(online).max(1)
+    } else {
+        online.max(1)
     }
 }
 fn object_path(command: u32, fd: u32, path: &Path) -> Result<libc::c_long> {

@@ -7,9 +7,21 @@ use jsonwebtoken::{
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
+
+fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Spec {
@@ -22,7 +34,8 @@ pub struct Jwt {
     pub spec: Spec,
     digest: String,
     keys: ArcSwap<Keys>,
-    refresh: Mutex<(Instant, Instant)>,
+    next_refresh_ns: AtomicU64,
+    last_refreshed_ns: AtomicU64,
 }
 struct Keys {
     algorithm: Algorithm,
@@ -56,7 +69,7 @@ impl Jwt {
             let client = reqwest::blocking::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(3))
                 .build()?;
             let mut response = client.get(&spec.source).send()?.error_for_status()?;
             let mut bytes = Vec::new();
@@ -73,25 +86,22 @@ impl Jwt {
     }
     pub fn from_bytes(spec: Spec, bytes: &[u8]) -> Result<Arc<Self>> {
         let keys = Keys::parse(&spec, bytes)?;
-        let now = Instant::now();
+        let now_ns = monotonic_ns();
         use sha2::Digest;
         Ok(Arc::new(Self {
             spec,
             digest: format!("{:x}", sha2::Sha256::digest(bytes)),
             keys: ArcSwap::from_pointee(keys),
-            refresh: Mutex::new((now + Duration::from_secs(30), now)),
+            next_refresh_ns: AtomicU64::new(now_ns.saturating_add(30_000_000_000)),
+            last_refreshed_ns: AtomicU64::new(now_ns),
         }))
     }
     pub fn verify(&self, token: &str) -> Result<BTreeMap<String, String>> {
         ensure!(token.len() <= 16384, "JWT exceeds 16 KiB");
         if self.spec.source.starts_with("https://") {
+            let last_ns = self.last_refreshed_ns.load(Ordering::Acquire);
             ensure!(
-                self.refresh
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .1
-                    .elapsed()
-                    <= Duration::from_secs(300),
+                monotonic_ns().saturating_sub(last_ns) <= 300_000_000_000,
                 "JWKS is stale"
             );
         }
@@ -132,19 +142,27 @@ impl Jwt {
         if !self.spec.source.starts_with("https://") {
             return;
         }
+        let now_ns = monotonic_ns();
+        let next_ns = self.next_refresh_ns.load(Ordering::Acquire);
+        if now_ns < next_ns
+            || self
+                .next_refresh_ns
+                .compare_exchange(
+                    next_ns,
+                    now_ns.saturating_add(30_000_000_000),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
         {
-            let mut state = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
-            if Instant::now() < state.0 {
-                return;
-            }
-            state.0 = Instant::now() + Duration::from_secs(30);
+            return;
         }
         let result = async {
             crate::tls_policy::init_crypto_provider();
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(3))
                 .build()?;
             let mut response = client
                 .get(&self.spec.source)
@@ -165,7 +183,8 @@ impl Jwt {
         match result {
             Ok(keys) => {
                 self.keys.store(Arc::new(keys));
-                self.refresh.lock().unwrap_or_else(|e| e.into_inner()).1 = Instant::now();
+                self.last_refreshed_ns
+                    .store(monotonic_ns(), Ordering::Release);
             }
             Err(error) => {
                 log::warn!("JWKS refresh failed; last keys expire after five minutes: {error}")

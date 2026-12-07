@@ -116,27 +116,12 @@ fn read_configmap_plugin(
     map: &DynamicObject,
     key: &str,
 ) -> Result<(Vec<u8>, crate::script::PluginFormat)> {
-    let text = map.data["data"].get(key).and_then(|v| v.as_str());
-    let bin = map.data["binaryData"].get(key).and_then(|v| v.as_str());
-    match (text, bin) {
-        (Some(_), Some(_)) => anyhow::bail!("plugin key present in both data and binaryData"),
-        (None, Some(encoded)) => {
-            let bytes = crate::script::decode_base64(encoded)?;
-            ensure!(
-                crate::script::has_wasm_magic(&bytes),
-                "ConfigMap binaryData plugin missing \\0asm magic"
-            );
-            Ok((bytes, crate::script::PluginFormat::Wasm))
-        }
-        (Some(source), None) => {
-            ensure!(
-                !key.ends_with(".wasm"),
-                ".wasm plugin must be stored in ConfigMap.binaryData"
-            );
-            Ok((source.as_bytes().to_vec(), crate::script::PluginFormat::Rgl))
-        }
-        (None, None) => anyhow::bail!("plugin key missing"),
-    }
+    crate::ingress::k8s::read_plugin_parts(
+        map.data["data"].get(key).and_then(|v| v.as_str()),
+        None,
+        map.data["binaryData"].get(key).and_then(|v| v.as_str()),
+        key,
+    )
 }
 
 fn secret_data_field(secret: &DynamicObject, key: &str) -> Option<Vec<u8>> {
@@ -725,6 +710,7 @@ pub(super) fn build(
             .collect(),
         maps: vec![],
     };
+    let svc_index = crate::ingress::ServiceIndex::new(&dependencies.services, &dependencies.slices);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
     let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
     let controls = shared.controls.active.load_full();
@@ -1137,9 +1123,10 @@ pub(super) fn build(
                                     number: backend.port.map(i32::from),
                                 }),
                             };
-                            let (mut backend_value, error) = crate::ingress::service_backend(
-                                &services, &slices, backend_ns, &reference,
-                            );
+                            let (mut backend_value, error) =
+                                crate::ingress::service_backend_indexed(
+                                    &svc_index, backend_ns, &reference,
+                                );
                             if error.is_some() {
                                 resolved = false;
                                 ref_reason = "BackendNotFound";
@@ -1155,12 +1142,8 @@ pub(super) fn build(
                             if let Some(name) = &settings.upstream.server_name {
                                 backend_value.hostname = name.clone();
                             }
-                            let service_port = services
-                                .iter()
-                                .find(|s| {
-                                    s.namespace().as_deref() == Some(backend_ns)
-                                        && s.name_any() == backend.name
-                                })
+                            let service_port = svc_index
+                                .get(backend_ns, &backend.name)
                                 .and_then(|s| s.spec.as_ref())
                                 .and_then(|s| s.ports.as_ref())
                                 .and_then(|ports| {
@@ -1667,17 +1650,20 @@ mod tests {
         }]));
         let mut res = gw_resources(&[], true, None);
         // Remove annotation from HTTPRoute; attach RoutePolicy artifact instead.
-        res.get_mut("HTTPRoute").unwrap()[0] = Arc::new(
-            serde_json::from_value(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "HTTPRoute",
-                "metadata": {"name": "app", "namespace": "app", "uid": "rt-1"},
-                "spec": {
-                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
-                    "rules": [{"backendRefs": [{"name": "api", "port": 8080}]}]
-                }
-            }))
-            .unwrap(),
+        res.upsert(
+            "HTTPRoute",
+            Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"name": "app", "namespace": "app", "uid": "rt-1"},
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "rules": [{"backendRefs": [{"name": "api", "port": 8080}]}]
+                    }
+                }))
+                .unwrap(),
+            ),
         );
         res.insert(
             super::super::route_policy::POLICY_KIND.into(),

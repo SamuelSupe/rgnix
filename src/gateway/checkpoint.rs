@@ -16,7 +16,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{Api, Client, ResourceExt, api::ListParams, core::DynamicObject};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 const LABEL: &str = "rgnix.io/gateway-checkpoint";
 
@@ -47,36 +47,17 @@ pub(crate) struct Accepted {
 }
 impl Accepted {
     pub(crate) fn is_valid_schema(&self) -> bool {
-        match self.schema {
-            1 => {
-                self.format == crate::script::PluginFormat::Rgl
-                    && self.source_b64.is_empty()
-                    && self.artifact_url.is_empty()
-                    && self.artifact_sha256.is_empty()
-            }
-            2 => {
-                if !self.artifact_url.is_empty() {
-                    self.format == crate::script::PluginFormat::Wasm
-                        && !self.artifact_sha256.is_empty()
-                        && self.source.is_empty()
-                        && self.source_b64.is_empty()
-                } else if self.format == crate::script::PluginFormat::Wasm {
-                    !self.source_b64.is_empty()
-                        && self.source.is_empty()
-                        && crate::script::decode_base64(&self.source_b64).is_ok()
-                } else {
-                    self.source_b64.is_empty() && self.artifact_sha256.is_empty()
-                }
-            }
-            _ => false,
-        }
+        crate::ingress::k8s::valid_checkpoint_schema(
+            self.schema,
+            self.format,
+            &self.source,
+            &self.source_b64,
+            &self.artifact_url,
+            &self.artifact_sha256,
+        )
     }
     pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
-        if self.format.is_wasm() && !self.source_b64.is_empty() {
-            crate::script::decode_base64(&self.source_b64)
-        } else {
-            Ok(self.source.as_bytes().to_vec())
-        }
+        crate::ingress::k8s::decode_checkpoint_bytes(self.format, &self.source, &self.source_b64)
     }
 }
 pub(crate) fn scope(options: &Options) -> String {
@@ -189,16 +170,14 @@ async fn write(
         .get_opt(source_name)
         .await?;
     let matches_source = source.is_some_and(|s| {
-        s.uid().as_deref() == Some(&accepted.configmap_uid)
-            && if accepted.format.is_wasm() {
-                s.binary_data
-                    .as_ref()
-                    .and_then(|d| d.get(key))
-                    .zip(accepted.decode_bytes().ok())
-                    .is_some_and(|(actual, expected)| actual.0 == expected)
-            } else {
-                s.data.as_ref().and_then(|d| d.get(key)) == Some(&accepted.source)
-            }
+        crate::ingress::k8s::configmap_matches_plugin(
+            &s,
+            &accepted.configmap_uid,
+            key,
+            accepted.format,
+            &accepted.source,
+            &accepted.source_b64,
+        )
     });
     if !matches_source {
         return Ok(());
@@ -243,18 +222,12 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
             && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
                 .get_opt(source)
                 .await?
-            && source.uid().as_deref() == Some(&accepted.configmap_uid)
-            && if accepted.format.is_wasm() {
-                source
-                    .binary_data
-                    .as_ref()
-                    .is_some_and(|data| data.contains_key(key))
-            } else {
-                source
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data.contains_key(key))
-            }
+            && crate::ingress::k8s::configmap_has_plugin_key(
+                &source,
+                &accepted.configmap_uid,
+                key,
+                accepted.format.is_wasm(),
+            )
         {
             // An older watch snapshot must not delete another replica's accepted source.
             return Ok(());
@@ -312,23 +285,13 @@ async fn persist(
 pub(super) async fn run(
     client: Client,
     options: Options,
-    mut desired: tokio::sync::watch::Receiver<BTreeMap<String, Accepted>>,
+    desired: tokio::sync::watch::Receiver<BTreeMap<String, Accepted>>,
     shared: Arc<Shared>,
-    mut shutdown: crate::runtime::ShutdownWatch,
+    shutdown: crate::runtime::ShutdownWatch,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
-    loop {
-        tokio::select! { _=shutdown.changed()=>break, r=desired.changed()=>if r.is_err(){break;}, _=tick.tick()=>{} }
-        let desired = desired.borrow_and_update().clone();
-        let result =
-            tokio::select! { _=shutdown.changed()=>break, r=persist(&client,&options,&desired)=>r };
-        shared
-            .telemetry
-            .checkpoint_healthy
-            .set(i64::from(result.is_ok()));
-        if let Err(error) = result {
-            shared.telemetry.checkpoint_errors.inc();
-            log::warn!("Gateway checkpoint: {error:#}");
-        }
-    }
+    crate::ingress::k8s::run_checkpoint_sync("Gateway", desired, shared, shutdown, move |d| {
+        let (client, options) = (client.clone(), options.clone());
+        Box::pin(async move { persist(&client, &options, &d).await })
+    })
+    .await;
 }

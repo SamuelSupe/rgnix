@@ -37,10 +37,20 @@ use std::{
 };
 
 type ProxyClient = Client<upstream::Connector, body::RequestBody>;
+
+/// Per-worker padded handle around `Arc<Shared>` so cloning/dropping it on every
+/// request touches only this worker's private L1 cache line instead of bouncing
+/// the global `Shared` strong refcount across CPU cores.
+#[repr(align(128))]
+pub(crate) struct WorkerShared {
+    pub shared: Arc<Shared>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Listener {
     pub(crate) worker: usize,
     shared: Arc<Shared>,
+    pub(crate) worker_shared: Arc<WorkerShared>,
     address: SocketAddr,
     socket: Arc<Mutex<Option<std::net::TcpListener>>>,
     drain_timeout: Duration,
@@ -117,9 +127,13 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
 impl Listener {
     #[cfg(test)]
     pub(crate) fn for_test(shared: Arc<Shared>, config: crate::model::Listener) -> Arc<Self> {
+        let worker_shared = Arc::new(WorkerShared {
+            shared: shared.clone(),
+        });
         Arc::new(Self {
             worker: 0,
             shared,
+            worker_shared,
             address: config.address,
             socket: Arc::new(Mutex::new(None)),
             drain_timeout: Duration::from_secs(5),
@@ -173,6 +187,9 @@ impl Listener {
             listeners.push(Self {
                 worker,
                 shared: shared.clone(),
+                worker_shared: Arc::new(WorkerShared {
+                    shared: shared.clone(),
+                }),
                 address,
                 socket: Arc::new(Mutex::new(Some(socket))),
                 drain_timeout: Duration::from_secs(limits.shutdown_timeout_seconds),
@@ -300,13 +317,18 @@ impl BackgroundService for Listener {
                                             );
                                             tls::Stream::Tls(Box::new(stream))
                                         }
-                                        Err(error) => { listener.shared.telemetry.traffic.hyper_handshake_errors.inc(); log::debug!("Hyper TLS handshake: {error:#}"); return; }
+                                        Err(error) => {
+                                            listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
+                                            listener.shared.ban_client.record_tls_handshake_failure(peer.ip());
+                                            log::debug!("Hyper TLS handshake: {error:#}");
+                                            return;
+                                        }
                                     }
                                 } else { tls::Stream::Plain(stream) };
                                 let h2 = stream.h2() || (!listener.config.tls && listener.config.http2);
-                                let state = Arc::new(state);
-                                let stream = io::TrackedIo::new(stream, state.clone(), header_timeout, h2);
                                 if h2 {
+                                    let state = Arc::new(state);
+                                    let stream = io::TrackedIo::new(stream, state.clone(), header_timeout, h2);
                                     let request_listener = listener.clone();
                                     let request_state = state.clone();
                                     let upgrade_stop = stop.clone();
@@ -341,7 +363,12 @@ impl BackgroundService for Listener {
                                     if let Err(error) = drive_connection(connection, stop, |c| c.graceful_shutdown()).await {
                                         log::debug!("Hyper connection {peer}: {error}");
                                     }
+                                    state.wait_tunnel().await;
                                 } else {
+                                    let (info_tx, info_rx) = hyper::ext::SendInformational::connection_channel();
+                                    state.informational = Some(info_tx);
+                                    let state = Arc::new(state);
+                                    let stream = io::TrackedIo::new(stream, state.clone(), header_timeout, h2);
                                     let request_listener = listener.clone();
                                     let request_state = state.clone();
                                     let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -349,13 +376,13 @@ impl BackgroundService for Listener {
                                     });
                                     let mut builder = ::hyper::server::conn::http1::Builder::new();
                                     builder.timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
-                                    let connection = builder.serve_connection(stream, service).with_upgrades();
+                                    let connection = builder.serve_connection_with_informational(stream, service, info_rx).with_upgrades();
                                     tokio::pin!(connection);
                                     if let Err(error) = drive_connection(connection, stop, |c| c.graceful_shutdown()).await {
                                         log::debug!("Hyper connection {peer}: {error}");
                                     }
+                                    state.wait_tunnel().await;
                                 }
-                                state.wait_tunnel().await;
                             });
                         }
                         Err(error) => {

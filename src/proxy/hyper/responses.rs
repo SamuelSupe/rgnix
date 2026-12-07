@@ -80,6 +80,19 @@ pub(super) fn reply_structured(
     response
 }
 
+#[cfg(test)]
+pub(crate) fn test_reply_structured(
+    status: u16,
+    headers: Vec<(String, String, bool)>,
+    body: Vec<u8>,
+) -> Response<Payload> {
+    reply_structured(crate::proxy::policy::PluginReply {
+        status,
+        headers,
+        body,
+    })
+}
+
 pub(crate) fn prepare(
     proxy: &Proxy,
     ctx: &mut Context,

@@ -5,6 +5,7 @@ pin_project_lite::pin_project! {
     pub(crate) struct InlineClient<B> {
         request: Option<Request<B>>,
         response: Option<crate::Result<http::Response<IncomingBody>>>,
+        on_informational: Option<crate::ext::OnInformational>,
         awaiting: bool,
         ready: bool,
         flushed: bool,
@@ -16,6 +17,7 @@ impl<B> InlineClient<B> {
         Self {
             request: None,
             response: None,
+            on_informational: None,
             awaiting: false,
             ready: true,
             flushed: true,
@@ -83,6 +85,10 @@ impl<B: Body> Dispatch for InlineClient<B> {
     fn on_flush(&mut self, ready: bool) {
         self.flushed = ready;
     }
+
+    fn take_on_informational(&mut self) -> Option<crate::ext::OnInformational> {
+        self.on_informational.take()
+    }
 }
 
 impl<B, I> Dispatcher<InlineClient<B>, B, I, super::super::ClientTransaction>
@@ -101,11 +107,20 @@ where
     }
 
     pub(crate) fn start_request(&mut self, request: Request<B>) -> crate::Result<()> {
+        self.start_request_with_informational(request, None)
+    }
+
+    pub(crate) fn start_request_with_informational(
+        &mut self,
+        request: Request<B>,
+        on_informational: Option<crate::ext::OnInformational>,
+    ) -> crate::Result<()> {
         if !self.inline_ready() {
             return Err(crate::Error::new_canceled());
         }
         self.dispatch.ready = false;
         self.dispatch.flushed = false;
+        self.dispatch.on_informational = on_informational;
         self.dispatch.request = Some(request);
         Ok(())
     }

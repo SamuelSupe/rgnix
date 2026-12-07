@@ -243,12 +243,6 @@ struct CoalesceState {
     mem_budget: usize,
 }
 
-pub(super) struct CoalescePending {
-    state: CoalesceState,
-    policy: crate::cache::Policy,
-    read_timeout: Duration,
-}
-
 enum CoalesceStep {
     Done(Response<Payload>),
     Pending,
@@ -295,21 +289,9 @@ impl CoalesceState {
         {
             let current_len = self.first.as_ref().map_or(self.buf.len(), Bytes::len);
             if current_len.saturating_add(data.len()) > self.mem_budget {
-                let prefix = self.first.take().or_else(|| {
-                    (!self.buf.is_empty()).then(|| Bytes::from(std::mem::take(&mut self.buf)))
-                });
-                let empty_body = Payload::Full(Full::new(Bytes::new()));
-                let rebuilt = Response::from_parts(
-                    self.parts.take().unwrap(),
-                    std::mem::replace(&mut self.body, empty_body),
-                );
-                return Ok(CoalesceStep::Done(wrap_with_pre(
-                    rebuilt,
+                return Ok(CoalesceStep::Done(self.finish_wrapped(
                     policy,
                     read_timeout,
-                    None,
-                    None,
-                    prefix,
                     Some(data),
                 )));
             }
@@ -337,6 +319,24 @@ impl CoalesceState {
         }
         Ok(CoalesceStep::Pending)
     }
+
+    fn finish_wrapped(
+        &mut self,
+        policy: &crate::cache::Policy,
+        read_timeout: Duration,
+        overflow: Option<Bytes>,
+    ) -> Response<Payload> {
+        let prefix = self
+            .first
+            .take()
+            .or_else(|| (!self.buf.is_empty()).then(|| Bytes::from(std::mem::take(&mut self.buf))));
+        let empty_body = Payload::Full(Full::new(Bytes::new()));
+        let rebuilt = Response::from_parts(
+            self.parts.take().unwrap(),
+            std::mem::replace(&mut self.body, empty_body),
+        );
+        wrap_with_pre(rebuilt, policy, read_timeout, None, None, prefix, overflow)
+    }
 }
 
 pub(super) fn try_coalesce_sync(
@@ -345,7 +345,7 @@ pub(super) fn try_coalesce_sync(
     read_timeout: Duration,
     has_accel_buffering: bool,
     has_accel_expires: bool,
-) -> Result<Result<Response<Payload>, Box<CoalescePending>>, BoxError> {
+) -> Result<Response<Payload>, BoxError> {
     use hyper::body::Body;
     let enabled = if has_accel_buffering {
         buffering_enabled(response.headers(), policy.buffering)
@@ -368,7 +368,7 @@ pub(super) fn try_coalesce_sync(
         || mem_budget == 0
         || length.is_none_or(|l| l > mem_budget as u64)
     {
-        return Ok(Ok(wrap(response, policy, read_timeout, None, None)));
+        return Ok(wrap(response, policy, read_timeout, None, None));
     }
     if has_accel_buffering {
         response.headers_mut().remove("x-accel-buffering");
@@ -393,58 +393,12 @@ pub(super) fn try_coalesce_sync(
             Pin::new(&mut state.body).poll_frame(&mut cx)
         };
         let Poll::Ready(next) = ready else {
-            return Ok(Err(Box::new(CoalescePending {
-                state,
-                policy: policy.clone(),
-                read_timeout,
-            })));
+            return Ok(state.finish_wrapped(policy, read_timeout, None));
         };
         if let CoalesceStep::Done(resp) = state.step(next, policy, read_timeout)? {
-            return Ok(Ok(resp));
+            return Ok(resp);
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn coalesce_slow(
-    mut pending: Box<CoalescePending>,
-) -> Pin<Box<dyn std::future::Future<Output = Result<Response<Payload>, BoxError>> + Send>> {
-    Box::pin(async move {
-        use hyper::body::Body;
-        let inline_timed = matches!(pending.state.body, Payload::Inline(_));
-        let waker = futures::task::noop_waker_ref();
-        loop {
-            let ready = {
-                let mut cx = Context::from_waker(waker);
-                Pin::new(&mut pending.state.body).poll_frame(&mut cx)
-            };
-            let next = match ready {
-                Poll::Ready(next) => next,
-                Poll::Pending if inline_timed || pending.read_timeout.is_zero() => {
-                    pending.state.body.frame().await
-                }
-                Poll::Pending => {
-                    tokio::time::timeout(pending.read_timeout, pending.state.body.frame())
-                        .await
-                        .map_err(|_| -> BoxError {
-                            std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "upstream body timed out",
-                            )
-                            .into()
-                        })?
-                }
-            };
-            if let CoalesceStep::Done(resp) =
-                pending
-                    .state
-                    .step(next, &pending.policy, pending.read_timeout)?
-            {
-                return Ok(resp);
-            }
-        }
-    })
 }
 
 fn wrap_with_pre(

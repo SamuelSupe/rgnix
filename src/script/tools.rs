@@ -763,12 +763,52 @@ const API_DOCS: &[ApiDoc] = &[
     ApiDoc {
         name: "pkt.tcp_syn",
         signature: "pkt.tcp_syn() -> bool",
-        doc: "XDP only: true for TCP SYN without ACK.",
+        doc: "XDP/TC only: true for TCP SYN without ACK.",
+    },
+    ApiDoc {
+        name: "pkt.tcp_ack",
+        signature: "pkt.tcp_ack() -> bool",
+        doc: "XDP/TC only: true when TCP ACK flag is set.",
+    },
+    ApiDoc {
+        name: "pkt.tcp_rst",
+        signature: "pkt.tcp_rst() -> bool",
+        doc: "XDP/TC only: true when TCP RST flag is set.",
+    },
+    ApiDoc {
+        name: "pkt.tcp_fin",
+        signature: "pkt.tcp_fin() -> bool",
+        doc: "XDP/TC only: true when TCP FIN flag is set.",
+    },
+    ApiDoc {
+        name: "pkt.tcp_flags",
+        signature: "pkt.tcp_flags() -> int",
+        doc: "XDP/TC only: return raw 8-bit TCP flags bitmask.",
+    },
+    ApiDoc {
+        name: "pkt.tcp_invalid_flags",
+        signature: "pkt.tcp_invalid_flags() -> bool",
+        doc: "XDP/TC only: true for malformed TCP flag combinations (NULL, XMAS, SYN+FIN, SYN+RST).",
+    },
+    ApiDoc {
+        name: "pkt.icmp_type",
+        signature: "pkt.icmp_type() -> int",
+        doc: "XDP/TC only: return ICMPv4/ICMPv6 type or -1 if not ICMP.",
+    },
+    ApiDoc {
+        name: "pkt.icmp_code",
+        signature: "pkt.icmp_code() -> int",
+        doc: "XDP/TC only: return ICMPv4/ICMPv6 code or -1 if not ICMP.",
+    },
+    ApiDoc {
+        name: "pkt.skb_mark",
+        signature: "pkt.skb_mark() -> int",
+        doc: "TC only: read sk_buff->mark.",
     },
     ApiDoc {
         name: "xdp.allow",
         signature: "xdp.allow(id: string, key: string, rate: int, burst: int) -> bool",
-        doc: "XDP only: consume 1 packet token from named GCRA bucket.",
+        doc: "XDP/TC only: consume 1 packet token from named GCRA bucket.",
     },
     ApiDoc {
         name: "xdp.pass",
@@ -779,6 +819,31 @@ const API_DOCS: &[ApiDoc] = &[
         name: "xdp.drop",
         signature: "xdp.drop(rule: string)",
         doc: "XDP only: drop packet with named metric rule.",
+    },
+    ApiDoc {
+        name: "tc.pass",
+        signature: "tc.pass(rule: string)",
+        doc: "TC only: pass packet with named metric rule.",
+    },
+    ApiDoc {
+        name: "tc.drop",
+        signature: "tc.drop(rule: string)",
+        doc: "TC only: drop packet with named metric rule.",
+    },
+    ApiDoc {
+        name: "tc.set_mark",
+        signature: "tc.set_mark(mark: int)",
+        doc: "TC only: set sk_buff->mark.",
+    },
+    ApiDoc {
+        name: "tc.set_dscp",
+        signature: "tc.set_dscp(dscp: int)",
+        doc: "TC only: rewrite DSCP bits in IPv4/IPv6 header.",
+    },
+    ApiDoc {
+        name: "tc.pace_bps",
+        signature: "tc.pace_bps(bps: int)",
+        doc: "TC egress only: pace packet via EDT skb->tstamp.",
     },
 ];
 
@@ -966,6 +1031,10 @@ pub fn run_lsp() -> Result<()> {
 pub fn diagnose_source(source: &str) -> Vec<Value> {
     let check = if source.contains("function on_xdp") {
         super::syntax::parse_entry(source, "on_xdp").map(|_| ())
+    } else if source.contains("function on_tc_ingress") {
+        super::syntax::parse_entry(source, "on_tc_ingress").map(|_| ())
+    } else if source.contains("function on_tc_egress") {
+        super::syntax::parse_entry(source, "on_tc_egress").map(|_| ())
     } else {
         codegen::compile(source).map(|_| ())
     };

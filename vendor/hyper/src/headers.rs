@@ -31,7 +31,15 @@ pub(super) fn connection_any_close(headers: &http::HeaderMap) -> bool {
 }
 
 #[cfg(feature = "http1")]
+#[inline]
 fn connection_has(value: &HeaderValue, needle: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.eq_ignore_ascii_case(needle.as_bytes()) {
+        return true;
+    }
+    if bytes.eq_ignore_ascii_case(b"keep-alive") || bytes.eq_ignore_ascii_case(b"close") {
+        return false;
+    }
     if let Ok(s) = value.to_str() {
         for val in s.split(',') {
             if val.trim().eq_ignore_ascii_case(needle) {
@@ -62,7 +70,7 @@ fn header_value_list_has(values: http::header::ValueIter<'_, HeaderValue>, needl
     false
 }
 
-#[cfg(all(feature = "http1", feature = "server"))]
+#[cfg(all(feature = "http1", any(feature = "server", feature = "client")))]
 pub(super) fn content_length_parse(value: &HeaderValue) -> Option<u64> {
     from_digits(value.as_bytes())
 }

@@ -31,6 +31,7 @@ const MAX_BUF_LIST_BUFFERS: usize = 16;
 
 pub(crate) struct Buffered<T, B> {
     flush_pipeline: bool,
+    needs_io_flush: bool,
     io: T,
     partial_len: Option<usize>,
     read_blocked: bool,
@@ -60,13 +61,14 @@ where
 {
     pub(crate) fn new(io: T) -> Buffered<T, B> {
         let strategy = if io.is_write_vectored() {
-            WriteStrategy::Queue
+            WriteStrategy::AutoQueue
         } else {
             WriteStrategy::Flatten
         };
         let write_buf = WriteBuf::new(strategy);
         Buffered {
             flush_pipeline: false,
+            needs_io_flush: false,
             io,
             partial_len: None,
             read_blocked: false,
@@ -166,7 +168,22 @@ where
     }
 
     #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
-    pub(crate) fn send_file(&mut self, file: crate::ext::SendFile) { self.send_file = Some(file); }
+    pub(crate) fn send_file(&mut self, file: crate::ext::SendFile) {
+        self.send_file = Some(file);
+        self.needs_io_flush = true;
+    }
+
+    #[inline]
+    fn has_send_file(&self) -> bool {
+        #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
+        {
+            self.send_file.is_some()
+        }
+        #[cfg(not(all(feature = "rgnix-extensions", target_os = "linux")))]
+        {
+            false
+        }
+    }
 
     fn poll_file_and_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
@@ -180,7 +197,9 @@ where
                 if progress >= 262144 { cx.waker().wake_by_ref(); return Poll::Pending; }
             }
         }
-        Pin::new(&mut self.io).poll_flush(cx)
+        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        self.needs_io_flush = false;
+        Poll::Ready(Ok(()))
     }
 
     pub(crate) fn can_buffer(&self) -> bool {
@@ -344,8 +363,13 @@ where
         if self.flush_pipeline && !self.read_buf.is_empty() {
             Poll::Ready(Ok(()))
         } else if self.write_buf.remaining() == 0 {
-            self.poll_file_and_flush(cx)
+            if self.needs_io_flush || self.has_send_file() {
+                self.poll_file_and_flush(cx)
+            } else {
+                Poll::Ready(Ok(()))
+            }
         } else {
+            self.needs_io_flush = true;
             if let WriteStrategy::Flatten = self.write_buf.strategy {
                 return self.poll_flush_flattened(cx);
             }
@@ -652,6 +676,34 @@ where
                     buf.advance(adv);
                 }
             }
+            WriteStrategy::AutoQueue => {
+                let rem = buf.remaining();
+                if !self.queue.has_remaining()
+                    && self.headers.remaining() > 0
+                    && rem <= 2048
+                    && self.headers.bytes.capacity() - self.headers.bytes.len() >= rem
+                {
+                    trace!(
+                        self.len = self.headers.remaining(),
+                        buf.len = rem,
+                        "buffer.flatten_small"
+                    );
+                    let head = &mut self.headers.bytes;
+                    loop {
+                        let adv = {
+                            let slice = buf.chunk();
+                            if slice.is_empty() {
+                                return;
+                            }
+                            head.extend_from_slice(slice);
+                            slice.len()
+                        };
+                        buf.advance(adv);
+                    }
+                }
+                trace!(self.len = self.remaining(), buf.len = rem, "buffer.queue");
+                self.queue.push(buf.into());
+            }
             WriteStrategy::Queue => {
                 trace!(
                     self.len = self.remaining(),
@@ -666,7 +718,7 @@ where
     fn can_buffer(&self) -> bool {
         match self.strategy {
             WriteStrategy::Flatten => self.remaining() < self.max_buf_size,
-            WriteStrategy::Queue => {
+            WriteStrategy::AutoQueue | WriteStrategy::Queue => {
                 self.queue.bufs_cnt() < MAX_BUF_LIST_BUFFERS && self.remaining() < self.max_buf_size
             }
         }
@@ -728,6 +780,7 @@ impl<B: Buf> Buf for WriteBuf<B> {
 #[derive(Debug)]
 enum WriteStrategy {
     Flatten,
+    AutoQueue,
     Queue,
 }
 
