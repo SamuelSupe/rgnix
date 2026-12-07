@@ -24,6 +24,7 @@ fn dummy_route(id: &str, matcher: PathMatch) -> Arc<Route> {
         },
         settings: Settings::default(),
         script: None,
+        plugin_config: None,
         allowed_backends: BTreeMap::new(),
         tenant: None,
         rollout: None,

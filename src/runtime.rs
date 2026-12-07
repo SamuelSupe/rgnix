@@ -38,6 +38,8 @@ pub struct Shared {
     pub snapshot: ArcSwap<RuntimeSnapshot>,
     pub(crate) snapshot_seq: std::sync::atomic::AtomicU64,
     pub compiler: Arc<Compiler>,
+    pub(crate) artifacts: Arc<crate::script::artifact::ArtifactStore>,
+    pub(crate) rcu: Arc<crate::script::rcu::RcuDomain>,
     pub telemetry: Arc<Telemetry>,
     pub requests: Arc<RequestBudget>,
     pub plugins: Arc<tokio::sync::Semaphore>,
@@ -133,28 +135,50 @@ impl Shared {
     #[inline]
     pub(crate) fn worker_snapshot(&self) -> Arc<WorkerSnapshot> {
         use std::cell::RefCell;
+        struct LocalCache {
+            key: usize,
+            seq: u64,
+            snap: Arc<WorkerSnapshot>,
+            rcu: crate::script::rcu::RcuRegistration,
+        }
         thread_local! {
-            static CACHE: RefCell<Option<(usize, u64, Arc<WorkerSnapshot>)>> =
-                const { RefCell::new(None) };
+            static CACHE: RefCell<Option<LocalCache>> = const { RefCell::new(None) };
         }
         let key = std::ptr::from_ref(self) as usize;
         let seq = self.snapshot_seq.load(Ordering::Acquire);
         CACHE.with(|cell| {
             let mut slot = cell.borrow_mut();
-            if let Some((cached_key, cached_seq, cached_snap)) = slot.as_ref()
-                && *cached_key == key
-                && *cached_seq == seq
+            if let Some(entry) = slot.as_mut()
+                && entry.key == key
             {
-                return cached_snap.clone();
+                if entry.seq == seq {
+                    return entry.snap.clone();
+                }
+                entry.seq = seq;
+                entry.snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
+                entry.rcu.quiescent();
+                return entry.snap.clone();
             }
-            let fresh = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
-            *slot = Some((key, seq, fresh.clone()));
-            fresh
+            let snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
+            let rcu = self.rcu.register_worker();
+            rcu.quiescent();
+            *slot = Some(LocalCache {
+                key,
+                seq,
+                snap: snap.clone(),
+                rcu,
+            });
+            snap
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(mut snapshot: RuntimeSnapshot) -> Arc<Self> {
+    pub(crate) fn for_test(snapshot: RuntimeSnapshot) -> Arc<Self> {
+        Self::for_test_plugins(snapshot, 8)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_plugins(mut snapshot: RuntimeSnapshot, max_plugins: usize) -> Arc<Self> {
         let limits = Limits {
             engine: EngineOptions {
                 engine: Some(Engine::Hyper),
@@ -230,10 +254,12 @@ impl Shared {
             ),
             snapshot: ArcSwap::from_pointee(snapshot),
             snapshot_seq: std::sync::atomic::AtomicU64::new(1),
-            compiler: Arc::new(crate::script::Compiler::for_runtime(8).unwrap()),
+            compiler: Arc::new(crate::script::Compiler::for_runtime(max_plugins).unwrap()),
+            artifacts: Arc::new(crate::script::artifact::ArtifactStore::new()),
+            rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
             telemetry,
             requests: Arc::new(RequestBudget::new(64)),
-            plugins: Arc::new(tokio::sync::Semaphore::new(8)),
+            plugins: Arc::new(tokio::sync::Semaphore::new(max_plugins)),
             traffic: Arc::new(crate::traffic::Limiter::default()),
             tenants: Default::default(),
             rollouts: Default::default(),
@@ -260,6 +286,8 @@ impl Shared {
             snapshot: ArcSwap::from(self.snapshot.load_full()),
             snapshot_seq: std::sync::atomic::AtomicU64::new(1),
             compiler: self.compiler.clone(),
+            artifacts: self.artifacts.clone(),
+            rcu: self.rcu.clone(),
             telemetry: self.telemetry.clone(),
             requests: Arc::new(RequestBudget::new(1)),
             plugins: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -384,17 +412,22 @@ impl Shared {
             .with_label_values(&[&snapshot.content_hash])
             .set(1);
         let ready = snapshot.ready;
-        let current = {
-            // History needs configuration, not idle sockets from eight old pools.
-            // In-flight requests still own the original snapshot and its clients.
-            let mut history = (*current).clone();
-            history.hyper = None;
-            Arc::new(history)
-        };
-        publication.previous.push_back(current);
-        while publication.previous.len() > 8 {
-            publication.previous.pop_front();
+        if self.file_mode {
+            let previous = {
+                // History needs configuration, not idle sockets from eight old pools.
+                // In-flight requests still own the original snapshot and its clients.
+                let mut history = (*current).clone();
+                history.hyper = None;
+                Arc::new(history)
+            };
+            publication.previous.push_back(previous);
+            while publication.previous.len() > 8 {
+                if let Some(evicted) = publication.previous.pop_front() {
+                    self.rcu.advance_and_retire(evicted);
+                }
+            }
         }
+        self.rcu.advance_and_retire(current);
         self.snapshot.store(Arc::new(snapshot));
         self.snapshot_seq.fetch_add(1, Ordering::Release);
         self.telemetry.reloads.inc();
@@ -650,6 +683,8 @@ pub fn serve(
         snapshot: ArcSwap::from_pointee(snapshot),
         snapshot_seq: std::sync::atomic::AtomicU64::new(1),
         compiler,
+        artifacts: Arc::new(crate::script::artifact::ArtifactStore::new()),
+        rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
         telemetry: telemetry.clone(),
         requests: Arc::new(RequestBudget::new(limits.max_inflight)),
         plugins: Arc::new(tokio::sync::Semaphore::new(limits.max_plugin_instances)),
@@ -768,4 +803,123 @@ pub fn serve(
     telemetry.files.shutdown();
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod rcu_hot_reload_tests {
+    use super::*;
+    use crate::model::{Action, Listener, PathMatch, Route, VirtualHost};
+    use crate::script::{Decision, PluginConfig, RequestData};
+    use std::sync::Weak;
+
+    #[test]
+    fn rcu_50_hot_reloads_reclaim_old_wasm_modules_and_configs_zero_leak() {
+        let listener_addr: SocketAddr = "127.0.0.1:18090".parse().unwrap();
+        let mut initial = RuntimeSnapshot::empty(vec![Listener {
+            address: listener_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+        }]);
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+        let worker_reg = shared.rcu.register_worker();
+
+        let mut old_scripts: Vec<Weak<crate::script::CompiledScript>> = Vec::new();
+        let mut old_configs: Vec<Weak<PluginConfig>> = Vec::new();
+
+        for ver in 0..50u64 {
+            let src = format!("function on_request() return resp.reply(200, \"ver-{ver}\") end");
+            let script = shared.compiler.from_bytes(src.as_bytes(), false).unwrap();
+            let cfg = Arc::new(
+                PluginConfig::from_json_bytes(format!("{{\"v\":{ver}}}").as_bytes()).unwrap(),
+            );
+            old_scripts.push(Arc::downgrade(&script));
+            old_configs.push(Arc::downgrade(&cfg));
+
+            let route = Arc::new(Route {
+                metrics: Default::default(),
+                id: format!("r-{ver}"),
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::NginxPrefix("/".into()),
+                action: Action::Return {
+                    status: 200,
+                    text: "ok".into(),
+                },
+                settings: Default::default(),
+                script: Some(script),
+                plugin_config: Some(cfg),
+                allowed_backends: Default::default(),
+            });
+            let mut snap = RuntimeSnapshot::empty(vec![Listener {
+                address: listener_addr,
+                tls: false,
+                http2: false,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+            }]);
+            snap.hosts.push(VirtualHost {
+                listener: listener_addr,
+                names: vec![String::new()],
+                default: true,
+                ingress: false,
+                routes: vec![route],
+                rewrites: vec![],
+            });
+            snap.reindex();
+            shared.publish(snap).unwrap();
+            // Worker runs quiescent tick + even an endless-loop fuel trap doesn't wedge epoch progression.
+            let loop_trap = shared
+                .compiler
+                .from_bytes(b"function on_request() while true do end end", false)
+                .unwrap();
+            assert!(loop_trap.request(RequestData::default()).is_err());
+            let _ = shared.worker_snapshot();
+            worker_reg.quiescent();
+        }
+
+        // Wait for grace period and verify all 49 superseded modules + configs are reclaimed (zero leaks).
+        assert!(shared.rcu.synchronize(std::time::Duration::from_secs(1)));
+        // Clear worker thread-local snapshot cache by advancing once more and verifying old refs dropped.
+        assert!(matches!(
+            shared.worker_snapshot().0.hosts[0].routes[0]
+                .script
+                .as_ref()
+                .unwrap()
+                .request(RequestData::default())
+                .unwrap()
+                .1
+                .decision,
+            Decision::Reply { status: 200, .. }
+        ));
+        // `file_mode` intentionally retains at most 8 previous snapshots in rollback history
+        // (`publication.previous`); every older evicted module and config (`0..41`) must reclaim.
+        let leaked_evicted_scripts = old_scripts[..41]
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count();
+        let leaked_evicted_configs = old_configs[..41]
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count();
+        let retained_scripts = old_scripts[..49]
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count();
+        let retained_configs = old_configs[..49]
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count();
+        assert_eq!(
+            leaked_evicted_scripts, 0,
+            "evicted retired Wasm modules must reclaim after RCU grace period"
+        );
+        assert_eq!(
+            leaked_evicted_configs, 0,
+            "evicted retired PluginConfigs must reclaim after RCU grace period"
+        );
+        assert!(retained_scripts <= 8 && retained_configs <= 8);
+    }
 }

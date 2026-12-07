@@ -32,8 +32,52 @@ pub(crate) struct Accepted {
     pub reference: String,
     pub configmap_uid: String,
     pub source: String,
+    #[serde(default)]
+    pub format: crate::script::PluginFormat,
+    #[serde(default)]
+    pub source_b64: String,
+    #[serde(default)]
+    pub artifact_url: String,
+    #[serde(default)]
+    pub artifact_sha256: String,
+    #[serde(default)]
+    pub config_json: Option<String>,
     pub spec: RouteSpec,
     pub annotations: BTreeMap<String, String>,
+}
+impl Accepted {
+    pub(crate) fn is_valid_schema(&self) -> bool {
+        match self.schema {
+            1 => {
+                self.format == crate::script::PluginFormat::Rgl
+                    && self.source_b64.is_empty()
+                    && self.artifact_url.is_empty()
+                    && self.artifact_sha256.is_empty()
+            }
+            2 => {
+                if !self.artifact_url.is_empty() {
+                    self.format == crate::script::PluginFormat::Wasm
+                        && !self.artifact_sha256.is_empty()
+                        && self.source.is_empty()
+                        && self.source_b64.is_empty()
+                } else if self.format == crate::script::PluginFormat::Wasm {
+                    !self.source_b64.is_empty()
+                        && self.source.is_empty()
+                        && crate::script::decode_base64(&self.source_b64).is_ok()
+                } else {
+                    self.source_b64.is_empty() && self.artifact_sha256.is_empty()
+                }
+            }
+            _ => false,
+        }
+    }
+    pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
+        if self.format.is_wasm() && !self.source_b64.is_empty() {
+            crate::script::decode_base64(&self.source_b64)
+        } else {
+            Ok(self.source.as_bytes().to_vec())
+        }
+    }
 }
 pub(crate) fn scope(options: &Options) -> String {
     short_digest(&format!("{}/{}", options.namespace, options.name))
@@ -67,7 +111,7 @@ pub(crate) fn restore(
     }
     let accepted: Accepted = serde_json::from_str(raw).ok()?;
     let gateway = find(resources, "Gateway", &options.namespace, &options.name)?;
-    (accepted.schema == 1
+    (accepted.is_valid_schema()
         && accepted.uid == uid
         && accepted.kind == kind
         && accepted.namespace == object.namespace()?
@@ -132,6 +176,11 @@ async fn write(
     if gateway.and_then(|g| g.uid()).as_deref() != Some(&accepted.gateway_uid) {
         return Ok(());
     }
+    if !accepted.artifact_url.is_empty() {
+        let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
+        let key = name(options, &accepted.uid);
+        return upsert_configmap(&api, &key, None, LABEL, &scope(options), data, previous).await;
+    }
     let (source_name, key) = accepted
         .reference
         .split_once('/')
@@ -139,10 +188,19 @@ async fn write(
     let source = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
         .get_opt(source_name)
         .await?;
-    if !source.is_some_and(|s| {
+    let matches_source = source.is_some_and(|s| {
         s.uid().as_deref() == Some(&accepted.configmap_uid)
-            && s.data.as_ref().and_then(|d| d.get(key)) == Some(&accepted.source)
-    }) {
+            && if accepted.format.is_wasm() {
+                s.binary_data
+                    .as_ref()
+                    .and_then(|d| d.get(key))
+                    .zip(accepted.decode_bytes().ok())
+                    .is_some_and(|(actual, expected)| actual.0 == expected)
+            } else {
+                s.data.as_ref().and_then(|d| d.get(key)) == Some(&accepted.source)
+            }
+    });
+    if !matches_source {
         return Ok(());
     }
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
@@ -155,6 +213,7 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
         .as_ref()
         .and_then(|d| d.get(DATA))
         .and_then(|s| serde_json::from_str::<Accepted>(s).ok())
+        && accepted.is_valid_schema()
         && let Some(route) = current(client, &accepted).await?
         && route.uid().as_deref() == Some(&accepted.uid)
         && route.data["spec"]["parentRefs"]
@@ -174,19 +233,32 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
         .and_then(|g| g.uid())
         .as_deref()
             == Some(&accepted.gateway_uid)
-        && route.annotations().get("rgnix.io/script") == Some(&accepted.reference)
-        && let Some((source, key)) = accepted.reference.split_once('/')
-        && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
-            .get_opt(source)
-            .await?
-        && source.uid().as_deref() == Some(&accepted.configmap_uid)
-        && source
-            .data
-            .as_ref()
-            .is_some_and(|data| data.contains_key(key))
     {
-        // An older watch snapshot must not delete another replica's accepted source.
-        return Ok(());
+        if !accepted.artifact_url.is_empty() {
+            return Ok(());
+        }
+        let ann_matches = route.annotations().get("rgnix.io/script") == Some(&accepted.reference);
+        if (ann_matches || route.annotations().get("rgnix.io/script").is_none())
+            && let Some((source, key)) = accepted.reference.split_once('/')
+            && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
+                .get_opt(source)
+                .await?
+            && source.uid().as_deref() == Some(&accepted.configmap_uid)
+            && if accepted.format.is_wasm() {
+                source
+                    .binary_data
+                    .as_ref()
+                    .is_some_and(|data| data.contains_key(key))
+            } else {
+                source
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.contains_key(key))
+            }
+        {
+            // An older watch snapshot must not delete another replica's accepted source.
+            return Ok(());
+        }
     }
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     delete_configmap_guarded(&api, &map.name_any(), &map).await

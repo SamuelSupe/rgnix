@@ -350,6 +350,7 @@ pub struct Route {
     pub action: Action,
     pub settings: Settings,
     pub script: Option<Arc<CompiledScript>>,
+    pub plugin_config: Option<Arc<crate::script::PluginConfig>>,
     pub allowed_backends: BTreeMap<String, String>,
 }
 
@@ -534,6 +535,7 @@ impl RuntimeSnapshot {
                         &r.action,
                         &r.settings,
                         r.script.as_ref().map(|s| &s.digest),
+                        r.plugin_config.as_ref().map(|c| &c.digest),
                         &r.allowed_backends,
                         r.rollout.as_ref().map(|rollout| &rollout.policy),
                         r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),

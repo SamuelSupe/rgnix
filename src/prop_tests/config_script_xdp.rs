@@ -231,7 +231,7 @@ end
         });
         let (_, outcome) = compiled.request(req).unwrap();
         assert!(
-            matches!(outcome.decision, Decision::Reply(200, ref body) if body == "ok"),
+            matches!(outcome.decision, Decision::Reply { status: 200, ref body, .. } if body == b"ok"),
             "unexpected decision"
         );
     }

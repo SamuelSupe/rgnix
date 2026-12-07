@@ -277,7 +277,8 @@ pub async fn simulate(
             let mut backend = None;
             let mut forwarded = true;
             if let Some(script) = &route.script {
-                match script.request(run.clone()) {
+                match script.request_with_config(Arc::new(run.clone()), route.plugin_config.clone())
+                {
                     Ok((_, outcome)) => {
                         let decision = match outcome.decision {
                             Decision::Pass => json!({"pass":true}),
@@ -289,11 +290,16 @@ pub async fn simulate(
                                 backend = route.allowed_backends.get(&name).cloned();
                                 json!({"backend":name})
                             }
-                            Decision::Reply(status, body) => {
+                            Decision::Reply {
+                                status,
+                                headers,
+                                body,
+                                reason,
+                            } => {
                                 forwarded = false;
-                                result["outbound"] =
-                                    json!({"kind":"return","status":status,"body":body});
-                                json!({"status":status,"body":body})
+                                let body_str = String::from_utf8_lossy(&body).into_owned();
+                                result["outbound"] = json!({"kind":"return","status":status,"headers":headers,"body":body_str,"reason":reason});
+                                json!({"status":status,"headers":headers,"body":body_str,"reason":reason})
                             }
                         };
                         result["plugin"] = json!({"decision":decision,"path":outcome.edits.path,"query":outcome.edits.query,"headers":outcome.edits.headers});

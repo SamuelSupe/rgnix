@@ -3,9 +3,11 @@ name = "rgnix-sdk"
 version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Zero-dependency no_std Rust SDK for writing WebAssembly plugins targeting the rgnix_v1 ABI"
+description = "Zero-dependency no_std Rust SDK for writing WebAssembly plugins targeting rgnix_v1 and rgnix_v2 ABIs"
 repository = "https://github.com/SamuelSupe/rgnix"
 
 [features]
 default = ["panic-handler"]
 panic-handler = []
+alloc = []
+v2 = []

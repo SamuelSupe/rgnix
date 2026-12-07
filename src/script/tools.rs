@@ -3,7 +3,7 @@
 //! - `rgnix fmt`: canonical RGL source formatter
 //! - `rgnix lsp`: zero-dependency JSON-RPC Language Server Protocol server for editors
 
-use super::{Compiler, Decision, RequestData, codegen};
+use super::{Compiler, Decision, HeaderOp, PluginAbi, PluginConfig, RequestData, codegen};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +34,22 @@ pub struct TestCase {
     pub expect: TestExpect,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum HeaderValueSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl HeaderValueSpec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestRequest {
@@ -48,7 +64,15 @@ pub struct TestRequest {
     #[serde(default = "default_ip")]
     pub remote_addr: String,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub scheme: String,
+    #[serde(default)]
+    pub now_ms: u64,
+    #[serde(default)]
+    pub plugin_config: Option<Value>,
+    #[serde(default)]
+    pub allowed_metrics: Vec<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, HeaderValueSpec>,
     #[serde(default)]
     pub claims: BTreeMap<String, String>,
     #[serde(default)]
@@ -101,6 +125,12 @@ pub struct TestExpect {
     #[serde(default)]
     pub removed_request_headers: Vec<String>,
     #[serde(default)]
+    pub reply_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub logs: Vec<String>,
+    #[serde(default)]
     pub response_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub removed_response_headers: Vec<String>,
@@ -141,25 +171,41 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
     for case in suite.cases {
         let mut headers = BTreeMap::new();
         for (k, v) in case.request.headers {
-            headers.insert(k.to_ascii_lowercase(), v);
+            headers.insert(k.to_ascii_lowercase(), v.into_vec());
         }
         let body = case.request.body.map(|b| crate::body::BodyView {
             bytes: b.into(),
             complete: case.request.body_complete,
         });
-        let req = RequestData {
+        let plugin_config =
+            if case.request.plugin_config.is_some() || !case.request.allowed_metrics.is_empty() {
+                let val = case.request.plugin_config.unwrap_or_else(|| json!({}));
+                Some(std::sync::Arc::new(
+                    PluginConfig::from_value(&val, None)?
+                        .with_policy(&case.request.allowed_metrics, None)?,
+                ))
+            } else {
+                None
+            };
+        let req = std::sync::Arc::new(RequestData {
             claims: case.request.claims,
             method: case.request.method,
             path: case.request.path,
             query: case.request.query,
             host: case.request.host,
             remote_addr: case.request.remote_addr,
-            headers: headers.into(),
+            scheme: if case.request.scheme.is_empty() {
+                "http".into()
+            } else {
+                case.request.scheme
+            },
+            now_ms: case.request.now_ms,
+            headers: super::RequestHeaders::from_multi(headers),
             body,
-        };
+        });
         let mut failures = Vec::new();
         let decision_label;
-        match script.request(req) {
+        match script.request_with_config(req, plugin_config) {
             Err(err) => {
                 decision_label = format!("error({err:#})");
                 if case.expect.decision.as_deref() != Some("error") {
@@ -167,15 +213,34 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                 }
             }
             Ok((mut exec, outcome)) => {
-                let (kind, actual_backend, actual_status, actual_body) = match &outcome.decision {
-                    Decision::Pass => ("pass", None, None, None),
-                    Decision::Proxy(b) => ("proxy", Some(b.as_str()), None, None),
-                    Decision::Reply(s, body) => ("reply", None, Some(*s), Some(body.as_str())),
+                let actual_body_str = match &outcome.decision {
+                    Decision::Reply { body, .. } => {
+                        Some(String::from_utf8_lossy(body).into_owned())
+                    }
+                    _ => None,
                 };
+                let (kind, actual_backend, actual_status, actual_reply_headers, actual_reason) =
+                    match &outcome.decision {
+                        Decision::Pass => ("pass", None, None, None, None),
+                        Decision::Proxy(b) => ("proxy", Some(b.as_str()), None, None, None),
+                        Decision::Reply {
+                            status,
+                            headers,
+                            reason,
+                            ..
+                        } => (
+                            "reply",
+                            None,
+                            Some(*status),
+                            Some(headers.as_slice()),
+                            reason.as_deref(),
+                        ),
+                    };
+                let actual_body = actual_body_str.as_deref();
                 decision_label = match &outcome.decision {
                     Decision::Pass => "pass".into(),
                     Decision::Proxy(b) => format!("proxy({b})"),
-                    Decision::Reply(s, _) => format!("reply({s})"),
+                    Decision::Reply { status, .. } => format!("reply({status})"),
                 };
                 if let Some(expected) = &case.expect.decision
                     && expected != kind
@@ -210,6 +275,37 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                         "reply body missing substring {needle:?} (got {actual_body:?})"
                     ));
                 }
+                if let Some(expected_reason) = &case.expect.reason {
+                    let got_reason = actual_reason.or_else(|| {
+                        outcome
+                            .trace_attrs
+                            .iter()
+                            .find(|(k, _)| k == "rgnix.plugin.reason")
+                            .map(|(_, v)| v.as_str())
+                    });
+                    if got_reason != Some(expected_reason.as_str()) {
+                        failures.push(format!(
+                            "reason: expected {expected_reason:?}, got {got_reason:?}"
+                        ));
+                    }
+                }
+                for (k, v) in &case.expect.reply_headers {
+                    let key = k.to_ascii_lowercase();
+                    let found = actual_reply_headers.and_then(|hdrs| {
+                        hdrs.iter()
+                            .rev()
+                            .find(|(hk, _, _)| hk.eq_ignore_ascii_case(&key))
+                            .map(|(_, hv, _)| hv.as_str())
+                    });
+                    if found != Some(v.as_str()) {
+                        failures.push(format!("reply header {key}: expected {v:?}, got {found:?}"));
+                    }
+                }
+                for needle in &case.expect.logs {
+                    if !outcome.logs.iter().any(|(_, msg)| msg.contains(needle)) {
+                        failures.push(format!("expected plugin log containing {needle:?}"));
+                    }
+                }
                 if let Some(expected) = &case.expect.path
                     && outcome.edits.path.as_deref() != Some(expected.as_str())
                 {
@@ -228,7 +324,7 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                 }
                 for (k, v) in &case.expect.request_headers {
                     let key = k.to_ascii_lowercase();
-                    let actual = outcome.edits.headers.get(&key).and_then(|o| o.as_deref());
+                    let actual = outcome.edits.get_last(&key).and_then(|o| o);
                     if actual != Some(v.as_str()) {
                         failures.push(format!(
                             "request header {key}: expected {v:?}, got {actual:?}"
@@ -237,7 +333,7 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                 }
                 for k in &case.expect.removed_request_headers {
                     let key = k.to_ascii_lowercase();
-                    if outcome.edits.headers.get(&key) != Some(&None) {
+                    if outcome.edits.get_last(&key) != Some(None) {
                         failures.push(format!("expected request header {key} to be removed"));
                     }
                 }
@@ -248,10 +344,28 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                     }
                     match exec.response(resp.status, resp_headers) {
                         Err(err) => failures.push(format!("on_response error: {err:#}")),
-                        Ok(edits) => {
+                        Ok(resp_outcome) => {
+                            let edits = &resp_outcome.edits;
+                            let last_edit = |key: &str| {
+                                let mut seen = None;
+                                for op in edits {
+                                    match op {
+                                        HeaderOp::Set(hk, hv) | HeaderOp::Append(hk, hv)
+                                            if hk.eq_ignore_ascii_case(key) =>
+                                        {
+                                            seen = Some(Some(hv.as_str()));
+                                        }
+                                        HeaderOp::Remove(hk) if hk.eq_ignore_ascii_case(key) => {
+                                            seen = Some(None);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                seen
+                            };
                             for (k, v) in &case.expect.response_headers {
                                 let key = k.to_ascii_lowercase();
-                                let actual = edits.get(&key).and_then(|o| o.as_deref());
+                                let actual = last_edit(&key).and_then(|o| o);
                                 if actual != Some(v.as_str()) {
                                     failures.push(format!(
                                         "response header {key}: expected {v:?}, got {actual:?}"
@@ -260,7 +374,7 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                             }
                             for k in &case.expect.removed_response_headers {
                                 let key = k.to_ascii_lowercase();
-                                if edits.get(&key) != Some(&None) {
+                                if last_edit(&key) != Some(None) {
                                     failures.push(format!(
                                         "expected response header {key} to be removed"
                                     ));
@@ -295,6 +409,50 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
         failed: total - passed,
         cases: reports,
     })
+}
+
+pub fn check_wasm(path: &Path) -> Result<super::budget::ModuleInspection> {
+    let bytes = crate::controls::read_bounded(path, 2 * 1024 * 1024)?;
+    ensure!(
+        super::has_wasm_magic(&bytes),
+        "{} is not a valid Wasm binary (missing \\0asm magic)",
+        path.display()
+    );
+    let mut saw_v1 = false;
+    let mut saw_v2 = false;
+    let mut declared = None;
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        match payload? {
+            wasmparser::Payload::ImportSection(imports) => {
+                for import in imports {
+                    let import = import?;
+                    if import.module == "rgnix_v1" {
+                        saw_v1 = true;
+                    } else if import.module == super::v2::MODULE {
+                        saw_v2 = true;
+                    }
+                }
+            }
+            wasmparser::Payload::CustomSection(s) if s.name() == "rgnix.abi" => {
+                declared = match s.data() {
+                    b"2" | [2] => Some(PluginAbi::V2),
+                    b"1" | [1] => Some(PluginAbi::V1),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        !(saw_v1 && saw_v2),
+        "module mixes rgnix_v1 and rgnix_v2 imports"
+    );
+    let abi = declared.unwrap_or(if saw_v2 { PluginAbi::V2 } else { PluginAbi::V1 });
+    let inspection = super::budget::validate(&bytes, abi)?;
+    // Also run full Compiler verification to ensure instantiate + export signatures pass.
+    let compiler = Compiler::new()?;
+    compiler.from_bytes(&bytes, true)?;
+    Ok(inspection)
 }
 
 // ---------------------------------------------------------------------------

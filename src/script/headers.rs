@@ -105,6 +105,41 @@ impl RequestHeaders {
         self.get(name).is_some()
     }
 
+    pub fn from_multi(values: BTreeMap<String, Vec<String>>) -> Self {
+        let mut map = http::HeaderMap::new();
+        for (name, entries) in values {
+            let Ok(hname) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+                continue;
+            };
+            for val in entries {
+                if let Ok(hval) = http::HeaderValue::from_str(&val) {
+                    map.append(hname.clone(), hval);
+                }
+            }
+        }
+        Self {
+            source: Some(map),
+            values: BTreeMap::new(),
+            first_value: false,
+        }
+    }
+
+    pub fn get_all<'a>(&'a self, name: &str) -> Vec<&'a str> {
+        match &self.source {
+            Some(headers) => headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect(),
+            None => self
+                .values
+                .get(name)
+                .map(String::as_str)
+                .into_iter()
+                .collect(),
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         let use_values = self.first_value || self.source.is_none();
         self.values

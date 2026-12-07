@@ -16,12 +16,21 @@ use std::{
 };
 use syntax::Directive;
 
+#[derive(Clone)]
+enum ScriptConfigInput {
+    Inline(String),
+    File(PathBuf),
+}
+
 #[derive(Clone, Default)]
 struct Scope {
     settings: Settings,
     cache_zones: BTreeMap<String, crate::cache::ZoneConfig>,
     action: Option<Action>,
     script: Option<PathBuf>,
+    script_config: Option<ScriptConfigInput>,
+    script_metrics: Vec<String>,
+    script_fuel: Option<u64>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
     upstream_cert: Option<PathBuf>,
@@ -479,6 +488,24 @@ fn build_route(
     } else {
         BTreeMap::new()
     };
+    let mut plugin_config = match &scope.script_config {
+        Some(ScriptConfigInput::Inline(raw)) => Some(crate::script::PluginConfig::from_json_bytes(
+            raw.as_bytes(),
+        )?),
+        Some(ScriptConfigInput::File(path)) => {
+            let bytes = crate::controls::read_bounded(
+                path,
+                crate::script::config::MAX_PLUGIN_CONFIG_BYTES,
+            )?;
+            Some(crate::script::PluginConfig::from_json_bytes(&bytes)?)
+        }
+        None => None,
+    };
+    if !scope.script_metrics.is_empty() || scope.script_fuel.is_some() {
+        let cfg = plugin_config.take().unwrap_or_default();
+        plugin_config = Some(cfg.with_policy(&scope.script_metrics, scope.script_fuel)?);
+    }
+    let plugin_config = plugin_config.map(Arc::new);
     Ok(Arc::new(Route {
         metrics: Default::default(),
         id,
@@ -488,6 +515,7 @@ fn build_route(
         action,
         settings: scope.settings,
         script,
+        plugin_config,
         allowed_backends,
     }))
 }
@@ -822,6 +850,42 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                     "rgnix_script belongs to server or location"
                 );
                 s.script = Some(base.join(&n.args[0]));
+            }
+            "rgnix_script_config" => {
+                one(n)?;
+                ensure!(
+                    context != "http",
+                    "rgnix_script_config belongs to server or location"
+                );
+                let arg = &n.args[0];
+                s.script_config = if arg == "off" {
+                    None
+                } else if arg.starts_with('{') || arg.starts_with('[') {
+                    Some(ScriptConfigInput::Inline(arg.clone()))
+                } else {
+                    Some(ScriptConfigInput::File(base.join(arg)))
+                };
+            }
+            "rgnix_script_metrics" => {
+                ensure!(
+                    context != "http" && !n.args.is_empty(),
+                    "rgnix_script_metrics expects metric names in server or location"
+                );
+                s.script_metrics = n.args.clone();
+            }
+            "rgnix_script_fuel" => {
+                one(n)?;
+                ensure!(
+                    context != "http",
+                    "rgnix_script_fuel belongs to server or location"
+                );
+                let fuel: u64 = n.args[0].parse().context("invalid rgnix_script_fuel")?;
+                ensure!(
+                    (10_000..=crate::script::config::MAX_V2_FUEL).contains(&fuel),
+                    "rgnix_script_fuel must be 10000..={}",
+                    crate::script::config::MAX_V2_FUEL
+                );
+                s.script_fuel = Some(fuel);
             }
             "access_log" => {
                 ensure!(

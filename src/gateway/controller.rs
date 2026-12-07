@@ -28,6 +28,7 @@ pub struct Options {
     pub identity_policy: crate::identity::IdentityPolicy,
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
+    pub artifact_policy: crate::script::artifact::ArtifactPolicy,
 }
 
 pub(super) fn resource(kind: &str) -> ApiResource {

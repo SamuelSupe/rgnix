@@ -95,11 +95,13 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 let watch = watch.clone();
                 let mut finished = finished.clone();
                 let stopped = stopped.clone();
+                let rcu = shared.rcu.clone();
                 let worker =
                     std::thread::Builder::new()
                         .name(name)
                         .spawn(move || -> Result<()> {
                             crate::telemetry::sharded::register_worker(metric_slot);
+                            let _rcu_worker = rcu.register_worker();
                             let mut builder = if threads == 1 {
                                 let mut builder = tokio::runtime::Builder::new_current_thread();
                                 // Bound I/O deferral without polling the reactor after
@@ -121,7 +123,19 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 .build()?;
                             runtime.block_on(async {
                                 let heartbeat = tokio::spawn(heartbeat.run());
+                                let rcu_poll = rcu.clone();
+                                let rcu_reg = _rcu_worker;
+                                let rcu_ticker = tokio::spawn(async move {
+                                    let mut interval =
+                                        tokio::time::interval(Duration::from_millis(50));
+                                    loop {
+                                        interval.tick().await;
+                                        rcu_reg.quiescent();
+                                        let _ = &rcu_poll;
+                                    }
+                                });
                                 service.task.start(watch).await;
+                                rcu_ticker.abort();
                                 heartbeat.abort();
                             });
                             stopped.fetch_add(1, std::sync::atomic::Ordering::Release);

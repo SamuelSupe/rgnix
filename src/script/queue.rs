@@ -19,6 +19,7 @@ struct State {
 struct Job {
     key: [u8; 32],
     source: Vec<u8>,
+    wasm: bool,
 }
 impl Queue {
     pub fn start(compiler: Weak<Compiler>) -> Arc<Self> {
@@ -47,7 +48,7 @@ impl Queue {
                     let Some(compiler) = compiler.upgrade() else {
                         return;
                     };
-                    if let Ok(script) = compiler.from_bytes(&job.source, false) {
+                    if let Ok(script) = compiler.from_bytes(&job.source, job.wasm) {
                         let mut warm = compiler.warm.lock().unwrap_or_else(|e| e.into_inner());
                         warm.retain(|(at, _)| at.elapsed() < Duration::from_secs(30));
                         while warm.len() >= 64 {
@@ -76,6 +77,7 @@ impl Queue {
         key: [u8; 32],
         namespace: &str,
         source: &[u8],
+        wasm: bool,
         per_minute: u32,
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,6 +117,7 @@ impl Queue {
         state.jobs.push_back(Job {
             key,
             source: source.to_vec(),
+            wasm,
         });
         self.changed.notify_all();
         Ok(())

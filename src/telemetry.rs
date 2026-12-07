@@ -47,6 +47,10 @@ pub struct Telemetry {
     pub plugin_errors: IntCounter,
     pub plugin_calls: IntCounter,
     pub plugin_duration: Histogram,
+    pub plugin_logs_dropped: IntCounter,
+    pub plugin_metrics: IntCounterVec,
+    plugin_log_bucket:
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, f64)>>,
     pub upstream_errors: IntCounter,
     pub reload_errors: IntCounter,
     pub reloads: IntCounter,
@@ -218,6 +222,18 @@ impl Telemetry {
                 ],
                 registry
             )?,
+            plugin_logs_dropped: register_int_counter_with_registry!(
+                "rgnix_plugin_logs_dropped_total",
+                "Plugin logs dropped by request cap or tenant rate limit",
+                registry
+            )?,
+            plugin_metrics: register_int_counter_vec_with_registry!(
+                "rgnix_plugin_metric_total",
+                "Allowlisted custom counter metrics incremented by Wasm plugins",
+                &["name"],
+                registry
+            )?,
+            plugin_log_bucket: std::sync::Mutex::new(std::collections::HashMap::new()),
             upstream_errors: register_int_counter_with_registry!(
                 "rgnix_upstream_errors_total",
                 "Upstream errors",
@@ -299,6 +315,29 @@ impl Telemetry {
     }
     pub fn access(&self, path: PathBuf, line: String) {
         self.files.access(path, line);
+    }
+    pub(crate) fn allow_plugin_log(&self, namespace: &str) -> bool {
+        let mut buckets = self
+            .plugin_log_bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if buckets.len() >= 1024 && !buckets.contains_key(namespace) {
+            buckets.retain(|_, (last, _)| now.duration_since(*last).as_secs() < 60);
+            if buckets.len() >= 1024 {
+                return false;
+            }
+        }
+        let (last, tokens) = buckets.entry(namespace.to_owned()).or_insert((now, 100.0));
+        let elapsed = now.duration_since(*last).as_secs_f64();
+        *tokens = (*tokens + elapsed * 100.0).min(200.0);
+        *last = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
     pub(crate) fn label<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
         let label = self.resolve_label(kind, value);

@@ -39,6 +39,47 @@ pub(super) fn reply(status: u16, text: String, location: Option<String>) -> Resp
     response
 }
 
+pub(super) fn reply_structured(
+    plugin_reply: crate::proxy::policy::PluginReply,
+) -> Response<Payload> {
+    let body = if [204, 304].contains(&plugin_reply.status) {
+        Vec::new()
+    } else {
+        plugin_reply.body
+    };
+    let length = body.len();
+    let mut response = Response::new(Payload::Full(Full::new(Bytes::from(body))));
+    *response.status_mut() = http::StatusCode::from_u16(plugin_reply.status).unwrap();
+    let mut has_content_type = false;
+    for (name, val, append) in plugin_reply.headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            http::header::HeaderName::from_bytes(name.as_bytes()),
+            http::HeaderValue::from_str(&val),
+        ) {
+            if append {
+                response.headers_mut().append(hn, hv);
+            } else {
+                response.headers_mut().insert(hn, hv);
+            }
+        }
+    }
+    if !has_content_type {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+    }
+    if ![204, 304].contains(&plugin_reply.status) {
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, length.into());
+    }
+    response
+}
+
 pub(crate) fn prepare(
     proxy: &Proxy,
     ctx: &mut Context,
@@ -47,6 +88,7 @@ pub(crate) fn prepare(
     ctx.status = response.status().as_u16();
     if let Some(route) = &ctx.route
         && ctx.execution.is_none()
+        && !route.script.as_ref().is_some_and(|s| s.has_response_hook)
         && ctx.affinity_cookie.is_none()
         && route.settings.gateway.is_none()
         && route.settings.compression.gzip == 0

@@ -27,6 +27,7 @@ pub struct Context {
     uri: Option<String>,
     edits: script::Edits,
     execution: Option<script::Execution>,
+    phase_ctx: Option<Box<[u8]>>,
     started: Instant,
     status: u16,
     request_permit: Option<crate::runtime::RequestPermit>,
@@ -158,6 +159,7 @@ impl Proxy {
             uri: None,
             edits: script::Edits::default(),
             execution: None,
+            phase_ctx: None,
             started: Instant::now(),
             status: 0,
             request_permit: None,
@@ -290,16 +292,6 @@ pub(crate) fn request_host_parts<'a>(
     request_host_from_field(field, multiple, uri, version)
 }
 
-fn header_map(headers: &http::HeaderMap) -> BTreeMap<String, String> {
-    headers
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|v| (k.as_str().to_string(), v.to_string()))
-        })
-        .collect()
-}
 pub(crate) fn encode_path(path: &str) -> String {
     const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b' ')

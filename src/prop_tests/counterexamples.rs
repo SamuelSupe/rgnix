@@ -53,6 +53,7 @@ fn simple_route(id: &str, matcher: PathMatch, action: Action) -> Arc<Route> {
         action,
         settings: Default::default(),
         script: None,
+        plugin_config: None,
         allowed_backends: Default::default(),
     })
 }
@@ -1297,6 +1298,7 @@ fn ce13_cross_namespace_route_policy_cannot_poison_or_preempt_timestamped_policy
         identity_policy: Default::default(),
         cache_zone: None,
         upload_temp_dir: None,
+        artifact_policy: Default::default(),
     };
     let mut updates = vec![];
     let policies = Policies::build(&resources, &options, &mut updates);

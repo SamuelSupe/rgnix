@@ -30,11 +30,50 @@ pub(super) struct History {
 struct GoodScript {
     reference: String,
     configmap_uid: String,
+    format: crate::script::PluginFormat,
+    artifact_url: String,
+    artifact_sha256: String,
     spec: RouteSpec,
     script: Arc<CompiledScript>,
     source_bytes: usize,
     annotations: BTreeMap<String, String>,
     accepted: super::checkpoint::Accepted,
+}
+impl GoodScript {
+    fn source_still_valid(
+        &self,
+        resources: &Resources,
+        ns: &str,
+        object: &DynamicObject,
+        policy_script: Option<&super::route_policy::ScriptSpec>,
+    ) -> bool {
+        if let Some(ps) = policy_script {
+            if let Some(artifact) = &ps.artifact {
+                return !self.artifact_url.is_empty()
+                    && self.artifact_url == artifact.url
+                    && crate::script::artifact::parse_sha256_hex(&artifact.sha256)
+                        .is_ok_and(|(_, hex)| hex == self.artifact_sha256);
+            }
+            if let (Some(cm), Some(key)) = (&ps.config_map_ref, &ps.key) {
+                let reference = format!("{cm}/{key}");
+                return self.reference == reference
+                    && find(resources, "ConfigMap", ns, cm).is_some_and(|map| {
+                        map.uid().as_deref() == Some(&self.configmap_uid)
+                            && (map.data["data"][key].is_string()
+                                || map.data["binaryData"][key].is_string())
+                    });
+            }
+            return false;
+        }
+        object.annotations().get("rgnix.io/script") == Some(&self.reference)
+            && self.reference.split_once('/').is_some_and(|(name, key)| {
+                find(resources, "ConfigMap", ns, name).is_some_and(|map| {
+                    map.uid().as_deref() == Some(&self.configmap_uid)
+                        && (map.data["data"][key].is_string()
+                            || map.data["binaryData"][key].is_string())
+                })
+            })
+    }
 }
 impl History {
     pub(super) fn checkpoints(&self) -> BTreeMap<String, super::checkpoint::Accepted> {
@@ -73,6 +112,95 @@ fn conditions(
     ]
 }
 
+fn read_configmap_plugin(
+    map: &DynamicObject,
+    key: &str,
+) -> Result<(Vec<u8>, crate::script::PluginFormat)> {
+    let text = map.data["data"].get(key).and_then(|v| v.as_str());
+    let bin = map.data["binaryData"].get(key).and_then(|v| v.as_str());
+    match (text, bin) {
+        (Some(_), Some(_)) => anyhow::bail!("plugin key present in both data and binaryData"),
+        (None, Some(encoded)) => {
+            let bytes = crate::script::decode_base64(encoded)?;
+            ensure!(
+                crate::script::has_wasm_magic(&bytes),
+                "ConfigMap binaryData plugin missing \\0asm magic"
+            );
+            Ok((bytes, crate::script::PluginFormat::Wasm))
+        }
+        (Some(source), None) => {
+            ensure!(
+                !key.ends_with(".wasm"),
+                ".wasm plugin must be stored in ConfigMap.binaryData"
+            );
+            Ok((source.as_bytes().to_vec(), crate::script::PluginFormat::Rgl))
+        }
+        (None, None) => anyhow::bail!("plugin key missing"),
+    }
+}
+
+fn secret_data_field(secret: &DynamicObject, key: &str) -> Option<Vec<u8>> {
+    let b64 = secret.data["data"].get(key)?.as_str()?;
+    crate::script::decode_base64(b64).ok()
+}
+
+fn extract_pull_auth(
+    resources: &Resources,
+    ns: &str,
+    secret_name: &str,
+) -> Result<crate::script::artifact::PullAuth> {
+    let secret = find(resources, "Secret", ns, secret_name)
+        .with_context(|| format!("artifact pullSecretRef {secret_name} missing"))?;
+    if let Some(token) = secret_data_field(secret, "token") {
+        let token = String::from_utf8(token).context("pull secret token must be UTF-8")?;
+        return Ok(crate::script::artifact::PullAuth::Bearer(token));
+    }
+    if let (Some(u), Some(p)) = (
+        secret_data_field(secret, "username"),
+        secret_data_field(secret, "password"),
+    ) {
+        return Ok(crate::script::artifact::PullAuth::Basic {
+            username: String::from_utf8(u).context("pull secret username must be UTF-8")?,
+            password: String::from_utf8(p).context("pull secret password must be UTF-8")?,
+        });
+    }
+    anyhow::bail!("pullSecretRef {secret_name} must contain token or username/password")
+}
+
+fn extract_public_key_pem(resources: &Resources, ns: &str, name: &str) -> Result<Vec<u8>> {
+    if let Some(secret) = find(resources, "Secret", ns, name) {
+        for key in ["public.pem", "key.pem", "tls.crt"] {
+            if let Some(bytes) = secret_data_field(secret, key) {
+                return Ok(bytes);
+            }
+        }
+        if let Some(obj) = secret.data["data"].as_object()
+            && let Some((_, v)) = obj.iter().next()
+            && let Some(b64) = v.as_str()
+        {
+            return crate::script::decode_base64(b64);
+        }
+        anyhow::bail!("signature publicKeyRef Secret {name} contains no key");
+    }
+    let cm = find(resources, "ConfigMap", ns, name)
+        .with_context(|| format!("signature publicKeyRef {name} missing"))?;
+    for key in ["public.pem", "key.pem", "tls.crt"] {
+        if let Some(text) = cm.data["data"].get(key).and_then(|v| v.as_str()) {
+            return Ok(text.as_bytes().to_vec());
+        }
+        if let Some(b64) = cm.data["binaryData"].get(key).and_then(|v| v.as_str()) {
+            return crate::script::decode_base64(b64);
+        }
+    }
+    if let Some(obj) = cm.data["data"].as_object()
+        && let Some((_, v)) = obj.iter().next()
+        && let Some(s) = v.as_str()
+    {
+        return Ok(s.as_bytes().to_vec());
+    }
+    anyhow::bail!("signature publicKeyRef ConfigMap {name} contains no key")
+}
+
 fn script(
     resources: &Resources,
     object: &DynamicObject,
@@ -80,15 +208,181 @@ fn script(
     shared: &Shared,
     history: &mut History,
     quota: Option<&crate::tenancy::Quota>,
-    owner: (&Options, &str, Option<String>),
+    owner: (&Options, &str, Option<&super::route_policy::ScriptSpec>),
 ) -> Result<(RouteSpec, Option<Arc<CompiledScript>>, bool)> {
     let uid = object.uid().unwrap_or_default();
+    let ns = object.namespace().unwrap_or_default();
     let ann_ref = object.annotations().get("rgnix.io/script").cloned();
     ensure!(
         ann_ref.is_none() || owner.2.is_none(),
         "RoutePolicy script cannot be combined with rgnix.io/script annotation"
     );
-    let Some(reference) = ann_ref.or(owner.2) else {
+    let gateway_uid = find(resources, "Gateway", &owner.0.namespace, &owner.0.name)
+        .and_then(|g| g.uid())
+        .unwrap_or_default();
+    if let Some(policy_script) = owner.2
+        && let Some(artifact) = &policy_script.artifact
+    {
+        ensure!(
+            quota.is_none_or(|q| q.allow_scripts),
+            "namespace scripts are disabled"
+        );
+        let (sha_bytes, sha_hex) = crate::script::artifact::parse_sha256_hex(&artifact.sha256)?;
+        let max_bytes = quota.map_or(crate::script::artifact::MAX_ARTIFACT_BYTES, |q| {
+            q.max_wasm_bytes
+        });
+        let pull_auth = artifact
+            .pull_secret_ref
+            .as_deref()
+            .map(|name| extract_pull_auth(resources, &ns, name))
+            .transpose()?;
+        let public_key_pem = artifact
+            .signature
+            .as_ref()
+            .map(|sig| extract_public_key_pem(resources, &ns, &sig.public_key_ref))
+            .transpose()?;
+        let inline_signature_b64 = artifact
+            .signature
+            .as_ref()
+            .and_then(|sig| sig.value.clone());
+        let req = crate::script::artifact::ArtifactRequest {
+            namespace: ns.clone(),
+            url: artifact.url.clone(),
+            sha256: sha_bytes,
+            sha256_hex: sha_hex.clone(),
+            max_bytes,
+            pull_auth,
+            public_key_pem,
+            inline_signature_b64,
+        };
+        let reference = format!("artifact:{sha_hex}");
+        if history.strict.as_ref() != Some(&uid)
+            && !history.scripts.contains_key(&uid)
+            && let Some(accepted) = super::checkpoint::restore(resources, owner.0, object, owner.1)
+            && accepted.artifact_url == artifact.url
+            && accepted.artifact_sha256 == sha_hex
+            && let Ok(cached_bytes) = shared.artifacts.fetch_or_get(
+                req.clone(),
+                &owner.0.artifact_policy,
+                Some(&shared.compiler),
+            )
+        {
+            match shared.compiler.for_tenant(
+                &ns,
+                &cached_bytes,
+                crate::script::PluginFormat::Wasm,
+                quota.map_or(60, |q| q.max_compilations_per_minute),
+                history.strict.is_some(),
+            ) {
+                Ok(script) => {
+                    history.scripts.insert(
+                        uid.clone(),
+                        GoodScript {
+                            reference: accepted.reference.clone(),
+                            configmap_uid: String::new(),
+                            format: crate::script::PluginFormat::Wasm,
+                            artifact_url: accepted.artifact_url.clone(),
+                            artifact_sha256: accepted.artifact_sha256.clone(),
+                            spec: accepted.spec.clone(),
+                            script,
+                            source_bytes: cached_bytes.len(),
+                            annotations: accepted.annotations.clone(),
+                            accepted,
+                        },
+                    );
+                }
+                Err(error) if error.is::<crate::script::PendingCompilation>() => {
+                    history.pending_restores.insert(uid.clone());
+                }
+                Err(_) => {}
+            }
+        }
+        let fetched = shared
+            .artifacts
+            .fetch_or_get(req, &owner.0.artifact_policy, Some(&shared.compiler))
+            .and_then(|bytes| {
+                let compiled = shared.compiler.for_tenant(
+                    &ns,
+                    &bytes,
+                    crate::script::PluginFormat::Wasm,
+                    quota.map_or(60, |q| q.max_compilations_per_minute),
+                    history.strict.is_some(),
+                )?;
+                Ok((bytes.len(), compiled))
+            });
+        return match fetched {
+            Ok((source_bytes, script)) => {
+                history.pending_restores.remove(&uid);
+                let accepted = super::checkpoint::Accepted {
+                    schema: 2,
+                    gateway_uid,
+                    namespace: ns,
+                    name: object.name_any(),
+                    kind: owner.1.into(),
+                    uid: uid.clone(),
+                    reference: reference.clone(),
+                    configmap_uid: String::new(),
+                    source: String::new(),
+                    format: crate::script::PluginFormat::Wasm,
+                    source_b64: String::new(),
+                    artifact_url: artifact.url.clone(),
+                    artifact_sha256: sha_hex.clone(),
+                    config_json: policy_script
+                        .config
+                        .as_ref()
+                        .and_then(|c| serde_json::to_string(c).ok()),
+                    spec: spec.clone(),
+                    annotations: super::checkpoint::annotations(object),
+                };
+                ensure!(
+                    serde_json::to_vec(&accepted)?.len() <= 900 * 1024,
+                    "Gateway checkpoint exceeds 900 KiB"
+                );
+                history.scripts.insert(
+                    uid,
+                    GoodScript {
+                        reference,
+                        configmap_uid: String::new(),
+                        format: crate::script::PluginFormat::Wasm,
+                        artifact_url: artifact.url.clone(),
+                        artifact_sha256: sha_hex,
+                        spec: spec.clone(),
+                        script: script.clone(),
+                        source_bytes,
+                        annotations: object.annotations().clone(),
+                        accepted,
+                    },
+                );
+                Ok((spec, Some(script), false))
+            }
+            Err(error) => {
+                ensure!(
+                    history.strict.as_ref() != Some(&uid),
+                    "plugin artifact resolution failed: {error:#}"
+                );
+                let previous = history
+                    .scripts
+                    .get(&uid)
+                    .filter(|s| s.artifact_url == artifact.url && s.artifact_sha256 == sha_hex)
+                    .with_context(|| format!("plugin artifact resolution failed: {error:#}"))?;
+                ensure!(
+                    quota.is_none_or(|q| previous.source_bytes <= q.max_wasm_bytes),
+                    "retained script exceeds the current namespace quota"
+                );
+                spec = previous.spec.clone();
+                Ok((spec, Some(previous.script.clone()), true))
+            }
+        };
+    }
+
+    let policy_ref = owner.2.and_then(|s| {
+        Some(format!(
+            "{}/{}",
+            s.config_map_ref.as_deref()?,
+            s.key.as_deref()?
+        ))
+    });
+    let Some(reference) = ann_ref.or(policy_ref) else {
         history.scripts.remove(&uid);
         return Ok((spec, None, false));
     };
@@ -99,18 +393,15 @@ fn script(
     let (name, key) = reference
         .split_once('/')
         .context("script must be configmap/key")?;
-    let map = find(
-        resources,
-        "ConfigMap",
-        &object.namespace().unwrap_or_default(),
-        name,
-    )
-    .context("plugin ConfigMap missing")?;
-    let source = map.data["data"][key]
-        .as_str()
-        .context("plugin key missing")?;
+    let map = find(resources, "ConfigMap", &ns, name).context("plugin ConfigMap missing")?;
+    let (source_bytes, format) = read_configmap_plugin(map, key)?;
+    let max_bytes = if format.is_wasm() {
+        quota.map_or(1024 * 1024, |q| q.max_wasm_bytes)
+    } else {
+        quota.map_or(256 * 1024, |q| q.max_script_bytes)
+    };
     ensure!(
-        source.len() <= quota.map_or(256 * 1024, |q| q.max_script_bytes),
+        source_bytes.len() <= max_bytes,
         "script exceeds namespace size limit"
     );
     let map_uid = map.uid().unwrap_or_default();
@@ -119,11 +410,13 @@ fn script(
         && let Some(accepted) = super::checkpoint::restore(resources, owner.0, object, owner.1)
         && accepted.reference == reference
         && accepted.configmap_uid == map_uid
-        && accepted.source.len() <= quota.map_or(256 * 1024, |q| q.max_script_bytes)
+        && let Ok(accepted_bytes) = accepted.decode_bytes()
+        && accepted_bytes.len() <= max_bytes
     {
         match shared.compiler.for_tenant(
-            &object.namespace().unwrap_or_default(),
-            accepted.source.as_bytes(),
+            &ns,
+            &accepted_bytes,
+            accepted.format,
             quota.map_or(60, |q| q.max_compilations_per_minute),
             history.strict.is_some(),
         ) {
@@ -133,9 +426,12 @@ fn script(
                     GoodScript {
                         reference: accepted.reference.clone(),
                         configmap_uid: accepted.configmap_uid.clone(),
+                        format: accepted.format,
+                        artifact_url: String::new(),
+                        artifact_sha256: String::new(),
                         spec: accepted.spec.clone(),
                         script,
-                        source_bytes: accepted.source.len(),
+                        source_bytes: accepted_bytes.len(),
                         annotations: accepted.annotations.clone(),
                         accepted,
                     },
@@ -148,25 +444,37 @@ fn script(
         }
     }
     match shared.compiler.for_tenant(
-        &object.namespace().unwrap_or_default(),
-        source.as_bytes(),
+        &ns,
+        &source_bytes,
+        format,
         quota.map_or(60, |q| q.max_compilations_per_minute),
         history.strict.is_some(),
     ) {
         Ok(script) => {
             history.pending_restores.remove(&uid);
+            let (source_text, source_b64) = if format.is_wasm() {
+                (String::new(), crate::script::encode_base64(&source_bytes))
+            } else {
+                (String::from_utf8(source_bytes.clone())?, String::new())
+            };
             let accepted = super::checkpoint::Accepted {
-                schema: 1,
-                gateway_uid: find(resources, "Gateway", &owner.0.namespace, &owner.0.name)
-                    .and_then(|g| g.uid())
-                    .unwrap_or_default(),
-                namespace: object.namespace().unwrap_or_default(),
+                schema: 2,
+                gateway_uid,
+                namespace: ns,
                 name: object.name_any(),
                 kind: owner.1.into(),
                 uid: uid.clone(),
                 reference: reference.clone(),
                 configmap_uid: map_uid.clone(),
-                source: source.into(),
+                source: source_text,
+                format,
+                source_b64,
+                artifact_url: String::new(),
+                artifact_sha256: String::new(),
+                config_json: owner
+                    .2
+                    .and_then(|s| s.config.as_ref())
+                    .and_then(|c| serde_json::to_string(c).ok()),
                 spec: spec.clone(),
                 annotations: super::checkpoint::annotations(object),
             };
@@ -179,9 +487,12 @@ fn script(
                 GoodScript {
                     reference: reference.clone(),
                     configmap_uid: map_uid,
+                    format,
+                    artifact_url: String::new(),
+                    artifact_sha256: String::new(),
                     spec: spec.clone(),
                     script: script.clone(),
-                    source_bytes: source.len(),
+                    source_bytes: source_bytes.len(),
                     annotations: object.annotations().clone(),
                     accepted,
                 },
@@ -198,8 +509,13 @@ fn script(
                 .get(&uid)
                 .filter(|s| s.reference == reference && s.configmap_uid == map_uid)
                 .with_context(|| format!("plugin compilation failed: {error:#}"))?;
+            let prev_limit = if previous.format.is_wasm() {
+                quota.map_or(1024 * 1024, |q| q.max_wasm_bytes)
+            } else {
+                quota.map_or(256 * 1024, |q| q.max_script_bytes)
+            };
             ensure!(
-                quota.is_none_or(|q| previous.source_bytes <= q.max_script_bytes),
+                previous.source_bytes <= prev_limit,
                 "retained script exceeds the current namespace quota"
             );
             spec = previous.spec.clone();
@@ -464,7 +780,45 @@ pub(super) fn build(
                 spec.hostnames.iter().all(|h| routes::valid_hostname(h)),
                 "invalid route hostname"
             );
-            let policy_script = route_policies.script_ref(&ns, kind, &object.name_any());
+            let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
+            let plugin_config = if let Some(ps) = policy_script {
+                let inline_val = ps.config.clone().unwrap_or_else(|| json!({}));
+                let ref_val = if let Some(cfg_ref) = &ps.config_ref {
+                    let cm = find(resources, "ConfigMap", &ns, &cfg_ref.config_map_ref)
+                        .with_context(|| {
+                            format!(
+                                "script configRef ConfigMap {} missing",
+                                cfg_ref.config_map_ref
+                            )
+                        })?;
+                    let raw = cm.data["data"][&cfg_ref.key].as_str().with_context(|| {
+                        format!(
+                            "script configRef key {} missing in {}",
+                            cfg_ref.key, cfg_ref.config_map_ref
+                        )
+                    })?;
+                    Some(
+                        serde_json::from_str::<serde_json::Value>(raw)
+                            .context("script configRef value must be valid JSON")?,
+                    )
+                } else {
+                    None
+                };
+                if ps.config.is_some()
+                    || ref_val.is_some()
+                    || !ps.metrics.is_empty()
+                    || ps.fuel.is_some()
+                {
+                    let cfg =
+                        crate::script::PluginConfig::from_value(&inline_val, ref_val.as_ref())?
+                            .with_policy(&ps.metrics, ps.fuel)?;
+                    Some(Arc::new(cfg))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let (spec, script, retained) = script(
                 resources,
                 object,
@@ -596,7 +950,7 @@ pub(super) fn build(
             if let Some(quota) = quota {
                 quota.constrain(&mut settings);
             }
-            let settings = (settings, backend_opts, backend_tls);
+            let settings = (settings, backend_opts, backend_tls, plugin_config);
             if let Some(traffic) = &traffic {
                 ensure!(
                     traffic.mirror.is_none() || spec.rules.iter().all(|r| r.mirror().is_none()),
@@ -629,17 +983,9 @@ pub(super) fn build(
             Ok((spec, script, settings, traffic))
         })();
         if prepared.is_err() {
+            let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
             let previous_script = previous_script.filter(|previous| {
-                object.annotations().get("rgnix.io/script") == Some(&previous.reference)
-                    && previous
-                        .reference
-                        .split_once('/')
-                        .is_some_and(|(name, key)| {
-                            find(resources, "ConfigMap", &ns, name).is_some_and(|map| {
-                                map.uid().as_deref() == Some(&previous.configmap_uid)
-                                    && map.data["data"][key].is_string()
-                            })
-                        })
+                previous.source_still_valid(resources, &ns, object, policy_script)
             });
             if let Some(previous) = previous_script {
                 history.scripts.insert(uid.clone(), previous);
@@ -656,6 +1002,7 @@ pub(super) fn build(
                         Settings::default(),
                         crate::backend::Options::default(),
                         false,
+                        None,
                     ),
                     None,
                 )
@@ -672,7 +1019,13 @@ pub(super) fn build(
             let mut ref_reason = "ResolvedRefs";
             let mut reason = "NoMatchingParent";
             let mut message = "No matching listener".to_owned();
-            if let Some((spec, script, (settings, backend_options, backend_tls), traffic)) = plan {
+            if let Some((
+                spec,
+                script,
+                (settings, backend_options, backend_tls, plugin_config),
+                traffic,
+            )) = plan
+            {
                 for (listener_index, route_index, valid) in &active {
                     let listener = &listeners[*listener_index];
                     if parent
@@ -951,6 +1304,7 @@ pub(super) fn build(
                                 } else {
                                     script.clone()
                                 },
+                                plugin_config: plugin_config.clone(),
                                 allowed_backends: bindings.clone(),
                             });
                             for host in &hosts {
@@ -1069,5 +1423,304 @@ fn apply_gateway_retry(
         && let Ok(dur) = super::timeouts::duration(backoff)
     {
         policy.backoff = dur;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn gw_resources(
+        binary_wasm: &[u8],
+        endpoints_ready: bool,
+        checkpoint: Option<DynamicObject>,
+    ) -> Resources {
+        let mut res = Resources::new();
+        res.insert(
+            "GatewayClass".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "GatewayClass",
+                    "metadata": {"name": "rgnix", "uid": "gc-1"},
+                    "spec": {"controllerName": CONTROLLER}
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            "Gateway".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+                    "spec": {
+                        "gatewayClassName": "rgnix",
+                        "listeners": [{
+                            "name": "http",
+                            "protocol": "HTTP",
+                            "port": 80,
+                            "allowedRoutes": {"namespaces": {"from": "All"}}
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            "HTTPRoute".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {
+                        "name": "app",
+                        "namespace": "app",
+                        "uid": "rt-1",
+                        "annotations": {"rgnix.io/script": "router-cm/router.wasm"}
+                    },
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "rules": [{
+                            "backendRefs": [{"name": "api", "port": 8080}]
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            "Service".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": "api", "namespace": "app", "uid": "svc-1"},
+                    "spec": {"ports": [{"port": 8080, "targetPort": 8080}]}
+                }))
+                .unwrap(),
+            )],
+        );
+        let endpoints = if endpoints_ready {
+            json!([{"addresses": ["10.0.0.10"], "conditions": {"ready": true}}])
+        } else {
+            json!([])
+        };
+        res.insert(
+            "EndpointSlice".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "discovery.k8s.io/v1",
+                    "kind": "EndpointSlice",
+                    "metadata": {
+                        "name": "api-1",
+                        "namespace": "app",
+                        "labels": {"kubernetes.io/service-name": "api"}
+                    },
+                    "addressType": "IPv4",
+                    "ports": [{"port": 8080}],
+                    "endpoints": endpoints
+                }))
+                .unwrap(),
+            )],
+        );
+        let mut cm_vec = vec![Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "router-cm", "namespace": "app", "uid": "cm-1"},
+                "binaryData": {"router.wasm": crate::script::encode_base64(binary_wasm)}
+            }))
+            .unwrap(),
+        )];
+        if let Some(cp) = checkpoint {
+            cm_vec.push(Arc::new(cp));
+        }
+        res.insert("ConfigMap".into(), cm_vec);
+        res
+    }
+
+    fn test_opts(artifact_policy: crate::script::artifact::ArtifactPolicy) -> Options {
+        Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec![],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "pod-0".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy,
+        }
+    }
+
+    #[test]
+    fn wasm_configmap_hot_update_retains_valid_plugin_on_bad_update_and_applies_endpoint_withdrawal()
+     {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18080".parse().unwrap(),
+            tls: false,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+        }]));
+        let opts = test_opts(Default::default());
+        let good_wasm =
+            crate::script::compile("function on_request() return route.pass() end").unwrap();
+
+        let mut history = History {
+            strict: Some("rt-1".into()),
+            ..Default::default()
+        };
+        let res1 = gw_resources(&good_wasm, true, None);
+        let (built1, hist1) = build(&res1, &opts, &shared, history);
+        let route1 = &built1.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+        assert!(route1.script.is_some());
+        assert!(
+            built1
+                .snapshot
+                .backends
+                .contains_key("gateway:rt-1:app/api:8080")
+        );
+        let cp = hist1.checkpoints().get("rt-1").unwrap().clone();
+        assert_eq!(cp.schema, 2);
+        assert_eq!(cp.format, crate::script::PluginFormat::Wasm);
+        assert!(cp.source.is_empty());
+        assert!(!cp.source_b64.is_empty());
+
+        // Corrupt the .wasm binary AND remove endpoints simultaneously:
+        // previous valid .wasm must be retained, while backend endpoints must be emptied immediately.
+        history = hist1;
+        history.strict = None;
+        let bad_wasm = b"\0asm\x01\x00\x00\x00corrupt";
+        let res2 = gw_resources(bad_wasm, false, None);
+        let (built2, hist2) = build(&res2, &opts, &shared, history);
+        let route2 = &built2.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+        assert_eq!(
+            route2.script.as_ref().unwrap().digest,
+            route1.script.as_ref().unwrap().digest
+        );
+        let backend2 = built2.snapshot.backends.get("gateway:rt-1:app/api:8080");
+        assert!(backend2.is_none_or(|b| b.endpoints.is_empty()));
+
+        // Controller restart recovery via schema: 2 checkpoint.
+        let cp_cm: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": super::super::checkpoint::name(&opts, "rt-1"),
+                "namespace": opts.publish_namespace,
+                "labels": { "rgnix.io/gateway-checkpoint": super::super::checkpoint::scope(&opts) }
+            },
+            "data": { "accepted.json": serde_json::to_string(hist2.checkpoints().get("rt-1").unwrap()).unwrap() }
+        }))
+        .unwrap();
+        let res_restart = gw_resources(bad_wasm, true, Some(cp_cm));
+        let restart_hist = History {
+            strict: Some("rt-1".into()),
+            ..Default::default()
+        };
+        // Non-strict controller restore recovers the valid checkpointed .wasm while bad live binaryData stays rejected.
+        let mut controller_hist = restart_hist;
+        controller_hist.strict = None;
+        let (built3, _hist3) = build(&res_restart, &opts, &shared, controller_hist);
+        let route3 = &built3.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+        assert!(route3.script.is_some());
+    }
+
+    #[test]
+    fn route_policy_artifact_disk_cache_and_checkpoint_v2_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = crate::script::compile("function on_request() return route.pass() end").unwrap();
+        let hex = format!("{:x}", Sha256::digest(&wasm));
+        let plugin_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join(format!("{hex}.wasm")), &wasm).unwrap();
+
+        let opts = test_opts(crate::script::artifact::ArtifactPolicy {
+            allowed_registries: vec!["https://artifacts.internal/plugins/".into()],
+            allowed_hosts: vec![],
+            cache_dir: Some(dir.path().to_path_buf()),
+        });
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18081".parse().unwrap(),
+            tls: false,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+        }]));
+        let mut res = gw_resources(&[], true, None);
+        // Remove annotation from HTTPRoute; attach RoutePolicy artifact instead.
+        res.get_mut("HTTPRoute").unwrap()[0] = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "app", "namespace": "app", "uid": "rt-1"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                    "rules": [{"backendRefs": [{"name": "api", "port": 8080}]}]
+                }
+            }))
+            .unwrap(),
+        );
+        res.insert(
+            super::super::route_policy::POLICY_KIND.into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "rgnix.io/v1alpha1",
+                    "kind": "RoutePolicy",
+                    "metadata": {"name": "rp-1", "namespace": "app"},
+                    "spec": {
+                        "targetRefs": [{"kind": "HTTPRoute", "name": "app"}],
+                        "script": {
+                            "artifact": {
+                                "url": "https://artifacts.internal/plugins/router.wasm",
+                                "sha256": hex
+                            },
+                            "config": {"canaryPercent": 10}
+                        }
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        let hist = History {
+            strict: Some("rt-1".into()),
+            ..Default::default()
+        };
+        let (built, next_hist) = build(&res, &opts, &shared, hist);
+        let route = &built.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+        assert!(route.script.is_some());
+        let cp = next_hist.checkpoints().get("rt-1").unwrap().clone();
+        assert_eq!(cp.schema, 2);
+        assert_eq!(
+            cp.artifact_url,
+            "https://artifacts.internal/plugins/router.wasm"
+        );
+        assert_eq!(cp.artifact_sha256, hex);
+        assert!(cp.source.is_empty() && cp.source_b64.is_empty());
+        assert_eq!(cp.config_json.as_deref(), Some("{\"canaryPercent\":10}"));
+
+        // Unauthorized registry URL must fail closed even when artifact bytes exist on disk.
+        let denied_opts = test_opts(crate::script::artifact::ArtifactPolicy::default());
+        let (built_denied, _) = build(
+            &res,
+            &denied_opts,
+            &shared,
+            History {
+                strict: Some("rt-1".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            built_denied.snapshot.gateway.as_ref().unwrap().listeners[0]
+                .entries
+                .is_empty()
+        );
     }
 }

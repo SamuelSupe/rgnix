@@ -1,11 +1,16 @@
-mod headers;
-pub use headers::RequestHeaders;
+pub mod artifact;
 mod budget;
 mod codegen;
+pub mod config;
+pub use config::PluginConfig;
+mod headers;
+pub use headers::RequestHeaders;
 pub(crate) mod json;
 mod queue;
+pub(crate) mod rcu;
 pub(crate) mod syntax;
 pub mod tools;
+mod v2;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,8 +27,63 @@ use wasmtime::{
 
 pub use codegen::compile;
 const HOST_LIMIT: usize = 1024 * 1024;
-const FUEL: u64 = 100_000;
+pub const FUEL: u64 = 100_000;
+pub const FUEL_V2: u64 = 200_000;
 const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+const FAST_RESET_MEMORY_LIMIT: usize = 256 * 1024;
+const REUSE_SHARDS: usize = 16;
+const REUSE_PER_SHARD: usize = 2;
+pub const MAX_HOST_BYTES_V2: usize = HOST_LIMIT;
+pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
+
+pub(crate) const FORBIDDEN_TRANSPORT_HEADERS: &[&str] = &[
+    "connection",
+    "transfer-encoding",
+    "content-length",
+    "upgrade",
+    "trailer",
+    "te",
+    "keep-alive",
+    "proxy-connection",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginAbi {
+    #[default]
+    V1,
+    V2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginFormat {
+    #[default]
+    Rgl,
+    Wasm,
+}
+
+impl PluginFormat {
+    pub fn is_wasm(self) -> bool {
+        matches!(self, Self::Wasm)
+    }
+}
+
+pub fn has_wasm_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(WASM_MAGIC)
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    openssl::base64::encode_block(bytes)
+}
+
+pub fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
+    let trimmed: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    ensure!(!trimmed.is_empty(), "empty base64 payload");
+    Ok(openssl::base64::decode_block(&trimmed)?)
+}
 
 #[derive(Debug)]
 pub(crate) struct PendingCompilation(pub &'static str);
@@ -42,18 +102,28 @@ pub struct Compiler {
     build_lock: Mutex<()>,
     queue: OnceLock<Arc<queue::Queue>>,
     warm: Mutex<VecDeque<(Instant, Arc<CompiledScript>)>>,
+    reusable: Arc<Mutex<Vec<Weak<CompiledScript>>>>,
 }
 enum Cached {
     Ready(Weak<CompiledScript>),
     Rejected(String),
 }
+struct ReuseTemplate {
+    initial_pages: u64,
+    initial_memory: Arc<[u8]>,
+    mutable_globals: Vec<(String, wasmtime::Val)>,
+}
 pub struct CompiledScript {
     pub digest: String,
+    pub abi: PluginAbi,
     pub has_response_hook: bool,
     engine: Engine,
     instance_pre: InstancePre<Host>,
     constants: Arc<str>,
     requires_memory: bool,
+    reuse_template: Option<ReuseTemplate>,
+    reuse_shards: Vec<Mutex<Vec<Execution>>>,
+    reusable_registry: Arc<Mutex<Vec<Weak<CompiledScript>>>>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct RequestData {
@@ -63,40 +133,117 @@ pub struct RequestData {
     pub query: String,
     pub host: String,
     pub remote_addr: String,
+    pub scheme: String,
+    pub now_ms: u64,
     pub headers: RequestHeaders,
     pub body: Option<crate::body::BodyView>,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum HeaderOp {
+    Set(String, String),
+    Append(String, String),
+    Remove(String),
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Edits {
     pub path: Option<String>,
     pub query: Option<String>,
-    pub headers: BTreeMap<String, Option<String>>,
+    pub headers: Vec<HeaderOp>,
 }
-#[derive(Clone, Debug, Default)]
+impl Edits {
+    pub fn set_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.headers.push(HeaderOp::Set(name.into(), value.into()));
+    }
+    pub fn append_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.headers
+            .push(HeaderOp::Append(name.into(), value.into()));
+    }
+    pub fn remove_header(&mut self, name: impl Into<String>) {
+        self.headers.push(HeaderOp::Remove(name.into()));
+    }
+    pub fn get_last(&self, name: &str) -> Option<Option<&str>> {
+        let mut seen = None;
+        for op in &self.headers {
+            match op {
+                HeaderOp::Set(k, v) | HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => {
+                    seen = Some(Some(v.as_str()));
+                }
+                HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => {
+                    seen = Some(None);
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplySpec {
+    pub status: u16,
+    pub headers: Vec<(String, String, bool)>,
+    pub body: Vec<u8>,
+    pub reason: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Decision {
     #[default]
     Pass,
     Proxy(String),
-    Reply(u16, String),
+    Reply {
+        status: u16,
+        headers: Vec<(String, String, bool)>,
+        body: Vec<u8>,
+        reason: Option<String>,
+    },
+}
+impl Decision {
+    pub fn reply(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self::Reply {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+            reason: None,
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct RequestOutcome {
     pub edits: Edits,
     pub decision: Decision,
+    pub phase_ctx: Option<Box<[u8]>>,
+    pub logs: Vec<(u8, String)>,
+    pub dropped_logs: u64,
+    pub trace_attrs: Vec<(String, String)>,
+    pub metrics: Vec<(String, u64)>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct ResponseOutcome {
+    pub edits: Vec<HeaderOp>,
+    pub logs: Vec<(u8, String)>,
+    pub dropped_logs: u64,
+    pub trace_attrs: Vec<(String, String)>,
+    pub metrics: Vec<(String, u64)>,
 }
 pub struct Execution {
+    abi: PluginAbi,
     store: Store<Host>,
     instance: Instance,
 }
-struct Host {
+pub struct Host {
     constants: Arc<str>,
+    plugin_config: Option<Arc<PluginConfig>>,
     request: Arc<RequestData>,
     outcome: RequestOutcome,
     decision_set: bool,
+    reply_in_progress: Option<ReplySpec>,
     response: bool,
     status: u16,
     response_headers: BTreeMap<String, String>,
-    response_edits: BTreeMap<String, Option<String>>,
+    response_header_map: Option<http::HeaderMap>,
+    response_edits: Vec<HeaderOp>,
+    phase_ctx: Option<Box<[u8]>>,
+    logs: Vec<(u8, String)>,
+    dropped_logs: u64,
     strings: Vec<String>,
     allocated: usize,
     limits: StoreLimits,
@@ -129,8 +276,9 @@ impl Compiler {
                 .total_memories(capacity)
                 .max_memories_per_module(1)
                 .max_memory_size(MEMORY_LIMIT)
-                .total_tables(0)
-                .max_tables_per_module(0)
+                .total_tables(capacity)
+                .max_tables_per_module(1)
+                .table_elements(budget::V2_MAX_TABLE_ELEMENTS as usize)
                 .max_unused_warm_slots(0)
                 .linear_memory_keep_resident(64 * 1024);
             config
@@ -146,6 +294,7 @@ impl Compiler {
             build_lock: Mutex::new(()),
             queue: OnceLock::new(),
             warm: Mutex::new(VecDeque::new()),
+            reusable: Arc::new(Mutex::new(Vec::new())),
         })
     }
     pub fn load(&self, path: &Path) -> Result<Arc<CompiledScript>> {
@@ -227,12 +376,26 @@ impl Compiler {
         self: &Arc<Self>,
         namespace: &str,
         bytes: &[u8],
+        format: PluginFormat,
         per_minute: u32,
         wait: bool,
     ) -> Result<Arc<CompiledScript>> {
-        ensure!(bytes.len() <= 1024 * 1024, "tenant script exceeds 1 MiB");
+        let wasm = format.is_wasm();
+        let max_bytes = if wasm { 2 * 1024 * 1024 } else { 1024 * 1024 };
+        ensure!(bytes.len() <= max_bytes, "tenant script exceeds limit");
+        if wasm {
+            ensure!(
+                has_wasm_magic(bytes),
+                "invalid Wasm plugin: missing \\0asm magic header"
+            );
+        } else {
+            ensure!(
+                !has_wasm_magic(bytes),
+                "RGL plugin unexpectedly starts with Wasm magic header"
+            );
+        }
         let mut digest = Sha256::new();
-        digest.update([0]);
+        digest.update([u8::from(wasm)]);
         digest.update(bytes);
         let key = digest.finalize().into();
         if let Some(result) = self.cached(&key)? {
@@ -241,7 +404,7 @@ impl Compiler {
         let queue = self
             .queue
             .get_or_init(|| queue::Queue::start(Arc::downgrade(self)));
-        queue.submit(key, namespace, bytes, per_minute)?;
+        queue.submit(key, namespace, bytes, wasm, per_minute)?;
         if wait {
             return queue.wait(self, &key);
         }
@@ -251,61 +414,241 @@ impl Compiler {
     }
     fn build(&self, bytes: &[u8], wasm: bool) -> Result<Arc<CompiledScript>> {
         let binary = if wasm {
+            ensure!(
+                has_wasm_magic(bytes),
+                "invalid Wasm binary: missing \\0asm magic header"
+            );
             bytes.to_vec()
         } else {
+            ensure!(
+                !has_wasm_magic(bytes),
+                "RGL source cannot start with \\0asm magic header"
+            );
             compile(std::str::from_utf8(bytes)?)?
         };
-        budget::validate(&binary)?;
-        let module = Module::from_binary(&self.engine, &binary)?;
-        for import in module.imports() {
-            ensure!(
-                import.module() == "rgnix_v1"
-                    && codegen::BUILTINS.iter().any(|b| b.name == import.name()),
-                "unapproved Wasm import {}::{}",
-                import.module(),
-                import.name()
-            );
-        }
         let mut constants = None;
+        let mut declared_abi: Option<PluginAbi> = None;
+        let mut saw_v1_import = false;
+        let mut saw_v2_import = false;
         for payload in wasmparser::Parser::new(0).parse_all(&binary) {
-            if let wasmparser::Payload::CustomSection(section) = payload?
-                && section.name() == "rgnix.constants"
-            {
-                ensure!(constants.is_none(), "duplicate constant pool");
-                ensure!(
-                    section.data().len() <= MEMORY_LIMIT,
-                    "constant pool exceeds 8 MiB"
-                );
-                constants = Some(Arc::<str>::from(
-                    std::str::from_utf8(section.data()).context("constant pool is not UTF-8")?,
-                ));
+            match payload? {
+                wasmparser::Payload::ImportSection(imports) => {
+                    for import in imports {
+                        let import = import?;
+                        match import.module {
+                            "rgnix_v1" => saw_v1_import = true,
+                            v2::MODULE => saw_v2_import = true,
+                            other => {
+                                anyhow::bail!("unapproved Wasm import {}::{}", other, import.name)
+                            }
+                        }
+                    }
+                }
+                wasmparser::Payload::CustomSection(section) => {
+                    if section.name() == "rgnix.constants" {
+                        ensure!(constants.is_none(), "duplicate constant pool");
+                        ensure!(
+                            section.data().len() <= MEMORY_LIMIT,
+                            "constant pool exceeds 8 MiB"
+                        );
+                        constants = Some(Arc::<str>::from(
+                            std::str::from_utf8(section.data())
+                                .context("constant pool is not UTF-8")?,
+                        ));
+                    } else if section.name() == "rgnix.abi" {
+                        ensure!(declared_abi.is_none(), "duplicate rgnix.abi custom section");
+                        declared_abi = Some(match section.data() {
+                            b"1" | [1] => PluginAbi::V1,
+                            b"2" | [2] => PluginAbi::V2,
+                            _ => anyhow::bail!("unsupported rgnix.abi custom section value"),
+                        });
+                    }
+                }
+                _ => {}
             }
         }
-        let requires_memory = module
-            .imports()
-            .any(|import| matches!(import.name(), "literal" | "str.read"));
-        let linker = make_linker(&self.engine)?;
+        ensure!(
+            !(saw_v1_import && saw_v2_import),
+            "cannot mix rgnix_v1 and rgnix_v2 imports in one module"
+        );
+        let abi = match (declared_abi, saw_v1_import, saw_v2_import) {
+            (Some(PluginAbi::V1), _, true) => {
+                anyhow::bail!("module declares rgnix.abi=1 but imports rgnix_v2")
+            }
+            (Some(PluginAbi::V2), true, _) => {
+                anyhow::bail!("module declares rgnix.abi=2 but imports rgnix_v1")
+            }
+            (Some(a), _, _) => a,
+            (None, _, true) => PluginAbi::V2,
+            (None, _, false) => PluginAbi::V1,
+        };
+        let raw_digest = format!("{:x}", Sha256::digest(&binary));
+        let inspection = budget::validate(&binary, abi)?;
+        let (compiled_binary, mut global_export_names) = if abi == PluginAbi::V2
+            && !inspection.has_table_mutation
+            && inspection.initial_memory_pages <= (FAST_RESET_MEMORY_LIMIT / 65536) as u64
+        {
+            if inspection.unexported_mutable_globals.is_empty() {
+                (
+                    std::borrow::Cow::Borrowed(binary.as_slice()),
+                    inspection.exported_mutable_globals.clone(),
+                )
+            } else if let Ok((patched, extra_names)) =
+                export_mutable_globals(&binary, &inspection.unexported_mutable_globals)
+            {
+                let mut names = inspection.exported_mutable_globals.clone();
+                names.extend(extra_names);
+                (std::borrow::Cow::Owned(patched), names)
+            } else {
+                (std::borrow::Cow::Borrowed(binary.as_slice()), Vec::new())
+            }
+        } else {
+            (std::borrow::Cow::Borrowed(binary.as_slice()), Vec::new())
+        };
+        let can_try_reuse = abi == PluginAbi::V2
+            && !inspection.has_table_mutation
+            && inspection.initial_memory_pages <= (FAST_RESET_MEMORY_LIMIT / 65536) as u64
+            && (inspection.unexported_mutable_globals.is_empty()
+                || !global_export_names.is_empty());
+        let module = Module::from_binary(&self.engine, &compiled_binary)?;
+        for import in module.imports() {
+            match abi {
+                PluginAbi::V1 => {
+                    ensure!(
+                        import.module() == "rgnix_v1"
+                            && codegen::BUILTINS.iter().any(|b| b.name == import.name()),
+                        "unapproved Wasm import {}::{}",
+                        import.module(),
+                        import.name()
+                    );
+                }
+                PluginAbi::V2 => {
+                    ensure!(
+                        import.module() == v2::MODULE
+                            && v2::APPROVED_IMPORTS.contains(&import.name()),
+                        "unapproved Wasm import {}::{}",
+                        import.module(),
+                        import.name()
+                    );
+                }
+            }
+        }
+        let requires_memory = match abi {
+            PluginAbi::V1 => module
+                .imports()
+                .any(|import| matches!(import.name(), "literal" | "str.read")),
+            PluginAbi::V2 => module.imports().len() > 0,
+        };
+        let linker = match abi {
+            PluginAbi::V1 => make_linker(&self.engine)?,
+            PluginAbi::V2 => v2::make_linker(&self.engine)?,
+        };
+        let instance_pre = linker.instantiate_pre(&module)?;
+        let reuse_template = if can_try_reuse {
+            let dummy_host = Host::new_empty(constants.clone().unwrap_or_default(), abi);
+            let mut probe_store = Store::new(&self.engine, dummy_host);
+            probe_store.limiter(|h| &mut h.limits);
+            probe_store.set_fuel(FUEL_V2)?;
+            let probe_inst = instance_pre.instantiate(&mut probe_store)?;
+            let mem_ok = if let Some(mem) = probe_inst.get_memory(&mut probe_store, "memory") {
+                let sz = mem.data_size(&probe_store);
+                (sz <= FAST_RESET_MEMORY_LIMIT).then(|| {
+                    (
+                        mem.size(&probe_store),
+                        Arc::<[u8]>::from(mem.data(&probe_store)),
+                    )
+                })
+            } else {
+                Some((0, Arc::from([])))
+            };
+            if let Some((initial_pages, initial_memory)) = mem_ok {
+                let mut snap_globals = Vec::with_capacity(global_export_names.len());
+                let mut globals_ok = true;
+                for gname in global_export_names.drain(..) {
+                    if let Some(g) = probe_inst.get_global(&mut probe_store, &gname) {
+                        let val = g.get(&mut probe_store);
+                        if matches!(
+                            val,
+                            wasmtime::Val::I32(_)
+                                | wasmtime::Val::I64(_)
+                                | wasmtime::Val::F32(_)
+                                | wasmtime::Val::F64(_)
+                        ) {
+                            snap_globals.push((gname, val));
+                        } else {
+                            globals_ok = false;
+                            break;
+                        }
+                    } else {
+                        globals_ok = false;
+                        break;
+                    }
+                }
+                if globals_ok {
+                    Some(ReuseTemplate {
+                        initial_pages,
+                        initial_memory,
+                        mutable_globals: snap_globals,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let reuse_shards = (0..REUSE_SHARDS).map(|_| Mutex::new(Vec::new())).collect();
         let script = Arc::new(CompiledScript {
-            digest: format!("{:x}", Sha256::digest(&binary)),
+            digest: raw_digest,
+            abi,
             has_response_hook: module.get_export("on_response").is_some(),
             engine: self.engine.clone(),
-            instance_pre: linker.instantiate_pre(&module)?,
+            instance_pre,
             constants: constants.unwrap_or_default(),
             requires_memory,
+            reuse_template,
+            reuse_shards,
+            reusable_registry: self.reusable.clone(),
         });
-        let mut execution = script.instantiate(Arc::default())?;
-        execution
-            .instance
-            .get_typed_func::<(), i64>(&mut execution.store, "on_request")
-            .context("plugin must export on_request() -> i64")?;
-        if execution
-            .instance
-            .get_export(&mut execution.store, "on_response")
-            .is_some()
-        {
-            execution
-                .instance
-                .get_typed_func::<(), i64>(&mut execution.store, "on_response")?;
+        if script.reuse_template.is_some() {
+            let mut reg = self.reusable.lock().unwrap_or_else(|e| e.into_inner());
+            reg.retain(|w| w.strong_count() > 0);
+            reg.push(Arc::downgrade(&script));
+        }
+        let mut execution = script.instantiate(Arc::default(), None, None)?;
+        match abi {
+            PluginAbi::V1 => {
+                execution
+                    .instance
+                    .get_typed_func::<(), i64>(&mut execution.store, "on_request")
+                    .context("rgnix_v1 plugin must export on_request() -> i64")?;
+                if execution
+                    .instance
+                    .get_export(&mut execution.store, "on_response")
+                    .is_some()
+                {
+                    execution
+                        .instance
+                        .get_typed_func::<(), i64>(&mut execution.store, "on_response")?;
+                }
+            }
+            PluginAbi::V2 => {
+                execution
+                    .instance
+                    .get_typed_func::<(), i32>(&mut execution.store, "on_request")
+                    .context("rgnix_v2 plugin must export on_request() -> i32")?;
+                if execution
+                    .instance
+                    .get_export(&mut execution.store, "on_response")
+                    .is_some()
+                {
+                    execution
+                        .instance
+                        .get_typed_func::<(), i32>(&mut execution.store, "on_response")?;
+                }
+            }
         }
         Ok(script)
     }
@@ -365,7 +708,19 @@ fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
 }
 
 impl CompiledScript {
-    fn instantiate(&self, request: Arc<RequestData>) -> Result<Execution> {
+    fn fuel_for(&self, config: Option<&Arc<PluginConfig>>) -> u64 {
+        config.and_then(|c| c.fuel).unwrap_or(match self.abi {
+            PluginAbi::V1 => FUEL,
+            PluginAbi::V2 => FUEL_V2,
+        })
+    }
+
+    fn instantiate(
+        &self,
+        request: Arc<RequestData>,
+        plugin_config: Option<Arc<PluginConfig>>,
+        phase_ctx: Option<Box<[u8]>>,
+    ) -> Result<Execution> {
         let initial = request.method.len()
             + request.path.len()
             + request.query.len()
@@ -382,54 +737,112 @@ impl CompiledScript {
             initial <= HOST_LIMIT,
             "request metadata exceeds plugin host limit"
         );
+        let fuel = self.fuel_for(plugin_config.as_ref());
         let host = Host {
             constants: self.constants.clone(),
+            plugin_config,
             request,
             outcome: RequestOutcome::default(),
             decision_set: false,
+            reply_in_progress: None,
             response: false,
             status: 0,
             response_headers: BTreeMap::new(),
-            response_edits: BTreeMap::new(),
+            response_header_map: None,
+            response_edits: Vec::new(),
+            phase_ctx,
+            logs: Vec::new(),
+            dropped_logs: 0,
             strings: vec![],
             allocated: initial,
             limits: StoreLimitsBuilder::new()
                 .memory_size(MEMORY_LIMIT)
                 .memories(1)
-                .tables(0)
+                .tables(if self.abi == PluginAbi::V2 { 1 } else { 0 })
                 .instances(1)
                 .trap_on_grow_failure(true)
                 .build(),
         };
         let mut store = Store::new(&self.engine, host);
         store.limiter(|host| &mut host.limits);
-        store.set_fuel(FUEL)?;
-        let instance = self.instance_pre.instantiate(&mut store)?;
+        store.set_fuel(fuel)?;
+        let instance = match self.instance_pre.instantiate(&mut store) {
+            Ok(instance) => instance,
+            Err(first_err) => {
+                if self.evict_idle_reusable() > 0 {
+                    self.instance_pre.instantiate(&mut store)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
         ensure!(
             !self.requires_memory || instance.get_memory(&mut store, "memory").is_some(),
-            "literal import requires an exported memory"
+            "plugin import requires an exported memory"
         );
         // Instantiation may execute a start function. No start-time edits survive into a request.
         store.data_mut().outcome = RequestOutcome::default();
         store.data_mut().decision_set = false;
-        Ok(Execution { store, instance })
+        store.data_mut().reply_in_progress = None;
+        store.data_mut().logs.clear();
+        store.data_mut().dropped_logs = 0;
+        Ok(Execution {
+            abi: self.abi,
+            store,
+            instance,
+        })
     }
+
     pub fn request(
         &self,
         request: impl Into<Arc<RequestData>>,
     ) -> Result<(Execution, RequestOutcome)> {
-        let mut execution = self.instantiate(request.into())?;
-        execution.store.set_fuel(FUEL)?;
-        let func = execution
-            .instance
-            .get_typed_func::<(), i64>(&mut execution.store, "on_request")?;
-        let action = func.call(&mut execution.store, ())?;
+        self.request_with_config(request.into(), None)
+    }
+
+    pub fn request_with_config(
+        &self,
+        request: Arc<RequestData>,
+        config: Option<Arc<PluginConfig>>,
+    ) -> Result<(Execution, RequestOutcome)> {
+        let fuel = self.fuel_for(config.as_ref());
+        let mut execution = self.instantiate(request, config, None)?;
+        execution.store.set_fuel(fuel)?;
+        let action = match self.abi {
+            PluginAbi::V1 => {
+                let func = execution
+                    .instance
+                    .get_typed_func::<(), i64>(&mut execution.store, "on_request")?;
+                func.call(&mut execution.store, ())?
+            }
+            PluginAbi::V2 => {
+                let func = execution
+                    .instance
+                    .get_typed_func::<(), i32>(&mut execution.store, "on_request")?;
+                i64::from(func.call(&mut execution.store, ())?)
+            }
+        };
         ensure!((0..=2).contains(&action), "invalid route action");
-        let outcome = execution.store.data().outcome.clone();
+        let host = execution.store.data_mut();
+        if action == 2
+            && self.abi == PluginAbi::V2
+            && let Some(reply) = host.reply_in_progress.take()
+        {
+            host.outcome.decision = Decision::Reply {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+                reason: reply.reason,
+            };
+        }
+        let mut outcome = host.outcome.clone();
+        outcome.phase_ctx = host.phase_ctx.clone();
+        outcome.logs = std::mem::take(&mut host.logs);
+        outcome.dropped_logs = std::mem::take(&mut host.dropped_logs);
         let expected = match outcome.decision {
             Decision::Pass => 0,
             Decision::Proxy(_) => 1,
-            Decision::Reply(..) => 2,
+            Decision::Reply { .. } => 2,
         };
         ensure!(
             action == expected,
@@ -437,6 +850,274 @@ impl CompiledScript {
         );
         Ok((execution, outcome))
     }
+
+    fn evict_idle_reusable(&self) -> usize {
+        let mut drained = 0usize;
+        let scripts: Vec<Arc<CompiledScript>> = {
+            let mut reg = self
+                .reusable_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.retain(|w| w.strong_count() > 0);
+            reg.iter().filter_map(Weak::upgrade).collect()
+        };
+        for script in scripts {
+            for shard in &script.reuse_shards {
+                let mut vec = shard.lock().unwrap_or_else(|e| e.into_inner());
+                drained += vec.len();
+                vec.clear();
+            }
+        }
+        drained
+    }
+
+    fn request_host_bytes(request: &RequestData) -> Result<usize> {
+        let initial = request.method.len()
+            + request.path.len()
+            + request.query.len()
+            + request.host.len()
+            + request.remote_addr.len()
+            + request.body.as_ref().map_or(0, |body| body.bytes.len())
+            + request
+                .claims
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 64)
+                .sum::<usize>()
+            + request.headers.host_bytes();
+        ensure!(
+            initial <= HOST_LIMIT,
+            "request metadata exceeds plugin host limit"
+        );
+        Ok(initial)
+    }
+
+    fn borrow_fast(
+        &self,
+        request: Arc<RequestData>,
+        config: Option<Arc<PluginConfig>>,
+        phase_ctx: Option<Box<[u8]>>,
+    ) -> Result<Execution> {
+        if self.reuse_template.is_some() {
+            let shard = crate::telemetry::sharded::worker_slot() % REUSE_SHARDS;
+            let popped = self.reuse_shards[shard]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            if let Some(mut exec) = popped {
+                let initial = Self::request_host_bytes(&request)?;
+                let fuel = self.fuel_for(config.as_ref());
+                let host = exec.store.data_mut();
+                host.plugin_config = config;
+                host.request = request;
+                host.outcome = RequestOutcome::default();
+                host.decision_set = false;
+                host.reply_in_progress = None;
+                host.response = false;
+                host.status = 0;
+                host.response_headers.clear();
+                host.response_header_map = None;
+                host.response_edits.clear();
+                host.phase_ctx = phase_ctx;
+                host.logs.clear();
+                host.dropped_logs = 0;
+                host.strings.clear();
+                host.allocated = initial;
+                exec.store.set_fuel(fuel)?;
+                return Ok(exec);
+            }
+        }
+        self.instantiate(request, config, phase_ctx)
+    }
+
+    fn return_fast(&self, mut exec: Execution) {
+        let Some(tmpl) = &self.reuse_template else {
+            return;
+        };
+        if let Some(mem) = exec.instance.get_memory(&mut exec.store, "memory") {
+            let size = mem.size(&exec.store);
+            let data_len = mem.data_size(&exec.store);
+            if size != tmpl.initial_pages
+                || data_len > FAST_RESET_MEMORY_LIMIT
+                || data_len != tmpl.initial_memory.len()
+            {
+                return;
+            }
+            mem.data_mut(&mut exec.store)
+                .copy_from_slice(&tmpl.initial_memory);
+        }
+        for (name, val) in &tmpl.mutable_globals {
+            let Some(g) = exec.instance.get_global(&mut exec.store, name) else {
+                return;
+            };
+            if g.set(&mut exec.store, *val).is_err() {
+                return;
+            }
+        }
+        let host = exec.store.data_mut();
+        host.plugin_config = None;
+        host.request = Arc::default();
+        host.outcome = RequestOutcome::default();
+        host.decision_set = false;
+        host.reply_in_progress = None;
+        host.response = false;
+        host.status = 0;
+        host.response_headers.clear();
+        host.response_header_map = None;
+        host.response_edits.clear();
+        host.phase_ctx = None;
+        host.logs.clear();
+        host.dropped_logs = 0;
+        host.strings.clear();
+        host.allocated = 0;
+
+        let shard = crate::telemetry::sharded::worker_slot() % REUSE_SHARDS;
+        let mut bucket = self.reuse_shards[shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if bucket.len() < REUSE_PER_SHARD {
+            bucket.push(exec);
+        }
+    }
+
+    pub fn eval_request_fast(
+        &self,
+        request: Arc<RequestData>,
+        config: Option<Arc<PluginConfig>>,
+    ) -> Result<RequestOutcome> {
+        let fuel = self.fuel_for(config.as_ref());
+        let mut execution = self.borrow_fast(request, config, None)?;
+        execution.store.set_fuel(fuel)?;
+        let action = match self.abi {
+            PluginAbi::V1 => {
+                let func = execution
+                    .instance
+                    .get_typed_func::<(), i64>(&mut execution.store, "on_request")?;
+                func.call(&mut execution.store, ())?
+            }
+            PluginAbi::V2 => {
+                let func = execution
+                    .instance
+                    .get_typed_func::<(), i32>(&mut execution.store, "on_request")?;
+                i64::from(func.call(&mut execution.store, ())?)
+            }
+        };
+        ensure!((0..=2).contains(&action), "invalid route action");
+        let host = execution.store.data_mut();
+        if action == 2
+            && self.abi == PluginAbi::V2
+            && let Some(reply) = host.reply_in_progress.take()
+        {
+            host.outcome.decision = Decision::Reply {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+                reason: reply.reason,
+            };
+        }
+        let mut outcome = host.outcome.clone();
+        outcome.phase_ctx = host.phase_ctx.clone();
+        outcome.logs = std::mem::take(&mut host.logs);
+        outcome.dropped_logs = std::mem::take(&mut host.dropped_logs);
+        let expected = match outcome.decision {
+            Decision::Pass => 0,
+            Decision::Proxy(_) => 1,
+            Decision::Reply { .. } => 2,
+        };
+        ensure!(
+            action == expected,
+            "returned route action does not match staged decision"
+        );
+        self.return_fast(execution);
+        Ok(outcome)
+    }
+
+    pub fn response_stateless(
+        &self,
+        status: u16,
+        headers: &http::HeaderMap,
+        phase_ctx: Option<&[u8]>,
+        config: Option<Arc<PluginConfig>>,
+    ) -> Result<ResponseOutcome> {
+        if !self.has_response_hook {
+            return Ok(ResponseOutcome::default());
+        }
+        let mut execution =
+            self.borrow_fast(Arc::default(), config, phase_ctx.map(Box::<[u8]>::from))?;
+        let outcome = execution.response_headers(status, headers)?;
+        self.return_fast(execution);
+        Ok(outcome)
+    }
+}
+
+fn export_mutable_globals(binary: &[u8], unexported: &[u32]) -> Result<(Vec<u8>, Vec<String>)> {
+    let mut existing_exports = Vec::new();
+    let mut existing_names = std::collections::HashSet::new();
+    let mut sections: Vec<(u8, std::ops::Range<usize>)> = Vec::new();
+
+    for payload in wasmparser::Parser::new(0).parse_all(binary) {
+        match payload? {
+            wasmparser::Payload::Version { .. } | wasmparser::Payload::End(_) => {}
+            wasmparser::Payload::CustomSection(s) => sections.push((0, s.range())),
+            wasmparser::Payload::TypeSection(s) => sections.push((1, s.range())),
+            wasmparser::Payload::ImportSection(s) => sections.push((2, s.range())),
+            wasmparser::Payload::FunctionSection(s) => sections.push((3, s.range())),
+            wasmparser::Payload::TableSection(s) => sections.push((4, s.range())),
+            wasmparser::Payload::MemorySection(s) => sections.push((5, s.range())),
+            wasmparser::Payload::GlobalSection(s) => sections.push((6, s.range())),
+            wasmparser::Payload::ExportSection(s) => {
+                sections.push((7, s.range()));
+                for exp in s {
+                    let exp = exp?;
+                    let kind = match exp.kind {
+                        wasmparser::ExternalKind::Func => wasm_encoder::ExportKind::Func,
+                        wasmparser::ExternalKind::Table => wasm_encoder::ExportKind::Table,
+                        wasmparser::ExternalKind::Memory => wasm_encoder::ExportKind::Memory,
+                        wasmparser::ExternalKind::Global => wasm_encoder::ExportKind::Global,
+                        wasmparser::ExternalKind::Tag => wasm_encoder::ExportKind::Tag,
+                    };
+                    existing_names.insert(exp.name.to_owned());
+                    existing_exports.push((exp.name.to_owned(), kind, exp.index));
+                }
+            }
+            wasmparser::Payload::StartSection { range, .. } => sections.push((8, range)),
+            wasmparser::Payload::ElementSection(s) => sections.push((9, s.range())),
+            wasmparser::Payload::CodeSectionStart { range, .. } => sections.push((10, range)),
+            wasmparser::Payload::CodeSectionEntry(_) => {}
+            wasmparser::Payload::DataSection(s) => sections.push((11, s.range())),
+            wasmparser::Payload::DataCountSection { range, .. } => sections.push((12, range)),
+            _ => anyhow::bail!("unsupported Wasm section for global reset rewrite"),
+        }
+    }
+
+    let mut module = wasm_encoder::Module::new();
+    let mut added_names = Vec::with_capacity(unexported.len());
+    let mut emitted_exports = false;
+    for (id, range) in sections {
+        if id == 7 {
+            emitted_exports = true;
+            let mut exports = wasm_encoder::ExportSection::new();
+            for (name, kind, index) in &existing_exports {
+                exports.export(name, *kind, *index);
+            }
+            for &idx in unexported {
+                let mut name = format!("__rgnix_mg_{idx}");
+                while existing_names.contains(&name) {
+                    name.push('_');
+                }
+                existing_names.insert(name.clone());
+                exports.export(&name, wasm_encoder::ExportKind::Global, idx);
+                added_names.push(name);
+            }
+            module.section(&exports);
+        } else {
+            module.section(&wasm_encoder::RawSection {
+                id,
+                data: &binary[range],
+            });
+        }
+    }
+    ensure!(emitted_exports, "missing Wasm export section");
+    Ok((module.finish(), added_names))
 }
 
 impl Execution {
@@ -444,30 +1125,212 @@ impl Execution {
         &mut self,
         status: u16,
         headers: BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, Option<String>>> {
+    ) -> Result<ResponseOutcome> {
+        let mut hmap = http::HeaderMap::new();
+        for (k, v) in &headers {
+            if let (Ok(hn), Ok(hv)) = (
+                http::header::HeaderName::from_bytes(k.as_bytes()),
+                http::HeaderValue::from_str(v),
+            ) {
+                hmap.insert(hn, hv);
+            }
+        }
+        self.response_inner(status, headers, Some(hmap))
+    }
+
+    pub fn response_headers(
+        &mut self,
+        status: u16,
+        headers: &http::HeaderMap,
+    ) -> Result<ResponseOutcome> {
+        let legacy = if self.abi == PluginAbi::V1 {
+            v2::make_legacy_response_map(headers)
+        } else {
+            BTreeMap::new()
+        };
+        self.response_inner(status, legacy, Some(headers.clone()))
+    }
+
+    fn response_inner(
+        &mut self,
+        status: u16,
+        headers: BTreeMap<String, String>,
+        header_map: Option<http::HeaderMap>,
+    ) -> Result<ResponseOutcome> {
         if self
             .instance
             .get_export(&mut self.store, "on_response")
             .is_none()
         {
-            return Ok(BTreeMap::new());
+            return Ok(ResponseOutcome::default());
         }
-        let extra = headers.iter().map(|(k, v)| k.len() + v.len() + 64).sum();
+        let extra = match &header_map {
+            Some(map) => map
+                .iter()
+                .map(|(k, v)| k.as_str().len() + v.len() + 64)
+                .sum(),
+            None => headers.iter().map(|(k, v)| k.len() + v.len() + 64).sum(),
+        };
         self.store.data_mut().charge(extra)?;
+        let fuel = self
+            .store
+            .data()
+            .plugin_config
+            .as_ref()
+            .and_then(|c| c.fuel)
+            .unwrap_or(match self.abi {
+                PluginAbi::V1 => FUEL,
+                PluginAbi::V2 => FUEL_V2,
+            });
         let host = self.store.data_mut();
         host.response = true;
         host.status = status;
         host.response_headers = headers;
+        host.response_header_map = header_map;
         host.response_edits.clear();
-        self.store.set_fuel(FUEL)?;
-        self.instance
-            .get_typed_func::<(), i64>(&mut self.store, "on_response")?
-            .call(&mut self.store, ())?;
-        Ok(std::mem::take(&mut self.store.data_mut().response_edits))
+        host.outcome.trace_attrs.clear();
+        host.outcome.metrics.clear();
+        host.logs.clear();
+        host.dropped_logs = 0;
+        self.store.set_fuel(fuel)?;
+        match self.abi {
+            PluginAbi::V1 => {
+                self.instance
+                    .get_typed_func::<(), i64>(&mut self.store, "on_response")?
+                    .call(&mut self.store, ())?;
+            }
+            PluginAbi::V2 => {
+                self.instance
+                    .get_typed_func::<(), i32>(&mut self.store, "on_response")?
+                    .call(&mut self.store, ())?;
+            }
+        }
+        let host = self.store.data_mut();
+        Ok(ResponseOutcome {
+            edits: std::mem::take(&mut host.response_edits),
+            logs: std::mem::take(&mut host.logs),
+            dropped_logs: std::mem::take(&mut host.dropped_logs),
+            trace_attrs: std::mem::take(&mut host.outcome.trace_attrs),
+            metrics: std::mem::take(&mut host.outcome.metrics),
+        })
     }
 }
 
+pub(crate) fn effective_header_values(
+    base: &RequestHeaders,
+    ops: &[HeaderOp],
+    name: &str,
+) -> Vec<String> {
+    let mut vals: Vec<String> = base.get_all(name).into_iter().map(str::to_owned).collect();
+    for op in ops {
+        match op {
+            HeaderOp::Set(k, v) if k.eq_ignore_ascii_case(name) => {
+                vals.clear();
+                vals.push(v.clone());
+            }
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => {
+                vals.push(v.clone());
+            }
+            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => {
+                vals.clear();
+            }
+            _ => {}
+        }
+    }
+    vals
+}
+
+pub(crate) fn effective_resp_header_values(
+    map: Option<&http::HeaderMap>,
+    legacy: &BTreeMap<String, String>,
+    ops: &[HeaderOp],
+    name: &str,
+) -> Vec<String> {
+    let mut vals: Vec<String> = if let Some(map) = map {
+        map.get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect()
+    } else {
+        legacy.get(name).cloned().into_iter().collect()
+    };
+    for op in ops {
+        match op {
+            HeaderOp::Set(k, v) if k.eq_ignore_ascii_case(name) => {
+                vals.clear();
+                vals.push(v.clone());
+            }
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => {
+                vals.push(v.clone());
+            }
+            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => {
+                vals.clear();
+            }
+            _ => {}
+        }
+    }
+    vals
+}
+
+pub(crate) fn validate_rewrite_uri(value: &str, is_path: bool) -> Result<()> {
+    ensure!(
+        value.len() <= 8192 && !value.contains(['\r', '\n', '#']),
+        "invalid rewritten URI"
+    );
+    if is_path {
+        ensure!(
+            value.starts_with('/') && !value.contains('?'),
+            "set_path requires an absolute path without query"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_header_edit(
+    name: &str,
+    value: Option<String>,
+) -> Result<(String, Option<String>)> {
+    let key = name.to_ascii_lowercase();
+    http::header::HeaderName::from_bytes(key.as_bytes())?;
+    ensure!(
+        !FORBIDDEN_TRANSPORT_HEADERS.contains(&key.as_str()),
+        "plugin cannot modify transport header {key}"
+    );
+    if let Some(val) = &value {
+        ensure!(val.len() <= 8192, "header value exceeds 8 KiB");
+        http::HeaderValue::from_str(val)?;
+    }
+    Ok((key, value))
+}
+
 impl Host {
+    fn new_empty(constants: Arc<str>, abi: PluginAbi) -> Self {
+        Self {
+            constants,
+            plugin_config: None,
+            request: Arc::default(),
+            outcome: RequestOutcome::default(),
+            decision_set: false,
+            reply_in_progress: None,
+            response: false,
+            status: 0,
+            response_headers: BTreeMap::new(),
+            response_header_map: None,
+            response_edits: Vec::new(),
+            phase_ctx: None,
+            logs: Vec::new(),
+            dropped_logs: 0,
+            strings: Vec::new(),
+            allocated: 0,
+            limits: StoreLimitsBuilder::new()
+                .memory_size(MEMORY_LIMIT)
+                .memories(1)
+                .tables(if abi == PluginAbi::V2 { 1 } else { 0 })
+                .instances(1)
+                .trap_on_grow_failure(true)
+                .build(),
+        }
+    }
     fn decide(&mut self, decision: Decision) -> Result<i64> {
         self.request_phase()?;
         // ABI v1 returns action kinds, so it cannot identify a superseded action value.
@@ -478,19 +1341,32 @@ impl Host {
         let action = match &decision {
             Decision::Pass => 0,
             Decision::Proxy(_) => 1,
-            Decision::Reply(..) => 2,
+            Decision::Reply { .. } => 2,
         };
         self.outcome.decision = decision;
         self.decision_set = true;
         Ok(action)
     }
+    fn decide_v2(&mut self, decision: Decision) -> Result<()> {
+        self.request_phase()?;
+        ensure!(
+            !self.decision_set,
+            "only one routing decision is allowed per request hook"
+        );
+        self.outcome.decision = decision;
+        self.decision_set = true;
+        Ok(())
+    }
     fn charge(&mut self, n: usize) -> Result<()> {
+        self.charge_limit(n, HOST_LIMIT)
+    }
+    fn charge_limit(&mut self, n: usize, limit: usize) -> Result<()> {
         self.allocated = self
             .allocated
             .checked_add(n)
             .context("host allocation overflow")?;
         ensure!(
-            self.allocated <= HOST_LIMIT,
+            self.allocated <= limit,
             "plugin host allocation limit exceeded"
         );
         Ok(())
@@ -613,22 +1489,14 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 .as_ref()
                 .unwrap_or(&caller.data().request.query)
                 .len(),
-            _ => {
-                caller
-                    .data()
-                    .request
-                    .headers
-                    .get("cookie")
-                    .map_or(0, str::len)
-                    + caller
-                        .data()
-                        .outcome
-                        .edits
-                        .headers
-                        .get("cookie")
-                        .and_then(|v| v.as_ref())
-                        .map_or(0, String::len)
-            }
+            _ => effective_header_values(
+                &caller.data().request.headers,
+                &caller.data().outcome.edits.headers,
+                "cookie",
+            )
+            .into_iter()
+            .map(|s| s.len())
+            .sum(),
         };
         let cost = (bytes / 32) as u64;
         let fuel = caller.get_fuel()?;
@@ -725,8 +1593,8 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 url::form_urlencoded::parse(query.as_bytes())
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.into_owned())
-            } else if let Some(edited) = host.outcome.edits.headers.get("cookie") {
-                edited.as_deref().and_then(|v| {
+            } else if let Some(edited) = host.outcome.edits.get_last("cookie") {
+                edited.and_then(|v| {
                     v.split(';')
                         .filter_map(|part| part.trim().split_once('='))
                         .find(|(k, _)| *k == key)
@@ -769,34 +1637,27 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
         "req.header" | "resp.header" => {
             let key = host.string(args[0])?.to_ascii_lowercase();
             let value = if name == "req.header" {
-                host.outcome
-                    .edits
-                    .headers
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| host.request.headers.get(&key).map(str::to_owned))
+                match host.outcome.edits.get_last(&key) {
+                    Some(v) => v.map(str::to_owned),
+                    None => host.request.headers.get(&key).map(str::to_owned),
+                }
             } else {
                 host.response_phase()?;
-                host.response_edits
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| host.response_headers.get(&key).cloned())
+                effective_resp_header_values(
+                    host.response_header_map.as_ref(),
+                    &host.response_headers,
+                    &host.response_edits,
+                    &key,
+                )
+                .into_iter()
+                .next_back()
             };
             value.map_or(Ok(0), |v| host.put(v))
         }
         "req.set_path" | "req.set_query" => {
             host.request_phase()?;
             let value = host.string(args[0])?.to_owned();
-            ensure!(
-                value.len() <= 8192 && !value.contains(['\r', '\n', '#']),
-                "invalid rewritten URI"
-            );
-            if name == "req.set_path" {
-                ensure!(
-                    value.starts_with('/') && !value.contains('?'),
-                    "set_path requires an absolute path without query"
-                );
-            }
+            validate_rewrite_uri(&value, name == "req.set_path")?;
             host.charge(value.len())?;
             if name == "req.set_path" {
                 host.outcome.edits.path = Some(value);
@@ -812,35 +1673,22 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             } else {
                 host.request_phase()?;
             }
-            let key = host.string(args[0])?.to_ascii_lowercase();
-            http::header::HeaderName::from_bytes(key.as_bytes())?;
-            ensure!(
-                ![
-                    "connection",
-                    "transfer-encoding",
-                    "content-length",
-                    "upgrade",
-                    "trailer",
-                    "te",
-                    "keep-alive",
-                    "proxy-connection"
-                ]
-                .contains(&key.as_str()),
-                "plugin cannot modify transport header {key}"
-            );
-            let value = if name.ends_with("set_header") {
-                let value = host.string(args[1])?.to_owned();
-                ensure!(value.len() <= 8192, "header value exceeds 8 KiB");
-                http::HeaderValue::from_str(&value)?;
-                Some(value)
+            let raw_key = host.string(args[0])?.to_owned();
+            let raw_val = if name.ends_with("set_header") {
+                Some(host.string(args[1])?.to_owned())
             } else {
                 None
             };
+            let (key, value) = validate_header_edit(&raw_key, raw_val)?;
             host.charge(key.len() + value.as_ref().map_or(0, String::len) + 64)?;
+            let op = match value {
+                Some(v) => HeaderOp::Set(key, v),
+                None => HeaderOp::Remove(key),
+            };
             if response {
-                host.response_edits.insert(key, value);
+                host.response_edits.push(op);
             } else {
-                host.outcome.edits.headers.insert(key, value);
+                host.outcome.edits.headers.push(op);
             }
             Ok(0)
         }
@@ -863,7 +1711,7 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             let body = host.string(args[1])?.to_owned();
             ensure!(body.len() <= 65536, "reply exceeds 64 KiB");
             host.charge(body.len())?;
-            host.decide(Decision::Reply(status, body))
+            host.decide(Decision::reply(status, body))
         }
         "str.eq" => {
             if args[0] == 0 || args[1] == 0 {
@@ -924,17 +1772,32 @@ mod tests {
         let compiler = Arc::new(Compiler::new()?);
         let first = b"function on_request() return route.pass() end";
         let second = b"function on_request() return resp.reply(200, \"other\") end";
-        let script = compiler.for_tenant("one", first, 1, true)?;
-        assert!(compiler.for_tenant("one", second, 1, true).is_err());
+        let script = compiler.for_tenant("one", first, PluginFormat::Rgl, 1, true)?;
+        assert!(
+            compiler
+                .for_tenant("one", second, PluginFormat::Rgl, 1, true)
+                .is_err()
+        );
         assert!(Arc::ptr_eq(
             &script,
-            &compiler.for_tenant("one", first, 1, true)?
+            &compiler.for_tenant("one", first, PluginFormat::Rgl, 1, true)?
         ));
-        let other = compiler.for_tenant("two", second, 1, true)?;
+        let other = compiler.for_tenant("two", second, PluginFormat::Rgl, 1, true)?;
         assert_ne!(script.digest, other.digest);
         assert!(
             compiler
-                .for_tenant("three", b"invalid RGL", 1, true)
+                .for_tenant("three", b"invalid RGL", PluginFormat::Rgl, 1, true)
+                .is_err()
+        );
+        let wasm_bytes = compile("function on_request() return route.pass() end")?;
+        let wasm_script = compiler.for_tenant("four", &wasm_bytes, PluginFormat::Wasm, 2, true)?;
+        assert_eq!(
+            wasm_script.digest,
+            format!("{:x}", Sha256::digest(&wasm_bytes))
+        );
+        assert!(
+            compiler
+                .for_tenant("four", b"not wasm", PluginFormat::Wasm, 2, true)
                 .is_err()
         );
         Ok(())
@@ -972,7 +1835,7 @@ end"#,
         ));
         assert!(matches!(
             script.request(request(b"marker\xff", false))?.1.decision,
-            Decision::Reply(201, _)
+            Decision::Reply { status: 201, .. }
         ));
         assert!(matches!(
             script.request(RequestData::default())?.1.decision,
@@ -1029,10 +1892,11 @@ end"#;
         request.headers.insert("x-canary".into(), "1".into());
         let (mut execution, out) = module.request(request)?;
         assert!(matches!(out.decision,Decision::Proxy(ref name) if name=="canary"));
-        assert_eq!(out.edits.headers["x-count"], Some("three".into()));
+        assert_eq!(out.edits.get_last("x-count"), Some(Some("three")));
+        let resp_out = execution.response(200, BTreeMap::new())?;
         assert_eq!(
-            execution.response(200, BTreeMap::new())?["x-result"],
-            Some("ok".into())
+            resp_out.edits,
+            vec![HeaderOp::Set("x-result".into(), "ok".into())]
         );
         assert!(matches!(
             module.request(RequestData::default())?.1.decision,
@@ -1188,9 +2052,10 @@ end"#;
                 assert_eq!(result.is_ok(), success);
                 if let Ok((_, outcome)) = result {
                     let expected = if offset == 0 { "aé" } else { "é" };
-                    assert!(
-                        matches!(outcome.decision, Decision::Reply(200, body) if body == expected)
-                    );
+                    assert!(matches!(
+                        outcome.decision,
+                        Decision::Reply { status: 200, ref body, .. } if body.as_slice() == expected.as_bytes()
+                    ));
                 }
             }
         }

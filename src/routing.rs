@@ -230,6 +230,7 @@ mod tests {
                 },
                 settings: Default::default(),
                 script: None,
+                plugin_config: None,
                 allowed_backends: Default::default(),
             })
         };
@@ -291,6 +292,7 @@ mod tests {
                 },
                 settings: Default::default(),
                 script: None,
+                plugin_config: None,
                 allowed_backends: Default::default(),
             })
         };

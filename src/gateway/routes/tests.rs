@@ -303,6 +303,7 @@ fn entry(id: &str, hostname: &str, matcher: serde_json::Value) -> Entry {
             action: Action::Unavailable,
             settings: Settings::default(),
             script: None,
+            plugin_config: None,
             allowed_backends: Default::default(),
         }),
     }
@@ -499,6 +500,7 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
             action: crate::model::Action::Unavailable,
             settings: Default::default(),
             script: None,
+            plugin_config: None,
             allowed_backends: Default::default(),
         });
         Entry {

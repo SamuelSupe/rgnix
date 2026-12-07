@@ -49,6 +49,15 @@ struct ControllerArgs {
     /// Optional writable directory for buffered request upload spool files in Ingress/Gateway mode.
     #[arg(long)]
     upload_temp_dir: Option<PathBuf>,
+    /// Allowed OCI/HTTPS registry URL prefixes for tenant RoutePolicy Wasm artifacts.
+    #[arg(long = "allowed-artifact-registry")]
+    allowed_artifact_registries: Vec<String>,
+    /// Allowed hostnames (or *.domain wildcards) for tenant RoutePolicy Wasm artifacts.
+    #[arg(long = "allowed-artifact-host")]
+    allowed_artifact_hosts: Vec<String>,
+    /// Optional local directory for content-addressed .wasm artifact caching (defaults to <cache-dir>).
+    #[arg(long)]
+    plugin_cache_dir: Option<PathBuf>,
     #[command(flatten)]
     forwarding: rgnix::identity::Forwarding,
     #[command(flatten)]
@@ -187,6 +196,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a compiled Wasm plugin and verify its budget, ABI, imports, and exports.
+    CheckWasm {
+        plugin: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Format an RGL source file canonically (or verify formatting with --check).
     Fmt {
         source: PathBuf,
@@ -253,6 +268,11 @@ fn main() -> Result<()> {
                 identity_policy: common.forwarding.policy()?,
                 cache_zone,
                 upload_temp_dir: common.upload_temp_dir,
+                artifact_policy: rgnix::script::artifact::ArtifactPolicy {
+                    allowed_registries: common.allowed_artifact_registries,
+                    allowed_hosts: common.allowed_artifact_hosts,
+                    cache_dir: common.plugin_cache_dir.or(common.cache_dir),
+                },
             };
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),
@@ -389,6 +409,32 @@ fn main() -> Result<()> {
                 print!("{formatted}");
             } else if original != formatted {
                 std::fs::write(&source, formatted)?;
+            }
+            Ok(())
+        }
+        Command::CheckWasm { plugin, json } => {
+            let inspection = script::tools::check_wasm(&plugin)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&inspection)?);
+            } else {
+                println!(
+                    "{}: abi={}, instructions={}/{}, functions={}/{}, types={}/{}, tables={} (max_elems={}/{}), memories={} ({} pages), imports=[{}], exports=[{}]",
+                    plugin.display(),
+                    inspection.abi,
+                    inspection.instructions,
+                    inspection.budget_instructions,
+                    inspection.functions,
+                    inspection.budget_functions,
+                    inspection.types,
+                    inspection.budget_types,
+                    inspection.tables,
+                    inspection.table_elements,
+                    inspection.budget_table_elements,
+                    inspection.memories,
+                    inspection.initial_memory_pages,
+                    inspection.imports.join(", "),
+                    inspection.exports.join(", "),
+                );
             }
             Ok(())
         }

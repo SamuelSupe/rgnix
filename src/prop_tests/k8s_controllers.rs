@@ -386,6 +386,9 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
         reference: "cm/key".into(),
         plugin_uid: "cm-uid-1".into(),
         source: "function on_request() { return pass(); }".into(),
+        format: crate::script::PluginFormat::Rgl,
+        source_b64: String::new(),
+        config_json: None,
         spec: IngressSpec::default(),
         body_policy: Default::default(),
         policy: BTreeMap::new(),
@@ -440,6 +443,7 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
         identity_policy: Default::default(),
         cache_zone: None,
         upload_temp_dir: None,
+        artifact_policy: Default::default(),
     };
     let route_obj: DynamicObject = serde_json::from_value(json!({
         "apiVersion": "gateway.networking.k8s.io/v1",
@@ -469,6 +473,11 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
         reference: "cm/key".into(),
         configmap_uid: "cm-uid-1".into(),
         source: "function on_request() { return pass(); }".into(),
+        format: crate::script::PluginFormat::Rgl,
+        source_b64: String::new(),
+        artifact_url: String::new(),
+        artifact_sha256: String::new(),
+        config_json: None,
         spec: gateway::spec::RouteSpec {
             parent_refs: vec![],
             hostnames: vec![],

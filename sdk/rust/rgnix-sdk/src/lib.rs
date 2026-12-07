@@ -8,9 +8,112 @@
 
 #![no_std]
 
+pub mod v2;
+
+#[cfg(all(feature = "alloc", target_arch = "wasm32"))]
+mod bump_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    use core::ptr::null_mut;
+
+    const PAGE_SIZE: usize = 65536;
+
+    struct BumpState {
+        next: usize,
+        end: usize,
+    }
+
+    pub struct WasmBump(UnsafeCell<BumpState>);
+
+    // Wasmtime instances inside rgnix execute single-threaded per Store with non-shared memory.
+    unsafe impl Sync for WasmBump {}
+
+    impl WasmBump {
+        const fn new() -> Self {
+            Self(UnsafeCell::new(BumpState { next: 0, end: 0 }))
+        }
+    }
+
+    unsafe impl GlobalAlloc for WasmBump {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let state = &mut *self.0.get();
+            let align = layout.align().max(8);
+            let size = layout.size();
+            if size == 0 {
+                return align as *mut u8;
+            }
+            if state.end == 0 {
+                let pages = core::arch::wasm32::memory_size(0);
+                state.next = pages * PAGE_SIZE;
+                state.end = state.next;
+            }
+            let aligned = (state.next + align - 1) & !(align - 1);
+            let new_next = match aligned.checked_add(size) {
+                Some(n) => n,
+                None => return null_mut(),
+            };
+            if new_next > state.end {
+                let extra_bytes = new_next - state.end;
+                let grow_pages = (extra_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+                if core::arch::wasm32::memory_grow(0, grow_pages) == usize::MAX {
+                    return null_mut();
+                }
+                state.end += grow_pages * PAGE_SIZE;
+            }
+            state.next = new_next;
+            aligned as *mut u8
+        }
+
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+    }
+
+    #[global_allocator]
+    static ALLOC: WasmBump = WasmBump::new();
+}
+
 #[cfg(all(feature = "panic-handler", target_arch = "wasm32"))]
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    #[cfg(feature = "v2")]
+    {
+        let mut buf = [0u8; 256];
+        let mut len = 0usize;
+        let prefix = b"panic";
+        buf[..prefix.len()].copy_from_slice(prefix);
+        len += prefix.len();
+        if let Some(loc) = info.location() {
+            let file = loc.file().as_bytes();
+            if len + 1 < buf.len() {
+                buf[len] = b' ';
+                len += 1;
+                let take = file.len().min(buf.len() - len - 16);
+                buf[len..len + take].copy_from_slice(&file[..take]);
+                len += take;
+                buf[len] = b':';
+                len += 1;
+                let mut line = loc.line();
+                let mut digits = [0u8; 10];
+                let mut d = 0usize;
+                loop {
+                    digits[d] = b'0' + (line % 10) as u8;
+                    d += 1;
+                    line /= 10;
+                    if line == 0 {
+                        break;
+                    }
+                }
+                while d > 0 && len < buf.len() {
+                    d -= 1;
+                    buf[len] = digits[d];
+                    len += 1;
+                }
+            }
+        }
+        unsafe {
+            v2::raw::host_log(0, buf.as_ptr() as i32, len as i32);
+        }
+    }
+    let _ = info;
     core::arch::wasm32::unreachable()
 }
 
