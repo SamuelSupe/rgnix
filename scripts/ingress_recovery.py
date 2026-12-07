@@ -333,10 +333,15 @@ def main():
             check("Invalid admission certificate rotation retains the last valid identity", admission_certificate() == accepted)
             connection = http.client.HTTPSConnection("127.0.0.1", admission_port, timeout=5, context=ssl._create_unverified_context())
             review = {"request": {"uid": "native-admission-delete", "kind": {"group": "networking.k8s.io", "kind": "Ingress"}, "operation": "DELETE"}}
-            connection.request("POST", "/admission/ingress", json.dumps(review), {"Content-Type": "application/json"})
+            body = json.dumps(review).encode()
+            split = len(body) // 2
+            connection.request("POST", "/admission/ingress", (body[:split], body[split:]), {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            })
             response = connection.getresponse()
             payload = json.loads(response.read())
-            check("Native admission HTTP preserves AdmissionReview UID and delete acceptance", response.status == 200 and payload["response"]["uid"] == "native-admission-delete" and payload["response"]["allowed"])
+            check("Native admission HTTP accepts AdmissionReview across TLS writes and preserves its UID", response.status == 200 and payload["response"]["uid"] == "native-admission-delete" and payload["response"]["allowed"])
             connection.close()
             wait_for(lambda: any(ns == "system" for ns, _ in objects["configmaps"]))
             check("accepted configuration is persisted outside the tenant namespace", True)

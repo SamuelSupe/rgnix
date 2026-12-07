@@ -190,7 +190,6 @@ mod socket {
             written: *mut usize,
         ) -> libc::c_int;
         fn SSL_get_error(ssl: *mut libc::c_void, ret: libc::c_int) -> libc::c_int;
-        fn SSL_has_pending(ssl: *const libc::c_void) -> libc::c_int;
     }
 
     pub(crate) struct SocketSslStream {
@@ -386,11 +385,6 @@ mod socket {
                     return Poll::Ready(Ok(()));
                 }
             }
-            // Fast path: attempt a direct read through try_io; on a short TLS record read
-            // where OpenSSL has no remaining buffered or decrypted bytes, clear Tokio's
-            // userspace READABLE bit (ABA-safe via readiness tick) to avoid a redundant
-            // follow-up SSL_read_ex -> read() -> EAGAIN syscall on every keepalive request.
-            let mut short_read = 0usize;
             let cap = unfilled.len();
             let mut wait_write = false;
             loop {
@@ -410,17 +404,7 @@ mod socket {
                             &mut nread,
                         )
                     };
-                    if ret > 0 {
-                        if !wait_write
-                            && nread < cap
-                            && nread < 16384
-                            && unsafe { SSL_has_pending(ssl_ptr(&self.ssl)) } == 0
-                        {
-                            short_read = nread;
-                            return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                        }
-                        return Ok(Step::Done(nread));
-                    }
+                    // A short TLS record can leave another record queued on the socket.
                     classify(&self.ssl, ret, nread, interest)
                 }) {
                     Ok(Step::Done(nread)) => {
@@ -440,11 +424,6 @@ mod socket {
                         Poll::Ready(Ok(())) => wait_write = true,
                     },
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        if short_read > 0 {
-                            unsafe { buf.assume_init(short_read) };
-                            buf.advance(short_read);
-                            return Poll::Ready(Ok(()));
-                        }
                         let ready = if wait_write {
                             self.tcp.poll_write_ready(cx)
                         } else {

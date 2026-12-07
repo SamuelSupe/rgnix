@@ -2,7 +2,7 @@
 
 Available on Linux amd64/arm64. **v0.7.0 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition.
 
-`on_xdp()` is an administrator-owned packet hook compiled through RGL → C/Clang → eBPF → Linux verifier/JIT. Packets do not enter Wasm or userspace. A separate node agent owns one interface; HTTP services and tenant plugins retain their existing unprivileged execution model. XDP sees wire IPs/ports, not HTTP headers, TLS contents, POST bodies or tenant identity.
+`on_xdp()` is an administrator-owned packet hook compiled through RGL → C/Clang → eBPF → Linux verifier/JIT. Packets stay in the kernel. A separate node agent owns one interface while HTTP services and tenant plugins run unprivileged. XDP matches packet IPs and ports, including a supported inner packet when tunnel parsing is enabled.
 
 ## Start in observation mode
 
@@ -18,7 +18,7 @@ rgnix xdp status --ready
 
 The example starts with `observe: true`, TCP ports 80/443, and an empty dynamic blocklist. Inspect `would_drop` counters and events before changing observation to false. Use the actual **pre-NAT wire ports and destination addresses**: these may be NodePorts or a load balancer address. Changes to a projected ConfigMap, JSON configuration, source or object are watched by content every second. `--watch-interval 0` disables polling; SIGHUP always retries a load.
 
-Requirements: little-endian Linux, kernel 5.12+ with BPF links/atomics, writable **bpffs** for shared state, and `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`. `doctor` reports actual interface/XDP information, BTF, mount state and process capabilities without attaching. It cannot prove native-driver support. Select `native` or `generic` explicitly; no fallback silently changes mode. `check --kernel` loads/verifies without attachment. Clang is needed only for `.rgl`; precompiled `.o` files work with the normal runtime image built from this source.
+Use little-endian Linux 6.1 or newer with BPF links, atomics and XDP SYN-cookie helpers, writable **bpffs** for shared state, and `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`. The managed ABI 3 object references the SYN-cookie helpers even when the feature is disabled in policy. Run `doctor` for interface and capability diagnostics and `check --kernel` to verify the object without attaching. Validate native-driver support on each target NIC. Select `native` or `generic` explicitly. Clang is required to compile `.rgl`; the runtime image accepts precompiled `.o` files.
 
 An administrator must mount bpffs if the node does not already provide it. The agent does not mount filesystems or need `SYS_ADMIN`. A shared `/run/rgnix-xdp` holds exclusive interface locks. In containers, both bpffs and that lock directory must refer to the host; see the Helm template. This prevents another pod from taking over an actively managed persistent link.
 
@@ -41,7 +41,7 @@ end
 | `pkt.src_in("CIDR")`, `pkt.dst_in("CIDR")` | Literal IPv4/IPv6 network membership. Wrong address family is false. |
 | `pkt.src_in_set("name")`, `pkt.dst_in_set("name")` | Membership in a bounded administrator-configured dynamic address set. |
 | `pkt.ip_version()` | 0, 4 or 6. |
-| `pkt.protocol()`, `pkt.is_tcp()`, `pkt.is_udp()` | IP protocol/resolved IPv6 next header. No inner tunnel decoding. |
+| `pkt.protocol()`, `pkt.is_tcp()`, `pkt.is_udp()` | IP protocol or resolved IPv6 next header of the selected outer or inner packet. |
 | `pkt.src_port()`, `pkt.dst_port()`, `pkt.has_ports()` | Host-order ports for complete unfragmented TCP/UDP headers; otherwise ports are zero. |
 | `pkt.tcp_syn()` | TCP SYN set and ACK clear, with parsed ports. |
 | `pkt.fragmented()` | IPv4 MF/nonzero offset or IPv6 fragment header, including atomic fragments. |
@@ -72,6 +72,7 @@ JSON version 1 rejects unknown fields. [Example](../examples/xdp-policy.json):
 | `revision` | Operator label, up to 128 characters; status also reports content digests. |
 | `observe` | Evaluate the complete policy and budgets, but turn drops into passes. Record `would_drop`. |
 | `scope.destinations`, `scope.ports`, `scope.protocols` | OR within each list, AND across lists. Empty list means unrestricted. Bounds 32 CIDRs, 32 ports, 16 numeric IP protocols (6 TCP, 17 UDP). |
+| `scope.encap`, `scope.vxlan_port` | Select `none` (default), `ipip`, `gre` or `vxlan`. When the selected tunnel header is recognized, the policy matches the inner IP packet. The VXLAN UDP destination port defaults to 4789. |
 | `malformed`, `unsupported` | `pass` or `drop`; default `drop`. |
 | `fragments` | `pass`, `drop`, or `policy` (default). |
 | `ceiling_pps`, `ceiling_burst` | Mandatory positive global ceiling for policies using keyed buckets. |
