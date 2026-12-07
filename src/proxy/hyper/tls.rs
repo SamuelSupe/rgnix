@@ -23,6 +23,8 @@ pub(super) fn acceptor(
     let certificates = Arc::new(certificates);
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    builder.set_read_ahead(true);
+    disable_release_buffers(&mut builder);
     let address = listener.address;
     // Selection happens for each handshake, including after Secret removal.
     // A listener with no current certificate must fail closed.
@@ -106,6 +108,8 @@ pub(crate) async fn accept_ssl(
 pub(super) fn connector(transport: &Transport) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    builder.set_read_ahead(true);
+    disable_release_buffers(&mut builder);
     if let Some(certs) = &transport.ca {
         let mut store = openssl::x509::store::X509StoreBuilder::new()?;
         for certificate in certs.iter() {
@@ -157,6 +161,28 @@ pub(super) async fn connect(
 pub(crate) enum Stream {
     Plain(TcpStream),
     Tls(Box<tokio_openssl::SslStream<TcpStream>>),
+}
+
+#[inline]
+fn disable_release_buffers(builder: &mut openssl::ssl::SslContextBuilder) {
+    unsafe extern "C" {
+        fn SSL_CTX_ctrl(
+            ctx: *mut libc::c_void,
+            cmd: libc::c_int,
+            larg: libc::c_long,
+            parg: *mut libc::c_void,
+        ) -> libc::c_long;
+    }
+    const SSL_CTRL_CLEAR_MODE: libc::c_int = 78;
+    // Keep OpenSSL read/write buffers allocated across keepalive requests.
+    unsafe {
+        SSL_CTX_ctrl(
+            builder.as_ptr().cast(),
+            SSL_CTRL_CLEAR_MODE,
+            openssl::ssl::SslMode::RELEASE_BUFFERS.bits() as libc::c_long,
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 #[inline]
@@ -275,10 +301,7 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => {
-                clear_errors();
-                Pin::new(s.as_mut()).poll_flush(cx)
-            }
+            Self::Tls(s) => Pin::new(s.as_mut()).get_pin_mut().poll_flush(cx),
         }
     }
     fn poll_shutdown(

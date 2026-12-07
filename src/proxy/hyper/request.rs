@@ -41,201 +41,218 @@ pub(crate) async fn serve(
     {
         return Ok(super::plain::serve(listener, request, connection, selected, permit).await);
     }
-    #[cfg(feature = "http3")]
-    let advertise_h3 = connection.tls
-        && (request.method() != http::Method::CONNECT
-            || request.extensions().get::<hyper::ext::Protocol>().is_some());
-    #[cfg(feature = "http3")]
-    let public_port = if advertise_h3 {
-        request
-            .uri()
-            .authority()
-            .and_then(|a| a.port_u16())
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<http::uri::Authority>().ok())
-                    .and_then(|a| a.port_u16())
-            })
-            .unwrap_or(443)
-    } else {
-        443
-    };
-    let proxy = Proxy {
-        shared: listener.shared.clone(),
-        listener: listener.address,
-        tls: connection.tls,
-    };
-    if matches!(
-        request.version(),
-        http::Version::HTTP_2 | http::Version::HTTP_3
-    ) {
-        connection.start_stream();
-    }
-    let mut guard = Box::new(RequestGuard {
-        ctx: proxy.new_ctx(),
-        proxy,
-        finished: false,
-        counts: Arc::new(Counters::default()),
-        version: request.version(),
-        error: None,
-        keepalive: Duration::from_secs(60),
-        io_failure: connection.failure.clone(),
-        connection: Arc::downgrade(&connection),
-        deadline: None,
-        error_deadline: None,
-        h2_deadline: None,
-        upgrade: None,
-    });
-    let ctx = &mut guard.ctx;
-    ctx.snapshot = Some(listener.shared.snapshot.load_full());
-    ctx.trace =
-        crate::otlp::trace::Trace::new(request.headers(), listener.shared.telemetry.trace_ratio)
-            .map(Box::new);
-    ctx.original_uri = request
-        .uri()
-        .path_and_query()
-        .map_or("/", |p| p.as_str())
-        .into();
-    ctx.request.method = request.method().to_string();
-    ctx.request.remote_addr = peer.ip().to_string();
-    ctx.original_peer = ctx.request.remote_addr.clone();
-    let result = forward(listener, request, peer, &mut guard, &connection).await;
-    let mut response = match result {
-        Ok(response) => response,
-        Err(failure) => {
-            let response = failure_response(&failure);
-            guard.error = Some(failure);
-            response
-        }
-    };
-    if guard.ctx.request.method == "CONNECT"
-        && response.status().is_success()
-        && guard.upgrade.is_none()
-    {
-        guard.error = Some(error(502, "upstream did not establish a CONNECT tunnel"));
-        response = reply(
-            502,
-            "upstream did not establish a CONNECT tunnel".into(),
-            None,
-        );
-    }
-    if let Some(route) = &guard.ctx.route {
-        guard.keepalive = route.settings.keepalive;
-    }
-    if let Err(failure) = responses::prepare(&guard.proxy, &mut guard.ctx, &mut response) {
-        guard.error = Some(failure);
-        response = reply(500, String::new(), None);
-        let _ = responses::prepare(&guard.proxy, &mut guard.ctx, &mut response);
-    }
-    #[cfg(feature = "http3")]
-    if advertise_h3
-        && connection.tls
-        && guard.ctx.snapshot.as_ref().is_some_and(|s| {
-            s.hyper
-                .as_ref()
-                .is_some_and(|p| p.quic.contains_key(&listener.address))
-        })
-        && !response.headers().contains_key("alt-svc")
-    {
-        response.headers_mut().insert(
-            "alt-svc",
-            format!("h3=\":{public_port}\"; ma=60").parse().unwrap(),
-        );
-    }
-    guard.ctx.status = response.status().as_u16();
-    if guard.ctx.request.method == "CONNECT"
-        && guard.upgrade.is_some()
-        && response.status().is_success()
-    {
-        response.headers_mut().remove(header::CONTENT_LENGTH);
-        response.headers_mut().remove(header::TRANSFER_ENCODING);
-    }
-    if let Some(status) = response.headers().get("grpc-status") {
-        guard.ctx.grpc_status = Some(grpc_status(status));
-    }
-    if guard.error.is_some()
-        && guard
-            .response_deadline()
-            .is_some_and(|at| at <= Instant::now())
-    {
-        // An expired operation still owes the client its error response. Bound
-        // that delivery by send_timeout instead of reusing the expired clock.
-        let timeout = guard
-            .ctx
-            .route
-            .as_ref()
-            .map_or(Duration::from_secs(60), |r| r.settings.send_timeout);
-        guard.error_deadline = Instant::now().checked_add(timeout);
-    }
-    if guard.ctx.request.method == "HEAD" || [204, 304].contains(&guard.ctx.status) {
-        *response.body_mut() = Payload::Full(Full::new(Bytes::new()));
-    }
-    if matches!(
-        guard.version,
-        http::Version::HTTP_10 | http::Version::HTTP_11
-    ) && response.status() != http::StatusCode::SWITCHING_PROTOCOLS
-        && (guard.error.is_some()
-            || listener.shared.telemetry.draining.get() != 0
-            || guard.keepalive.is_zero())
-    {
-        response
-            .headers_mut()
-            .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
-    }
-    let upgrade = (response.status() == http::StatusCode::SWITCHING_PROTOCOLS
-        || response.status().is_success())
-    .then(|| guard.upgrade.take())
-    .flatten();
-    if guard.version == http::Version::HTTP_2 {
-        if upgrade.is_none()
-            && let Some(at) = guard.response_deadline()
-        {
-            let deadline = hyper::ext::H2Deadline::new(at);
-            response.extensions_mut().insert(deadline.clone());
-            guard.h2_deadline = Some(deadline);
-        }
-        response.extensions_mut().insert(hyper::ext::H2Timeouts {
-            read: guard
-                .ctx
-                .route
-                .as_ref()
-                .map_or(Duration::from_secs(60), |r| r.settings.client_body_timeout),
-            write: guard
-                .ctx
-                .route
-                .as_ref()
-                .map_or(Duration::from_secs(60), |r| r.settings.send_timeout),
-        });
-    }
-    #[allow(unused_mut)]
-    let (mut parts, body) = response.into_parts();
-    #[cfg(target_os = "linux")]
-    if let Payload::SendFile(file) = &body {
-        parts.extensions.insert(file.clone());
-    }
-    if let Some(tunnel) = upgrade {
+    serve_full(listener, request, peer, connection).await
+}
+
+#[cold]
+#[inline(never)]
+fn serve_full<'a>(
+    listener: &'a Listener,
+    request: Request<Payload>,
+    peer: SocketAddr,
+    connection: Arc<Connection>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Response<ResponseBody>, Infallible>> + Send + 'a>,
+> {
+    Box::pin(async move {
         #[cfg(feature = "http3")]
-        if matches!(&tunnel.downstream, super::tunnel::Downstream::H3(_)) {
-            let settings = &guard.ctx.route.as_ref().unwrap().settings;
-            parts.extensions.insert(super::tunnel::H3Accepted {
-                read: settings.client_body_timeout,
-                write: settings.send_timeout,
+        let advertise_h3 = connection.tls
+            && (request.method() != http::Method::CONNECT
+                || request.extensions().get::<hyper::ext::Protocol>().is_some());
+        #[cfg(feature = "http3")]
+        let public_port = if advertise_h3 {
+            request
+                .uri()
+                .authority()
+                .and_then(|a| a.port_u16())
+                .or_else(|| {
+                    request
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<http::uri::Authority>().ok())
+                        .and_then(|a| a.port_u16())
+                })
+                .unwrap_or(443)
+        } else {
+            443
+        };
+        let proxy = Proxy {
+            shared: listener.shared.clone(),
+            listener: listener.address,
+            tls: connection.tls,
+        };
+        if matches!(
+            request.version(),
+            http::Version::HTTP_2 | http::Version::HTTP_3
+        ) {
+            connection.start_stream();
+        }
+        let mut guard = Box::new(RequestGuard {
+            ctx: proxy.new_ctx(),
+            proxy,
+            finished: false,
+            counts: Arc::new(Counters::default()),
+            version: request.version(),
+            error: None,
+            keepalive: Duration::from_secs(60),
+            io_failure: connection.failure.clone(),
+            connection: Arc::downgrade(&connection),
+            deadline: None,
+            error_deadline: None,
+            h2_deadline: None,
+            upgrade: None,
+        });
+        let ctx = &mut guard.ctx;
+        ctx.snapshot = Some(listener.shared.snapshot.load_full());
+        ctx.trace = crate::otlp::trace::Trace::new(
+            request.headers(),
+            listener.shared.telemetry.trace_ratio,
+        )
+        .map(Box::new);
+        ctx.original_uri = request
+            .uri()
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .into();
+        ctx.request.method = request.method().to_string();
+        ctx.request.remote_addr = peer.ip().to_string();
+        ctx.original_peer = ctx.request.remote_addr.clone();
+        let result = forward(listener, request, peer, &mut guard, &connection).await;
+        let mut response = match result {
+            Ok(response) => response,
+            Err(failure) => {
+                let response = failure_response(&failure);
+                guard.error = Some(failure);
+                response
+            }
+        };
+        if guard.ctx.request.method == "CONNECT"
+            && response.status().is_success()
+            && guard.upgrade.is_none()
+        {
+            guard.error = Some(error(502, "upstream did not establish a CONNECT tunnel"));
+            response = reply(
+                502,
+                "upstream did not establish a CONNECT tunnel".into(),
+                None,
+            );
+        }
+        if let Some(route) = &guard.ctx.route {
+            guard.keepalive = route.settings.keepalive;
+        }
+        if let Err(failure) = responses::prepare(&guard.proxy, &mut guard.ctx, &mut response) {
+            guard.error = Some(failure);
+            response = reply(500, String::new(), None);
+            let _ = responses::prepare(&guard.proxy, &mut guard.ctx, &mut response);
+        }
+        #[cfg(feature = "http3")]
+        if advertise_h3
+            && connection.tls
+            && guard.ctx.snapshot.as_ref().is_some_and(|s| {
+                s.hyper
+                    .as_ref()
+                    .is_some_and(|p| p.quic.contains_key(&listener.address))
+            })
+            && !response.headers().contains_key("alt-svc")
+        {
+            response.headers_mut().insert(
+                "alt-svc",
+                format!("h3=\":{public_port}\"; ma=60").parse().unwrap(),
+            );
+        }
+        guard.ctx.status = response.status().as_u16();
+        if guard.ctx.request.method == "CONNECT"
+            && guard.upgrade.is_some()
+            && response.status().is_success()
+        {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            response.headers_mut().remove(header::TRANSFER_ENCODING);
+        }
+        if let Some(status) = response.headers().get("grpc-status") {
+            guard.ctx.grpc_status = Some(grpc_status(status));
+        }
+        if guard.error.is_some()
+            && guard
+                .response_deadline()
+                .is_some_and(|at| at <= Instant::now())
+        {
+            // An expired operation still owes the client its error response. Bound
+            // that delivery by send_timeout instead of reusing the expired clock.
+            let timeout = guard
+                .ctx
+                .route
+                .as_ref()
+                .map_or(Duration::from_secs(60), |r| r.settings.send_timeout);
+            guard.error_deadline = Instant::now().checked_add(timeout);
+        }
+        if guard.ctx.request.method == "HEAD" || [204, 304].contains(&guard.ctx.status) {
+            *response.body_mut() = Payload::Full(Full::new(Bytes::new()));
+        }
+        if matches!(
+            guard.version,
+            http::Version::HTTP_10 | http::Version::HTTP_11
+        ) && response.status() != http::StatusCode::SWITCHING_PROTOCOLS
+            && (guard.error.is_some()
+                || listener.shared.telemetry.draining.get() != 0
+                || guard.keepalive.is_zero())
+        {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
+        }
+        let upgrade = (response.status() == http::StatusCode::SWITCHING_PROTOCOLS
+            || response.status().is_success())
+        .then(|| guard.upgrade.take())
+        .flatten();
+        if guard.version == http::Version::HTTP_2 {
+            if upgrade.is_none()
+                && let Some(at) = guard.response_deadline()
+            {
+                let deadline = hyper::ext::H2Deadline::new(at);
+                response.extensions_mut().insert(deadline.clone());
+                guard.h2_deadline = Some(deadline);
+            }
+            response.extensions_mut().insert(hyper::ext::H2Timeouts {
+                read: guard
+                    .ctx
+                    .route
+                    .as_ref()
+                    .map_or(Duration::from_secs(60), |r| r.settings.client_body_timeout),
+                write: guard
+                    .ctx
+                    .route
+                    .as_ref()
+                    .map_or(Duration::from_secs(60), |r| r.settings.send_timeout),
             });
         }
-        let state = connection.clone();
-        state.set_tunnel(tokio::spawn(super::tunnel::run(tunnel, guard)));
-        return Ok(Response::from_parts(
+        #[allow(unused_mut)]
+        let (mut parts, body) = response.into_parts();
+        #[cfg(target_os = "linux")]
+        if let Payload::SendFile(file) = &body {
+            parts.extensions.insert(file.clone());
+        }
+        if let Some(tunnel) = upgrade {
+            #[cfg(feature = "http3")]
+            if matches!(&tunnel.downstream, super::tunnel::Downstream::H3(_)) {
+                let settings = &guard.ctx.route.as_ref().unwrap().settings;
+                parts.extensions.insert(super::tunnel::H3Accepted {
+                    read: settings.client_body_timeout,
+                    write: settings.send_timeout,
+                });
+            }
+            let state = connection.clone();
+            state.set_tunnel(tokio::spawn(super::tunnel::run(tunnel, guard)));
+            return Ok(Response::from_parts(
+                parts,
+                ResponseBody::untracked(body, connection),
+            ));
+        }
+        Ok(Response::from_parts(
             parts,
-            ResponseBody::untracked(body, connection),
-        ));
-    }
-    Ok(Response::from_parts(
-        parts,
-        ResponseBody::new(body, guard, connection),
-    ))
+            ResponseBody::new(body, guard, connection),
+        ))
+    })
 }
 
 async fn forward(

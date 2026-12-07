@@ -219,9 +219,15 @@ pub(super) async fn coalesce_or_wrap(
     mut response: Response<Payload>,
     policy: &crate::cache::Policy,
     read_timeout: Duration,
+    has_accel_buffering: bool,
+    has_accel_expires: bool,
 ) -> Result<Response<Payload>, BoxError> {
     use hyper::body::Body;
-    let enabled = buffering_enabled(response.headers(), policy.buffering);
+    let enabled = if has_accel_buffering {
+        buffering_enabled(response.headers(), policy.buffering)
+    } else {
+        policy.buffering
+    };
     let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
     let length = (response.version() < http::Version::HTTP_2
         && !response.headers().contains_key(http::header::TRAILER))
@@ -240,8 +246,12 @@ pub(super) async fn coalesce_or_wrap(
     {
         return Ok(wrap(response, policy, read_timeout, None, None));
     }
-    response.headers_mut().remove("x-accel-buffering");
-    response.headers_mut().remove("x-accel-expires");
+    if has_accel_buffering {
+        response.headers_mut().remove("x-accel-buffering");
+    }
+    if has_accel_expires {
+        response.headers_mut().remove("x-accel-expires");
+    }
     let (parts, mut body) = response.into_parts();
     let expected = length.unwrap_or(0) as usize;
     let mut first: Option<Bytes> = None;

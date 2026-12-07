@@ -17,6 +17,7 @@ use std::{
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) enum Payload {
     Incoming(Incoming),
+    Inline(super::inline::InlineBody),
     Full(Full<Bytes>),
     Stream(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>),
     #[cfg(target_os = "linux")]
@@ -35,6 +36,7 @@ impl Body for Payload {
             Self::Incoming(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|f| f.map(|r| r.map_err(Into::into))),
+            Self::Inline(body) => Pin::new(body).poll_frame(cx),
             Self::Full(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|f| f.map(|r| r.map_err(|never| match never {}))),
@@ -46,6 +48,7 @@ impl Body for Payload {
             #[cfg(target_os = "linux")]
             Self::SendFile(_) => SizeHint::with_exact(0),
             Self::Incoming(b) => b.size_hint(),
+            Self::Inline(b) => b.size_hint(),
             Self::Full(b) => b.size_hint(),
             Self::Stream(b) => b.size_hint(),
         }
@@ -55,6 +58,7 @@ impl Body for Payload {
             #[cfg(target_os = "linux")]
             Self::SendFile(_) => true,
             Self::Incoming(b) => b.is_end_stream(),
+            Self::Inline(b) => b.is_end_stream(),
             Self::Full(b) => b.is_end_stream(),
             Self::Stream(b) => b.is_end_stream(),
         }

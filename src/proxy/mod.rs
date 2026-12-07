@@ -208,8 +208,9 @@ pub(crate) fn validate_connection_header(headers: &http::HeaderMap) -> Result<()
     Ok(())
 }
 
-pub(crate) fn request_host_parts<'a>(
-    headers: &'a http::HeaderMap,
+pub(crate) fn request_host_from_field<'a>(
+    field: Option<&'a http::HeaderValue>,
+    multiple_hosts: bool,
     uri: &'a http::Uri,
     version: http::Version,
 ) -> Result<std::borrow::Cow<'a, str>> {
@@ -245,8 +246,6 @@ pub(crate) fn request_host_parts<'a>(
             authority.host().to_ascii_lowercase(),
         ))
     }
-    let mut fields = headers.get_all(http::header::HOST).iter();
-    let field = fields.next();
     let host = field
         .map(|value| {
             let value = value
@@ -255,7 +254,7 @@ pub(crate) fn request_host_parts<'a>(
             parse(value)
         })
         .transpose()?;
-    if fields.next().is_some() || (version == http::Version::HTTP_11 && host.is_none()) {
+    if multiple_hosts || (version == http::Version::HTTP_11 && host.is_none()) {
         return Err(error(400, "HTTP/1.1 requires exactly one Host header"));
     }
     if let (Some(authority), Some(field)) = (uri.authority(), field)
@@ -277,6 +276,17 @@ pub(crate) fn request_host_parts<'a>(
         .transpose()?
         .or(host)
         .unwrap_or_default())
+}
+
+pub(crate) fn request_host_parts<'a>(
+    headers: &'a http::HeaderMap,
+    uri: &'a http::Uri,
+    version: http::Version,
+) -> Result<std::borrow::Cow<'a, str>> {
+    let mut fields = headers.get_all(http::header::HOST).iter();
+    let field = fields.next();
+    let multiple = fields.next().is_some();
+    request_host_from_field(field, multiple, uri, version)
 }
 
 fn header_map(headers: &http::HeaderMap) -> BTreeMap<String, String> {
@@ -315,7 +325,37 @@ pub(crate) const HOP_HEADER_NAMES: [&str; 9] = [
     "upgrade",
 ];
 
-pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
+pub(crate) static PROXY_CONNECTION: http::HeaderName =
+    http::HeaderName::from_static("proxy-connection");
+pub(crate) static KEEP_ALIVE: http::HeaderName = http::HeaderName::from_static("keep-alive");
+
+#[inline]
+pub(crate) fn hop_header_index(name: &http::HeaderName) -> Option<usize> {
+    use http::header;
+    if *name == header::CONNECTION {
+        Some(0)
+    } else if *name == PROXY_CONNECTION {
+        Some(1)
+    } else if *name == KEEP_ALIVE {
+        Some(2)
+    } else if *name == header::PROXY_AUTHENTICATE {
+        Some(3)
+    } else if *name == header::PROXY_AUTHORIZATION {
+        Some(4)
+    } else if *name == header::TE {
+        Some(5)
+    } else if *name == header::TRAILER {
+        Some(6)
+    } else if *name == header::TRANSFER_ENCODING {
+        Some(7)
+    } else if *name == header::UPGRADE {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present: u16) {
     use http::header;
     static HOP_HEADERS: [http::HeaderName; 9] = [
         header::CONNECTION,
@@ -328,7 +368,7 @@ pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
         header::TRANSFER_ENCODING,
         header::UPGRADE,
     ];
-    if headers.contains_key(header::CONNECTION) {
+    if (present & 1) != 0 {
         let names: Vec<http::HeaderName> = headers
             .get_all(header::CONNECTION)
             .iter()
@@ -346,32 +386,44 @@ pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
             headers.remove(name);
         }
     }
+    while present != 0 {
+        let index = present.trailing_zeros() as usize;
+        present &= present - 1;
+        headers.remove(&HOP_HEADERS[index]);
+    }
+}
+
+pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
+    use http::header;
+    static HOP_HEADERS: [http::HeaderName; 9] = [
+        header::CONNECTION,
+        http::HeaderName::from_static("proxy-connection"),
+        http::HeaderName::from_static("keep-alive"),
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+    ];
     if headers.len() > 16 {
-        for name in &HOP_HEADERS {
-            headers.remove(name);
+        if headers.contains_key(header::CONNECTION) {
+            strip_hop_headers_mask(headers, 0x1ff);
+        } else {
+            for name in &HOP_HEADERS[1..] {
+                headers.remove(name);
+            }
         }
         return;
     }
     let mut present = 0u16;
     for name in headers.keys() {
-        let index = match name.as_str() {
-            "connection" => 0,
-            "proxy-connection" => 1,
-            "keep-alive" => 2,
-            "proxy-authenticate" => 3,
-            "proxy-authorization" => 4,
-            "te" => 5,
-            "trailer" => 6,
-            "transfer-encoding" => 7,
-            "upgrade" => 8,
-            _ => continue,
-        };
-        present |= 1 << index;
+        if let Some(index) = hop_header_index(name) {
+            present |= 1 << index;
+        }
     }
-    while present != 0 {
-        let index = present.trailing_zeros() as usize;
-        present &= present - 1;
-        headers.remove(&HOP_HEADERS[index]);
+    if present != 0 {
+        strip_hop_headers_mask(headers, present);
     }
 }
 fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {

@@ -368,16 +368,58 @@ pub(super) fn select(
     if request.version() != http::Version::HTTP_11
         || request.method() == http::Method::CONNECT
         || listener.shared.telemetry.trace_ratio.is_some()
-        || request.headers().contains_key(&TRACEPARENT)
-        || request.headers().contains_key(header::UPGRADE)
-        || request.headers().contains_key(header::EXPECT)
-        || request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"))
     {
         return None;
     }
+    let host = if request.headers().len() <= 16 {
+        let mut host_field: Option<&http::HeaderValue> = None;
+        let mut multiple_hosts = false;
+        let mut has_connection = false;
+        let mut first_content_type = true;
+        for (name, value) in request.headers().iter() {
+            if *name == TRACEPARENT || *name == header::UPGRADE || *name == header::EXPECT {
+                return None;
+            }
+            if *name == header::CONTENT_TYPE && first_content_type {
+                first_content_type = false;
+                if value.as_bytes().starts_with(b"application/grpc") {
+                    return None;
+                }
+            } else if *name == header::CONNECTION {
+                has_connection = true;
+            } else if *name == header::HOST {
+                if host_field.is_some() {
+                    multiple_hosts = true;
+                } else {
+                    host_field = Some(value);
+                }
+            }
+        }
+        if has_connection {
+            crate::proxy::validate_connection_header(request.headers()).ok()?;
+        }
+        crate::proxy::request_host_from_field(
+            host_field,
+            multiple_hosts,
+            request.uri(),
+            request.version(),
+        )
+        .ok()?
+    } else {
+        if request.headers().contains_key(&TRACEPARENT)
+            || request.headers().contains_key(header::UPGRADE)
+            || request.headers().contains_key(header::EXPECT)
+            || request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"))
+        {
+            return None;
+        }
+        crate::proxy::validate_connection_header(request.headers()).ok()?;
+        crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
+            .ok()?
+    };
     let started = Instant::now();
     let snapshot = listener.shared.worker_snapshot();
     let prepared = snapshot.hyper.as_ref()?;
@@ -388,10 +430,6 @@ pub(super) fn select(
     if tls && prepared.quic.contains_key(&listener.address) {
         return None;
     }
-    crate::proxy::validate_connection_header(request.headers()).ok()?;
-    let host =
-        crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
-            .ok()?;
     let path = crate::proxy::normalized_path_view(request.uri().path()).ok()?;
     let (h, r) = snapshot.route_position(listener.address, &host, &path)?;
     if !snapshot.hosts[h].rewrites.is_empty() {
@@ -1000,12 +1038,33 @@ async fn forward(
     let address = lease.address;
     guard.lease = Some(lease);
     guard.upstream_started = Some(guard.started);
-    let te = request
-        .headers()
-        .get(header::TE)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
-    let trailer = request.headers().get(header::TRAILER).cloned();
-    strip_hop_headers(request.headers_mut());
+    let (te, trailer) = if request.headers().len() <= 16 {
+        let mut te = false;
+        let mut trailer: Option<http::HeaderValue> = None;
+        let mut hop_mask = 0u16;
+        for (name, value) in request.headers().iter() {
+            if let Some(idx) = crate::proxy::hop_header_index(name) {
+                hop_mask |= 1 << idx;
+                if idx == 5 && value.as_bytes().eq_ignore_ascii_case(b"trailers") {
+                    te = true;
+                } else if idx == 6 && trailer.is_none() {
+                    trailer = Some(value.clone());
+                }
+            }
+        }
+        if hop_mask != 0 {
+            crate::proxy::strip_hop_headers_mask(request.headers_mut(), hop_mask);
+        }
+        (te, trailer)
+    } else {
+        let te = request
+            .headers()
+            .get(header::TE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+        let trailer = request.headers().get(header::TRAILER).cloned();
+        strip_hop_headers(request.headers_mut());
+        (te, trailer)
+    };
     let mut touched_host = false;
     for (name, value) in &prepared.request_headers {
         if let Value::Constant(value) = value {
@@ -1015,14 +1074,12 @@ async fn forward(
             if value.is_empty() {
                 request.headers_mut().remove(name);
             } else {
-                request.headers_mut().insert(name.clone(), value.clone());
+                set_header_if_changed(request.headers_mut(), name, value);
             }
         }
     }
     if !touched_host {
-        request
-            .headers_mut()
-            .insert(header::HOST, selected.backend.host.clone());
+        set_header_if_changed(request.headers_mut(), &header::HOST, &selected.backend.host);
     }
     if te {
         request
@@ -1086,29 +1143,92 @@ async fn forward(
     if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
         return Err(error(502, "unsolicited upstream upgrade"));
     }
-    let trailers = if response.headers().contains_key(header::TRAILER) {
-        response
-            .headers()
-            .get_all(header::TRAILER)
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
+    let (has_accel_buffering, has_accel_expires) = if response.headers().len() <= 16 {
+        let mut hop_mask = 0u16;
+        let mut has_trailer = false;
+        let mut has_accel_buffering = false;
+        let mut has_accel_expires = false;
+        for name in response.headers().keys() {
+            if let Some(idx) = crate::proxy::hop_header_index(name) {
+                hop_mask |= 1 << idx;
+                if idx == 6 {
+                    has_trailer = true;
+                }
+            } else if name.as_str() == "x-accel-buffering" {
+                has_accel_buffering = true;
+            } else if name.as_str() == "x-accel-expires" {
+                has_accel_expires = true;
+            }
+        }
+        let trailers = if has_trailer {
+            response
+                .headers()
+                .get_all(header::TRAILER)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if hop_mask != 0 {
+            crate::proxy::strip_hop_headers_mask(response.headers_mut(), hop_mask);
+        }
+        for trailer in trailers {
+            response.headers_mut().append(header::TRAILER, trailer);
+        }
+        (has_accel_buffering, has_accel_expires)
     } else {
-        Vec::new()
+        let trailers = if response.headers().contains_key(header::TRAILER) {
+            response
+                .headers()
+                .get_all(header::TRAILER)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        strip_hop_headers(response.headers_mut());
+        for trailer in trailers {
+            response.headers_mut().append(header::TRAILER, trailer);
+        }
+        (
+            response.headers().contains_key("x-accel-buffering"),
+            response.headers().contains_key("x-accel-expires"),
+        )
     };
-    strip_hop_headers(response.headers_mut());
-    for trailer in trailers {
-        response.headers_mut().append(header::TRAILER, trailer);
-    }
     let settings = &guard.route().settings;
-    if settings.proxy.buffering
-        || response.headers().contains_key("x-accel-buffering")
-        || response.headers().contains_key("x-accel-expires")
-    {
-        super::buffering::coalesce_or_wrap(response, &settings.proxy, settings.read_timeout)
-            .await
-            .map_err(|e| upstream_error(e.as_ref(), FailurePhase::Response))
+    if settings.proxy.buffering || has_accel_buffering || has_accel_expires {
+        super::buffering::coalesce_or_wrap(
+            response,
+            &settings.proxy,
+            settings.read_timeout,
+            has_accel_buffering,
+            has_accel_expires,
+        )
+        .await
+        .map_err(|e| upstream_error(e.as_ref(), FailurePhase::Response))
     } else {
         Ok(response)
+    }
+}
+
+#[inline]
+fn set_header_if_changed(
+    headers: &mut http::HeaderMap,
+    name: &header::HeaderName,
+    value: &http::HeaderValue,
+) {
+    match headers.entry(name) {
+        http::header::Entry::Occupied(mut entry) => {
+            let mut iter = entry.iter();
+            if iter.next() == Some(value) && iter.next().is_none() {
+                return;
+            }
+            entry.insert(value.clone());
+        }
+        http::header::Entry::Vacant(entry) => {
+            entry.insert(value.clone());
+        }
     }
 }

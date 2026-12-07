@@ -240,11 +240,17 @@ impl BackgroundService for Listener {
                                     let listener = request_listener.clone();
                                     let state = request_state.clone();
                                     let upgrade_stop = &upgrade_stop;
-                                    let stop = request
-                                        .headers()
-                                        .get(http::header::UPGRADE)
-                                        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"h2c"))
-                                        .then(|| upgrade_stop.clone());
+                                    let stop = (!listener.config.tls && listener.config.http2)
+                                        .then(|| {
+                                            request
+                                                .headers()
+                                                .get(http::header::UPGRADE)
+                                                .is_some_and(|v| {
+                                                    v.as_bytes().eq_ignore_ascii_case(b"h2c")
+                                                })
+                                                .then(|| upgrade_stop.clone())
+                                        })
+                                        .flatten();
                                     async move {
                                         if let Some(lease) = &state.admission { lease.established(); }
                                         if let Some(stop) = stop {

@@ -105,11 +105,17 @@ impl HistCore {
 
     #[inline]
     fn observe(&self, value: f64) {
-        let idx = self.bounds.partition_point(|b| *b < value);
+        let idx = if !self.bounds.is_empty() && value <= self.bounds[0] {
+            0
+        } else {
+            self.bounds.partition_point(|b| *b < value)
+        };
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         if value > 0.0 && value < 1_000_000.0 {
-            self.sum_ns
-                .fetch_add((value * 1_000_000_000.0).round() as u64, Ordering::Relaxed);
+            let ns = (value * 1_000_000_000.0).round() as u64;
+            if ns != 0 {
+                self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+            }
         } else if value != 0.0 {
             *self.excess_sum.lock().unwrap_or_else(|e| e.into_inner()) += value;
         }

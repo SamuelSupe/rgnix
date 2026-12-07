@@ -138,6 +138,7 @@ pub(crate) struct Connection {
 }
 #[derive(Default)]
 struct Pending {
+    single: Option<ResponseGuard>,
     requests: VecDeque<ResponseGuard>,
     deadline: Option<Pin<Box<Sleep>>>,
 }
@@ -190,6 +191,7 @@ impl Connection {
     }
     pub fn queue(&self, request: ResponseGuard) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = &mut *pending;
         if self.failure.load(Ordering::Relaxed) != 0 {
             return;
         }
@@ -203,16 +205,33 @@ impl Connection {
             self.delivery_active.store(true, Ordering::Release);
             self.read_waker.wake();
         }
-        pending.requests.push_back(request);
+        if pending.single.is_none() && pending.requests.is_empty() {
+            pending.single = Some(request);
+        } else {
+            if let Some(prev) = pending.single.take() {
+                pending.requests.push_back(prev);
+            }
+            pending.requests.push_back(request);
+        }
     }
+    #[inline(always)]
     fn check_delivery(&self, cx: &mut Context<'_>) -> io::Result<()> {
         if self.failure.load(Ordering::Relaxed) == DELIVERY_TIMEOUT {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        if !self.delivery_active.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.check_delivery_slow(cx)
+    }
+    #[cold]
+    #[inline(never)]
+    fn check_delivery_slow(&self, cx: &mut Context<'_>) -> io::Result<()> {
         if !self.delivery_active.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = &mut *pending;
         if pending
             .deadline
             .as_mut()
@@ -222,7 +241,7 @@ impl Connection {
             // the transport is the only way to stop an overdue final flush.
             self.failure.store(DELIVERY_TIMEOUT, Ordering::Relaxed);
             let now = std::time::Instant::now();
-            for request in &mut pending.requests {
+            for request in pending.single.iter_mut().chain(pending.requests.iter_mut()) {
                 if request.deadline().is_some_and(|d| d <= now) {
                     request.set_error(super::super::error(
                         504,
@@ -230,6 +249,7 @@ impl Connection {
                     ));
                 }
             }
+            pending.single = None;
             pending.requests.clear();
             pending.deadline = None;
             self.delivery_active.store(false, Ordering::Release);
@@ -240,41 +260,46 @@ impl Connection {
         }
         Ok(())
     }
+    #[inline]
+    fn finish_pending_request(&self, mut request: ResponseGuard) {
+        if request.version() != http::Version::HTTP_2 {
+            self.read_timeout_ms.store(
+                request.keepalive().as_millis().min(u64::MAX as u128) as u64,
+                Ordering::Relaxed,
+            );
+            self.request_active.store(false, Ordering::Relaxed);
+            if self.read_waiting.load(Ordering::Relaxed)
+                && self.read_waiting.swap(false, Ordering::Relaxed)
+            {
+                self.read_waker.wake();
+            }
+        }
+        request.finish(true);
+    }
     fn flushed(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = &mut *pending;
         pending.deadline = None;
         self.delivery_active.store(false, Ordering::Release);
-        while let Some(mut request) = pending.requests.pop_front() {
-            if request.version() != http::Version::HTTP_2 {
-                self.read_timeout_ms.store(
-                    request.keepalive().as_millis().min(u64::MAX as u128) as u64,
-                    Ordering::Relaxed,
-                );
-                self.request_active.store(false, Ordering::Relaxed);
-                if self.read_waiting.load(Ordering::Relaxed)
-                    && self.read_waiting.swap(false, Ordering::Relaxed)
-                {
-                    self.read_waker.wake();
-                }
-            }
-            request.finish(true);
+        if let Some(request) = pending.single.take() {
+            self.finish_pending_request(request);
+        }
+        while let Some(request) = pending.requests.pop_front() {
+            self.finish_pending_request(request);
         }
     }
     fn closed(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = &mut *pending;
+        pending.single = None;
         pending.requests.clear();
         pending.deadline = None;
         self.delivery_active.store(false, Ordering::Release);
     }
     #[cfg(target_os = "linux")]
     fn file_bytes(&self, length: usize) {
-        if let Some(guard) = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .requests
-            .back()
-        {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(guard) = pending.requests.back().or(pending.single.as_ref()) {
             guard
                 .counts()
                 .response
@@ -436,13 +461,13 @@ impl AsyncRead for TrackedIo {
         self.state.check_delivery(cx)?;
         match Pin::new(&mut self.stream).poll_read(cx, buf) {
             Poll::Pending => {
-                self.state.read_waker.register(cx.waker());
                 // A quiet multiplexed connection may still have an active stream.
                 // Stream deadlines enforce progress without resetting unrelated RPCs.
                 if self.state.request_active.load(Ordering::Relaxed)
                     || (self.state.multiplexed.load(Ordering::Relaxed)
                         && self.state.active_streams.load(Ordering::Relaxed) > 0)
                 {
+                    self.state.read_waker.register(cx.waker());
                     self.state.read_waiting.store(true, Ordering::Relaxed);
                     self.read.clear();
                     return Poll::Pending;

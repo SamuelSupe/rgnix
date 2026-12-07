@@ -266,10 +266,7 @@ impl Client {
         if body.body.is_end_stream() {
             body.finish(None);
         }
-        Ok((
-            Response::from_parts(parts, Payload::Stream(Box::pin(body))),
-            received,
-        ))
+        Ok((Response::from_parts(parts, Payload::Inline(body)), received))
     }
 }
 
@@ -281,7 +278,7 @@ impl Drop for Client {
     }
 }
 
-struct InlineBody {
+pub(crate) struct InlineBody {
     body: Incoming,
     exchange: Option<Exchange>,
     pool: Arc<Client>,
