@@ -85,6 +85,16 @@ impl Backend {
         self.select_from(&selection, key)
     }
     pub fn select(self: &Arc<Self>, key: &str) -> Option<Lease> {
+        self.select_slot(key, None)
+    }
+
+    #[inline]
+    pub fn select_for_worker(self: &Arc<Self>, worker: usize, key: &str) -> Option<Lease> {
+        self.select_slot(key, Some(worker))
+    }
+
+    #[inline]
+    fn select_slot(self: &Arc<Self>, key: &str, worker_slot: Option<usize>) -> Option<Lease> {
         let fixed = self.fixed_endpoint.get_or_init(|| {
             // Numeric origins never change membership. Reuse the pool's health
             // state so active checks, passive cooldowns and leases stay shared.
@@ -107,7 +117,7 @@ impl Backend {
             if !self.ready(entry, &mut None) {
                 return None;
             }
-            return self.lease(entry);
+            return self.lease_slot(entry, worker_slot);
         }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if self.options.max_inflight > 0 && self.active.load() >= self.options.max_inflight {
@@ -117,7 +127,7 @@ impl Backend {
             if !self.ready(entry, &mut None) {
                 return None;
             }
-            return self.lease(entry);
+            return self.lease_slot(entry, worker_slot);
         }
         let revision = self.health_revision.load(Ordering::Acquire);
         if pool.selection.as_ref().is_none_or(|selection| {
@@ -231,15 +241,31 @@ impl Backend {
             && (self.options.health.is_none() || health.active_ok == Some(true))
     }
 
+    #[inline]
     fn lease(self: &Arc<Self>, chosen: &(Endpoint, Arc<State>)) -> Option<Lease> {
+        self.lease_slot(chosen, None)
+    }
+
+    #[inline]
+    fn lease_slot(
+        self: &Arc<Self>,
+        chosen: &(Endpoint, Arc<State>),
+        worker_slot: Option<usize>,
+    ) -> Option<Lease> {
         let slot = if self.options.max_inflight == 0 {
-            self.active.inc()
+            match worker_slot {
+                Some(slot) => self.active.inc_slot(slot),
+                None => self.active.inc(),
+            }
         } else {
             let _gate = self.inflight_gate.lock().unwrap_or_else(|e| e.into_inner());
             if self.active.load() >= self.options.max_inflight {
                 return None;
             }
-            self.active.inc()
+            match worker_slot {
+                Some(slot) => self.active.inc_slot(slot),
+                None => self.active.inc(),
+            }
         };
         chosen.1.active.shards[slot]
             .0

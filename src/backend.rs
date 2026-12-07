@@ -84,7 +84,12 @@ struct ActiveCounter {
 impl ActiveCounter {
     #[inline]
     fn inc(&self) -> usize {
-        let slot = crate::telemetry::sharded::worker_slot() % ACTIVE_SHARDS;
+        self.inc_slot(crate::telemetry::sharded::worker_slot())
+    }
+
+    #[inline]
+    fn inc_slot(&self, slot: usize) -> usize {
+        let slot = slot % ACTIVE_SHARDS;
         self.shards[slot].0.fetch_add(1, Ordering::Relaxed);
         slot
     }

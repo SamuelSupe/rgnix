@@ -85,10 +85,7 @@ fn install_certificate(
     Ok(())
 }
 
-pub(super) async fn accept(
-    acceptor: &SslAcceptor,
-    socket: TcpStream,
-) -> Result<tokio_openssl::SslStream<TcpStream>> {
+pub(super) async fn accept(acceptor: &SslAcceptor, socket: TcpStream) -> Result<SslStream> {
     let ssl = Ssl::new(acceptor.context())?;
     accept_ssl(ssl, socket, Duration::from_secs(10)).await
 }
@@ -97,12 +94,9 @@ pub(crate) async fn accept_ssl(
     ssl: Ssl,
     socket: TcpStream,
     timeout: Duration,
-) -> Result<tokio_openssl::SslStream<TcpStream>> {
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket)?;
-    let handshake = futures::future::poll_fn(|cx| {
-        clear_errors();
-        Pin::new(&mut stream).poll_accept(cx)
-    });
+) -> Result<SslStream> {
+    let mut stream = SslStream::new(ssl, socket)?;
+    let handshake = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_accept(cx));
     tokio::time::timeout(timeout, handshake).await??;
     Ok(stream)
 }
@@ -149,12 +143,8 @@ pub(super) async fn connect(
     require_h2: bool,
 ) -> Result<Stream> {
     let ssl = connector.configure()?.into_ssl(name)?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket)?;
-    futures::future::poll_fn(|cx| {
-        clear_errors();
-        Pin::new(&mut stream).poll_connect(cx)
-    })
-    .await?;
+    let mut stream = SslStream::new(ssl, socket)?;
+    futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_connect(cx)).await?;
     ensure!(
         !require_h2 || stream.ssl().selected_alpn_protocol() == Some(b"h2"),
         "upstream did not negotiate required HTTP/2"
@@ -162,9 +152,319 @@ pub(super) async fn connect(
     Ok(Stream::Tls(Box::new(stream)))
 }
 
+#[cfg(unix)]
+pub(crate) use socket::SocketSslStream as SslStream;
+#[cfg(not(unix))]
+pub(crate) type SslStream = tokio_openssl::SslStream<TcpStream>;
+
+#[cfg(unix)]
+mod socket {
+    use super::clear_errors;
+    use anyhow::{Result, ensure};
+    use openssl::ssl::{Ssl, SslRef};
+    use std::{
+        io,
+        os::fd::AsRawFd,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
+        net::TcpStream,
+    };
+
+    const SSL_ERROR_SSL: libc::c_int = 1;
+    const SSL_ERROR_WANT_READ: libc::c_int = 2;
+    const SSL_ERROR_WANT_WRITE: libc::c_int = 3;
+    const SSL_ERROR_SYSCALL: libc::c_int = 5;
+    const SSL_ERROR_ZERO_RETURN: libc::c_int = 6;
+
+    unsafe extern "C" {
+        fn SSL_set_fd(ssl: *mut libc::c_void, fd: libc::c_int) -> libc::c_int;
+        fn SSL_accept(ssl: *mut libc::c_void) -> libc::c_int;
+        fn SSL_connect(ssl: *mut libc::c_void) -> libc::c_int;
+        fn SSL_shutdown(ssl: *mut libc::c_void) -> libc::c_int;
+        fn SSL_read_ex(
+            ssl: *mut libc::c_void,
+            buf: *mut libc::c_void,
+            num: usize,
+            readbytes: *mut usize,
+        ) -> libc::c_int;
+        fn SSL_write_ex(
+            ssl: *mut libc::c_void,
+            buf: *const libc::c_void,
+            num: usize,
+            written: *mut usize,
+        ) -> libc::c_int;
+        fn SSL_get_error(ssl: *mut libc::c_void, ret: libc::c_int) -> libc::c_int;
+    }
+
+    pub(crate) struct SocketSslStream {
+        // Drop `Ssl` before `TcpStream` so OpenSSL frees state while the fd is still open.
+        ssl: Ssl,
+        tcp: TcpStream,
+    }
+
+    #[derive(Copy, Clone)]
+    enum Want {
+        Read,
+        Write,
+    }
+
+    enum Step<T> {
+        Done(T),
+        ZeroReturn,
+        Want(Want),
+    }
+
+    #[inline]
+    fn ssl_ptr(ssl: &SslRef) -> *mut libc::c_void {
+        // `SslRef` is a `foreign_types::Opaque` zero-sized wrapper whose address is `*mut SSL`.
+        std::ptr::from_ref(ssl).cast_mut().cast()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ssl_error(ssl: &SslRef, ret: libc::c_int) -> io::Error {
+        let code = unsafe { SSL_get_error(ssl_ptr(ssl), ret) };
+        match code {
+            SSL_ERROR_SYSCALL => {
+                let os = io::Error::last_os_error();
+                if os.raw_os_error() == Some(0) {
+                    io::ErrorKind::UnexpectedEof.into()
+                } else {
+                    os
+                }
+            }
+            SSL_ERROR_SSL => io::Error::other(openssl::error::ErrorStack::get()),
+            SSL_ERROR_ZERO_RETURN => io::ErrorKind::UnexpectedEof.into(),
+            other => io::Error::other(format!("OpenSSL error {other}")),
+        }
+    }
+
+    #[inline]
+    fn classify<T>(
+        ssl: &SslRef,
+        ret: libc::c_int,
+        val: T,
+        interest: Interest,
+    ) -> io::Result<Step<T>> {
+        if ret > 0 {
+            return Ok(Step::Done(val));
+        }
+        let code = unsafe { SSL_get_error(ssl_ptr(ssl), ret) };
+        match code {
+            SSL_ERROR_ZERO_RETURN => Ok(Step::ZeroReturn),
+            SSL_ERROR_WANT_READ => {
+                if interest == Interest::READABLE {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    Ok(Step::Want(Want::Read))
+                }
+            }
+            SSL_ERROR_WANT_WRITE => {
+                if interest == Interest::WRITABLE {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    Ok(Step::Want(Want::Write))
+                }
+            }
+            _ => Err(ssl_error(ssl, ret)),
+        }
+    }
+
+    impl SocketSslStream {
+        pub(super) fn new(ssl: Ssl, tcp: TcpStream) -> Result<Self> {
+            let rc = unsafe { SSL_set_fd(ssl_ptr(&ssl), tcp.as_raw_fd()) };
+            ensure!(rc == 1, "SSL_set_fd failed");
+            Ok(Self { ssl, tcp })
+        }
+
+        pub fn ssl(&self) -> &SslRef {
+            &self.ssl
+        }
+
+        pub fn get_ref(&self) -> &TcpStream {
+            &self.tcp
+        }
+
+        fn drive<T>(
+            &self,
+            cx: &mut Context<'_>,
+            mut wait_write: bool,
+            mut op: impl FnMut(&SslRef, Interest) -> io::Result<Step<T>>,
+        ) -> Poll<io::Result<Option<T>>> {
+            loop {
+                let interest = if wait_write {
+                    Interest::WRITABLE
+                } else {
+                    Interest::READABLE
+                };
+                match self.tcp.try_io(interest, || {
+                    clear_errors();
+                    op(&self.ssl, interest)
+                }) {
+                    Ok(Step::Done(v)) => return Poll::Ready(Ok(Some(v))),
+                    Ok(Step::ZeroReturn) => return Poll::Ready(Ok(None)),
+                    Ok(Step::Want(Want::Read)) => match self.tcp.poll_read_ready(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => wait_write = false,
+                    },
+                    Ok(Step::Want(Want::Write)) => match self.tcp.poll_write_ready(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => wait_write = true,
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let ready = if wait_write {
+                            self.tcp.poll_write_ready(cx)
+                        } else {
+                            self.tcp.poll_read_ready(cx)
+                        };
+                        match ready {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {}
+                        }
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        }
+
+        pub(super) fn poll_accept(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.drive(cx, false, |ssl, interest| {
+                let ret = unsafe { SSL_accept(ssl_ptr(ssl)) };
+                classify(ssl, ret, (), interest)
+            }) {
+                Poll::Ready(Ok(Some(()))) => Poll::Ready(Ok(())),
+                Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+
+        pub(super) fn poll_connect(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.drive(cx, true, |ssl, interest| {
+                let ret = unsafe { SSL_connect(ssl_ptr(ssl)) };
+                classify(ssl, ret, (), interest)
+            }) {
+                Poll::Ready(Ok(Some(()))) => Poll::Ready(Ok(())),
+                Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncRead for SocketSslStream {
+        #[inline]
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let unfilled = unsafe { buf.unfilled_mut() };
+            if unfilled.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            if self.ssl.pending() > 0 {
+                clear_errors();
+                let mut nread = 0usize;
+                let ret = unsafe {
+                    SSL_read_ex(
+                        ssl_ptr(&self.ssl),
+                        unfilled.as_mut_ptr().cast(),
+                        unfilled.len(),
+                        &mut nread,
+                    )
+                };
+                if ret > 0 {
+                    unsafe { buf.assume_init(nread) };
+                    buf.advance(nread);
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            match self.drive(cx, false, |ssl, interest| {
+                let mut nread = 0usize;
+                let ret = unsafe {
+                    SSL_read_ex(
+                        ssl_ptr(ssl),
+                        unfilled.as_mut_ptr().cast(),
+                        unfilled.len(),
+                        &mut nread,
+                    )
+                };
+                classify(ssl, ret, nread, interest)
+            }) {
+                Poll::Ready(Ok(Some(nread))) => {
+                    unsafe { buf.assume_init(nread) };
+                    buf.advance(nread);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncWrite for SocketSslStream {
+        #[inline]
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            match self.drive(cx, true, |ssl, interest| {
+                let mut written = 0usize;
+                let ret = unsafe {
+                    SSL_write_ex(ssl_ptr(ssl), buf.as_ptr().cast(), buf.len(), &mut written)
+                };
+                classify(ssl, ret, written, interest)
+            }) {
+                Poll::Ready(Ok(Some(n))) => Poll::Ready(Ok(n)),
+                Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+
+        #[inline]
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.tcp).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.drive(cx, true, |ssl, interest| {
+                let ret = unsafe { SSL_shutdown(ssl_ptr(ssl)) };
+                if ret >= 0 {
+                    Ok(Step::Done(()))
+                } else {
+                    classify(ssl, ret, (), interest)
+                }
+            }) {
+                Poll::Ready(Ok(_)) => Pin::new(&mut self.tcp).poll_shutdown(cx),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+}
+
 pub(crate) enum Stream {
     Plain(TcpStream),
-    Tls(Box<tokio_openssl::SslStream<TcpStream>>),
+    Tls(Box<SslStream>),
 }
 
 #[inline]
@@ -228,6 +528,7 @@ impl AsyncRead for Stream {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => {
+                #[cfg(not(unix))]
                 clear_errors();
                 Pin::new(s.as_mut()).poll_read(cx, buf)
             }
@@ -243,6 +544,7 @@ impl AsyncWrite for Stream {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => {
+                #[cfg(not(unix))]
                 clear_errors();
                 Pin::new(s.as_mut()).poll_write(cx, buf)
             }
@@ -256,6 +558,7 @@ impl AsyncWrite for Stream {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Tls(s) => {
+                #[cfg(not(unix))]
                 clear_errors();
                 let mut iter = bufs.iter().filter(|b| !b.is_empty());
                 let Some(first) = iter.next() else {
@@ -305,7 +608,7 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).get_pin_mut().poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
     fn poll_shutdown(
@@ -314,10 +617,7 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => {
-                clear_errors();
-                Pin::new(s.as_mut()).poll_shutdown(cx)
-            }
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }

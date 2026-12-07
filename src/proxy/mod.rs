@@ -189,21 +189,22 @@ impl Proxy {
 }
 
 pub(crate) fn validate_connection_header(headers: &http::HeaderMap) -> Result<()> {
-    if headers
-        .get_all(http::header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .any(|v| {
-            ["content-length", "transfer-encoding", "host"]
-                .iter()
-                .any(|name| v.trim().eq_ignore_ascii_case(name))
-        })
-    {
-        return Err(error(
-            400,
-            "connection header names a framing or routing field",
-        ));
+    for value in headers.get_all(http::header::CONNECTION) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for raw in text.as_bytes().split(|&b| b == b',') {
+            let trimmed = raw.trim_ascii();
+            if trimmed.eq_ignore_ascii_case(b"content-length")
+                || trimmed.eq_ignore_ascii_case(b"transfer-encoding")
+                || trimmed.eq_ignore_ascii_case(b"host")
+            {
+                return Err(error(
+                    400,
+                    "connection header names a framing or routing field",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -369,19 +370,31 @@ pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present:
         header::UPGRADE,
     ];
     if (present & 1) != 0 {
-        let names: Vec<http::HeaderName> = headers
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
-            .filter(|v| {
-                !HOP_HEADERS
+        let mut names: Vec<http::HeaderName> = Vec::new();
+        let mut push_token = |raw: &[u8]| {
+            let token = raw.trim_ascii();
+            if !token.is_empty()
+                && !HOP_HEADERS
                     .iter()
-                    .any(|name| v.eq_ignore_ascii_case(name.as_str()))
-            })
-            .filter_map(|v| v.parse().ok())
-            .collect();
+                    .any(|name| token.eq_ignore_ascii_case(name.as_str().as_bytes()))
+                && let Ok(name) = http::HeaderName::from_bytes(token)
+            {
+                names.push(name);
+            }
+        };
+        for value in headers.get_all(header::CONNECTION) {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            let bytes = text.as_bytes();
+            if !bytes.contains(&b',') {
+                push_token(bytes);
+                continue;
+            }
+            for raw in bytes.split(|&b| b == b',') {
+                push_token(raw);
+            }
+        }
         for name in names {
             headers.remove(name);
         }

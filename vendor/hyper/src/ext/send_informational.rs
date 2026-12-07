@@ -171,6 +171,11 @@ impl Receiver {
         drop(self.state.waker.take());
     }
 
+    #[inline]
+    pub(crate) fn has_queued(&self) -> bool {
+        self.state.queued.load(Ordering::Acquire)
+    }
+
     /// Poll the next interim response, or `None` after the last sender closes.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Response<()>>> {
         if self.state.active_request.load(Ordering::Acquire) == 0 {

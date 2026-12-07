@@ -472,7 +472,7 @@ pub(crate) struct ResponseBody {
     connection: Arc<Connection>,
     done: bool,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    read: super::io::Deadline,
+    read: Option<Box<super::io::Deadline>>,
     timeout: Duration,
 }
 
@@ -565,7 +565,7 @@ impl ResponseBody {
             connection,
             done,
             deadline,
-            read: Default::default(),
+            read: None,
             timeout,
         }
     }
@@ -577,7 +577,7 @@ impl ResponseBody {
             guard: Some(ResponseGuard::Plain(guard)),
             connection,
             deadline: None,
-            read: Default::default(),
+            read: None,
             timeout,
         }
     }
@@ -588,7 +588,7 @@ impl ResponseBody {
             guard: None,
             connection,
             deadline: None,
-            read: Default::default(),
+            read: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -612,7 +612,9 @@ impl Body for ResponseBody {
         let frame = match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => {
                 let timeout = self.timeout;
-                if let Poll::Ready(Err(error)) = self.read.check(cx, timeout) {
+                if let Poll::Ready(Err(error)) =
+                    self.read.get_or_insert_default().check(cx, timeout)
+                {
                     if let Some(guard) = &mut self.guard {
                         guard.set_error(
                             crate::error::Error::explain(
@@ -627,7 +629,9 @@ impl Body for ResponseBody {
                 return Poll::Pending;
             }
             Poll::Ready(frame) => {
-                self.read.clear();
+                if let Some(read) = &mut self.read {
+                    read.clear();
+                }
                 frame
             }
         };

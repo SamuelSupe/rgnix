@@ -52,6 +52,10 @@ pub(crate) trait Dispatch {
     }
     #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
     fn finish_informational(&mut self) {}
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    fn has_queued_informational(&self) -> bool {
+        false
+    }
 }
 
 cfg_server! {
@@ -392,10 +396,12 @@ where
             {
                 let message = Pin::new(&mut self.dispatch).poll_msg(cx);
                 #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
-                for _ in 0..4 {
-                    match self.dispatch.poll_informational(cx) {
-                        Poll::Ready(Some(response)) => self.conn.write_informational(response),
-                        _ => break,
+                if !message.is_ready() || self.dispatch.has_queued_informational() {
+                    for _ in 0..4 {
+                        match self.dispatch.poll_informational(cx) {
+                            Poll::Ready(Some(response)) => self.conn.write_informational(response),
+                            _ => break,
+                        }
                     }
                 }
                 #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
@@ -721,6 +727,12 @@ cfg_server! {
             if let Some(receiver) = self.informational.as_mut() {
                 receiver.end_request();
             }
+        }
+        #[cfg(feature = "rgnix-extensions")]
+        fn has_queued_informational(&self) -> bool {
+            self.informational
+                .as_ref()
+                .is_some_and(crate::ext::send_informational::Receiver::has_queued)
         }
     }
 }

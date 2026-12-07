@@ -1111,7 +1111,10 @@ async fn ce11_inline_pool_full_authority_does_not_evict_other_authority() {
         .uri(format!("http://{addr_a}/"))
         .body(RequestBody::empty())
         .unwrap();
-    let (resp1, resp2) = tokio::join!(client.request(r1, addr_a), client.request(r2, addr_a));
+    let (resp1, resp2) = tokio::join!(
+        client.clone().request(r1, addr_a),
+        client.clone().request(r2, addr_a)
+    );
     resp1.unwrap().0.into_body().collect().await.unwrap();
     resp2.unwrap().0.into_body().collect().await.unwrap();
     assert_eq!(client.idle_count(addr_a), 1);

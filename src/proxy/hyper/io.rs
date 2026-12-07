@@ -16,14 +16,14 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
-#[inline]
-pub(super) fn coarse_now_std() -> std::time::Instant {
-    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
-    static OFFSET_MS: AtomicU64 = AtomicU64::new(0);
-    static TICKER: OnceLock<()> = OnceLock::new();
+static COARSE_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+static COARSE_OFFSET_MS: AtomicU64 = AtomicU64::new(0);
+static COARSE_TICKER: OnceLock<()> = OnceLock::new();
 
-    let origin = *ORIGIN.get_or_init(std::time::Instant::now);
-    TICKER.get_or_init(|| {
+#[cold]
+fn init_coarse_clock() -> std::time::Instant {
+    let origin = *COARSE_ORIGIN.get_or_init(std::time::Instant::now);
+    COARSE_TICKER.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("rgnix-clock".into())
             .spawn(move || {
@@ -33,16 +33,34 @@ pub(super) fn coarse_now_std() -> std::time::Instant {
                         .saturating_duration_since(origin)
                         .as_millis()
                         .min(u64::MAX as u128) as u64;
-                    OFFSET_MS.store(ms, Ordering::Relaxed);
+                    COARSE_OFFSET_MS.store(ms, Ordering::Relaxed);
                 }
             });
     });
-    origin + Duration::from_millis(OFFSET_MS.load(Ordering::Relaxed))
+    origin
 }
 
 #[inline]
-pub(super) fn coarse_tokio_now() -> Instant {
-    Instant::from_std(coarse_now_std())
+fn coarse_clock() -> (std::time::Instant, u64) {
+    let origin = match COARSE_ORIGIN.get() {
+        Some(origin) => *origin,
+        None => init_coarse_clock(),
+    };
+    (origin, COARSE_OFFSET_MS.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn coarse_offset_ms() -> u64 {
+    if COARSE_ORIGIN.get().is_none() {
+        init_coarse_clock();
+    }
+    COARSE_OFFSET_MS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn coarse_now_std() -> std::time::Instant {
+    let (origin, offset) = coarse_clock();
+    origin + Duration::from_millis(offset)
 }
 
 #[derive(Clone, Debug)]
@@ -51,13 +69,35 @@ pub(super) struct CoarseHyperTimer;
 struct CoarseSleep {
     inner: Pin<Box<Sleep>>,
     scheduled_at: std::time::Instant,
+    sched_offset_ms: u64,
+    coarse: bool,
+    armed: bool,
+    waker: Option<std::task::Waker>,
 }
 
 impl Future for CoarseSleep {
     type Output = ();
 
+    #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.inner.as_mut().poll(cx)
+        if self.coarse
+            && self.armed
+            && coarse_offset_ms().saturating_add(100) < self.sched_offset_ms
+            && self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
+        }
+        let poll = self.inner.as_mut().poll(cx);
+        if poll.is_pending() {
+            self.armed = true;
+            match &mut self.waker {
+                Some(w) => w.clone_from(cx.waker()),
+                None => self.waker = Some(cx.waker().clone()),
+            }
+        } else {
+            self.armed = false;
+        }
+        poll
     }
 }
 
@@ -65,28 +105,46 @@ impl hyper::rt::Sleep for CoarseSleep {}
 
 impl hyper::rt::Timer for CoarseHyperTimer {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        let now = if duration >= Duration::from_secs(1) {
-            coarse_now_std()
+        let coarse = duration >= Duration::from_secs(1);
+        let (deadline, sched_offset_ms) = if coarse {
+            let (origin, now_ms) = coarse_clock();
+            let target_ms =
+                now_ms.saturating_add(duration.as_millis().min(u64::MAX as u128) as u64 + 100);
+            (origin + Duration::from_millis(target_ms), target_ms)
         } else {
-            std::time::Instant::now()
+            (std::time::Instant::now() + duration, 0)
         };
-        let deadline = now + duration;
         Box::pin(CoarseSleep {
             inner: Box::pin(tokio::time::sleep_until(Instant::from_std(deadline))),
             scheduled_at: deadline,
+            sched_offset_ms,
+            coarse,
+            armed: false,
+            waker: None,
         })
     }
 
     fn sleep_until(&self, deadline: std::time::Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        let now = coarse_now_std();
-        let schedule = if deadline.saturating_duration_since(now) >= Duration::from_secs(1) {
-            deadline + Duration::from_millis(100)
+        let (origin, now_ms) = coarse_clock();
+        let now = origin + Duration::from_millis(now_ms);
+        let coarse = deadline.saturating_duration_since(now) >= Duration::from_secs(1);
+        let (schedule, sched_offset_ms) = if coarse {
+            let sched_ms = deadline
+                .saturating_duration_since(origin)
+                .as_millis()
+                .min(u64::MAX as u128) as u64
+                + 100;
+            (origin + Duration::from_millis(sched_ms), sched_ms)
         } else {
-            deadline
+            (deadline, 0)
         };
         Box::pin(CoarseSleep {
             inner: Box::pin(tokio::time::sleep_until(Instant::from_std(schedule))),
             scheduled_at: schedule,
+            sched_offset_ms,
+            coarse,
+            armed: false,
+            waker: None,
         })
     }
 
@@ -96,20 +154,29 @@ impl hyper::rt::Timer for CoarseHyperTimer {
 
     fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, new_deadline: std::time::Instant) {
         if let Some(mut sleep) = sleep.as_mut().downcast_mut_pin::<CoarseSleep>() {
-            let now = coarse_now_std();
-            let coarse = new_deadline.saturating_duration_since(now) >= Duration::from_secs(1);
+            let (origin, now_ms) = coarse_clock();
+            let deadline_ms = new_deadline
+                .saturating_duration_since(origin)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let coarse = deadline_ms.saturating_sub(now_ms) >= 1000;
             if coarse
-                && sleep.scheduled_at >= new_deadline
-                && sleep.scheduled_at <= new_deadline + Duration::from_millis(100)
+                && sleep.coarse
+                && sleep.sched_offset_ms >= deadline_ms
+                && sleep.sched_offset_ms <= deadline_ms.saturating_add(100)
             {
                 return;
             }
-            let schedule = if coarse {
-                new_deadline + Duration::from_millis(100)
+            let (schedule, sched_offset_ms) = if coarse {
+                let sched_ms = deadline_ms.saturating_add(100);
+                (origin + Duration::from_millis(sched_ms), sched_ms)
             } else {
-                new_deadline
+                (new_deadline, 0)
             };
             sleep.scheduled_at = schedule;
+            sleep.sched_offset_ms = sched_offset_ms;
+            sleep.coarse = coarse;
+            sleep.armed = false;
             sleep.inner.as_mut().reset(Instant::from_std(schedule));
         } else {
             *sleep = self.sleep_until(new_deadline);
@@ -319,7 +386,11 @@ impl Drop for Tunnel {
 pub(super) struct Deadline {
     timer: Option<Pin<Box<Sleep>>>,
     active: bool,
+    waker_armed: bool,
+    waker: Option<std::task::Waker>,
     duration: Duration,
+    coarse_until_ms: u64,
+    coarse_sched_ms: u64,
     deadline_at: Option<Instant>,
     scheduled_at: Option<Instant>,
 }
@@ -334,12 +405,12 @@ impl Deadline {
     pub(super) fn arm(&mut self, duration: Duration) {
         if !self.active || self.duration != duration {
             self.duration = duration;
-            let now = if duration >= Duration::from_secs(1) {
-                coarse_tokio_now()
+            if duration >= Duration::from_secs(1) {
+                let dur_ms = duration.as_millis().min(u64::MAX as u128) as u64;
+                self.coarse_until_ms = coarse_offset_ms().saturating_add(dur_ms);
             } else {
-                Instant::now()
-            };
-            self.deadline_at = Some(now + duration);
+                self.deadline_at = Some(Instant::now() + duration);
+            }
             self.active = true;
         }
     }
@@ -347,77 +418,131 @@ impl Deadline {
     #[inline]
     pub(super) fn restart(&mut self) {
         if self.active {
-            let now = if self.duration >= Duration::from_secs(1) {
-                coarse_tokio_now()
+            if self.duration >= Duration::from_secs(1) {
+                let dur_ms = self.duration.as_millis().min(u64::MAX as u128) as u64;
+                self.coarse_until_ms = coarse_offset_ms().saturating_add(dur_ms);
             } else {
-                Instant::now()
-            };
-            self.deadline_at = Some(now + self.duration);
+                self.deadline_at = Some(Instant::now() + self.duration);
+            }
         }
     }
 
+    #[inline]
     pub(super) fn check(
         &mut self,
         cx: &mut Context<'_>,
         duration: Duration,
     ) -> Poll<io::Result<()>> {
+        if duration >= Duration::from_secs(1) {
+            let now_ms = coarse_offset_ms();
+            if !self.active || self.duration != duration {
+                self.duration = duration;
+                let dur_ms = duration.as_millis().min(u64::MAX as u128) as u64;
+                self.coarse_until_ms = now_ms.saturating_add(dur_ms);
+                self.active = true;
+            }
+            let until_ms = self.coarse_until_ms;
+            let reuse = self.timer.is_some()
+                && self.coarse_sched_ms >= until_ms
+                && self.coarse_sched_ms <= until_ms.saturating_add(100);
+            if reuse
+                && self.waker_armed
+                && now_ms < until_ms
+                && self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                return Poll::Pending;
+            }
+            if !reuse {
+                let sched_ms = until_ms.saturating_add(100);
+                let schedule =
+                    Instant::from_std(coarse_clock().0 + Duration::from_millis(sched_ms));
+                self.coarse_sched_ms = sched_ms;
+                self.scheduled_at = Some(schedule);
+                self.waker_armed = false;
+                if let Some(timer) = &mut self.timer {
+                    timer.as_mut().reset(schedule);
+                } else {
+                    self.timer = Some(Box::pin(tokio::time::sleep_until(schedule)));
+                }
+            }
+            if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
+                self.waker_armed = false;
+                let now_ms = coarse_offset_ms();
+                if self.coarse_until_ms > now_ms {
+                    let sched_ms = self.coarse_until_ms.saturating_add(100);
+                    let schedule =
+                        Instant::from_std(coarse_clock().0 + Duration::from_millis(sched_ms));
+                    self.coarse_sched_ms = sched_ms;
+                    self.scheduled_at = Some(schedule);
+                    self.timer.as_mut().unwrap().as_mut().reset(schedule);
+                    if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
+                        self.coarse_sched_ms = 0;
+                        self.scheduled_at = None;
+                        return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                    }
+                    self.waker_armed = true;
+                    match &mut self.waker {
+                        Some(w) => w.clone_from(cx.waker()),
+                        None => self.waker = Some(cx.waker().clone()),
+                    }
+                    return Poll::Pending;
+                }
+                self.coarse_sched_ms = 0;
+                self.scheduled_at = None;
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            self.waker_armed = true;
+            match &mut self.waker {
+                Some(w) => w.clone_from(cx.waker()),
+                None => self.waker = Some(cx.waker().clone()),
+            }
+            return Poll::Pending;
+        }
+
         if !self.active || self.duration != duration || self.deadline_at.is_none() {
             self.duration = duration;
-            let now = if duration >= Duration::from_secs(1) {
-                coarse_tokio_now()
-            } else {
-                Instant::now()
-            };
-            self.deadline_at = Some(now + duration);
+            self.deadline_at = Some(Instant::now() + duration);
             self.active = true;
         }
         let until = self.deadline_at.unwrap();
-        let reuse = self.timer.is_some()
-            && self.scheduled_at.is_some_and(|prev| {
-                if duration >= Duration::from_secs(1) {
-                    prev >= until && prev <= until + Duration::from_millis(100)
-                } else {
-                    prev == until
-                }
-            });
+        let reuse = self.timer.is_some() && self.scheduled_at.is_some_and(|prev| prev == until);
         if !reuse {
-            let schedule = if duration >= Duration::from_secs(1) {
-                until + Duration::from_millis(100)
-            } else {
-                until
-            };
-            self.scheduled_at = Some(schedule);
+            self.scheduled_at = Some(until);
+            self.coarse_sched_ms = 0;
+            self.waker_armed = false;
             if let Some(timer) = &mut self.timer {
-                timer.as_mut().reset(schedule);
+                timer.as_mut().reset(until);
             } else {
-                self.timer = Some(Box::pin(tokio::time::sleep_until(schedule)));
+                self.timer = Some(Box::pin(tokio::time::sleep_until(until)));
             }
         }
         if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
-            let now = if duration >= Duration::from_secs(1) {
-                coarse_tokio_now()
-            } else {
-                Instant::now()
-            };
+            self.waker_armed = false;
+            let now = Instant::now();
             if let Some(target) = self.deadline_at
                 && target > now
             {
-                let schedule = if duration >= Duration::from_secs(1) {
-                    target + Duration::from_millis(100)
-                } else {
-                    target
-                };
-                self.scheduled_at = Some(schedule);
-                self.timer.as_mut().unwrap().as_mut().reset(schedule);
+                self.scheduled_at = Some(target);
+                self.timer.as_mut().unwrap().as_mut().reset(target);
                 if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
                     self.scheduled_at = None;
                     return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+                self.waker_armed = true;
+                match &mut self.waker {
+                    Some(w) => w.clone_from(cx.waker()),
+                    None => self.waker = Some(cx.waker().clone()),
                 }
                 return Poll::Pending;
             }
             self.scheduled_at = None;
             Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
         } else {
+            self.waker_armed = true;
+            match &mut self.waker {
+                Some(w) => w.clone_from(cx.waker()),
+                None => self.waker = Some(cx.waker().clone()),
+            }
             Poll::Pending
         }
     }

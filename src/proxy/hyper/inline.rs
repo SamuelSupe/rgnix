@@ -35,6 +35,8 @@ struct Idle {
 
 type IdleBuckets = Vec<(SocketAddr, Vec<Idle>)>;
 
+type ConnectFuture = Pin<Box<dyn Future<Output = Result<(Exchange, Duration), Failure>> + Send>>;
+
 pub(crate) struct Client {
     connector: Connector,
     observer: Observer,
@@ -102,51 +104,40 @@ impl Client {
         }
     }
 
-    async fn checkout(&self, address: SocketAddr) -> Result<(Exchange, bool, Duration), Failure> {
-        let now = self.expiry_now();
+    fn pop_idle(&self, address: SocketAddr, now: Instant) -> Option<Exchange> {
         loop {
-            let idle = {
+            let entry = {
                 let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
                 idle.iter()
                     .position(|(key, _)| *key == address)
                     .and_then(|i| idle[i].1.pop())
-            };
-            let Some(entry) = idle else {
-                break;
-            };
-            if entry.expires <= now {
-                continue;
-            }
-            let Idle { mut exchange, .. } = entry;
-            // The connection has no request queued yet. Polling it detects a
-            // buffered EOF or unsolicited response before any new bytes are sent.
-            let open = futures::future::poll_fn(|cx| {
-                Poll::Ready(exchange.connection.poll_idle(cx).is_pending())
-            })
-            .await;
-            if open && exchange.connection.is_ready() {
-                return Ok((exchange, true, Duration::ZERO));
+            }?;
+            if entry.expires > now {
+                return Some(entry.exchange);
             }
         }
-        let dial_started = Instant::now();
-        let io = self
-            .connector
-            .connect(address)
-            .await
-            .map_err(Failure::connect)?;
-        let (sender, connection) = http1::handshake(io)
-            .await
-            .map_err(|e| Failure::connect(e.into()))?;
-        let connection = connection.into_inline();
-        drop(sender);
-        Ok((
-            Exchange {
-                connection: Box::pin(connection),
-                address,
-            },
-            false,
-            dial_started.elapsed(),
-        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn connect_new(&self, address: SocketAddr) -> ConnectFuture {
+        let connector = self.connector.clone();
+        Box::pin(async move {
+            let dial_started = Instant::now();
+            let io = connector.connect(address).await.map_err(Failure::connect)?;
+            let (sender, connection) = http1::handshake(io)
+                .await
+                .map_err(|e| Failure::connect(e.into()))?;
+            let connection = connection.into_inline();
+            drop(sender);
+            Ok((
+                Exchange {
+                    connection: Box::pin(connection),
+                    address,
+                },
+                dial_started.elapsed(),
+            ))
+        })
     }
 
     fn put(&self, exchange: Exchange, finished: Instant) {
@@ -207,13 +198,71 @@ impl Client {
         }
     }
 
-    pub async fn request(
-        self: &Arc<Self>,
+    fn finish_response(
+        self: Arc<Self>,
+        exchange: Exchange,
+        response: Response<Incoming>,
+    ) -> (Response<Payload>, Instant) {
+        let received = Instant::now();
+        let (parts, body) = response.into_parts();
+        // This is the same readiness invariant as legacy finish_response:
+        // a ready sender has finished upstream framing. Buffered Incoming bytes
+        // are independently owned and do not require the connection to advance.
+        if exchange.connection.is_ready() {
+            let expiry = if self.keepalive >= Duration::from_secs(1) {
+                self.expiry_now()
+            } else {
+                received
+            };
+            self.put(exchange, expiry);
+            return (
+                Response::from_parts(parts, Payload::Incoming(body)),
+                received,
+            );
+        }
+        let mut body = InlineBody {
+            body,
+            exchange: (!exchange.connection.is_closed()).then_some(exchange),
+            pool: self,
+        };
+        if body.body.is_end_stream() {
+            body.finish(None);
+        }
+        (Response::from_parts(parts, Payload::Inline(body)), received)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn connect_and_request(
+        self: Arc<Self>,
+        request: Request<RequestBody>,
+        address: SocketAddr,
+    ) -> RequestBoxFuture {
+        Box::pin(async move {
+            let (mut exchange, connect_elapsed) = self.connect_new(address).await?;
+            (self.observer)(false, connect_elapsed);
+            exchange
+                .connection
+                .start_request(request)
+                .map_err(|error| Failure {
+                    error: error.into(),
+                    connect: false,
+                })?;
+            let response = futures::future::poll_fn(|cx| exchange.connection.poll_response(cx))
+                .await
+                .map_err(|e| Failure {
+                    error: e.into(),
+                    connect: false,
+                })?;
+            Ok(self.finish_response(exchange, response))
+        })
+    }
+
+    pub fn request(
+        self: Arc<Self>,
         mut request: Request<RequestBody>,
         address: SocketAddr,
-    ) -> Result<(Response<Payload>, Instant), Failure> {
-        let (mut exchange, reused, connect_elapsed) = self.checkout(address).await?;
-        (self.observer)(reused, connect_elapsed);
+    ) -> RequestFuture {
         if request.uri().scheme().is_some()
             || request.uri().authority().is_some()
             || request.uri().path_and_query().is_none()
@@ -228,45 +277,95 @@ impl Client {
                 },
             );
         }
-        exchange
-            .connection
-            .start_request(request)
-            .map_err(|error| Failure {
-                error: error.into(),
-                connect: false,
-            })?;
-        let response = futures::future::poll_fn(|cx| exchange.connection.poll_response(cx))
-            .await
-            .map_err(|e| Failure {
-                error: e.into(),
-                connect: false,
-            })?;
-        let received = Instant::now();
-        let (parts, body) = response.into_parts();
-        // This is the same readiness invariant as legacy finish_response:
-        // a ready sender has finished upstream framing. Buffered Incoming bytes
-        // are independently owned and do not require the connection to advance.
-        if exchange.connection.is_ready() {
-            let expiry = if self.keepalive >= Duration::from_secs(1) {
-                self.expiry_now()
-            } else {
-                received
-            };
-            self.put(exchange, expiry);
-            return Ok((
-                Response::from_parts(parts, Payload::Incoming(body)),
-                received,
-            ));
+        RequestFuture {
+            state: RequestState::Idle {
+                client: Some(self),
+                address,
+                pending: Some(request),
+                exchange: None,
+            },
         }
-        let mut body = InlineBody {
-            body,
-            exchange: (!exchange.connection.is_closed()).then_some(exchange),
-            pool: self.clone(),
-        };
-        if body.body.is_end_stream() {
-            body.finish(None);
+    }
+}
+
+type RequestBoxFuture = Pin<
+    Box<dyn std::future::Future<Output = Result<(Response<Payload>, Instant), Failure>> + Send>,
+>;
+
+pub(crate) struct RequestFuture {
+    state: RequestState,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum RequestState {
+    Idle {
+        client: Option<Arc<Client>>,
+        address: SocketAddr,
+        pending: Option<Request<RequestBody>>,
+        exchange: Option<Exchange>,
+    },
+    Slow(RequestBoxFuture),
+}
+
+impl std::future::Future for RequestFuture {
+    type Output = Result<(Response<Payload>, Instant), Failure>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut self.state {
+            RequestState::Idle {
+                client,
+                address,
+                pending,
+                exchange,
+            } => {
+                if exchange.is_none() {
+                    let c = client.as_ref().unwrap();
+                    let now = c.expiry_now();
+                    while let Some(mut candidate) = c.pop_idle(*address, now) {
+                        if candidate.connection.poll_idle(cx).is_pending()
+                            && candidate.connection.is_ready()
+                        {
+                            (c.observer)(true, Duration::ZERO);
+                            if let Err(error) =
+                                candidate.connection.start_request(pending.take().unwrap())
+                            {
+                                return Poll::Ready(Err(Failure {
+                                    error: error.into(),
+                                    connect: false,
+                                }));
+                            }
+                            *exchange = Some(candidate);
+                            break;
+                        }
+                    }
+                    if exchange.is_none() {
+                        let slow = client
+                            .take()
+                            .unwrap()
+                            .connect_and_request(pending.take().unwrap(), *address);
+                        self.state = RequestState::Slow(slow);
+                        let RequestState::Slow(fut) = &mut self.state else {
+                            unreachable!()
+                        };
+                        return fut.as_mut().poll(cx);
+                    }
+                }
+                let conn = exchange.as_mut().unwrap();
+                match conn.connection.poll_response(cx) {
+                    Poll::Ready(Ok(response)) => {
+                        let c = client.take().unwrap();
+                        let ex = exchange.take().unwrap();
+                        Poll::Ready(Ok(c.finish_response(ex, response)))
+                    }
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(Failure {
+                        error: error.into(),
+                        connect: false,
+                    })),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            RequestState::Slow(fut) => fut.as_mut().poll(cx),
         }
-        Ok((Response::from_parts(parts, Payload::Inline(body)), received))
     }
 }
 

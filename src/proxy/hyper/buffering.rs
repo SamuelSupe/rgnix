@@ -74,6 +74,7 @@ pub(crate) fn wrap(
     .flatten();
     let (parts, mut body) = response.into_parts();
     let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
+    let mut first: Option<Bytes> = None;
     let mut initial = Vec::new();
     let mut pending_overflow: Option<Bytes> = None;
     let mut pending_trailer: Option<http::HeaderMap> = None;
@@ -84,9 +85,6 @@ pub(crate) fn wrap(
     {
         let waker = futures::task::noop_waker_ref();
         let mut cx = Context::from_waker(waker);
-        if let Some(len) = length {
-            initial.reserve(len as usize);
-        }
         loop {
             match Pin::new(&mut body).poll_frame(&mut cx) {
                 Poll::Ready(Some(Ok(frame))) => {
@@ -97,28 +95,48 @@ pub(crate) fn wrap(
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
                     {
-                        if initial.len().saturating_add(data.len()) > mem_budget {
+                        let current_len = first.as_ref().map_or(initial.len(), Bytes::len);
+                        if current_len.saturating_add(data.len()) > mem_budget {
                             pending_overflow = Some(data);
                             break;
                         }
-                        initial.extend_from_slice(&data);
+                        if first.is_none() && initial.is_empty() {
+                            if body.is_end_stream() {
+                                return Response::from_parts(parts, Payload::Full(Full::new(data)));
+                            }
+                            first = Some(data);
+                        } else {
+                            if let Some(prev) = first.take() {
+                                initial.reserve(
+                                    length.unwrap_or(0).max((prev.len() + data.len()) as u64)
+                                        as usize,
+                                );
+                                initial.extend_from_slice(&prev);
+                            }
+                            initial.extend_from_slice(&data);
+                        }
                     }
                     if body.is_end_stream() {
-                        return Response::from_parts(
-                            parts,
-                            Payload::Full(Full::new(Bytes::from(initial))),
-                        );
+                        let bytes = if let Some(chunk) = first {
+                            chunk
+                        } else {
+                            Bytes::from(initial)
+                        };
+                        return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
                     }
                 }
                 Poll::Ready(None) => {
-                    return Response::from_parts(
-                        parts,
-                        Payload::Full(Full::new(Bytes::from(initial))),
-                    );
+                    let bytes = if let Some(chunk) = first {
+                        chunk
+                    } else {
+                        Bytes::from(initial)
+                    };
+                    return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
                 }
                 Poll::Ready(Some(Err(err))) => {
                     let err_msg = err;
-                    let prefix = (!initial.is_empty()).then(|| Bytes::from(initial));
+                    let prefix =
+                        first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
                     let stream = futures::stream::iter(
                         prefix
                             .into_iter()
@@ -140,7 +158,7 @@ pub(crate) fn wrap(
         1
     };
     let (send, receive) = mpsc::channel(slots);
-    let initial_bytes = (!initial.is_empty()).then(|| Bytes::from(initial));
+    let initial_bytes = first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
     let task = tokio::spawn(async move {
         let pump = async {
             let mut pre = Prebuffered {
@@ -215,13 +233,119 @@ pub(crate) fn wrap(
     Response::from_parts(parts, stream_payload(stream, length))
 }
 
-pub(super) async fn coalesce_or_wrap(
+struct CoalesceState {
+    parts: Option<http::response::Parts>,
+    body: Payload,
+    first: Option<Bytes>,
+    buf: Vec<u8>,
+    expected: usize,
+    length: Option<u64>,
+    mem_budget: usize,
+}
+
+pub(super) struct CoalescePending {
+    state: CoalesceState,
+    policy: crate::cache::Policy,
+    read_timeout: Duration,
+}
+
+enum CoalesceStep {
+    Done(Response<Payload>),
+    Pending,
+}
+
+impl CoalesceState {
+    fn step(
+        &mut self,
+        next: Option<Result<Frame<Bytes>, BoxError>>,
+        policy: &crate::cache::Policy,
+        read_timeout: Duration,
+    ) -> Result<CoalesceStep, BoxError> {
+        use hyper::body::Body;
+        let Some(frame) = next else {
+            let body_bytes = if let Some(chunk) = self.first.take() {
+                chunk
+            } else {
+                Bytes::from(std::mem::take(&mut self.buf))
+            };
+            return Ok(CoalesceStep::Done(Response::from_parts(
+                self.parts.take().unwrap(),
+                Payload::Full(Full::new(body_bytes)),
+            )));
+        };
+        let frame = frame?;
+        if let Some(trailers) = frame.trailers_ref() {
+            let trailers = trailers.clone();
+            let prefix = self.first.take().or_else(|| {
+                (!self.buf.is_empty()).then(|| Bytes::from(std::mem::take(&mut self.buf)))
+            });
+            let stream = futures::stream::iter(
+                prefix
+                    .into_iter()
+                    .map(|b| Ok(Frame::data(b)))
+                    .chain(std::iter::once(Ok(Frame::trailers(trailers)))),
+            );
+            return Ok(CoalesceStep::Done(Response::from_parts(
+                self.parts.take().unwrap(),
+                stream_payload(stream, self.length),
+            )));
+        }
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            let current_len = self.first.as_ref().map_or(self.buf.len(), Bytes::len);
+            if current_len.saturating_add(data.len()) > self.mem_budget {
+                let prefix = self.first.take().or_else(|| {
+                    (!self.buf.is_empty()).then(|| Bytes::from(std::mem::take(&mut self.buf)))
+                });
+                let empty_body = Payload::Full(Full::new(Bytes::new()));
+                let rebuilt = Response::from_parts(
+                    self.parts.take().unwrap(),
+                    std::mem::replace(&mut self.body, empty_body),
+                );
+                return Ok(CoalesceStep::Done(wrap_with_pre(
+                    rebuilt,
+                    policy,
+                    read_timeout,
+                    None,
+                    None,
+                    prefix,
+                    Some(data),
+                )));
+            }
+            if self.first.is_none() && self.buf.is_empty() {
+                if self.body.is_end_stream() {
+                    return Ok(CoalesceStep::Done(Response::from_parts(
+                        self.parts.take().unwrap(),
+                        Payload::Full(Full::new(data)),
+                    )));
+                }
+                self.first = Some(data);
+            } else {
+                if let Some(prev) = self.first.take() {
+                    self.buf.reserve(self.expected.max(prev.len() + data.len()));
+                    self.buf.extend_from_slice(&prev);
+                }
+                self.buf.extend_from_slice(&data);
+                if self.body.is_end_stream() {
+                    return Ok(CoalesceStep::Done(Response::from_parts(
+                        self.parts.take().unwrap(),
+                        Payload::Full(Full::new(Bytes::from(std::mem::take(&mut self.buf)))),
+                    )));
+                }
+            }
+        }
+        Ok(CoalesceStep::Pending)
+    }
+}
+
+pub(super) fn try_coalesce_sync(
     mut response: Response<Payload>,
     policy: &crate::cache::Policy,
     read_timeout: Duration,
     has_accel_buffering: bool,
     has_accel_expires: bool,
-) -> Result<Response<Payload>, BoxError> {
+) -> Result<Result<Response<Payload>, Box<CoalescePending>>, BoxError> {
     use hyper::body::Body;
     let enabled = if has_accel_buffering {
         buffering_enabled(response.headers(), policy.buffering)
@@ -244,7 +368,7 @@ pub(super) async fn coalesce_or_wrap(
         || mem_budget == 0
         || length.is_none_or(|l| l > mem_budget as u64)
     {
-        return Ok(wrap(response, policy, read_timeout, None, None));
+        return Ok(Ok(wrap(response, policy, read_timeout, None, None)));
     }
     if has_accel_buffering {
         response.headers_mut().remove("x-accel-buffering");
@@ -252,90 +376,75 @@ pub(super) async fn coalesce_or_wrap(
     if has_accel_expires {
         response.headers_mut().remove("x-accel-expires");
     }
-    let (parts, mut body) = response.into_parts();
-    let expected = length.unwrap_or(0) as usize;
-    let mut first: Option<Bytes> = None;
-    let mut buf = Vec::new();
+    let (parts, body) = response.into_parts();
+    let mut state = CoalesceState {
+        parts: Some(parts),
+        body,
+        first: None,
+        buf: Vec::new(),
+        expected: length.unwrap_or(0) as usize,
+        length,
+        mem_budget,
+    };
     let waker = futures::task::noop_waker_ref();
     loop {
         let ready = {
             let mut cx = Context::from_waker(waker);
-            futures::Future::poll(std::pin::pin!(body.frame()), &mut cx)
+            Pin::new(&mut state.body).poll_frame(&mut cx)
         };
-        let next = match ready {
-            Poll::Ready(next) => next,
-            Poll::Pending if read_timeout.is_zero() => body.frame().await,
-            Poll::Pending => tokio::time::timeout(read_timeout, body.frame())
-                .await
-                .map_err(|_| -> BoxError {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream body timed out")
-                        .into()
-                })?,
+        let Poll::Ready(next) = ready else {
+            return Ok(Err(Box::new(CoalescePending {
+                state,
+                policy: policy.clone(),
+                read_timeout,
+            })));
         };
-        let Some(frame) = next else {
-            let body_bytes = if let Some(chunk) = first.take() {
-                chunk
-            } else {
-                Bytes::from(buf)
-            };
-            return Ok(Response::from_parts(
-                parts,
-                Payload::Full(Full::new(body_bytes)),
-            ));
-        };
-        let frame = frame?;
-        if let Some(trailers) = frame.trailers_ref() {
-            let trailers = trailers.clone();
-            let prefix = first
-                .take()
-                .or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
-            let stream = futures::stream::iter(
-                prefix
-                    .into_iter()
-                    .map(|b| Ok(Frame::data(b)))
-                    .chain(std::iter::once(Ok(Frame::trailers(trailers)))),
-            );
-            return Ok(Response::from_parts(parts, stream_payload(stream, length)));
-        }
-        if let Ok(data) = frame.into_data()
-            && !data.is_empty()
-        {
-            let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
-            if current_len.saturating_add(data.len()) > mem_budget {
-                let prefix = first
-                    .take()
-                    .or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
-                let rebuilt = Response::from_parts(parts, body);
-                return Ok(wrap_with_pre(
-                    rebuilt,
-                    policy,
-                    read_timeout,
-                    None,
-                    None,
-                    prefix,
-                    Some(data),
-                ));
-            }
-            if first.is_none() && buf.is_empty() {
-                if body.is_end_stream() {
-                    return Ok(Response::from_parts(parts, Payload::Full(Full::new(data))));
-                }
-                first = Some(data);
-            } else {
-                if let Some(prev) = first.take() {
-                    buf.reserve(expected.max(prev.len() + data.len()));
-                    buf.extend_from_slice(&prev);
-                }
-                buf.extend_from_slice(&data);
-                if body.is_end_stream() {
-                    return Ok(Response::from_parts(
-                        parts,
-                        Payload::Full(Full::new(Bytes::from(buf))),
-                    ));
-                }
-            }
+        if let CoalesceStep::Done(resp) = state.step(next, policy, read_timeout)? {
+            return Ok(Ok(resp));
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn coalesce_slow(
+    mut pending: Box<CoalescePending>,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Response<Payload>, BoxError>> + Send>> {
+    Box::pin(async move {
+        use hyper::body::Body;
+        let inline_timed = matches!(pending.state.body, Payload::Inline(_));
+        let waker = futures::task::noop_waker_ref();
+        loop {
+            let ready = {
+                let mut cx = Context::from_waker(waker);
+                Pin::new(&mut pending.state.body).poll_frame(&mut cx)
+            };
+            let next = match ready {
+                Poll::Ready(next) => next,
+                Poll::Pending if inline_timed || pending.read_timeout.is_zero() => {
+                    pending.state.body.frame().await
+                }
+                Poll::Pending => {
+                    tokio::time::timeout(pending.read_timeout, pending.state.body.frame())
+                        .await
+                        .map_err(|_| -> BoxError {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upstream body timed out",
+                            )
+                            .into()
+                        })?
+                }
+            };
+            if let CoalesceStep::Done(resp) =
+                pending
+                    .state
+                    .step(next, &pending.policy, pending.read_timeout)?
+            {
+                return Ok(resp);
+            }
+        }
+    })
 }
 
 fn wrap_with_pre(

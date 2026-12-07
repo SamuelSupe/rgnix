@@ -20,6 +20,50 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn serve_h1(
+    listener: &Arc<Listener>,
+    request: Request<Payload>,
+    peer: SocketAddr,
+    connection: &Arc<Connection>,
+) -> super::plain::PlainFuture {
+    if let Some(lease) = &connection.admission {
+        lease.established();
+    }
+    if matches!(
+        request.version(),
+        http::Version::HTTP_10 | http::Version::HTTP_11
+    ) {
+        connection.request_active.store(true, Ordering::Relaxed);
+    }
+    if let Some(selected) = super::plain::select(listener, &request, connection.tls)
+        && let Some(permit_shard) = listener
+            .shared
+            .requests
+            .try_acquire_worker_shard(listener.worker)
+    {
+        return super::plain::serve_h1(listener, request, connection, selected, permit_shard);
+    }
+    super::plain::PlainFuture::from_slow(serve_full_owned(
+        listener.clone(),
+        request,
+        peer,
+        connection.clone(),
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn serve_full_owned(
+    listener: Arc<Listener>,
+    request: Request<Payload>,
+    peer: SocketAddr,
+    connection: Arc<Connection>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Response<ResponseBody>, Infallible>> + Send>,
+> {
+    Box::pin(async move { serve_full(&listener, request, peer, connection).await })
+}
+
 pub(crate) async fn serve(
     listener: &Listener,
     request: Request<Payload>,
