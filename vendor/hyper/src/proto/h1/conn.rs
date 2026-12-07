@@ -637,6 +637,11 @@ where
         }
     }
 
+    #[cfg(feature = "client")]
+    pub(crate) fn set_on_informational(&mut self, info: crate::ext::OnInformational) {
+        self.state.on_informational = Some(info);
+    }
+
     #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
     pub(crate) fn write_informational(&mut self, response: http::Response<()>) {
         debug_assert!(T::should_read_first() && self.can_write_head());
@@ -734,8 +739,12 @@ where
 
                 #[cfg(feature = "client")]
                 {
-                    self.state.on_informational =
-                        crate::ext::OnInformational::take(&mut head.extensions);
+                    if !head.extensions.is_empty() {
+                        self.state.on_informational =
+                            crate::ext::OnInformational::take(&mut head.extensions);
+                    } else {
+                        self.state.on_informational = None;
+                    }
                 }
 
                 Some(encoder)

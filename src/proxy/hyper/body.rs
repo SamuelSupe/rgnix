@@ -17,6 +17,7 @@ use std::{
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) enum Payload {
     Incoming(Incoming),
+    Inline(super::inline::InlineBody),
     Full(Full<Bytes>),
     Stream(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>),
     #[cfg(target_os = "linux")]
@@ -35,6 +36,7 @@ impl Body for Payload {
             Self::Incoming(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|f| f.map(|r| r.map_err(Into::into))),
+            Self::Inline(body) => Pin::new(body).poll_frame(cx),
             Self::Full(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|f| f.map(|r| r.map_err(|never| match never {}))),
@@ -46,6 +48,7 @@ impl Body for Payload {
             #[cfg(target_os = "linux")]
             Self::SendFile(_) => SizeHint::with_exact(0),
             Self::Incoming(b) => b.size_hint(),
+            Self::Inline(b) => b.size_hint(),
             Self::Full(b) => b.size_hint(),
             Self::Stream(b) => b.size_hint(),
         }
@@ -55,6 +58,7 @@ impl Body for Payload {
             #[cfg(target_os = "linux")]
             Self::SendFile(_) => true,
             Self::Incoming(b) => b.is_end_stream(),
+            Self::Inline(b) => b.is_end_stream(),
             Self::Full(b) => b.is_end_stream(),
             Self::Stream(b) => b.is_end_stream(),
         }
@@ -468,19 +472,20 @@ pub(crate) struct ResponseBody {
     connection: Arc<Connection>,
     done: bool,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    read: super::io::Deadline,
+    read: Option<Box<super::io::Deadline>>,
     timeout: Duration,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResponseGuard {
     Full(Box<RequestGuard>),
-    Plain(Box<super::plain::Guard>),
+    Plain(super::plain::Guard),
 }
 impl ResponseGuard {
-    pub fn finish(&mut self, delivered: bool) {
+    pub fn finish(&mut self, delivered: bool, io_failure: u8) {
         match self {
             Self::Full(guard) => guard.finish(delivered),
-            Self::Plain(guard) => guard.finish(delivered),
+            Self::Plain(guard) => guard.finish(delivered, io_failure),
         }
     }
     pub fn version(&self) -> http::Version {
@@ -492,7 +497,7 @@ impl ResponseGuard {
     pub fn keepalive(&self) -> Duration {
         match self {
             Self::Full(guard) => guard.keepalive,
-            Self::Plain(guard) => guard.route.settings.keepalive,
+            Self::Plain(guard) => guard.route().settings.keepalive,
         }
     }
     pub(super) fn set_error(&mut self, error: Box<crate::error::Error>) {
@@ -513,10 +518,15 @@ impl ResponseGuard {
             Self::Plain(_) => false,
         }
     }
-    pub(super) fn counts(&self) -> &Counters {
+    #[inline]
+    pub(super) fn add_response_bytes(&mut self, n: u64) {
         match self {
-            Self::Full(guard) => &guard.counts,
-            Self::Plain(guard) => &guard.counts,
+            Self::Full(guard) => {
+                guard.counts.response.fetch_add(n, Ordering::Relaxed);
+            }
+            Self::Plain(guard) => {
+                guard.response_bytes = guard.response_bytes.saturating_add(n);
+            }
         }
     }
 }
@@ -535,13 +545,13 @@ impl ResponseBody {
     pub fn settings(&self) -> Option<&crate::model::Settings> {
         match self.guard.as_ref()? {
             ResponseGuard::Full(g) => g.ctx.route.as_ref().map(|r| &r.settings),
-            ResponseGuard::Plain(g) => Some(&g.route.settings),
+            ResponseGuard::Plain(g) => Some(&g.route().settings),
         }
     }
     #[cfg(feature = "http3")]
     pub fn delivered(&mut self) {
         if let Some(mut guard) = self.guard.take() {
-            guard.finish(true);
+            guard.finish(true, 0);
         }
     }
     pub fn new(inner: Payload, guard: Box<RequestGuard>, connection: Arc<Connection>) -> Self {
@@ -560,23 +570,19 @@ impl ResponseBody {
             connection,
             done,
             deadline,
-            read: Default::default(),
+            read: None,
             timeout,
         }
     }
-    pub fn plain(
-        inner: Payload,
-        guard: Box<super::plain::Guard>,
-        connection: Arc<Connection>,
-    ) -> Self {
-        let timeout = guard.route.settings.read_timeout;
+    pub fn plain(inner: Payload, guard: super::plain::Guard, connection: Arc<Connection>) -> Self {
+        let timeout = guard.route().settings.read_timeout;
         Self {
             done: inner.is_end_stream(),
             inner,
             guard: Some(ResponseGuard::Plain(guard)),
             connection,
             deadline: None,
-            read: Default::default(),
+            read: None,
             timeout,
         }
     }
@@ -587,7 +593,7 @@ impl ResponseBody {
             guard: None,
             connection,
             deadline: None,
-            read: Default::default(),
+            read: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -611,7 +617,9 @@ impl Body for ResponseBody {
         let frame = match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => {
                 let timeout = self.timeout;
-                if let Poll::Ready(Err(error)) = self.read.check(cx, timeout) {
+                if let Poll::Ready(Err(error)) =
+                    self.read.get_or_insert_default().check(cx, timeout)
+                {
                     if let Some(guard) = &mut self.guard {
                         guard.set_error(
                             crate::error::Error::explain(
@@ -626,7 +634,9 @@ impl Body for ResponseBody {
                 return Poll::Pending;
             }
             Poll::Ready(frame) => {
-                self.read.clear();
+                if let Some(read) = &mut self.read {
+                    read.clear();
+                }
                 frame
             }
         };
@@ -639,10 +649,7 @@ impl Body for ResponseBody {
                         guard.ctx.grpc_status = Some(super::request::grpc_status(value));
                     }
                     if let Some(data) = frame.data_ref() {
-                        guard
-                            .counts()
-                            .response
-                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        guard.add_response_bytes(data.len() as u64);
                     }
                 }
                 Some(Err(error)) => {
@@ -671,12 +678,13 @@ impl Body for ResponseBody {
 impl Drop for ResponseBody {
     fn drop(&mut self) {
         // A discarded body owns the permits until here and records cancellation once.
-        if let Some(guard) = self.guard.take()
-            && self.done
-            && !guard.deadline_reset()
-            && guard.version() != http::Version::HTTP_3
-        {
-            self.connection.queue(guard);
+        if let Some(mut guard) = self.guard.take() {
+            if self.done && !guard.deadline_reset() && guard.version() != http::Version::HTTP_3 {
+                self.connection.queue(guard);
+            } else {
+                let failure = self.connection.failure.load(Ordering::Relaxed);
+                guard.finish(false, failure);
+            }
         }
     }
 }

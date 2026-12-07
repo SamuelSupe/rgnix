@@ -321,6 +321,9 @@ impl Http1Transaction for Server {
 
             let mut headers = ctx.cached_headers.take().unwrap_or_default();
 
+            #[cfg(feature = "rgnix-extensions")]
+            headers.reserve(headers_len.saturating_add(2));
+            #[cfg(not(feature = "rgnix-extensions"))]
             headers.reserve(headers_len);
 
             for (_index, header) in headers_indices[..headers_len].iter().enumerate() {
@@ -1188,6 +1191,9 @@ impl Http1Transaction for Client {
                 let mut headers = ctx.cached_headers.take().unwrap_or_default();
 
                 let mut keep_alive = version == Version::HTTP_11;
+                let mut has_te = false;
+                let mut cl_count = 0u8;
+                let mut cl_val = None;
 
                 let mut header_case_map = if ctx.preserve_header_case {
                     Some(HeaderCaseMap::default())
@@ -1220,7 +1226,7 @@ impl Http1Transaction for Client {
                     let name = header_name!(&slice[header.name.0..header.name.1]);
                     let value = header_value!(slice.slice(header.value.0..header.value.1));
 
-                    if let header::CONNECTION = name {
+                    if name == header::CONNECTION {
                         // keep_alive was previously set to default for Version
                         if keep_alive {
                             // HTTP/1.1
@@ -1228,6 +1234,13 @@ impl Http1Transaction for Client {
                         } else {
                             // HTTP/1.0
                             keep_alive = headers::connection_keep_alive(&value);
+                        }
+                    } else if name == header::TRANSFER_ENCODING {
+                        has_te = true;
+                    } else if name == header::CONTENT_LENGTH {
+                        cl_count = cl_count.saturating_add(1);
+                        if cl_count == 1 {
+                            cl_val = headers::content_length_parse(&value);
                         }
                     }
 
@@ -1267,7 +1280,9 @@ impl Http1Transaction for Client {
                     headers,
                     extensions,
                 };
-                if let Some((decode, is_upgrade)) = Client::decoder(&head, ctx.req_method)? {
+                if let Some((decode, is_upgrade)) =
+                    Client::decoder(&head, ctx.req_method, has_te, cl_count, cl_val)?
+                {
                     return Ok(Some(ParsedMessage {
                         head,
                         decode,
@@ -1319,8 +1334,18 @@ impl Http1Transaction for Client {
 
         extend(dst, msg.head.subject.0.as_str().as_bytes());
         extend(dst, b" ");
-        //TODO: add API to http::Uri to encode without std::fmt
-        let _ = write!(FastWrite(dst), "{} ", msg.head.subject.1);
+        let uri = &msg.head.subject.1;
+        if uri.scheme().is_none() && uri.authority().is_none() {
+            if let Some(pq) = uri.path_and_query() {
+                extend(dst, pq.as_str().as_bytes());
+                extend(dst, b" ");
+            } else {
+                extend(dst, b"/ ");
+            }
+        } else {
+            //TODO: add API to http::Uri to encode without std::fmt
+            let _ = write!(FastWrite(dst), "{} ", uri);
+        }
 
         match msg.head.version {
             Version::HTTP_10 => extend(dst, b"HTTP/1.0"),
@@ -1370,6 +1395,9 @@ impl Client {
     fn decoder(
         inc: &MessageHead<StatusCode>,
         method: &mut Option<Method>,
+        has_te: bool,
+        cl_count: u8,
+        cl_val: Option<u64>,
     ) -> Result<Option<(DecodedLength, bool)>, Parse> {
         // According to https://tools.ietf.org/html/rfc7230#section-3.3.3
         // 1. HEAD responses, and Status 1xx, 204, and 304 cannot have a body.
@@ -1406,7 +1434,7 @@ impl Client {
             }
         }
 
-        if inc.headers.contains_key(header::TRANSFER_ENCODING) {
+        if has_te {
             // https://tools.ietf.org/html/rfc7230#section-3.3.3
             // If Transfer-Encoding header is present, and 'chunked' is
             // not the final encoding, and this is a Request, then it is
@@ -1420,14 +1448,16 @@ impl Client {
                 trace!("not chunked, read till eof");
                 Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
             }
-        } else if let Some(len) = headers::content_length_parse_all(&inc.headers) {
+        } else if let (1, Some(len)) = (cl_count, cl_val) {
             Ok(Some((DecodedLength::checked_new(len)?, false)))
-        } else if inc.headers.contains_key(header::CONTENT_LENGTH) {
-            debug!("illegal Content-Length header");
-            Err(Parse::content_length_invalid())
-        } else {
+        } else if cl_count == 0 {
             trace!("neither Transfer-Encoding nor Content-Length");
             Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
+        } else if let Some(len) = headers::content_length_parse_all(&inc.headers) {
+            Ok(Some((DecodedLength::checked_new(len)?, false)))
+        } else {
+            debug!("illegal Content-Length header");
+            Err(Parse::content_length_invalid())
         }
     }
     fn set_length(head: &mut RequestHead, body: Option<BodyLength>) -> Encoder {

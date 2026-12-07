@@ -83,7 +83,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1.98-bookworm
+    container: rust:1.98-trixie
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +95,7 @@ jobs:
           apt-get update && apt-get install -y cmake pkg-config libssl-dev openssl curl python3 python3-grpcio python3-brotli python3-h2 python3-venv logrotate
           useradd --create-home --uid 10001 rgnix-ci
           chown -R rgnix-ci:rgnix-ci "$GITHUB_WORKSPACE" "$CARGO_HOME"
-      - name: Build and test the native release executable in Bookworm
+      - name: Build and test the native release executable in Debian Trixie (OpenSSL 3.5 LTS)
         run: |
           runuser -u rgnix-ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" bash -euo pipefail <<'CHECKS'
           cargo build --release --locked --features http3,jemalloc -j 2

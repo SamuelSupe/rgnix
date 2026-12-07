@@ -40,6 +40,7 @@ fn dummy_route(id: &str, matcher: PathMatch) -> Arc<Route> {
         },
         settings: Default::default(),
         script: None,
+        plugin_config: None,
         allowed_backends: Default::default(),
     })
 }
@@ -584,5 +585,447 @@ fn bench_p12_multi_regex_routing() {
         dt_seq.as_secs_f64() * 1e3,
         dt_set.as_secs_f64() * 1e3,
         speedup
+    );
+}
+
+/// P13: Wasm v2 `eval_request_fast` + header/cookie/config/meta ABI calls.
+#[ignore]
+#[test]
+fn bench_p13_wasm_v2_hotpath() {
+    use wasm_encoder::{
+        CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
+        FunctionSection, ImportSection, Instruction as I, MemorySection, MemoryType,
+        Module as WasmModule, TypeSection, ValType,
+    };
+    let mut module = WasmModule::new();
+    let mut types = TypeSection::new();
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32], [ValType::I64]); // 0: (ptr, len) -> i64
+    types.ty().function(
+        [
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        [ValType::I64],
+    ); // 1: (ptr, len, idx, out, cap) -> i64
+    types.ty().function(
+        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+        [ValType::I64],
+    ); // 2: (ptr, len, out, cap) -> i64
+    types
+        .ty()
+        .function([ValType::I32, ValType::I32], [ValType::I64]); // 3: (out, cap) -> i64
+    types.ty().function([], [ValType::I32]); // 4: () -> i32
+    module.section(&types);
+
+    let mut imps = ImportSection::new();
+    imps.import("rgnix_v2", "req_header_count", EntityType::Function(0)); // 0
+    imps.import("rgnix_v2", "req_header_get", EntityType::Function(1)); // 1
+    imps.import("rgnix_v2", "req_cookie_get", EntityType::Function(2)); // 2
+    imps.import("rgnix_v2", "config_lookup", EntityType::Function(2)); // 3
+    imps.import("rgnix_v2", "req_meta", EntityType::Function(3)); // 4
+    imps.import("rgnix_v2", "decide_pass", EntityType::Function(4)); // 5
+    module.section(&imps);
+
+    let mut funcs = FunctionSection::new();
+    funcs.function(4);
+    module.section(&funcs);
+
+    let mut mem = MemorySection::new();
+    mem.memory(MemoryType {
+        minimum: 1,
+        maximum: Some(2),
+        memory64: false,
+        shared: false,
+        page_size_log2: None,
+    });
+    module.section(&mem);
+
+    let mut exps = ExportSection::new();
+    exps.export("memory", ExportKind::Memory, 0);
+    exps.export("on_request", ExportKind::Func, 6);
+    module.section(&exps);
+
+    let mut code = CodeSection::new();
+    let mut f = Function::new([]);
+    for ins in [
+        I::I32Const(0),
+        I::I32Const(12),
+        I::Call(0),
+        I::Drop,
+        I::I32Const(0),
+        I::I32Const(12),
+        I::I32Const(0),
+        I::I32Const(512),
+        I::I32Const(128),
+        I::Call(1),
+        I::Drop,
+        I::I32Const(16),
+        I::I32Const(3),
+        I::I32Const(768),
+        I::I32Const(128),
+        I::Call(2),
+        I::Drop,
+        I::I32Const(32),
+        I::I32Const(7),
+        I::I32Const(1024),
+        I::I32Const(128),
+        I::Call(3),
+        I::Drop,
+        I::I32Const(1280),
+        I::I32Const(256),
+        I::Call(4),
+        I::Drop,
+        I::Call(5),
+        I::End,
+    ] {
+        f.instruction(&ins);
+    }
+    code.function(&f);
+    module.section(&code);
+
+    let mut data_bytes = vec![0u8; 64];
+    data_bytes[0..12].copy_from_slice(b"X-Tenant-Env");
+    data_bytes[16..19].copy_from_slice(b"sid");
+    data_bytes[32..39].copy_from_slice(b"vip-key");
+    let mut ds = wasm_encoder::DataSection::new();
+    ds.active(0, &wasm_encoder::ConstExpr::i32_const(0), data_bytes);
+    module.section(&ds);
+    module.section(&CustomSection {
+        name: "rgnix.abi".into(),
+        data: b"2".as_slice().into(),
+    });
+
+    let compiler = script::Compiler::for_runtime(4).unwrap();
+    let wasm = compiler.from_bytes(&module.finish(), true).unwrap();
+    let cfg = Arc::new(script::PluginConfig::from_json_bytes(br#"{"vip-key":"canary"}"#).unwrap());
+    let mut hm = HeaderMap::new();
+    hm.insert("x-tenant-env", "prod".parse().unwrap());
+    hm.append("cookie", "a=1; sid=xyz; b=2".parse().unwrap());
+    hm.insert("user-agent", "bench/1.0".parse().unwrap());
+    let req = Arc::new(RequestData {
+        method: "GET".into(),
+        path: "/api/v2/orders".into(),
+        query: "a=1&b=2".into(),
+        host: "api.example.com".into(),
+        remote_addr: "10.0.0.5".into(),
+        scheme: "https".into(),
+        now_ms: 1_700_000_000_000,
+        headers: script::RequestHeaders::from_http(&hm),
+        ..Default::default()
+    });
+
+    let n = 20_000usize;
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let out = wasm
+            .eval_request_fast(black_box(req.clone()), black_box(Some(cfg.clone())))
+            .unwrap();
+        black_box(out.decision);
+    }
+    let dt = t0.elapsed();
+    println!(
+        "BENCH P13 wasm_v2_hotpath (6 ABI calls/req, {n} calls): {:.3} ms ({:.2} us/op)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / n as f64
+    );
+}
+
+/// P14: TLS handshake telemetry recording (`record_tls_handshake`).
+#[ignore]
+#[test]
+fn bench_p14_tls_handshake_telemetry() {
+    let tel = crate::telemetry::Telemetry::with_workers(
+        crate::otlp::Options {
+            otlp_logs_endpoint: None,
+            otlp_traces_endpoint: None,
+            trace_sample_ratio: 0.0,
+        },
+        4,
+    )
+    .unwrap();
+    let n = 500_000usize;
+    let t0 = Instant::now();
+    for i in 0..n {
+        let grp = if i & 1 == 0 {
+            Some("X25519MLKEM768")
+        } else {
+            Some("X25519")
+        };
+        tel.record_tls_handshake("downstream", "h2", "1.3", black_box(grp));
+    }
+    let dt = t0.elapsed();
+    println!(
+        "BENCH P14 tls_handshake_telemetry ({n} calls): {:.3} ms ({:.4} us/op)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / n as f64
+    );
+}
+
+/// P15: Sharded 64-bucket `Limiter` multi-thread scaling under concurrency.
+#[ignore]
+#[test]
+fn bench_p15_limiter_concurrent_sharded() {
+    let limiter = Arc::new(Limiter::default());
+    limiter.set_capacity(65_536);
+    let policy = TrafficPolicy {
+        rate: Some(Rate {
+            per_second: 1_000_000,
+            burst: 1_000_000,
+            key: Key::Ip,
+        }),
+        concurrency: None,
+        external_rate: None,
+    };
+    let claims = BTreeMap::new();
+    let per_thread = 25_000usize;
+    let threads = 8usize;
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for tid in 0..threads {
+            let lim = &limiter;
+            let pol = &policy;
+            let cls = &claims;
+            s.spawn(move || {
+                for i in 0..per_thread {
+                    let ip = format!("10.{}.{}.1", tid, i & 255);
+                    let req = RequestData {
+                        remote_addr: ip,
+                        ..Default::default()
+                    };
+                    let _ = black_box(lim.acquire("bench-r", pol, &req, cls));
+                }
+            });
+        }
+    });
+    let dt = t0.elapsed();
+    let total = threads * per_thread;
+    println!(
+        "BENCH P15 limiter_concurrent_sharded ({threads}x{per_thread}={total} ops): {:.3} ms ({:.3} us/op)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / total as f64
+    );
+}
+
+/// P16: Lock-free `Jwt::verify` throughput across 8 concurrent worker threads.
+#[ignore]
+#[test]
+fn bench_p16_jwt_verify_concurrent() {
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::nid::Nid;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let ec = EcKey::generate(&group).unwrap();
+    let pem = openssl::pkey::PKey::from_ec_key(ec.clone())
+        .unwrap()
+        .private_key_to_pem_pkcs8()
+        .unwrap();
+    let mut ctx = openssl::bn::BigNumContext::new().unwrap();
+    let mut x = openssl::bn::BigNum::new().unwrap();
+    let mut y = openssl::bn::BigNum::new().unwrap();
+    ec.public_key()
+        .affine_coordinates_gfp(&group, &mut x, &mut y, &mut ctx)
+        .unwrap();
+    let b64u = |bn: &openssl::bn::BigNum| {
+        let mut raw = bn.to_vec();
+        while raw.len() < 32 {
+            raw.insert(0, 0);
+        }
+        openssl::base64::encode_block(&raw)
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_owned()
+    };
+    let jwks = serde_json::json!({
+        "keys": [{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": b64u(&x), "y": b64u(&y)}]
+    })
+    .to_string();
+    let jwt = crate::security::jwt::Jwt::from_bytes(
+        crate::security::jwt::Spec {
+            source: "https://jwks.example.internal/keys.json".into(),
+            issuer: "https://issuer.example".into(),
+            audience: "api".into(),
+            algorithm: "ES256".into(),
+        },
+        jwks.as_bytes(),
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    h.kid = Some("k1".into());
+    let token = jsonwebtoken::encode(
+        &h,
+        &serde_json::json!({"iss": "https://issuer.example", "aud": "api", "exp": now + 600}),
+        &jsonwebtoken::EncodingKey::from_ec_pem(&pem).unwrap(),
+    )
+    .unwrap();
+    let n = 4_000usize;
+    let threads = 8usize;
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let jwt = &jwt;
+            let tok = &token;
+            s.spawn(move || {
+                for _ in 0..n {
+                    black_box(jwt.verify(black_box(tok)).unwrap());
+                }
+            });
+        }
+    });
+    let dt = t0.elapsed();
+    let total = threads * n;
+    println!(
+        "BENCH P16 jwt_verify_concurrent ({threads}x{n}={total} ops): {:.3} ms ({:.2} us/op)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / total as f64
+    );
+}
+
+/// P17: O(1) K8s `ServiceIndex` + `gateway::controller::Resources::find` at 1,000 services/routes.
+#[ignore]
+#[test]
+fn bench_p17_k8s_1k_services_reconcile_lookup() {
+    use k8s_openapi::api::{
+        core::v1::{Service, ServicePort, ServiceSpec},
+        discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice},
+        networking::v1::{IngressServiceBackend, ServiceBackendPort},
+    };
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    let mut services = Vec::with_capacity(1_000);
+    let mut slices = Vec::with_capacity(1_000);
+    let mut gw_res = crate::gateway::controller::Resources::new();
+    let mut dyn_secrets = Vec::with_capacity(1_000);
+    for i in 0..1_000usize {
+        let name = format!("svc-{i}");
+        let ns = format!("ns-{}", i % 10);
+        services.push(Arc::new(Service {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                namespace: Some(ns.clone()),
+                uid: Some(format!("u-{i}")),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort {
+                    name: Some("http".into()),
+                    port: 8080,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let mut labels = BTreeMap::new();
+        labels.insert("kubernetes.io/service-name".into(), name.clone());
+        slices.push(Arc::new(EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some(format!("{name}-s")),
+                namespace: Some(ns.clone()),
+                labels: Some(labels),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            endpoints: vec![Endpoint {
+                addresses: vec![format!("10.{}.{}.1", (i >> 8) & 255, i & 255)],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ports: Some(vec![EndpointPort {
+                name: Some("http".into()),
+                port: Some(8080),
+                ..Default::default()
+            }]),
+        }));
+        dyn_secrets.push(Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": name, "namespace": ns}
+            }))
+            .unwrap(),
+        ));
+    }
+    gw_res.insert("Secret".into(), dyn_secrets);
+    let refs: Vec<_> = (0..1_000usize)
+        .map(|i| {
+            (
+                format!("ns-{}", i % 10),
+                format!("svc-{i}"),
+                IngressServiceBackend {
+                    name: format!("svc-{i}"),
+                    port: Some(ServiceBackendPort {
+                        name: None,
+                        number: Some(8080),
+                    }),
+                },
+            )
+        })
+        .collect();
+
+    let t0 = Instant::now();
+    let idx = crate::ingress::BackendResources::new(&services, &slices);
+    for (ns, name, r) in &refs {
+        black_box(idx.resolve(ns, r));
+        black_box(gw_res.find("Secret", ns, name));
+    }
+    let dt = t0.elapsed();
+    println!(
+        "BENCH P17 k8s_1k_indexed_reconcile (1000 Services+Slices+Secrets): {:.3} ms ({:.2} us/route)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / 1_000.0
+    );
+}
+
+/// P18: Cache batched 64 KiB `Writer::write` + batched `Zone::open` reload.
+#[ignore]
+#[tokio::test]
+async fn bench_p18_cache_batch_write_and_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ZoneConfig {
+        name: "batch".into(),
+        path: dir.path().join("cache"),
+        keys_size: 4 * 1024 * 1024,
+        max_size: 16 * 1024 * 1024,
+        inactive: Duration::from_secs(600),
+        levels: vec![1],
+    };
+    let zone = Zone::open(&cfg).unwrap();
+    let mut policy = CachePolicy::default();
+    policy.valid.insert(200, Duration::from_secs(600));
+    let req_h = HeaderMap::new();
+    let resp_h = HeaderMap::new();
+    let chunk = vec![b'a'; 4096];
+
+    let t0 = Instant::now();
+    for i in 0..50usize {
+        let key = cache::digest(&format!("/stream/{i}"));
+        let meta = cache::metadata(&policy, key, &req_h, 200, &resp_h).unwrap();
+        let mut w = zone.writer(meta, None).await.unwrap();
+        for _ in 0..32 {
+            w.write(&chunk).await.unwrap();
+        }
+        w.finish().await.unwrap();
+    }
+    let write_dt = t0.elapsed();
+    drop(zone);
+    let t1 = Instant::now();
+    let reloaded = Zone::open(&cfg).unwrap();
+    let reload_dt = t1.elapsed();
+    black_box(reloaded);
+    println!(
+        "BENCH P18 cache_batch_write_and_open (50x128KiB chunked writes + reload): write={:.3} ms reload={:.3} ms",
+        write_dt.as_secs_f64() * 1e3,
+        reload_dt.as_secs_f64() * 1e3
     );
 }

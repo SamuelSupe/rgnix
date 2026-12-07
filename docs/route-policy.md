@@ -41,6 +41,14 @@ rgnix gateway --gateway edge/edge --publish-service edge/edge \
 
 Routes that do not enable caching or retries retain the existing zero-buffering streaming defaults.
 
+## Wasm plugin delivery
+
+From v0.7.0, use `spec.script.configMapRef` and `spec.script.key` to reference same-namespace plugin content. Put RGL text in ConfigMap `data` or compiled Wasm in `binaryData`. Alternatively set `spec.script.artifact` with an `https://` URL or a digest-pinned OCI reference and the SHA-256 digest of the Wasm bytes.
+
+The Gateway operator must allow artifact origins with `--allowed-artifact-registry` or `--allowed-artifact-host`. Artifact policies may reference a same-namespace pull Secret and an optional signing public key through `pullSecretRef` and `signature.publicKeyRef`. Use `--plugin-cache-dir` for a writable content-addressed disk cache.
+
+Wasm v2 policies accept inline JSON in `spec.script.config`, scalar lookup overrides via `configRef`, metric names in `metrics`, and a per-hook `fuel` budget. During a rolling upgrade, apply the updated CRD and wait for all replicas to support v2 before changing plugins. See the [Rust Wasm SDK](../sdk/rust/README.md#wasm-abi-v2).
+
 ## Standard Envoy RateLimitService (gRPC v3)
 
 For multi-replica distributed quotas without maintaining a custom in-process Redis coordinator, `rgnix` implements the standard Envoy gRPC rate-limit contract:

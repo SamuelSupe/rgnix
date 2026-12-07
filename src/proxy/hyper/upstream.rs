@@ -24,6 +24,7 @@ pub(crate) struct Connector {
     tls: Option<openssl::ssl::SslConnector>,
     hostname: String,
     http2: bool,
+    telemetry: Option<std::sync::Arc<crate::telemetry::Telemetry>>,
 }
 
 impl Connector {
@@ -38,7 +39,56 @@ impl Connector {
             .authority(address.to_string())
             .path_and_query("/")
             .build()?;
-        self.clone().call(uri).await
+        self.connect_uri(uri, false).await
+    }
+
+    fn connect_uri(
+        &self,
+        uri: Uri,
+        eager_read_timer: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<UpstreamIo<super::tls::Stream>, BoxError>> + Send>>
+    {
+        let mut http = self.http.clone();
+        let connecting = http.call(uri);
+        let (read, write, timeout) = (self.read, self.write, self.connect);
+        let (tls, hostname, http2, telemetry) = (
+            self.tls.clone(),
+            self.hostname.clone(),
+            self.http2,
+            self.telemetry.clone(),
+        );
+        Box::pin(async move {
+            tokio::time::timeout(timeout, async move {
+                let stream = connecting.await?.into_inner();
+                let stream = match tls {
+                    Some(tls) => {
+                        let stream = super::tls::connect(&tls, &hostname, stream, http2).await?;
+                        if let (Some(tel), super::tls::Stream::Tls(s)) = (&telemetry, &stream) {
+                            let ssl = s.ssl();
+                            let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
+                                "h2"
+                            } else {
+                                "h1"
+                            };
+                            tel.record_tls_handshake(
+                                "upstream",
+                                proto,
+                                crate::tls_policy::openssl_version_short(ssl),
+                                crate::tls_policy::openssl_negotiated_group(ssl),
+                            );
+                        }
+                        stream
+                    }
+                    None => super::tls::Stream::Plain(stream),
+                };
+                let multiplexed = http2 || stream.h2();
+                let mut io = UpstreamIo::new(stream, read, write, multiplexed);
+                io.eager_read_timer = eager_read_timer;
+                Ok(io)
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        })
     }
 
     pub fn new(
@@ -47,6 +97,7 @@ impl Connector {
         write: Duration,
         transport: &crate::upstream::Transport,
         backend: &crate::backend::Backend,
+        telemetry: Option<std::sync::Arc<crate::telemetry::Telemetry>>,
     ) -> anyhow::Result<Self> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
@@ -66,6 +117,7 @@ impl Connector {
                 .clone()
                 .unwrap_or_else(|| backend.hostname.clone()),
             http2: transport.protocol == crate::upstream::Protocol::Http2,
+            telemetry,
         })
     }
 }
@@ -80,22 +132,7 @@ impl Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let connecting = self.http.call(uri);
-        let (read, write, timeout) = (self.read, self.write, self.connect);
-        let (tls, hostname, http2) = (self.tls.clone(), self.hostname.clone(), self.http2);
-        Box::pin(async move {
-            tokio::time::timeout(timeout, async move {
-                let stream = connecting.await?.into_inner();
-                let stream = match tls {
-                    Some(tls) => super::tls::connect(&tls, &hostname, stream, http2).await?,
-                    None => super::tls::Stream::Plain(stream),
-                };
-                let multiplexed = http2 || stream.h2();
-                Ok(UpstreamIo::new(stream, read, write, multiplexed))
-            })
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        })
+        self.connect_uri(uri, true)
     }
 }
 
@@ -107,6 +144,7 @@ pub(crate) struct UpstreamIo<T> {
     write_timeout: Duration,
     read_idle: bool,
     multiplexed: bool,
+    eager_read_timer: bool,
 }
 
 impl<T> UpstreamIo<T> {
@@ -124,6 +162,7 @@ impl<T> UpstreamIo<T> {
             write_timeout,
             read_idle: false,
             multiplexed,
+            eager_read_timer: true,
         }
     }
 
@@ -202,7 +241,11 @@ impl<T: AsyncRead + Unpin> hyper::rt::Read for UpstreamIo<T> {
             this.read_idle = idle;
         }
         if !idle && !this.multiplexed {
-            let _ = this.read.check(cx, this.read_timeout);
+            if this.eager_read_timer {
+                let _ = this.read.check(cx, this.read_timeout);
+            } else {
+                this.read.arm(this.read_timeout);
+            }
         }
     }
 }

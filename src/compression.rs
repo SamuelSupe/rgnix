@@ -56,7 +56,10 @@ impl Encoder {
         data: Option<&bytes::Bytes>,
         end: bool,
     ) -> std::io::Result<bytes::Bytes> {
-        let writer = self.0.as_mut().expect("compression already finished");
+        let writer = self
+            .0
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("compression already finished"))?;
         if let Some(data) = data {
             match writer {
                 Writer::Gzip(w) => w.write_all(data)?,

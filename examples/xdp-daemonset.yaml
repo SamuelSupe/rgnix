@@ -32,7 +32,7 @@ spec:
         []
       initContainers:
         - name: verify-policy
-          image: "ghcr.io/samuelsupe/rgnix:0.4.0"
+          image: "ghcr.io/samuelsupe/rgnix:0.7.0"
           imagePullPolicy: IfNotPresent
           args: [xdp, check, "/policy/edge.o", --config, "/policy/policy.json", --kernel]
           securityContext:
@@ -50,7 +50,7 @@ spec:
               readOnly: true
       containers:
         - name: xdp
-          image: "ghcr.io/samuelsupe/rgnix:0.4.0"
+          image: "ghcr.io/samuelsupe/rgnix:0.7.0"
           imagePullPolicy: IfNotPresent
           args:
             - xdp

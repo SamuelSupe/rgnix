@@ -27,10 +27,12 @@ pub struct Options {
     pub history_dir: Option<PathBuf>,
     pub otlp: crate::otlp::Options,
     pub clang: PathBuf,
+    pub ban_socket: Option<PathBuf>,
+    pub ban_socket_gid: Option<u32>,
 }
 pub(super) struct State {
     pub loaded: Loaded,
-    pub previous: [u64; 16],
+    pub previous: [u64; 32],
     pub previous_rules: BTreeMap<String, [RuleCount; 3]>,
     pub generation: u64,
     pub reload_failures: u64,
@@ -42,6 +44,8 @@ pub(super) struct State {
     pub mode: Mode,
     pub persistent: bool,
     pub rate_entries: usize,
+    pub dynamic_ban_entries: usize,
+    pub dynamic_ban_rejected: u64,
     pub registry: prometheus::Registry,
 }
 impl State {
@@ -92,18 +96,28 @@ pub fn run(options: Options) -> Result<()> {
         .build()?;
     runtime.block_on(async move {
         let listener = TcpListener::bind(options.admin).await.context("bind XDP management listener")?;
+        let ban_listener = options
+            .ban_socket
+            .as_deref()
+            .map(|path| super::handoff::ban_server::bind(path, options.ban_socket_gid))
+            .transpose()?;
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let registry = prometheus::Registry::new();
         let exporter = crate::otlp::Exporter::start_network(options.otlp.clone(), &registry)?;
-        let mut state = State { desired: loaded.candidate.input_digest.clone(), loaded, previous: [0; 16], previous_rules: BTreeMap::new(), generation: 1, reload_failures: 0,
-            last_error: None, history_error: None, applied_at: now(), interface: options.interface.clone(), mode: options.mode, persistent: options.persist, rate_entries: 0, registry };
+        let mut state = State { desired: loaded.candidate.input_digest.clone(), loaded, previous: [0; 32], previous_rules: BTreeMap::new(), generation: 1, reload_failures: 0,
+            last_error: None, history_error: None, applied_at: now(), interface: options.interface.clone(), mode: options.mode, persistent: options.persist, rate_entries: 0, dynamic_ban_entries: 0, dynamic_ban_rejected: 0, registry };
         let attachment = pins.attach(&mut state.loaded, &options.interface, options.mode, options.persist)?;
         save_history(&mut state, &options);
         let state = Arc::new(Mutex::new(state));
         let admin_state = state.clone();
         let mut management = tokio::spawn(async move { super::management::serve(listener, admin_state).await });
+        let ban_task = ban_listener.map(|sock| {
+            let ban_state = state.clone();
+            let gid = options.ban_socket_gid;
+            tokio::spawn(async move { super::handoff::ban_server::serve(sock, ban_state, gid).await })
+        });
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0u64;
@@ -120,7 +134,12 @@ pub fn run(options: Options) -> Result<()> {
                     ticks += 1;
                     let mut active = state.lock().unwrap();
                     super::events::export(&mut active.loaded, exporter.as_ref())?;
-                    if ticks.is_multiple_of(150) { active.rate_entries = active.loaded.rate_entries()?; }
+                    if ticks.is_multiple_of(150) {
+                        active.rate_entries = active.loaded.rate_entries()?;
+                        if let Ok((entries, _)) = active.loaded.prune_dynamic_bans() {
+                            active.dynamic_ban_entries = entries;
+                        }
+                    }
                     if options.watch_interval == 0 || !ticks.is_multiple_of(5 * options.watch_interval) { continue; }
                     false
                 }
@@ -163,12 +182,13 @@ pub fn run(options: Options) -> Result<()> {
                     active.last_error = None; return Ok(());
                 }
                 next.bind_owner(pins.owner)?;
+                next.set_rate_divisor(super::lifecycle::rate_divisor_for_interface(&options.interface))?;
                 let previous = active.loaded.all_stats()?;
                 let rules = active.rules()?;
                 if options.persist { pins.pin_program(&next)?; }
                 attachment.replace(&active.loaded, &next)?;
                 for (i, count) in previous.into_iter().enumerate() { active.previous[i] = active.previous[i].saturating_add(count); }
-                active.previous_rules = rules.into_iter().filter(|row| next.candidate.metadata.rules.iter().any(|r| r.name == row.rule) || ["default", "scope_bypass", "malformed", "unsupported", "fragment", "global_ceiling"].contains(&row.rule.as_str())).map(|row| (row.rule, [row.pass, row.drop, row.would_drop])).collect();
+                active.previous_rules = rules.into_iter().filter(|row| next.candidate.metadata.rules.iter().any(|r| r.name == row.rule) || ["default", "scope_bypass", "malformed", "unsupported", "fragment", "global_ceiling", "syncookie", "dynamic_ban"].contains(&row.rule.as_str())).map(|row| (row.rule, [row.pass, row.drop, row.would_drop])).collect();
                 active.loaded = next;
                 if options.persist && let Err(error) = pins.prune_programs(&active.loaded) { log::warn!("XDP program pin cleanup: {error:#}"); }
                 active.generation += 1; active.applied_at = now(); active.last_error = None;
@@ -180,6 +200,12 @@ pub fn run(options: Options) -> Result<()> {
             if let Err(error) = result { active.failed(error); }
         }
         management.abort();
+        if let Some(task) = ban_task {
+            task.abort();
+        }
+        if let Some(path) = options.ban_socket.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
         drop(attachment);
         log::info!("XDP agent stopped; persistent={}", options.persist);
         Ok(())

@@ -1,6 +1,6 @@
 use super::body::Payload;
 use crate::{
-    cache::{self, Hit, Policy, Zone},
+    cache::{self, Hit, MemoryHit, Policy, Zone},
     proxy::{Context, expand},
 };
 use bytes::Bytes;
@@ -18,7 +18,43 @@ pub(super) struct Session {
 }
 pub(super) enum Decision {
     Hit(Hit),
+    MemoryHit(MemoryHit),
     Forward(Option<Session>),
+}
+
+pub(super) fn has_bypass_request_headers(
+    headers: &HeaderMap,
+    vary_headers: Option<&HeaderMap>,
+) -> bool {
+    [
+        header::AUTHORIZATION,
+        header::COOKIE,
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+    ]
+    .iter()
+    .any(|name| headers.contains_key(name))
+        || vary_headers.is_some_and(|v| {
+            v.contains_key(header::AUTHORIZATION) || v.contains_key(header::COOKIE)
+        })
+        || headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| {
+                let directive = v.trim().split('=').next().unwrap_or("");
+                directive.eq_ignore_ascii_case("no-cache")
+                    || directive.eq_ignore_ascii_case("no-store")
+            })
+        || headers
+            .get_all(header::PRAGMA)
+            .iter()
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"no-cache"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -43,40 +79,7 @@ pub(super) async fn begin(
         || upgrade
         || !empty_body
         || !["GET", "HEAD"].contains(&ctx.request.method.as_str())
-        || [
-            header::AUTHORIZATION,
-            header::COOKIE,
-            header::RANGE,
-            header::IF_RANGE,
-            header::IF_NONE_MATCH,
-            header::IF_MODIFIED_SINCE,
-            header::IF_MATCH,
-            header::IF_UNMODIFIED_SINCE,
-        ]
-        .iter()
-        .any(|name| headers.contains_key(name))
-        || vary_headers.contains_key(header::AUTHORIZATION)
-        || vary_headers.contains_key(header::COOKIE)
-        || headers
-            .get_all(header::CACHE_CONTROL)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|v| {
-                matches!(
-                    v.trim()
-                        .split('=')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "no-cache" | "no-store"
-                )
-            })
-        || headers
-            .get_all(header::PRAGMA)
-            .iter()
-            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"no-cache"));
+        || has_bypass_request_headers(headers, Some(vary_headers));
     if bypass {
         ctx.cache_status = Some("BYPASS");
         return Decision::Forward(None);
@@ -97,6 +100,10 @@ pub(super) async fn begin(
             lock: None,
             store: ctx.request.method == "GET",
         }));
+    }
+    if let Some((_, mem_hit)) = zone.lookup_in_memory(&key, vary_headers) {
+        ctx.cache_status = Some("HIT");
+        return Decision::MemoryHit(mem_hit);
     }
     let mut stale = zone.lookup(&key, vary_headers).await;
     if stale.as_ref().is_some_and(|hit| hit.fresh) {
@@ -299,4 +306,39 @@ pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Res
         http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
     *response.headers_mut() = headers;
     response
+}
+
+pub(super) fn memory_response(hit: MemoryHit, method: &str) -> Response<Payload> {
+    let length = hit.metadata.length;
+    let mut headers = (*hit.headers).clone();
+    sanitize_cached_headers(&mut headers, length, hit.metadata.stored);
+    let body = if method == "HEAD" || length == 0 {
+        Payload::Full(http_body_util::Full::new(Bytes::new()))
+    } else {
+        Payload::Full(http_body_util::Full::new(hit.body))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() =
+        http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
+    *response.headers_mut() = headers;
+    response
+}
+
+pub(super) fn sanitize_cached_headers(headers: &mut HeaderMap, length: u64, stored: u64) {
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::TRAILER);
+    headers.remove("x-accel-buffering");
+    headers.remove("x-accel-expires");
+    headers.insert(header::CONTENT_LENGTH, length.into());
+    let initial_age = headers
+        .get(header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    headers.insert(
+        header::AGE,
+        initial_age
+            .saturating_add(cache::now().saturating_sub(stored) / 1000)
+            .into(),
+    );
 }

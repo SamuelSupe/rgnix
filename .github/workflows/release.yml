@@ -31,7 +31,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1.98-bookworm
+    container: rust:1.98-trixie
     timeout-minutes: 90
     env:
       RGNIX_CARGO_FEATURES: http3,jemalloc

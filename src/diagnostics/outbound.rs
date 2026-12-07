@@ -30,6 +30,9 @@ impl Preview<'_> {
                 .snapshot
                 .hostless_server_name(self.listener)
                 .unwrap_or(""),
+            tls_protocol: "",
+            tls_cipher: "",
+            tls_curve: "",
         };
         let (backend, uri) = if let Some(backend) = self.backend {
             (
@@ -154,11 +157,15 @@ impl Preview<'_> {
                 headers.insert(name.to_ascii_lowercase(), value);
             }
         }
-        for (name, value) in &self.edits.headers {
-            if let Some(value) = value {
-                headers.insert(name.clone(), value.clone());
-            } else {
-                headers.remove(name);
+        for op in &self.edits.headers {
+            match op {
+                crate::script::HeaderOp::Set(name, value)
+                | crate::script::HeaderOp::Append(name, value) => {
+                    headers.insert(name.clone(), value.clone());
+                }
+                crate::script::HeaderOp::Remove(name) => {
+                    headers.remove(name);
+                }
             }
         }
         if self

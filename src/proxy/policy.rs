@@ -1,6 +1,12 @@
 use super::*;
 use crate::headers::HeaderExt;
 
+pub(super) struct PluginReply {
+    pub status: u16,
+    pub headers: Vec<(String, String, bool)>,
+    pub body: Vec<u8>,
+}
+
 pub(super) enum Dispatch {
     Proxy,
     Reply(u16, String, Option<String>),
@@ -82,7 +88,7 @@ impl Proxy {
                 crate::traffic::rls::Verdict::Allowed { request_headers } => {
                     for (name, value) in request_headers {
                         ctx.request.headers.insert(name.clone(), value.clone());
-                        ctx.edits.headers.insert(name, Some(value));
+                        ctx.edits.set_header(name, value);
                     }
                     phase.concurrency_only()
                 }
@@ -193,7 +199,7 @@ impl Proxy {
                 })?;
             for name in &auth.response_headers {
                 ctx.request.headers.remove(name);
-                ctx.edits.headers.insert(name.clone(), None);
+                ctx.edits.remove_header(name.clone());
             }
             let headers = auth
                 .authorize(
@@ -207,7 +213,7 @@ impl Proxy {
                 .map_err(|status| error(status, "external authorization rejected"))?;
             for (name, value) in headers {
                 ctx.request.headers.insert(name.clone(), value.clone());
-                ctx.edits.headers.insert(name, Some(value));
+                ctx.edits.set_header(name, value);
             }
         }
         ctx.traffic_permit = self
@@ -278,20 +284,88 @@ impl Proxy {
                 .observe(started.elapsed().as_secs_f64());
         }
     }
+    pub(super) fn record_plugin_effects(
+        &self,
+        ctx: &mut Context,
+        route: &Route,
+        logs: &[(u8, String)],
+        dropped_logs: u64,
+        trace_attrs: &[(String, String)],
+        metrics: &[(String, u64)],
+    ) {
+        if dropped_logs > 0 {
+            self.shared
+                .telemetry
+                .plugin_logs_dropped
+                .inc_by(dropped_logs);
+        }
+        let ns = route.tenant.as_ref().map_or("default", |t| t.name.as_str());
+        for (level, msg) in logs {
+            if !self.shared.telemetry.allow_plugin_log(ns) {
+                self.shared.telemetry.plugin_logs_dropped.inc();
+                continue;
+            }
+            match *level {
+                0 => log::error!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+                1 => log::warn!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+                2 => log::info!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+                _ => log::debug!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+            }
+        }
+        if let Some(trace) = ctx.trace.as_mut() {
+            for (k, v) in trace_attrs {
+                trace.push_custom_attribute(k, v);
+            }
+        }
+        for (name, delta) in metrics {
+            if *delta > 0
+                && route
+                    .plugin_config
+                    .as_ref()
+                    .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
+            {
+                self.shared
+                    .telemetry
+                    .plugin_metrics
+                    .with_label_values(&[name.as_str()])
+                    .inc_by(*delta);
+            }
+        }
+    }
+
     pub(super) fn request_plugin(
         &self,
         ctx: &mut Context,
         inspected: Option<crate::body::BodyView>,
-    ) -> Result<Option<(u16, String)>> {
+    ) -> Result<Option<PluginReply>> {
         let route = ctx.route.as_ref().unwrap().clone();
         let plugin = route.script.as_ref().unwrap();
         let mut plugin_request = std::mem::take(&mut ctx.request);
         plugin_request.body = inspected;
+        plugin_request.scheme = ctx.scheme.clone();
+        if plugin_request.now_ms == 0 {
+            plugin_request.now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        }
         let plugin_request = Arc::new(plugin_request);
         self.shared.telemetry.plugin_calls.inc();
+        if plugin.abi == script::PluginAbi::V2 {
+            let outcome = {
+                let _timer = self.shared.telemetry.plugin_duration.start_timer();
+                plugin.eval_request_fast(plugin_request.clone(), route.plugin_config.clone())
+            };
+            // Always release V2 instance permits immediately after on_request finishes;
+            // on_response re-acquires briefly with ctx.phase_ctx so slow upstreams hold 0 slots.
+            ctx.plugin_permit.take();
+            ctx.tenant_plugin.take();
+            ctx.request = Arc::unwrap_or_clone(plugin_request);
+            ctx.request.body = None;
+            return self.finish_request_plugin(ctx, &route, outcome);
+        }
         let result = {
             let _timer = self.shared.telemetry.plugin_duration.start_timer();
-            plugin.request(plugin_request.clone())
+            plugin.request_with_config(plugin_request.clone(), route.plugin_config.clone())
         };
         let result = result.map(|(execution, outcome)| {
             if plugin.has_response_hook {
@@ -308,8 +382,26 @@ impl Proxy {
         // view, and errors still restore the original metadata for logging.
         ctx.request = Arc::unwrap_or_clone(plugin_request);
         ctx.request.body = None;
+        self.finish_request_plugin(ctx, &route, result)
+    }
+
+    fn finish_request_plugin(
+        &self,
+        ctx: &mut Context,
+        route: &Route,
+        result: anyhow::Result<script::RequestOutcome>,
+    ) -> Result<Option<PluginReply>> {
         match result {
             Ok(outcome) => {
+                self.record_plugin_effects(
+                    ctx,
+                    route,
+                    &outcome.logs,
+                    outcome.dropped_logs,
+                    &outcome.trace_attrs,
+                    &outcome.metrics,
+                );
+                ctx.phase_ctx = outcome.phase_ctx;
                 ctx.edits.path = outcome.edits.path;
                 ctx.edits.query = outcome.edits.query;
                 ctx.edits.headers.extend(outcome.edits.headers);
@@ -322,8 +414,17 @@ impl Proxy {
                         };
                         ctx.backend = Some(key.clone());
                     }
-                    script::Decision::Reply(status, body) => {
-                        return Ok(Some((status, body)));
+                    script::Decision::Reply {
+                        status,
+                        headers,
+                        body,
+                        reason: _,
+                    } => {
+                        return Ok(Some(PluginReply {
+                            status,
+                            headers,
+                            body,
+                        }));
                     }
                 }
             }
@@ -471,11 +572,17 @@ impl Proxy {
                 request.insert_header(name.clone(), value)?;
             }
         }
-        for (name, value) in &ctx.edits.headers {
-            if let Some(value) = value {
-                request.insert_header(name.clone(), value.as_str())?;
-            } else {
-                request.remove_header(name);
+        for op in &ctx.edits.headers {
+            match op {
+                script::HeaderOp::Set(name, value) => {
+                    request.insert_header(name.clone(), value.as_str())?;
+                }
+                script::HeaderOp::Append(name, value) => {
+                    request.append_header(name.clone(), value.as_str())?;
+                }
+                script::HeaderOp::Remove(name) => {
+                    request.remove_header(name);
+                }
             }
         }
         if let Some(trace) = &ctx.trace
@@ -525,21 +632,81 @@ impl Proxy {
             self.shared.telemetry.plugin_calls.inc();
             let result = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
-                execution.response(ctx.status, header_map(&response.headers))
+                execution.response_headers(ctx.status, &response.headers)
             };
             drop(execution);
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
-            let edits = result.map_err(|e| {
+            let resp_outcome = result.map_err(|e| {
                 self.shared.telemetry.plugin_errors.inc();
                 log::error!("response plugin: {e:#}");
                 error(500, "response plugin failed")
             })?;
-            for (key, value) in edits {
-                if let Some(value) = value {
-                    response.insert_header(key, value)?;
-                } else {
-                    response.remove_header(&key);
+            if let Some(route) = ctx.route.clone() {
+                self.record_plugin_effects(
+                    ctx,
+                    &route,
+                    &resp_outcome.logs,
+                    resp_outcome.dropped_logs,
+                    &resp_outcome.trace_attrs,
+                    &resp_outcome.metrics,
+                );
+            }
+            for op in resp_outcome.edits {
+                match op {
+                    script::HeaderOp::Set(key, value) => {
+                        response.insert_header(key, value)?;
+                    }
+                    script::HeaderOp::Append(key, value) => {
+                        response.append_header(key, value)?;
+                    }
+                    script::HeaderOp::Remove(key) => {
+                        response.remove_header(&key);
+                    }
+                }
+            }
+        } else if let Some(route) = ctx.route.clone()
+            && let Some(plugin) = &route.script
+            && plugin.abi == script::PluginAbi::V2
+            && plugin.has_response_hook
+        {
+            self.acquire_plugin(ctx)?;
+            self.shared.telemetry.plugin_calls.inc();
+            let result = {
+                let _timer = self.shared.telemetry.plugin_duration.start_timer();
+                plugin.response_stateless(
+                    ctx.status,
+                    &response.headers,
+                    ctx.phase_ctx.as_deref(),
+                    route.plugin_config.clone(),
+                )
+            };
+            ctx.plugin_permit.take();
+            ctx.tenant_plugin.take();
+            let resp_outcome = result.map_err(|e| {
+                self.shared.telemetry.plugin_errors.inc();
+                log::error!("response plugin: {e:#}");
+                error(500, "response plugin failed")
+            })?;
+            self.record_plugin_effects(
+                ctx,
+                &route,
+                &resp_outcome.logs,
+                resp_outcome.dropped_logs,
+                &resp_outcome.trace_attrs,
+                &resp_outcome.metrics,
+            );
+            for op in resp_outcome.edits {
+                match op {
+                    script::HeaderOp::Set(key, value) => {
+                        response.insert_header(key, value)?;
+                    }
+                    script::HeaderOp::Append(key, value) => {
+                        response.append_header(key, value)?;
+                    }
+                    script::HeaderOp::Remove(key) => {
+                        response.remove_header(&key);
+                    }
                 }
             }
         }

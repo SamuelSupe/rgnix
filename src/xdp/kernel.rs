@@ -34,7 +34,14 @@ impl Loaded {
         );
         let mut loader = EbpfLoader::new();
         if let Some(path) = pins {
-            for name in ["rgnix_owner", "rgnix_rates", "rgnix_keys"] {
+            for name in [
+                "rgnix_owner",
+                "rgnix_rates",
+                "rgnix_keys",
+                "rgnix_rates_pcpu",
+                "rgnix_keys_pcpu",
+                "rgnix_dynamic_bans",
+            ] {
                 loader.map_pin_path(name, path.join(name));
             }
         }
@@ -104,7 +111,7 @@ impl Loaded {
                 .map("rgnix_stats")
                 .context("missing rgnix_stats map")?,
         )?;
-        ensure!(map.len() == 16, "unsupported XDP metrics ABI");
+        ensure!(map.len() == 32, "unsupported XDP metrics ABI");
         let mut stats = [0; 4];
         for (index, value) in stats.iter_mut().enumerate() {
             *value = map.get(&(index as u32), 0)?.iter().copied().sum();

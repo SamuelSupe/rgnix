@@ -12,7 +12,7 @@ kill -HUP PID
 kill -TERM PID
 ```
 
-SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS/HTTP2 选项变化拒绝热更新。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
+SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS/HTTP2 协议开关变化拒绝热更新。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
 
 相对 root、include、证书、脚本和日志路径均基于主配置文件目录。挂载示例目录只读时无需其他数据卷；日志默认写 stdout/stderr。使用文件日志时预先创建可写目录；显式错误日志在加载配置时检查可打开，访问日志按需打开，两者通过有界后台队列写入。`rgnix_log_rotation` 提供大小/UTC 时间轮转、保留份数及 gzip；SIGUSR1 重开文件，可配合外部 logrotate。独立模式成功的 SIGHUP 也应用轮转策略并重开文件，失败保留旧配置。见[本地日志与轮转](log-rotation.md)。
 
@@ -24,21 +24,21 @@ v0.5.0 将连接任务固定在分配的 worker 上，HTTP/2 流仍分配到不�
 
 ## 镜像
 
-`Dockerfile` 使用 Rust 1.98 / Debian bookworm 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
+`Dockerfile` 使用 Rust 1.98 / Debian 13（Trixie，OpenSSL 3.5 LTS） 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:0.6.0 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:0.7.0 .
 ```
 
 双架构 OCI 镜像构建（需要 buildx 以及本机或远端相应架构 builder）：
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:0.6.0 \
-  --output type=oci,dest=rgnix-0.6.0.oci.tar .
+  -t YOUR_REGISTRY/rgnix:0.7.0 \
+  --output type=oci,dest=rgnix-0.7.0.oci.tar .
 ```
 
-本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:0.6.0` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
+本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:0.7.0` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
 
 当前源码可开启 `reportReplicas: true`，用 [多副本发布状态与 CLI 等待门禁](publication.md)验证实际采用的配置；v0.3.0 旧镜像需保持关闭。
 
@@ -56,7 +56,7 @@ helm upgrade --install rgnix charts/rgnix \
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
 
-v0.6.0 Chart 与镜像必须配套使用。将 `engine` 留空或设为 `hyper`，移除旧的 `experimentalHyper.enabled` 选择器。该配置段下的连接限额和 HTTP/3 字段继续有效。回滚时同时恢复旧 Chart、镜像和对应配置。历史验收见[默认内核记录](archive/validations/hyper-default-rollout.md)。
+v0.7.0 Chart 与镜像必须配套使用。将 `engine` 留空或设为 `hyper`，移除旧的 `experimentalHyper.enabled` 选择器。该配置段下的连接限额和 HTTP/3 字段继续有效。回滚时同时恢复旧 Chart、镜像和对应配置。历史验收见[默认内核记录](archive/validations/hyper-default-rollout.md)。
 
 Chart 默认：2 个副本、LoadBalancer Service 的 80→8080 / 443→8443、管理端口 9090 不由业务 Service 暴露；只读 rootfs、drop ALL capabilities、seccomp RuntimeDefault；请求 100m CPU/128Mi、限制 2 CPU/512Mi。滚动更新 maxUnavailable=0、maxSurge=1、minReadySeconds=2；preStop 等待 5 秒让端点撤销传播后再接收 SIGTERM，terminationGracePeriodSeconds 为 60，覆盖请求、OTLP logs/traces 和本地日志排空预算；PDB 至少 1 个可用副本。无需 CRD。
 
@@ -100,7 +100,7 @@ metadata:
     rgnix.io/request-body-timeout: "2s"
 ```
 
-ConfigMap 必须与 Ingress 同命名空间，源码存放在 `data` 指定键中。选择后端使用 `route.proxy("SERVICE:PORT")`，仅允许该 Ingress 已声明的 Service。Ingress 注解目前加载 RGL 源码；独立模式可以加载 `.rgl` 或 `.wasm`。
+ConfigMap 必须与 Ingress 同命名空间。将 RGL 源码放在 `data`，将编译后的 Wasm 放在 `binaryData`，并在注解中引用对应键。插件只能选择该 Ingress 已声明的 Service。
 
 请求体读取策略与脚本一起写入检查点并原子更新；无效读取策略也保留上一有效组合。`full SIZE` 用于完整 JSON 判断，`prefix SIZE` 只截断插件视图，仍转发完整 Body。详见[按请求体路由](request-body.md)。
 

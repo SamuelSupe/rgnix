@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v0.6.0.md"><img src="https://img.shields.io/badge/version-v0.6.0-ea580c" alt="v0.6.0"></a>
+  <a href="docs/releases/v0.7.0.md"><img src="https://img.shields.io/badge/version-v0.7.0-ea580c" alt="v0.7.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -29,7 +29,7 @@
 
 | 维度 | rgnix 的做法 | 典型收益 |
 | :--- | :--- | :--- |
-| **安全可编程边缘** | RGL 与 `#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 共用 `rgnix_v1` ABI；每请求独立沙箱，支持显式受限的 POST Body 前缀/全量路由检查（转发保留完整原始请求体） | 多租户安全开放自定义路由逻辑；杜绝死循环、内存泄漏与越权访问；配 `rgnix test` / `fmt` / `lsp` 与 [VS Code 插件](editors/vscode-rgl/) |
+| **安全可编程边缘** | RGL 使用 `rgnix_v1` ABI，`#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 支持 v1 和 v2；每请求独立沙箱，支持显式受限的 POST Body 前缀/全量路由检查（转发保留完整原始请求体） | 多租户安全开放自定义路由逻辑；杜绝死循环、内存泄漏与越权访问；配 `rgnix test` / `fmt` / `lsp` 与 [VS Code 插件](editors/vscode-rgl/) |
 | **强类型 Gateway 治理** | Gateway API (`HTTPRoute` / `GRPCRoute` / `BackendTLSPolicy` / `ReferenceGrant`) + [`rgnix.io/v1alpha1` `RoutePolicy` CRD](docs/route-policy.md) | 告别多行嵌套 JSON 注解；直接声明灰度发布、审批、自动回退、JWT/外部鉴权、缓存与安全重试 |
 | **防呆变更与零猜测诊断** | 未知配置与注解直接拒绝；支持 `check`、`diff`、`explain`、`simulate`、`migrate`、`wait` 及 TLS 准入 Webhook；坏更新保留上一有效快照，安全撤销仍实时生效 | 变更前即可离线验证路由、鉴权、限流与插件结果，阻断拼写错误或坏发布上线 |
 | **标准分布式限流与缓存** | 本地进程令牌桶 + 原生 **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC 客户端（`open`/`closed`/`local` 故障策略）；独立模式与 K8s 共享 Hyper 磁盘缓存与安全重试 | 跨副本配额复用标准生态，无需维护脆弱私有协调器；故障时平滑降级 |
@@ -38,7 +38,7 @@
 
 ## 3 分钟快速上手
 
-在 [v0.6.0 预览版](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0)下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:0.6.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `0.6.0`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v0.6.0.md)
+在 [v0.7.0 预览版](https://github.com/SamuelSupe/rgnix/releases/tag/v0.7.0)下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:0.7.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `0.7.0`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v0.7.0.md)
 
 ### 方式一：Kubernetes Gateway API（推荐主场景）
 
@@ -48,7 +48,7 @@
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.6.0 -n edge --create-namespace \
+  --version 0.7.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -110,7 +110,7 @@ curl http://localhost:8080/health
 
 ## 可编程路由：RGL 与 Rust Wasm SDK
 
-`rgnix` 同时提供**零门槛内联脚本语言 RGL** 与**标准 Rust Wasm SDK**，两者编译到同一个 `rgnix_v1` 沙箱 ABI（默认 10 万 fuel、8 MiB 线性内存、1 MiB 累计宿主数据、禁止 WASI/文件/网络 API）：
+`rgnix` 同时提供**零门槛内联脚本语言 RGL** 与**标准 Rust Wasm SDK**，RGL 使用 `rgnix_v1`，Rust SDK 同时支持 `rgnix_v1` 和 `rgnix_v2`。下方 RGL 示例使用 v1 沙箱限制（默认 10 万 fuel、8 MiB 线性内存、1 MiB 累计宿主数据、禁止 WASI/文件/网络 API）：
 
 ### 选项 A：轻量 RGL（加载时直接编译为 Cranelift 机器码）
 
@@ -214,7 +214,8 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **插件与可编程路由** | [RGL 语言与 ABI](docs/rgl.md) · [Body 路由边界](docs/request-body.md) · [Rust Wasm SDK](sdk/rust/README.md) · [VS Code 插件](editors/vscode-rgl/README.md) |
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
-| **性能、发布与归档** | [v0.6.0 发布说明](docs/releases/v0.6.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
+| **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](docs/route-policy.md#wasm-plugin-delivery) |
+| **性能、发布与归档** | [v0.7.0 发布说明](docs/releases/v0.7.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

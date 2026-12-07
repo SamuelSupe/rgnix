@@ -9,7 +9,7 @@ use kube::{
     runtime::{WatchStreamExt, watcher},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
@@ -28,6 +28,7 @@ pub struct Options {
     pub identity_policy: crate::identity::IdentityPolicy,
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
+    pub artifact_policy: crate::script::artifact::ArtifactPolicy,
 }
 
 pub(super) fn resource(kind: &str) -> ApiResource {
@@ -42,7 +43,100 @@ pub(super) fn resource(kind: &str) -> ApiResource {
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
 }
-pub(crate) type Resources = BTreeMap<String, Vec<Arc<DynamicObject>>>;
+#[derive(Clone, Default)]
+pub(crate) struct Resources {
+    lists: BTreeMap<String, Vec<Arc<DynamicObject>>>,
+    // kind -> namespace -> name -> object (allows zero-allocation O(1) lookups).
+    by_key: BTreeMap<String, HashMap<String, HashMap<String, Arc<DynamicObject>>>>,
+    grants_by_ns: HashMap<String, Vec<Arc<DynamicObject>>>,
+}
+impl serde::Serialize for Resources {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.lists.serialize(serializer)
+    }
+}
+impl Resources {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, kind: String, items: Vec<Arc<DynamicObject>>) {
+        let mut index: HashMap<String, HashMap<String, Arc<DynamicObject>>> = HashMap::new();
+        if kind == "ReferenceGrant" {
+            self.grants_by_ns.clear();
+        }
+        for item in &items {
+            let ns = item.namespace().unwrap_or_default();
+            let name = item.name_any();
+            if kind == "ReferenceGrant" {
+                self.grants_by_ns
+                    .entry(ns.clone())
+                    .or_default()
+                    .push(item.clone());
+            }
+            index.entry(ns).or_default().insert(name, item.clone());
+        }
+        self.by_key.insert(kind.clone(), index);
+        self.lists.insert(kind, items);
+    }
+    pub(crate) fn push(&mut self, kind: &str, item: Arc<DynamicObject>) {
+        let ns = item.namespace().unwrap_or_default();
+        let name = item.name_any();
+        if kind == "ReferenceGrant" {
+            self.grants_by_ns
+                .entry(ns.clone())
+                .or_default()
+                .push(item.clone());
+        }
+        self.by_key
+            .entry(kind.to_owned())
+            .or_default()
+            .entry(ns)
+            .or_default()
+            .insert(name, item.clone());
+        self.lists.entry(kind.to_owned()).or_default().push(item);
+    }
+    pub(crate) fn upsert(&mut self, kind: &str, item: Arc<DynamicObject>) {
+        let ns = item.namespace().unwrap_or_default();
+        let name = item.name_any();
+        let items = self.lists.entry(kind.to_owned()).or_default();
+        items.retain(|o| o.namespace().as_deref().unwrap_or("") != ns || o.name_any() != name);
+        items.push(item.clone());
+        if kind == "ReferenceGrant" {
+            let grants = self.grants_by_ns.entry(ns.clone()).or_default();
+            grants.retain(|o| o.name_any() != name);
+            grants.push(item.clone());
+        }
+        self.by_key
+            .entry(kind.to_owned())
+            .or_default()
+            .entry(ns)
+            .or_default()
+            .insert(name, item);
+    }
+    #[inline]
+    pub(crate) fn objects(&self, kind: &str) -> &[Arc<DynamicObject>] {
+        self.lists.get(kind).map(Vec::as_slice).unwrap_or(&[])
+    }
+    #[inline]
+    pub(crate) fn find(&self, kind: &str, ns: &str, name: &str) -> Option<&Arc<DynamicObject>> {
+        self.by_key.get(kind)?.get(ns)?.get(name)
+    }
+    #[inline]
+    pub(crate) fn grants_in(&self, ns: &str) -> &[Arc<DynamicObject>] {
+        self.grants_by_ns.get(ns).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+impl<'a> IntoIterator for &'a Resources {
+    type Item = (&'a String, &'a Vec<Arc<DynamicObject>>);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Vec<Arc<DynamicObject>>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.lists.iter()
+    }
+}
 #[derive(Default)]
 struct Cache {
     ready: bool,
@@ -105,6 +199,7 @@ fn observe(
 }
 
 pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWatch) -> Result<()> {
+    crate::tls_policy::init_crypto_provider();
     let client = Client::try_default().await?;
     crate::fleet::start(
         shared.clone(),
@@ -235,10 +330,9 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         for (kind, store) in &stores {
             let cache = store.lock().unwrap_or_else(|e| e.into_inner());
             ready &= cache.ready;
-            resources
-                .entry((*kind).into())
-                .or_default()
-                .extend(cache.objects.values().cloned());
+            for object in cache.objects.values() {
+                resources.push(kind, object.clone());
+            }
         }
         if !ready {
             continue;

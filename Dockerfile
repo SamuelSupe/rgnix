@@ -1,4 +1,4 @@
-FROM rust:1.98-bookworm AS build
+FROM rust:1.98-trixie AS build
 ARG TARGETARCH
 ARG CARGO_FEATURES="http3,jemalloc"
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev \
@@ -14,7 +14,7 @@ RUN --mount=type=secret,id=build_ca \
     cargo clean --release -p rgnix && cargo build --release --locked --features "$CARGO_FEATURES" -j 2 \
     && cp /src/target/release/rgnix /rgnix
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10101 --no-create-home rgnix

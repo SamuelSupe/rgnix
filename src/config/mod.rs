@@ -16,17 +16,27 @@ use std::{
 };
 use syntax::Directive;
 
+#[derive(Clone)]
+enum ScriptConfigInput {
+    Inline(String),
+    File(PathBuf),
+}
+
 #[derive(Clone, Default)]
 struct Scope {
     settings: Settings,
     cache_zones: BTreeMap<String, crate::cache::ZoneConfig>,
     action: Option<Action>,
     script: Option<PathBuf>,
+    script_config: Option<ScriptConfigInput>,
+    script_metrics: Vec<String>,
+    script_fuel: Option<u64>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
     upstream_cert: Option<PathBuf>,
     upstream_key: Option<PathBuf>,
     http2: bool,
+    tls_policy: crate::tls_policy::TlsPolicy,
     error_log: Option<Arc<crate::logging::ErrorOutput>>,
     log_rotation: crate::logging::Rotation,
 }
@@ -226,7 +236,19 @@ pub(crate) fn load_nodes(
                 server.source
             ),
         };
+        let server_uses_http3 = local.settings.http3 || routes.iter().any(|r| r.settings.http3);
         for (address, tls, explicit_default, proxy_protocol) in listens {
+            if tls {
+                local
+                    .tls_policy
+                    .validate(server_uses_http3)
+                    .with_context(|| server.source.clone())?;
+            } else {
+                local
+                    .tls_policy
+                    .validate(false)
+                    .with_context(|| server.source.clone())?;
+            }
             if explicit_default {
                 ensure!(
                     defaults.insert(address),
@@ -244,6 +266,7 @@ pub(crate) fn load_nodes(
                 } else {
                     vec![]
                 },
+                tls_policy: local.tls_policy.clone(),
             };
             ensure!(
                 !proxy_protocol || !listener.proxy_trusted.is_empty(),
@@ -479,6 +502,24 @@ fn build_route(
     } else {
         BTreeMap::new()
     };
+    let mut plugin_config = match &scope.script_config {
+        Some(ScriptConfigInput::Inline(raw)) => Some(crate::script::PluginConfig::from_json_bytes(
+            raw.as_bytes(),
+        )?),
+        Some(ScriptConfigInput::File(path)) => {
+            let bytes = crate::controls::read_bounded(
+                path,
+                crate::script::config::MAX_PLUGIN_CONFIG_BYTES,
+            )?;
+            Some(crate::script::PluginConfig::from_json_bytes(&bytes)?)
+        }
+        None => None,
+    };
+    if !scope.script_metrics.is_empty() || scope.script_fuel.is_some() {
+        let cfg = plugin_config.take().unwrap_or_default();
+        plugin_config = Some(cfg.with_policy(&scope.script_metrics, scope.script_fuel)?);
+    }
+    let plugin_config = plugin_config.map(Arc::new);
     Ok(Arc::new(Route {
         metrics: Default::default(),
         id,
@@ -488,6 +529,7 @@ fn build_route(
         action,
         settings: scope.settings,
         script,
+        plugin_config,
         allowed_backends,
     }))
 }
@@ -687,6 +729,17 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                     "upstream TLS always verifies certificates and hostnames"
                 );
             }
+            "proxy_ssl_pqc" => {
+                one(n)?;
+                s.settings.upstream.tls_policy.pqc = crate::tls_policy::PqcMode::parse(&n.args[0])?;
+                s.settings.upstream.tls_policy.validate(false)?;
+            }
+            "proxy_ssl_groups" => {
+                one(n)?;
+                s.settings.upstream.tls_policy.groups =
+                    crate::tls_policy::TlsPolicy::parse_groups_list(&n.args[0])?;
+                s.settings.upstream.tls_policy.validate(false)?;
+            }
             "proxy_pass" => {
                 one(n)?;
                 ensure!(
@@ -801,6 +854,21 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                 ensure!(context != "location", "TLS is not valid in location");
                 s.key = Some(base.join(&n.args[0]));
             }
+            "ssl_pqc" => {
+                one(n)?;
+                ensure!(context != "location", "ssl_pqc is not valid in location");
+                s.tls_policy.pqc = crate::tls_policy::PqcMode::parse(&n.args[0])?;
+                s.tls_policy.validate(false)?;
+            }
+            "ssl_ecdh_curve" => {
+                one(n)?;
+                ensure!(
+                    context != "location",
+                    "ssl_ecdh_curve is not valid in location"
+                );
+                s.tls_policy.groups = crate::tls_policy::TlsPolicy::parse_groups_list(&n.args[0])?;
+                s.tls_policy.validate(false)?;
+            }
             "http2" => {
                 one(n)?;
                 ensure!(context != "location", "http2 is not valid in location");
@@ -822,6 +890,42 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                     "rgnix_script belongs to server or location"
                 );
                 s.script = Some(base.join(&n.args[0]));
+            }
+            "rgnix_script_config" => {
+                one(n)?;
+                ensure!(
+                    context != "http",
+                    "rgnix_script_config belongs to server or location"
+                );
+                let arg = &n.args[0];
+                s.script_config = if arg == "off" {
+                    None
+                } else if arg.starts_with('{') || arg.starts_with('[') {
+                    Some(ScriptConfigInput::Inline(arg.clone()))
+                } else {
+                    Some(ScriptConfigInput::File(base.join(arg)))
+                };
+            }
+            "rgnix_script_metrics" => {
+                ensure!(
+                    context != "http" && !n.args.is_empty(),
+                    "rgnix_script_metrics expects metric names in server or location"
+                );
+                s.script_metrics = n.args.clone();
+            }
+            "rgnix_script_fuel" => {
+                one(n)?;
+                ensure!(
+                    context != "http",
+                    "rgnix_script_fuel belongs to server or location"
+                );
+                let fuel: u64 = n.args[0].parse().context("invalid rgnix_script_fuel")?;
+                ensure!(
+                    (10_000..=crate::script::config::MAX_V2_FUEL).contains(&fuel),
+                    "rgnix_script_fuel must be 10000..={}",
+                    crate::script::config::MAX_V2_FUEL
+                );
+                s.script_fuel = Some(fuel);
             }
             "access_log" => {
                 ensure!(
@@ -887,6 +991,9 @@ pub fn validate_variables(value: &str) -> Result<()> {
                     | "proxy_host"
                     | "upstream_cache_status"
                     | "proxy_add_x_forwarded_for"
+                    | "ssl_protocol"
+                    | "ssl_cipher"
+                    | "ssl_curve"
             ) || variable.starts_with("http_") && variable.len() > 5,
             "unsupported variable ${variable}"
         );
@@ -981,4 +1088,148 @@ pub(crate) fn duration(s: &str) -> Result<Duration> {
             .checked_mul(multiplier)
             .context("duration overflow")?,
     ))
+}
+
+#[cfg(test)]
+mod pqc_tests {
+    use super::*;
+    use crate::tls_policy::{KxGroup, PqcMode};
+
+    fn self_signed_files(dir: &Path) -> (PathBuf, PathBuf) {
+        let key =
+            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut builder = openssl::x509::X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder
+            .sign(&key, openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, builder.build().to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        (cert_path, key_path)
+    }
+
+    #[test]
+    fn parses_pqc_directives_and_enforces_cross_engine_and_port_consistency() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = self_signed_files(dir.path());
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+events {{}}
+http {{
+    ssl_pqc required;
+    ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768;
+    upstream up {{ server 127.0.0.1:8443; }}
+    server {{
+        listen 127.0.0.1:8443 ssl;
+        ssl_certificate {};
+        ssl_certificate_key {};
+        add_header X-Curve $ssl_curve;
+        location / {{
+            proxy_pass https://up;
+            proxy_ssl_pqc off;
+            proxy_ssl_groups X25519:P-256;
+        }}
+    }}
+}}
+"#,
+                cert.display(),
+                key.display(),
+            ),
+        )
+        .unwrap();
+        let compiler = Compiler::new().unwrap();
+        let snap = load(&conf, &compiler, 1).unwrap();
+        assert_eq!(snap.listeners[0].tls_policy.pqc, PqcMode::Required);
+        assert_eq!(
+            snap.listeners[0].tls_policy.groups,
+            Some(vec![KxGroup::X25519MLKEM768, KxGroup::SecP256r1MLKEM768])
+        );
+        let route = &snap.hosts[0].routes[0];
+        assert_eq!(route.settings.upstream.tls_policy.pqc, PqcMode::Disabled);
+        assert_eq!(
+            route.settings.upstream.tls_policy.groups,
+            Some(vec![KxGroup::X25519, KxGroup::SecP256r1])
+        );
+        let diag = crate::diagnostics::describe(&snap);
+        assert!(diag["tls"]["rustls_pqc_capable"].as_bool().unwrap());
+
+        // Mismatched ssl_pqc across shared-port server blocks must fail.
+        let conflict_conf = dir.path().join("conflict.conf");
+        std::fs::write(
+            &conflict_conf,
+            format!(
+                r#"
+events {{}}
+http {{
+    server {{
+        listen 127.0.0.1:8443 ssl;
+        ssl_pqc required;
+        ssl_certificate {};
+        ssl_certificate_key {};
+        return 200 a;
+    }}
+    server {{
+        listen 127.0.0.1:8443 ssl;
+        server_name alt.test;
+        ssl_pqc off;
+        ssl_certificate {};
+        ssl_certificate_key {};
+        return 200 b;
+    }}
+}}
+"#,
+                cert.display(),
+                key.display(),
+                cert.display(),
+                key.display(),
+            ),
+        )
+        .unwrap();
+        assert!(load(&conflict_conf, &compiler, 1).is_err());
+
+        // HTTP/3 listener with OpenSSL-only SecP384r1MLKEM1024 must be rejected cleanly.
+        #[cfg(feature = "http3")]
+        {
+            let h3_conflict = dir.path().join("h3_conflict.conf");
+            std::fs::write(
+                &h3_conflict,
+                format!(
+                    r#"
+events {{}}
+http {{
+    server {{
+        listen 127.0.0.1:8443 ssl;
+        http3 on;
+        ssl_ecdh_curve SecP384r1MLKEM1024:X25519;
+        ssl_certificate {};
+        ssl_certificate_key {};
+        return 200 ok;
+    }}
+}}
+"#,
+                    cert.display(),
+                    key.display(),
+                ),
+            )
+            .unwrap();
+            assert!(load(&h3_conflict, &compiler, 1).is_err());
+        }
+    }
 }

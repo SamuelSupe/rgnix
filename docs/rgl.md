@@ -96,6 +96,8 @@ end
 
 ### 开发者工具链与 Rust Wasm SDK
 
+v0.7.0 开始，Rust SDK 提供独立的 [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2)，支持插件配置、阶段上下文和宿主遥测。RGL 继续编译到 `rgnix_v1`。
+
 - **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`**：离线单元测试运行器，支持同时测试 `.rgl` 与标准 `.wasm` 插件。
 - **`rgnix fmt <file.rgl> [--check]`**：规范化 RGL 代码格式。
 - **`rgnix lsp` + [VS Code 插件](../editors/vscode-rgl/)**：内置 JSON-RPC Language Server，提供实时编译诊断、内置 API 自动补全、悬停文档与格式化。
@@ -127,7 +129,7 @@ typed JSON getter 同样要求完整有效 JSON，截断前缀不能当成完整
 
 ## `rgnix_v1` ABI
 
-Wasm 仅能导入 `rgnix_v1` 模块中上表的函数，加上编译器私用的 `literal`。没有 WASI，也没有文件、网络、时间或进程 API。引入其他模块、错误签名或额外 memory/table 会在加载阶段失败。
+使用 v1 ABI 的 Wasm 仅能导入 `rgnix_v1` 模块中上表的函数，加上编译器私用的 `literal`。没有 WASI，也没有文件、网络、时间或进程 API。引入其他模块、错误签名或额外 memory/table 会在加载阶段失败。
 
 - 所有宿主函数的参数和返回值均为 Wasm `i64`；Void 返回 0。
 - 必须导出 `on_request: () -> i64`，可导出 `on_response: () -> i64`；使用 `literal` import 时必须导出 `memory`。

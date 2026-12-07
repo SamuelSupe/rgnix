@@ -69,22 +69,14 @@ impl RequestHeaders {
         std::borrow::Cow::Owned(map)
     }
 
+    #[inline]
     pub fn cookie(&self, name: &str) -> Option<&str> {
-        fn find<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-            header
-                .split(';')
+        self.iter_all("cookie").find_map(|h| {
+            h.split(';')
                 .filter_map(|p| p.trim().split_once('='))
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v)
-        }
-        match &self.source {
-            Some(headers) => headers
-                .get_all(http::header::COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .find_map(|h| find(h, name)),
-            None => self.values.get("cookie").and_then(|v| find(v, name)),
-        }
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -103,6 +95,69 @@ impl RequestHeaders {
 
     pub fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
+    }
+
+    pub fn from_multi(values: BTreeMap<String, Vec<String>>) -> Self {
+        let mut map = http::HeaderMap::new();
+        for (name, entries) in values {
+            let Ok(hname) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+                continue;
+            };
+            for val in entries {
+                if let Ok(hval) = http::HeaderValue::from_str(&val) {
+                    map.append(hname.clone(), hval);
+                }
+            }
+        }
+        Self {
+            source: Some(map),
+            values: BTreeMap::new(),
+            first_value: false,
+        }
+    }
+
+    #[inline]
+    pub fn count_all(&self, name: &str) -> usize {
+        match &self.source {
+            Some(headers) => headers
+                .get_all(name)
+                .iter()
+                .filter(|v| v.to_str().is_ok())
+                .count(),
+            None => usize::from(self.values.contains_key(name)),
+        }
+    }
+
+    #[inline]
+    pub fn nth_all(&self, name: &str, idx: usize) -> Option<&str> {
+        match &self.source {
+            Some(headers) => headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .nth(idx),
+            None => (idx == 0)
+                .then(|| self.values.get(name).map(String::as_str))
+                .flatten(),
+        }
+    }
+
+    #[inline]
+    pub fn iter_all<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        let from_source = self
+            .source
+            .as_ref()
+            .map(|headers| headers.get_all(name).iter().filter_map(|v| v.to_str().ok()));
+        let from_values = if self.source.is_none() {
+            self.values.get(name).map(String::as_str)
+        } else {
+            None
+        };
+        from_source.into_iter().flatten().chain(from_values)
+    }
+
+    pub fn get_all<'a>(&'a self, name: &str) -> Vec<&'a str> {
+        self.iter_all(name).collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {

@@ -57,7 +57,10 @@ impl Policy {
                     "parent_span_id",
                     "upstream_span_id",
                     "trace_sampled",
-                    "grpc_status"
+                    "grpc_status",
+                    "ssl_protocol",
+                    "ssl_cipher",
+                    "ssl_curve"
                 ]
                 .contains(&f.as_str())),
             "unsupported access log field"

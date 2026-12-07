@@ -38,6 +38,7 @@ pub(crate) trait Handler: Send + Sync {
 pub(crate) struct Listener {
     socket: Mutex<Option<std::net::TcpListener>>,
     handler: Arc<dyn Handler>,
+    telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     tls: Option<(
         openssl::ssl::SslContext,
         crate::admission::tls::ReloadingCertificate,
@@ -48,6 +49,7 @@ impl Listener {
         address: SocketAddr,
         handler: impl Handler + 'static,
         certificate: Option<crate::admission::tls::ReloadingCertificate>,
+        telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     ) -> Result<Self> {
         let socket = std::net::TcpListener::bind(address)?;
         socket.set_nonblocking(true)?;
@@ -55,6 +57,11 @@ impl Listener {
             let mut builder =
                 openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
             builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
+            crate::tls_policy::TlsPolicy::default().apply_openssl(
+                &mut builder,
+                false,
+                crate::tls_policy::CryptoCapabilities::detect(),
+            )?;
             // Each new SSL installs the current certificate. Resumption must not
             // authenticate a withdrawn identity through this shared context.
             builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
@@ -67,6 +74,7 @@ impl Listener {
         Ok(Self {
             socket: Mutex::new(Some(socket)),
             handler: Arc::new(handler),
+            telemetry,
             tls,
         })
     }
@@ -116,6 +124,7 @@ impl BackgroundService for Listener {
                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
                     let handler = self.handler.clone();
                     let tls = self.tls.clone();
+                    let telemetry = self.telemetry.clone();
                     connections.spawn(async move {
                         let _permit = permit;
                         // Bound TLS, request headers, handler execution and response delivery.
@@ -124,6 +133,14 @@ impl BackgroundService for Listener {
                                 let mut ssl = openssl::ssl::Ssl::new(&context)?;
                                 certificate.install(&mut ssl)?;
                                 let stream = crate::proxy::hyper::tls::accept_ssl(ssl, stream, Duration::from_secs(5)).await?;
+                                if let Some(telemetry) = &telemetry {
+                                    telemetry.record_tls_handshake(
+                                        "admission",
+                                        "h1",
+                                        crate::tls_policy::openssl_version_short(stream.ssl()),
+                                        crate::tls_policy::openssl_negotiated_group(stream.ssl()),
+                                    );
+                                }
                                 serve(crate::proxy::hyper::tls::Stream::Tls(Box::new(stream)), handler).await
                             } else { serve(stream, handler).await }
                         }).await;

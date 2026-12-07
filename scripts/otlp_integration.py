@@ -241,15 +241,22 @@ with tempfile.TemporaryDirectory(prefix="rgnix-otlp-") as directory:
         wait_for(lambda: proc.metric("rgnix_otlp_logs_pending") == 0)
         check("collector timeout drains as counted drops", proc.metric("rgnix_otlp_logs_dropped_total") == 31)
 
-    cert, key = root / "ca.crt", root / "key.pem"
+    ca_cert, ca_key = root / "ca.crt", root / "ca.key"
+    cert, key, csr = root / "srv.crt", root / "key.pem", root / "srv.csr"
+    ext = root / "srv.ext"
+    ext.write_text("basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\n")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
-                    "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    "-subj", "/CN=otlp-test-ca", "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-keyout", str(ca_key), "-out", str(ca_cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                    "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(csr)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
+                    "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with receiver(certificate=(cert, key)) as sink:
         for host, trusted, expected in [("localhost", True, True), ("localhost", False, False), ("127.0.0.1", True, False)]:
             env = {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": f"https://{host}:{sink.server_port}/v1/logs"}
             if trusted:
-                env["OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"] = str(cert)
+                env["OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"] = str(ca_cert)
             with running(root, env=env) as proc:
                 proc.request()
                 metric = "rgnix_otlp_logs_exported_total" if expected else "rgnix_otlp_logs_dropped_total"

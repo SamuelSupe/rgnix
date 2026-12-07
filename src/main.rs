@@ -49,6 +49,15 @@ struct ControllerArgs {
     /// Optional writable directory for buffered request upload spool files in Ingress/Gateway mode.
     #[arg(long)]
     upload_temp_dir: Option<PathBuf>,
+    /// Allowed OCI/HTTPS registry URL prefixes for tenant RoutePolicy Wasm artifacts.
+    #[arg(long = "allowed-artifact-registry")]
+    allowed_artifact_registries: Vec<String>,
+    /// Allowed hostnames (or *.domain wildcards) for tenant RoutePolicy Wasm artifacts.
+    #[arg(long = "allowed-artifact-host")]
+    allowed_artifact_hosts: Vec<String>,
+    /// Optional local directory for content-addressed .wasm artifact caching (defaults to <cache-dir>).
+    #[arg(long)]
+    plugin_cache_dir: Option<PathBuf>,
     #[command(flatten)]
     forwarding: rgnix::identity::Forwarding,
     #[command(flatten)]
@@ -72,6 +81,7 @@ impl ControllerArgs {
             http2,
             proxy_protocol: self.forwarding.proxy_protocol,
             proxy_trusted: self.forwarding.trusted_proxy.clone(),
+            tls_policy: Default::default(),
         })
         .collect()
     }
@@ -145,6 +155,9 @@ enum Command {
         config: PathBuf,
         #[command(flatten)]
         engine: runtime::EngineOptions,
+        /// Require runtime OpenSSL (>= 3.5 LTS) and rustls X25519MLKEM768 support.
+        #[arg(long, env = "RGNIX_REQUIRE_PQC")]
+        require_pqc: bool,
     },
     Diff {
         #[arg(short = 'c', long)]
@@ -187,6 +200,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a compiled Wasm plugin and verify its budget, ABI, imports, and exports.
+    CheckWasm {
+        plugin: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Format an RGL source file canonically (or verify formatting with --check).
     Fmt {
         source: PathBuf,
@@ -205,6 +224,7 @@ enum Command {
     },
 }
 fn main() -> Result<()> {
+    rgnix::tls_policy::init_crypto_provider();
     rgnix::logging::init()?;
     let cli = Cli::parse();
     match cli.command {
@@ -253,6 +273,11 @@ fn main() -> Result<()> {
                 identity_policy: common.forwarding.policy()?,
                 cache_zone,
                 upload_temp_dir: common.upload_temp_dir,
+                artifact_policy: rgnix::script::artifact::ArtifactPolicy {
+                    allowed_registries: common.allowed_artifact_registries,
+                    allowed_hosts: common.allowed_artifact_hosts,
+                    cache_dir: common.plugin_cache_dir.or(common.cache_dir),
+                },
             };
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),
@@ -392,11 +417,41 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::CheckWasm { plugin, json } => {
+            let inspection = script::tools::check_wasm(&plugin)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&inspection)?);
+            } else {
+                println!(
+                    "{}: abi={}, instructions={}/{}, functions={}/{}, types={}/{}, tables={} (max_elems={}/{}), memories={} ({} pages), imports=[{}], exports=[{}]",
+                    plugin.display(),
+                    inspection.abi,
+                    inspection.instructions,
+                    inspection.budget_instructions,
+                    inspection.functions,
+                    inspection.budget_functions,
+                    inspection.types,
+                    inspection.budget_types,
+                    inspection.tables,
+                    inspection.table_elements,
+                    inspection.budget_table_elements,
+                    inspection.memories,
+                    inspection.initial_memory_pages,
+                    inspection.imports.join(", "),
+                    inspection.exports.join(", "),
+                );
+            }
+            Ok(())
+        }
         Command::Lsp => script::tools::run_lsp(),
         Command::Check {
             config: path,
             engine,
+            require_pqc,
         } => {
+            if require_pqc {
+                rgnix::tls_policy::CryptoCapabilities::detect().verify_require_pqc()?;
+            }
             let compiler = Compiler::new()?;
             let snapshot = config::load(&path, &compiler, 1)?;
             let engine = runtime::check(&snapshot, &engine)?;

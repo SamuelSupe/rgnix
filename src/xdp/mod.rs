@@ -5,6 +5,7 @@ pub(crate) mod config;
 mod diagnostics;
 #[cfg(target_os = "linux")]
 mod events;
+pub mod handoff;
 mod history;
 #[cfg(target_os = "linux")]
 mod kernel;
@@ -78,6 +79,10 @@ pub enum Command {
         otlp: crate::otlp::Options,
         #[arg(long, default_value = "clang")]
         clang: PathBuf,
+        #[arg(long)]
+        ban_socket: Option<PathBuf>,
+        #[arg(long)]
+        ban_socket_gid: Option<u32>,
     },
     /// Execute a raw Ethernet frame through the real kernel program without attaching.
     Test {
@@ -197,6 +202,8 @@ pub fn run(command: Command) -> Result<()> {
             history_dir,
             otlp,
             clang,
+            ban_socket,
+            ban_socket_gid,
         } => service::run(service::Options {
             source,
             interface,
@@ -209,6 +216,8 @@ pub fn run(command: Command) -> Result<()> {
             history_dir,
             otlp,
             clang,
+            ban_socket,
+            ban_socket_gid,
         }),
         #[cfg(target_os = "linux")]
         Command::Test {

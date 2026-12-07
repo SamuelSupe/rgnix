@@ -224,10 +224,39 @@ spec:
                     timeout: { type: string }
                 script:
                   type: object
-                  required: [configMapRef, key]
                   properties:
                     configMapRef: { type: string }
                     key: { type: string }
+                    artifact:
+                      type: object
+                      required: [url, sha256]
+                      properties:
+                        url: { type: string }
+                        sha256: { type: string }
+                        pullSecretRef: { type: string }
+                        signature:
+                          type: object
+                          required: [publicKeyRef]
+                          properties:
+                            publicKeyRef: { type: string }
+                            value: { type: string }
+                    config:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    configRef:
+                      type: object
+                      required: [configMapRef, key]
+                      properties:
+                        configMapRef: { type: string }
+                        key: { type: string }
+                    metrics:
+                      type: array
+                      maxItems: 16
+                      items: { type: string }
+                    fuel:
+                      type: integer
+                      minimum: 10000
+                      maximum: 1000000
                 compression:
                   type: array
                   items: { type: string, enum: [gzip, br] }

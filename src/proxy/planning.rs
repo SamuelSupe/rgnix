@@ -41,6 +41,9 @@ pub(crate) struct Variables<'a> {
     pub original_peer: &'a str,
     pub scheme: &'a str,
     pub server_name: &'a str,
+    pub tls_protocol: &'a str,
+    pub tls_cipher: &'a str,
+    pub tls_curve: &'a str,
 }
 impl Variables<'_> {
     pub fn expand(&self, input: &str, proxy_host: &str) -> String {
@@ -88,6 +91,9 @@ impl Variables<'_> {
                 "remote_addr" => self.request.remote_addr.as_str().into(),
                 "realip_remote_addr" => self.original_peer.into(),
                 "proxy_host" => proxy_host.into(),
+                "ssl_protocol" => self.tls_protocol.into(),
+                "ssl_cipher" => self.tls_cipher.into(),
+                "ssl_curve" => self.tls_curve.into(),
                 "proxy_add_x_forwarded_for" => self
                     .request
                     .headers

@@ -53,15 +53,29 @@ impl Backend {
         let selection = Selection::new(
             self,
             &endpoints,
-            self.health_revision.load(Ordering::Acquire),
+            self.counters.health_revision.load(Ordering::Acquire),
         );
         let Some(chosen) = self.choose(&selection, key) else {
             return Err(current);
         };
-        chosen.1.active.fetch_add(1, Ordering::Relaxed);
-        current.state.active.fetch_sub(1, Ordering::Relaxed);
+        chosen.1.active.shards[current.slot]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        match &mut current.inner {
+            super::LeaseInner::Fixed(h) => {
+                h.state.active.dec(current.slot);
+                let counters = h.counters.clone();
+                current.inner = super::LeaseInner::Dynamic {
+                    state: chosen.1.clone(),
+                    counters,
+                };
+            }
+            super::LeaseInner::Dynamic { state, .. } => {
+                state.active.dec(current.slot);
+                *state = chosen.1.clone();
+            }
+        }
         current.address = chosen.0.address;
-        current.state = chosen.1.clone();
         Ok(current)
     }
     pub fn select_excluding(self: &Arc<Self>, key: &str, excluded: &[SocketAddr]) -> Option<Lease> {
@@ -78,11 +92,21 @@ impl Backend {
         let selection = Selection::new(
             self,
             &endpoints,
-            self.health_revision.load(Ordering::Acquire),
+            self.counters.health_revision.load(Ordering::Acquire),
         );
         self.select_from(&selection, key)
     }
     pub fn select(self: &Arc<Self>, key: &str) -> Option<Lease> {
+        self.select_slot(key, None)
+    }
+
+    #[inline]
+    pub fn select_for_worker(self: &Arc<Self>, worker: usize, key: &str) -> Option<Lease> {
+        self.select_slot(key, Some(worker))
+    }
+
+    #[inline]
+    fn select_slot(self: &Arc<Self>, key: &str, worker_slot: Option<usize>) -> Option<Lease> {
         let fixed = self.fixed_endpoint.get_or_init(|| {
             // Numeric origins never change membership. Reuse the pool's health
             // state so active checks, passive cooldowns and leases stay shared.
@@ -94,22 +118,33 @@ impl Backend {
             {
                 return None;
             }
-            self.pool
+            let (endpoint, state) = self
+                .pool
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .endpoints
                 .first()
-                .cloned()
+                .cloned()?;
+            let handles = std::array::from_fn(|_| {
+                Arc::new(super::WorkerLeaseHandle {
+                    state: state.clone(),
+                    counters: self.counters.clone(),
+                })
+            });
+            Some(super::FixedEndpoint {
+                endpoint,
+                state,
+                handles,
+            })
         });
-        if let Some(entry) = fixed {
-            if !self.ready(entry, &mut None) {
+        if let Some(fixed) = fixed {
+            if !self.ready_parts(&fixed.endpoint, &fixed.state, &mut None) {
                 return None;
             }
-            return self.lease(entry);
+            return self.lease_fixed(fixed, worker_slot);
         }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if self.options.max_inflight > 0
-            && self.active.load(Ordering::Relaxed) >= self.options.max_inflight
+        if self.options.max_inflight > 0 && self.counters.active.load() >= self.options.max_inflight
         {
             return None;
         }
@@ -117,9 +152,9 @@ impl Backend {
             if !self.ready(entry, &mut None) {
                 return None;
             }
-            return self.lease(entry);
+            return self.lease_slot(entry, worker_slot);
         }
-        let revision = self.health_revision.load(Ordering::Acquire);
+        let revision = self.counters.health_revision.load(Ordering::Acquire);
         if pool.selection.as_ref().is_none_or(|selection| {
             selection.revision != revision
                 || selection
@@ -162,8 +197,8 @@ impl Backend {
                 (0..eligible.len())
                     .map(|i| &eligible[(i + offset) % eligible.len()])
                     .min_by(|(a, sa), (b, sb)| {
-                        (sa.active.load(Ordering::Relaxed) as u64 * u64::from(b.weight))
-                            .cmp(&(sb.active.load(Ordering::Relaxed) as u64 * u64::from(a.weight)))
+                        (sa.active.load() as u64 * u64::from(b.weight))
+                            .cmp(&(sb.active.load() as u64 * u64::from(a.weight)))
                     })
             }
             Balance::Hash(_) | Balance::Sticky(_) => {
@@ -211,6 +246,16 @@ impl Backend {
         (endpoint, state): &(Endpoint, Arc<State>),
         expires: &mut Option<Instant>,
     ) -> bool {
+        self.ready_parts(endpoint, state, expires)
+    }
+
+    #[inline]
+    fn ready_parts(
+        &self,
+        endpoint: &Endpoint,
+        state: &State,
+        expires: &mut Option<Instant>,
+    ) -> bool {
         if endpoint.weight == 0 {
             return false;
         }
@@ -231,21 +276,64 @@ impl Backend {
             && (self.options.health.is_none() || health.active_ok == Some(true))
     }
 
-    fn lease(self: &Arc<Self>, chosen: &(Endpoint, Arc<State>)) -> Option<Lease> {
+    #[inline]
+    fn acquire_slot(&self, worker_slot: Option<usize>) -> Option<usize> {
         if self.options.max_inflight == 0 {
-            self.active.fetch_add(1, Ordering::Relaxed);
+            Some(match worker_slot {
+                Some(slot) => self.counters.active.inc_slot(slot),
+                None => self.counters.active.inc(),
+            })
         } else {
-            self.active
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                    (active < self.options.max_inflight).then_some(active + 1)
-                })
-                .ok()?;
+            let _gate = self.inflight_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if self.counters.active.load() >= self.options.max_inflight {
+                return None;
+            }
+            Some(match worker_slot {
+                Some(slot) => self.counters.active.inc_slot(slot),
+                None => self.counters.active.inc(),
+            })
         }
-        chosen.1.active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn lease_fixed(
+        &self,
+        fixed: &super::FixedEndpoint,
+        worker_slot: Option<usize>,
+    ) -> Option<Lease> {
+        let slot = self.acquire_slot(worker_slot)?;
+        fixed.state.active.shards[slot]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        Some(Lease {
+            address: fixed.endpoint.address,
+            slot,
+            inner: super::LeaseInner::Fixed(fixed.handles[slot].clone()),
+        })
+    }
+
+    #[inline]
+    fn lease(self: &Arc<Self>, chosen: &(Endpoint, Arc<State>)) -> Option<Lease> {
+        self.lease_slot(chosen, None)
+    }
+
+    #[inline]
+    fn lease_slot(
+        self: &Arc<Self>,
+        chosen: &(Endpoint, Arc<State>),
+        worker_slot: Option<usize>,
+    ) -> Option<Lease> {
+        let slot = self.acquire_slot(worker_slot)?;
+        chosen.1.active.shards[slot]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
         Some(Lease {
             address: chosen.0.address,
-            state: chosen.1.clone(),
-            backend: self.clone(),
+            slot,
+            inner: super::LeaseInner::Dynamic {
+                state: chosen.1.clone(),
+                counters: self.counters.clone(),
+            },
         })
     }
 }

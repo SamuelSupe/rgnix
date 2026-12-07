@@ -1,4 +1,4 @@
-use super::config::{self, Metadata, Rule};
+use super::config::{self, EncapMode, HookKind, Metadata, RateMode, Rule};
 use crate::script::syntax::{self, Expr, Stmt};
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -24,28 +24,42 @@ struct Builder {
     locations: Vec<(usize, usize)>,
     statement: usize,
     location: (usize, usize),
+    hook: HookKind,
 }
 
 /// Translate the bounded packet subset of RGL to C for Clang's eBPF backend.
 /// User strings are parsed as CIDRs; none are interpolated as C identifiers or code.
+#[allow(dead_code)]
 pub(crate) fn translate(source: &str, dispatcher: Option<&config::Config>) -> Result<String> {
+    translate_hook(source, dispatcher, HookKind::Xdp)
+}
+pub(crate) fn translate_hook(
+    source: &str,
+    dispatcher: Option<&config::Config>,
+    hook: HookKind,
+) -> Result<String> {
     ensure!(source.len() <= 64 * 1024, "XDP source exceeds 64 KiB");
+    let entry_name = match hook {
+        HookKind::Xdp => "on_xdp",
+        HookKind::TcIngress => "on_tc_ingress",
+        HookKind::TcEgress => "on_tc_egress",
+    };
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("rgl-xdp-compiler".into())
             .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, || {
-                let syntax::Parsed { functions: ast, locations } = syntax::parse_located(source, "on_xdp")?;
+                let syntax::Parsed { functions: ast, locations } = syntax::parse_located(source, entry_name)?;
                 ensure!(
                     ast.len() == 1 && ast[0].params.is_empty(),
-                    "XDP requires only function on_xdp() with no parameters; helper functions are unsupported"
+                    "{entry_name} requires only function {entry_name}() with no parameters; helper functions are unsupported"
                 );
                 let mut builder = Builder {
                     next_local: 0,
                     rate_slots: 0,
                     nodes: 0,
-                    metadata: Metadata { abi: config::ABI, compiler: env!("CARGO_PKG_VERSION").into(), source_sha256: config::digest(source.as_bytes()), rules: vec![], sets: vec![], keyed_rates: false, rate_ids: vec![], dispatcher_config: dispatcher.cloned() },
-                    locations, statement: 0, location: (1, 1),
+                    metadata: Metadata { abi: config::ABI, compiler: env!("CARGO_PKG_VERSION").into(), source_sha256: config::digest(source.as_bytes()), rules: vec![], sets: vec![], keyed_rates: false, rate_ids: vec![], hook, dispatcher_config: dispatcher.cloned() },
+                    locations, statement: 0, location: (1, 1), hook,
                 };
                 let body = builder.block(&ast[0].body, &BTreeMap::new(), 0)?;
                 let defaults = if let Some(config) = dispatcher {
@@ -56,12 +70,17 @@ pub(crate) fn translate(source: &str, dispatcher: Option<&config::Config>) -> Re
                     let ports = config.scope.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
                     let protocols = config.scope.protocols.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
                     let action = |v| match v { config::Action::Pass => 2, config::Action::Drop => 1, config::Action::Policy => 0 };
-                    format!("#define DISPATCHER 1\nstatic const struct settings dispatcher_settings = {{.observe={},.malformed={},.unsupported={},.fragments={},.port_count={},.protocol_count={},.ceiling_rate={},.ceiling_burst={},.ceiling_id={}ULL,.ports={{{ports}}},.protocols={{{protocols}}}}};\nstatic __always_inline int dispatcher_destination(struct packet *p) {{ return {destinations}; }}\n", u8::from(config.observe), action(config.malformed), action(config.unsupported), action(config.fragments), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, config::id(format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes()))
+                    let rate_mode = u8::from(matches!(config.rate_mode, RateMode::PerCpu));
+                    let encap = match config.scope.encap { EncapMode::None => 0, EncapMode::Ipip => 1, EncapMode::Gre => 2, EncapMode::Vxlan => 3 };
+                    format!(
+                        "#define DISPATCHER 1\nstatic const struct settings dispatcher_settings = {{.observe={},.malformed={},.unsupported={},.fragments={},.port_count={},.protocol_count={},.ceiling_rate={},.ceiling_burst={},.rate_mode={},.ceiling_id={}ULL,.syncookie_enabled={},.syncookie_mss={},.dynamic_bans_enabled={},.encap_mode={},.vxlan_port={},.rate_divisor=1,.ports={{{ports}}},.protocols={{{protocols}}}}};\nstatic __always_inline int dispatcher_destination(struct packet *p) {{ return {destinations}; }}\n",
+                        u8::from(config.observe), action(config.malformed), action(config.unsupported), action(config.fragments), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, rate_mode, config::id(format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes()), u8::from(config.syncookie.enabled), config.syncookie.mss, u8::from(config.dynamic_bans.enabled), encap, config.scope.vxlan_port
+                    )
                 } else { String::new() };
                 let metadata = serde_json::to_vec(&builder.metadata)?;
                 let metadata = metadata.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
                 Ok(format!(
-                    "{}\n{}\n{defaults}\n#define KEYED_RATES {}\nstatic __always_inline int policy(struct packet *p) {{\n{body}return 2;\n}}\n{}\nconst u8 SEC(\"rgnix_meta\") metadata[] = {{{metadata}}};\n",
+                    "{}\n{}\n{defaults}\n#define KEYED_RATES {}\nstatic __always_inline int policy(struct packet *p, const struct settings *cfg) {{\n{body}return 2;\n}}\n{}\nconst u8 SEC(\"rgnix_meta\") metadata[] = {{{metadata}}};\n",
                     include_str!("packet.c"), include_str!("policy.c"), u8::from(builder.metadata.keyed_rates), include_str!("entry.c")
                 ))
             })?
@@ -113,12 +132,20 @@ impl Builder {
                         code.push_str(&format!("{var} = {value};\n"));
                     }
                     Stmt::Return(Some(Expr::Call(name, args)))
-                        if ["xdp.pass", "xdp.drop"].contains(&name.as_str()) =>
+                        if (self.hook == HookKind::Xdp
+                            && ["xdp.pass", "xdp.drop"].contains(&name.as_str()))
+                            || (self.hook != HookKind::Xdp
+                                && ["tc.pass", "tc.drop"].contains(&name.as_str())) =>
                     {
+                        let pass_name = if self.hook == HookKind::Xdp {
+                            "xdp.pass"
+                        } else {
+                            "tc.pass"
+                        };
                         let label = match args.as_slice() {
                             [] => format!(
                                 "{}-{}-{}",
-                                if name == "xdp.pass" { "pass" } else { "drop" },
+                                if name == pass_name { "pass" } else { "drop" },
                                 location.0,
                                 location.1
                             ),
@@ -134,8 +161,8 @@ impl Builder {
                                 "unsupported",
                                 "fragment",
                                 "global_ceiling",
-                                "reserved6",
-                                "reserved7"
+                                "syncookie",
+                                "dynamic_ban"
                             ]
                             .contains(&label.as_str()),
                             "reserved system rule name {label}"
@@ -156,7 +183,7 @@ impl Builder {
                         });
                         code.push_str(&format!(
                             "return {};\n",
-                            slot * 4 + if name == "xdp.pass" { 2 } else { 1 }
+                            slot * 4 + if name == pass_name { 2 } else { 1 }
                         ));
                     }
                     Stmt::If(branches, other) => {
@@ -323,14 +350,17 @@ impl Builder {
                 "duplicate limiter definition {label}"
             );
             self.metadata.rate_ids.push(id);
+            let flags_base =
+                (kind as u64) | ((prefix4 as u64) << 8) | ((prefix6 as u64) << 16) | (1u64 << 24);
+            let cost_expr = if name == "xdp.allow_bytes" {
+                "((u64)p->length << 32)"
+            } else {
+                "(1ULL << 32)"
+            };
+            let rate_burst = ((*rate as u64) << 32) | (*burst as u64);
             return Ok((
                 format!(
-                    "token_rate(p, {id}ULL, {kind}, {prefix4}, {prefix6}, {rate}, {burst}, {}, 1)",
-                    if name == "xdp.allow_bytes" {
-                        "p->length"
-                    } else {
-                        "1"
-                    }
+                    "token_rate(p, cfg, {id}ULL, {flags_base}ULL | {cost_expr}, {rate_burst}ULL)"
                 ),
                 Type::Bool,
             ));
@@ -364,6 +394,29 @@ impl Builder {
                 "p->protocol == 6 && p->ports && (p->tcp_flags & 0x12) == 2",
                 Type::Bool,
             ),
+            "pkt.tcp_ack" => (
+                "p->protocol == 6 && p->ports && (p->tcp_flags & 0x10) != 0",
+                Type::Bool,
+            ),
+            "pkt.tcp_rst" => (
+                "p->protocol == 6 && p->ports && (p->tcp_flags & 0x04) != 0",
+                Type::Bool,
+            ),
+            "pkt.tcp_fin" => (
+                "p->protocol == 6 && p->ports && (p->tcp_flags & 0x01) != 0",
+                Type::Bool,
+            ),
+            "pkt.tcp_flags" => (
+                "(p->protocol == 6 && p->ports ? (u64)p->tcp_flags : 0ULL)",
+                Type::Int,
+            ),
+            "pkt.tcp_invalid_flags" => (
+                "(p->protocol == 6 && p->ports && (p->tcp_flags == 0 || (p->tcp_flags & 0x29) == 0x29 || (p->tcp_flags & 0x03) == 0x03 || (p->tcp_flags & 0x06) == 0x06))",
+                Type::Bool,
+            ),
+            "pkt.icmp_type" => ("(p->has_icmp ? (u64)p->icmp_type : 65535ULL)", Type::Int),
+            "pkt.icmp_code" => ("(p->has_icmp ? (u64)p->icmp_code : 65535ULL)", Type::Int),
+            "pkt.skb_mark" if self.hook != HookKind::Xdp => ("p->skb_mark", Type::Int),
             "pkt.has_ports" => ("p->ports", Type::Bool),
             "pkt.fragmented" => ("p->fragmented", Type::Bool),
             _ => bail!(
@@ -382,7 +435,15 @@ pub fn compile_mode(
     clang: &Path,
     dispatcher: Option<&config::Config>,
 ) -> Result<Vec<u8>> {
-    let code = translate(source, dispatcher)?;
+    compile_hook(source, clang, dispatcher, HookKind::Xdp)
+}
+pub fn compile_hook(
+    source: &str,
+    clang: &Path,
+    dispatcher: Option<&config::Config>,
+    hook: HookKind,
+) -> Result<Vec<u8>> {
+    let code = translate_hook(source, dispatcher, hook)?;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("policy.c");
     let output = directory.path().join("policy.o");

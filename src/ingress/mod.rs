@@ -68,6 +68,18 @@ struct History {
     proposals: BTreeMap<String, (checkpoint::Accepted, Arc<CompiledScript>)>,
     revoked: BTreeSet<String>,
 }
+#[cfg(test)]
+pub(crate) fn preview_build_for_test(
+    shared: &Shared,
+    options: &Options,
+    resources: Resources,
+) -> Result<(RuntimeSnapshot, Vec<(&'static str, String)>)> {
+    let (built, _) = build(shared, options, resources, History::default(), true);
+    let (snap, diags, _) = built?;
+    let summary = diags.into_iter().map(|d| (d.reason, d.message)).collect();
+    Ok((snap, summary))
+}
+
 #[derive(Clone)]
 pub(super) struct Diagnostic {
     pub ingress: Arc<Ingress>,
@@ -187,6 +199,7 @@ pub async fn run(
     options: Options,
     mut shutdown: crate::runtime::ShutdownWatch,
 ) -> Result<()> {
+    crate::tls_policy::init_crypto_provider();
     let client = Client::try_default().await?;
     crate::fleet::start(
         shared.clone(),
@@ -479,11 +492,17 @@ fn build(
                 .iter()
                 .map(|s| ((s.namespace(), s.name_any()), s))
                 .collect();
+        let maps_by_key: std::collections::HashMap<(String, String), &Arc<ConfigMap>> = resources
+            .maps
+            .iter()
+            .map(|m| ((m.namespace().unwrap_or_default(), m.name_any()), m))
+            .collect();
         let mut cert_names = BTreeSet::new();
         let mut uids = BTreeSet::new();
         let mut resolved = BTreeMap::new();
         let backends = BackendResources::new(&resources.services, &resources.slices);
         let mut namespace_counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
+        let mut listener_tls_policy: Option<crate::tls_policy::TlsPolicy> = None;
         for ingress in &resources.ingresses {
             let Some(spec) = &ingress.spec else { continue };
             if !spec
@@ -512,9 +531,7 @@ fn build(
                         .get("rgnix.io/script")
                         .and_then(|v| v.split_once('/'))
                         .and_then(|(name, _)| {
-                            resources.maps.iter().find(|m| {
-                                m.namespace().as_deref() == Some(&ns) && m.name_any() == name
-                            })
+                            maps_by_key.get(&(ns.clone(), name.to_owned())).copied()
                         })
                         .and_then(|m| m.uid())
                         .unwrap_or_else(|| "builtin".into());
@@ -584,23 +601,34 @@ fn build(
                         backends.insert(backend_alias(&auth.0));
                     }
                 }
-                let script = ingress
+                let script_limit_exceeded = ingress
                     .annotations()
                     .get("rgnix.io/script")
                     .and_then(|v| v.split_once('/'))
                     .and_then(|(name, key)| {
-                        resources
-                            .maps
-                            .iter()
-                            .find(|m| m.namespace().as_deref() == Some(&ns) && m.name_any() == name)
-                            .and_then(|m| m.data.as_ref()?.get(key))
-                    });
+                        maps_by_key
+                            .get(&(ns.clone(), name.to_owned()))
+                            .copied()
+                            .map(|m| {
+                                m.binary_data
+                                    .as_ref()
+                                    .and_then(|d| d.get(key))
+                                    .map(|b| b.0.len() > quota.max_wasm_bytes)
+                                    .unwrap_or_else(|| {
+                                        m.data
+                                            .as_ref()
+                                            .and_then(|d| d.get(key))
+                                            .is_some_and(|s| s.len() > quota.max_script_bytes)
+                                    })
+                            })
+                    })
+                    .unwrap_or(false);
                 if counts.0 >= quota.max_ingresses
                     || counts.1 + route_count > quota.max_routes
                     || backends.len() > quota.max_backends
                     || (ingress.annotations().contains_key("rgnix.io/script")
                         && !quota.allow_scripts)
-                    || script.is_some_and(|s| s.len() > quota.max_script_bytes)
+                    || script_limit_exceeded
                 {
                     diagnostics.push(Diagnostic {
                         ingress: ingress.clone(),
@@ -645,104 +673,127 @@ fn build(
                 });
             let script = if let Some(reference) = reference {
                 let script_source = if reference.is_empty() {
-                    Some((policy::PASS.to_owned(), "builtin".to_owned()))
+                    Some(Ok((
+                        policy::PASS.as_bytes().to_vec(),
+                        crate::script::PluginFormat::Rgl,
+                        "builtin".to_owned(),
+                    )))
                 } else {
                     reference.split_once('/').and_then(|(name, key)| {
-                        resources
-                            .maps
-                            .iter()
-                            .find(|m| m.namespace().as_deref() == Some(&ns) && m.name_any() == name)
+                        maps_by_key
+                            .get(&(ns.clone(), name.to_owned()))
+                            .copied()
                             .and_then(|m| {
-                                Some((
-                                    m.data.as_ref()?.get(key)?.clone(),
-                                    m.uid().unwrap_or_default(),
-                                ))
+                                let uid = m.uid().unwrap_or_default();
+                                let text =
+                                    m.data.as_ref().and_then(|d| d.get(key)).map(String::as_str);
+                                let bin = m
+                                    .binary_data
+                                    .as_ref()
+                                    .and_then(|d| d.get(key))
+                                    .map(|b| b.0.as_slice());
+                                (text.is_some() || bin.is_some()).then(|| {
+                                    k8s::read_plugin_parts(text, bin, None, key)
+                                        .map(|(bytes, fmt)| (bytes, fmt, uid))
+                                })
                             })
                     })
                 };
-                if let Some((source, plugin_uid)) = script_source {
-                    if history
-                        .accepted
-                        .get(&uid)
-                        .is_some_and(|a| a.plugin_uid != plugin_uid)
-                    {
-                        history.scripts.remove(&uid);
-                        history.routes.remove(&uid);
-                        history.accepted.remove(&uid);
-                        history.proposals.remove(&uid);
-                        history.revoked.insert(uid.clone());
-                    }
-                    let durable = checkpoint::restore(&resources, options, &uid, &plugin_uid)
-                        .filter(|a| a.namespace == ns && a.name == ingress.name_any());
-                    if !history.revoked.contains(&uid)
-                        && let Some(accepted) = durable.as_ref()
-                        && history.accepted.get(&uid) != Some(accepted)
-                    {
-                        match shared.compiler.for_tenant(
-                            &ns,
-                            accepted.source.as_bytes(),
-                            quota.as_ref().map_or(60, |q| q.max_compilations_per_minute),
-                            preview,
-                        ) {
-                            Ok(script) => {
-                                history.scripts.insert(uid.clone(), script);
-                                history.routes.insert(uid.clone(), accepted.spec.clone());
-                                history.accepted.insert(uid.clone(), accepted.clone());
-                            }
-                            Err(error)
-                                if error.is::<crate::script::PendingCompilation>()
-                                    && !history.scripts.contains_key(&uid) =>
-                            {
-                                diagnostics.push(Diagnostic {
+                match script_source {
+                    Some(Ok((source, format, plugin_uid))) => {
+                        if history
+                            .accepted
+                            .get(&uid)
+                            .is_some_and(|a| a.plugin_uid != plugin_uid)
+                        {
+                            history.scripts.remove(&uid);
+                            history.routes.remove(&uid);
+                            history.accepted.remove(&uid);
+                            history.proposals.remove(&uid);
+                            history.revoked.insert(uid.clone());
+                        }
+                        let durable = checkpoint::restore(&resources, options, &uid, &plugin_uid)
+                            .filter(|a| a.namespace == ns && a.name == ingress.name_any());
+                        if !history.revoked.contains(&uid)
+                            && let Some(accepted) = durable.as_ref()
+                            && history.accepted.get(&uid) != Some(accepted)
+                            && let Ok(accepted_bytes) = accepted.decode_bytes()
+                        {
+                            match shared.compiler.for_tenant(
+                                &ns,
+                                &accepted_bytes,
+                                accepted.format,
+                                quota.as_ref().map_or(60, |q| q.max_compilations_per_minute),
+                                preview,
+                            ) {
+                                Ok(script) => {
+                                    history.scripts.insert(uid.clone(), script);
+                                    history.routes.insert(uid.clone(), accepted.spec.clone());
+                                    history.accepted.insert(uid.clone(), accepted.clone());
+                                }
+                                Err(error)
+                                    if error.is::<crate::script::PendingCompilation>()
+                                        && !history.scripts.contains_key(&uid) =>
+                                {
+                                    diagnostics.push(Diagnostic {
                                     ingress: ingress.clone(),
                                     reason: "PendingRestore",
                                     message:
                                         "waiting for the accepted plugin before initial readiness"
                                             .into(),
                                 });
+                                }
+                                Err(_) => {}
                             }
-                            Err(_) => {}
                         }
-                    }
-                    match route_policy
-                        .as_ref()
-                        .map_err(|e| anyhow::anyhow!("{e:#}"))
-                        .and_then(|_| {
-                            shared.compiler.for_tenant(
-                                &ns,
-                                source.as_bytes(),
-                                quota.as_ref().map_or(60, |q| q.max_compilations_per_minute),
-                                preview,
-                            )
-                        }) {
-                        Ok(script) => {
-                            let candidate = checkpoint::Accepted {
-                                schema: 1,
-                                class: options.class.clone(),
-                                uid: uid.clone(),
-                                namespace: ns.clone(),
-                                name: ingress.name_any(),
-                                reference: reference.clone(),
-                                plugin_uid,
-                                source: source.clone(),
-                                spec: spec.clone(),
-                                body_policy: *route_policy.as_ref().unwrap(),
-                                policy: policy_values.clone(),
-                            };
-                            // Publication follows the checkpoint watch acknowledgement. A version
-                            // that served traffic is therefore available to replacement replicas.
-                            if preview || durable.as_ref() == Some(&candidate) {
-                                history.scripts.insert(uid.clone(), script.clone());
-                                history.accepted.insert(uid.clone(), candidate);
-                                history.proposals.remove(&uid);
-                                history.revoked.remove(&uid);
-                                Some(script)
-                            } else {
-                                history.proposals.insert(uid.clone(), (candidate, script));
-                                let previous = history.scripts.get(&uid).cloned();
-                                reuse_routes = previous.is_some();
-                                invalid = previous.is_none();
-                                diagnostics.push(Diagnostic {
+                        match route_policy
+                            .as_ref()
+                            .map_err(|e| anyhow::anyhow!("{e:#}"))
+                            .and_then(|_| {
+                                shared.compiler.for_tenant(
+                                    &ns,
+                                    &source,
+                                    format,
+                                    quota.as_ref().map_or(60, |q| q.max_compilations_per_minute),
+                                    preview,
+                                )
+                            }) {
+                            Ok(script) => {
+                                let (source_text, source_b64) = if format.is_wasm() {
+                                    (String::new(), crate::script::encode_base64(&source))
+                                } else {
+                                    (String::from_utf8_lossy(&source).into_owned(), String::new())
+                                };
+                                let candidate = checkpoint::Accepted {
+                                    schema: 2,
+                                    class: options.class.clone(),
+                                    uid: uid.clone(),
+                                    namespace: ns.clone(),
+                                    name: ingress.name_any(),
+                                    reference: reference.clone(),
+                                    plugin_uid,
+                                    source: source_text,
+                                    format,
+                                    source_b64,
+                                    config_json: None,
+                                    spec: spec.clone(),
+                                    body_policy: *route_policy.as_ref().unwrap(),
+                                    policy: policy_values.clone(),
+                                };
+                                // Publication follows the checkpoint watch acknowledgement. A version
+                                // that served traffic is therefore available to replacement replicas.
+                                if preview || durable.as_ref() == Some(&candidate) {
+                                    history.scripts.insert(uid.clone(), script.clone());
+                                    history.accepted.insert(uid.clone(), candidate);
+                                    history.proposals.remove(&uid);
+                                    history.revoked.remove(&uid);
+                                    Some(script)
+                                } else {
+                                    history.proposals.insert(uid.clone(), (candidate, script));
+                                    let previous = history.scripts.get(&uid).cloned();
+                                    reuse_routes = previous.is_some();
+                                    invalid = previous.is_none();
+                                    diagnostics.push(Diagnostic {
                                     ingress: ingress.clone(),
                                     reason: if invalid {
                                         "UnrecoverablePlugin"
@@ -753,54 +804,79 @@ fn build(
                                         "waiting for durable plugin checkpoint before publication"
                                             .into(),
                                 });
+                                    previous
+                                }
+                            }
+                            Err(e) => {
+                                history.proposals.remove(&uid);
+                                let pending = e.is::<crate::script::PendingCompilation>();
+                                if !preview && !pending {
+                                    shared.telemetry.reload_errors.inc();
+                                }
+                                diagnostics.push(Diagnostic {
+                                    ingress: ingress.clone(),
+                                    reason: if pending {
+                                        "PendingCompilation"
+                                    } else {
+                                        "InvalidPlugin"
+                                    },
+                                    message: format!("plugin rejected: {e:#}"),
+                                });
+                                let previous = history.scripts.get(&uid).cloned();
+                                reuse_routes = previous.is_some();
+                                if previous.is_none() {
+                                    invalid = true;
+                                    diagnostics.push(Diagnostic {
+                                        ingress: ingress.clone(),
+                                        reason: "UnrecoverablePlugin",
+                                        message: "no accepted plugin version; route disabled"
+                                            .into(),
+                                    });
+                                }
                                 previous
                             }
                         }
-                        Err(e) => {
-                            history.proposals.remove(&uid);
-                            let pending = e.is::<crate::script::PendingCompilation>();
-                            if !preview && !pending {
-                                shared.telemetry.reload_errors.inc();
-                            }
+                    }
+                    Some(Err(err)) => {
+                        history.proposals.remove(&uid);
+                        if !preview {
+                            shared.telemetry.reload_errors.inc();
+                        }
+                        diagnostics.push(Diagnostic {
+                            ingress: ingress.clone(),
+                            reason: "InvalidPlugin",
+                            message: format!("plugin rejected: {err:#}"),
+                        });
+                        let previous = history.scripts.get(&uid).cloned();
+                        reuse_routes = previous.is_some();
+                        if previous.is_none() {
+                            invalid = true;
                             diagnostics.push(Diagnostic {
                                 ingress: ingress.clone(),
-                                reason: if pending {
-                                    "PendingCompilation"
-                                } else {
-                                    "InvalidPlugin"
-                                },
-                                message: format!("plugin rejected: {e:#}"),
+                                reason: "UnrecoverablePlugin",
+                                message: "no accepted plugin version; route disabled".into(),
                             });
-                            let previous = history.scripts.get(&uid).cloned();
-                            reuse_routes = previous.is_some();
-                            if previous.is_none() {
-                                invalid = true;
-                                diagnostics.push(Diagnostic {
-                                    ingress: ingress.clone(),
-                                    reason: "UnrecoverablePlugin",
-                                    message: "no accepted plugin version; route disabled".into(),
-                                });
-                            }
-                            previous
                         }
+                        previous
                     }
-                } else {
-                    invalid = true;
-                    history.scripts.remove(&uid);
-                    history.accepted.remove(&uid);
-                    history.proposals.remove(&uid);
-                    history.revoked.insert(uid.clone());
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "UnrecoverablePlugin",
-                        message: "plugin withdrawn; route disabled".into(),
-                    });
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "MissingPlugin",
-                        message: "plugin ConfigMap/key missing; routes disabled".into(),
-                    });
-                    None
+                    None => {
+                        invalid = true;
+                        history.scripts.remove(&uid);
+                        history.accepted.remove(&uid);
+                        history.proposals.remove(&uid);
+                        history.revoked.insert(uid.clone());
+                        diagnostics.push(Diagnostic {
+                            ingress: ingress.clone(),
+                            reason: "UnrecoverablePlugin",
+                            message: "plugin withdrawn; route disabled".into(),
+                        });
+                        diagnostics.push(Diagnostic {
+                            ingress: ingress.clone(),
+                            reason: "MissingPlugin",
+                            message: "plugin ConfigMap/key missing; routes disabled".into(),
+                        });
+                        None
+                    }
                 }
             } else {
                 history.scripts.remove(&uid);
@@ -838,8 +914,12 @@ fn build(
             if let Some(quota) = quota {
                 quota.constrain(&mut settings);
                 if history.accepted.get(&uid).is_some_and(|a| {
-                    a.source.len() > quota.max_script_bytes
-                        || (!a.reference.is_empty() && !quota.allow_scripts)
+                    let limit = if a.format.is_wasm() {
+                        quota.max_wasm_bytes
+                    } else {
+                        quota.max_script_bytes
+                    };
+                    a.source_len() > limit || (!a.reference.is_empty() && !quota.allow_scripts)
                 }) {
                     invalid = true;
                     diagnostics.push(Diagnostic {
@@ -919,6 +999,31 @@ fn build(
                     (None, Vec::new())
                 }
             };
+            if !invalid {
+                match policy::parse_listener_tls_policy(effective_policy) {
+                    Ok(Some(tls_policy)) => match &listener_tls_policy {
+                        Some(existing) if existing != &tls_policy => {
+                            invalid = true;
+                            diagnostics.push(Diagnostic {
+                                ingress: ingress.clone(),
+                                reason: "TLSPolicyConflict",
+                                message: "conflicting rgnix.io/ssl-pqc or rgnix.io/ssl-groups listener policy owned by an earlier Ingress".into(),
+                            });
+                        }
+                        None => listener_tls_policy = Some(tls_policy),
+                        Some(_) => {}
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        invalid = true;
+                        diagnostics.push(Diagnostic {
+                            ingress: ingress.clone(),
+                            reason: "InvalidTLSPolicy",
+                            message: format!("route disabled: {error:#}"),
+                        });
+                    }
+                }
+            }
             if invalid {
                 history.routes.remove(&uid);
             } else {
@@ -1085,6 +1190,7 @@ fn build(
                     action,
                     settings: settings.clone(),
                     script: if invalid { None } else { script.clone() },
+                    plugin_config: None,
                     allowed_backends: allowed.clone(),
                 });
                 for listener in &listeners {
@@ -1186,6 +1292,11 @@ fn build(
         history.accepted.retain(|uid, _| uids.contains(uid));
         history.proposals.retain(|uid, _| uids.contains(uid));
         history.revoked.retain(|uid| uids.contains(uid));
+        if let Some(policy) = listener_tls_policy {
+            for l in snapshot.listeners.iter_mut().filter(|l| l.tls) {
+                l.tls_policy = policy.clone();
+            }
+        }
         snapshot.hosts = groups
             .into_iter()
             .map(|((listener, name), routes)| VirtualHost {

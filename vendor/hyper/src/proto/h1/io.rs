@@ -31,6 +31,7 @@ const MAX_BUF_LIST_BUFFERS: usize = 16;
 
 pub(crate) struct Buffered<T, B> {
     flush_pipeline: bool,
+    needs_io_flush: bool,
     io: T,
     partial_len: Option<usize>,
     read_blocked: bool,
@@ -60,13 +61,14 @@ where
 {
     pub(crate) fn new(io: T) -> Buffered<T, B> {
         let strategy = if io.is_write_vectored() {
-            WriteStrategy::Queue
+            WriteStrategy::AutoQueue
         } else {
             WriteStrategy::Flatten
         };
         let write_buf = WriteBuf::new(strategy);
         Buffered {
             flush_pipeline: false,
+            needs_io_flush: false,
             io,
             partial_len: None,
             read_blocked: false,
@@ -166,7 +168,22 @@ where
     }
 
     #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
-    pub(crate) fn send_file(&mut self, file: crate::ext::SendFile) { self.send_file = Some(file); }
+    pub(crate) fn send_file(&mut self, file: crate::ext::SendFile) {
+        self.send_file = Some(file);
+        self.needs_io_flush = true;
+    }
+
+    #[inline]
+    fn has_send_file(&self) -> bool {
+        #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
+        {
+            self.send_file.is_some()
+        }
+        #[cfg(not(all(feature = "rgnix-extensions", target_os = "linux")))]
+        {
+            false
+        }
+    }
 
     fn poll_file_and_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
@@ -180,7 +197,9 @@ where
                 if progress >= 262144 { cx.waker().wake_by_ref(); return Poll::Pending; }
             }
         }
-        Pin::new(&mut self.io).poll_flush(cx)
+        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        self.needs_io_flush = false;
+        Poll::Ready(Ok(()))
     }
 
     pub(crate) fn can_buffer(&self) -> bool {
@@ -344,36 +363,51 @@ where
         if self.flush_pipeline && !self.read_buf.is_empty() {
             Poll::Ready(Ok(()))
         } else if self.write_buf.remaining() == 0 {
-            self.poll_file_and_flush(cx)
+            if self.needs_io_flush || self.has_send_file() {
+                self.poll_file_and_flush(cx)
+            } else {
+                Poll::Ready(Ok(()))
+            }
         } else {
+            self.needs_io_flush = true;
             if let WriteStrategy::Flatten = self.write_buf.strategy {
                 return self.poll_flush_flattened(cx);
             }
-
-            const MAX_WRITEV_BUFS: usize = 64;
-            loop {
-                let n = {
-                    let mut iovs = [IoSlice::new(&[]); MAX_WRITEV_BUFS];
-                    let len = self.write_buf.chunks_vectored(&mut iovs);
-                    ready!(Pin::new(&mut self.io).poll_write_vectored(cx, &iovs[..len]))?
-                };
-                // TODO(eliza): we have to do this manually because
-                // `poll_write_buf` doesn't exist in Tokio 0.3 yet...when
-                // `poll_write_buf` comes back, the manual advance will need to leave!
-                self.write_buf.advance(n);
-                debug!("flushed {} bytes", n);
-                if self.write_buf.remaining() == 0 {
-                    break;
-                } else if n == 0 {
-                    trace!(
-                        "write returned zero, but {} bytes remaining",
-                        self.write_buf.remaining()
-                    );
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
+            if !self.write_buf.queue.has_remaining() {
+                return self.poll_flush_flattened(cx);
             }
-            self.poll_file_and_flush(cx)
+
+            if self.write_buf.queue.bufs_cnt() <= 3 {
+                self.poll_flush_vectored::<8>(cx)
+            } else {
+                self.poll_flush_vectored::<64>(cx)
+            }
         }
+    }
+
+    fn poll_flush_vectored<const N: usize>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let n = {
+                let mut iovs = [IoSlice::new(&[]); N];
+                let len = self.write_buf.chunks_vectored(&mut iovs);
+                ready!(Pin::new(&mut self.io).poll_write_vectored(cx, &iovs[..len]))?
+            };
+            // TODO(eliza): we have to do this manually because
+            // `poll_write_buf` doesn't exist in Tokio 0.3 yet...when
+            // `poll_write_buf` comes back, the manual advance will need to leave!
+            self.write_buf.advance(n);
+            debug!("flushed {} bytes", n);
+            if self.write_buf.remaining() == 0 {
+                break;
+            } else if n == 0 {
+                trace!(
+                    "write returned zero, but {} bytes remaining",
+                    self.write_buf.remaining()
+                );
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+        }
+        self.poll_file_and_flush(cx)
     }
 
     /// Specialized version of `flush` when strategy is Flatten.
@@ -642,6 +676,34 @@ where
                     buf.advance(adv);
                 }
             }
+            WriteStrategy::AutoQueue => {
+                let rem = buf.remaining();
+                if !self.queue.has_remaining()
+                    && self.headers.remaining() > 0
+                    && rem <= 2048
+                    && self.headers.bytes.capacity() - self.headers.bytes.len() >= rem
+                {
+                    trace!(
+                        self.len = self.headers.remaining(),
+                        buf.len = rem,
+                        "buffer.flatten_small"
+                    );
+                    let head = &mut self.headers.bytes;
+                    loop {
+                        let adv = {
+                            let slice = buf.chunk();
+                            if slice.is_empty() {
+                                return;
+                            }
+                            head.extend_from_slice(slice);
+                            slice.len()
+                        };
+                        buf.advance(adv);
+                    }
+                }
+                trace!(self.len = self.remaining(), buf.len = rem, "buffer.queue");
+                self.queue.push(buf.into());
+            }
             WriteStrategy::Queue => {
                 trace!(
                     self.len = self.remaining(),
@@ -656,7 +718,7 @@ where
     fn can_buffer(&self) -> bool {
         match self.strategy {
             WriteStrategy::Flatten => self.remaining() < self.max_buf_size,
-            WriteStrategy::Queue => {
+            WriteStrategy::AutoQueue | WriteStrategy::Queue => {
                 self.queue.bufs_cnt() < MAX_BUF_LIST_BUFFERS && self.remaining() < self.max_buf_size
             }
         }
@@ -718,6 +780,7 @@ impl<B: Buf> Buf for WriteBuf<B> {
 #[derive(Debug)]
 enum WriteStrategy {
     Flatten,
+    AutoQueue,
     Queue,
 }
 

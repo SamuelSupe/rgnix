@@ -18,6 +18,25 @@ pub(crate) fn annotations(values: &BTreeMap<String, String>) -> BTreeMap<String,
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
+pub(crate) fn parse_listener_tls_policy(
+    values: &BTreeMap<String, String>,
+) -> Result<Option<crate::tls_policy::TlsPolicy>> {
+    let pqc = values.get("rgnix.io/ssl-pqc");
+    let groups = values.get("rgnix.io/ssl-groups");
+    if pqc.is_none() && groups.is_none() {
+        return Ok(None);
+    }
+    let mut policy = crate::tls_policy::TlsPolicy::default();
+    if let Some(raw) = pqc {
+        policy.pqc = crate::tls_policy::PqcMode::parse(raw)?;
+    }
+    if let Some(raw) = groups {
+        policy.groups = crate::tls_policy::TlsPolicy::parse_groups_list(raw)?;
+    }
+    policy.validate(false)?;
+    Ok(Some(policy))
+}
+
 pub(crate) fn parse(
     values: &BTreeMap<String, String>,
 ) -> Result<(Settings, backend::Options, bool)> {
@@ -127,6 +146,19 @@ pub(crate) fn parse(
                     "invalid upstream server name"
                 );
                 settings.upstream.server_name = Some(value.clone());
+            }
+            "proxy-ssl-pqc" => {
+                settings.upstream.tls_policy.pqc = crate::tls_policy::PqcMode::parse(value)?;
+            }
+            "proxy-ssl-groups" => {
+                settings.upstream.tls_policy.groups =
+                    crate::tls_policy::TlsPolicy::parse_groups_list(value)?;
+            }
+            "ssl-pqc" => {
+                let _ = crate::tls_policy::PqcMode::parse(value)?;
+            }
+            "ssl-groups" => {
+                let _ = crate::tls_policy::TlsPolicy::parse_groups_list(value)?;
             }
             "upstream-ca-secret" => {
                 ensure!(valid_name(value), "CA Secret must be a same-namespace name");
@@ -418,6 +450,8 @@ pub(crate) fn parse(
         );
         settings.https_redirect_port = Some(port);
     }
+    settings.upstream.tls_policy.validate(false)?;
+    let _ = parse_listener_tls_policy(values)?;
     settings.traffic.validate()?;
     settings.identity.validate()?;
     upstream.validate()?;

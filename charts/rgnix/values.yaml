@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "0.6.0"
+  tag: "0.7.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress
@@ -136,8 +136,8 @@ admission:
   failurePolicy: Fail
   namespaceSelector: {}
 
-# The node agent is independent of the HTTP Deployment. Use a v0.4.0+ image
-# containing XDP ABI 2; 0.3.0 images do not contain this feature.
+# The node agent is independent of the HTTP Deployment. Use an image
+# matching the compiled XDP policy ABI (ABI 3 for v0.7.0).
 xdp:
   enabled: false
   image:

@@ -1,0 +1,18 @@
+# 混合后量子 TLS
+
+v0.7.0 的官方 Linux 二进制和容器使用 Debian 13 与动态链接的 OpenSSL 3.5 LTS。HTTP/1.1 和 HTTP/2 的 TLS 使用 OpenSSL，HTTP/3 使用 rustls 与 AWS-LC。这里的 PQC 指 TLS 密钥交换，现有 RSA 或 ECDSA 证书仍可使用。
+
+| 模式 | 行为 |
+| --- | --- |
+| `on`（缺省） | 优先使用 `X25519MLKEM768` 和 `SecP256r1MLKEM768`，兼容仅支持经典 ECDHE 的对端。 |
+| `required` | 只允许含 PQC 的密钥交换组，要求 TLS 1.3。底层缺少所需组时拒绝配置，对端无共同组时握手失败。 |
+| `off` | 只启用经典密钥交换组。 |
+
+## 配置
+
+- 独立模式在 `http` 或 `server` 设置 `ssl_pqc` 和 `ssl_ecdh_curve`。同一 TLS 监听地址上的站点必须使用一致的策略。HTTPS 回源在 `http`、`server` 或 `location` 设置 `proxy_ssl_pqc` 与 `proxy_ssl_groups`。
+- Ingress 使用 `rgnix.io/ssl-pqc`、`rgnix.io/ssl-groups` 配置 TLS 监听器，使用 `rgnix.io/proxy-ssl-pqc`、`rgnix.io/proxy-ssl-groups` 配置 HTTPS 回源。同一监听器上的冲突策略报告 `TLSPolicyConflict`。
+- 组列表使用冒号分隔。`auto` 采用当前模式的默认组。例如，`ssl_ecdh_curve X25519MLKEM768:X25519;` 为混合组保留经典 X25519 回退。
+- 使用 `rgnix check --require-pqc -c FILE` 验证本机能力。`serve`、`ingress` 和 `gateway` 也支持 `--require-pqc`，可通过 `RGNIX_REQUIRE_PQC` 设置。要限制实际连接，为相应监听器或回源设置 `required`。
+
+用 `rgnix_tls_pqc_capable` 确认 OpenSSL 和 rustls 的运行时能力。用 `rgnix_tls_handshakes_total` 的 `kx_group` 标签或访问日志变量 `$ssl_curve` 核对实际协商结果。升级裸机安装前核对 [Linux 运行依赖](install-binary.md)。

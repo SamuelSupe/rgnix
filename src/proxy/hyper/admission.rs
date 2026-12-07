@@ -146,8 +146,18 @@ impl Admission {
 }
 
 impl Lease {
+    #[inline(always)]
     pub(super) fn established(&self) {
-        if !self.pending.load(Ordering::Acquire) || !self.pending.swap(false, Ordering::AcqRel) {
+        if !self.pending.load(Ordering::Relaxed) {
+            return;
+        }
+        self.establish_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn establish_slow(&self) {
+        if !self.pending.swap(false, Ordering::AcqRel) {
             return;
         }
         let mut state = self

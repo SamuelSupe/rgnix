@@ -24,27 +24,64 @@ impl Proxy {
         upstream: Option<UpstreamCompletion<'_>>,
         completion: &Completion<'_>,
     ) -> std::time::Duration {
+        self.record_completion_at(
+            crate::telemetry::sharded::worker_slot(),
+            started,
+            upstream,
+            completion,
+        )
+    }
+
+    #[inline]
+    pub(super) fn record_completion_at(
+        &self,
+        worker: usize,
+        started: Instant,
+        upstream: Option<UpstreamCompletion<'_>>,
+        completion: &Completion<'_>,
+    ) -> std::time::Duration {
+        Self::record_completion_shared(&self.shared, worker, started, upstream, completion)
+    }
+
+    #[inline]
+    pub(super) fn record_completion_shared(
+        shared: &crate::runtime::Shared,
+        worker: usize,
+        started: Instant,
+        upstream: Option<UpstreamCompletion<'_>>,
+        completion: &Completion<'_>,
+    ) -> std::time::Duration {
         let finished = Instant::now();
         let duration = finished.saturating_duration_since(started);
         let status = completion.status;
         let request_bytes = completion.request_bytes;
         let response_bytes = completion.response_bytes;
         let e = completion.error;
-        let traffic = &self.shared.telemetry.traffic;
-        traffic.request_bytes.inc_by(request_bytes as u64);
-        traffic.response_bytes.inc_by(response_bytes as u64);
+        let traffic = &shared.telemetry.traffic;
+        if request_bytes > 0 {
+            traffic
+                .request_bytes
+                .inc_by_at(worker, request_bytes as u64);
+        }
+        if response_bytes > 0 {
+            traffic
+                .response_bytes
+                .inc_by_at(worker, response_bytes as u64);
+        }
         if let Some(error) = e {
             traffic.failure(error);
         }
         if let Some(upstream) = &upstream {
-            let duration = finished
-                .saturating_duration_since(upstream.started)
-                .as_secs_f64();
+            let upstream_duration = if upstream.started == started {
+                duration
+            } else {
+                finished.saturating_duration_since(upstream.started)
+            };
             match upstream.duration_metric {
-                Some(metric) => metric.observe(duration),
+                Some(metric) => metric.observe_duration_at(worker, upstream_duration),
                 None => traffic
                     .upstream_duration
-                    .observe_with_label_values(&[upstream.label], duration),
+                    .observe_with_label_values(&[upstream.label], upstream_duration.as_secs_f64()),
             }
         }
         if let Some(upstream) = &upstream
@@ -53,21 +90,21 @@ impl Proxy {
                 || e.is_some_and(|error| error.esource() == &crate::error::ErrorSource::Upstream))
             && upstream.lease.record_result(
                 e.is_some() || upstream.failed,
-                self.shared.upstream_max_fails,
-                self.shared.upstream_fail_timeout,
+                shared.upstream_max_fails,
+                shared.upstream_fail_timeout,
             )
         {
-            self.shared.telemetry.upstream_ejections.inc();
+            shared.telemetry.upstream_ejections.inc();
             log::warn!(
                 "temporarily excluding upstream {} after repeated transport failures",
                 upstream.lease.address
             );
         }
-        self.shared.telemetry.request_completed(status);
-        self.shared
+        shared.telemetry.request_completed_at(worker, status);
+        shared
             .telemetry
             .duration
-            .observe(duration.as_secs_f64());
+            .observe_duration_at(worker, duration);
         duration
     }
 
@@ -319,7 +356,10 @@ impl Proxy {
                     "parent_span_id": parent_span_id.as_ref(),
                     "upstream_span_id": upstream_span_id.as_ref(),
                     "trace_sampled": trace_sampled,
-                    "grpc_status": grpc_status
+                    "grpc_status": grpc_status,
+                    "ssl_protocol": ctx.tls_protocol.unwrap_or("-"),
+                    "ssl_cipher": ctx.tls_cipher.unwrap_or("-"),
+                    "ssl_curve": ctx.tls_group.unwrap_or("-"),
                 }))
             };
             self.shared.telemetry.access(path, line);

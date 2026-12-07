@@ -1,5 +1,5 @@
 {{- if .Values.xdp.enabled }}
-{{- $image := printf "%s:%s" .Values.xdp.image.repository (required "xdp.image.tag must select an image with XDP ABI 2" .Values.xdp.image.tag) }}
+{{- $image := printf "%s:%s" .Values.xdp.image.repository (required "xdp.image.tag must select an image matching the compiled XDP policy ABI" .Values.xdp.image.tag) }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

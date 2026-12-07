@@ -18,122 +18,125 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
-pub(crate) async fn upgrade(
+#[cold]
+#[inline(never)]
+pub(crate) fn upgrade(
     listener: Arc<Listener>,
     mut request: Request<Incoming>,
     peer: SocketAddr,
     state: Arc<Connection>,
     mut shutdown: crate::runtime::ShutdownWatch,
-) -> Response<ResponseBody> {
-    let attempt = prepare(&request);
-    let settings = match attempt {
-        Ok(settings) if !listener.config.tls && listener.config.http2 => settings,
-        _ => return failure(state, "invalid h2c upgrade"),
-    };
-    let downstream = hyper::upgrade::on(&mut request);
-    request.headers_mut().remove(header::CONNECTION);
-    request.headers_mut().remove(header::UPGRADE);
-    request.headers_mut().remove("http2-settings");
-    let marker = format!("{:032x}", rand::random::<u128>());
-    let initial = encode(&request, &settings, &marker);
-    // HTTP/1 must consume its initial body before the socket changes framing.
-    // Bound this exceptional negotiation buffer independently of unlimited routes.
-    let permit = match listener.shared.requests.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => return failure_status(state, 503, "h2c request budget exhausted"),
-    };
-    let snapshot = listener.shared.snapshot.load_full();
-    let header_timeout = snapshot.header_timeout(listener.address);
-    let route =
-        crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
-            .ok()
-            .and_then(|host| snapshot.route(listener.address, &host, request.uri().path()));
-    let timeout = route
-        .as_ref()
-        .map_or(Duration::from_secs(60), |r| r.settings.client_body_timeout);
-    let max = route
-        .as_ref()
-        .map_or(1024 * 1024, |r| match r.settings.max_body {
-            0 => 1024 * 1024,
-            n => n.min(1024 * 1024),
-        });
-    if request.body().size_hint().lower() > max {
-        return failure_status(state, 413, "h2c initial body exceeds limit");
-    }
-    let (mut parts, body) = request.into_parts();
-    let counts = Arc::new(Counters::default());
-    let collected = RequestBody::new(Payload::Incoming(body), counts.clone(), max, timeout)
-        .collect()
-        .await;
-    let collected = match collected {
-        Ok(collected) => collected,
-        Err(_) => {
-            return failure_status(
-                state,
-                counts.request_error_status(),
-                "invalid h2c initial body",
-            );
-        }
-    };
-    drop(permit);
-    parts.version = http::Version::HTTP_2;
-    // Preserve trailers as well as bytes when replaying the bounded body.
-    let trailers = collected.trailers().cloned();
-    let bytes = collected.to_bytes();
-    let frames = std::iter::once(Ok::<_, super::body::BoxError>(hyper::body::Frame::data(
-        bytes,
-    )))
-    .chain(
-        trailers
-            .into_iter()
-            .map(|h| Ok(hyper::body::Frame::trailers(h))),
-    );
-    let request = Request::from_parts(
-        parts,
-        Payload::Stream(Box::pin(http_body_util::StreamBody::new(
-            futures::stream::iter(frames),
-        ))),
-    );
-    // Isolate HTTP/2 stream-state mutation until the upgrade succeeds so a non-2xx
-    // rejection leaves the HTTP/1.1 connection non-multiplexed with intact send_timeout.
-    let mut detached = Connection::default();
-    detached.admission = state.admission.clone();
-    detached.tls = state.tls;
-    detached.proxy_address = state.proxy_address;
-    detached.client_certificate = state.client_certificate.clone();
-    let upgrade_state = Arc::new(detached);
-    let mut response = super::request::serve(&listener, request, peer, upgrade_state.clone())
-        .await
-        .unwrap();
-    if !response.status().is_success() {
-        let draining = listener.shared.telemetry.draining.get() != 0;
-        let no_keepalive = route
+) -> Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>> {
+    Box::pin(async move {
+        let attempt = prepare(&request);
+        let settings = match attempt {
+            Ok(settings) if !listener.config.tls && listener.config.http2 => settings,
+            _ => return failure(state, "invalid h2c upgrade"),
+        };
+        let downstream = hyper::upgrade::on(&mut request);
+        request.headers_mut().remove(header::CONNECTION);
+        request.headers_mut().remove(header::UPGRADE);
+        request.headers_mut().remove("http2-settings");
+        let marker = format!("{:032x}", rand::random::<u128>());
+        let initial = encode(&request, &settings, &marker);
+        // HTTP/1 must consume its initial body before the socket changes framing.
+        // Bound this exceptional negotiation buffer independently of unlimited routes.
+        let permit = match listener.shared.requests.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return failure_status(state, 503, "h2c request budget exhausted"),
+        };
+        let snapshot = listener.shared.snapshot.load_full();
+        let header_timeout = snapshot.header_timeout(listener.address);
+        let route =
+            crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
+                .ok()
+                .and_then(|host| snapshot.route(listener.address, &host, request.uri().path()));
+        let timeout = route
             .as_ref()
-            .is_some_and(|r| r.settings.keepalive.is_zero());
-        if response.status().is_client_error()
-            || response.status().is_server_error()
-            || draining
-            || no_keepalive
-        {
-            response
-                .headers_mut()
-                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            .map_or(Duration::from_secs(60), |r| r.settings.client_body_timeout);
+        let max = route
+            .as_ref()
+            .map_or(1024 * 1024, |r| match r.settings.max_body {
+                0 => 1024 * 1024,
+                n => n.min(1024 * 1024),
+            });
+        if request.body().size_hint().lower() > max {
+            return failure_status(state, 413, "h2c initial body exceeds limit");
         }
-        return response;
-    }
-    state.multiplexed.store(true, Ordering::Relaxed);
-    let (mut parts, body) = response.into_parts();
-    super::request::strip_hop_headers(&mut parts.headers);
-    let response = Arc::new(Mutex::new(Some(Response::from_parts(parts, body))));
-    let task_state = state.clone();
-    let task = tokio::spawn(async move {
-        let result = async {
+        let (mut parts, body) = request.into_parts();
+        let counts = Arc::new(Counters::default());
+        let collected = RequestBody::new(Payload::Incoming(body), counts.clone(), max, timeout)
+            .collect()
+            .await;
+        let collected = match collected {
+            Ok(collected) => collected,
+            Err(_) => {
+                return failure_status(
+                    state,
+                    counts.request_error_status(),
+                    "invalid h2c initial body",
+                );
+            }
+        };
+        drop(permit);
+        parts.version = http::Version::HTTP_2;
+        // Preserve trailers as well as bytes when replaying the bounded body.
+        let trailers = collected.trailers().cloned();
+        let bytes = collected.to_bytes();
+        let frames = std::iter::once(Ok::<_, super::body::BoxError>(hyper::body::Frame::data(
+            bytes,
+        )))
+        .chain(
+            trailers
+                .into_iter()
+                .map(|h| Ok(hyper::body::Frame::trailers(h))),
+        );
+        let request = Request::from_parts(
+            parts,
+            Payload::Stream(Box::pin(http_body_util::StreamBody::new(
+                futures::stream::iter(frames),
+            ))),
+        );
+        // Isolate HTTP/2 stream-state mutation until the upgrade succeeds so a non-2xx
+        // rejection leaves the HTTP/1.1 connection non-multiplexed with intact send_timeout.
+        let mut detached = Connection::default();
+        detached.admission = state.admission.clone();
+        detached.tls = state.tls;
+        detached.proxy_address = state.proxy_address;
+        detached.client_certificate = state.client_certificate.clone();
+        let upgrade_state = Arc::new(detached);
+        let mut response = super::request::serve(&listener, request, peer, upgrade_state.clone())
+            .await
+            .unwrap();
+        if !response.status().is_success() {
+            let draining = listener.shared.telemetry.draining.get() != 0;
+            let no_keepalive = route
+                .as_ref()
+                .is_some_and(|r| r.settings.keepalive.is_zero());
+            if response.status().is_client_error()
+                || response.status().is_server_error()
+                || draining
+                || no_keepalive
+            {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            return response;
+        }
+        state.multiplexed.store(true, Ordering::Relaxed);
+        let (mut parts, body) = response.into_parts();
+        super::request::strip_hop_headers(&mut parts.headers);
+        let response = Arc::new(Mutex::new(Some(Response::from_parts(parts, body))));
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let result = async {
             let mut stream = hyper_util::rt::TokioIo::new(downstream.await?);
             let mut preface = [0; 24];
             tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut preface)).await??;
             if &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return Err("invalid HTTP/2 preface".into()); }
             let stream = super::h2_headers::HeaderIo::new(
-                Prefixed { prefix: Bytes::from(initial), stream }, header_timeout, task_state.failure.clone(),
+                Prefixed { prefix: Bytes::from(initial), stream }, header_timeout, Some(task_state.failure.clone()),
             );
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 let listener = listener.clone(); let state = task_state.clone();
@@ -155,23 +158,24 @@ pub(crate) async fn upgrade(
             }
             Ok::<_, super::body::BoxError>(())
         }.await;
-        if let Err(error) = result {
-            log::debug!("h2c upgrade: {error}");
-        }
-    });
-    state.set_tunnel(task);
-    let mut response = Response::new(ResponseBody::untracked(
-        super::responses::reply(101, String::new(), None).into_body(),
-        state,
-    ));
-    *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
-    response
-        .headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-    response
-        .headers_mut()
-        .insert(header::UPGRADE, HeaderValue::from_static("h2c"));
-    response
+            if let Err(error) = result {
+                log::debug!("h2c upgrade: {error}");
+            }
+        });
+        state.set_tunnel(task);
+        let mut response = Response::new(ResponseBody::untracked(
+            super::responses::reply(101, String::new(), None).into_body(),
+            state,
+        ));
+        *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        response
+            .headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+        response
+    })
 }
 
 struct Prefixed<T> {

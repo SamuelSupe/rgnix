@@ -28,11 +28,41 @@ pub(crate) struct Accepted {
     pub reference: String,
     pub plugin_uid: String,
     pub source: String,
+    #[serde(default)]
+    pub format: crate::script::PluginFormat,
+    #[serde(default)]
+    pub source_b64: String,
+    #[serde(default)]
+    pub config_json: Option<String>,
     pub spec: IngressSpec,
     #[serde(default)]
     pub body_policy: crate::body::BodyPolicy,
     #[serde(default)]
     pub policy: BTreeMap<String, String>,
+}
+impl Accepted {
+    pub(crate) fn is_valid_schema(&self) -> bool {
+        super::k8s::valid_checkpoint_schema(
+            self.schema,
+            self.format,
+            &self.source,
+            &self.source_b64,
+            "",
+            "",
+        )
+    }
+    pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
+        super::k8s::decode_checkpoint_bytes(self.format, &self.source, &self.source_b64)
+    }
+    pub(crate) fn source_len(&self) -> usize {
+        if self.format.is_wasm() && !self.source_b64.is_empty() {
+            crate::script::decode_base64(&self.source_b64)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX)
+        } else {
+            self.source.len()
+        }
+    }
 }
 
 pub(crate) fn name(class: &str, uid: &str) -> String {
@@ -57,7 +87,7 @@ pub(crate) fn restore(
         return None;
     }
     let accepted: Accepted = serde_json::from_str(data).ok()?;
-    (accepted.schema == 1
+    (accepted.is_valid_schema()
         && accepted.body_policy.validate()
         && super::policy::parse(&accepted.policy).is_ok()
         && accepted.uid == uid
@@ -188,8 +218,14 @@ async fn persist_one(
             .get_opt(map_name)
             .await?;
         if !source.is_some_and(|m| {
-            m.uid().as_deref() == Some(&accepted.plugin_uid)
-                && m.data.as_ref().and_then(|d| d.get(map_key)) == Some(&accepted.source)
+            super::k8s::configmap_matches_plugin(
+                &m,
+                &accepted.plugin_uid,
+                map_key,
+                accepted.format,
+                &accepted.source,
+                &accepted.source_b64,
+            )
         }) {
             return Ok(());
         }
@@ -226,10 +262,14 @@ async fn prune_one(client: &Client, api: &Api<ConfigMap>, key: &str, map: Config
                 .get_opt(map_name)
                 .await?
             && source.uid().as_deref() == Some(&accepted.plugin_uid)
-            && source
+            && (source
                 .data
                 .as_ref()
                 .is_some_and(|d| d.contains_key(map_key))
+                || source
+                    .binary_data
+                    .as_ref()
+                    .is_some_and(|d| d.contains_key(map_key)))
         {
             // This replica may not have observed the latest Ingress yet.
             return Ok(());

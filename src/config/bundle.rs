@@ -54,6 +54,20 @@ impl Bundle {
                     bundle.assets.insert(name.clone(), bytes);
                     node.args[0] = name;
                 }
+                if node.name == "rgnix_script_config"
+                    && node.args.len() == 1
+                    && node.args[0] != "off"
+                    && !node.args[0].starts_with('{')
+                    && !node.args[0].starts_with('[')
+                {
+                    let original = base.join(&node.args[0]);
+                    let name = format!("asset-{}.json", bundle.assets.len());
+                    let bytes =
+                        std::fs::read(&original).with_context(|| original.display().to_string())?;
+                    *asset_bytes = asset_bytes.saturating_add(bytes.len());
+                    bundle.assets.insert(name.clone(), bytes);
+                    node.args[0] = name;
+                }
                 if node.name == "rgnix_jwt" {
                     for arg in &mut node.args {
                         if let Some(path) = arg.strip_prefix("jwks=")

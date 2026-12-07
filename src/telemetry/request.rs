@@ -39,8 +39,9 @@ impl BackendMetrics {
         })
     }
 
-    pub(crate) fn completed(&self, failed: bool) {
-        self.results[usize::from(failed)].inc();
+    #[inline]
+    pub(crate) fn completed_at(&self, worker: usize, failed: bool) {
+        self.results[usize::from(failed)].inc_at(worker);
     }
 }
 
@@ -65,11 +66,13 @@ impl RouteMetrics {
         }
     }
 
-    pub(super) fn completed(
+    #[inline]
+    pub(crate) fn completed_duration_at(
         &self,
+        worker: usize,
         telemetry: &Telemetry,
         status: u16,
-        seconds: f64,
+        elapsed: std::time::Duration,
         grpc: Option<u16>,
     ) {
         if self.overflow {
@@ -82,11 +85,11 @@ impl RouteMetrics {
                 .with_label_values(&[&self.label, &format!("{class}xx")])
         };
         if let Some(slot) = self.requests.get(class) {
-            slot.get_or_init(count).inc();
+            slot.get_or_init(count).inc_at(worker);
         } else {
-            count().inc();
+            count().inc_at(worker);
         }
-        self.duration.observe(seconds);
+        self.duration.observe_duration_at(worker, elapsed);
         if let Some(code) = grpc {
             let count = || {
                 telemetry
@@ -94,21 +97,22 @@ impl RouteMetrics {
                     .with_label_values(&[&self.label, &code.to_string()])
             };
             if let Some(slot) = self.grpc.get(usize::from(code)) {
-                slot.get_or_init(count).inc();
+                slot.get_or_init(count).inc_at(worker);
             } else {
-                count().inc();
+                count().inc_at(worker);
             }
         }
     }
 }
 
 impl Telemetry {
-    pub(crate) fn request_completed(&self, status: u16) {
+    #[inline]
+    pub(crate) fn request_completed_at(&self, worker: usize, status: u16) {
         let count = || self.requests.with_label_values(&[&status.to_string()]);
         if let Some(slot) = self.status_counts.get(usize::from(status)) {
-            slot.get_or_init(count).inc();
+            slot.get_or_init(count).inc_at(worker);
         } else {
-            count().inc();
+            count().inc_at(worker);
         }
     }
 }

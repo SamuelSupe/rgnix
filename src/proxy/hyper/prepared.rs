@@ -36,12 +36,14 @@ pub(crate) struct Prepared {
     pub(super) routes: Vec<PreparedRoute>,
     clients: HashMap<ClientKey, Arc<Clients>>,
     tls_keys: HashMap<SocketAddr, [u8; 32]>,
+    worker_caches: Vec<std::sync::Mutex<super::plain::WorkerCache>>,
 }
 
 pub(super) struct PreparedRoute {
     pub cache: Option<Arc<crate::cache::Zone>>,
     pub route: Arc<Route>,
     pub plain: Option<super::plain::Action>,
+    pub fast_scripts: Box<[Arc<crate::script::fast::FastRequestPlan>]>,
     pub targets: HashMap<String, PreparedTarget>,
     pub request_headers: Vec<(HeaderName, Value)>,
     pub response_headers: Vec<(HeaderName, Value, bool)>,
@@ -76,7 +78,8 @@ struct Clients {
     websocket_workers: Vec<OnceLock<ProxyClient>>,
     inline: Vec<OnceLock<Arc<super::inline::Client>>>,
     observer: super::inline::Observer,
-    idle_budget: hyper_util::client::legacy::IdlePoolBudget,
+    worker_budgets: Vec<hyper_util::client::legacy::IdlePoolBudget>,
+    worker_siblings: Vec<super::inline::Siblings>,
     maximum: usize,
     keepalive: std::time::Duration,
 }
@@ -84,11 +87,17 @@ struct Clients {
 impl PreparedTarget {
     pub fn inline(&self, worker: usize) -> &Arc<super::inline::Client> {
         let clients = &self.clients;
-        clients.inline[worker].get_or_init(|| {
-            super::inline::Client::new(
+        let idx = if clients.inline.len() <= 1 {
+            0
+        } else {
+            worker % clients.inline.len()
+        };
+        clients.inline[idx].get_or_init(|| {
+            super::inline::Client::new_with_siblings(
                 clients.connector.clone(),
                 clients.observer.clone(),
-                clients.idle_budget.clone(),
+                clients.worker_budgets[idx].clone(),
+                Some(clients.worker_siblings[idx].clone()),
                 clients.maximum,
                 clients.keepalive,
             )
@@ -143,12 +152,15 @@ impl PreparedBackend {
 
 pub(super) enum Value {
     Constant(HeaderValue),
+    CacheStatus,
     Variable(String),
 }
 
 impl Value {
     fn new(value: &str) -> Result<Self> {
-        Ok(if value.contains('$') {
+        Ok(if value == "$upstream_cache_status" {
+            Self::CacheStatus
+        } else if value.contains('$') {
             Self::Variable(value.into())
         } else {
             Self::Constant(value.parse()?)
@@ -158,6 +170,14 @@ impl Value {
     pub fn expand(&self, ctx: &Context, host: &str) -> crate::error::Result<HeaderValue> {
         match self {
             Self::Constant(value) => Ok(value.clone()),
+            Self::CacheStatus => {
+                let s = ctx.cache_status.unwrap_or("");
+                if s.is_empty() {
+                    Ok(HeaderValue::from_static(""))
+                } else {
+                    HeaderValue::from_str(s).map_err(|_| error(500, "invalid cache status"))
+                }
+            }
             Self::Variable(value) => expand(value, ctx, false, host)
                 .parse()
                 .map_err(|_| error(500, "invalid expanded header")),
@@ -199,6 +219,14 @@ impl Prepared {
         let mut zones = HashMap::new();
         let mut routes = Vec::new();
         let mut route_ids = HashMap::new();
+        let worker_budgets: Vec<_> = (0..workers.max(1))
+            .map(|_| {
+                hyper_util::client::legacy::IdlePoolBudget::new((pool_size / workers.max(1)).max(1))
+            })
+            .collect();
+        let worker_siblings: Vec<super::inline::Siblings> = (0..workers.max(1))
+            .map(|_| Arc::new(std::sync::Mutex::new(Vec::new())))
+            .collect();
         for host in &snapshot.hosts {
             for route in &host.routes {
                 let settings = &route.settings;
@@ -284,16 +312,16 @@ impl Prepared {
                             .shared_idle_budget(idle_budget.clone())
                             .retry_canceled_requests(false)
                             .http2_only(transport.protocol == crate::upstream::Protocol::Http2);
-                        let telemetry = telemetry.clone();
+                        let observer_telemetry = telemetry.clone();
                         let label = name.clone();
                         let observed = backend.clone();
                         let observer: super::inline::Observer = Arc::new(move |reused, elapsed| {
-                            if let Some(metrics) = observed.metrics(&telemetry, &label) {
-                                metrics.connect[usize::from(reused)].observe(elapsed.as_secs_f64());
+                            if let Some(metrics) = observed.metrics(&observer_telemetry, &label) {
+                                metrics.connect[usize::from(reused)].observe_duration(elapsed);
                                 return;
                             }
-                            let label = telemetry.label("backend", &label);
-                            telemetry
+                            let label = observer_telemetry.label("backend", &label);
+                            observer_telemetry
                                 .traffic
                                 .upstream_connect
                                 .with_label_values(&[label, if reused { "true" } else { "false" }])
@@ -309,6 +337,7 @@ impl Prepared {
                             settings.write_timeout,
                             transport,
                             &backend.backend,
+                            Some(telemetry.clone()),
                         )?;
                         let websocket_connector =
                             if transport.protocol == crate::upstream::Protocol::Auto {
@@ -320,6 +349,7 @@ impl Prepared {
                                     settings.write_timeout,
                                     &transport,
                                     &backend.backend,
+                                    Some(telemetry.clone()),
                                 )?)
                             } else {
                                 None
@@ -327,7 +357,8 @@ impl Prepared {
                         Arc::new(Clients {
                             inline: (0..client_workers).map(|_| OnceLock::new()).collect(),
                             observer,
-                            idle_budget: idle_budget.clone(),
+                            worker_budgets: worker_budgets[..client_workers].to_vec(),
+                            worker_siblings: worker_siblings[..client_workers].to_vec(),
                             maximum: pool_size / client_workers,
                             keepalive: settings.keepalive,
                             builder,
@@ -382,12 +413,26 @@ impl Prepared {
                         Action::Proxy { backend, .. } => targets.get(backend),
                         _ => None,
                     },
+                    cache.as_ref(),
+                    workers,
                 )?;
+                let fast_scripts: Box<[Arc<crate::script::fast::FastRequestPlan>]> = route
+                    .script
+                    .as_ref()
+                    .and_then(|s| s.fast_request.as_deref())
+                    .map(|plan| {
+                        (0..workers.max(1))
+                            .map(|_| plan.clone_isolated())
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice()
+                    })
+                    .unwrap_or_default();
                 route_ids.insert((host.listener, Arc::as_ptr(route) as usize), routes.len());
                 routes.push(PreparedRoute {
                     cache,
                     route: route.clone(),
                     plain,
+                    fast_scripts,
                     targets,
                     request_headers,
                     response_headers,
@@ -433,7 +478,7 @@ impl Prepared {
             {
                 let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
                     Some(config) => config.clone(),
-                    None => super::h3_tls::config(certificates)?,
+                    None => super::h3_tls::config(certificates, listener)?,
                 };
                 quic.insert(listener.address, config);
             }
@@ -458,7 +503,22 @@ impl Prepared {
             idle_budget,
             clients,
             tls_keys,
+            worker_caches: (0..workers.max(1))
+                .map(|_| std::sync::Mutex::new(super::plain::WorkerCache::default()))
+                .collect(),
         })
+    }
+
+    pub(super) fn worker_cache(
+        &self,
+        worker: usize,
+    ) -> &std::sync::Mutex<super::plain::WorkerCache> {
+        let idx = if self.worker_caches.len() <= 1 {
+            0
+        } else {
+            worker % self.worker_caches.len()
+        };
+        &self.worker_caches[idx]
     }
 
     pub(super) fn route(&self, listener: SocketAddr, route: &Arc<Route>) -> &PreparedRoute {

@@ -122,6 +122,7 @@ impl Options {
             value.set_sensitive(true);
             headers.insert(name, value);
         }
+        crate::tls_policy::init_crypto_provider();
         let mut builder = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())

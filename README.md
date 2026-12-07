@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v0.6.0.md"><img src="https://img.shields.io/badge/version-v0.6.0-ea580c" alt="v0.6.0"></a>
+  <a href="docs/releases/v0.7.0.md"><img src="https://img.shields.io/badge/version-v0.7.0-ea580c" alt="v0.7.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -29,7 +29,7 @@ It is designed for platform teams that need:
 
 | Pillar | What rgnix delivers | Practical impact |
 | :--- | :--- | :--- |
-| **Sandboxed edge plugins** | Shared `rgnix_v1` Wasm ABI for both RGL and the [Rust Wasm SDK](sdk/rust/README.md); opt-in bounded full or prefix POST body inspection with lossless full-body forwarding | Open custom routing to application teams without risking gateway crashes; ships with `rgnix test`, `rgnix fmt`, `rgnix lsp`, and a [VS Code extension](editors/vscode-rgl/) |
+| **Sandboxed edge plugins** | RGL and existing Wasm plugins use `rgnix_v1`. The [Rust Wasm SDK](sdk/rust/README.md) also supports `rgnix_v2`; opt-in bounded full or prefix POST body inspection with lossless full-body forwarding | Open custom routing to application teams without risking gateway crashes; ships with `rgnix test`, `rgnix fmt`, `rgnix lsp`, and a [VS Code extension](editors/vscode-rgl/) |
 | **Typed Gateway policies** | Standard Gateway API (`HTTPRoute`, `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`) + [`RoutePolicy` CRD](docs/route-policy.md) | Schema-validated YAML for rollouts, JWT/ext-auth, rate limits, retries, and caching — GitOps-friendly and fail-closed |
 | **Safety-by-default ops** | Unknown directives/annotations fail explicitly; offline simulation & admission preflight; live revocation of deleted Secrets/endpoints even during plugin recovery | Catch misconfigurations before cutover instead of silently dropping auth or limits |
 | **Standard distributed rate limits** | Process-local token buckets + built-in **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC client with `open`/`closed`/`local` fallback | Cluster-wide quotas using standard rate-limit infrastructure without a fragile bespoke Redis coordinator |
@@ -38,7 +38,7 @@ It is designed for platform teams that need:
 
 ## Quick start
 
-Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v0.6.0 Preview](https://github.com/SamuelSupe/rgnix/releases/tag/v0.6.0). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:0.6.0` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `0.6.0`. [Install and verify](docs/install-binary.md) · [Release notes](docs/releases/v0.6.0.md)
+Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v0.7.0 Preview](https://github.com/SamuelSupe/rgnix/releases/tag/v0.7.0). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:0.7.0` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `0.7.0`. [Install and verify](docs/install-binary.md) · [Release notes](docs/releases/v0.7.0.md)
 
 ### Option 1: Kubernetes Gateway API (primary workflow)
 
@@ -48,7 +48,7 @@ Install the pinned Gateway API v1.6.1 CRDs and the `rgnix` `RoutePolicy` CRD, th
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.6.0 -n edge --create-namespace \
+  --version 0.7.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -109,7 +109,7 @@ See [deployment & Helm operations](docs/deployment.md) and [release verification
 
 ## Programmable routing: RGL & Rust Wasm SDK
 
-Both **RGL** and the **`#![no_std]` Rust Wasm SDK** compile to the same `rgnix_v1` sandbox ABI (100k fuel/hook, 8 MiB linear memory, 1 MiB host data, zero WASI/network/filesystem imports):
+RGL compiles to `rgnix_v1`. The **`#![no_std]` Rust Wasm SDK** supports both `rgnix_v1` and `rgnix_v2`. The following RGL example uses the v1 sandbox limits (100k fuel/hook, 8 MiB linear memory, 1 MiB host data, zero WASI/network/filesystem imports):
 
 ### RGL (compiled to native code via Cranelift on config load)
 
@@ -213,7 +213,8 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Plugins & SDK** | [RGL Language & ABI](docs/rgl.md) · [Request Body Routing](docs/request-body.md) · [Rust Wasm SDK](sdk/rust/README.md) · [VS Code Extension](editors/vscode-rgl/README.md) |
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.md) · [Proxy Cache & Buffering](docs/proxy-cache.md) · [Request Buffering & Retries](docs/proxy-request.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.md) · [Traffic Policies](docs/product-features.md) · [OTLP Logs](docs/otlp.md) · [Tracing](docs/tracing.md) · [Log Rotation](docs/log-rotation.md) · [Metrics](docs/metrics.md) · [Publication Gates](docs/publication.md) |
-| **Performance, Releases & Archive** | [v0.6.0 Release Notes](docs/releases/v0.6.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
+| **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
+| **Performance, Releases & Archive** | [v0.7.0 Release Notes](docs/releases/v0.7.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License

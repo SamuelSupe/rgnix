@@ -49,7 +49,7 @@ fn hash_and_sticky_preserve_existing_assignments() {
                     legacy_choice(key, &entries)
                 );
             }
-            assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+            assert_eq!(backend.counters.active.load(), 0);
         }
     }
 }
@@ -76,7 +76,7 @@ fn hashed_selection_preserves_health_and_lease_limits() {
     {
         let pool = backend.pool.lock().unwrap();
         for (_, state) in pool.endpoints.iter() {
-            state.set_active_health(true, &backend.health_revision);
+            state.set_active_health(true, &backend.counters.health_revision);
         }
     }
     let selected = legacy_choice("session", &endpoints).unwrap();
@@ -101,7 +101,7 @@ fn hashed_selection_preserves_health_and_lease_limits() {
         let pool = backend.pool.lock().unwrap();
         for (endpoint, state) in pool.endpoints.iter() {
             if endpoint.address != selected {
-                state.set_active_health(false, &backend.health_revision);
+                state.set_active_health(false, &backend.counters.health_revision);
             }
         }
     }
@@ -110,7 +110,7 @@ fn hashed_selection_preserves_health_and_lease_limits() {
     assert_eq!(lease.address, selected);
     assert!(!lease.record_result(false, 1, Duration::from_secs(60)));
     drop(lease);
-    assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.counters.active.load(), 0);
 }
 
 #[tokio::test]
@@ -227,7 +227,7 @@ async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases()
         "127.0.0.2:8080".parse()?
     );
     drop(lease);
-    assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.counters.active.load(), 0);
     task.abort();
     Ok(())
 }
@@ -284,7 +284,7 @@ fn concurrent_selection_respects_capacity_and_least_connection_distribution() {
                     .unwrap()
                     .endpoints
                     .iter()
-                    .map(|(_, s)| s.active.load(Ordering::Relaxed))
+                    .map(|(_, s)| s.active.load())
                     .sum::<usize>(),
                 0
             );
@@ -313,7 +313,7 @@ fn weighted_round_robin_preserves_sequence_across_health_changes() {
     assert!(backend.select("").is_none());
     let states = backend.pool.lock().unwrap().endpoints.clone();
     for (_, state) in states.iter() {
-        state.set_active_health(true, &backend.health_revision);
+        state.set_active_health(true, &backend.counters.health_revision);
     }
     let mut cursor = u64::MAX - 10;
     backend.cursor.store(cursor, Ordering::Relaxed);
@@ -327,13 +327,13 @@ fn weighted_round_robin_preserves_sequence_across_health_changes() {
             )),
             2 => states[3]
                 .1
-                .set_active_health(false, &backend.health_revision),
+                .set_active_health(false, &backend.counters.health_revision),
             3 => {
                 backend.record_result(endpoints[2].address, false, 1, Duration::from_secs(60));
             }
             4 => states[3]
                 .1
-                .set_active_health(true, &backend.health_revision),
+                .set_active_health(true, &backend.counters.health_revision),
             _ => {}
         }
         let slots: Vec<_> = endpoints
@@ -412,7 +412,7 @@ fn single_endpoint_preserves_health_cooldown_and_capacity() {
         let state = backend.pool.lock().unwrap().endpoints[0].1.clone();
         if active_health {
             assert!(backend.select("").is_none());
-            state.set_active_health(true, &backend.health_revision);
+            state.set_active_health(true, &backend.counters.health_revision);
         }
         let lease = backend.select("").unwrap();
         assert!(backend.select("").is_none());
@@ -422,7 +422,7 @@ fn single_endpoint_preserves_health_cooldown_and_capacity() {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(backend.select("").unwrap().address, address);
         if active_health {
-            state.set_active_health(false, &backend.health_revision);
+            state.set_active_health(false, &backend.counters.health_revision);
             assert!(backend.select("").is_none());
         }
         assert_eq!(backend.observation().active, 0);
@@ -461,6 +461,6 @@ fn retry_selection_excludes_peers_without_bypassing_the_backend_budget() {
         assert_ne!(next.address, address);
         drop(next);
         assert!(backend.select_excluding("tenant", &addresses).is_none());
-        assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.counters.active.load(), 0);
     }
 }

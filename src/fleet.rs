@@ -482,6 +482,7 @@ impl WaitOptions {
             (32..=4096).contains(&token.len()),
             "invalid admin token length"
         );
+        crate::tls_policy::init_crypto_provider();
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

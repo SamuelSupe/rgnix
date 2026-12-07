@@ -29,7 +29,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use hyper_util::{client::legacy::Client, rt::TokioTimer};
+use hyper_util::client::legacy::Client;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -37,10 +37,20 @@ use std::{
 };
 
 type ProxyClient = Client<upstream::Connector, body::RequestBody>;
+
+/// Per-worker padded handle around `Arc<Shared>` so cloning/dropping it on every
+/// request touches only this worker's private L1 cache line instead of bouncing
+/// the global `Shared` strong refcount across CPU cores.
+#[repr(align(128))]
+pub(crate) struct WorkerShared {
+    pub shared: Arc<Shared>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Listener {
     pub(crate) worker: usize,
     shared: Arc<Shared>,
+    pub(crate) worker_shared: Arc<WorkerShared>,
     address: SocketAddr,
     socket: Arc<Mutex<Option<std::net::TcpListener>>>,
     drain_timeout: Duration,
@@ -48,6 +58,7 @@ pub(crate) struct Listener {
 }
 
 pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
+    let caps = crate::tls_policy::CryptoCapabilities::detect();
     for listener in &snapshot.listeners {
         let enabled = snapshot
             .hosts
@@ -63,10 +74,22 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
             !enabled || (listener.tls && !listener.proxy_protocol && listener.address.port() != 0),
             "HTTP/3 requires TLS, a fixed UDP port, and no PROXY protocol"
         );
+        listener.tls_policy.validate(enabled && listener.tls)?;
+        if listener.tls {
+            listener.tls_policy.openssl_groups(false, caps)?;
+        }
+    }
+    for backend in snapshot.backends.values() {
+        backend.profile.tls_policy.validate(false)?;
+        if backend.tls {
+            backend.profile.tls_policy.openssl_groups(true, caps)?;
+        }
     }
     for host in &snapshot.hosts {
         for route in &host.routes {
             let s = &route.settings;
+            s.upstream.tls_policy.validate(false)?;
+            s.upstream.tls_policy.openssl_groups(true, caps)?;
             ensure!(
                 !matches!(route.action, Action::Return { status, .. } if status < 200),
                 "Hyper cannot use informational status as a final response: {}",
@@ -104,9 +127,13 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
 impl Listener {
     #[cfg(test)]
     pub(crate) fn for_test(shared: Arc<Shared>, config: crate::model::Listener) -> Arc<Self> {
+        let worker_shared = Arc::new(WorkerShared {
+            shared: shared.clone(),
+        });
         Arc::new(Self {
             worker: 0,
             shared,
+            worker_shared,
             address: config.address,
             socket: Arc::new(Mutex::new(None)),
             drain_timeout: Duration::from_secs(5),
@@ -160,6 +187,9 @@ impl Listener {
             listeners.push(Self {
                 worker,
                 shared: shared.clone(),
+                worker_shared: Arc::new(WorkerShared {
+                    shared: shared.clone(),
+                }),
                 address,
                 socket: Arc::new(Mutex::new(Some(socket))),
                 drain_timeout: Duration::from_secs(limits.shutdown_timeout_seconds),
@@ -167,6 +197,50 @@ impl Listener {
             });
         }
         Ok(listeners)
+    }
+}
+
+async fn drive_connection<C, E>(
+    mut connection: std::pin::Pin<&mut C>,
+    mut stop: ShutdownWatch,
+    graceful: impl FnOnce(std::pin::Pin<&mut C>),
+) -> Result<(), E>
+where
+    C: std::future::Future<Output = Result<(), E>>,
+{
+    let stop_probe = stop.clone();
+    let shutdown_fut = stop.changed();
+    tokio::pin!(shutdown_fut);
+    let mut shutdown_registered = false;
+    let mut shutdown_waker: Option<std::task::Waker> = None;
+    let outcome = futures::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(res) = std::future::Future::poll(connection.as_mut(), cx) {
+            return std::task::Poll::Ready(Ok(res));
+        }
+        if !shutdown_registered
+            || !matches!(stop_probe.has_changed(), Ok(false))
+            || !shutdown_waker
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            if std::future::Future::poll(shutdown_fut.as_mut(), cx).is_ready() {
+                return std::task::Poll::Ready(Err(()));
+            }
+            shutdown_registered = true;
+            match &mut shutdown_waker {
+                Some(w) => w.clone_from(cx.waker()),
+                None => shutdown_waker = Some(cx.waker().clone()),
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+    match outcome {
+        Ok(res) => res,
+        Err(()) => {
+            graceful(connection.as_mut());
+            connection.await
+        }
     }
 }
 
@@ -225,46 +299,90 @@ impl BackgroundService for Listener {
                                 let stream = if let Some(acceptor) = &acceptor {
                                     match tls::accept(acceptor, stream).await {
                                         Ok(stream) => {
-                                            state.client_certificate = crate::security::mtls::peer(stream.ssl());
+                                            let ssl = stream.ssl();
+                                            state.client_certificate = crate::security::mtls::peer(ssl);
+                                            state.tls_protocol = Some(crate::tls_policy::openssl_version_label(ssl));
+                                            state.tls_cipher = Some(crate::tls_policy::openssl_cipher_label(ssl));
+                                            state.tls_group = crate::tls_policy::openssl_negotiated_group(ssl);
+                                            let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
+                                                "h2"
+                                            } else {
+                                                "h1"
+                                            };
+                                            listener.shared.telemetry.record_tls_handshake(
+                                                "downstream",
+                                                proto,
+                                                crate::tls_policy::openssl_version_short(ssl),
+                                                state.tls_group,
+                                            );
                                             tls::Stream::Tls(Box::new(stream))
                                         }
-                                        Err(error) => { listener.shared.telemetry.traffic.hyper_handshake_errors.inc(); log::debug!("Hyper TLS handshake: {error:#}"); return; }
+                                        Err(error) => {
+                                            listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
+                                            listener.shared.ban_client.record_tls_handshake_failure(peer.ip());
+                                            log::debug!("Hyper TLS handshake: {error:#}");
+                                            return;
+                                        }
                                     }
                                 } else { tls::Stream::Plain(stream) };
                                 let h2 = stream.h2() || (!listener.config.tls && listener.config.http2);
-                                let state = Arc::new(state);
-                                let request_listener = listener.clone();
-                                let request_state = state.clone();
-                                let upgrade_stop = stop.clone();
-                                let service = hyper::service::service_fn(move |request| {
-                                    let listener = request_listener.clone();
-                                    let state = request_state.clone();
-                                    let stop = upgrade_stop.clone();
-                                    async move {
-                                        if let Some(lease) = &state.admission { lease.established(); }
-                                        if request.headers().get(http::header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"h2c")) {
-                                            Ok(h2c::upgrade(listener, request, peer, state, stop).await)
-                                        } else { request::serve(&listener, request.map(body::Payload::Incoming), peer, state).await }
+                                if h2 {
+                                    let state = Arc::new(state);
+                                    let stream = io::TrackedIo::new(stream, state.clone(), header_timeout, h2);
+                                    let request_listener = listener.clone();
+                                    let request_state = state.clone();
+                                    let upgrade_stop = stop.clone();
+                                    let service = hyper::service::service_fn(move |request| {
+                                        let listener = request_listener.clone();
+                                        let state = request_state.clone();
+                                        let upgrade_stop = &upgrade_stop;
+                                        let stop = (!listener.config.tls && listener.config.http2)
+                                            .then(|| {
+                                                request
+                                                    .headers()
+                                                    .get(http::header::UPGRADE)
+                                                    .is_some_and(|v| {
+                                                        v.as_bytes().eq_ignore_ascii_case(b"h2c")
+                                                    })
+                                                    .then(|| upgrade_stop.clone())
+                                            })
+                                            .flatten();
+                                        async move {
+                                            if let Some(lease) = &state.admission { lease.established(); }
+                                            if let Some(stop) = stop {
+                                                Ok(h2c::upgrade(listener, request, peer, state, stop).await)
+                                            } else { request::serve(&listener, request.map(body::Payload::Incoming), peer, state).await }
+                                        }
+                                    });
+                                    let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+                                    builder.http1().timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
+                                    builder.http2().timer(io::CoarseHyperTimer).enable_connect_protocol();
+                                    let builder = if listener.config.tls { builder.http2_only() } else { builder };
+                                    let connection = builder.serve_connection_with_upgrades(stream, service);
+                                    tokio::pin!(connection);
+                                    if let Err(error) = drive_connection(connection, stop, |c| c.graceful_shutdown()).await {
+                                        log::debug!("Hyper connection {peer}: {error}");
                                     }
-                                });
-                                let stream = io::TrackedIo::new(stream, state.clone(), header_timeout);
-                                let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                                builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout).max_buf_size(65536);
-                                builder.http2().timer(TokioTimer::new()).enable_connect_protocol();
-                                let builder = if h2 && listener.config.tls { builder.http2_only() } else if h2 { builder } else { builder.http1_only() };
-                                let connection = builder.serve_connection_with_upgrades(stream, service);
-                                tokio::pin!(connection);
-                                let mut stop = stop;
-                                tokio::select! {
-                                    result = &mut connection => {
-                                        if let Err(error) = result { log::debug!("Hyper connection {peer}: {error}"); }
-                                    },
-                                    _ = stop.changed() => {
-                                        connection.as_mut().graceful_shutdown();
-                                        let _ = connection.await;
+                                    state.wait_tunnel().await;
+                                } else {
+                                    let (info_tx, info_rx) = hyper::ext::SendInformational::connection_channel();
+                                    state.informational = Some(info_tx);
+                                    let state = Arc::new(state);
+                                    let stream = io::TrackedIo::new(stream, state.clone(), header_timeout, h2);
+                                    let request_listener = listener.clone();
+                                    let request_state = state.clone();
+                                    let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                                        request::serve_h1(&request_listener, request.map(body::Payload::Incoming), peer, &request_state)
+                                    });
+                                    let mut builder = ::hyper::server::conn::http1::Builder::new();
+                                    builder.timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
+                                    let connection = builder.serve_connection_with_informational(stream, service, info_rx).with_upgrades();
+                                    tokio::pin!(connection);
+                                    if let Err(error) = drive_connection(connection, stop, |c| c.graceful_shutdown()).await {
+                                        log::debug!("Hyper connection {peer}: {error}");
                                     }
+                                    state.wait_tunnel().await;
                                 }
-                                state.wait_tunnel().await;
                             });
                         }
                         Err(error) => {

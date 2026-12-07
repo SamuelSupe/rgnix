@@ -16,7 +16,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{Api, Client, ResourceExt, api::ListParams, core::DynamicObject};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 const LABEL: &str = "rgnix.io/gateway-checkpoint";
 const MAX_BYTES: usize = 900 * 1024;
@@ -33,6 +33,16 @@ pub(crate) struct Accepted {
     pub reference: String,
     pub configmap_uid: String,
     pub source: String,
+    #[serde(default)]
+    pub format: crate::script::PluginFormat,
+    #[serde(default)]
+    pub source_b64: String,
+    #[serde(default)]
+    pub artifact_url: String,
+    #[serde(default)]
+    pub artifact_sha256: String,
+    #[serde(default)]
+    pub config_json: Option<String>,
     pub spec: RouteSpec,
     pub annotations: BTreeMap<String, String>,
 }
@@ -61,6 +71,21 @@ pub(super) fn notify(sender: &tokio::sync::watch::Sender<Desired>, desired: Desi
         *current = desired;
         true
     });
+}
+impl Accepted {
+    pub(crate) fn is_valid_schema(&self) -> bool {
+        crate::ingress::k8s::valid_checkpoint_schema(
+            self.schema,
+            self.format,
+            &self.source,
+            &self.source_b64,
+            &self.artifact_url,
+            &self.artifact_sha256,
+        )
+    }
+    pub(crate) fn decode_bytes(&self) -> Result<Vec<u8>> {
+        crate::ingress::k8s::decode_checkpoint_bytes(self.format, &self.source, &self.source_b64)
+    }
 }
 pub(crate) fn scope(options: &Options) -> String {
     short_digest(&format!("{}/{}", options.namespace, options.name))
@@ -95,7 +120,7 @@ pub(crate) fn restore(
     let accepted: Accepted = serde_json::from_str(raw).ok()?;
     accepted.check_size().ok()?;
     let gateway = find(resources, "Gateway", &options.namespace, &options.name)?;
-    (accepted.schema == 1
+    (accepted.is_valid_schema()
         && accepted.uid == uid
         && accepted.kind == kind
         && accepted.namespace == object.namespace()?
@@ -160,6 +185,11 @@ async fn write(
     if gateway.and_then(|g| g.uid()).as_deref() != Some(&accepted.gateway_uid) {
         return Ok(());
     }
+    if !accepted.artifact_url.is_empty() {
+        let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
+        let key = name(options, &accepted.uid);
+        return upsert_configmap(&api, &key, None, LABEL, &scope(options), data, previous).await;
+    }
     let (source_name, key) = accepted
         .reference
         .split_once('/')
@@ -167,10 +197,17 @@ async fn write(
     let source = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
         .get_opt(source_name)
         .await?;
-    if !source.is_some_and(|s| {
-        s.uid().as_deref() == Some(&accepted.configmap_uid)
-            && s.data.as_ref().and_then(|d| d.get(key)) == Some(&accepted.source)
-    }) {
+    let matches_source = source.is_some_and(|s| {
+        crate::ingress::k8s::configmap_matches_plugin(
+            &s,
+            &accepted.configmap_uid,
+            key,
+            accepted.format,
+            &accepted.source,
+            &accepted.source_b64,
+        )
+    });
+    if !matches_source {
         return Ok(());
     }
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
@@ -183,6 +220,7 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
         .as_ref()
         .and_then(|d| d.get(DATA))
         .and_then(|s| serde_json::from_str::<Accepted>(s).ok())
+        && accepted.is_valid_schema()
         && let Some(route) = current(client, &accepted).await?
         && route.uid().as_deref() == Some(&accepted.uid)
         && route.data["spec"]["parentRefs"]
@@ -202,19 +240,26 @@ async fn prune(client: &Client, options: &Options, map: ConfigMap) -> Result<()>
         .and_then(|g| g.uid())
         .as_deref()
             == Some(&accepted.gateway_uid)
-        && route.annotations().get("rgnix.io/script") == Some(&accepted.reference)
-        && let Some((source, key)) = accepted.reference.split_once('/')
-        && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
-            .get_opt(source)
-            .await?
-        && source.uid().as_deref() == Some(&accepted.configmap_uid)
-        && source
-            .data
-            .as_ref()
-            .is_some_and(|data| data.contains_key(key))
     {
-        // An older watch snapshot must not delete another replica's accepted source.
-        return Ok(());
+        if !accepted.artifact_url.is_empty() {
+            return Ok(());
+        }
+        let ann_matches = route.annotations().get("rgnix.io/script") == Some(&accepted.reference);
+        if (ann_matches || route.annotations().get("rgnix.io/script").is_none())
+            && let Some((source, key)) = accepted.reference.split_once('/')
+            && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
+                .get_opt(source)
+                .await?
+            && crate::ingress::k8s::configmap_has_plugin_key(
+                &source,
+                &accepted.configmap_uid,
+                key,
+                accepted.format.is_wasm(),
+            )
+        {
+            // An older watch snapshot must not delete another replica's accepted source.
+            return Ok(());
+        }
     }
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     delete_configmap_guarded(&api, &map.name_any(), &map).await
@@ -264,24 +309,13 @@ async fn persist(client: &Client, options: &Options, desired: &Desired) -> Resul
 pub(super) async fn run(
     client: Client,
     options: Options,
-    mut desired: tokio::sync::watch::Receiver<Desired>,
+    desired: tokio::sync::watch::Receiver<Desired>,
     shared: Arc<Shared>,
-    mut shutdown: crate::runtime::ShutdownWatch,
+    shutdown: crate::runtime::ShutdownWatch,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! { _=shutdown.changed()=>break, r=desired.changed()=>if r.is_err(){break;}, _=tick.tick()=>{} }
-        let desired = desired.borrow_and_update().clone();
-        let result =
-            tokio::select! { _=shutdown.changed()=>break, r=persist(&client,&options,&desired)=>r };
-        shared
-            .telemetry
-            .checkpoint_healthy
-            .set(i64::from(result.is_ok()));
-        if let Err(error) = result {
-            shared.telemetry.checkpoint_errors.inc();
-            log::warn!("Gateway checkpoint: {error:#}");
-        }
-    }
+    crate::ingress::k8s::run_checkpoint_sync("Gateway", desired, shared, shutdown, move |d| {
+        let (client, options) = (client.clone(), options.clone());
+        Box::pin(async move { persist(&client, &options, &d).await })
+    })
+    .await;
 }

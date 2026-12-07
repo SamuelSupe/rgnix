@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 — 2026-12-08 · Preview
+
+See the [v0.7.0 release notes](docs/releases/v0.7.0.md) for compatibility and upgrade instructions.
+
+- Add Wasm plugin ABI v2 and Rust SDK bindings, bounded configuration and telemetry, ConfigMap Wasm support, and Gateway artifact delivery with SHA256 and optional signature verification.
+- Add configurable hybrid ML-KEM key exchange, runtime capability checks and negotiated-group telemetry. Build and ship on Debian 13 with dynamically linked OpenSSL 3.5 LTS.
+- Upgrade the optional Linux XDP node agent to ABI 3 and add packet matching and rate-policy capabilities plus a local dynamic-ban integration. Recompile XDP objects before upgrading.
+- Optimize HTTP/1 forwarding, TLS, caching, backend selection and RGL execution. Retain controller publication, recovery and read-only Pod fixes from v0.6.0.
+
 ## 0.6.0 — 2026-12-06 · Preview
 
 Focused Kubernetes Gateway & Hyper-only release addressing core migration, policy-attachment, distributed rate-limiting, and plugin developer-experience gaps. See [v0.6.0 release notes](docs/releases/v0.6.0.md).

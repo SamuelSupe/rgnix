@@ -302,6 +302,44 @@ pub struct BodySpec {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScriptSpec {
+    #[serde(default)]
+    pub config_map_ref: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub artifact: Option<ArtifactSpec>,
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub config_ref: Option<ConfigRefSpec>,
+    #[serde(default)]
+    pub metrics: Vec<String>,
+    #[serde(default)]
+    pub fuel: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactSpec {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub pull_secret_ref: Option<String>,
+    #[serde(default)]
+    pub signature: Option<ArtifactSignatureSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactSignatureSpec {
+    pub public_key_ref: String,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigRefSpec {
     pub config_map_ref: String,
     pub key: String,
 }
@@ -393,11 +431,66 @@ fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
     let mut dummy_settings = Settings::default();
     let mut dummy_upstream = backend::Options::default();
     apply_spec_fields(spec, &mut dummy_settings, &mut dummy_upstream, None, None)?;
+    if let Some(script) = &spec.script {
+        validate_script_spec(script)?;
+    }
 
     Ok(ValidatedPolicy {
         spec: spec.clone(),
         rollout,
     })
+}
+
+fn validate_script_spec(script: &ScriptSpec) -> Result<()> {
+    let has_cm = script.config_map_ref.is_some() || script.key.is_some();
+    ensure!(
+        has_cm ^ script.artifact.is_some(),
+        "RoutePolicy script must specify either configMapRef+key or artifact (mutually exclusive)"
+    );
+    if has_cm {
+        ensure!(
+            script
+                .config_map_ref
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                && script.key.as_deref().is_some_and(|s| !s.is_empty()),
+            "RoutePolicy script requires non-empty configMapRef and key"
+        );
+    }
+    if let Some(artifact) = &script.artifact {
+        crate::script::artifact::parse_sha256_hex(&artifact.sha256)?;
+        ensure!(
+            artifact.url.starts_with("https://") || artifact.url.starts_with("oci://"),
+            "RoutePolicy script artifact.url must use https:// or oci://"
+        );
+        if let Some(secret) = &artifact.pull_secret_ref {
+            ensure!(!secret.is_empty(), "pullSecretRef cannot be empty");
+        }
+        if let Some(sig) = &artifact.signature {
+            ensure!(
+                !sig.public_key_ref.is_empty(),
+                "signature.publicKeyRef cannot be empty"
+            );
+            if let Some(val) = &sig.value {
+                crate::script::decode_base64(val)
+                    .context("signature.value must be valid base64")?;
+            }
+        }
+    }
+    if let Some(cfg) = &script.config {
+        ensure!(
+            serde_json::to_vec(cfg)?.len() <= 256 * 1024,
+            "RoutePolicy script.config exceeds 256 KiB"
+        );
+    }
+    if let Some(cfg_ref) = &script.config_ref {
+        ensure!(
+            !cfg_ref.config_map_ref.is_empty() && !cfg_ref.key.is_empty(),
+            "RoutePolicy script.configRef requires non-empty configMapRef and key"
+        );
+    }
+    crate::script::PluginConfig::default().with_policy(&script.metrics, script.fuel)?;
+    Ok(())
 }
 
 fn apply_spec_fields(
@@ -679,11 +772,11 @@ fn apply_spec_fields(
         settings.body_policy = crate::body::BodyPolicy::from_annotations(&ann)?;
     }
 
-    if let Some(script) = &spec.script {
+    if let Some(script) = &spec.script
+        && let (Some(cm), Some(key)) = (&script.config_map_ref, &script.key)
+    {
         ensure!(
-            crate::tenancy::namespace_name(&script.config_map_ref)
-                && !script.key.is_empty()
-                && !script.key.contains('/'),
+            crate::tenancy::namespace_name(cm) && !key.is_empty() && !key.contains('/'),
             "invalid script configMapRef/key"
         );
     }
@@ -826,14 +919,18 @@ impl Policies {
         Self(targets)
     }
 
-    pub(super) fn script_ref(&self, namespace: &str, kind: &str, name: &str) -> Option<String> {
+    pub(super) fn script_spec(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+    ) -> Option<&ScriptSpec> {
         let policy = self
             .0
             .get(&(namespace.into(), kind.into(), name.into()))?
             .as_ref()
             .ok()?;
-        let script = policy.spec.script.as_ref()?;
-        Some(format!("{}/{}", script.config_map_ref, script.key))
+        policy.spec.script.as_ref()
     }
 
     pub(crate) fn apply(
@@ -995,6 +1092,7 @@ mod tests {
             identity_policy: Default::default(),
             cache_zone: None,
             upload_temp_dir: None,
+            artifact_policy: Default::default(),
         };
         let mut updates = vec![];
         let policies = Policies::build(&resources, &options, &mut updates);

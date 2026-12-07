@@ -27,6 +27,7 @@ pub struct Context {
     uri: Option<String>,
     edits: script::Edits,
     execution: Option<script::Execution>,
+    phase_ctx: Option<Box<[u8]>>,
     started: Instant,
     status: u16,
     request_permit: Option<crate::runtime::RequestPermit>,
@@ -53,6 +54,9 @@ pub struct Context {
     cache_reader: Option<crate::cache::ReaderLease>,
     rollout_stage: usize,
     mirror: Option<Box<mirror::MirrorRequest>>,
+    tls_protocol: Option<&'static str>,
+    tls_cipher: Option<&'static str>,
+    tls_group: Option<&'static str>,
 }
 fn error(status: u16, message: impl Into<String>) -> Box<crate::error::Error> {
     crate::error::Error::explain(crate::error::ErrorType::HTTPStatus(status), message.into())
@@ -62,10 +66,35 @@ pub fn normalized_path(path: &str) -> anyhow::Result<String> {
     normalized_path_view(path).map(std::borrow::Cow::into_owned)
 }
 
-fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
+pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
     anyhow::ensure!(path.len() <= 8192, "URI exceeds 8 KiB");
-    let decoded = if path.contains('%') {
-        let bytes = path.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        let mut clean = true;
+        let mut prev = 0u8;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, 0 | b'\\' | b'\r' | b'\n' | b'%')
+                || (b == b'/' && prev == b'/')
+                || (b == b'.' && prev == b'/' && {
+                    let next = bytes.get(i + 1).copied();
+                    let next2 = bytes.get(i + 2).copied();
+                    matches!(next, None | Some(b'/'))
+                        || (next == Some(b'.') && matches!(next2, None | Some(b'/')))
+                })
+            {
+                clean = false;
+                break;
+            }
+            prev = b;
+            i += 1;
+        }
+        if clean {
+            return Ok(std::borrow::Cow::Borrowed(path));
+        }
+    }
+    let decoded = if bytes.contains(&b'%') {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' {
@@ -92,6 +121,10 @@ fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>>
     } else {
         normalize_decoded_path(&decoded).map(std::borrow::Cow::Owned)
     }
+}
+
+pub(crate) fn normalized_decoded_path(decoded: &str) -> anyhow::Result<String> {
+    normalize_decoded_path(decoded)
 }
 
 fn normalize_decoded_path(decoded: &str) -> anyhow::Result<String> {
@@ -133,6 +166,7 @@ impl Proxy {
             uri: None,
             edits: script::Edits::default(),
             execution: None,
+            phase_ctx: None,
             started: Instant::now(),
             status: 0,
             request_permit: None,
@@ -159,56 +193,83 @@ impl Proxy {
             cache_reader: None,
             rollout_stage: 0,
             mirror: None,
+            tls_protocol: None,
+            tls_cipher: None,
+            tls_group: None,
         }
     }
 }
 
 pub(crate) fn validate_connection_header(headers: &http::HeaderMap) -> Result<()> {
-    if headers
-        .get_all(http::header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .any(|v| {
-            ["content-length", "transfer-encoding", "host"]
-                .iter()
-                .any(|name| v.trim().eq_ignore_ascii_case(name))
-        })
-    {
-        return Err(error(
-            400,
-            "connection header names a framing or routing field",
-        ));
+    for value in headers.get_all(http::header::CONNECTION) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for raw in text.as_bytes().split(|&b| b == b',') {
+            let trimmed = raw.trim_ascii();
+            if trimmed.eq_ignore_ascii_case(b"content-length")
+                || trimmed.eq_ignore_ascii_case(b"transfer-encoding")
+                || trimmed.eq_ignore_ascii_case(b"host")
+            {
+                return Err(error(
+                    400,
+                    "connection header names a framing or routing field",
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-pub(crate) fn request_host_parts<'a>(
-    headers: &'a http::HeaderMap,
+pub(crate) fn request_host_from_field<'a>(
+    field: Option<&'a http::HeaderValue>,
+    multiple_hosts: bool,
     uri: &'a http::Uri,
     version: http::Version,
 ) -> Result<std::borrow::Cow<'a, str>> {
     fn parse(value: &str) -> Result<std::borrow::Cow<'_, str>> {
         // Only a strict reg-name/decimal-port subset bypasses Authority's owning
         // parser. IPv6, escapes and unusual syntax retain its validation rules.
-        let host = match value.rsplit_once(':') {
-            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-                host
+        let bytes = value.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 1024 {
+            let mut colon = None;
+            let mut upper = false;
+            let mut simple = true;
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b == b':' {
+                    if colon.is_some() {
+                        simple = false;
+                        break;
+                    }
+                    colon = Some(idx);
+                } else if colon.is_some() {
+                    if !b.is_ascii_digit() {
+                        simple = false;
+                        break;
+                    }
+                } else if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-') {
+                } else if b.is_ascii_uppercase() {
+                    upper = true;
+                } else {
+                    simple = false;
+                    break;
+                }
             }
-            None => value,
-            _ => "",
-        };
-        if !host.is_empty()
-            && value.len() <= 1024
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        {
-            return Ok(if host.bytes().any(|b| b.is_ascii_uppercase()) {
-                std::borrow::Cow::Owned(host.to_ascii_lowercase())
-            } else {
-                std::borrow::Cow::Borrowed(host)
-            });
+            if simple {
+                let host_end = match colon {
+                    Some(idx) if idx > 0 && idx + 1 < bytes.len() => idx,
+                    None => bytes.len(),
+                    _ => 0,
+                };
+                if host_end > 0 {
+                    let host = &value[..host_end];
+                    return Ok(if upper {
+                        std::borrow::Cow::Owned(host.to_ascii_lowercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(host)
+                    });
+                }
+            }
         }
         let authority = value
             .parse::<http::uri::Authority>()
@@ -220,8 +281,6 @@ pub(crate) fn request_host_parts<'a>(
             authority.host().to_ascii_lowercase(),
         ))
     }
-    let mut fields = headers.get_all(http::header::HOST).iter();
-    let field = fields.next();
     let host = field
         .map(|value| {
             let value = value
@@ -230,7 +289,7 @@ pub(crate) fn request_host_parts<'a>(
             parse(value)
         })
         .transpose()?;
-    if fields.next().is_some() || (version == http::Version::HTTP_11 && host.is_none()) {
+    if multiple_hosts || (version == http::Version::HTTP_11 && host.is_none()) {
         return Err(error(400, "HTTP/1.1 requires exactly one Host header"));
     }
     if let (Some(authority), Some(field)) = (uri.authority(), field)
@@ -254,16 +313,17 @@ pub(crate) fn request_host_parts<'a>(
         .unwrap_or_default())
 }
 
-fn header_map(headers: &http::HeaderMap) -> BTreeMap<String, String> {
-    headers
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|v| (k.as_str().to_string(), v.to_string()))
-        })
-        .collect()
+pub(crate) fn request_host_parts<'a>(
+    headers: &'a http::HeaderMap,
+    uri: &'a http::Uri,
+    version: http::Version,
+) -> Result<std::borrow::Cow<'a, str>> {
+    let mut fields = headers.get_all(http::header::HOST).iter();
+    let field = fields.next();
+    let multiple = fields.next().is_some();
+    request_host_from_field(field, multiple, uri, version)
 }
+
 pub(crate) fn encode_path(path: &str) -> String {
     const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b' ')
@@ -290,6 +350,86 @@ pub(crate) const HOP_HEADER_NAMES: [&str; 9] = [
     "upgrade",
 ];
 
+pub(crate) static PROXY_CONNECTION: http::HeaderName =
+    http::HeaderName::from_static("proxy-connection");
+pub(crate) static KEEP_ALIVE: http::HeaderName = http::HeaderName::from_static("keep-alive");
+
+#[inline]
+pub(crate) fn hop_header_index(name: &http::HeaderName) -> Option<usize> {
+    use http::header;
+    if *name == header::CONNECTION {
+        Some(0)
+    } else if *name == PROXY_CONNECTION {
+        Some(1)
+    } else if *name == KEEP_ALIVE {
+        Some(2)
+    } else if *name == header::PROXY_AUTHENTICATE {
+        Some(3)
+    } else if *name == header::PROXY_AUTHORIZATION {
+        Some(4)
+    } else if *name == header::TE {
+        Some(5)
+    } else if *name == header::TRAILER {
+        Some(6)
+    } else if *name == header::TRANSFER_ENCODING {
+        Some(7)
+    } else if *name == header::UPGRADE {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present: u16) {
+    use http::header;
+    static HOP_HEADERS: [http::HeaderName; 9] = [
+        header::CONNECTION,
+        http::HeaderName::from_static("proxy-connection"),
+        http::HeaderName::from_static("keep-alive"),
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+    ];
+    if (present & 1) != 0 {
+        let mut names: Vec<http::HeaderName> = Vec::new();
+        let mut push_token = |raw: &[u8]| {
+            let token = raw.trim_ascii();
+            if !token.is_empty()
+                && !HOP_HEADERS
+                    .iter()
+                    .any(|name| token.eq_ignore_ascii_case(name.as_str().as_bytes()))
+                && let Ok(name) = http::HeaderName::from_bytes(token)
+            {
+                names.push(name);
+            }
+        };
+        for value in headers.get_all(header::CONNECTION) {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            let bytes = text.as_bytes();
+            if !bytes.contains(&b',') {
+                push_token(bytes);
+                continue;
+            }
+            for raw in bytes.split(|&b| b == b',') {
+                push_token(raw);
+            }
+        }
+        for name in names {
+            headers.remove(name);
+        }
+    }
+    while present != 0 {
+        let index = present.trailing_zeros() as usize;
+        present &= present - 1;
+        headers.remove(&HOP_HEADERS[index]);
+    }
+}
+
 pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
     use http::header;
     static HOP_HEADERS: [http::HeaderName; 9] = [
@@ -303,48 +443,24 @@ pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
         header::TRANSFER_ENCODING,
         header::UPGRADE,
     ];
-    let names: Vec<http::HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .filter(|v| {
-            !HOP_HEADERS
-                .iter()
-                .any(|name| v.eq_ignore_ascii_case(name.as_str()))
-        })
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    for name in names {
-        headers.remove(name);
-    }
     if headers.len() > 16 {
-        for name in &HOP_HEADERS {
-            headers.remove(name);
+        if headers.contains_key(header::CONNECTION) {
+            strip_hop_headers_mask(headers, 0x1ff);
+        } else {
+            for name in &HOP_HEADERS[1..] {
+                headers.remove(name);
+            }
         }
         return;
     }
     let mut present = 0u16;
     for name in headers.keys() {
-        let index = match name.as_str() {
-            "connection" => 0,
-            "proxy-connection" => 1,
-            "keep-alive" => 2,
-            "proxy-authenticate" => 3,
-            "proxy-authorization" => 4,
-            "te" => 5,
-            "trailer" => 6,
-            "transfer-encoding" => 7,
-            "upgrade" => 8,
-            _ => continue,
-        };
-        present |= 1 << index;
+        if let Some(index) = hop_header_index(name) {
+            present |= 1 << index;
+        }
     }
-    while present != 0 {
-        let index = present.trailing_zeros() as usize;
-        present &= present - 1;
-        headers.remove(&HOP_HEADERS[index]);
+    if present != 0 {
+        strip_hop_headers_mask(headers, present);
     }
 }
 fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {
@@ -362,6 +478,9 @@ fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {
         original_peer: &ctx.original_peer,
         scheme: &ctx.scheme,
         server_name: &ctx.server_name,
+        tls_protocol: ctx.tls_protocol.unwrap_or(""),
+        tls_cipher: ctx.tls_cipher.unwrap_or(""),
+        tls_curve: ctx.tls_group.unwrap_or(""),
     }
     .expand(&input, proxy_host)
 }

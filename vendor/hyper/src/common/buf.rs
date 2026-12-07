@@ -29,7 +29,12 @@ impl<T: Buf> BufList<T> {
 impl<T: Buf> Buf for BufList<T> {
     #[inline]
     fn remaining(&self) -> usize {
-        self.bufs.iter().map(|buf| buf.remaining()).sum()
+        match self.bufs.len() {
+            0 => 0,
+            1 => self.bufs[0].remaining(),
+            2 => self.bufs[0].remaining() + self.bufs[1].remaining(),
+            _ => self.bufs.iter().map(|buf| buf.remaining()).sum(),
+        }
     }
 
     #[inline]

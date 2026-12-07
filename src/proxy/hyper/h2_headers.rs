@@ -25,14 +25,15 @@ pub(super) struct HeaderIo<T> {
     timer: Option<Pin<Box<Sleep>>>,
     started: Option<Instant>,
     timeout: Duration,
-    failure: Arc<AtomicU8>,
+    failure: Option<Arc<AtomicU8>>,
 }
 impl<T> HeaderIo<T> {
-    pub fn new(inner: T, timeout: Duration, failure: Arc<AtomicU8>) -> Self {
+    pub fn new(inner: T, timeout: Duration, failure: Option<Arc<AtomicU8>>) -> Self {
+        let disabled = failure.is_none();
         Self {
             inner,
             preface: Some(0),
-            disabled: false,
+            disabled,
             frame: [0; 9],
             header_bytes: 0,
             remaining: 0,
@@ -64,7 +65,9 @@ impl<T> HeaderIo<T> {
             .as_mut()
             .is_some_and(|t| t.as_mut().poll(cx).is_ready())
         {
-            self.failure.store(1, Ordering::Relaxed);
+            if let Some(failure) = &self.failure {
+                failure.store(1, Ordering::Relaxed);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "HTTP/2 header block timed out",

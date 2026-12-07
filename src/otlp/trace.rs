@@ -19,6 +19,7 @@ pub struct Trace {
     state: String,
     forwarded_parent: Option<String>,
     pub upstream: Option<ClientSpan>,
+    custom_attributes: Vec<KeyValue>,
 }
 
 pub struct ClientSpan {
@@ -53,7 +54,14 @@ impl Trace {
                 .map_or_else(String::new, |p| p.state.clone()),
             forwarded_parent: parent.filter(|_| !enabled).map(|p| p.header),
             upstream: None,
+            custom_attributes: Vec::new(),
         })
+    }
+
+    pub fn push_custom_attribute(&mut self, key: &str, value: &str) {
+        if self.custom_attributes.len() < 8 {
+            self.custom_attributes.push(string_attribute(key, value));
+        }
     }
 
     pub fn client(&self, method: &str, backend: &str, role: &str) -> ClientSpan {
@@ -116,6 +124,7 @@ impl Trace {
                 grpc_error(grpc_status)
             }
         });
+        attributes.extend(self.custom_attributes.iter().cloned());
         let span_status = span_status(&mut attributes, failure);
         if let Some(client) = &self.upstream {
             client.export(

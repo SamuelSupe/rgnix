@@ -53,6 +53,7 @@ fn simple_route(id: &str, matcher: PathMatch, action: Action) -> Arc<Route> {
         action,
         settings: Default::default(),
         script: None,
+        plugin_config: None,
         allowed_backends: Default::default(),
     })
 }
@@ -129,6 +130,7 @@ async fn ce01_failed_retry_preserves_backend_lease_for_live_response() {
         http2: false,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.backends.insert("app".into(), backend.clone());
@@ -239,13 +241,23 @@ fn ce02_xdp_scope_ports_does_not_bypass_fragment_malformed_or_unsupported_drops(
             "static long host_ring(void *a, void *b, u64 c, u64 d) { (void)a;(void)b;(void)c;(void)d; return 0; }\nstatic long (*ring_output)(void *, void *, u64, u64) = host_ring;",
         );
 
+    let adapted_entry = entry_c
+        .replace(
+            "u8 *data = (void *)(unsigned long)ctx->data;",
+            "u8 *data = (u8 *)ctx->data;",
+        )
+        .replace(
+            "u8 *end = (void *)(unsigned long)ctx->data_end;",
+            "u8 *end = (u8 *)ctx->data_end;",
+        );
+
     let harness = format!(
         r#"
 #include <stdio.h>
 #include <string.h>
 {adapted_packet}
 {adapted_policy}
-static struct owner g_owner = {{ .magic = 0x52474e4958584432ULL }};
+static struct owner g_owner = {{ .magic = 0x52474e4958584433ULL, .abi_version = 3 }};
 static struct settings g_cfg = {{
     .observe = 0,
     .malformed = 1,
@@ -254,18 +266,18 @@ static struct settings g_cfg = {{
     .protocol_count = 1,
     .protocols = {{ 6 }},
 }};
-static u64 g_stats[16];
+static u64 g_stats[32];
 static struct rule_count g_rules[408];
 static void *host_map_lookup(void *m, const void *k) {{
     if (m == &rgnix_owner) return &g_owner;
     if (m == &rgnix_config) return &g_cfg;
-    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 15];
+    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 31];
     if (m == &rgnix_rules) return &g_rules[*(const u32 *)k % 408];
     return 0;
 }}
 #define KEYED_RATES 0
-static __always_inline int policy(struct packet *p) {{ (void)p; return 2; }}
-{entry_c}
+static __always_inline int policy(struct packet *p, const struct settings *cfg) {{ (void)p; (void)cfg; return 2; }}
+{adapted_entry}
 
 static int run_pkt(u8 *buf, size_t len) {{
     struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};
@@ -498,6 +510,7 @@ async fn ce04_failed_h2c_upgrade_does_not_latch_multiplexed_or_disable_timeouts(
         http2: true,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.hosts.push(VirtualHost {
@@ -770,6 +783,7 @@ async fn ce06_cache_vary_uses_effective_headers_and_no_cache_has_no_double_expan
         http2: false,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.backends.insert(
@@ -982,6 +996,7 @@ async fn ce10_plain_fast_path_preserves_http3_alt_svc_advertisement() {
         http2: true,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.hosts.push(VirtualHost {
@@ -1076,6 +1091,7 @@ async fn ce11_inline_pool_full_authority_does_not_evict_other_authority() {
         Duration::from_secs(2),
         &crate::upstream::Transport::default(),
         &dummy_backend,
+        None,
     )
     .unwrap();
     let client = inline::Client::new(
@@ -1111,7 +1127,10 @@ async fn ce11_inline_pool_full_authority_does_not_evict_other_authority() {
         .uri(format!("http://{addr_a}/"))
         .body(RequestBody::empty())
         .unwrap();
-    let (resp1, resp2) = tokio::join!(client.request(r1, addr_a), client.request(r2, addr_a));
+    let (resp1, resp2) = tokio::join!(
+        client.clone().request(r1, addr_a),
+        client.clone().request(r2, addr_a)
+    );
     resp1.unwrap().0.into_body().collect().await.unwrap();
     resp2.unwrap().0.into_body().collect().await.unwrap();
     assert_eq!(client.idle_count(addr_a), 1);
@@ -1294,6 +1313,7 @@ fn ce13_cross_namespace_route_policy_cannot_poison_or_preempt_timestamped_policy
         identity_policy: Default::default(),
         cache_zone: None,
         upload_temp_dir: None,
+        artifact_policy: Default::default(),
     };
     let mut updates = vec![];
     let policies = Policies::build(&resources, &options, &mut updates);
@@ -1417,6 +1437,7 @@ async fn ce15_internal_rewrite_cannot_trigger_external_slash_redirect() {
         http2: false,
         proxy_protocol: false,
         proxy_trusted: vec![],
+        tls_policy: Default::default(),
     };
     let mut snapshot = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     snapshot.backends.insert(

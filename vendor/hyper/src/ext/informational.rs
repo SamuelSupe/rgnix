@@ -42,6 +42,11 @@ pub(crate) trait OnInformationalCallback {
 }
 
 impl OnInformational {
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    pub(crate) fn forward_sender(sender: super::SendInformational) -> Self {
+        Self::Forward(sender)
+    }
+
     pub(crate) fn take(extensions: &mut http::Extensions) -> Option<Self> {
         let callback = extensions.remove::<Self>();
         #[cfg(all(feature = "server", feature = "rgnix-extensions"))]

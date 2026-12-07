@@ -63,7 +63,12 @@ async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> 
                     "policy_revision": state.loaded.candidate.digest, "object_sha256": state.loaded.candidate.object_digest,
                     "revision": state.loaded.candidate.config.revision, "observe": state.loaded.candidate.config.observe,
                     "generation": state.generation, "applied_at": state.applied_at, "last_error": state.last_error, "history_error": state.history_error,
-                    "rate_entries": state.rate_entries, "rate_capacity": config::RATE_CAPACITY, "rules": state.rules()?
+                    "rate_entries": state.rate_entries, "rate_capacity": config::RATE_CAPACITY,
+                    "rate_mode": format!("{:?}", state.loaded.candidate.config.rate_mode).to_lowercase(),
+                    "syncookie_enabled": state.loaded.candidate.config.syncookie.enabled,
+                    "dynamic_bans_enabled": state.loaded.candidate.config.dynamic_bans.enabled,
+                    "dynamic_ban_entries": state.dynamic_ban_entries,
+                    "rules": state.rules()?
                 }))?,
             ),
             b"GET /metrics HTTP/1.1\r" => (200, "text/plain; version=0.0.4", metrics(&state)?),
@@ -210,8 +215,42 @@ fn metrics(state: &State) -> Result<String> {
             "gauge",
             "Last publication could not be saved to history",
         ),
+        (
+            "dynamic_bans_drops_total",
+            stats[13],
+            "counter",
+            "Packets dropped by dynamic L7-triggered ban trie",
+        ),
+        (
+            "dynamic_bans_active",
+            state.dynamic_ban_entries as u64,
+            "gauge",
+            "Active dynamic LPM ban entries",
+        ),
+        (
+            "dynamic_bans_capacity",
+            config::DYNAMIC_BAN_CAPACITY as u64,
+            "gauge",
+            "Maximum dynamic ban trie capacity",
+        ),
+        (
+            "dynamic_bans_rejected_total",
+            state.dynamic_ban_rejected,
+            "counter",
+            "Dynamic ban API requests rejected by safety guardrails",
+        ),
     ] {
         text.push_str(&format!("# HELP rgnix_xdp_{name} {help}\n# TYPE rgnix_xdp_{name} {ty}\nrgnix_xdp_{name} {value}\n"));
+    }
+    text.push_str("# HELP rgnix_xdp_syncookie_total XDP SYN-Cookie challenge and validation packets\n# TYPE rgnix_xdp_syncookie_total counter\n");
+    for (label, val) in [
+        ("sent", stats[10]),
+        ("valid", stats[11]),
+        ("invalid", stats[12]),
+    ] {
+        text.push_str(&format!(
+            "rgnix_xdp_syncookie_total{{action=\"{label}\"}} {val}\n"
+        ));
     }
     let mut encoded = Vec::new();
     prometheus::TextEncoder::new().encode(&state.registry.gather(), &mut encoded)?;

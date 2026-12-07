@@ -3,38 +3,86 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-/// A process-wide request limit with immediate rejection and no waiting queue.
+const SHARDS: usize = 8;
+
+#[repr(align(128))]
+struct Shard(AtomicUsize);
+
+/// A process-wide request limit partitioned across cache-line-padded shards with work-stealing.
 pub struct RequestBudget {
-    available: AtomicUsize,
+    shards: [Shard; SHARDS],
 }
 
 /// Holds one request slot until completion or cancellation.
-pub struct RequestPermit(Arc<RequestBudget>);
+pub struct RequestPermit {
+    budget: Arc<RequestBudget>,
+    shard: usize,
+}
 
 impl RequestBudget {
     pub fn new(limit: usize) -> Self {
-        Self {
-            available: AtomicUsize::new(limit),
-        }
+        let base = limit / SHARDS;
+        let rem = limit % SHARDS;
+        let shards = std::array::from_fn(|i| {
+            let n = base + usize::from(i < rem);
+            Shard(AtomicUsize::new(n))
+        });
+        Self { shards }
     }
 
     pub fn available_permits(&self) -> usize {
-        self.available.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Acquire))
+            .sum()
     }
 
     pub fn try_acquire_owned(
         self: Arc<Self>,
     ) -> Result<RequestPermit, tokio::sync::TryAcquireError> {
-        self.available
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1))
-            .map_err(|_| tokio::sync::TryAcquireError::NoPermits)?;
-        Ok(RequestPermit(self))
+        self.try_acquire_worker(0)
+    }
+
+    #[inline]
+    pub(crate) fn try_acquire_worker_shard(&self, worker: usize) -> Option<usize> {
+        let start = worker % SHARDS;
+        for offset in 0..SHARDS {
+            let idx = (start + offset) % SHARDS;
+            if self.shards[idx]
+                .0
+                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn release_shard(&self, shard: usize) {
+        self.shards[shard].0.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn try_acquire_worker(
+        self: Arc<Self>,
+        worker: usize,
+    ) -> Result<RequestPermit, tokio::sync::TryAcquireError> {
+        match self.try_acquire_worker_shard(worker) {
+            Some(shard) => Ok(RequestPermit {
+                budget: self,
+                shard,
+            }),
+            None => Err(tokio::sync::TryAcquireError::NoPermits),
+        }
     }
 }
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        self.0.available.fetch_add(1, Ordering::Release);
+        self.budget.shards[self.shard]
+            .0
+            .fetch_add(1, Ordering::Release);
     }
 }
 

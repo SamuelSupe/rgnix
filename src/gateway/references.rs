@@ -6,22 +6,20 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub(super) fn objects<'a>(resources: &'a Resources, kind: &str) -> &'a [Arc<DynamicObject>] {
-    resources.get(kind).map(Vec::as_slice).unwrap_or(&[])
+    resources.objects(kind)
 }
-pub(super) fn find<'a>(
+pub(crate) fn find<'a>(
     resources: &'a Resources,
     kind: &str,
     ns: &str,
     name: &str,
 ) -> Option<&'a Arc<DynamicObject>> {
-    objects(resources, kind)
-        .iter()
-        .find(|o| o.name_any() == name && o.namespace().as_deref().unwrap_or("") == ns)
+    resources.find(kind, ns, name)
 }
 pub(super) fn text<'a>(value: &'a Value, name: &str, fallback: &'a str) -> &'a str {
     value.get(name).and_then(Value::as_str).unwrap_or(fallback)
 }
-pub(super) fn permitted(
+pub(crate) fn permitted(
     resources: &Resources,
     from_ns: &str,
     from_kind: &str,
@@ -32,25 +30,22 @@ pub(super) fn permitted(
     if from_ns == to_ns {
         return true;
     }
-    objects(resources, "ReferenceGrant")
-        .iter()
-        .filter(|g| g.namespace().as_deref() == Some(to_ns))
-        .any(|grant| {
-            let spec = &grant.data["spec"];
-            spec["from"].as_array().is_some_and(|from| {
-                from.iter().any(|f| {
-                    text(f, "group", "") == GROUP
-                        && text(f, "kind", "") == from_kind
-                        && text(f, "namespace", "") == from_ns
-                })
-            }) && spec["to"].as_array().is_some_and(|to| {
-                to.iter().any(|t| {
-                    text(t, "group", "").is_empty()
-                        && text(t, "kind", "") == to_kind
-                        && t.get("name").is_none_or(|n| n.as_str() == Some(name))
-                })
+    resources.grants_in(to_ns).iter().any(|grant| {
+        let spec = &grant.data["spec"];
+        spec["from"].as_array().is_some_and(|from| {
+            from.iter().any(|f| {
+                text(f, "group", "") == GROUP
+                    && text(f, "kind", "") == from_kind
+                    && text(f, "namespace", "") == from_ns
+            })
+        }) && spec["to"].as_array().is_some_and(|to| {
+            to.iter().any(|t| {
+                text(t, "group", "").is_empty()
+                    && text(t, "kind", "") == to_kind
+                    && t.get("name").is_none_or(|n| n.as_str() == Some(name))
             })
         })
+    })
 }
 
 pub(super) fn allows(

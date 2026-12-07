@@ -1,6 +1,6 @@
 # RGL XDP packet policies
 
-Available in **v0.4.0 Preview** on Linux amd64/arm64. Current objects use **XDP ABI 2**. Recompile older objects before deploying this version.
+Available on Linux amd64/arm64. **v0.7.0 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition.
 
 `on_xdp()` is an administrator-owned packet hook compiled through RGL → C/Clang → eBPF → Linux verifier/JIT. Packets do not enter Wasm or userspace. A separate node agent owns one interface; HTTP services and tenant plugins retain their existing unprivileged execution model. XDP sees wire IPs/ports, not HTTP headers, TLS contents, POST bodies or tenant identity.
 
@@ -150,7 +150,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## Kubernetes rollout
 
-The optional Helm `xdp.enabled` deploys a separate DaemonSet with minimal capabilities, no API token, host bpffs/locks, optional node-local history and convergence-aware probes. Set `xdp.image.tag: "0.4.0"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
+The optional Helm `xdp.enabled` deploys a separate DaemonSet with minimal capabilities, no API token, host bpffs/locks, optional node-local history and convergence-aware probes. Set `xdp.image.tag: "0.7.0"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
 
 Use disjoint node labels such as `rgnix.io/xdp-ring=canary|stable` and separate Helm releases/ConfigMaps. Start canaries in observe mode; inspect rule counters and node `/status`, enforce on canaries, then promote the same immutable artifact digest. `maxUnavailable: 1`, `minReadySeconds: 10` and `/readyz` convergence stop progression on rejected updates. A persistent link can cover binary restart intervals; plan explicit detach before node/interface/CNI removal. Node-local history is not replicated across nodes.
 
@@ -158,7 +158,7 @@ See [the standalone DaemonSet example](../examples/xdp-daemonset.yaml). Seccomp 
 
 ## Replay and verification
 
-See the [executed ABI 2 validation and performance record](archive/validations/validation-xdp-enhancements-2026-09-26.md).
+The [ABI 2 validation and performance record](archive/validations/validation-xdp-enhancements-2026-09-26.md) is historical. Run these checks with an ABI 3 object and the v0.7.0 executable before enabling enforcement on target nodes.
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000
