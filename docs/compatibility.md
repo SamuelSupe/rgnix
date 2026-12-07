@@ -101,7 +101,7 @@ ETag 包含长度和高精度修改时间，与 NGINX ETag 的文字格式不同
 |---|---|---|
 | `ssl_certificate FILE` | H/S | PEM 证书链，叶证书在前；继承，和私钥成对；每个 server 一套，支持多个 SNI server |
 | `ssl_certificate_key FILE` | H/S | PEM 私钥，继承；加载时检查与证书匹配 |
-| `http2 on\|off` | H/S | 默认 off；仅 TLS 监听启用 ALPN H2 |
+| `http2 on\|off` | H/S | 默认 off。设为 on 后，TLS 监听通过 ALPN 协商 H2，明文监听支持 prior knowledge 和 h2c Upgrade。 |
 | `ssl_client_certificate FILE` | H/S | PEM 客户端 CA，继承；热更新并对已有 TLS 连接上的后续请求重新验证 |
 | `ssl_verify_client on\|optional\|off` | H/S | 默认 off；on 要求已验证客户端证书，optional 验证已提供证书 |
 | `rgnix_script FILE.rgl\|FILE.wasm` | S/L | 默认无，内层覆盖继承；一条路由一个插件；不是 NGINX 指令 |

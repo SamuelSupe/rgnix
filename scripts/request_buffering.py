@@ -206,7 +206,7 @@ def main():
         threading.Thread(target=h2.serve_forever, daemon=True).start()
         servers.append(h2)
         bad, bad2, good = [s.server_address[1] for s in servers[:3]]
-        port, admin, tls, dead = [free_port() for _ in range(4)]
+        port, admin, tls, cleartext_h2_port, dead = [free_port() for _ in range(5)]
         cases = {
             "default": ([dead, good], "", "GET"),
             "fault": ([bad, good], "", "GET"),
@@ -251,6 +251,9 @@ def main():
             groups.append(f"upstream qa_{name.replace('-', '_')} {{ " + " ".join(f"server 127.0.0.1:{p} weight={100 if i < len(ports) - 1 else 1};" for i, p in enumerate(ports)) + extra + " }")
             locations.append(f"location = /{name} {{ proxy_pass http://qa_{name.replace('-', '_')}; {options} }}")
         content = " ".join(locations)
+        cleartext_http2 = ""
+        if not args.nginx:
+            cleartext_http2 = f"server {{ listen 127.0.0.1:{cleartext_h2_port}; http2 on; {content} }}"
         secure = ""
         if args.http3:
             certificate(root, 1, names=("localhost",))
@@ -259,7 +262,7 @@ def main():
         config.write_text(f"""{'pid ' + str(root / 'nginx.pid') + '; error_log stderr warn;' if args.nginx else ''}
 events {{}} http {{ access_log off; client_max_body_size 128k; client_body_buffer_size 2k; client_body_temp_path {spool}; proxy_http_version 1.1;
 proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
-{''.join(groups)} server {{ listen 127.0.0.1:{port}; location = /ready {{ return 200 ok; }} {content} }} {secure} }}""")
+{''.join(groups)} server {{ listen 127.0.0.1:{port}; location = /ready {{ return 200 ok; }} {content} }} {cleartext_http2} {secure} }}""")
         log = open(root / "proxy.log", "wb")
         command = [str(args.binary.resolve()), "-p", str(root), "-c", str(config), "-g", "daemon off;"] if args.nginx else [str(args.binary.resolve()), "serve", "-c", str(config), "--engine", "hyper", "--threads", "2", "--admin", f"127.0.0.1:{admin}", "--upstream-max-fails", "0"]
         def start(command):
@@ -356,7 +359,7 @@ proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
                     check("a client reset releases a completed upload while its origin is still blocked", not Origin.release.is_set())
                 finally:
                     Origin.release.set()
-                status, body = h2_upload(port, "/h2", payload)
+                status, body = h2_upload(cleartext_h2_port, "/h2", payload)
                 check("HTTP/2 buffered uploads retry with the complete body", status == 200 and json.loads(body)["sha256"] == sha and len(Origin.records["/h2"]) == 2)
                 status, _, body = request(port, "/h2-upstream", "PUT", body=payload)
                 check("HTTP/2 upstream connect failover preserves uploads", status == 200 and body == payload)
