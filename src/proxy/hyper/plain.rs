@@ -692,6 +692,12 @@ enum PlainFutureState {
 }
 
 impl PlainFuture {
+    pub(super) fn ready(response: Response<ResponseBody>) -> Self {
+        Self {
+            state: PlainFutureState::Ready(Some(response)),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn from_slow(fut: PlainBoxFuture) -> Self {

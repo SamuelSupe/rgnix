@@ -26,6 +26,9 @@ pub(crate) fn serve_h1(
     peer: SocketAddr,
     connection: &Arc<Connection>,
 ) -> super::plain::PlainFuture {
+    if listener.shared.publication_failed() {
+        return super::plain::PlainFuture::ready(publication_pending(connection.clone()));
+    }
     if let Some(lease) = &connection.admission {
         lease.established();
     }
@@ -71,10 +74,7 @@ pub(crate) async fn serve(
     connection: Arc<Connection>,
 ) -> Result<Response<ResponseBody>, Infallible> {
     if listener.shared.publication_failed() {
-        return Ok(
-            failure_response(&error(503, "configuration publication pending"))
-                .map(|body| ResponseBody::untracked(body, connection)),
-        );
+        return Ok(publication_pending(connection));
     }
     if matches!(
         request.version(),
@@ -99,6 +99,12 @@ pub(crate) async fn serve(
         .await);
     }
     serve_full(listener, request, peer, connection).await
+}
+
+#[cold]
+fn publication_pending(connection: Arc<Connection>) -> Response<ResponseBody> {
+    failure_response(&error(503, "configuration publication pending"))
+        .map(|body| ResponseBody::untracked(body, connection))
 }
 
 #[cold]
