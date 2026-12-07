@@ -70,6 +70,41 @@ pub struct Origin {
     pub weight: u32,
 }
 
+const ACTIVE_SHARDS: usize = 8;
+
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct ActiveShard(std::sync::atomic::AtomicIsize);
+
+#[derive(Debug, Default)]
+struct ActiveCounter {
+    shards: [ActiveShard; ACTIVE_SHARDS],
+}
+
+impl ActiveCounter {
+    #[inline]
+    fn inc(&self) -> usize {
+        let slot = crate::telemetry::sharded::worker_slot() % ACTIVE_SHARDS;
+        self.shards[slot].0.fetch_add(1, Ordering::Relaxed);
+        slot
+    }
+
+    #[inline]
+    fn dec(&self, slot: usize) {
+        self.shards[slot].0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(&self) -> usize {
+        let total: isize = self
+            .shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum();
+        total.max(0) as usize
+    }
+}
+
 #[derive(Debug)]
 pub struct Backend {
     pub endpoints: Vec<Endpoint>,
@@ -81,7 +116,8 @@ pub struct Backend {
     pub ca_pem: Option<String>,
     pub profile: crate::upstream::Transport,
     cursor: AtomicU64,
-    active: AtomicUsize,
+    active: ActiveCounter,
+    inflight_gate: Mutex<()>,
     endpoint_count: AtomicUsize,
     health_revision: AtomicU64,
     pool: Mutex<Pool>,
@@ -99,7 +135,7 @@ struct Pool {
 #[derive(Debug)]
 struct State {
     hash_address: String,
-    active: AtomicUsize,
+    active: ActiveCounter,
     // False implies no passive failures or cooldown; transitions hold the health lock.
     has_failures: AtomicBool,
     health: Mutex<Health>,
@@ -112,6 +148,7 @@ struct Health {
 }
 pub struct Lease {
     pub address: SocketAddr,
+    slot: usize,
     state: Arc<State>,
     backend: Arc<Backend>,
 }
@@ -126,7 +163,7 @@ impl State {
     fn new(address: SocketAddr) -> Self {
         Self {
             hash_address: address.to_string(),
-            active: AtomicUsize::new(0),
+            active: ActiveCounter::default(),
             has_failures: AtomicBool::new(false),
             health: Mutex::new(Health::default()),
         }
@@ -179,8 +216,8 @@ pub(crate) struct Observation {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.state.active.fetch_sub(1, Ordering::Relaxed);
-        self.backend.active.fetch_sub(1, Ordering::Relaxed);
+        self.state.active.dec(self.slot);
+        self.backend.active.dec(self.slot);
     }
 }
 
@@ -211,7 +248,8 @@ impl Backend {
             ca_pem: None,
             profile: Default::default(),
             cursor: AtomicU64::new(0),
-            active: AtomicUsize::new(0),
+            active: ActiveCounter::default(),
+            inflight_gate: Mutex::new(()),
             endpoint_count: AtomicUsize::new(pool.endpoints.len()),
             health_revision: AtomicU64::new(0),
             pool: Mutex::new(pool),
@@ -252,12 +290,12 @@ impl Backend {
     }
     pub fn diagnostic(&self) -> serde_json::Value {
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"active":self.active.load(Ordering::Relaxed),
-            "endpoints":pool.endpoints.iter().map(|(e,s)| { let h=s.health.lock().unwrap_or_else(|e|e.into_inner()); serde_json::json!({"address":e.address,"weight":e.weight,"active":s.active.load(Ordering::Relaxed),"failures":h.failures,"active_health":h.active_ok,"ejected":h.blocked_until.is_some_and(|t|t>Instant::now())}) }).collect::<Vec<_>>()})
+        serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"active":self.active.load(),
+            "endpoints":pool.endpoints.iter().map(|(e,s)| { let h=s.health.lock().unwrap_or_else(|e|e.into_inner()); serde_json::json!({"address":e.address,"weight":e.weight,"active":s.active.load(),"failures":h.failures,"active_health":h.active_ok,"ejected":h.blocked_until.is_some_and(|t|t>Instant::now())}) }).collect::<Vec<_>>()})
     }
     #[cfg(test)]
     pub(crate) fn active(&self) -> usize {
-        self.active.load(Ordering::Relaxed)
+        self.active.load()
     }
     pub(crate) fn endpoint_count(&self) -> usize {
         self.endpoint_count.load(Ordering::Relaxed)
@@ -270,7 +308,7 @@ impl Backend {
             eligible: 0,
             ejected: 0,
             unready: 0,
-            active: self.active.load(Ordering::Relaxed),
+            active: self.active.load(),
             dns_age: self
                 .origins
                 .iter()

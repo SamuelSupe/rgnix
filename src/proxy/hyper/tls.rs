@@ -159,10 +159,20 @@ pub(crate) enum Stream {
     Tls(Box<tokio_openssl::SslStream<TcpStream>>),
 }
 
+#[inline]
 fn clear_errors() {
     // OpenSSL <= 3.x consults the thread-local error queue in SSL_get_error.
     // Other tasks can leave crypto errors between polls of the same TLS stream.
-    drop(openssl::error::ErrorStack::get());
+    unsafe extern "C" {
+        fn ERR_peek_error() -> libc::c_ulong;
+        fn ERR_clear_error();
+    }
+    // Check before clearing to avoid draining or allocating when empty.
+    unsafe {
+        if ERR_peek_error() != 0 {
+            ERR_clear_error();
+        }
+    }
 }
 impl Stream {
     pub fn reset_on_drop(&self) {
@@ -217,14 +227,46 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Tls(s) => {
                 clear_errors();
-                Pin::new(s.as_mut()).poll_write_vectored(cx, bufs)
+                let mut iter = bufs.iter().filter(|b| !b.is_empty());
+                let Some(first) = iter.next() else {
+                    return Pin::new(s.as_mut()).poll_write(cx, &[]);
+                };
+                let Some(second) = iter.next() else {
+                    return Pin::new(s.as_mut()).poll_write(cx, first);
+                };
+                // Coalesce multi-buffer writes (e.g. HTTP headers + body) into
+                // a single TLS record and SSL_write call up to 16 KiB without zero-init.
+                const RECORD_BUF: usize = 16 * 1024;
+                if first.len() >= RECORD_BUF {
+                    return Pin::new(s.as_mut()).poll_write(cx, first);
+                }
+                let mut scratch = std::mem::MaybeUninit::<[u8; RECORD_BUF]>::uninit();
+                let dst = scratch.as_mut_ptr().cast::<u8>();
+                // Safety: `first.len() < RECORD_BUF`, and `filled` never exceeds `RECORD_BUF`.
+                let written = unsafe {
+                    std::ptr::copy_nonoverlapping(first.as_ptr(), dst, first.len());
+                    let mut filled = first.len();
+                    for slice in std::iter::once(second).chain(iter) {
+                        let take = slice.len().min(RECORD_BUF - filled);
+                        if take == 0 {
+                            break;
+                        }
+                        std::ptr::copy_nonoverlapping(slice.as_ptr(), dst.add(filled), take);
+                        filled += take;
+                        if filled == RECORD_BUF {
+                            break;
+                        }
+                    }
+                    std::slice::from_raw_parts(dst, filled)
+                };
+                Pin::new(s.as_mut()).poll_write(cx, written)
             }
         }
     }
     fn is_write_vectored(&self) -> bool {
         match self {
             Self::Plain(s) => s.is_write_vectored(),
-            Self::Tls(s) => s.is_write_vectored(),
+            Self::Tls(_) => true,
         }
     }
     fn poll_flush(

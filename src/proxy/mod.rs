@@ -64,8 +64,33 @@ pub fn normalized_path(path: &str) -> anyhow::Result<String> {
 
 fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
     anyhow::ensure!(path.len() <= 8192, "URI exceeds 8 KiB");
-    let decoded = if path.contains('%') {
-        let bytes = path.as_bytes();
+    let bytes = path.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        let mut clean = true;
+        let mut prev = 0u8;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, 0 | b'\\' | b'\r' | b'\n' | b'%')
+                || (b == b'/' && prev == b'/')
+                || (b == b'.' && prev == b'/' && {
+                    let next = bytes.get(i + 1).copied();
+                    let next2 = bytes.get(i + 2).copied();
+                    matches!(next, None | Some(b'/'))
+                        || (next == Some(b'.') && matches!(next2, None | Some(b'/')))
+                })
+            {
+                clean = false;
+                break;
+            }
+            prev = b;
+            i += 1;
+        }
+        if clean {
+            return Ok(std::borrow::Cow::Borrowed(path));
+        }
+    }
+    let decoded = if bytes.contains(&b'%') {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' {
@@ -303,21 +328,23 @@ pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
         header::TRANSFER_ENCODING,
         header::UPGRADE,
     ];
-    let names: Vec<http::HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .filter(|v| {
-            !HOP_HEADERS
-                .iter()
-                .any(|name| v.eq_ignore_ascii_case(name.as_str()))
-        })
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    for name in names {
-        headers.remove(name);
+    if headers.contains_key(header::CONNECTION) {
+        let names: Vec<http::HeaderName> = headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|v| {
+                !HOP_HEADERS
+                    .iter()
+                    .any(|name| v.eq_ignore_ascii_case(name.as_str()))
+            })
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        for name in names {
+            headers.remove(name);
+        }
     }
     if headers.len() > 16 {
         for name in &HOP_HEADERS {

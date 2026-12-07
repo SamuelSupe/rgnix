@@ -80,7 +80,7 @@ impl Client {
                     let Some(client) = weak.upgrade() else {
                         break;
                     };
-                    let now = Instant::now();
+                    let now = client.expiry_now();
                     let mut idle = client.idle.lock().unwrap_or_else(|e| e.into_inner());
                     for (_, entries) in idle.iter_mut() {
                         entries.retain(|e| e.expires > now);
@@ -93,11 +93,17 @@ impl Client {
         client
     }
 
-    async fn checkout(
-        &self,
-        address: SocketAddr,
-        now: Instant,
-    ) -> Result<(Exchange, bool), Failure> {
+    #[inline]
+    fn expiry_now(&self) -> Instant {
+        if self.keepalive >= Duration::from_secs(1) {
+            super::io::coarse_now_std()
+        } else {
+            Instant::now()
+        }
+    }
+
+    async fn checkout(&self, address: SocketAddr) -> Result<(Exchange, bool, Duration), Failure> {
+        let now = self.expiry_now();
         loop {
             let idle = {
                 let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,9 +125,10 @@ impl Client {
             })
             .await;
             if open && exchange.connection.is_ready() {
-                return Ok((exchange, true));
+                return Ok((exchange, true, Duration::ZERO));
             }
         }
+        let dial_started = Instant::now();
         let io = self
             .connector
             .connect(address)
@@ -138,6 +145,7 @@ impl Client {
                 address,
             },
             false,
+            dial_started.elapsed(),
         ))
     }
 
@@ -150,10 +158,9 @@ impl Client {
         };
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let address = exchange.address;
-        if idle
-            .iter()
-            .find(|(key, _)| *key == address)
-            .is_some_and(|(_, entries)| entries.len() >= self.maximum)
+        let existing_slot = idle.iter().position(|(key, _)| *key == address);
+        if let Some(pos) = existing_slot
+            && idle[pos].1.len() >= self.maximum
         {
             return;
         }
@@ -179,10 +186,8 @@ impl Client {
         let Some(permit) = permit else {
             return;
         };
-        let slot = idle
-            .iter()
-            .position(|(key, _)| *key == address)
-            .or_else(|| idle.iter().position(|(_, entries)| entries.is_empty()));
+        let slot =
+            existing_slot.or_else(|| idle.iter().position(|(_, entries)| entries.is_empty()));
         let entries = match slot {
             Some(i) => {
                 idle[i].0 = address;
@@ -207,9 +212,8 @@ impl Client {
         mut request: Request<RequestBody>,
         address: SocketAddr,
     ) -> Result<(Response<Payload>, Instant), Failure> {
-        let now = Instant::now();
-        let (mut exchange, reused) = self.checkout(address, now).await?;
-        (self.observer)(reused, now.elapsed());
+        let (mut exchange, reused, connect_elapsed) = self.checkout(address).await?;
+        (self.observer)(reused, connect_elapsed);
         if request.uri().scheme().is_some()
             || request.uri().authority().is_some()
             || request.uri().path_and_query().is_none()
@@ -243,7 +247,12 @@ impl Client {
         // a ready sender has finished upstream framing. Buffered Incoming bytes
         // are independently owned and do not require the connection to advance.
         if exchange.connection.is_ready() {
-            self.put(exchange, received);
+            let expiry = if self.keepalive >= Duration::from_secs(1) {
+                self.expiry_now()
+            } else {
+                received
+            };
+            self.put(exchange, expiry);
             return Ok((
                 Response::from_parts(parts, Payload::Incoming(body)),
                 received,
@@ -282,7 +291,7 @@ impl InlineBody {
         if let Some(mut exchange) = self.exchange.take() {
             let open = cx.is_none_or(|cx| exchange.connection.as_mut().poll(cx).is_pending());
             if open && exchange.connection.is_ready() {
-                self.pool.put(exchange, Instant::now());
+                self.pool.put(exchange, self.pool.expiry_now());
             }
         }
     }

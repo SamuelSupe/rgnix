@@ -5,7 +5,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -15,6 +15,107 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{Instant, Sleep},
 };
+
+#[inline]
+pub(super) fn coarse_now_std() -> std::time::Instant {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    static OFFSET_MS: AtomicU64 = AtomicU64::new(0);
+    static TICKER: OnceLock<()> = OnceLock::new();
+
+    let origin = *ORIGIN.get_or_init(std::time::Instant::now);
+    TICKER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("rgnix-clock".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(2));
+                    let ms = std::time::Instant::now()
+                        .saturating_duration_since(origin)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64;
+                    OFFSET_MS.store(ms, Ordering::Relaxed);
+                }
+            });
+    });
+    origin + Duration::from_millis(OFFSET_MS.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub(super) fn coarse_tokio_now() -> Instant {
+    Instant::from_std(coarse_now_std())
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CoarseHyperTimer;
+
+struct CoarseSleep {
+    inner: Pin<Box<Sleep>>,
+    scheduled_at: std::time::Instant,
+}
+
+impl Future for CoarseSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+impl hyper::rt::Sleep for CoarseSleep {}
+
+impl hyper::rt::Timer for CoarseHyperTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        let now = if duration >= Duration::from_secs(1) {
+            coarse_now_std()
+        } else {
+            std::time::Instant::now()
+        };
+        let deadline = now + duration;
+        Box::pin(CoarseSleep {
+            inner: Box::pin(tokio::time::sleep_until(Instant::from_std(deadline))),
+            scheduled_at: deadline,
+        })
+    }
+
+    fn sleep_until(&self, deadline: std::time::Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        let now = coarse_now_std();
+        let schedule = if deadline.saturating_duration_since(now) >= Duration::from_secs(1) {
+            deadline + Duration::from_millis(100)
+        } else {
+            deadline
+        };
+        Box::pin(CoarseSleep {
+            inner: Box::pin(tokio::time::sleep_until(Instant::from_std(schedule))),
+            scheduled_at: schedule,
+        })
+    }
+
+    fn now(&self) -> std::time::Instant {
+        coarse_now_std()
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, new_deadline: std::time::Instant) {
+        if let Some(mut sleep) = sleep.as_mut().downcast_mut_pin::<CoarseSleep>() {
+            let now = coarse_now_std();
+            let coarse = new_deadline.saturating_duration_since(now) >= Duration::from_secs(1);
+            if coarse
+                && sleep.scheduled_at >= new_deadline
+                && sleep.scheduled_at <= new_deadline + Duration::from_millis(100)
+            {
+                return;
+            }
+            let schedule = if coarse {
+                new_deadline + Duration::from_millis(100)
+            } else {
+                new_deadline
+            };
+            sleep.scheduled_at = schedule;
+            sleep.inner.as_mut().reset(Instant::from_std(schedule));
+        } else {
+            *sleep = self.sleep_until(new_deadline);
+        }
+    }
+}
 
 pub(super) const DELIVERY_TIMEOUT: u8 = 3;
 
@@ -31,6 +132,7 @@ pub(crate) struct Connection {
     pub write_timeout_ms: AtomicU64,
     pub multiplexed: AtomicBool,
     pub request_active: AtomicBool,
+    read_waiting: AtomicBool,
     active_streams: AtomicUsize,
     read_waker: futures::task::AtomicWaker,
 }
@@ -54,6 +156,7 @@ impl Default for Connection {
             write_timeout_ms: AtomicU64::new(60_000),
             multiplexed: AtomicBool::new(false),
             request_active: AtomicBool::new(false),
+            read_waiting: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
             read_waker: futures::task::AtomicWaker::new(),
         }
@@ -148,7 +251,11 @@ impl Connection {
                     Ordering::Relaxed,
                 );
                 self.request_active.store(false, Ordering::Relaxed);
-                self.read_waker.wake();
+                if self.read_waiting.load(Ordering::Relaxed)
+                    && self.read_waiting.swap(false, Ordering::Relaxed)
+                {
+                    self.read_waker.wake();
+                }
             }
             request.finish(true);
         }
@@ -188,19 +295,39 @@ pub(super) struct Deadline {
     timer: Option<Pin<Box<Sleep>>>,
     active: bool,
     duration: Duration,
+    deadline_at: Option<Instant>,
+    scheduled_at: Option<Instant>,
 }
 impl Deadline {
+    #[inline]
     pub(super) fn clear(&mut self) {
         self.active = false;
+        self.deadline_at = None;
     }
 
+    #[inline]
+    pub(super) fn arm(&mut self, duration: Duration) {
+        if !self.active || self.duration != duration {
+            self.duration = duration;
+            let now = if duration >= Duration::from_secs(1) {
+                coarse_tokio_now()
+            } else {
+                Instant::now()
+            };
+            self.deadline_at = Some(now + duration);
+            self.active = true;
+        }
+    }
+
+    #[inline]
     pub(super) fn restart(&mut self) {
         if self.active {
-            self.timer
-                .as_mut()
-                .unwrap()
-                .as_mut()
-                .reset(Instant::now() + self.duration);
+            let now = if self.duration >= Duration::from_secs(1) {
+                coarse_tokio_now()
+            } else {
+                Instant::now()
+            };
+            self.deadline_at = Some(now + self.duration);
         }
     }
 
@@ -209,17 +336,61 @@ impl Deadline {
         cx: &mut Context<'_>,
         duration: Duration,
     ) -> Poll<io::Result<()>> {
-        if !self.active || self.duration != duration {
+        if !self.active || self.duration != duration || self.deadline_at.is_none() {
             self.duration = duration;
-            let until = Instant::now() + duration;
-            if let Some(timer) = &mut self.timer {
-                timer.as_mut().reset(until);
+            let now = if duration >= Duration::from_secs(1) {
+                coarse_tokio_now()
             } else {
-                self.timer = Some(Box::pin(tokio::time::sleep_until(until)));
-            }
+                Instant::now()
+            };
+            self.deadline_at = Some(now + duration);
             self.active = true;
         }
+        let until = self.deadline_at.unwrap();
+        let reuse = self.timer.is_some()
+            && self.scheduled_at.is_some_and(|prev| {
+                if duration >= Duration::from_secs(1) {
+                    prev >= until && prev <= until + Duration::from_millis(100)
+                } else {
+                    prev == until
+                }
+            });
+        if !reuse {
+            let schedule = if duration >= Duration::from_secs(1) {
+                until + Duration::from_millis(100)
+            } else {
+                until
+            };
+            self.scheduled_at = Some(schedule);
+            if let Some(timer) = &mut self.timer {
+                timer.as_mut().reset(schedule);
+            } else {
+                self.timer = Some(Box::pin(tokio::time::sleep_until(schedule)));
+            }
+        }
         if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
+            let now = if duration >= Duration::from_secs(1) {
+                coarse_tokio_now()
+            } else {
+                Instant::now()
+            };
+            if let Some(target) = self.deadline_at
+                && target > now
+            {
+                let schedule = if duration >= Duration::from_secs(1) {
+                    target + Duration::from_millis(100)
+                } else {
+                    target
+                };
+                self.scheduled_at = Some(schedule);
+                self.timer.as_mut().unwrap().as_mut().reset(schedule);
+                if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
+                    self.scheduled_at = None;
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+                return Poll::Pending;
+            }
+            self.scheduled_at = None;
             Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
         } else {
             Poll::Pending
@@ -272,9 +443,11 @@ impl AsyncRead for TrackedIo {
                     || (self.state.multiplexed.load(Ordering::Relaxed)
                         && self.state.active_streams.load(Ordering::Relaxed) > 0)
                 {
+                    self.state.read_waiting.store(true, Ordering::Relaxed);
                     self.read.clear();
                     return Poll::Pending;
                 }
+                self.state.read_waiting.store(false, Ordering::Relaxed);
                 let timeout =
                     Duration::from_millis(self.state.read_timeout_ms.load(Ordering::Relaxed));
                 let result = self.read.check(cx, timeout);
@@ -284,7 +457,8 @@ impl AsyncRead for TrackedIo {
                 result
             }
             ready => {
-                self.read.active = false;
+                self.state.read_waiting.store(false, Ordering::Relaxed);
+                self.read.clear();
                 ready
             }
         }
@@ -309,7 +483,7 @@ impl AsyncWrite for TrackedIo {
                 _ => Poll::Pending,
             },
             ready => {
-                self.write.active = false;
+                self.write.clear();
                 ready
             }
         }
@@ -329,7 +503,7 @@ impl AsyncWrite for TrackedIo {
                 _ => Poll::Pending,
             },
             ready => {
-                self.write.active = false;
+                self.write.clear();
                 ready
             }
         }

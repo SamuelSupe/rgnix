@@ -29,7 +29,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use hyper_util::{client::legacy::Client, rt::TokioTimer};
+use hyper_util::client::legacy::Client;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -239,29 +239,50 @@ impl BackgroundService for Listener {
                                 let service = hyper::service::service_fn(move |request| {
                                     let listener = request_listener.clone();
                                     let state = request_state.clone();
-                                    let stop = upgrade_stop.clone();
+                                    let upgrade_stop = &upgrade_stop;
+                                    let stop = request
+                                        .headers()
+                                        .get(http::header::UPGRADE)
+                                        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"h2c"))
+                                        .then(|| upgrade_stop.clone());
                                     async move {
                                         if let Some(lease) = &state.admission { lease.established(); }
-                                        if request.headers().get(http::header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"h2c")) {
+                                        if let Some(stop) = stop {
                                             Ok(h2c::upgrade(listener, request, peer, state, stop).await)
                                         } else { request::serve(&listener, request.map(body::Payload::Incoming), peer, state).await }
                                     }
                                 });
                                 let stream = io::TrackedIo::new(stream, state.clone(), header_timeout);
-                                let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                                builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout).max_buf_size(65536);
-                                builder.http2().timer(TokioTimer::new()).enable_connect_protocol();
-                                let builder = if h2 && listener.config.tls { builder.http2_only() } else if h2 { builder } else { builder.http1_only() };
-                                let connection = builder.serve_connection_with_upgrades(stream, service);
-                                tokio::pin!(connection);
                                 let mut stop = stop;
-                                tokio::select! {
-                                    result = &mut connection => {
-                                        if let Err(error) = result { log::debug!("Hyper connection {peer}: {error}"); }
-                                    },
-                                    _ = stop.changed() => {
-                                        connection.as_mut().graceful_shutdown();
-                                        let _ = connection.await;
+                                if h2 {
+                                    let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+                                    builder.http1().timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
+                                    builder.http2().timer(io::CoarseHyperTimer).enable_connect_protocol();
+                                    let builder = if listener.config.tls { builder.http2_only() } else { builder };
+                                    let connection = builder.serve_connection_with_upgrades(stream, service);
+                                    tokio::pin!(connection);
+                                    tokio::select! {
+                                        result = &mut connection => {
+                                            if let Err(error) = result { log::debug!("Hyper connection {peer}: {error}"); }
+                                        },
+                                        _ = stop.changed() => {
+                                            connection.as_mut().graceful_shutdown();
+                                            let _ = connection.await;
+                                        }
+                                    }
+                                } else {
+                                    let mut builder = ::hyper::server::conn::http1::Builder::new();
+                                    builder.timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
+                                    let connection = builder.serve_connection(stream, service).with_upgrades();
+                                    tokio::pin!(connection);
+                                    tokio::select! {
+                                        result = &mut connection => {
+                                            if let Err(error) = result { log::debug!("Hyper connection {peer}: {error}"); }
+                                        },
+                                        _ = stop.changed() => {
+                                            connection.as_mut().graceful_shutdown();
+                                            let _ = connection.await;
+                                        }
                                     }
                                 }
                                 state.wait_tunnel().await;

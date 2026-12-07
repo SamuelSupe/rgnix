@@ -472,9 +472,10 @@ pub(crate) struct ResponseBody {
     timeout: Duration,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResponseGuard {
     Full(Box<RequestGuard>),
-    Plain(Box<super::plain::Guard>),
+    Plain(super::plain::Guard),
 }
 impl ResponseGuard {
     pub fn finish(&mut self, delivered: bool) {
@@ -492,7 +493,7 @@ impl ResponseGuard {
     pub fn keepalive(&self) -> Duration {
         match self {
             Self::Full(guard) => guard.keepalive,
-            Self::Plain(guard) => guard.route.settings.keepalive,
+            Self::Plain(guard) => guard.route().settings.keepalive,
         }
     }
     pub(super) fn set_error(&mut self, error: Box<crate::error::Error>) {
@@ -535,7 +536,7 @@ impl ResponseBody {
     pub fn settings(&self) -> Option<&crate::model::Settings> {
         match self.guard.as_ref()? {
             ResponseGuard::Full(g) => g.ctx.route.as_ref().map(|r| &r.settings),
-            ResponseGuard::Plain(g) => Some(&g.route.settings),
+            ResponseGuard::Plain(g) => Some(&g.route().settings),
         }
     }
     #[cfg(feature = "http3")]
@@ -564,12 +565,8 @@ impl ResponseBody {
             timeout,
         }
     }
-    pub fn plain(
-        inner: Payload,
-        guard: Box<super::plain::Guard>,
-        connection: Arc<Connection>,
-    ) -> Self {
-        let timeout = guard.route.settings.read_timeout;
+    pub fn plain(inner: Payload, guard: super::plain::Guard, connection: Arc<Connection>) -> Self {
+        let timeout = guard.route().settings.read_timeout;
         Self {
             done: inner.is_end_stream(),
             inner,

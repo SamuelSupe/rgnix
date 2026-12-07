@@ -1,5 +1,6 @@
 use super::{Policy, ZoneConfig};
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,13 +11,15 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 const META_LIMIT: u64 = 64 * 1024;
+const RAM_ENTRY_LIMIT: usize = 64 * 1024;
+const RAM_ZONE_LIMIT: u64 = 32 * 1024 * 1024;
 const SUFFIX: &str = ".rgnix-cache";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,6 +76,7 @@ struct Entry {
     headers: Arc<HeaderMap>,
     readers: Arc<AtomicUsize>,
     metadata: Arc<Metadata>,
+    body: Option<Bytes>,
     path: PathBuf,
     size: u64,
     accessed: u64,
@@ -88,6 +92,7 @@ struct Index {
     used: u64,
     reserved: u64,
     index_used: u64,
+    ram_used: u64,
     locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
 }
 impl Index {
@@ -96,15 +101,18 @@ impl Index {
         self.next_seq = self.next_seq.wrapping_add(1);
         seq
     }
-    fn remove_replaced(&mut self, metadata: &Metadata, unlink: &mut Vec<PathBuf>) {
+    fn remove_replaced(&mut self, metadata: &Metadata, unlink: &mut Vec<PathBuf>) -> bool {
+        let mut removed = false;
         if let Some(entries) = self.entries.get_mut(&metadata.key) {
             let lru = &mut self.lru;
             let used = &mut self.used;
             let index_used = &mut self.index_used;
+            let ram_used = &mut self.ram_used;
             entries.retain(|entry| {
                 if !metadata.replaces(&entry.metadata) {
                     return true;
                 }
+                removed = true;
                 lru.remove(&(
                     !entry.retired,
                     entry.accessed,
@@ -113,10 +121,14 @@ impl Index {
                 ));
                 *used -= entry.size;
                 *index_used -= entry.index_size;
+                if let Some(b) = &entry.body {
+                    *ram_used -= b.len() as u64;
+                }
                 unlink.push(entry.path.clone());
                 false
             });
         }
+        removed
     }
 }
 fn unlink_paths(paths: Vec<PathBuf>) {
@@ -128,7 +140,15 @@ fn unlink_paths(paths: Vec<PathBuf>) {
 pub(crate) struct Zone {
     pub config: ZoneConfig,
     index: Mutex<Index>,
+    generation: AtomicU64,
     _owner: File,
+}
+
+#[derive(Clone)]
+pub(crate) struct MemoryHit {
+    pub headers: Arc<HeaderMap>,
+    pub metadata: Arc<Metadata>,
+    pub body: Bytes,
 }
 
 #[cfg(unix)]
@@ -189,6 +209,7 @@ impl Zone {
         let zone = Arc::new(Self {
             config: config.clone(),
             index: Mutex::new(Index::default()),
+            generation: AtomicU64::new(1),
             _owner: owner,
         });
         zone.load(&config.path)?;
@@ -267,6 +288,7 @@ impl Zone {
                     headers,
                     readers: Arc::new(AtomicUsize::new(0)),
                     metadata: Arc::new(meta),
+                    body: None,
                     path: path.clone(),
                     size,
                     accessed,
@@ -306,6 +328,7 @@ impl Zone {
                                 .or_default()
                                 .push(entry);
                             self.evict(&mut index, 0, 0, &mut unlink);
+                            self.generation.fetch_add(1, Ordering::Release);
                         }
                     }
                     unlink_paths(unlink);
@@ -363,8 +386,14 @@ impl Zone {
             }
             index.used -= entry.size;
             index.index_used -= entry.index_size;
+            if let Some(b) = &entry.body {
+                index.ram_used -= b.len() as u64;
+            }
             unlink.push(entry.path);
             to_remove.push(lru_key.clone());
+        }
+        if !to_remove.is_empty() {
+            self.generation.fetch_add(1, Ordering::Release);
         }
         for k in to_remove {
             index.lru.remove(&k);
@@ -392,13 +421,14 @@ impl Zone {
                     return None;
                 }
                 let old_accessed = entry.accessed;
-                entry.accessed = now_ms;
+                let update_lru = old_accessed / 1000 != now_ms / 1000;
+                if update_lru {
+                    entry.accessed = now_ms;
+                }
                 entry.readers.fetch_add(1, Ordering::Relaxed);
                 (
-                    (old_accessed != now_ms)
-                        .then(|| (!entry.retired, old_accessed, entry.seq, key.to_owned())),
-                    (old_accessed != now_ms)
-                        .then(|| (!entry.retired, now_ms, entry.seq, key.to_owned())),
+                    update_lru.then(|| (!entry.retired, old_accessed, entry.seq, key.to_owned())),
+                    update_lru.then(|| (!entry.retired, now_ms, entry.seq, key.to_owned())),
                     (
                         entry.metadata.clone(),
                         entry.headers.clone(),
@@ -422,6 +452,74 @@ impl Zone {
             file,
             fresh,
         })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn lookup_in_memory(&self, key: &str, headers: &HeaderMap) -> Option<(u64, MemoryHit)> {
+        let mut index = self.index.lock().unwrap();
+        let now_ms = now();
+        let inactive_ms = self.config.inactive.as_millis() as u64;
+        let epoch = self.generation.load(Ordering::Acquire);
+        let (old_lru, new_lru, result) = {
+            let entry = index
+                .entries
+                .get_mut(key)?
+                .iter_mut()
+                .find(|e| !e.retired && e.metadata.matches(headers))?;
+            if now_ms.saturating_sub(entry.accessed) >= inactive_ms
+                || now_ms >= entry.metadata.expires
+            {
+                return None;
+            }
+            let body = entry.body.clone()?;
+            let old_accessed = entry.accessed;
+            let update_lru = old_accessed / 1000 != now_ms / 1000;
+            if update_lru {
+                entry.accessed = now_ms;
+            }
+            (
+                update_lru.then(|| (!entry.retired, old_accessed, entry.seq, key.to_owned())),
+                update_lru.then(|| (!entry.retired, now_ms, entry.seq, key.to_owned())),
+                MemoryHit {
+                    headers: entry.headers.clone(),
+                    metadata: entry.metadata.clone(),
+                    body,
+                },
+            )
+        };
+        if let (Some(old), Some(new)) = (old_lru, new_lru) {
+            index.lru.remove(&old);
+            index.lru.insert(new);
+        }
+        Some((epoch, result))
+    }
+
+    pub fn touch_in_memory(&self, key: &str) {
+        let mut index = self.index.lock().unwrap();
+        let now_ms = now();
+        let update = {
+            let Some(entry) = index
+                .entries
+                .get_mut(key)
+                .and_then(|v| v.iter_mut().find(|e| !e.retired))
+            else {
+                return;
+            };
+            let old_accessed = entry.accessed;
+            if old_accessed / 5000 == now_ms / 5000 {
+                return;
+            }
+            entry.accessed = now_ms;
+            (
+                (!entry.retired, old_accessed, entry.seq, key.to_owned()),
+                (!entry.retired, now_ms, entry.seq, key.to_owned()),
+            )
+        };
+        index.lru.remove(&update.0);
+        index.lru.insert(update.1);
     }
 
     pub fn key_lock(&self, key: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
@@ -463,6 +561,7 @@ impl Zone {
             metadata,
             temporary: None,
             file: None,
+            body: Some(Vec::new()),
             reserved: META_LIMIT + 8,
             lock,
             expected: None,
@@ -490,6 +589,7 @@ pub(crate) struct Writer {
     metadata: Metadata,
     temporary: Option<tempfile::NamedTempFile>,
     file: Option<BufWriter<tokio::fs::File>>,
+    body: Option<Vec<u8>>,
     reserved: u64,
     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     pub expected: Option<u64>,
@@ -510,6 +610,13 @@ impl Writer {
             self.reserved += size;
         }
         unlink_paths(unlink);
+        if let Some(buf) = &mut self.body {
+            if buf.len().saturating_add(bytes.len()) <= RAM_ENTRY_LIMIT {
+                buf.extend_from_slice(bytes);
+            } else {
+                self.body = None;
+            }
+        }
         self.file.as_mut().unwrap().write_all(bytes).await?;
         self.metadata.length += size;
         Ok(())
@@ -538,6 +645,7 @@ impl Writer {
         let meta = Arc::new(self.metadata.clone());
         let headers = Arc::new(meta.headers()?);
         let temporary = self.temporary.take().unwrap();
+        let body = self.body.take();
         let reserved = self.reserved;
         self.reserved = 0;
         let index_size = bytes.len() as u64 + 256;
@@ -559,6 +667,9 @@ impl Writer {
                             unlink.push(entry.path.clone());
                         }
                     }
+                }
+                if !retired_updates.is_empty() {
+                    zone.generation.fetch_add(1, Ordering::Release);
                 }
                 for (accessed, seq) in retired_updates {
                     index.lru.remove(&(true, accessed, seq, meta.key.clone()));
@@ -583,6 +694,13 @@ impl Writer {
                 let accessed = now();
                 index.used += size;
                 index.index_used += index_size;
+                let mem_body = body.and_then(|buf| {
+                    let b_len = buf.len() as u64;
+                    (index.ram_used.saturating_add(b_len) <= RAM_ZONE_LIMIT).then(|| {
+                        index.ram_used += b_len;
+                        Bytes::from(buf)
+                    })
+                });
                 index.lru.insert((true, accessed, seq, meta.key.clone()));
                 index
                     .entries
@@ -594,11 +712,13 @@ impl Writer {
                         headers,
                         readers: Arc::new(AtomicUsize::new(0)),
                         metadata: meta,
+                        body: mem_body,
                         path,
                         size,
                         accessed,
                         index_size,
                     });
+                zone.generation.fetch_add(1, Ordering::Release);
                 Ok(())
             })();
             drop(zone);

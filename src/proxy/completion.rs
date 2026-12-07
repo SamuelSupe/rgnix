@@ -31,8 +31,12 @@ impl Proxy {
         let response_bytes = completion.response_bytes;
         let e = completion.error;
         let traffic = &self.shared.telemetry.traffic;
-        traffic.request_bytes.inc_by(request_bytes as u64);
-        traffic.response_bytes.inc_by(response_bytes as u64);
+        if request_bytes > 0 {
+            traffic.request_bytes.inc_by(request_bytes as u64);
+        }
+        if response_bytes > 0 {
+            traffic.response_bytes.inc_by(response_bytes as u64);
+        }
         if let Some(error) = e {
             traffic.failure(error);
         }

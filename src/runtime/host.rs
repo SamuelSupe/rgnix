@@ -104,7 +104,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 let mut builder = tokio::runtime::Builder::new_current_thread();
                                 // Bound I/O deferral without polling the reactor after
                                 // every few proxy exchanges under sustained load.
-                                builder.event_interval(32);
+                                builder.event_interval(64);
                                 builder
                             } else {
                                 let mut builder = tokio::runtime::Builder::new_multi_thread();

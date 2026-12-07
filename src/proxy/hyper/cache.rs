@@ -1,6 +1,6 @@
 use super::body::Payload;
 use crate::{
-    cache::{self, Hit, Policy, Zone},
+    cache::{self, Hit, MemoryHit, Policy, Zone},
     proxy::{Context, expand},
 };
 use bytes::Bytes;
@@ -18,6 +18,7 @@ pub(super) struct Session {
 }
 pub(super) enum Decision {
     Hit(Hit),
+    MemoryHit(MemoryHit),
     Forward(Option<Session>),
 }
 
@@ -97,6 +98,10 @@ pub(super) async fn begin(
             lock: None,
             store: ctx.request.method == "GET",
         }));
+    }
+    if let Some((_, mem_hit)) = zone.lookup_in_memory(&key, vary_headers) {
+        ctx.cache_status = Some("HIT");
+        return Decision::MemoryHit(mem_hit);
     }
     let mut stale = zone.lookup(&key, vary_headers).await;
     if stale.as_ref().is_some_and(|hit| hit.fresh) {
@@ -299,4 +304,39 @@ pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Res
         http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
     *response.headers_mut() = headers;
     response
+}
+
+pub(super) fn memory_response(hit: MemoryHit, method: &str) -> Response<Payload> {
+    let length = hit.metadata.length;
+    let mut headers = (*hit.headers).clone();
+    sanitize_cached_headers(&mut headers, length, hit.metadata.stored);
+    let body = if method == "HEAD" || length == 0 {
+        Payload::Full(http_body_util::Full::new(Bytes::new()))
+    } else {
+        Payload::Full(http_body_util::Full::new(hit.body))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() =
+        http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
+    *response.headers_mut() = headers;
+    response
+}
+
+pub(super) fn sanitize_cached_headers(headers: &mut HeaderMap, length: u64, stored: u64) {
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::TRAILER);
+    headers.remove("x-accel-buffering");
+    headers.remove("x-accel-expires");
+    headers.insert(header::CONTENT_LENGTH, length.into());
+    let initial_age = headers
+        .get(header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    headers.insert(
+        header::AGE,
+        initial_age
+            .saturating_add(cache::now().saturating_sub(stored) / 1000)
+            .into(),
+    );
 }

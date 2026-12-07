@@ -20,11 +20,23 @@ use std::{
 pub(crate) mod budget;
 pub use budget::{RequestBudget, RequestPermit};
 
+pub(crate) struct WorkerSnapshot(pub(crate) Arc<RuntimeSnapshot>);
+
+impl std::ops::Deref for WorkerSnapshot {
+    type Target = RuntimeSnapshot;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 pub struct Shared {
     pub(crate) hyper_admission: Arc<crate::proxy::hyper::admission::Admission>,
     pub(crate) fleet: crate::fleet::State,
     pub audit: Arc<crate::audit::Audit>,
     pub snapshot: ArcSwap<RuntimeSnapshot>,
+    pub(crate) snapshot_seq: std::sync::atomic::AtomicU64,
     pub compiler: Arc<Compiler>,
     pub telemetry: Arc<Telemetry>,
     pub requests: Arc<RequestBudget>,
@@ -118,6 +130,29 @@ struct Publication {
     durable: Option<crate::history::History>,
 }
 impl Shared {
+    #[inline]
+    pub(crate) fn worker_snapshot(&self) -> Arc<WorkerSnapshot> {
+        use std::cell::RefCell;
+        thread_local! {
+            static CACHE: RefCell<Option<(usize, u64, Arc<WorkerSnapshot>)>> =
+                const { RefCell::new(None) };
+        }
+        let key = std::ptr::from_ref(self) as usize;
+        let seq = self.snapshot_seq.load(Ordering::Acquire);
+        CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some((cached_key, cached_seq, cached_snap)) = slot.as_ref()
+                && *cached_key == key
+                && *cached_seq == seq
+            {
+                return cached_snap.clone();
+            }
+            let fresh = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
+            *slot = Some((key, seq, fresh.clone()));
+            fresh
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(mut snapshot: RuntimeSnapshot) -> Arc<Self> {
         let limits = Limits {
@@ -194,6 +229,7 @@ impl Shared {
                 crate::audit::Audit::open(std::path::Path::new("/dev/stderr")).unwrap(),
             ),
             snapshot: ArcSwap::from_pointee(snapshot),
+            snapshot_seq: std::sync::atomic::AtomicU64::new(1),
             compiler: Arc::new(crate::script::Compiler::for_runtime(8).unwrap()),
             telemetry,
             requests: Arc::new(RequestBudget::new(64)),
@@ -222,6 +258,7 @@ impl Shared {
             fleet: Default::default(),
             audit: self.audit.clone(),
             snapshot: ArcSwap::from(self.snapshot.load_full()),
+            snapshot_seq: std::sync::atomic::AtomicU64::new(1),
             compiler: self.compiler.clone(),
             telemetry: self.telemetry.clone(),
             requests: Arc::new(RequestBudget::new(1)),
@@ -359,6 +396,7 @@ impl Shared {
             publication.previous.pop_front();
         }
         self.snapshot.store(Arc::new(snapshot));
+        self.snapshot_seq.fetch_add(1, Ordering::Release);
         self.telemetry.reloads.inc();
         self.telemetry
             .config_updated
@@ -610,6 +648,7 @@ pub fn serve(
         fleet: crate::fleet::State::new(limits.report_replicas),
         audit: audit.clone(),
         snapshot: ArcSwap::from_pointee(snapshot),
+        snapshot_seq: std::sync::atomic::AtomicU64::new(1),
         compiler,
         telemetry: telemetry.clone(),
         requests: Arc::new(RequestBudget::new(limits.max_inflight)),

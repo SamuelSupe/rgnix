@@ -49,7 +49,7 @@ fn hash_and_sticky_preserve_existing_assignments() {
                     legacy_choice(key, &entries)
                 );
             }
-            assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+            assert_eq!(backend.active.load(), 0);
         }
     }
 }
@@ -110,7 +110,7 @@ fn hashed_selection_preserves_health_and_lease_limits() {
     assert_eq!(lease.address, selected);
     assert!(!lease.record_result(false, 1, Duration::from_secs(60)));
     drop(lease);
-    assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.active.load(), 0);
 }
 
 #[tokio::test]
@@ -227,7 +227,7 @@ async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases()
         "127.0.0.2:8080".parse()?
     );
     drop(lease);
-    assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.active.load(), 0);
     task.abort();
     Ok(())
 }
@@ -284,7 +284,7 @@ fn concurrent_selection_respects_capacity_and_least_connection_distribution() {
                     .unwrap()
                     .endpoints
                     .iter()
-                    .map(|(_, s)| s.active.load(Ordering::Relaxed))
+                    .map(|(_, s)| s.active.load())
                     .sum::<usize>(),
                 0
             );
@@ -461,6 +461,6 @@ fn retry_selection_excludes_peers_without_bypassing_the_backend_budget() {
         assert_ne!(next.address, address);
         drop(next);
         assert!(backend.select_excluding("tenant", &addresses).is_none());
-        assert_eq!(backend.active.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.active.load(), 0);
     }
 }

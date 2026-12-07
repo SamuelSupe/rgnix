@@ -58,8 +58,10 @@ impl Backend {
         let Some(chosen) = self.choose(&selection, key) else {
             return Err(current);
         };
-        chosen.1.active.fetch_add(1, Ordering::Relaxed);
-        current.state.active.fetch_sub(1, Ordering::Relaxed);
+        chosen.1.active.shards[current.slot]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        current.state.active.dec(current.slot);
         current.address = chosen.0.address;
         current.state = chosen.1.clone();
         Ok(current)
@@ -108,9 +110,7 @@ impl Backend {
             return self.lease(entry);
         }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if self.options.max_inflight > 0
-            && self.active.load(Ordering::Relaxed) >= self.options.max_inflight
-        {
+        if self.options.max_inflight > 0 && self.active.load() >= self.options.max_inflight {
             return None;
         }
         if let [entry] = pool.endpoints.as_ref() {
@@ -162,8 +162,8 @@ impl Backend {
                 (0..eligible.len())
                     .map(|i| &eligible[(i + offset) % eligible.len()])
                     .min_by(|(a, sa), (b, sb)| {
-                        (sa.active.load(Ordering::Relaxed) as u64 * u64::from(b.weight))
-                            .cmp(&(sb.active.load(Ordering::Relaxed) as u64 * u64::from(a.weight)))
+                        (sa.active.load() as u64 * u64::from(b.weight))
+                            .cmp(&(sb.active.load() as u64 * u64::from(a.weight)))
                     })
             }
             Balance::Hash(_) | Balance::Sticky(_) => {
@@ -232,18 +232,21 @@ impl Backend {
     }
 
     fn lease(self: &Arc<Self>, chosen: &(Endpoint, Arc<State>)) -> Option<Lease> {
-        if self.options.max_inflight == 0 {
-            self.active.fetch_add(1, Ordering::Relaxed);
+        let slot = if self.options.max_inflight == 0 {
+            self.active.inc()
         } else {
-            self.active
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                    (active < self.options.max_inflight).then_some(active + 1)
-                })
-                .ok()?;
-        }
-        chosen.1.active.fetch_add(1, Ordering::Relaxed);
+            let _gate = self.inflight_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if self.active.load() >= self.options.max_inflight {
+                return None;
+            }
+            self.active.inc()
+        };
+        chosen.1.active.shards[slot]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
         Some(Lease {
             address: chosen.0.address,
+            slot,
             state: chosen.1.clone(),
             backend: self.clone(),
         })

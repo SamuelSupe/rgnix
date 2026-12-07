@@ -6,27 +6,73 @@ use super::{
     request::{FailurePhase, failure_response, strip_hop_headers, upstream_error},
 };
 use crate::{
-    model::{Action as RouteAction, PathMatch, Route, RuntimeSnapshot},
+    cache::Zone,
+    model::{Action as RouteAction, PathMatch, Route},
     proxy::{
         Proxy,
         completion::{Completion, UpstreamCompletion},
-        error,
+        error, static_files,
     },
 };
 use bytes::Bytes;
+use cap_std::fs::Dir;
 use http::header;
 use http_body_util::Full;
 use hyper::body::Body as _;
 use hyper::{Request, Response};
 use std::{
+    collections::HashMap,
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
+const STATIC_CACHE_MAX_BYTES: u64 = 128 * 1024;
+const WORKER_CACHE_LIMIT: usize = 256;
+
+#[derive(Default)]
+pub(super) struct WorkerCache {
+    static_dirs: HashMap<PathBuf, Arc<Dir>>,
+    static_files: HashMap<usize, HashMap<Box<str>, StaticEntry>>,
+    cache_digests: HashMap<usize, HashMap<Box<str>, Box<str>>>,
+    cache_hits: HashMap<usize, HashMap<Box<str>, HotCacheHit>>,
+}
+
+#[derive(Clone)]
+struct StaticEntry {
+    dir: Arc<Dir>,
+    rel: String,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+    status: http::StatusCode,
+    headers: http::HeaderMap,
+    body: Bytes,
+}
+
+#[derive(Clone)]
+struct HotCacheHit {
+    generation: u64,
+    headers: http::HeaderMap,
+    stored: u64,
+    expires: u64,
+    status: http::StatusCode,
+    vary: Vec<(String, Vec<Vec<u8>>)>,
+    body: Bytes,
+    last_touch_bucket: u64,
+}
 
 pub(super) enum Action {
     Proxy(PreparedTarget),
+    CacheProxy {
+        target: PreparedTarget,
+        zone: Arc<Zone>,
+    },
+    Static,
     Reply {
         status: http::StatusCode,
         headers: http::HeaderMap,
@@ -35,12 +81,15 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub fn prepare(route: &Route, target: Option<&PreparedTarget>) -> anyhow::Result<Option<Self>> {
+    pub fn prepare(
+        route: &Route,
+        target: Option<&PreparedTarget>,
+        cache: Option<&Arc<Zone>>,
+    ) -> anyhow::Result<Option<Self>> {
         let s = &route.settings;
         // Only policy-free routes can omit the original request view. A later
         // snapshot must re-evaluate this gate before publishing its execution plan.
-        if s.proxy.cache.is_some()
-            || route.script.is_some()
+        if route.script.is_some()
             || route.tenant.is_some()
             || route.rollout.is_some()
             || s.gateway.is_some()
@@ -58,7 +107,9 @@ impl Action {
             || s.compression.brotli > 0
             || !s.rewrites.is_empty()
             || s.request_headers.iter().any(|(_, v)| v.contains('$'))
-            || s.response_headers.iter().any(|h| h.value.contains('$'))
+            || s.response_headers
+                .iter()
+                .any(|h| h.value.contains('$') && h.value != "$upstream_cache_status")
         {
             return Ok(None);
         }
@@ -79,10 +130,39 @@ impl Action {
                                     .all(|o| o.host.parse::<std::net::IpAddr>().is_ok())))
                 }) =>
             {
-                Some(Self::Proxy(target.unwrap().clone()))
+                if s.proxy.cache.is_some() {
+                    if let Some(zone) = cache
+                        && s.proxy.bypass.is_empty()
+                        && s.proxy.key == "$scheme$proxy_host$request_uri"
+                    {
+                        Some(Self::CacheProxy {
+                            target: target.unwrap().clone(),
+                            zone: zone.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                } else if s.response_headers.iter().any(|h| h.value.contains('$')) {
+                    None
+                } else {
+                    Some(Self::Proxy(target.unwrap().clone()))
+                }
             }
-            RouteAction::Return { status, text } if !text.contains('$') => {
-                let redirect = (300..400).contains(status) && !text.is_empty();
+            RouteAction::Static
+                if s.proxy.cache.is_none()
+                    && s.alias.is_none()
+                    && s.try_files.is_empty()
+                    && !s.response_headers.iter().any(|h| h.value.contains('$')) =>
+            {
+                Some(Self::Static)
+            }
+            RouteAction::Return { status, text }
+                if s.proxy.cache.is_none()
+                    && !text.contains('$')
+                    && !s.response_headers.iter().any(|h| h.value.contains('$')) =>
+            {
+                let redirect =
+                    (300..400).contains(status) && !text.contains('$') && !text.is_empty();
                 let reply = super::responses::reply(
                     *status,
                     if redirect {
@@ -108,17 +188,182 @@ impl Action {
     }
 }
 
+pub(super) struct CacheHitData {
+    pub status: http::StatusCode,
+    pub headers: http::HeaderMap,
+    pub stored: u64,
+    pub body: Bytes,
+}
+
 pub(super) struct Selected {
-    snapshot: Arc<RuntimeSnapshot>,
-    route: Arc<Route>,
+    snapshot: Arc<crate::runtime::WorkerSnapshot>,
     prepared_route: usize,
     started: Instant,
+    path: String,
+    cache_hit: Option<CacheHitData>,
+}
+
+fn cache_request_bypass(request: &Request<Payload>) -> bool {
+    if !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
+        || !request.body().is_end_stream()
+    {
+        return true;
+    }
+    let headers = request.headers();
+    if [
+        header::AUTHORIZATION,
+        header::COOKIE,
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+    ]
+    .iter()
+    .any(|name| headers.contains_key(name))
+    {
+        return true;
+    }
+    if headers.contains_key(header::CACHE_CONTROL)
+        && headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| {
+                matches!(
+                    v.trim()
+                        .split('=')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "no-cache" | "no-store"
+                )
+            })
+    {
+        return true;
+    }
+    headers
+        .get_all(header::PRAGMA)
+        .iter()
+        .any(|v| v.as_bytes().eq_ignore_ascii_case(b"no-cache"))
+}
+
+fn vary_matches(vary: &[(String, Vec<Vec<u8>>)], headers: &http::HeaderMap) -> bool {
+    vary.iter().all(|(name, values)| {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.as_bytes())
+            .eq(values.iter().map(Vec::as_slice))
+    })
+}
+
+fn try_cache_hit(
+    listener: &Listener,
+    request: &Request<Payload>,
+    prepared: &super::prepared::Prepared,
+    prepared_route: usize,
+    target: &PreparedTarget,
+    zone: &Arc<Zone>,
+    tls: bool,
+) -> Option<CacheHitData> {
+    if cache_request_bypass(request) {
+        return None;
+    }
+    let orig_uri = request.uri().path_and_query().map_or("/", |p| p.as_str());
+    if orig_uri.len() > 8000 {
+        return None;
+    }
+    let now_ms = crate::cache::now();
+    let epoch = zone.generation();
+    let zone_ptr = Arc::as_ptr(zone) as usize;
+    let mut cache = prepared
+        .worker_cache(listener.worker)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let digest: Box<str> = if let Some(existing) = cache
+        .cache_digests
+        .get(&prepared_route)
+        .and_then(|m| m.get(orig_uri))
+    {
+        existing.clone()
+    } else {
+        let scheme = if tls { "https" } else { "http" };
+        let key = format!("{scheme}{}{orig_uri}", target.backend.backend.host_header);
+        if key.is_empty() || key.len() > 8192 {
+            return None;
+        }
+        let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
+        let map = cache.cache_digests.entry(prepared_route).or_default();
+        if map.len() >= WORKER_CACHE_LIMIT {
+            map.clear();
+        }
+        map.insert(orig_uri.into(), d.clone());
+        d
+    };
+    if let Some(hit) = cache
+        .cache_hits
+        .get_mut(&zone_ptr)
+        .and_then(|m| m.get_mut(digest.as_ref()))
+        && hit.generation == epoch
+        && now_ms < hit.expires
+        && vary_matches(&hit.vary, request.headers())
+    {
+        let bucket = now_ms / 5000;
+        if hit.last_touch_bucket != bucket {
+            hit.last_touch_bucket = bucket;
+            zone.touch_in_memory(&digest);
+        }
+        return Some(CacheHitData {
+            status: hit.status,
+            headers: hit.headers.clone(),
+            stored: hit.stored,
+            body: hit.body.clone(),
+        });
+    }
+    drop(cache);
+    let (mem_gen, mem_hit) = zone.lookup_in_memory(&digest, request.headers())?;
+    let status = http::StatusCode::from_u16(mem_hit.metadata.status).ok()?;
+    let mut clean_headers = (*mem_hit.headers).clone();
+    super::cache::sanitize_cached_headers(
+        &mut clean_headers,
+        mem_hit.metadata.length,
+        mem_hit.metadata.stored,
+    );
+    let hot = HotCacheHit {
+        generation: mem_gen,
+        headers: clean_headers.clone(),
+        stored: mem_hit.metadata.stored,
+        expires: mem_hit.metadata.expires,
+        status,
+        vary: mem_hit.metadata.vary.clone(),
+        body: mem_hit.body.clone(),
+        last_touch_bucket: now_ms / 5000,
+    };
+    let mut cache = prepared
+        .worker_cache(listener.worker)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let zmap = cache.cache_hits.entry(zone_ptr).or_default();
+    if zmap.len() >= WORKER_CACHE_LIMIT {
+        zmap.clear();
+    }
+    zmap.insert(digest, hot);
+    Some(CacheHitData {
+        status,
+        headers: clean_headers,
+        stored: mem_hit.metadata.stored,
+        body: mem_hit.body,
+    })
 }
 
 pub(super) fn select(
     listener: &Listener,
     request: &Request<Payload>,
-    #[allow(unused_variables)] tls: bool,
+    tls: bool,
 ) -> Option<Selected> {
     if request.version() != http::Version::HTTP_11
         || request.method() == http::Method::CONNECT
@@ -134,7 +379,7 @@ pub(super) fn select(
         return None;
     }
     let started = Instant::now();
-    let snapshot = listener.shared.snapshot.load_full();
+    let snapshot = listener.shared.worker_snapshot();
     let prepared = snapshot.hyper.as_ref()?;
     if snapshot.gateway.is_some() || !prepared.has_plain {
         return None;
@@ -153,14 +398,44 @@ pub(super) fn select(
         return None;
     }
     let prepared_route = prepared.route_positions[h][r];
-    let route = prepared.routes[prepared_route].route.clone();
+    let route = &prepared.routes[prepared_route].route;
     if matches!(route.action, RouteAction::Proxy { .. })
         && route.settings.proxy_request.buffering
         && !request.body().is_end_stream()
     {
         return None;
     }
-    prepared.routes[prepared_route].plain.as_ref()?;
+    let action = prepared.routes[prepared_route].plain.as_ref()?;
+    let cache_hit = match action {
+        Action::Static => {
+            if !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
+                || [
+                    header::RANGE,
+                    header::IF_NONE_MATCH,
+                    header::IF_MODIFIED_SINCE,
+                    header::IF_RANGE,
+                ]
+                .iter()
+                .any(|h| request.headers().contains_key(h))
+            {
+                return None;
+            }
+            None
+        }
+        Action::CacheProxy { target, zone } => {
+            let hit = try_cache_hit(
+                listener,
+                request,
+                prepared,
+                prepared_route,
+                target,
+                zone,
+                tls,
+            )?;
+            Some(hit)
+        }
+        _ => None,
+    };
     if prepared.slash_redirects
         && !path.ends_with('/')
         && !matches!(route.matcher, PathMatch::Exact(_))
@@ -177,11 +452,17 @@ pub(super) fn select(
             return None;
         }
     }
+    let path_owned = if matches!(action, Action::Static) {
+        path.into_owned()
+    } else {
+        String::new()
+    };
     Some(Selected {
         snapshot,
-        route,
         prepared_route,
         started,
+        path: path_owned,
+        cache_hit,
     })
 }
 
@@ -189,8 +470,7 @@ pub(crate) struct Guard {
     pub proxy: Proxy,
     pub counts: Counters,
     upload_counts: Option<Arc<Counters>>,
-    pub snapshot: Arc<RuntimeSnapshot>,
-    pub route: Arc<Route>,
+    pub snapshot: Arc<crate::runtime::WorkerSnapshot>,
     prepared_route: usize,
     pub started: Instant,
     pub _permit: crate::runtime::RequestPermit,
@@ -204,6 +484,11 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
+    #[inline]
+    pub(super) fn route(&self) -> &Route {
+        &self.snapshot.hyper.as_ref().unwrap().routes[self.prepared_route].route
+    }
+
     pub fn finish(&mut self, delivered: bool) {
         if self.finished {
             return;
@@ -220,17 +505,19 @@ impl Guard {
                     .into_down(),
             );
         }
-        let backend = match &self.route.action {
+        let route = &self.snapshot.hyper.as_ref().unwrap().routes[self.prepared_route].route;
+        let backend = match &route.action {
             RouteAction::Proxy { backend, .. } => Some(backend.as_str()),
             _ => None,
         };
         let telemetry = &self.proxy.shared.telemetry;
         let metrics = backend.and_then(|name| {
-            let Action::Proxy(target) = self.snapshot.hyper.as_ref()?.routes[self.prepared_route]
+            let target = match self.snapshot.hyper.as_ref()?.routes[self.prepared_route]
                 .plain
                 .as_ref()?
-            else {
-                return None;
+            {
+                Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
+                _ => return None,
             };
             target.backend.metrics(telemetry, name)
         });
@@ -256,7 +543,7 @@ impl Guard {
             self.started,
             self.lease.as_ref().and_then(|lease| {
                 Some(UpstreamCompletion {
-                    failed: self.route.settings.proxy_request.failed_status(self.status),
+                    failed: route.settings.proxy_request.failed_status(self.status),
                     lease,
                     label: label?,
                     duration_metric: metrics.map(|m| &m.duration),
@@ -270,13 +557,13 @@ impl Guard {
             .as_ref()
             .is_some_and(|e| e.esource() == &crate::error::ErrorSource::Upstream);
         if let Some(metrics) = metrics {
-            telemetry.route_completed(Some(&self.route), self.status, duration.as_secs_f64(), None);
+            telemetry.route_completed(Some(route), self.status, duration.as_secs_f64(), None);
             if self.backend_attempted {
                 metrics.completed(upstream_failed || self.status >= 500);
             }
         } else {
             telemetry.completed(
-                Some(&self.route),
+                Some(route),
                 backend.filter(|_| self.backend_attempted),
                 self.status,
                 duration.as_secs_f64(),
@@ -290,7 +577,7 @@ impl Guard {
             }
             log::warn!(
                 "request failed route={} backend={} upstream={:?} version={}: {e}",
-                self.route.id,
+                route.id,
                 backend.unwrap_or("-"),
                 self.lease.as_ref().map(|l| l.address),
                 self.snapshot.version
@@ -298,6 +585,7 @@ impl Guard {
         }
     }
 }
+
 impl Drop for Guard {
     fn drop(&mut self) {
         self.finish(false);
@@ -308,10 +596,12 @@ pub(super) async fn serve(
     listener: &Listener,
     request: Request<Payload>,
     connection: Arc<Connection>,
-    selected: Selected,
+    mut selected: Selected,
     permit: crate::runtime::RequestPermit,
 ) -> Response<ResponseBody> {
-    let mut guard = Box::new(Guard {
+    let cache_hit = selected.cache_hit.take();
+    let static_path = std::mem::take(&mut selected.path);
+    let mut guard = Guard {
         proxy: Proxy {
             shared: listener.shared.clone(),
             listener: listener.address,
@@ -320,7 +610,6 @@ pub(super) async fn serve(
         counts: Counters::default(),
         upload_counts: None,
         snapshot: selected.snapshot,
-        route: selected.route,
         prepared_route: selected.prepared_route,
         started: selected.started,
         _permit: permit,
@@ -331,10 +620,10 @@ pub(super) async fn serve(
         status: 499,
         io_failure: connection.failure.clone(),
         finished: false,
-    });
+    };
     connection.read_timeout_ms.store(
         guard
-            .route
+            .route()
             .settings
             .client_body_timeout
             .as_millis()
@@ -343,7 +632,7 @@ pub(super) async fn serve(
     );
     connection.write_timeout_ms.store(
         guard
-            .route
+            .route()
             .settings
             .send_timeout
             .as_millis()
@@ -351,22 +640,45 @@ pub(super) async fn serve(
         Ordering::Relaxed,
     );
     let head = request.method() == http::Method::HEAD;
-    let mut response = match forward(listener, request, &mut guard).await {
-        Ok(response) => response,
-        Err(failure) => {
-            let response = failure_response(&failure);
-            guard.error = Some(failure);
-            response
+    let is_cache_hit = cache_hit.is_some();
+    let mut response = if let Some(hit) = cache_hit {
+        let mut resp = Response::new(if head || hit.body.is_empty() {
+            Payload::Full(Full::new(Bytes::new()))
+        } else {
+            Payload::Full(Full::new(hit.body))
+        });
+        *resp.status_mut() = hit.status;
+        *resp.headers_mut() = hit.headers;
+        let age = crate::cache::now().saturating_sub(hit.stored) / 1000;
+        if age > 0 {
+            resp.headers_mut().insert(header::AGE, age.into());
+        }
+        resp
+    } else {
+        match forward(listener, request, &static_path, &mut guard).await {
+            Ok(response) => response,
+            Err(failure) => {
+                let response = failure_response(&failure);
+                guard.error = Some(failure);
+                response
+            }
         }
     };
     guard.status = response.status().as_u16();
     let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
     for (name, value, always) in &prepared.response_headers {
-        if (*always || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&guard.status))
-            && let Value::Constant(value) = value
-            && !value.is_empty()
-        {
-            response.headers_mut().append(name.clone(), value.clone());
+        if *always || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&guard.status) {
+            match value {
+                Value::Constant(value) if !value.is_empty() => {
+                    response.headers_mut().append(name.clone(), value.clone());
+                }
+                Value::CacheStatus if is_cache_hit => {
+                    response
+                        .headers_mut()
+                        .append(name.clone(), http::HeaderValue::from_static("HIT"));
+                }
+                _ => {}
+            }
         }
     }
     if head || [204, 304].contains(&guard.status) {
@@ -374,34 +686,299 @@ pub(super) async fn serve(
     }
     if guard.error.is_some()
         || listener.shared.telemetry.draining.get() != 0
-        || guard.route.settings.keepalive.is_zero()
+        || guard.route().settings.keepalive.is_zero()
     {
         response
             .headers_mut()
             .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
     }
-    let (parts, body) = response.into_parts();
+    #[allow(unused_mut)]
+    let (mut parts, body) = response.into_parts();
+    #[cfg(target_os = "linux")]
+    if let Payload::SendFile(file) = &body {
+        parts.extensions.insert(file.clone());
+    }
     Response::from_parts(parts, ResponseBody::plain(body, guard, connection))
+}
+
+fn static_entry_valid(entry: &StaticEntry) -> bool {
+    // Reject paths with any symlink segment cleanly via relative component metadata.
+    let mut prefix_end = 0;
+    while let Some(slash) = entry.rel[prefix_end..].find('/') {
+        let dir_rel = &entry.rel[..prefix_end + slash];
+        let Ok(meta) = entry.dir.symlink_metadata(dir_rel) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return false;
+        }
+        prefix_end += slash + 1;
+    }
+    let Ok(meta) = entry.dir.symlink_metadata(&entry.rel) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    if meta.len() != entry.len || modified.into_std() != entry.modified {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+            return false;
+        }
+    }
+    true
+}
+
+fn no_symlink_components(dir: &Dir, rel: &str) -> bool {
+    let mut prefix_end = 0;
+    while let Some(slash) = rel[prefix_end..].find('/') {
+        let dir_rel = &rel[..prefix_end + slash];
+        let Ok(meta) = dir.symlink_metadata(dir_rel) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return false;
+        }
+        prefix_end += slash + 1;
+    }
+    let Ok(meta) = dir.symlink_metadata(rel) else {
+        return false;
+    };
+    !meta.file_type().is_symlink() && meta.file_type().is_file()
+}
+
+async fn serve_static_plain(
+    listener: &Listener,
+    head: bool,
+    query: Option<String>,
+    path: &str,
+    guard: &mut Guard,
+) -> crate::error::Result<Response<Payload>> {
+    let prepared = guard.snapshot.hyper.as_ref().unwrap();
+    let prepared_route = guard.prepared_route;
+    let route = guard.route();
+    let cached = {
+        let mut cache = prepared
+            .worker_cache(listener.worker)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache
+            .static_files
+            .get(&prepared_route)
+            .and_then(|m| m.get(path))
+            .cloned()
+        {
+            if static_entry_valid(&entry) {
+                Some(entry)
+            } else {
+                if let Some(rmap) = cache.static_files.get_mut(&prepared_route) {
+                    rmap.remove(path);
+                }
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = cached {
+        let mut response = Response::new(if head {
+            Payload::Full(Full::new(Bytes::new()))
+        } else {
+            Payload::Full(Full::new(entry.body))
+        });
+        *response.status_mut() = entry.status;
+        *response.headers_mut() = entry.headers;
+        return Ok(response);
+    }
+
+    let open_path = path.to_owned();
+    let route_clone = route.clone();
+    let method_get = !head;
+    let cached_dir = prepared
+        .worker_cache(listener.worker)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .static_dirs
+        .get(&route.settings.root)
+        .cloned();
+    let (opened, initial, opened_dir, no_symlink, dev_ino) =
+        tokio::task::spawn_blocking(move || {
+            let mut opened = static_files::open_route(
+                &route_clone.settings,
+                &open_path,
+                route_clone.matcher.path(),
+            )?;
+            let mut dir_out = None;
+            let mut no_sym = false;
+            let mut dev_ino = None;
+            let rel = open_path.trim_start_matches('/');
+            let initial = if let static_files::Opened::File(file) = &mut opened {
+                if file.length <= STATIC_CACHE_MAX_BYTES && !rel.is_empty() {
+                    let dir = match cached_dir {
+                        Some(d) => Some(d),
+                        None => Dir::open_ambient_dir(
+                            &route_clone.settings.root,
+                            cap_std::ambient_authority(),
+                        )
+                        .ok()
+                        .map(Arc::new),
+                    };
+                    if let Some(ref d) = dir
+                        && no_symlink_components(d, rel)
+                    {
+                        no_sym = true;
+                        #[cfg(unix)]
+                        if let Ok(m) = d.symlink_metadata(rel) {
+                            use cap_std::fs::MetadataExt;
+                            dev_ino = Some((m.dev(), m.ino()));
+                        }
+                        dir_out = Some(d.clone());
+                    }
+                    if method_get || no_sym {
+                        let mut buffer = vec![0; file.length as usize];
+                        std::io::Read::read_exact(&mut file.file, &mut buffer)?;
+                        Some(Bytes::from(buffer))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok::<_, std::io::Error>((opened, initial, dir_out, no_sym, dev_ino))
+        })
+        .await
+        .map_err(|e| error(500, e.to_string()))?
+        .map_err(|_| error(500, "file access failed"))?;
+
+    let file = match opened {
+        static_files::Opened::File(file) => file,
+        static_files::Opened::Status(status) => {
+            return Ok(super::responses::reply(status, String::new(), None));
+        }
+        static_files::Opened::NotFound => {
+            return Ok(super::responses::reply(404, "not found\n".into(), None));
+        }
+        static_files::Opened::Forbidden => {
+            return Ok(super::responses::reply(403, "forbidden\n".into(), None));
+        }
+        static_files::Opened::Directory => {
+            let query = query.as_deref().unwrap_or("");
+            let q = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            };
+            return Ok(super::responses::reply(
+                301,
+                String::new(),
+                Some(format!("{}/{q}", crate::proxy::encode_path(path))),
+            ));
+        }
+    };
+
+    static EMPTY_HEADERS: std::sync::LazyLock<crate::script::RequestHeaders> =
+        std::sync::LazyLock::new(crate::script::RequestHeaders::default);
+    let selected = static_files::select(&file, &EMPTY_HEADERS)?;
+    let headers = selected.response.headers.clone();
+    let status = selected.response.status;
+
+    if no_symlink
+        && let (Some(bytes), Some(dir), Some((dev, ino))) = (initial.clone(), opened_dir, dev_ino)
+    {
+        let mut cache = prepared
+            .worker_cache(listener.worker)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.static_dirs.len() < WORKER_CACHE_LIMIT {
+            cache
+                .static_dirs
+                .entry(route.settings.root.clone())
+                .or_insert_with(|| dir.clone());
+        }
+        let rmap = cache.static_files.entry(prepared_route).or_default();
+        if rmap.len() >= WORKER_CACHE_LIMIT {
+            rmap.clear();
+        }
+        rmap.insert(
+            path.into(),
+            StaticEntry {
+                dir,
+                rel: path.trim_start_matches('/').to_owned(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+                len: file.length,
+                modified: file.modified,
+                status,
+                headers: headers.clone(),
+                body: bytes,
+            },
+        );
+    }
+
+    let empty = head || selected.length == 0;
+    let body = if empty {
+        Payload::Full(Full::new(Bytes::new()))
+    } else if let Some(bytes) = initial {
+        Payload::Full(Full::new(bytes))
+    } else if cfg!(target_os = "linux") && !guard.proxy.tls {
+        #[cfg(target_os = "linux")]
+        {
+            Payload::SendFile(hyper::ext::SendFile {
+                file: Arc::new(file.file),
+                offset: selected.start,
+                length: selected.length,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unreachable!()
+        }
+    } else {
+        super::buffering::file_payload(tokio::fs::File::from_std(file.file), selected.length, ())
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    Ok(response)
 }
 
 async fn forward(
     listener: &Listener,
     mut request: Request<Payload>,
+    static_path: &str,
     guard: &mut Guard,
 ) -> crate::error::Result<Response<Payload>> {
-    let settings = &guard.route.settings;
-    if settings.max_body > 0
+    let max_body = guard.route().settings.max_body;
+    let client_body_timeout = guard.route().settings.client_body_timeout;
+    if max_body > 0
         && request
             .headers()
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|n| n > settings.max_body)
+            .is_some_and(|n| n > max_body)
     {
         return Err(error(413, "request body too large"));
     }
     let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
     let selected = match prepared.plain.as_ref().unwrap() {
+        Action::Static => {
+            let head = request.method() == http::Method::HEAD;
+            let query = request.uri().query().map(str::to_owned);
+            return serve_static_plain(listener, head, query, static_path, guard).await;
+        }
         Action::Reply {
             status,
             headers,
@@ -412,10 +989,7 @@ async fn forward(
             *response.headers_mut() = headers.clone();
             return Ok(response);
         }
-        Action::Proxy(target) => target,
-    };
-    let RouteAction::Proxy { backend: name, .. } = &guard.route.action else {
-        unreachable!()
+        Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
     };
     guard.backend_attempted = true;
     let lease = selected
@@ -425,24 +999,30 @@ async fn forward(
         .ok_or_else(|| error(503, "no ready endpoint or backend budget exhausted"))?;
     let address = lease.address;
     guard.lease = Some(lease);
-    guard.upstream_started = Some(Instant::now());
+    guard.upstream_started = Some(guard.started);
     let te = request
         .headers()
         .get(header::TE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
     let trailer = request.headers().get(header::TRAILER).cloned();
     strip_hop_headers(request.headers_mut());
-    request
-        .headers_mut()
-        .insert(header::HOST, selected.backend.host.clone());
+    let mut touched_host = false;
     for (name, value) in &prepared.request_headers {
         if let Value::Constant(value) = value {
+            if *name == header::HOST {
+                touched_host = true;
+            }
             if value.is_empty() {
                 request.headers_mut().remove(name);
             } else {
                 request.headers_mut().insert(name.clone(), value.clone());
             }
         }
+    }
+    if !touched_host {
+        request
+            .headers_mut()
+            .insert(header::HOST, selected.backend.host.clone());
     }
     if te {
         request
@@ -452,9 +1032,10 @@ async fn forward(
     if let Some(trailer) = trailer {
         request.headers_mut().insert(header::TRAILER, trailer);
     }
-    if let Some(sender) = request
-        .extensions_mut()
-        .get_mut::<hyper::ext::SendInformational>()
+    if !request.extensions().is_empty()
+        && let Some(sender) = request
+            .extensions_mut()
+            .get_mut::<hyper::ext::SendInformational>()
     {
         sender.forward(|response| strip_hop_headers(response.headers_mut()));
     }
@@ -464,12 +1045,7 @@ async fn forward(
         }
         let counts = Arc::new(Counters::default());
         guard.upload_counts = Some(counts.clone());
-        RequestBody::new(
-            body,
-            counts,
-            settings.max_body,
-            settings.client_body_timeout,
-        )
+        RequestBody::new(body, counts, max_body, client_body_timeout)
     });
     let result = selected
         .inline(listener.worker)
@@ -496,6 +1072,9 @@ async fn forward(
         .duration_since(guard.upstream_started.unwrap())
         .as_secs_f64();
     let telemetry = &listener.shared.telemetry;
+    let RouteAction::Proxy { backend: name, .. } = &guard.route().action else {
+        unreachable!()
+    };
     match selected.backend.metrics(telemetry, name) {
         Some(metrics) => metrics.headers.observe(seconds),
         None => telemetry
@@ -507,21 +1086,29 @@ async fn forward(
     if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
         return Err(error(502, "unsolicited upstream upgrade"));
     }
-    let trailers: Vec<_> = response
-        .headers()
-        .get_all(header::TRAILER)
-        .iter()
-        .cloned()
-        .collect();
+    let trailers = if response.headers().contains_key(header::TRAILER) {
+        response
+            .headers()
+            .get_all(header::TRAILER)
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     strip_hop_headers(response.headers_mut());
     for trailer in trailers {
         response.headers_mut().append(header::TRAILER, trailer);
     }
-    Ok(super::buffering::wrap(
-        response,
-        &settings.proxy,
-        settings.read_timeout,
-        None,
-        None,
-    ))
+    let settings = &guard.route().settings;
+    if settings.proxy.buffering
+        || response.headers().contains_key("x-accel-buffering")
+        || response.headers().contains_key("x-accel-expires")
+    {
+        super::buffering::coalesce_or_wrap(response, &settings.proxy, settings.read_timeout)
+            .await
+            .map_err(|e| upstream_error(e.as_ref(), FailurePhase::Response))
+    } else {
+        Ok(response)
+    }
 }

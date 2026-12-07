@@ -38,7 +38,34 @@ impl Connector {
             .authority(address.to_string())
             .path_and_query("/")
             .build()?;
-        self.clone().call(uri).await
+        self.connect_uri(uri, false).await
+    }
+
+    fn connect_uri(
+        &self,
+        uri: Uri,
+        eager_read_timer: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<UpstreamIo<super::tls::Stream>, BoxError>> + Send>>
+    {
+        let mut http = self.http.clone();
+        let connecting = http.call(uri);
+        let (read, write, timeout) = (self.read, self.write, self.connect);
+        let (tls, hostname, http2) = (self.tls.clone(), self.hostname.clone(), self.http2);
+        Box::pin(async move {
+            tokio::time::timeout(timeout, async move {
+                let stream = connecting.await?.into_inner();
+                let stream = match tls {
+                    Some(tls) => super::tls::connect(&tls, &hostname, stream, http2).await?,
+                    None => super::tls::Stream::Plain(stream),
+                };
+                let multiplexed = http2 || stream.h2();
+                let mut io = UpstreamIo::new(stream, read, write, multiplexed);
+                io.eager_read_timer = eager_read_timer;
+                Ok(io)
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        })
     }
 
     pub fn new(
@@ -80,22 +107,7 @@ impl Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let connecting = self.http.call(uri);
-        let (read, write, timeout) = (self.read, self.write, self.connect);
-        let (tls, hostname, http2) = (self.tls.clone(), self.hostname.clone(), self.http2);
-        Box::pin(async move {
-            tokio::time::timeout(timeout, async move {
-                let stream = connecting.await?.into_inner();
-                let stream = match tls {
-                    Some(tls) => super::tls::connect(&tls, &hostname, stream, http2).await?,
-                    None => super::tls::Stream::Plain(stream),
-                };
-                let multiplexed = http2 || stream.h2();
-                Ok(UpstreamIo::new(stream, read, write, multiplexed))
-            })
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        })
+        self.connect_uri(uri, true)
     }
 }
 
@@ -107,6 +119,7 @@ pub(crate) struct UpstreamIo<T> {
     write_timeout: Duration,
     read_idle: bool,
     multiplexed: bool,
+    eager_read_timer: bool,
 }
 
 impl<T> UpstreamIo<T> {
@@ -124,6 +137,7 @@ impl<T> UpstreamIo<T> {
             write_timeout,
             read_idle: false,
             multiplexed,
+            eager_read_timer: true,
         }
     }
 
@@ -202,7 +216,11 @@ impl<T: AsyncRead + Unpin> hyper::rt::Read for UpstreamIo<T> {
             this.read_idle = idle;
         }
         if !idle && !this.multiplexed {
-            let _ = this.read.check(cx, this.read_timeout);
+            if this.eager_read_timer {
+                let _ = this.read.check(cx, this.read_timeout);
+            } else {
+                this.read.arm(this.read_timeout);
+            }
         }
     }
 }

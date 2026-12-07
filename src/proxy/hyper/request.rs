@@ -33,7 +33,11 @@ pub(crate) async fn serve(
         connection.request_active.store(true, Ordering::Relaxed);
     }
     if let Some(selected) = super::plain::select(listener, &request, connection.tls)
-        && let Ok(permit) = listener.shared.requests.clone().try_acquire_owned()
+        && let Ok(permit) = listener
+            .shared
+            .requests
+            .clone()
+            .try_acquire_worker(listener.worker)
     {
         return Ok(super::plain::serve(listener, request, connection, selected, permit).await);
     }
@@ -247,7 +251,7 @@ async fn forward(
             .shared
             .requests
             .clone()
-            .try_acquire_owned()
+            .try_acquire_worker(listener.worker)
             .map_err(|_| {
                 listener
                     .shared
@@ -634,6 +638,9 @@ async fn route_request(
     {
         super::cache::Decision::Hit(hit) => {
             return Ok(super::cache::response(hit, ctx, cache_sendfile).await);
+        }
+        super::cache::Decision::MemoryHit(hit) => {
+            return Ok(super::cache::memory_response(hit, &ctx.request.method));
         }
         super::cache::Decision::Forward(session) => session,
     };
