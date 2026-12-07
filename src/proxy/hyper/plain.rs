@@ -511,7 +511,7 @@ pub(crate) struct Guard {
     pub snapshot: Arc<crate::runtime::WorkerSnapshot>,
     prepared_route: usize,
     pub started: Instant,
-    pub _permit: crate::runtime::RequestPermit,
+    permit_shard: Option<usize>,
     backend_attempted: bool,
     pub upstream_started: Option<Instant>,
     pub lease: Option<crate::backend::Lease>,
@@ -627,6 +627,9 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.finish(false);
+        if let Some(shard) = self.permit_shard.take() {
+            self.proxy.shared.requests.release_shard(shard);
+        }
     }
 }
 
@@ -635,7 +638,7 @@ pub(super) async fn serve(
     request: Request<Payload>,
     connection: Arc<Connection>,
     mut selected: Selected,
-    permit: crate::runtime::RequestPermit,
+    permit_shard: usize,
 ) -> Response<ResponseBody> {
     let cache_hit = selected.cache_hit.take();
     let static_path = std::mem::take(&mut selected.path);
@@ -650,7 +653,7 @@ pub(super) async fn serve(
         snapshot: selected.snapshot,
         prepared_route: selected.prepared_route,
         started: selected.started,
-        _permit: permit,
+        permit_shard: Some(permit_shard),
         backend_attempted: false,
         upstream_started: None,
         lease: None,
@@ -1000,19 +1003,16 @@ async fn forward(
 ) -> crate::error::Result<Response<Payload>> {
     let max_body = guard.route().settings.max_body;
     let client_body_timeout = guard.route().settings.client_body_timeout;
-    if max_body > 0
-        && request
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|n| n > max_body)
-    {
-        return Err(error(413, "request body too large"));
+    let small_req_headers = request.headers().len() <= 16;
+    if !small_req_headers {
+        check_max_body(&request, max_body)?;
     }
     let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
     let selected = match prepared.plain.as_ref().unwrap() {
         Action::Static => {
+            if small_req_headers {
+                check_max_body(&request, max_body)?;
+            }
             let head = request.method() == http::Method::HEAD;
             let query = request.uri().query().map(str::to_owned);
             return serve_static_plain(listener, head, query, static_path, guard).await;
@@ -1022,6 +1022,9 @@ async fn forward(
             headers,
             body,
         } => {
+            if small_req_headers {
+                check_max_body(&request, max_body)?;
+            }
             let mut response = Response::new(Payload::Full(Full::new(body.clone())));
             *response.status_mut() = *status;
             *response.headers_mut() = headers.clone();
@@ -1038,11 +1041,23 @@ async fn forward(
     let address = lease.address;
     guard.lease = Some(lease);
     guard.upstream_started = Some(guard.started);
-    let (te, trailer) = if request.headers().len() <= 16 {
+    let (te, trailer) = if small_req_headers {
         let mut te = false;
         let mut trailer: Option<http::HeaderValue> = None;
         let mut hop_mask = 0u16;
+        let mut checked_cl = false;
         for (name, value) in request.headers().iter() {
+            if max_body > 0 && !checked_cl && *name == header::CONTENT_LENGTH {
+                checked_cl = true;
+                if value
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|n| n > max_body)
+                {
+                    return Err(error(413, "request body too large"));
+                }
+            }
             if let Some(idx) = crate::proxy::hop_header_index(name) {
                 hop_mask |= 1 << idx;
                 if idx == 5 && value.as_bytes().eq_ignore_ascii_case(b"trailers") {
@@ -1143,6 +1158,9 @@ async fn forward(
     if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
         return Err(error(502, "unsolicited upstream upgrade"));
     }
+    static X_ACCEL_BUFFERING: header::HeaderName =
+        header::HeaderName::from_static("x-accel-buffering");
+    static X_ACCEL_EXPIRES: header::HeaderName = header::HeaderName::from_static("x-accel-expires");
     let (has_accel_buffering, has_accel_expires) = if response.headers().len() <= 16 {
         let mut hop_mask = 0u16;
         let mut has_trailer = false;
@@ -1154,9 +1172,9 @@ async fn forward(
                 if idx == 6 {
                     has_trailer = true;
                 }
-            } else if name.as_str() == "x-accel-buffering" {
+            } else if *name == X_ACCEL_BUFFERING {
                 has_accel_buffering = true;
-            } else if name.as_str() == "x-accel-expires" {
+            } else if *name == X_ACCEL_EXPIRES {
                 has_accel_expires = true;
             }
         }
@@ -1211,6 +1229,21 @@ async fn forward(
     } else {
         Ok(response)
     }
+}
+
+#[inline]
+fn check_max_body(request: &Request<Payload>, max_body: u64) -> crate::error::Result<()> {
+    if max_body > 0
+        && request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n > max_body)
+    {
+        return Err(error(413, "request body too large"));
+    }
+    Ok(())
 }
 
 #[inline]

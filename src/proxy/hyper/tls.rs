@@ -24,6 +24,8 @@ pub(super) fn acceptor(
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     builder.set_read_ahead(true);
+    #[cfg(target_os = "linux")]
+    builder.set_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
     disable_release_buffers(&mut builder);
     let address = listener.address;
     // Selection happens for each handshake, including after Secret removal.
@@ -109,6 +111,8 @@ pub(super) fn connector(transport: &Transport) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     builder.set_read_ahead(true);
+    #[cfg(target_os = "linux")]
+    builder.set_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
     disable_release_buffers(&mut builder);
     if let Some(certs) = &transport.ca {
         let mut store = openssl::x509::store::X509StoreBuilder::new()?;

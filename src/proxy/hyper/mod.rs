@@ -258,7 +258,7 @@ impl BackgroundService for Listener {
                                         } else { request::serve(&listener, request.map(body::Payload::Incoming), peer, state).await }
                                     }
                                 });
-                                let stream = io::TrackedIo::new(stream, state.clone(), header_timeout);
+                                let stream = io::TrackedIo::new(stream, state.clone(), header_timeout, h2);
                                 let mut stop = stop;
                                 if h2 {
                                     let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());

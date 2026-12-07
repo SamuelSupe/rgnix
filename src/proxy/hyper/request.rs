@@ -33,13 +33,14 @@ pub(crate) async fn serve(
         connection.request_active.store(true, Ordering::Relaxed);
     }
     if let Some(selected) = super::plain::select(listener, &request, connection.tls)
-        && let Ok(permit) = listener
+        && let Some(permit_shard) = listener
             .shared
             .requests
-            .clone()
-            .try_acquire_worker(listener.worker)
+            .try_acquire_worker_shard(listener.worker)
     {
-        return Ok(super::plain::serve(listener, request, connection, selected, permit).await);
+        return Ok(
+            super::plain::serve(listener, request, connection, selected, permit_shard).await,
+        );
     }
     serve_full(listener, request, peer, connection).await
 }

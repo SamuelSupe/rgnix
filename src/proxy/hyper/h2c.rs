@@ -133,7 +133,7 @@ pub(crate) async fn upgrade(
             tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut preface)).await??;
             if &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return Err("invalid HTTP/2 preface".into()); }
             let stream = super::h2_headers::HeaderIo::new(
-                Prefixed { prefix: Bytes::from(initial), stream }, header_timeout, task_state.failure.clone(),
+                Prefixed { prefix: Bytes::from(initial), stream }, header_timeout, Some(task_state.failure.clone()),
             );
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 let listener = listener.clone(); let state = task_state.clone();

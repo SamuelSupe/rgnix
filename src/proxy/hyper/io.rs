@@ -434,9 +434,11 @@ impl TrackedIo {
         stream: super::tls::Stream,
         state: Arc<Connection>,
         header_timeout: Duration,
+        h2_inspect: bool,
     ) -> Self {
+        let failure = h2_inspect.then(|| state.failure.clone());
         Self {
-            stream: super::h2_headers::HeaderIo::new(stream, header_timeout, state.failure.clone()),
+            stream: super::h2_headers::HeaderIo::new(stream, header_timeout, failure),
             state,
             read: Deadline::default(),
             write: Deadline::default(),

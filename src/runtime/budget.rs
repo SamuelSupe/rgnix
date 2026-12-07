@@ -43,10 +43,8 @@ impl RequestBudget {
         self.try_acquire_worker(0)
     }
 
-    pub fn try_acquire_worker(
-        self: Arc<Self>,
-        worker: usize,
-    ) -> Result<RequestPermit, tokio::sync::TryAcquireError> {
+    #[inline]
+    pub(crate) fn try_acquire_worker_shard(&self, worker: usize) -> Option<usize> {
         let start = worker % SHARDS;
         for offset in 0..SHARDS {
             let idx = (start + offset) % SHARDS;
@@ -55,13 +53,28 @@ impl RequestBudget {
                 .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_ok()
             {
-                return Ok(RequestPermit {
-                    budget: self,
-                    shard: idx,
-                });
+                return Some(idx);
             }
         }
-        Err(tokio::sync::TryAcquireError::NoPermits)
+        None
+    }
+
+    #[inline]
+    pub(crate) fn release_shard(&self, shard: usize) {
+        self.shards[shard].0.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn try_acquire_worker(
+        self: Arc<Self>,
+        worker: usize,
+    ) -> Result<RequestPermit, tokio::sync::TryAcquireError> {
+        match self.try_acquire_worker_shard(worker) {
+            Some(shard) => Ok(RequestPermit {
+                budget: self,
+                shard,
+            }),
+            None => Err(tokio::sync::TryAcquireError::NoPermits),
+        }
     }
 }
 

@@ -1319,8 +1319,18 @@ impl Http1Transaction for Client {
 
         extend(dst, msg.head.subject.0.as_str().as_bytes());
         extend(dst, b" ");
-        //TODO: add API to http::Uri to encode without std::fmt
-        let _ = write!(FastWrite(dst), "{} ", msg.head.subject.1);
+        let uri = &msg.head.subject.1;
+        if uri.scheme().is_none() && uri.authority().is_none() {
+            if let Some(pq) = uri.path_and_query() {
+                extend(dst, pq.as_str().as_bytes());
+                extend(dst, b" ");
+            } else {
+                extend(dst, b"/ ");
+            }
+        } else {
+            //TODO: add API to http::Uri to encode without std::fmt
+            let _ = write!(FastWrite(dst), "{} ", uri);
+        }
 
         match msg.head.version {
             Version::HTTP_10 => extend(dst, b"HTTP/1.0"),

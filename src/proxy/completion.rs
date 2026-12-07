@@ -26,6 +26,7 @@ impl Proxy {
     ) -> std::time::Duration {
         let finished = Instant::now();
         let duration = finished.saturating_duration_since(started);
+        let total_seconds = duration.as_secs_f64();
         let status = completion.status;
         let request_bytes = completion.request_bytes;
         let response_bytes = completion.response_bytes;
@@ -41,14 +42,18 @@ impl Proxy {
             traffic.failure(error);
         }
         if let Some(upstream) = &upstream {
-            let duration = finished
-                .saturating_duration_since(upstream.started)
-                .as_secs_f64();
+            let upstream_seconds = if upstream.started == started {
+                total_seconds
+            } else {
+                finished
+                    .saturating_duration_since(upstream.started)
+                    .as_secs_f64()
+            };
             match upstream.duration_metric {
-                Some(metric) => metric.observe(duration),
+                Some(metric) => metric.observe(upstream_seconds),
                 None => traffic
                     .upstream_duration
-                    .observe_with_label_values(&[upstream.label], duration),
+                    .observe_with_label_values(&[upstream.label], upstream_seconds),
             }
         }
         if let Some(upstream) = &upstream
@@ -68,10 +73,7 @@ impl Proxy {
             );
         }
         self.shared.telemetry.request_completed(status);
-        self.shared
-            .telemetry
-            .duration
-            .observe(duration.as_secs_f64());
+        self.shared.telemetry.duration.observe(total_seconds);
         duration
     }
 
