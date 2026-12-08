@@ -1,6 +1,6 @@
 # Release engineering
 
-The current GA release is [v1.0.0](releases/v1.0.0.md). Historical preview runs (such as [v0.7.0](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)) record earlier artifact gates; from v1.0.0 onward, tagged releases also enforce `cargo-deny`, Trivy filesystem/chart/image scans, and MSRV `1.90.0` verification.
+The current GA release is [v1.0.0](releases/v1.0.0.md). The [tagged v1.0.0 workflow](https://github.com/SamuelSupe/rgnix/actions/runs/48023519503) records all native, security (`cargo-deny`, Trivy filesystem/chart/image), MSRV `1.90.0`, conformance-inventory, multi-node Kubernetes Gateway, and signed publication gates.
 
 Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
 

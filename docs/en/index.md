@@ -16,4 +16,4 @@ rgnix is a Rust HTTP server, reverse proxy, and Kubernetes Ingress and Gateway A
 | Track configuration publication and traffic | [Replica publication](../publication.md) · [Metrics](../metrics.md) · [OTLP](../otlp.md) (Chinese) |
 | Verify an archive, chart, or image | [Release engineering](../releases.md) |
 
-The [v0.7.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175) records the native binary and Kubernetes gates. The [production acceptance guide](../production-readiness.md) (Chinese) covers capacity, sustained load and failure recovery in your deployment.
+The [v1.0.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/runs/48023519503) records the native binary, security, MSRV, and multi-node Kubernetes Gateway gates. The [production acceptance guide](../production-readiness.md) (Chinese) covers capacity, sustained load and failure recovery in your deployment.

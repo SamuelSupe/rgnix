@@ -38,4 +38,4 @@ Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。�
 
 - [副本发布状态](publication.md)说明如何用 `rgnix wait` 验证配置收敛。
 - [Prometheus 指标](metrics.md)和 [OTLP 导出](otlp.md)覆盖请求、资源及配置发布。
-- [v0.7.0 发行验证](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)记录双架构与 Kubernetes 行为门禁。[生产验收](production-readiness.md)说明如何验证目标环境的容量、稳定性和故障恢复。
+- [v1.0.0 发行验证](https://github.com/SamuelSupe/rgnix/actions/runs/48023519503)记录双架构二进制、安全扫描、MSRV 与多节点 Kubernetes Gateway 行为门禁。[生产验收](production-readiness.md)说明如何验证目标环境的容量、稳定性和故障恢复。
