@@ -123,6 +123,8 @@ pub(super) async fn send(
             }
         };
         guard.ctx.upstream_attempt_failed = failed;
+        let now = Instant::now();
+        let next_attempt_at = now.checked_add(policy.backoff);
         let eligible = !upgrade
             && policy.retries()
             && policy.next.contains(&condition)
@@ -130,8 +132,8 @@ pub(super) async fn send(
             && replay.can_retry()
             && !informational.load(Ordering::Relaxed)
             && attempted.len() < maximum
-            && retry_until.is_none_or(|at| Instant::now() < at)
-            && deadline.is_none_or(|at| Instant::now() < at);
+            && retry_until.is_none_or(|at| next_attempt_at.is_some_and(|next| next < at))
+            && deadline.is_none_or(|at| next_attempt_at.is_some_and(|next| next < at));
         if eligible {
             // Atomically transfer the lease to another eligible endpoint (preserving
             // max_inflight=1 and keeping the existing lease live if no peer is ready).
@@ -164,23 +166,25 @@ pub(super) async fn send(
                     listener.shared.telemetry.upstream_errors.inc();
                 }
                 drop(result);
+                guard.ctx.upstream_attempt_failed = false;
                 if !policy.backoff.is_zero() {
-                    let now = Instant::now();
-                    let limit = [retry_until, deadline].into_iter().flatten().min();
-                    if let Some(until) = limit {
-                        if now >= until {
-                            return Err(error(504, "backend request deadline exceeded"));
-                        }
-                        let wait = policy.backoff.min(until.saturating_duration_since(now));
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
-                        }
-                    } else {
-                        tokio::time::sleep(policy.backoff).await;
+                    tokio::time::sleep(policy.backoff).await;
+                    let after = Instant::now();
+                    if deadline.is_some_and(|at| after >= at) {
+                        guard.ctx.upstream_lease = None;
+                        guard.ctx.upstream_address = None;
+                        guard.ctx.upstream_attempt_started = None;
+                        return Err(error(504, "backend request deadline exceeded"));
+                    }
+                    if retry_until.is_some_and(|at| after >= at) {
+                        guard.ctx.upstream_lease = None;
+                        guard.ctx.upstream_address = None;
+                        guard.ctx.upstream_attempt_started = None;
+                        return Err(error(504, "upstream retry window exceeded"));
                     }
                 }
                 attempted.push(guard.ctx.upstream_address.unwrap());
-                guard.ctx.upstream_attempt_failed = false;
+                guard.ctx.upstream_attempt_started = Some(Instant::now());
                 next_body = Some(replay.body());
                 continue;
             }

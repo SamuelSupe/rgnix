@@ -266,22 +266,7 @@ impl Session {
 pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Response<Payload> {
     let length = hit.metadata.length;
     let mut headers = (*hit.headers).clone();
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.remove(header::TRAILER);
-    headers.remove("x-accel-buffering");
-    headers.remove("x-accel-expires");
-    headers.insert(header::CONTENT_LENGTH, length.into());
-    let initial_age = headers
-        .get(header::AGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    headers.insert(
-        header::AGE,
-        initial_age
-            .saturating_add(cache::now().saturating_sub(hit.metadata.stored) / 1000)
-            .into(),
-    );
+    sanitize_cached_headers(&mut headers, length, hit.metadata.stored);
     let body = if ctx.request.method == "HEAD" || length == 0 {
         Payload::Full(http_body_util::Full::new(Bytes::new()))
     } else if cfg!(target_os = "linux") && sendfile {
@@ -324,17 +309,21 @@ pub(super) fn memory_response(hit: MemoryHit, method: &str) -> Response<Payload>
     response
 }
 
-pub(super) fn sanitize_cached_headers(headers: &mut HeaderMap, length: u64, stored: u64) {
+pub(super) fn sanitize_cached_headers_base(headers: &mut HeaderMap, length: u64) -> u64 {
     headers.remove(header::TRANSFER_ENCODING);
     headers.remove(header::TRAILER);
     headers.remove("x-accel-buffering");
     headers.remove("x-accel-expires");
     headers.insert(header::CONTENT_LENGTH, length.into());
-    let initial_age = headers
+    headers
         .get(header::AGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+pub(super) fn sanitize_cached_headers(headers: &mut HeaderMap, length: u64, stored: u64) {
+    let initial_age = sanitize_cached_headers_base(headers, length);
     headers.insert(
         header::AGE,
         initial_age

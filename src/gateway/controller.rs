@@ -200,6 +200,114 @@ fn observe(
     cache
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyProbeOutcome {
+    Found,
+    Unavailable,
+}
+
+fn is_policy_unavailable_error(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(api) if api.code == 404 || api.code == 403)
+}
+
+async fn probe_policy_version(
+    client: &Client,
+    namespace: &str,
+    version: &str,
+) -> std::result::Result<PolicyProbeOutcome, String> {
+    let api: Api<DynamicObject> = Api::namespaced_with(
+        client.clone(),
+        namespace,
+        &resource_with_policy_version(super::route_policy::POLICY_KIND, version),
+    );
+    let params = kube::api::ListParams::default().limit(1);
+    match tokio::time::timeout(Duration::from_secs(5), api.list(&params)).await {
+        Ok(Ok(_)) => Ok(PolicyProbeOutcome::Found),
+        Ok(Err(error)) if is_policy_unavailable_error(&error) => {
+            Ok(PolicyProbeOutcome::Unavailable)
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("timed out after 5s".to_owned()),
+    }
+}
+
+async fn discover_route_policy_version_with<F, Fut>(
+    mut probe: F,
+    mut shutdown: ShutdownWatch,
+    shared: &Shared,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+) -> Option<Option<&'static str>>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<PolicyProbeOutcome, String>>,
+{
+    let mut backoff = initial_backoff;
+    loop {
+        if *shutdown.borrow() {
+            return None;
+        }
+        match tokio::select! {
+            _ = shutdown.changed() => return None,
+            result = probe(super::route_policy::POLICY_VERSION) => result,
+        } {
+            Ok(PolicyProbeOutcome::Found) => {
+                return Some(Some(super::route_policy::POLICY_VERSION));
+            }
+            Ok(PolicyProbeOutcome::Unavailable) => {
+                match tokio::select! {
+                    _ = shutdown.changed() => return None,
+                    result = probe(super::route_policy::LEGACY_POLICY_VERSION) => result,
+                } {
+                    Ok(PolicyProbeOutcome::Found) => {
+                        log::warn!(
+                            "RoutePolicy CRD is still on deprecated rgnix.io/v1alpha1; apply charts/rgnix/crds/rgnix.io_routepolicies.yaml to upgrade to rgnix.io/v1beta1"
+                        );
+                        return Some(Some(super::route_policy::LEGACY_POLICY_VERSION));
+                    }
+                    Ok(PolicyProbeOutcome::Unavailable) => {
+                        log::info!(
+                            "RoutePolicy CRD (rgnix.io/v1beta1 or rgnix.io/v1alpha1) not installed or inaccessible; running with standard Gateway resources and annotations"
+                        );
+                        return Some(None);
+                    }
+                    Err(error) => {
+                        shared
+                            .telemetry
+                            .controller
+                            .watch_errors
+                            .with_label_values(&[super::route_policy::POLICY_KIND])
+                            .inc();
+                        log::warn!(
+                            "Gateway RoutePolicy ({}) discovery failed (retrying in {:?}): {error}",
+                            super::route_policy::LEGACY_POLICY_VERSION,
+                            backoff
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                shared
+                    .telemetry
+                    .controller
+                    .watch_errors
+                    .with_label_values(&[super::route_policy::POLICY_KIND])
+                    .inc();
+                log::warn!(
+                    "Gateway RoutePolicy ({}) discovery failed (retrying in {:?}): {error}",
+                    super::route_policy::POLICY_VERSION,
+                    backoff
+                );
+            }
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return None,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = backoff.saturating_mul(2).min(max_backoff);
+    }
+}
+
 pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWatch) -> Result<()> {
     crate::tls_policy::init_crypto_provider();
     let client = Client::try_default().await?;
@@ -251,39 +359,25 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         "ConfigMap",
     ];
     // Prefer RoutePolicy rgnix.io/v1beta1; fall back transparently to rgnix.io/v1alpha1
-    // during rolling upgrades before the dual-served CRD is applied, or skip cleanly if absent.
-    let mut active_policy_version = super::route_policy::POLICY_VERSION;
-    let probe_params = kube::api::ListParams::default().limit(1);
-    let v1beta1_api: Api<DynamicObject> = Api::namespaced_with(
-        client.clone(),
-        &options.namespace,
-        &resource_with_policy_version(
-            super::route_policy::POLICY_KIND,
-            super::route_policy::POLICY_VERSION,
-        ),
-    );
-    if v1beta1_api.list(&probe_params).await.is_ok() {
+    // during rolling upgrades before the dual-served CRD is applied, or skip cleanly only
+    // when the API server definitively reports both versions absent/inaccessible (404/403).
+    // Transient API errors (e.g. 503 during startup) retry with backoff before readiness.
+    let Some(discovered_policy_version) = discover_route_policy_version_with(
+        |version| probe_policy_version(&client, &options.namespace, version),
+        shutdown.clone(),
+        &shared,
+        Duration::from_millis(250),
+        Duration::from_secs(5),
+    )
+    .await
+    else {
+        shared.telemetry.ready.store(false, Ordering::Release);
+        return Ok(());
+    };
+    let active_policy_version =
+        discovered_policy_version.unwrap_or(super::route_policy::POLICY_VERSION);
+    if discovered_policy_version.is_some() {
         kinds.push(super::route_policy::POLICY_KIND);
-    } else {
-        let v1alpha1_api: Api<DynamicObject> = Api::namespaced_with(
-            client.clone(),
-            &options.namespace,
-            &resource_with_policy_version(
-                super::route_policy::POLICY_KIND,
-                super::route_policy::LEGACY_POLICY_VERSION,
-            ),
-        );
-        if v1alpha1_api.list(&probe_params).await.is_ok() {
-            active_policy_version = super::route_policy::LEGACY_POLICY_VERSION;
-            kinds.push(super::route_policy::POLICY_KIND);
-            log::warn!(
-                "RoutePolicy CRD is still on deprecated rgnix.io/v1alpha1; apply charts/rgnix/crds/rgnix.io_routepolicies.yaml to upgrade to rgnix.io/v1beta1"
-            );
-        } else {
-            log::info!(
-                "RoutePolicy CRD (rgnix.io/v1beta1 or rgnix.io/v1alpha1) not installed or inaccessible; running with standard Gateway resources and annotations"
-            );
-        }
     }
     for kind in kinds {
         if options.namespaces.is_empty() {
@@ -478,5 +572,192 @@ fn collect_diagnostics(
         for child in array {
             collect_diagnostics(child, resource, output);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn route_policy_discovery_retries_transient_503_before_becoming_ready() {
+        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_versions = Arc::new(Mutex::new(Vec::new()));
+
+        let calls_probe = calls.clone();
+        let versions_probe = seen_versions.clone();
+        let discovered = discover_route_policy_version_with(
+            move |version| {
+                let calls_probe = calls_probe.clone();
+                let versions_probe = versions_probe.clone();
+                async move {
+                    versions_probe.lock().unwrap().push(version);
+                    let attempt = calls_probe.fetch_add(1, Ordering::SeqCst);
+                    if attempt < 2 {
+                        Err("503 Service Unavailable".into())
+                    } else {
+                        Ok(PolicyProbeOutcome::Found)
+                    }
+                }
+            },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert_eq!(
+            discovered,
+            Some(Some(super::super::route_policy::POLICY_VERSION))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *seen_versions.lock().unwrap(),
+            vec![
+                super::super::route_policy::POLICY_VERSION,
+                super::super::route_policy::POLICY_VERSION,
+                super::super::route_policy::POLICY_VERSION,
+            ],
+            "transient v1beta1 errors must retry v1beta1 rather than downgrading or skipping"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_policy_discovery_falls_back_to_v1alpha1_only_on_unavailable_and_retries_transient()
+     {
+        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let v1alpha1_calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = v1alpha1_calls.clone();
+
+        let discovered = discover_route_policy_version_with(
+            move |version| {
+                let probe_calls = probe_calls.clone();
+                async move {
+                    if version == super::super::route_policy::POLICY_VERSION {
+                        Ok(PolicyProbeOutcome::Unavailable)
+                    } else if probe_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err("503 Service Unavailable".into())
+                    } else {
+                        Ok(PolicyProbeOutcome::Found)
+                    }
+                }
+            },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert_eq!(
+            discovered,
+            Some(Some(super::super::route_policy::LEGACY_POLICY_VERSION))
+        );
+        assert_eq!(v1alpha1_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn route_policy_discovery_skips_when_both_versions_absent_and_respects_shutdown() {
+        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let absent = discover_route_policy_version_with(
+            |_| async { Ok(PolicyProbeOutcome::Unavailable) },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(absent, Some(None));
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            discover_route_policy_version_with(
+                |_| async { Err("503 Service Unavailable".into()) },
+                rx,
+                &shared,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = tx.send(true);
+        assert_eq!(task.await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn probe_policy_version_distinguishes_http_503_from_404_over_kube_client() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reqs_srv = requests.clone();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = reqs_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let (status, body) = match n {
+                    0 | 1 => (
+                        "503 Service Unavailable",
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"apiserver unavailable","reason":"ServiceUnavailable","code":503}"#,
+                    ),
+                    2 => (
+                        "200 OK",
+                        r#"{"apiVersion":"rgnix.io/v1beta1","kind":"RoutePolicyList","metadata":{"resourceVersion":"1"},"items":[]}"#,
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"not found","reason":"NotFound","code":404}"#,
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = kube::Client::try_from(config).unwrap();
+        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        let discovered = discover_route_policy_version_with(
+            |version| probe_policy_version(&client, "default", version),
+            rx,
+            &shared,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(
+            discovered,
+            Some(Some(super::super::route_policy::POLICY_VERSION))
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        // 404 is definitively classified as Unavailable (not transient Err).
+        let not_found = probe_policy_version(&client, "default", "v1beta1").await;
+        assert_eq!(not_found, Ok(PolicyProbeOutcome::Unavailable));
     }
 }

@@ -32,16 +32,87 @@ static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparen
 const STATIC_CACHE_MAX_BYTES: u64 = 128 * 1024;
 const WORKER_CACHE_LIMIT: usize = 256;
 
+struct CachedDir {
+    dir: Dir,
+    root: PathBuf,
+    #[cfg(unix)]
+    root_cstr: Option<std::ffi::CString>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl CachedDir {
+    fn open(root: &std::path::Path) -> Option<Arc<Self>> {
+        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
+        #[cfg(unix)]
+        let (root_cstr, dev, ino) = {
+            use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // Safety: valid directory fd from cap_std::Dir and valid stat out-ptr.
+            if unsafe { libc::fstat(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let st = unsafe { st.assume_init() };
+            #[allow(clippy::unnecessary_cast)]
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return None;
+            }
+            let root_cstr = std::ffi::CString::new(root.as_os_str().as_bytes()).ok();
+            #[allow(clippy::unnecessary_cast)]
+            (root_cstr, st.st_dev as u64, st.st_ino as u64)
+        };
+        Some(Arc::new(Self {
+            dir,
+            root: root.to_path_buf(),
+            #[cfg(unix)]
+            root_cstr,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }))
+    }
+
+    fn is_current(&self) -> bool {
+        #[cfg(unix)]
+        {
+            if let Some(cstr) = &self.root_cstr {
+                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // Safety: valid NUL-terminated path CString and valid stat out-ptr.
+                if unsafe { libc::stat(cstr.as_ptr(), st.as_mut_ptr()) } != 0 {
+                    return false;
+                }
+                let st = unsafe { st.assume_init() };
+                #[allow(clippy::unnecessary_cast)]
+                return (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    && st.st_dev as u64 == self.dev
+                    && st.st_ino as u64 == self.ino;
+            }
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = std::fs::metadata(&self.root) else {
+                return false;
+            };
+            meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::metadata(&self.root).is_ok_and(|meta| meta.is_dir())
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorkerCache {
-    static_dirs: HashMap<PathBuf, Arc<Dir>>,
+    static_dirs: HashMap<PathBuf, Arc<CachedDir>>,
     static_files: Vec<Option<HashMap<Box<str>, StaticEntry>>>,
     cache_digests: Vec<Option<HashMap<Box<str>, Box<str>>>>,
     cache_hits: HashMap<usize, HashMap<Box<str>, HotCacheHit>>,
 }
 
 struct StaticEntry {
-    dir: Arc<Dir>,
+    dir: Arc<CachedDir>,
     rel: String,
     #[cfg(target_os = "linux")]
     rel_cstr: Option<std::ffi::CString>,
@@ -71,6 +142,7 @@ fn route_slot<V>(
 struct HotCacheHit {
     generation: u64,
     headers: http::HeaderMap,
+    initial_age: u64,
     stored: u64,
     expires: u64,
     status: http::StatusCode,
@@ -99,10 +171,26 @@ pub(super) enum Action {
     },
 }
 
+fn target_eligible(target: &PreparedTarget, s: &crate::model::Settings) -> bool {
+    matches!(
+        target.backend.backend.options.balance,
+        crate::backend::Balance::RoundRobin | crate::backend::Balance::LeastConnections
+    ) && s.upstream.protocol == crate::upstream::Protocol::Http1
+        && (!s.proxy_request.retries()
+            || (target.backend.backend.endpoints.len() == 1
+                && target
+                    .backend
+                    .backend
+                    .origins
+                    .iter()
+                    .all(|o| o.host.parse::<std::net::IpAddr>().is_ok())))
+}
+
 impl Action {
     pub fn prepare(
         route: &Route,
         target: Option<&PreparedTarget>,
+        targets: &HashMap<String, PreparedTarget>,
         cache: Option<&Arc<Zone>>,
         workers: usize,
     ) -> anyhow::Result<Option<Self>> {
@@ -137,22 +225,34 @@ impl Action {
         {
             return Ok(None);
         }
+        if let Some(script) = &route.script {
+            let mut script_target_ineligible = false;
+            if let Some(fast) = script.fast_request.as_deref() {
+                fast.visit_proxy_targets(&mut |name| {
+                    if let Some(key) = route.allowed_backends.get(name)
+                        && let Some(t) = targets.get(key)
+                        && !target_eligible(t, s)
+                    {
+                        script_target_ineligible = true;
+                    }
+                });
+            } else {
+                for key in route.allowed_backends.values() {
+                    if let Some(t) = targets.get(key)
+                        && !target_eligible(t, s)
+                    {
+                        script_target_ineligible = true;
+                        break;
+                    }
+                }
+            }
+            if script_target_ineligible {
+                return Ok(None);
+            }
+        }
         Ok(match &route.action {
             RouteAction::Proxy { uri: None, .. }
-                if target.is_some_and(|b| {
-                    matches!(
-                        b.backend.backend.options.balance,
-                        crate::backend::Balance::RoundRobin
-                            | crate::backend::Balance::LeastConnections
-                    ) && s.upstream.protocol == crate::upstream::Protocol::Http1
-                        && (!s.proxy_request.retries()
-                            || (b.backend.backend.endpoints.len() == 1
-                                && b.backend
-                                    .backend
-                                    .origins
-                                    .iter()
-                                    .all(|o| o.host.parse::<std::net::IpAddr>().is_ok())))
-                }) =>
+                if target.is_some_and(|b| target_eligible(b, s)) =>
             {
                 if s.proxy.cache.is_some() {
                     if let Some(zone) = cache
@@ -243,6 +343,7 @@ impl Action {
 pub(super) struct CacheHitData {
     pub status: http::StatusCode,
     pub headers: http::HeaderMap,
+    pub initial_age: u64,
     pub stored: u64,
     pub body: Bytes,
 }
@@ -342,6 +443,7 @@ fn try_cache_hit(
             return Some(CacheHitData {
                 status: hit.status,
                 headers: hit.headers.clone(),
+                initial_age: hit.initial_age,
                 stored: hit.stored,
                 body: hit.body.clone(),
             });
@@ -352,14 +454,12 @@ fn try_cache_hit(
     let (mem_gen, mem_hit) = zone.lookup_in_memory(&digest, request.headers())?;
     let status = http::StatusCode::from_u16(mem_hit.metadata.status).ok()?;
     let mut clean_headers = (*mem_hit.headers).clone();
-    super::cache::sanitize_cached_headers(
-        &mut clean_headers,
-        mem_hit.metadata.length,
-        mem_hit.metadata.stored,
-    );
+    let initial_age =
+        super::cache::sanitize_cached_headers_base(&mut clean_headers, mem_hit.metadata.length);
     let hot = HotCacheHit {
         generation: mem_gen,
         headers: clean_headers.clone(),
+        initial_age,
         stored: mem_hit.metadata.stored,
         expires: mem_hit.metadata.expires,
         status,
@@ -380,6 +480,7 @@ fn try_cache_hit(
     Some(CacheHitData {
         status,
         headers: clean_headers,
+        initial_age,
         stored: mem_hit.metadata.stored,
         body: mem_hit.body,
     })
@@ -473,7 +574,7 @@ pub(super) fn select(
     }
     let prepared_route = prepared.route_positions[h][r];
     let route = &prepared.routes[prepared_route].route;
-    if matches!(route.action, RouteAction::Proxy { .. })
+    if (matches!(route.action, RouteAction::Proxy { .. }) || route.script.is_some())
         && route.settings.proxy_request.buffering
         && !request.body().is_end_stream()
     {
@@ -1099,10 +1200,10 @@ pub(super) fn serve_h1(
         });
         *resp.status_mut() = hit.status;
         *resp.headers_mut() = hit.headers;
-        let age = crate::cache::now().saturating_sub(hit.stored) / 1000;
-        if age > 0 {
-            resp.headers_mut().insert(header::AGE, age.into());
-        }
+        let age = hit
+            .initial_age
+            .saturating_add(crate::cache::now().saturating_sub(hit.stored) / 1000);
+        resp.headers_mut().insert(header::AGE, age.into());
         return PlainFuture {
             state: PlainFutureState::Ready(Some(finish_response(
                 guard,
@@ -1166,6 +1267,7 @@ pub(super) fn serve_h1(
             let Some(t) = prepared.targets.get(key) else {
                 return fail_ready(guard, connection, error(503, "backend unavailable"), head);
             };
+            debug_assert!(target_eligible(t, &prepared.route.settings));
             t
         } else {
             match prepared.plain.as_ref().unwrap() {
@@ -1456,7 +1558,7 @@ pub(super) async fn serve(
         .unwrap()
 }
 
-fn static_entry_valid(entry: &StaticEntry) -> bool {
+fn static_entry_valid_in_dir(entry: &StaticEntry) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(cstr) = &entry.rel_cstr {
         use std::os::fd::AsRawFd;
@@ -1464,7 +1566,7 @@ fn static_entry_valid(entry: &StaticEntry) -> bool {
         // Safety: valid directory fd from cap_std::Dir, single-component CString, valid stat out-ptr.
         let rc = unsafe {
             libc::fstatat(
-                entry.dir.as_raw_fd(),
+                entry.dir.dir.as_raw_fd(),
                 cstr.as_ptr(),
                 st.as_mut_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
@@ -1493,7 +1595,7 @@ fn static_entry_valid(entry: &StaticEntry) -> bool {
     let mut prefix_end = 0;
     while let Some(slash) = entry.rel[prefix_end..].find('/') {
         let dir_rel = &entry.rel[..prefix_end + slash];
-        let Ok(meta) = entry.dir.symlink_metadata(dir_rel) else {
+        let Ok(meta) = entry.dir.dir.symlink_metadata(dir_rel) else {
             return false;
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1501,7 +1603,7 @@ fn static_entry_valid(entry: &StaticEntry) -> bool {
         }
         prefix_end += slash + 1;
     }
-    let Ok(meta) = entry.dir.symlink_metadata(&entry.rel) else {
+    let Ok(meta) = entry.dir.dir.symlink_metadata(&entry.rel) else {
         return false;
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1551,18 +1653,33 @@ fn lookup_static_cache(
         .worker_cache(worker)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let slot = cache.static_files.get_mut(prepared_route)?.as_mut()?;
-    let entry = slot.get(path)?;
-    if static_entry_valid(entry) {
-        Some(StaticHitData {
-            status: entry.status,
-            headers: entry.headers.clone(),
-            body: entry.body.clone(),
-        })
-    } else {
-        slot.remove(path);
-        None
+    let stale_dir = {
+        let slot = cache.static_files.get_mut(prepared_route)?.as_mut()?;
+        let entry = slot.get(path)?;
+        if !entry.dir.is_current() {
+            let stale = entry.dir.clone();
+            slot.retain(|_, e| !Arc::ptr_eq(&e.dir, &stale));
+            Some(stale)
+        } else if static_entry_valid_in_dir(entry) {
+            return Some(StaticHitData {
+                status: entry.status,
+                headers: entry.headers.clone(),
+                body: entry.body.clone(),
+            });
+        } else {
+            slot.remove(path);
+            None
+        }
+    };
+    if let Some(stale) = stale_dir
+        && cache
+            .static_dirs
+            .get(&stale.root)
+            .is_some_and(|d| Arc::ptr_eq(d, &stale))
+    {
+        cache.static_dirs.remove(&stale.root);
     }
+    None
 }
 
 #[inline]
@@ -1608,13 +1725,21 @@ fn serve_static_plain<'a>(
         let open_path = path.to_owned();
         let route_clone = route.clone();
         let method_get = !head;
-        let cached_dir = prepared
-            .worker_cache(listener.worker)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .static_dirs
-            .get(&route.settings.root)
-            .cloned();
+        let cached_dir = {
+            let mut cache = prepared
+                .worker_cache(listener.worker)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dir = cache.static_dirs.get(&route.settings.root).cloned();
+            match dir {
+                Some(d) if d.is_current() => Some(d),
+                Some(_) => {
+                    cache.static_dirs.remove(&route.settings.root);
+                    None
+                }
+                None => None,
+            }
+        };
         let (opened, initial, opened_dir, no_symlink, dev_ino) =
             tokio::task::spawn_blocking(move || {
                 let mut opened = static_files::open_route(
@@ -1629,24 +1754,32 @@ fn serve_static_plain<'a>(
                 let initial = if let static_files::Opened::File(file) = &mut opened {
                     if file.length <= STATIC_CACHE_MAX_BYTES && !rel.is_empty() {
                         let dir = match cached_dir {
-                            Some(d) => Some(d),
-                            None => Dir::open_ambient_dir(
-                                &route_clone.settings.root,
-                                cap_std::ambient_authority(),
-                            )
-                            .ok()
-                            .map(Arc::new),
+                            Some(d) if d.is_current() => Some(d),
+                            _ => CachedDir::open(&route_clone.settings.root),
                         };
                         if let Some(ref d) = dir
-                            && no_symlink_components(d, rel)
+                            && d.is_current()
+                            && no_symlink_components(&d.dir, rel)
                         {
-                            no_sym = true;
                             #[cfg(unix)]
-                            if let Ok(m) = d.symlink_metadata(rel) {
-                                use cap_std::fs::MetadataExt;
-                                dev_ino = Some((m.dev(), m.ino()));
+                            {
+                                use cap_std::fs::MetadataExt as _;
+                                use std::os::unix::fs::MetadataExt as _;
+                                if let (Ok(m), Ok(file_meta)) =
+                                    (d.dir.symlink_metadata(rel), file.file.metadata())
+                                    && m.dev() == file_meta.dev()
+                                    && m.ino() == file_meta.ino()
+                                {
+                                    no_sym = true;
+                                    dev_ino = Some((m.dev(), m.ino()));
+                                    dir_out = Some(d.clone());
+                                }
                             }
-                            dir_out = Some(d.clone());
+                            #[cfg(not(unix))]
+                            {
+                                no_sym = true;
+                                dir_out = Some(d.clone());
+                            }
                         }
                         if method_get || no_sym {
                             let mut buffer = vec![0; file.length as usize];
@@ -1707,11 +1840,12 @@ fn serve_static_plain<'a>(
                 .worker_cache(listener.worker)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if cache.static_dirs.len() < WORKER_CACHE_LIMIT {
+            if cache.static_dirs.contains_key(&route.settings.root)
+                || cache.static_dirs.len() < WORKER_CACHE_LIMIT
+            {
                 cache
                     .static_dirs
-                    .entry(route.settings.root.clone())
-                    .or_insert_with(|| dir.clone());
+                    .insert(route.settings.root.clone(), dir.clone());
             }
             let rel = path.trim_start_matches('/').to_owned();
             #[cfg(target_os = "linux")]

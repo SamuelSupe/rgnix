@@ -412,6 +412,24 @@ impl FastRequestPlan {
         })
     }
 
+    pub fn visit_proxy_targets<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+        fn walk<'a>(stmts: &'a [FastStmt], f: &mut impl FnMut(&'a str)) {
+            for stmt in stmts {
+                match stmt {
+                    FastStmt::If(branches, otherwise) => {
+                        for (_, branch) in branches {
+                            walk(branch, f);
+                        }
+                        walk(otherwise, f);
+                    }
+                    FastStmt::Return(Some(FastDecision::Proxy(name))) => f(name.as_ref()),
+                    _ => {}
+                }
+            }
+        }
+        walk(&self.body, f);
+    }
+
     pub fn compile(source: &str) -> Option<Arc<Self>> {
         let parsed = syntax::parse_located(source, "on_request").ok()?;
         if parsed.functions.len() != 1 {

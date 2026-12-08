@@ -96,6 +96,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 let mut finished = finished.clone();
                 let stopped = stopped.clone();
                 let rcu = shared.rcu.clone();
+                let worker_shared = Arc::downgrade(&shared);
                 let worker =
                     std::thread::Builder::new()
                         .name(name)
@@ -113,6 +114,12 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 builder.worker_threads(threads);
                                 builder
                             };
+                            let park_shared = worker_shared.clone();
+                            builder.on_thread_park(move || {
+                                if let Some(shared) = park_shared.upgrade() {
+                                    shared.evict_stale_worker_snapshot();
+                                }
+                            });
                             metric_thread_hooks(
                                 &mut builder,
                                 metric_slot + 1..metric_slot + 1 + runtime_slots,
@@ -125,11 +132,15 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 let heartbeat = tokio::spawn(heartbeat.run());
                                 let rcu_poll = rcu.clone();
                                 let rcu_reg = _rcu_worker;
+                                let tick_shared = worker_shared.clone();
                                 let rcu_ticker = tokio::spawn(async move {
                                     let mut interval =
                                         tokio::time::interval(Duration::from_millis(50));
                                     loop {
                                         interval.tick().await;
+                                        if let Some(shared) = tick_shared.upgrade() {
+                                            shared.evict_stale_worker_snapshot();
+                                        }
                                         rcu_reg.quiescent();
                                         let _ = &rcu_poll;
                                     }
@@ -137,6 +148,9 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 service.task.start(watch).await;
                                 rcu_ticker.abort();
                                 heartbeat.abort();
+                                if let Some(shared) = worker_shared.upgrade() {
+                                    shared.clear_worker_snapshot();
+                                }
                             });
                             stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
                             // A shared H2 client can be driven by a reactor whose

@@ -1418,9 +1418,15 @@ mod tests {
             allowed_backends: Default::default(),
         });
         assert!(
-            super::super::plain::Action::prepare(&r_plain, None, None, 1)
-                .unwrap()
-                .is_some(),
+            super::super::plain::Action::prepare(
+                &r_plain,
+                None,
+                &std::collections::HashMap::new(),
+                None,
+                1,
+            )
+            .unwrap()
+            .is_some(),
             "lightweight rgnix_v2 request-only route must enter plain fast path"
         );
         snapshot.hosts.push(crate::model::VirtualHost {
@@ -1519,5 +1525,759 @@ mod tests {
                 "{resp}"
             );
         }
+    }
+
+    async fn spawn_http_mock(
+        handler: impl Fn(usize, String) -> String + Send + Sync + 'static,
+    ) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let idx = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let resp = handler(idx, req);
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if resp.to_ascii_lowercase().contains("connection: close") {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn start_test_proxy(
+        shared: Arc<crate::runtime::Shared>,
+        listen_addr: SocketAddr,
+    ) -> (SocketAddr, Arc<Listener>) {
+        let server_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = server_sock.local_addr().unwrap();
+        let listener = Arc::new(crate::proxy::hyper::Listener {
+            worker: 0,
+            shared: shared.clone(),
+            worker_shared: Arc::new(crate::proxy::hyper::WorkerShared {
+                shared: shared.clone(),
+            }),
+            address: listen_addr,
+            socket: Arc::new(std::sync::Mutex::new(None)),
+            drain_timeout: Duration::from_secs(1),
+            config: crate::model::Listener {
+                address: listen_addr,
+                tls: false,
+                http2: false,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+        });
+        let accept_listener = listener.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = server_sock.accept().await else {
+                    break;
+                };
+                let l = accept_listener.clone();
+                tokio::spawn(async move {
+                    let state = Arc::new(super::super::io::Connection::default());
+                    let io = super::super::io::TrackedIo::new(
+                        super::super::tls::Stream::Plain(stream),
+                        state.clone(),
+                        Duration::from_secs(5),
+                        false,
+                    );
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            serve_h1(
+                                &l,
+                                req.map(super::super::body::Payload::Incoming),
+                                peer,
+                                &state,
+                            )
+                        },
+                    );
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection_with_upgrades(io, svc)
+                    .await;
+                });
+            }
+        });
+        (proxy_addr, listener)
+    }
+
+    async fn raw_http1_exchange(addr: SocketAddr, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        conn.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn script_upstream_override_preserves_retries_and_sticky_cookies_on_http1() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let single_addr = spawn_http_mock(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsingle".into()
+        })
+        .await;
+        let bad_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bad_hits_srv = bad_hits.clone();
+        let bad_addr = spawn_http_mock(move |_, _| {
+            bad_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
+                .into()
+        })
+        .await;
+        let good_addr = spawn_http_mock(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood".into()
+        })
+        .await;
+        let sticky_a = spawn_http_mock(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA".into()
+        })
+        .await;
+        let sticky_b = spawn_http_mock(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nB".into()
+        })
+        .await;
+
+        let listen_addr: SocketAddr = "127.0.0.1:18251".parse().unwrap();
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]);
+        let compiler = crate::script::Compiler::for_runtime(4).unwrap();
+        let retry_script = compiler
+            .from_bytes(
+                b"function on_request() return route.proxy(\"dual\") end",
+                false,
+            )
+            .unwrap();
+        let sticky_script = compiler
+            .from_bytes(
+                b"function on_request() return route.proxy(\"sticky\") end",
+                false,
+            )
+            .unwrap();
+        let pass_script = compiler
+            .from_bytes(
+                b"function on_request() req.set_header(\"x-tag\", \"1\") return route.pass() end",
+                false,
+            )
+            .unwrap();
+
+        let mk_backend = |addrs: &[SocketAddr], balance: crate::backend::Balance| {
+            let mut b = crate::backend::Backend::new(
+                addrs
+                    .iter()
+                    .map(|a| crate::model::Endpoint {
+                        address: *a,
+                        weight: 1,
+                    })
+                    .collect(),
+                false,
+                "127.0.0.1".into(),
+                "127.0.0.1".into(),
+            );
+            b.origins = addrs
+                .iter()
+                .map(|a| crate::backend::Origin {
+                    host: a.ip().to_string(),
+                    port: a.port(),
+                    weight: 1,
+                })
+                .collect();
+            b.options = crate::backend::Options {
+                balance,
+                ..Default::default()
+            };
+            Arc::new(b)
+        };
+        snapshot.backends.insert(
+            "single".into(),
+            mk_backend(&[single_addr], crate::backend::Balance::RoundRobin),
+        );
+        snapshot.backends.insert(
+            "dual".into(),
+            mk_backend(&[bad_addr, good_addr], crate::backend::Balance::RoundRobin),
+        );
+        snapshot.backends.insert(
+            "sticky".into(),
+            mk_backend(
+                &[sticky_a, sticky_b],
+                crate::backend::Balance::Sticky("srv".into()),
+            ),
+        );
+        let all_allowed = BTreeMap::from([
+            ("single".into(), "single".into()),
+            ("dual".into(), "dual".into()),
+            ("sticky".into(), "sticky".into()),
+        ]);
+
+        let mut retry_settings = crate::model::Settings {
+            access_log: None,
+            ..Default::default()
+        };
+        retry_settings.proxy_request.next = BTreeSet::from(["http_503".into(), "error".into()]);
+        retry_settings.proxy_request.tries = 2;
+
+        let plain_settings = crate::model::Settings {
+            access_log: None,
+            ..Default::default()
+        };
+
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec![String::new()],
+            default: true,
+            ingress: false,
+            routes: vec![
+                Arc::new(crate::model::Route {
+                    id: "retry-override".into(),
+                    metrics: Default::default(),
+                    tenant: None,
+                    rollout: None,
+                    matcher: PathMatch::NginxPrefix("/retry".into()),
+                    action: Action::Proxy {
+                        backend: "single".into(),
+                        uri: None,
+                    },
+                    settings: retry_settings,
+                    script: Some(retry_script),
+                    plugin_config: None,
+                    allowed_backends: all_allowed.clone(),
+                }),
+                Arc::new(crate::model::Route {
+                    id: "sticky-override".into(),
+                    metrics: Default::default(),
+                    tenant: None,
+                    rollout: None,
+                    matcher: PathMatch::NginxPrefix("/sticky".into()),
+                    action: Action::Proxy {
+                        backend: "single".into(),
+                        uri: None,
+                    },
+                    settings: plain_settings.clone(),
+                    script: Some(sticky_script),
+                    plugin_config: None,
+                    allowed_backends: all_allowed.clone(),
+                }),
+                Arc::new(crate::model::Route {
+                    id: "pass-only".into(),
+                    metrics: Default::default(),
+                    tenant: None,
+                    rollout: None,
+                    matcher: PathMatch::NginxPrefix("/pass".into()),
+                    action: Action::Proxy {
+                        backend: "single".into(),
+                        uri: None,
+                    },
+                    settings: plain_settings,
+                    script: Some(pass_script),
+                    plugin_config: None,
+                    allowed_backends: all_allowed,
+                }),
+            ],
+            rewrites: vec![],
+        });
+        snapshot.reindex();
+        let mut shared = (*crate::runtime::Shared::for_test(snapshot)).preview();
+        shared.upstream_max_fails = 100;
+        let shared = Arc::new(shared);
+        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
+
+        // Route whose script never calls route.proxy(...) stays on plain fast path.
+        let pass_req = Request::builder()
+            .uri("/pass")
+            .header(header::HOST, "localhost")
+            .body(Payload::Full(Full::new(Bytes::new())))
+            .unwrap();
+        assert!(super::super::plain::selected_for_test(
+            &listener, &pass_req, false
+        ));
+
+        // 6/6 requests to script-selected 2-node pool succeed via retry despite 1 node returning 503.
+        for i in 0..6 {
+            let resp = raw_http1_exchange(
+                proxy_addr,
+                "GET /retry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("good"),
+                "attempt {i} failed: {resp}"
+            );
+        }
+        assert!(
+            bad_hits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "expected round-robin to hit the 503 node and retry to the healthy peer"
+        );
+
+        // 6/6 requests to script-selected sticky pool issue the affinity Set-Cookie header.
+        for i in 0..6 {
+            let resp = raw_http1_exchange(
+                proxy_addr,
+                "GET /sticky HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK")
+                    && resp.to_ascii_lowercase().contains("set-cookie: srv="),
+                "sticky attempt {i} missing cookie: {resp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_symlink_release_switch_invalidates_static_fast_path_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("releases/v1");
+        let v2 = dir.path().join("releases/v2");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v1.join("index.txt"), "old").unwrap();
+        std::fs::write(v2.join("index.txt"), "new").unwrap();
+        std::fs::write(v1.join("other.txt"), "other-old").unwrap();
+        std::fs::write(v2.join("other.txt"), "other-new").unwrap();
+        let current = dir.path().join("current");
+        std::os::unix::fs::symlink(&v1, &current).unwrap();
+
+        let listen_addr: SocketAddr = "127.0.0.1:18252".parse().unwrap();
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]);
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec![String::new()],
+            default: true,
+            ingress: false,
+            routes: vec![Arc::new(crate::model::Route {
+                id: "static-release".into(),
+                metrics: Default::default(),
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::NginxPrefix("/".into()),
+                action: Action::Static,
+                settings: crate::model::Settings {
+                    root: current.clone(),
+                    access_log: None,
+                    ..Default::default()
+                },
+                script: None,
+                plugin_config: None,
+                allowed_backends: Default::default(),
+            })],
+            rewrites: vec![],
+        });
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
+
+        let req = Request::builder()
+            .uri("/index.txt")
+            .header(header::HOST, "localhost")
+            .body(Payload::Full(Full::new(Bytes::new())))
+            .unwrap();
+        assert!(super::super::plain::selected_for_test(
+            &listener, &req, false
+        ));
+
+        // Warm up cache on v1 via plain fast path.
+        let r1 = raw_http1_exchange(
+            proxy_addr,
+            "GET /index.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r1.starts_with("HTTP/1.1 200 OK") && r1.ends_with("old"),
+            "{r1}"
+        );
+
+        // Atomically switch `current` symlink to v2 while keeping v1 intact for rollback.
+        let next_link = dir.path().join("current.next");
+        std::os::unix::fs::symlink(&v2, &next_link).unwrap();
+        std::fs::rename(&next_link, &current).unwrap();
+
+        // Subsequent plain fast-path request must immediately serve "new", not stale "old".
+        let r2 = raw_http1_exchange(
+            proxy_addr,
+            "GET /index.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r2.starts_with("HTTP/1.1 200 OK") && r2.ends_with("new"),
+            "{r2}"
+        );
+
+        // A file not previously cached in static_files must also resolve against v2, not stale static_dirs.
+        let r3 = raw_http1_exchange(
+            proxy_addr,
+            "GET /other.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r3.starts_with("HTTP/1.1 200 OK") && r3.ends_with("other-new"),
+            "{r3}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_fast_path_preserves_origin_initial_age_on_hits() {
+        let origin = spawn_http_mock(|_, _| {
+            "HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\nAge: 3590\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                .into()
+        })
+        .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let zone_cfg = crate::cache::ZoneConfig {
+            name: "testzone".into(),
+            path: cache_dir.path().to_path_buf(),
+            keys_size: 1024 * 1024,
+            max_size: 4 * 1024 * 1024,
+            inactive: Duration::from_secs(60),
+            levels: vec![1, 2],
+        };
+        let listen_addr: SocketAddr = "127.0.0.1:18253".parse().unwrap();
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]);
+        let mut origin_backend = crate::backend::Backend::new(
+            vec![crate::model::Endpoint {
+                address: origin,
+                weight: 1,
+            }],
+            false,
+            "127.0.0.1".into(),
+            "127.0.0.1".into(),
+        );
+        origin_backend.origins = vec![crate::backend::Origin {
+            host: origin.ip().to_string(),
+            port: origin.port(),
+            weight: 1,
+        }];
+        snapshot
+            .backends
+            .insert("origin".into(), Arc::new(origin_backend));
+        let mut settings = crate::model::Settings {
+            access_log: None,
+            ..Default::default()
+        };
+        settings.proxy.cache = Some("testzone".into());
+        settings.proxy.zone = Some(zone_cfg);
+        settings.response_headers.push(crate::model::AddedHeader {
+            name: "X-Cache".into(),
+            value: "$upstream_cache_status".into(),
+            always: true,
+        });
+
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec![String::new()],
+            default: true,
+            ingress: false,
+            routes: vec![Arc::new(crate::model::Route {
+                id: "cached".into(),
+                metrics: Default::default(),
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::NginxPrefix("/".into()),
+                action: Action::Proxy {
+                    backend: "origin".into(),
+                    uri: None,
+                },
+                settings,
+                script: None,
+                plugin_config: None,
+                allowed_backends: Default::default(),
+            })],
+            rewrites: vec![],
+        });
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
+
+        // First request populates cache (MISS).
+        let miss = raw_http1_exchange(
+            proxy_addr,
+            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(miss.starts_with("HTTP/1.1 200 OK"), "{miss}");
+        assert!(
+            miss.to_ascii_lowercase().contains("x-cache: miss"),
+            "{miss}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+
+        let probe = Request::builder()
+            .uri("/item")
+            .header(header::HOST, "localhost")
+            .body(Payload::Full(Full::new(Bytes::new())))
+            .unwrap();
+        assert!(
+            super::super::plain::selected_for_test(&listener, &probe, false),
+            "cached GET should hit HTTP/1.1 fast path"
+        );
+
+        let parse_age = |resp: &str| -> u64 {
+            resp.lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("age")
+                        .then(|| v.trim().parse::<u64>().ok())?
+                })
+                .unwrap_or_else(|| panic!("missing Age header in: {resp}"))
+        };
+
+        // First fast-path hit (populates HotCacheHit) and second fast-path hit (reads HotCacheHit).
+        let hit1 = raw_http1_exchange(
+            proxy_addr,
+            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(hit1.to_ascii_lowercase().contains("x-cache: hit"), "{hit1}");
+        let age1 = parse_age(&hit1);
+        assert!(
+            (3592..=3595).contains(&age1),
+            "fast path hit1 must preserve initial_age + elapsed, got Age: {age1}"
+        );
+
+        let hit2 = raw_http1_exchange(
+            proxy_addr,
+            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(hit2.to_ascii_lowercase().contains("x-cache: hit"), "{hit2}");
+        let age2 = parse_age(&hit2);
+        assert!(
+            (3592..=3596).contains(&age2),
+            "fast path hit2 must not reset or double-count Age, got Age: {age2}"
+        );
+
+        // Full-path request (bypassing plain via traceparent) agrees with fast path.
+        let full = raw_http1_exchange(
+            proxy_addr,
+            "GET /item HTTP/1.1\r\nHost: localhost\r\nTraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(full.to_ascii_lowercase().contains("x-cache: hit"), "{full}");
+        let age_full = parse_age(&full);
+        assert!(
+            (3592..=3596).contains(&age_full) && age_full.abs_diff(age2) <= 1,
+            "fast path ({age2}) and full path ({age_full}) must agree on Age"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_skips_second_upstream_when_backoff_exceeds_retry_window() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::AtomicUsize;
+
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let h1 = first_hits.clone();
+        let h2 = second_hits.clone();
+        let ep1 = spawn_http_mock(move |_, _| {
+            h1.fetch_add(1, Ordering::SeqCst);
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfirst-503"
+                .into()
+        })
+        .await;
+        let ep2 = spawn_http_mock(move |_, _| {
+            h2.fetch_add(1, Ordering::SeqCst);
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsecond-ok".into()
+        })
+        .await;
+
+        let listen_addr: SocketAddr = "127.0.0.1:18254".parse().unwrap();
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]);
+        let mk_pair = || {
+            let mut b = crate::backend::Backend::new(
+                vec![
+                    crate::model::Endpoint {
+                        address: ep1,
+                        weight: 1,
+                    },
+                    crate::model::Endpoint {
+                        address: ep2,
+                        weight: 1,
+                    },
+                ],
+                false,
+                "127.0.0.1".into(),
+                "127.0.0.1".into(),
+            );
+            b.origins = vec![
+                crate::backend::Origin {
+                    host: ep1.ip().to_string(),
+                    port: ep1.port(),
+                    weight: 1,
+                },
+                crate::backend::Origin {
+                    host: ep2.ip().to_string(),
+                    port: ep2.port(),
+                    weight: 1,
+                },
+            ];
+            Arc::new(b)
+        };
+        snapshot.backends.insert("pair_blocked".into(), mk_pair());
+        snapshot.backends.insert("pair_allowed".into(), mk_pair());
+
+        let mut blocked_settings = crate::model::Settings::default();
+        blocked_settings.proxy_request.next = BTreeSet::from(["http_503".into()]);
+        blocked_settings.proxy_request.tries = 2;
+        blocked_settings.proxy_request.timeout = Duration::from_millis(100);
+        blocked_settings.proxy_request.backoff = Duration::from_secs(2);
+
+        let mut allowed_settings = crate::model::Settings::default();
+        allowed_settings.proxy_request.next = BTreeSet::from(["http_503".into()]);
+        allowed_settings.proxy_request.tries = 2;
+        allowed_settings.proxy_request.timeout = Duration::from_millis(500);
+        allowed_settings.proxy_request.backoff = Duration::from_millis(40);
+
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec![String::new()],
+            default: true,
+            ingress: false,
+            routes: vec![
+                Arc::new(crate::model::Route {
+                    id: "retry-blocked".into(),
+                    metrics: Default::default(),
+                    tenant: None,
+                    rollout: None,
+                    matcher: PathMatch::NginxPrefix("/blocked".into()),
+                    action: Action::Proxy {
+                        backend: "pair_blocked".into(),
+                        uri: None,
+                    },
+                    settings: blocked_settings,
+                    script: None,
+                    plugin_config: None,
+                    allowed_backends: Default::default(),
+                }),
+                Arc::new(crate::model::Route {
+                    id: "retry-allowed".into(),
+                    metrics: Default::default(),
+                    tenant: None,
+                    rollout: None,
+                    matcher: PathMatch::NginxPrefix("/allowed".into()),
+                    action: Action::Proxy {
+                        backend: "pair_allowed".into(),
+                        uri: None,
+                    },
+                    settings: allowed_settings,
+                    script: None,
+                    plugin_config: None,
+                    allowed_backends: Default::default(),
+                }),
+            ],
+            rewrites: vec![],
+        });
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+
+        // 1. Backoff (2s) exceeds retry window (100ms): must return ep1's 503 without calling ep2.
+        let started = Instant::now();
+        let resp = raw_http1_exchange(
+            proxy_addr,
+            "GET /blocked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{resp}"
+        );
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            second_hits.load(Ordering::SeqCst),
+            0,
+            "second endpoint must never be contacted when backoff exceeds retry window"
+        );
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "abandoned retry should not sleep past retry window (took {elapsed:?})"
+        );
+
+        // 2. Backoff (40ms) fits within retry window (500ms): full backoff runs and ep2 succeeds.
+        // Round-robin advances to ep2 on the next call, so hit once to reset RR back to ep1 if needed.
+        // Even better: send two requests and verify at least one retries from ep1 -> ep2 after >=35ms.
+        let mut retried_ok = false;
+        for _ in 0..2 {
+            let before_ep1 = first_hits.load(Ordering::SeqCst);
+            let before_ep2 = second_hits.load(Ordering::SeqCst);
+            let t0 = Instant::now();
+            let resp = raw_http1_exchange(
+                proxy_addr,
+                "GET /allowed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            let dt = t0.elapsed();
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("second-ok"),
+                "{resp}"
+            );
+            if first_hits.load(Ordering::SeqCst) > before_ep1
+                && second_hits.load(Ordering::SeqCst) > before_ep2
+            {
+                assert!(
+                    dt >= Duration::from_millis(35),
+                    "configured 40ms backoff must execute before retrying (took {dt:?})"
+                );
+                retried_ok = true;
+            }
+        }
+        assert!(
+            retried_ok,
+            "expected an attempt starting on ep1 to retry to ep2"
+        );
     }
 }

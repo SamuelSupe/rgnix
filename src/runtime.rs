@@ -34,7 +34,21 @@ impl std::ops::Deref for WorkerSnapshot {
     }
 }
 
+static NEXT_SHARED_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct WorkerSnapshotCache {
+    shared_id: u64,
+    seq: u64,
+    snap: Arc<WorkerSnapshot>,
+}
+
+thread_local! {
+    static WORKER_SNAPSHOT_CACHE: std::cell::RefCell<Option<WorkerSnapshotCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub struct Shared {
+    shared_id: u64,
     pub(crate) hyper_admission: Arc<crate::proxy::hyper::admission::Admission>,
     pub(crate) fleet: crate::fleet::State,
     pub audit: Arc<crate::audit::Audit>,
@@ -144,42 +158,56 @@ struct Publication {
 impl Shared {
     #[inline]
     pub(crate) fn worker_snapshot(&self) -> Arc<WorkerSnapshot> {
-        use std::cell::RefCell;
-        struct LocalCache {
-            key: usize,
-            seq: u64,
-            snap: Arc<WorkerSnapshot>,
-            rcu: crate::script::rcu::RcuRegistration,
-        }
-        thread_local! {
-            static CACHE: RefCell<Option<LocalCache>> = const { RefCell::new(None) };
-        }
-        let key = std::ptr::from_ref(self) as usize;
+        let shared_id = self.shared_id;
         let seq = self.snapshot_seq.load(Ordering::Acquire);
-        CACHE.with(|cell| {
+        WORKER_SNAPSHOT_CACHE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if let Some(entry) = slot.as_mut()
-                && entry.key == key
+                && entry.shared_id == shared_id
             {
                 if entry.seq == seq {
                     return entry.snap.clone();
                 }
                 entry.seq = seq;
                 entry.snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
-                entry.rcu.quiescent();
                 return entry.snap.clone();
             }
             let snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
-            let rcu = self.rcu.register_worker();
-            rcu.quiescent();
-            *slot = Some(LocalCache {
-                key,
+            *slot = Some(WorkerSnapshotCache {
+                shared_id,
                 seq,
                 snap: snap.clone(),
-                rcu,
             });
             snap
         })
+    }
+
+    #[inline]
+    pub(crate) fn evict_stale_worker_snapshot(&self) {
+        let shared_id = self.shared_id;
+        let seq = self.snapshot_seq.load(Ordering::Acquire);
+        WORKER_SNAPSHOT_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.shared_id == shared_id && entry.seq != seq)
+            {
+                *slot = None;
+            }
+        });
+    }
+
+    pub(crate) fn clear_worker_snapshot(&self) {
+        let shared_id = self.shared_id;
+        WORKER_SNAPSHOT_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.shared_id == shared_id)
+            {
+                *slot = None;
+            }
+        });
     }
 
     #[cfg(test)]
@@ -257,6 +285,7 @@ impl Shared {
         let controls =
             Arc::new(crate::controls::Controls::new(diagnostics, limits.clone()).unwrap());
         Arc::new(Self {
+            shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
             hyper_admission: crate::proxy::hyper::admission::Admission::new(
                 &limits,
                 snapshot.listeners.len().max(1),
@@ -301,6 +330,7 @@ impl Shared {
 
     pub(crate) fn preview(&self) -> Self {
         Self {
+            shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
             hyper_admission: self.hyper_admission.clone(),
             fleet: Default::default(),
             audit: self.audit.clone(),
@@ -471,9 +501,9 @@ impl Shared {
                 }
             }
         }
-        self.rcu.advance_and_retire(current);
         self.snapshot.store(Arc::new(snapshot));
         self.snapshot_seq.fetch_add(1, Ordering::Release);
+        self.rcu.advance_and_retire(current);
         self.telemetry.reloads.inc();
         self.telemetry
             .config_updated
@@ -727,6 +757,7 @@ pub fn serve(
     let (ban_client, ban_rx, ban_sock_path) =
         crate::xdp::handoff::BanClient::spawn(limits.ebpf.ebpf_ban_socket.clone());
     let shared = Arc::new(Shared {
+        shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
         hyper_admission: crate::proxy::hyper::admission::Admission::new(
             &limits,
             listeners.len(),
@@ -1026,5 +1057,120 @@ mod rcu_hot_reload_tests {
             "evicted retired PluginConfigs must reclaim after RCU grace period"
         );
         assert!(retained_scripts <= 8 && retained_configs <= 8);
+    }
+
+    #[test]
+    fn idle_listener_worker_does_not_pin_superseded_snapshots_across_reloads() {
+        let listener_a: SocketAddr = "127.0.0.1:18091".parse().unwrap();
+        let listener_b: SocketAddr = "127.0.0.1:18092".parse().unwrap();
+        let listeners = vec![
+            Listener {
+                address: listener_a,
+                tls: false,
+                http2: false,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+            Listener {
+                address: listener_b,
+                tls: false,
+                http2: false,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+        ];
+        let mut initial = RuntimeSnapshot::empty(listeners.clone());
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+
+        // Simulate an idle listener worker thread that served one initial request, then stays idle
+        // while its periodic RCU/eviction ticker runs (mirroring runtime::host::run).
+        let (warmed_tx, warmed_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let idle_shared = shared.clone();
+        let idle_thread = std::thread::spawn(move || {
+            let rcu_reg = idle_shared.rcu.register_worker();
+            // Handle one request on the idle listener, populating its thread-local snapshot cache.
+            let snap = idle_shared.worker_snapshot();
+            assert_eq!(snap.version, 0);
+            drop(snap);
+            warmed_tx.send(()).unwrap();
+            while stop_rx.try_recv().is_err() {
+                idle_shared.evict_stale_worker_snapshot();
+                rcu_reg.quiescent();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            idle_shared.clear_worker_snapshot();
+        });
+        warmed_rx.recv().unwrap();
+
+        let active_rcu = shared.rcu.register_worker();
+        let mut old_prepared: Vec<Weak<crate::proxy::hyper::Prepared>> = Vec::new();
+        old_prepared.push(Arc::downgrade(
+            shared.worker_snapshot().hyper.as_ref().unwrap(),
+        ));
+
+        // Perform 16 reloads while only the active worker calls worker_snapshot().
+        for ver in 1..=16u64 {
+            let mut snap = RuntimeSnapshot::empty(listeners.clone());
+            snap.hosts.push(VirtualHost {
+                listener: listener_a,
+                names: vec![String::new()],
+                default: true,
+                ingress: false,
+                routes: vec![Arc::new(Route {
+                    metrics: Default::default(),
+                    id: format!("reload-{ver}"),
+                    tenant: None,
+                    rollout: None,
+                    matcher: PathMatch::NginxPrefix("/".into()),
+                    action: Action::Return {
+                        status: 200,
+                        text: format!("v{ver}"),
+                    },
+                    settings: Default::default(),
+                    script: None,
+                    plugin_config: None,
+                    allowed_backends: Default::default(),
+                })],
+                rewrites: vec![],
+            });
+            snap.reindex();
+            shared.publish(snap).unwrap();
+            let current = shared.worker_snapshot();
+            if ver < 16 {
+                old_prepared.push(Arc::downgrade(current.hyper.as_ref().unwrap()));
+            }
+            drop(current);
+            active_rcu.quiescent();
+        }
+
+        // Wait for the idle thread's periodic tick (without ever sending it another request).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            active_rcu.quiescent();
+            shared.rcu.try_reclaim();
+            if shared.rcu.retired_len() == 0 && old_prepared.iter().all(|w| w.strong_count() == 0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let leaked = old_prepared.iter().filter(|w| w.strong_count() > 0).count();
+        assert_eq!(
+            shared.rcu.retired_len(),
+            0,
+            "idle listener must not block RCU epoch reclamation"
+        );
+        assert_eq!(
+            leaked, 0,
+            "all 16 superseded Prepared snapshots (and their WorkerCache fds) must be reclaimed while the other listener is idle"
+        );
+
+        let _ = stop_tx.send(());
+        idle_thread.join().unwrap();
+        shared.clear_worker_snapshot();
     }
 }

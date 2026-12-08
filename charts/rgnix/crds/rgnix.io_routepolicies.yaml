@@ -99,7 +99,7 @@ spec:
                       properties:
                         fallback: { type: string }
                         minRequests: { type: integer, minimum: 1 }
-                        errorPercent: { type: number, minimum: 0, maximum: 100 }
+                        errorPercent: { type: integer, minimum: 1, maximum: 100 }
                         windowSeconds: { type: integer, minimum: 1 }
                         maxP95Ms: { type: integer, minimum: 1 }
                     steps:
@@ -372,7 +372,7 @@ spec:
                       properties:
                         fallback: { type: string }
                         minRequests: { type: integer, minimum: 1 }
-                        errorPercent: { type: number, minimum: 0, maximum: 100 }
+                        errorPercent: { type: integer, minimum: 1, maximum: 100 }
                         windowSeconds: { type: integer, minimum: 1 }
                         maxP95Ms: { type: integer, minimum: 1 }
                     steps:

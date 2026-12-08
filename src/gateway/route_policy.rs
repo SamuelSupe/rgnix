@@ -121,7 +121,7 @@ fn default_mirror_timeout() -> u64 {
 pub struct TrafficRollback {
     pub fallback: String,
     pub min_requests: usize,
-    pub error_percent: f64,
+    pub error_percent: u32,
     pub window_seconds: u64,
     #[serde(default)]
     pub max_p95_ms: Option<u64>,
@@ -1217,5 +1217,134 @@ mod tests {
             settings.upstream.tls_policy.groups,
             Some(vec![crate::tls_policy::KxGroup::X25519MLKEM768])
         );
+    }
+
+    #[test]
+    fn route_policy_traffic_rollback_accepts_integer_error_percent_and_rejects_invalid() {
+        let mut resources = Resources::new();
+        resources.insert(
+            "HTTPRoute".into(),
+            vec![
+                dyn_obj("HTTPRoute", "app", "canary-ok", json!({})),
+                dyn_obj("HTTPRoute", "app", "canary-float", json!({})),
+                dyn_obj("HTTPRoute", "app", "canary-zero", json!({})),
+            ],
+        );
+        resources.insert(
+            POLICY_KIND.into(),
+            vec![
+                dyn_obj(
+                    POLICY_KIND,
+                    "app",
+                    "p-ok",
+                    json!({
+                        "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "canary-ok"}],
+                        "traffic": {
+                            "revision": "rev-1",
+                            "backends": [
+                                {"service": "stable:80", "weight": 80},
+                                {"service": "canary:80", "weight": 20}
+                            ],
+                            "rollback": {
+                                "fallback": "stable:80",
+                                "minRequests": 10,
+                                "errorPercent": 50,
+                                "windowSeconds": 60
+                            }
+                        }
+                    }),
+                ),
+                dyn_obj(
+                    POLICY_KIND,
+                    "app",
+                    "p-float",
+                    json!({
+                        "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "canary-float"}],
+                        "traffic": {
+                            "revision": "rev-2",
+                            "backends": [{"service": "stable:80", "weight": 100}],
+                            "rollback": {
+                                "fallback": "stable:80",
+                                "minRequests": 10,
+                                "errorPercent": 50.5,
+                                "windowSeconds": 60
+                            }
+                        }
+                    }),
+                ),
+                dyn_obj(
+                    POLICY_KIND,
+                    "app",
+                    "p-zero",
+                    json!({
+                        "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "canary-zero"}],
+                        "traffic": {
+                            "revision": "rev-3",
+                            "backends": [{"service": "stable:80", "weight": 100}],
+                            "rollback": {
+                                "fallback": "stable:80",
+                                "minRequests": 10,
+                                "errorPercent": 0,
+                                "windowSeconds": 60
+                            }
+                        }
+                    }),
+                ),
+            ],
+        );
+        let options = Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec!["app".into()],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "test".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        };
+        let mut updates = vec![];
+        let policies = Policies::build(&resources, &options, &mut updates);
+        let reason_of = |name: &str| {
+            updates
+                .iter()
+                .find(|u| u.object.name_any() == name)
+                .unwrap()
+                .status["ancestors"][0]["conditions"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(reason_of("p-ok"), "Accepted");
+        assert_eq!(reason_of("p-float"), "Invalid");
+        assert_eq!(reason_of("p-zero"), "Invalid");
+
+        let mut settings = Settings::default();
+        let mut upstream = backend::Options::default();
+        let mut rollout = None;
+        let deps = crate::ingress::Resources {
+            ingresses: vec![],
+            classes: vec![],
+            services: vec![],
+            slices: vec![],
+            secrets: vec![],
+            maps: vec![],
+        };
+        policies
+            .apply(
+                ("app", "HTTPRoute", "canary-ok"),
+                &mut settings,
+                &mut upstream,
+                &mut rollout,
+                (&deps, &crate::ingress::BackendResources::new(&[], &[])),
+                &options,
+            )
+            .unwrap();
+        let rollback = rollout.unwrap().rollback.unwrap();
+        assert_eq!(rollback.fallback, "stable:80");
+        assert_eq!(rollback.error_percent, 50);
     }
 }

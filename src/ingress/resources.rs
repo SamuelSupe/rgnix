@@ -211,7 +211,7 @@ impl Resources {
             "services": self.services.iter().map(|s| json!([s.namespace(), s.name_any(), s.uid(), s.spec])).collect::<Vec<_>>(),
             "slices": self.slices.iter().map(|s| json!([s.namespace(), s.name_any(), s.address_type, s.endpoints, s.ports, s.labels().get("kubernetes.io/service-name"), s.owner_references()])).collect::<Vec<_>>(),
             "secrets": self.secrets.iter().map(|s| json!([s.namespace(), s.name_any(), s.data])).collect::<Vec<_>>(),
-            "maps": self.maps.iter().map(|m| json!([m.namespace(), m.name_any(), m.uid(), m.data])).collect::<Vec<_>>(),
+            "maps": self.maps.iter().map(|m| json!([m.namespace(), m.name_any(), m.uid(), m.data, m.binary_data])).collect::<Vec<_>>(),
         });
         Sha256::digest(value.to_string().as_bytes()).into()
     }
@@ -282,5 +282,86 @@ mod tests {
             assert_eq!(backend.endpoints[0].address.to_string(), expected);
         }
         assert!(index.resolve("missing", &named).1.is_some());
+    }
+
+    #[test]
+    fn prepare_digest_detects_in_place_configmap_binary_data_updates() {
+        let options = Options {
+            class: "rgnix".into(),
+            namespaces: vec![],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "test".into(),
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+        };
+        let make_resources = |wasm_bytes: &[u8], rv: &str| {
+            let class = Arc::new(
+                serde_json::from_value(json!({
+                    "metadata": {"name": "rgnix", "uid": "cls-1"},
+                    "spec": {"controller": CONTROLLER}
+                }))
+                .unwrap(),
+            );
+            let ingress = Arc::new(
+                serde_json::from_value(json!({
+                    "metadata": {
+                        "name": "app",
+                        "namespace": "default",
+                        "uid": "ing-1",
+                        "annotations": {"rgnix.io/script": "plugin-cm/main.wasm"}
+                    },
+                    "spec": {
+                        "ingressClassName": "rgnix",
+                        "rules": [{
+                            "host": "example.com",
+                            "http": {
+                                "paths": [{
+                                    "path": "/",
+                                    "pathType": "Prefix",
+                                    "backend": {"service": {"name": "web", "port": {"number": 80}}}
+                                }]
+                            }
+                        }]
+                    }
+                }))
+                .unwrap(),
+            );
+            let cm = Arc::new(
+                serde_json::from_value(json!({
+                    "metadata": {
+                        "name": "plugin-cm",
+                        "namespace": "default",
+                        "uid": "cm-1",
+                        "resourceVersion": rv
+                    },
+                    "binaryData": {
+                        "main.wasm": crate::script::encode_base64(wasm_bytes)
+                    }
+                }))
+                .unwrap(),
+            );
+            Resources {
+                ingresses: vec![ingress],
+                classes: vec![class],
+                services: vec![],
+                slices: vec![],
+                secrets: vec![],
+                maps: vec![cm],
+            }
+        };
+        let history = History::default();
+        let d_old = make_resources(b"\0asm\x01\0\0\0old", "3").prepare(&options, &history);
+        let d_same = make_resources(b"\0asm\x01\0\0\0old", "4").prepare(&options, &history);
+        let d_new = make_resources(b"\0asm\x01\0\0\0new", "5").prepare(&options, &history);
+        assert_eq!(
+            d_old, d_same,
+            "resourceVersion-only changes must not change digest"
+        );
+        assert_ne!(
+            d_old, d_new,
+            "in-place ConfigMap binaryData updates must change input digest"
+        );
     }
 }

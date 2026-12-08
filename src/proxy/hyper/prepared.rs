@@ -413,6 +413,7 @@ impl Prepared {
                         Action::Proxy { backend, .. } => targets.get(backend),
                         _ => None,
                     },
+                    &targets,
                     cache.as_ref(),
                     workers,
                 )?;
