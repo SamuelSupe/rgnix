@@ -15,7 +15,7 @@ RUN --mount=type=secret,id=build_ca \
     && cp /src/target/release/rgnix /rgnix
 
 FROM debian:trixie-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10101 --no-create-home rgnix
 COPY --from=build /rgnix /usr/local/bin/rgnix

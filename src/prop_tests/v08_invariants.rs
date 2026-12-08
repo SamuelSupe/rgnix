@@ -79,7 +79,7 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -649,21 +649,21 @@ async fn ce22_h3_rejects_conflicting_content_length_and_ext_auth_preserves_split
     #[cfg(feature = "http3")]
     {
         let mut conflicting = HeaderMap::new();
-        conflicting.append(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
-        conflicting.append(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        conflicting.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        conflicting.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
         assert!(
             crate::proxy::hyper::h3::parse_h3_content_length(&conflicting).is_err(),
             "CE-22a violated: conflicting duplicate HTTP/3 Content-Length accepted"
         );
         let mut identical = HeaderMap::new();
-        identical.append(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
-        identical.append(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        identical.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        identical.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
         assert_eq!(
             crate::proxy::hyper::h3::parse_h3_content_length(&identical).unwrap(),
             Some(5)
         );
         let mut signed = HeaderMap::new();
-        signed.append(header::CONTENT_LENGTH, HeaderValue::from_static("+5"));
+        signed.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("+5"));
         assert!(crate::proxy::hyper::h3::parse_h3_content_length(&signed).is_err());
     }
 
