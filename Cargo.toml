@@ -1,6 +1,6 @@
 [package]
 name = "rgnix"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy"
@@ -10,7 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
-http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn"]
+http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:quinn-proto"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
@@ -33,13 +33,14 @@ hyper = { path = "vendor/hyper", version = "1.11.1", features = ["server", "clie
 hyper-util = { path = "vendor/hyper-util", version = "0.1.20", features = ["client-legacy", "server-auto", "http1", "http2", "tokio", "rgnix-sendfile"] }
 h3 = { version = "0.0.8", path = "vendor/h3", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "__rustls-post-quantum-test"], optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "prefer-post-quantum", "tls12"] }
 rustls-native-certs = "0.8"
 tokio-openssl = { version = "0.6" }
 tower-service = { version = "0.3" }
 ipnet = { version = "2", features = ["serde"] }
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 jsonwebtoken = "9.3"
 k8s-openapi = { version = "0.26", features = ["v1_34"] }
 kube = { version = "2", default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
@@ -65,7 +66,7 @@ tokio = { version = "1", features = ["full"] }
 url = "2"
 wasm-encoder = "0.239"
 wasmparser = { version = "0.239", default-features = false, features = ["std"] }
-wasmtime = { version = "38", default-features = false, features = ["cranelift", "runtime", "std", "pooling-allocator"] }
+wasmtime = { version = "36.0.24", default-features = false, features = ["cranelift", "runtime", "std", "pooling-allocator"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.14.0"

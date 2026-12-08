@@ -1,6 +1,6 @@
 use super::{CONTROLLER, History, Options, Resources};
 use k8s_openapi::api::{
-    core::v1::Service,
+    core::v1::{Secret, Service},
     discovery::v1::EndpointSlice,
     networking::v1::{IngressServiceBackend, IngressSpec},
 };
@@ -15,13 +15,15 @@ use std::{
 pub(crate) struct BackendResources<'a> {
     services: HashMap<(&'a str, &'a str), &'a Service>,
     slices: HashMap<(&'a str, &'a str), Vec<&'a EndpointSlice>>,
+    secrets: HashMap<(&'a str, &'a str), &'a Secret>,
 }
 
 impl<'a> BackendResources<'a> {
     pub(crate) fn new(services: &'a [Arc<Service>], slices: &'a [Arc<EndpointSlice>]) -> Self {
         let mut index = Self {
-            services: HashMap::new(),
-            slices: HashMap::new(),
+            services: HashMap::with_capacity(services.len()),
+            slices: HashMap::with_capacity(slices.len()),
+            secrets: HashMap::new(),
         };
         for service in services {
             if let Some(namespace) = service.metadata.namespace.as_deref() {
@@ -46,6 +48,26 @@ impl<'a> BackendResources<'a> {
             }
         }
         index
+    }
+
+    pub(crate) fn with_secrets(mut self, secrets: &'a [Arc<Secret>]) -> Self {
+        self.secrets.reserve(secrets.len());
+        for secret in secrets {
+            if let Some(namespace) = secret.metadata.namespace.as_deref() {
+                let name = secret
+                    .metadata
+                    .name
+                    .as_deref()
+                    .or(secret.metadata.generate_name.as_deref())
+                    .unwrap_or_default();
+                self.secrets.entry((namespace, name)).or_insert(secret);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn secret(&self, namespace: &str, name: &str) -> Option<&'a Secret> {
+        self.secrets.get(&(namespace, name)).copied()
     }
 
     pub(crate) fn service(&self, namespace: &str, name: &str) -> Option<&'a Service> {
@@ -91,8 +113,15 @@ impl Resources {
                         .map_or(default, |c| c == &options.class)
                 })
         });
-        self.ingresses
-            .sort_by_key(|i| (i.creation_timestamp(), i.namespace(), i.name_any()));
+        // Timestamped cluster Ingresses strictly sort ahead of untimestamped drafts (CE-20).
+        self.ingresses.sort_by_key(|i| {
+            (
+                i.creation_timestamp().is_none(),
+                i.creation_timestamp(),
+                i.namespace(),
+                i.name_any(),
+            )
+        });
         let mut services = BTreeSet::new();
         let mut secrets = BTreeSet::new();
         let mut maps = BTreeSet::new();

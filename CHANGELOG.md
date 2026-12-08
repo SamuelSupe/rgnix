@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.0 — 2026-12-08 · GA
+
+First General Availability release. See the [v1.0.0 release notes](docs/releases/v1.0.0.md) and [Upgrade to 1.0 Guide](docs/upgrade-1.0.md) for breaking changes, CRD migration steps, and verification instructions.
+
+- Graduate `RoutePolicy` CRD to `rgnix.io/v1beta1` (storage version with API-server CEL validation) while keeping `rgnix.io/v1alpha1` dual-served with deprecation warnings, automatic controller version fallback, and `/admission/gateway` validation for both versions.
+- Add Admin API native TLS (`--admin-tls-cert`/`--admin-tls-key`, Helm `admin.tlsSecret`) with atomic certificate hot-reload and independent expiry metrics; harden multi-SNI TLS 1.2/1.3 session resumption isolation (`client_hello_callback` + `SSL_set_session_id_context`) and mTLS ticket suppression.
+- Replace unstable `quinn/__rustls-post-quantum-test` with a stable `quinn-proto`/rustls HTTP/3 PQC wrapper (`h3_tls.rs`); add per-route upstream `sslPqc`/`sslGroups` support to `BackendTLSPolicy` and `RoutePolicy`.
+- Upgrade Envoy RateLimitService (gRPC v3) with HTTPS/TLS (`ALPN h2`, PQC, custom CA), multi-endpoint & headless-Service DNS round-robin dispatch, and bounded response collection (`Limited`).
+- Harden Wasm OCI artifact delivery with 3-hop HTTPS blob redirect support, cross-origin `Authorization` stripping, private/CGNAT/NAT64/DNS SSRF blocking, `.dockerconfigjson` pull Secrets, custom CA bundles, and memory-first + disk LRU caching with Ed25519 signature memoization.
+- Upgrade Rust build/CI/Docker baseline to `1.100.1` (`rust:1.100-trixie`) while keeping MSRV `1.90.0` verified; patch all Cargo.lock security advisories (`wasmtime` 36 LTS `36.0.24`, `hickory-resolver` `0.26.4`, `rustls` `0.23.48`, `rustls-webpki` `0.103.17`, `serde_json` `1.0.157`, `tokio` `1.54.1`, `url` `2.5.9`), add `cargo-deny` (`deny.toml`) and Trivy filesystem/chart/image CI & release gates, and publish GA [SECURITY.md](SECURITY.md).
+- Integrate the pinned upstream Gateway API `v1.6.1` Conformance Suite harness (`tests/gateway-conformance/`, `scripts/gateway_conformance.py`).
+- Fix severe edge-case bugs (`CE-16`–`CE-22`: fast-path script `route.proxy` override panic & accounting, `FastRequestPlan` lexical shadowing & URI double-encoding, cache `inactive` resurrection & `proxy_set_header` `Vary` bypass, Gateway namespace selector fail-open bypass, untimestamped draft preemption, HTTP/3 conflicting `Content-Length`, and split HTTP/2 `Cookie` external auth truncation), add shrinking property tests & formal inductive invariants (`INV-1`–`INV-6`), and deliver `12.8×`–`2,685×` optimizations (`P19`–`P21`).
+- Remove the inert `ebpf_sockmap` configuration directive and upgrade Helm chart production defaults (`podSecurityContext`, `topologySpreadConstraints`, `ServiceMonitor` TLS, `artifacts.*`, `admin.tlsSecret`).
+
 ## 0.7.0 — 2026-12-08 · Preview
 
 See the [v0.7.0 release notes](docs/releases/v0.7.0.md) for compatibility and upgrade instructions.

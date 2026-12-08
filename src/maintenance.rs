@@ -9,7 +9,7 @@ pub struct Maintenance(pub Arc<Shared>);
 impl BackgroundService for Maintenance {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let resolver = hickory_resolver::Resolver::builder_tokio()
-            .map(|builder| builder.build())
+            .and_then(|builder| builder.build())
             .map_err(|e| log::error!("DNS resolver initialization: {e}"))
             .ok();
         let mut tick = tokio::time::interval(Duration::from_secs(1));

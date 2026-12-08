@@ -2,7 +2,7 @@
 
 Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。支持一组 [NGINX 风格指令](compatibility.md)，可独立运行，也可在 Kubernetes 中管理路由。路由插件可以使用 RGL 或 Rust Wasm SDK。
 
-**v0.7.0 Preview** 增加 Wasm 插件 ABI v2、混合后量子 TLS 和 XDP ABI 3。[版本说明](releases/v0.7.0.md) · [English guide](en/index.md)
+**v1.0.0 GA** 提供 `RoutePolicy` `rgnix.io/v1beta1`、Admin API TLS、多 SNI 会话隔离、Envoy RLS TLS/多端点负载均衡、稳定版 HTTP/3 混合后量子 TLS 与全链路供应链安全门禁。[版本说明](releases/v1.0.0.md) · [升级至 1.0](upgrade-1.0.md) · [English guide](en/index.md)
 
 ## 开始使用
 
@@ -30,7 +30,7 @@ Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。�
 
     评估现有 NGINX 指令，验证代表性请求，并核对升级后的限流范围。
 
-    [迁移指南（英文）](migration.md) · [NGINX 兼容矩阵](compatibility.md)
+    [迁移指南（英文）](migration.md) · [升级至 1.0 指南](upgrade-1.0.md) · [NGINX 兼容矩阵](compatibility.md)
 
 </div>
 

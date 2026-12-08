@@ -3,7 +3,7 @@
 `rgnix` 提供两种互补的限流模式：
 
 1. **进程级本地令牌桶**。配置后，路由限速和命名空间总速率预算由各进程独立执行。
-2. **外置分布式路由限流**。rgnix 通过明文 HTTP/2（h2c）调用 Envoy v3 `ShouldRateLimit`。多个副本可连接同一个服务，由该服务管理共享计数。调用失败时可以放行（`open`）、返回 503（`closed`），或使用事先配置的本地令牌桶（`local`）。[配置示例（英文）](route-policy.md#standard-envoy-ratelimitservice-grpc-v3)
+2. **外置分布式路由限流**。rgnix 支持通过明文 HTTP/2（`h2c`、`http://`）或 TLS HTTP/2（`https://`，支持自定义 CA）调用 Envoy v3 `ShouldRateLimit`，并对逗号分隔多端点及 DNS 多记录（如 Kubernetes Headless Service）做逐节点 HTTP/2 轮询负载均衡。多个副本可连接同一组限流服务，由该服务管理共享计数。调用失败时可以放行（`open`）、返回 503（`closed`），或使用事先配置的本地令牌桶（`local`）。[配置示例（英文）](route-policy.md#standard-envoy-ratelimitservice-grpc-v3)
 
 路由本地限流继续使用 `rgnix_limit_rate` / `rgnix_limit_conn`，外置分布式限流使用 `rgnix_external_rate_limit`（独立模式）、`RoutePolicy.spec.rateLimit.external`（Gateway API CRD）或 `rgnix.io/external-rate-limit`（注解）。命名空间总速率继续由管理员 tenant policy 的 `requests_per_second` / `burst` 配置。详见[产品能力](product-features.md)和[平台策略](platform-policies.zh-CN.md)。
 

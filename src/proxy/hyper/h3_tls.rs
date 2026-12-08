@@ -1,11 +1,268 @@
 use crate::{certificates::TlsHosts, security::mtls::Mode};
 use anyhow::Result;
+use quinn_proto::{
+    ConnectionId, Side, TransportError, TransportErrorCode,
+    crypto::{
+        self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, UnsupportedVersion,
+    },
+    transport_parameters::TransportParameters,
+};
 use rustls::{
+    NamedGroup,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    quic::{Connection as QuicConnection, KeyChange, Secrets, ServerConnection, Suite, Version},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
-use std::sync::Arc;
+use std::{any::Any, io, sync::Arc};
+
+/// Stable HTTP/3 TLS handshake metadata exposed without relying on quinn's
+/// unstable `__rustls-post-quantum-test` feature.
+pub(super) struct HandshakeData {
+    pub server_name: Option<String>,
+    pub negotiated_key_exchange_group: Option<NamedGroup>,
+}
+
+struct ServerCrypto {
+    tls: Arc<rustls::ServerConfig>,
+    quinn: quinn::crypto::rustls::QuicServerConfig,
+    initial: Suite,
+}
+
+impl ServerCrypto {
+    fn new(tls: rustls::ServerConfig) -> Result<Self> {
+        let tls = Arc::new(tls);
+        let initial = tls
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .find_map(|cs| match (cs.suite(), cs.tls13()) {
+                (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => suite.quic_suite(),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("QUIC initial cipher suite TLS13_AES_128_GCM_SHA256 missing")
+            })?;
+        let quinn = quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone())?;
+        Ok(Self {
+            tls,
+            quinn,
+            initial,
+        })
+    }
+}
+
+fn quic_version(version: u32) -> std::result::Result<Version, UnsupportedVersion> {
+    match version {
+        0xff00_001d..=0xff00_0020 => Ok(Version::V1Draft),
+        0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
+        _ => Err(UnsupportedVersion),
+    }
+}
+
+impl crypto::ServerConfig for ServerCrypto {
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        // Safe: quinn only calls `start_session` for versions accepted by `initial_keys`.
+        let version = quic_version(version).expect("validated QUIC version");
+        let mut encoded = Vec::new();
+        params.write(&mut encoded);
+        let inner = QuicConnection::Server(
+            ServerConnection::new(self.tls.clone(), version, encoded)
+                .expect("validated rustls QUIC server configuration"),
+        );
+        Box::new(ServerSession {
+            version,
+            got_handshake_data: false,
+            next_secrets: None,
+            inner,
+            suite: self.initial,
+        })
+    }
+
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: &ConnectionId,
+    ) -> std::result::Result<Keys, UnsupportedVersion> {
+        let _ = quic_version(version)?;
+        self.quinn.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.quinn.retry_tag(version, orig_dst_cid, packet)
+    }
+}
+
+struct ServerSession {
+    version: Version,
+    got_handshake_data: bool,
+    next_secrets: Option<Secrets>,
+    inner: QuicConnection,
+    suite: Suite,
+}
+
+impl ServerSession {
+    fn server_name(&self) -> Option<&str> {
+        match &self.inner {
+            QuicConnection::Server(session) => session.server_name(),
+            QuicConnection::Client(_) => None,
+        }
+    }
+}
+
+impl crypto::Session for ServerSession {
+    fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
+        let keys = self.suite.keys(
+            dst_cid,
+            match side {
+                Side::Client => rustls::Side::Client,
+                Side::Server => rustls::Side::Server,
+            },
+            self.version,
+        );
+        Keys {
+            header: KeyPair {
+                local: Box::new(keys.local.header),
+                remote: Box::new(keys.remote.header),
+            },
+            packet: KeyPair {
+                local: Box::new(keys.local.packet),
+                remote: Box::new(keys.remote.packet),
+            },
+        }
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        if !self.got_handshake_data {
+            return None;
+        }
+        Some(Box::new(HandshakeData {
+            server_name: self.server_name().map(str::to_owned),
+            negotiated_key_exchange_group: self
+                .inner
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+        }))
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        self.inner.peer_certificates().map(|certs| -> Box<dyn Any> {
+            Box::new(
+                certs
+                    .iter()
+                    .map(|cert| cert.clone().into_owned())
+                    .collect::<Vec<CertificateDer<'static>>>(),
+            )
+        })
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        let keys = self.inner.zero_rtt_keys()?;
+        Some((Box::new(keys.header), Box::new(keys.packet)))
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        None
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> std::result::Result<bool, TransportError> {
+        // `quinn_proto::crypto::Session::read_handshake` in 0.11 does not expose packet number space.
+        #[allow(deprecated)]
+        self.inner.read_hs(buf).map_err(|err| {
+            if let Some(alert) = self.inner.alert() {
+                TransportError {
+                    code: TransportErrorCode::crypto(alert.into()),
+                    frame: None,
+                    reason: err.to_string(),
+                }
+            } else {
+                TransportError {
+                    code: TransportErrorCode::PROTOCOL_VIOLATION,
+                    frame: None,
+                    reason: format!("TLS error: {err}"),
+                }
+            }
+        })?;
+        if !self.got_handshake_data
+            && (self.inner.alpn_protocol().is_some()
+                || self.server_name().is_some()
+                || !self.is_handshaking())
+        {
+            self.got_handshake_data = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn transport_parameters(
+        &self,
+    ) -> std::result::Result<Option<TransportParameters>, TransportError> {
+        match self.inner.quic_transport_parameters() {
+            None => Ok(None),
+            Some(buf) => TransportParameters::read(Side::Server, &mut io::Cursor::new(buf))
+                .map(Some)
+                .map_err(Into::into),
+        }
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        let keys = match self.inner.write_hs(buf)? {
+            KeyChange::Handshake { keys } => keys,
+            KeyChange::OneRtt { keys, next } => {
+                self.next_secrets = Some(next);
+                keys
+            }
+        };
+        Some(Keys {
+            header: KeyPair {
+                local: Box::new(keys.local.header),
+                remote: Box::new(keys.remote.header),
+            },
+            packet: KeyPair {
+                local: Box::new(keys.local.packet),
+                remote: Box::new(keys.remote.packet),
+            },
+        })
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        let secrets = self.next_secrets.as_mut()?;
+        let keys = secrets.next_packet_keys();
+        Some(KeyPair {
+            local: Box::new(keys.local),
+            remote: Box::new(keys.remote),
+        })
+    }
+
+    fn is_valid_retry(
+        &self,
+        _orig_dst_cid: &ConnectionId,
+        _header: &[u8],
+        _payload: &[u8],
+    ) -> bool {
+        false
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> std::result::Result<(), ExportKeyingMaterialError> {
+        self.inner
+            .export_keying_material(output, label, Some(context))
+            .map_err(|_| ExportKeyingMaterialError)?;
+        Ok(())
+    }
+}
 
 struct Certificates {
     certificates: Arc<TlsHosts>,
@@ -83,7 +340,7 @@ pub(super) fn config(
     tls.send_tls13_tickets = 2;
     tls.max_early_data_size = 0;
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let crypto = ServerCrypto::new(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(128u32.into());
@@ -103,34 +360,8 @@ mod tests {
     use std::net::SocketAddr;
 
     fn test_cert_and_root() -> (crate::model::Certificate, rustls::RootCertStore) {
-        let key =
-            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut builder = openssl::x509::X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder
-            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        let san = openssl::x509::extension::SubjectAlternativeName::new()
-            .dns("localhost")
-            .build(&builder.x509v3_context(None, None))
-            .unwrap();
-        builder.append_extension(san).unwrap();
-        builder
-            .sign(&key, openssl::hash::MessageDigest::sha256())
-            .unwrap();
-        let cert = builder.build();
-        let cert_pem = cert.to_pem().unwrap();
-        let key_pem = key.private_key_to_pem_pkcs8().unwrap();
-        let model_cert = crate::model::Certificate::parse(&cert_pem, &key_pem).unwrap();
+        let (cert, _, model_cert) =
+            crate::certificates::test_self_signed("localhost", &["localhost"], &[], 1);
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(cert.to_der().unwrap()))
@@ -184,9 +415,11 @@ mod tests {
             let conn = incoming.await?;
             let hd = conn
                 .handshake_data()
-                .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                .and_then(|d| d.downcast::<HandshakeData>().ok())
                 .ok_or_else(|| anyhow::anyhow!("missing handshake_data"))?;
-            Ok::<_, anyhow::Error>(hd.negotiated_key_exchange_group)
+            assert_eq!(hd.server_name.as_deref(), Some("localhost"));
+            hd.negotiated_key_exchange_group
+                .ok_or_else(|| anyhow::anyhow!("missing negotiated key exchange group"))
         };
         let cli_fut = async move {
             let conn = client_ep.connect(bound, "localhost")?.await?;
@@ -194,10 +427,10 @@ mod tests {
                 .handshake_data()
                 .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
                 .ok_or_else(|| anyhow::anyhow!("missing client handshake_data"))?;
-            Ok::<_, anyhow::Error>(hd.negotiated_key_exchange_group)
+            assert_eq!(hd.protocol.as_deref(), Some(b"h3".as_slice()));
+            Ok::<_, anyhow::Error>(())
         };
-        let (srv_g, cli_g) = tokio::try_join!(srv_fut, cli_fut)?;
-        assert_eq!(srv_g, cli_g);
+        let (srv_g, ()) = tokio::try_join!(srv_fut, cli_fut)?;
         Ok(srv_g)
     }
 
@@ -234,5 +467,46 @@ mod tests {
             quic_handshake_pair(disabled, preferred).await.unwrap(),
             NamedGroup::X25519
         );
+    }
+
+    #[test]
+    fn h3_initial_keys_rejects_unsupported_quic_version_without_panic() {
+        let (cert, _) = test_cert_and_root();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let listener = crate::model::Listener {
+            address: addr,
+            tls: true,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: TlsPolicy::default(),
+        };
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
+        snapshot.certificates.push(crate::model::TlsHost {
+            listener: addr,
+            name: "localhost".into(),
+            ingress: false,
+            default: true,
+            certificate: Some(Arc::new(cert)),
+            client_auth: crate::security::mtls::Policy::default(),
+        });
+        snapshot.reindex();
+        let hosts = snapshot.tls_names(addr).unwrap().clone();
+        let provider = listener.tls_policy.rustls_provider().unwrap();
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Certificates {
+                certificates: hosts,
+                keys: vec![None],
+            }));
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = ServerCrypto::new(tls).unwrap();
+        let cid = quinn_proto::ConnectionId::new(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(crypto::ServerConfig::initial_keys(&crypto, 0x0000_0001, &cid).is_ok());
+        // QUIC v2 / unknown versions must return UnsupportedVersion rather than reaching start_session.
+        assert!(crypto::ServerConfig::initial_keys(&crypto, 0x6b33_43cf, &cid).is_err());
+        assert!(crypto::ServerConfig::initial_keys(&crypto, 0xdead_beef, &cid).is_err());
     }
 }

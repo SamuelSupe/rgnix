@@ -2,5 +2,5 @@ apiVersion: v2
 name: rgnix
 description: Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 1.0.0
+appVersion: "1.0.0"

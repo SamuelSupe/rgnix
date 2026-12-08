@@ -1,12 +1,12 @@
 # Release engineering
 
-The current preview is [v0.7.0](releases/v0.7.0.md). The [tagged workflow](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175) records the gates for the published artifacts.
+The current GA release is [v1.0.0](releases/v1.0.0.md). Historical preview runs (such as [v0.7.0](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)) record earlier artifact gates; from v1.0.0 onward, tagged releases also enforce `cargo-deny`, Trivy filesystem/chart/image scans, and MSRV `1.90.0` verification.
 
 Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
 
 ## Gates and artifacts
 
-1. Native Linux amd64 and arm64 runners build inside Rust 1.98 / Debian 13 (Trixie) containers. The native archives and runtime image use the same Debian baseline with dynamically linked OpenSSL 3.5.
+1. Native Linux amd64 and arm64 runners build inside Rust 1.100 / Debian 13 (Trixie) containers. The native archives and runtime image use the same Debian baseline with dynamically linked OpenSSL 3.5.
 2. Both run formatting, Clippy, unit tests and socket/controller/logging/migration regression suites with locked dependencies as an unprivileged user, so filesystem-permission fault checks exercise the non-root runtime contract.
 3. The amd64 binary runs the Gateway API Kubernetes/TLS/gRPC behavioral harness in kind with SHA256-verified v1.6.1 CRDs. The harness uses two worker nodes, verifies replica placement, then exercises route scale and mixed load during configuration publication and Pod replacement.
 4. Only after these gates pass, assemble the native binaries into an amd64/arm64 image with BuildKit SBOM and provenance, sign the published digest using Sigstore OIDC, package a chart pointing to the versioned GHCR image, and generate archive SHA256 checksums.

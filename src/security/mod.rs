@@ -77,13 +77,26 @@ impl External {
                 .header("X-Original-URI", uri)
                 .header("X-Original-Host", &request.host)
                 .header("X-Real-IP", &request.remote_addr);
-            for name in ["authorization", "cookie"] {
-                if let Some(value) = request.headers.get(name) {
-                    if value.len() > 16384 {
+            if let Some(value) = request.headers.get("authorization") {
+                if value.len() > 16384 {
+                    return Err(400);
+                }
+                check = check.header("authorization", value);
+            }
+            // RFC 9113 §8.2.3: HTTP/2 clients may split Cookie across multiple header fields.
+            let mut cookies = request.headers.iter_all("cookie").peekable();
+            if cookies.peek().is_some() {
+                let mut combined = String::new();
+                for part in cookies {
+                    if !combined.is_empty() {
+                        combined.push_str("; ");
+                    }
+                    if combined.len() + part.len() > 16384 {
                         return Err(400);
                     }
-                    check = check.header(name, value);
+                    combined.push_str(part);
                 }
+                check = check.header("cookie", combined);
             }
             if let Some(span) = &span {
                 let mut headers = http::HeaderMap::new();

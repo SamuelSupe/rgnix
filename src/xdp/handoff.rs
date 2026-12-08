@@ -11,18 +11,6 @@ use std::{
 
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct EbpfHandoffArgs {
-    /// Directory containing pinned unprivileged eBPF objects created by `rgnix xdp prepare`.
-    #[arg(long)]
-    pub ebpf_handoff_dir: Option<PathBuf>,
-    /// Attach sk_reuseport BPF steering across TCP/HTTP3 workers when pinned objects exist.
-    #[arg(long, default_value_t = false)]
-    pub ebpf_reuseport: bool,
-    /// Enable sockmap plaintext tunnel bypass when pinned objects exist.
-    #[arg(long, default_value_t = false)]
-    pub ebpf_sockmap: bool,
-    /// Fail startup instead of falling back when pinned eBPF handoff objects are unavailable.
-    #[arg(long, default_value_t = false)]
-    pub ebpf_require: bool,
     /// Unix domain socket exposed by privileged `rgnix xdp run --ban-socket` for sub-ms L7 dynamic bans.
     #[arg(long)]
     pub ebpf_ban_socket: Option<PathBuf>,

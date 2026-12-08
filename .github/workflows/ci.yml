@@ -17,7 +17,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl curl python3 python3-grpcio python3-brotli logrotate clang iproute2 xdp-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/check.sh
@@ -34,6 +34,55 @@ jobs:
           path: .local/xdp-validation.json
       - uses: azure/setup-helm@v4
       - run: helm lint charts/rgnix
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Supply-chain policy check (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --locked check advisories licenses bans sources
+      - name: Trivy filesystem vulnerability and secret scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          skip-dirs: target,.local,vendor,tests/gateway-conformance
+      - name: Trivy Helm chart and CRD misconfiguration scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: config
+          scan-ref: charts/rgnix
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          trivyignores: .trivyignore.yaml
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl clang
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.90
+      - run: cargo check --locked --features http3,jemalloc -j 2
+  conformance-inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/gateway-conformance/go.mod
+          cache-dependency-path: tests/gateway-conformance/go.sum
+      - run: python3 scripts/gateway_conformance.py --offline-check
   hyper:
     strategy:
       fail-fast: false
@@ -52,7 +101,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl curl python3 python3-grpcio python3-brotli python3-h2 python3-venv logrotate clang
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -83,7 +132,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1.98-trixie
+    container: rust:1.100-trixie
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -151,6 +200,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
       - name: Test the final image and verify its executable digest
         run: python3 scripts/image_smoke.py rgnix:ci --binary dist/linux-${{ matrix.arch }}/rgnix --arch ${{ matrix.arch }} --output .local/image-validation.json
+      - name: Trivy container image vulnerability scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: rgnix:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

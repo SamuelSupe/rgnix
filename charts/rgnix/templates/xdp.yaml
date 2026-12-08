@@ -1,4 +1,5 @@
 {{- if .Values.xdp.enabled }}
+{{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
 {{- $image := printf "%s:%s" .Values.xdp.image.repository (required "xdp.image.tag must select an image matching the compiled XDP policy ABI" .Values.xdp.image.tag) }}
 apiVersion: apps/v1
 kind: DaemonSet
@@ -72,6 +73,12 @@ spec:
             - --history-dir
             - /var/lib/rgnix-xdp
             {{- end }}
+            {{- if $xdpBan.enabled }}
+            - --ban-socket
+            - {{ printf "%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename | quote }}
+            - --ban-socket-gid
+            - "10101"
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -124,6 +131,10 @@ spec:
             - name: history
               mountPath: /var/lib/rgnix-xdp
             {{- end }}
+            {{- if $xdpBan.enabled }}
+            - name: ban-socket
+              mountPath: {{ $xdpBan.hostPath | quote }}
+            {{- end }}
       volumes:
         - name: policy
           configMap:
@@ -140,6 +151,12 @@ spec:
         - name: history
           hostPath:
             path: /var/lib/rgnix-xdp
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if $xdpBan.enabled }}
+        - name: ban-socket
+          hostPath:
+            path: {{ $xdpBan.hostPath | quote }}
             type: DirectoryOrCreate
         {{- end }}
 {{- end }}

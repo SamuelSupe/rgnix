@@ -10,6 +10,7 @@ use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub(crate) struct ReloadingCertificate {
+    kind: &'static str,
     cert: PathBuf,
     key: PathBuf,
     active: Arc<ArcSwap<Certificate>>,
@@ -19,23 +20,34 @@ pub(crate) struct ReloadingCertificate {
 }
 impl ReloadingCertificate {
     pub fn new(cert: PathBuf, key: PathBuf, registry: &Registry) -> Result<Self> {
-        let (_, active) = Self::read(&cert, &key)?;
+        Self::new_for(cert, key, registry, "admission")
+    }
+    pub fn new_for(
+        cert: PathBuf,
+        key: PathBuf,
+        registry: &Registry,
+        kind: &'static str,
+    ) -> Result<Self> {
+        let (_, active) = Self::read(kind, &cert, &key)?;
         let expiry = IntGauge::new(
-            "rgnix_admission_certificate_expiry_timestamp_seconds",
-            "Admission TLS certificate expiration",
+            format!("rgnix_{kind}_certificate_expiry_timestamp_seconds"),
+            format!("{kind} TLS certificate expiration"),
         )?;
         let valid = IntGauge::new(
-            "rgnix_admission_certificate_valid",
-            "Admission TLS certificate is currently valid",
+            format!("rgnix_{kind}_certificate_valid"),
+            format!("{kind} TLS certificate is currently valid"),
         )?;
         let failures = IntCounter::new(
-            "rgnix_admission_certificate_reload_errors_total",
-            "Rejected admission TLS certificate updates",
+            format!("rgnix_{kind}_certificate_reload_errors_total"),
+            format!("Rejected {kind} TLS certificate updates"),
         )?;
         registry.register(Box::new(expiry.clone()))?;
         registry.register(Box::new(valid.clone()))?;
         registry.register(Box::new(failures.clone()))?;
+        expiry.set(active.expires_at().unwrap_or(0));
+        valid.set(i64::from(active.valid_time().is_ok()));
         Ok(Self {
+            kind,
             cert,
             key,
             active: Arc::new(ArcSwap::from_pointee(active)),
@@ -44,20 +56,21 @@ impl ReloadingCertificate {
             failures,
         })
     }
-    fn read(cert: &std::path::Path, key: &std::path::Path) -> Result<([u8; 32], Certificate)> {
-        fn read(path: &std::path::Path) -> Result<Vec<u8>> {
+    fn read(
+        kind: &str,
+        cert: &std::path::Path,
+        key: &std::path::Path,
+    ) -> Result<([u8; 32], Certificate)> {
+        fn read(kind: &str, path: &std::path::Path) -> Result<Vec<u8>> {
             let mut data = Vec::new();
             std::fs::File::open(path)?
                 .take(1024 * 1024 + 1)
                 .read_to_end(&mut data)?;
-            ensure!(
-                data.len() <= 1024 * 1024,
-                "admission TLS file exceeds 1 MiB"
-            );
+            ensure!(data.len() <= 1024 * 1024, "{kind} TLS file exceeds 1 MiB");
             Ok(data)
         }
-        let cert = read(cert)?;
-        let key = read(key)?;
+        let cert = read(kind, cert)?;
+        let key = read(kind, key)?;
         let mut hash = Sha256::new();
         hash.update(&cert);
         hash.update(&key);
@@ -84,7 +97,7 @@ impl BackgroundService for ReloadingCertificate {
         let mut last_error = String::new();
         loop {
             tokio::select! { _ = shutdown.changed() => break, _ = tick.tick() => {} }
-            match ReloadingCertificate::read(&self.cert, &self.key) {
+            match ReloadingCertificate::read(self.kind, &self.cert, &self.key) {
                 Ok((next, certificate)) => {
                     if digest != Some(next) {
                         self.active.store(Arc::new(certificate));
@@ -97,7 +110,8 @@ impl BackgroundService for ReloadingCertificate {
                     if last_error != error {
                         self.failures.inc();
                         log::error!(
-                            "admission TLS update rejected, retaining last valid certificate: {error}"
+                            "{} TLS update rejected, retaining last valid certificate: {error}",
+                            self.kind
                         );
                         last_error = error;
                     }
@@ -107,5 +121,40 @@ impl BackgroundService for ReloadingCertificate {
             self.expiry.set(cert.expires_at().unwrap_or(0));
             self.valid.set(i64::from(cert.valid_time().is_ok()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReloadingCertificate;
+    use prometheus::Registry;
+
+    #[test]
+    fn admission_and_admin_certificates_register_distinct_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("localhost", &["localhost"], &[], 7);
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+
+        let registry = Registry::new();
+        let _admission = ReloadingCertificate::new_for(
+            cert_path.clone(),
+            key_path.clone(),
+            &registry,
+            "admission",
+        )
+        .unwrap();
+        let _admin =
+            ReloadingCertificate::new_for(cert_path, key_path, &registry, "admin").unwrap();
+        let names: Vec<_> = registry
+            .gather()
+            .into_iter()
+            .map(|family| family.name().to_string())
+            .collect();
+        assert!(names.contains(&"rgnix_admission_certificate_valid".to_string()));
+        assert!(names.contains(&"rgnix_admin_certificate_valid".to_string()));
     }
 }

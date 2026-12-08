@@ -1,6 +1,6 @@
 use super::{
     CONTROLLER,
-    controller::{Options, resource},
+    controller::{Options, resource_with_policy_version},
 };
 use crate::runtime::Shared;
 use anyhow::Result;
@@ -106,8 +106,9 @@ async fn publish(
     update: &Update,
     addresses: Option<&Value>,
     options: &Options,
+    policy_version: &str,
 ) -> Result<()> {
-    let ar = resource(&update.kind);
+    let ar = resource_with_policy_version(&update.kind, policy_version);
     let api: Api<DynamicObject> = if let Some(ns) = update.object.namespace() {
         Api::namespaced_with(client.clone(), &ns, &ar)
     } else {
@@ -127,8 +128,13 @@ async fn publish(
     {
         status["addresses"] = addresses.clone();
     }
-    if update.kind.ends_with("Route") || update.kind == "BackendTLSPolicy" {
-        let (array, reference) = if update.kind == "BackendTLSPolicy" {
+    if update.kind.ends_with("Route")
+        || update.kind == "BackendTLSPolicy"
+        || update.kind == super::route_policy::POLICY_KIND
+    {
+        let (array, reference) = if update.kind == "BackendTLSPolicy"
+            || update.kind == super::route_policy::POLICY_KIND
+        {
             ("ancestors", "ancestorRef")
         } else {
             ("parents", "parentRef")
@@ -182,7 +188,13 @@ async fn service_addresses(client: &Client, options: &Options) -> Result<Value> 
     ))
 }
 
-async fn reconcile(client: &Client, options: &Options, shared: &Shared, updates: Vec<Update>) {
+async fn reconcile(
+    client: &Client,
+    options: &Options,
+    policy_version: &str,
+    shared: &Shared,
+    updates: Vec<Update>,
+) {
     let acquired = refresh_leadership(client, options, shared).await;
     let mut renew =
         tokio::time::interval_at(tokio::time::Instant::now() + LEASE_RENEWAL, LEASE_RENEWAL);
@@ -208,7 +220,7 @@ async fn reconcile(client: &Client, options: &Options, shared: &Shared, updates:
                 };
                 let result = tokio::time::timeout(
                     API_TIMEOUT,
-                    publish(client, &update, addresses.as_ref(), options),
+                    publish(client, &update, addresses.as_ref(), options, policy_version),
                 )
                 .await;
                 if !matches!(result, Ok(Ok(()))) {
@@ -255,6 +267,7 @@ async fn reconcile(client: &Client, options: &Options, shared: &Shared, updates:
 pub(super) async fn run(
     client: Client,
     options: Options,
+    policy_version: &'static str,
     mut reports: tokio::sync::watch::Receiver<Vec<Update>>,
     shared: Arc<Shared>,
     mut shutdown: crate::runtime::ShutdownWatch,
@@ -267,7 +280,7 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
-            _ = reconcile(&client, &options, &shared, updates) => {},
+            _ = reconcile(&client, &options, policy_version, &shared, updates) => {},
         }
     }
 }

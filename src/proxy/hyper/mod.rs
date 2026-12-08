@@ -300,6 +300,19 @@ impl BackgroundService for Listener {
                                     match tls::accept(acceptor, stream).await {
                                         Ok(stream) => {
                                             let ssl = stream.ssl();
+                                            let sni = ssl
+                                                .servername(openssl::ssl::NameType::HOST_NAME)
+                                                .unwrap_or("");
+                                            let live = listener.shared.snapshot.load();
+                                            let cert_ok = live
+                                                .indexed_tls_host(listener.address, sni)
+                                                .and_then(|h| h.certificate.as_ref())
+                                                .is_some_and(|c| c.valid_time().is_ok());
+                                            if !cert_ok {
+                                                listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
+                                                log::debug!("Hyper TLS certificate expired or withdrawn on active snapshot");
+                                                return;
+                                            }
                                             state.client_certificate = crate::security::mtls::peer(ssl);
                                             state.tls_protocol = Some(crate::tls_policy::openssl_version_label(ssl));
                                             state.tls_cipher = Some(crate::tls_policy::openssl_cipher_label(ssl));

@@ -145,7 +145,7 @@ async fn serve(
     let peer = connection.remote_address();
     let hello = connection
         .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.downcast::<super::h3_tls::HandshakeData>().ok())
         .ok_or_else(|| anyhow::anyhow!("HTTP/3 TLS handshake metadata missing"))?;
     let snapshot = listener.shared.snapshot.load_full();
     // A resumed TLS handshake can skip certificate resolution. Apply expiry and
@@ -160,9 +160,10 @@ async fn serve(
     drop(snapshot);
     let mut state = Connection::default();
     state.tls = true;
-    let group = crate::tls_policy::rustls_group_label(hello.negotiated_key_exchange_group);
     state.tls_protocol = Some("TLSv1.3");
-    state.tls_group = Some(group);
+    state.tls_group = hello
+        .negotiated_key_exchange_group
+        .map(crate::tls_policy::rustls_group_label);
     listener
         .shared
         .telemetry
@@ -216,6 +217,33 @@ async fn serve(
     Ok(())
 }
 
+/// Parses HTTP/3 `Content-Length` headers per RFC 9114 §4.1.2, rejecting
+/// non-numeric values or conflicting duplicate `Content-Length` fields.
+pub(crate) fn parse_h3_content_length(headers: &http::HeaderMap) -> Result<Option<u64>> {
+    let mut expected: Option<u64> = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        let s = value
+            .to_str()
+            .map_err(|_| anyhow::anyhow!("invalid HTTP/3 Content-Length"))?;
+        anyhow::ensure!(
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+            "invalid HTTP/3 Content-Length"
+        );
+        let parsed = s
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid HTTP/3 Content-Length"))?;
+        if let Some(prev) = expected {
+            anyhow::ensure!(
+                prev == parsed,
+                "conflicting duplicate HTTP/3 Content-Length headers"
+            );
+        } else {
+            expected = Some(parsed);
+        }
+    }
+    Ok(expected)
+}
+
 async fn handle(
     mut request: http::Request<()>,
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -231,11 +259,7 @@ async fn handle(
     if request.method() == http::Method::CONNECT {
         return handle_tunnel(request, stream, listener, peer, state).await;
     }
-    let expected = request
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .map(|v| v.to_str()?.parse::<u64>().map_err(anyhow::Error::from))
-        .transpose()?;
+    let expected = parse_h3_content_length(request.headers())?;
     let (mut send, receive) = stream.split();
     let input = futures::stream::try_unfold(
         (receive, false, 0u64),

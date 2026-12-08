@@ -1029,3 +1029,289 @@ async fn bench_p18_cache_batch_write_and_open() {
         reload_dt.as_secs_f64() * 1e3
     );
 }
+
+/// P19: Gateway warm reconcile with cached typed K8s objects + O(1) Secret index
+/// vs cold double-serde (`to_value` + `from_value`) of 500 Services + 500 EndpointSlices + 500 Secrets.
+#[ignore]
+#[test]
+fn bench_p19_gateway_typed_reconcile_cache() {
+    use crate::gateway::{build, controller};
+    use kube::core::DynamicObject;
+    use serde_json::json;
+
+    let mut resources = controller::Resources::new();
+    resources.insert(
+        "GatewayClass".into(),
+        vec![Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": {"name": "rgnix"},
+                "spec": {"controllerName": "rgnix.io/gateway-controller"}
+            }))
+            .unwrap(),
+        )],
+    );
+    resources.insert(
+        "Gateway".into(),
+        vec![Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "edge"},
+                "spec": {
+                    "gatewayClassName": "rgnix",
+                    "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+                }
+            }))
+            .unwrap(),
+        )],
+    );
+    let mut services = Vec::with_capacity(500);
+    let mut slices = Vec::with_capacity(500);
+    let mut secrets = Vec::with_capacity(500);
+    for i in 0..500usize {
+        services.push(Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": format!("svc-{i}"), "namespace": "app", "uid": format!("uid-svc-{i}")},
+                "spec": {"ports": [{"name": "http", "port": 80, "targetPort": 8080}]}
+            }))
+            .unwrap(),
+        ));
+        slices.push(Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": format!("svc-{i}-abc"),
+                    "namespace": "app",
+                    "labels": {"kubernetes.io/service-name": format!("svc-{i}")},
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": format!("svc-{i}"), "uid": format!("uid-svc-{i}")}]
+                },
+                "addressType": "IPv4",
+                "ports": [{"name": "http", "port": 8080}],
+                "endpoints": [{"addresses": [format!("10.0.{}.{}", (i / 250) + 1, (i % 250) + 1)], "conditions": {"ready": true}}]
+            }))
+            .unwrap(),
+        ));
+        secrets.push(Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": format!("sec-{i}"), "namespace": "app"},
+                "type": "Opaque",
+                "data": {"ca.crt": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg=="}
+            }))
+            .unwrap(),
+        ));
+    }
+    resources.insert("Service".into(), services);
+    resources.insert("EndpointSlice".into(), slices);
+    resources.insert("Secret".into(), secrets);
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![Arc::new(
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "app", "namespace": "app", "uid": "route-1", "creationTimestamp": "2026-01-01T00:00:00Z"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                    "hostnames": ["app.example.test"],
+                    "rules": [{"backendRefs": [{"name": "svc-499", "port": 80}]}]
+                }
+            }))
+            .unwrap(),
+        )],
+    );
+
+    let shared =
+        crate::runtime::Shared::for_test(RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+    let options = controller::Options {
+        namespace: "edge".into(),
+        name: "edge".into(),
+        namespaces: vec![],
+        publish_namespace: "edge".into(),
+        publish_service: "edge".into(),
+        identity: "bench".into(),
+        http_port: 80,
+        https_port: 443,
+        identity_policy: Default::default(),
+        cache_zone: None,
+        upload_temp_dir: None,
+        artifact_policy: Default::default(),
+    };
+
+    let iters = 20usize;
+    // BEFORE baseline: fresh History every reconcile (full double-serde of 1500 objects)
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let (built, _) = build::build(&resources, &options, &shared, build::History::default());
+        black_box(built.snapshot.ready);
+    }
+    let cold_dt = t0.elapsed();
+
+    // AFTER: reuse History with Arc::ptr_eq typed object cache
+    let (_, mut history) = build::build(&resources, &options, &shared, build::History::default());
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let (built, next) = build::build(&resources, &options, &shared, history);
+        black_box(built.snapshot.ready);
+        history = next;
+    }
+    let warm_dt = t1.elapsed();
+
+    println!(
+        "BENCH P19 gateway_typed_reconcile (1500 K8s objs, {iters} builds): cold={:.3} ms vs warm_cached={:.3} ms ({:.2}x speedup)",
+        cold_dt.as_secs_f64() * 1e3,
+        warm_dt.as_secs_f64() * 1e3,
+        cold_dt.as_secs_f64() / warm_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P20: Wasm artifact `fetch_or_get` with disk cache + Ed25519 signature verification:
+/// BEFORE (disk read + SHA-256 + Ed25519 verify every call) vs AFTER (memory-first LRU + sig memo).
+#[ignore]
+#[test]
+fn bench_p20_artifact_memory_first_and_sig_memo() {
+    use crate::script::artifact::{ArtifactPolicy, ArtifactRequest, ArtifactStore};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    wasm.resize(512 * 1024, 0x42); // 512 KiB Wasm artifact
+    let digest: [u8; 32] = Sha256::digest(&wasm).into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(plugins_dir.join(format!("{hex}.wasm")), &wasm).unwrap();
+
+    let key = openssl::pkey::PKey::generate_ed25519().unwrap();
+    let pub_pem = String::from_utf8(key.public_key_to_pem().unwrap()).unwrap();
+    let mut signer = openssl::sign::Signer::new_without_digest(&key).unwrap();
+    let sig = signer.sign_oneshot_to_vec(&wasm).unwrap();
+    std::fs::write(plugins_dir.join(format!("{hex}.wasm.sig")), &sig).unwrap();
+
+    let policy = ArtifactPolicy {
+        allowed_hosts: vec!["plugins.example.com".into()],
+        cache_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let make_req = || ArtifactRequest {
+        namespace: "app".into(),
+        url: format!("https://plugins.example.com/{hex}.wasm"),
+        sha256: digest,
+        sha256_hex: hex.clone(),
+        max_bytes: 2 * 1024 * 1024,
+        pull_auth: None,
+        public_key_pem: Some(pub_pem.as_bytes().to_vec()),
+        inline_signature_b64: None,
+    };
+
+    let n = 200usize;
+    // BEFORE baseline: fresh store each call forces disk read + SHA-256 + Ed25519 verify
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let cold_store = Arc::new(ArtifactStore::new());
+        black_box(cold_store.fetch_or_get(make_req(), &policy, None).unwrap());
+    }
+    let before_dt = t0.elapsed();
+
+    // AFTER: warm store hits memory-first LRU + verified signature memo cache
+    let warm_store = Arc::new(ArtifactStore::new());
+    let _ = warm_store.fetch_or_get(make_req(), &policy, None).unwrap();
+    let t1 = Instant::now();
+    for _ in 0..n {
+        black_box(warm_store.fetch_or_get(make_req(), &policy, None).unwrap());
+    }
+    let after_dt = t1.elapsed();
+
+    println!(
+        "BENCH P20 artifact_fetch_or_get (512KiB + Ed25519, {n} calls): disk_verify={:.3} ms vs mem_memo={:.3} ms ({:.2}x speedup)",
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P21: Hot-path zero-parse dispatch for `rollout::State::select_at` + `rls::Client::cached_endpoints`.
+#[ignore]
+#[test]
+fn bench_p21_rollout_and_rls_hotpath() {
+    use crate::rollout::{Policy as RolloutPolicy, Rollouts};
+    use crate::traffic::{ExternalRateLimit, FailureMode, Key, rls};
+
+    let policy = RolloutPolicy::parse(
+        r#"{
+            "revision": "v2",
+            "backends": [{"service": "stable", "weight": 80}, {"service": "canary", "weight": 20}],
+            "cohort": "header:X-Tenant-Id"
+        }"#,
+    )
+    .unwrap();
+    let backends = BTreeMap::from([
+        ("stable".into(), "backend-stable".into()),
+        ("canary".into(), "backend-canary".into()),
+    ]);
+    let state = Rollouts::default().get("app/api", "uid-1", policy, backends);
+    let req = RequestData {
+        remote_addr: "10.1.2.3".into(),
+        headers: crate::script::RequestHeaders::from_multi(BTreeMap::from([(
+            "x-tenant-id".into(),
+            vec!["tenant-42".into()],
+        )])),
+        ..Default::default()
+    };
+
+    let n = 100_000usize;
+    let t0 = Instant::now();
+    for i in 0..n {
+        black_box(state.select_at(&req, i as u64));
+    }
+    let rollout_dt = t0.elapsed();
+
+    let ext = ExternalRateLimit {
+        endpoint: "https://rls-1.svc:8081,https://rls-2.svc:8081,https://rls-3.svc:8081".into(),
+        domain: "edge".into(),
+        timeout: Duration::from_millis(50),
+        failure: FailureMode::Local,
+        key: Key::Ip,
+        descriptor_key: "remote_address".into(),
+        headers_passthrough: true,
+        ca_pem: None,
+    };
+    let rls_client = rls::Client::new();
+    let m = 50_000usize;
+    let t1 = Instant::now();
+    for _ in 0..m {
+        black_box(ext.endpoints().unwrap());
+    }
+    let uncached_rls_dt = t1.elapsed();
+    let _ = rls_client.cached_endpoints(&ext).unwrap();
+    let t2 = Instant::now();
+    for _ in 0..m {
+        black_box(rls_client.cached_endpoints(&ext).unwrap());
+    }
+    let cached_rls_dt = t2.elapsed();
+
+    println!(
+        "BENCH P21a rollout_select_lockfree ({n} calls): {:.3} ms ({:.3} us/op)",
+        rollout_dt.as_secs_f64() * 1e3,
+        rollout_dt.as_secs_f64() * 1e6 / n as f64
+    );
+    println!(
+        "BENCH P21b rls_endpoint_dispatch (3 HTTPS endpoints, {m} calls): reparse={:.3} ms vs cached={:.3} ms ({:.2}x speedup)",
+        uncached_rls_dt.as_secs_f64() * 1e3,
+        cached_rls_dt.as_secs_f64() * 1e3,
+        uncached_rls_dt.as_secs_f64() / cached_rls_dt.as_secs_f64().max(1e-9)
+    );
+}

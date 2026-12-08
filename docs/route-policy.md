@@ -1,6 +1,6 @@
-# RoutePolicy CRD (`rgnix.io/v1alpha1`) & External Rate Limiting
+# RoutePolicy CRD (`rgnix.io/v1beta1`) & External Rate Limiting
 
-`RoutePolicy` is a Gateway API direct Policy Attachment CRD (`charts/rgnix/crds/rgnix.io_routepolicies.yaml`) for declaring supported routing policies in typed YAML on `HTTPRoute` and `GRPCRoute`. The Kubernetes API validates the schema, and rgnix validates the referenced route and policy settings during reconciliation.
+`RoutePolicy` is a Gateway API direct Policy Attachment CRD (`charts/rgnix/crds/rgnix.io_routepolicies.yaml`) for declaring supported routing policies in typed YAML on `HTTPRoute` and `GRPCRoute`. From v0.9 / 1.0-rc onward, `rgnix.io/v1beta1` is the primary storage version while `rgnix.io/v1alpha1` remains served with a deprecation warning for zero-downtime upgrades (see [Upgrade to 1.0](upgrade-1.0.md)). The Kubernetes API validates the OpenAPI schema and CEL rules, and rgnix validates the referenced route and policy settings during reconciliation.
 
 ## Installing the CRD
 
@@ -8,7 +8,7 @@
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_routepolicies.yaml
 ```
 
-If the CRD is not installed in a cluster, `rgnix gateway` detects its absence on startup and continues serving standard Gateway API resources and `rgnix.io/*` annotations cleanly without watch degradation.
+If the CRD is not installed in a cluster, `rgnix gateway` detects its absence on startup and continues serving standard Gateway API resources and `rgnix.io/*` annotations cleanly without watch degradation. During a rolling upgrade from a `v1alpha1`-only CRD, `rgnix gateway` probes `v1beta1` first and transparently falls back to watching and reporting status on `v1alpha1` until the dual-served CRD is applied.
 
 ## Policy attachment contract
 
@@ -16,7 +16,7 @@ If the CRD is not installed in a cluster, `rgnix gateway` detects its absence on
 - **Conflict resolution:** older `RoutePolicy` wins (by `creationTimestamp`, then `namespace/name`). Newer conflicting policies receive `Accepted=False, Reason=Conflicted`.
 - **Fail-closed safety:** an invalid `RoutePolicy` targeting an existing route claims that target so the route cannot silently serve without its intended security, rate-limit, or traffic controls.
 - **Status reporting:** inspect the `Accepted` condition in `status.ancestors` for the current result and reason, including `Invalid`, `Conflicted` and `TargetNotFound`.
-- **Preflight:** use `POST /v1/validate-gateway` to check a candidate against the current cache. The v0.7.0 chart’s webhook match condition skips RoutePolicy objects. Check the policy status after applying it.
+- **Preflight & admission:** use `POST /v1/validate-gateway` or the Gateway validating webhook (`/admission/gateway`) to validate a candidate `RoutePolicy` together with its target route against the current cache before persistence. Inspect `status.ancestors` for ongoing reconciliation state.
 
 See the complete runnable manifest in [`examples/route-policy.yaml`](../examples/route-policy.yaml).
 
@@ -45,15 +45,15 @@ Routes that do not enable caching or retries retain the existing zero-buffering 
 
 From v0.7.0, use `spec.script.configMapRef` and `spec.script.key` to reference same-namespace plugin content. Put RGL text in ConfigMap `data` or compiled Wasm in `binaryData`. Alternatively set `spec.script.artifact` with an `https://` URL or a digest-pinned OCI reference and the SHA-256 digest of the Wasm bytes.
 
-The Gateway operator must allow artifact origins with `--allowed-artifact-registry` or `--allowed-artifact-host`. Artifact policies may reference a same-namespace pull Secret and an optional signing public key through `pullSecretRef` and `signature.publicKeyRef`. Use `--plugin-cache-dir` for a writable content-addressed disk cache.
+The Gateway operator must allow artifact origins with `--allowed-artifact-registry` or `--allowed-artifact-host` (or Helm `artifacts.allowedRegistries` / `artifacts.allowedHosts`). Artifact policies may reference a same-namespace pull Secret (`kubernetes.io/dockerconfigjson`, `token`, or `username`/`password`) and an optional signing public key through `pullSecretRef` and `signature.publicKeyRef`. OCI blob redirects to external HTTPS storage follow up to three hops without forwarding registry credentials. Use `--plugin-cache-dir` / `--plugin-cache-max-bytes` (Helm `artifacts.cache.*`) for a bounded LRU content-addressed disk cache and `--artifact-ca-file` (Helm `artifacts.caConfigMap`) for private registry CAs.
 
 Wasm v2 policies accept inline JSON in `spec.script.config`, scalar lookup overrides via `configRef`, metric names in `metrics`, and a per-hook `fuel` budget. During a rolling upgrade, apply the updated CRD and wait for all replicas to support v2 before changing plugins. See the [Rust Wasm SDK](../sdk/rust/README.md#wasm-abi-v2).
 
 ## Standard Envoy RateLimitService (gRPC v3)
 
-Use an external rate-limit service when several rgnix replicas need to share a route quota. The service owns the shared counter and applies its own storage and consistency rules. rgnix uses the Envoy gRPC contract over cleartext HTTP/2 (h2c).
+Use an external rate-limit service when several rgnix replicas need to share a route quota. The service owns the shared counter and applies its own storage and consistency rules. rgnix uses the Envoy gRPC contract over cleartext HTTP/2 (`h2c`, `http://`) or TLS HTTP/2 (`https://` with ALPN `h2`, hybrid PQC, and optional custom CA via `caSecret` or standalone `ca_file=`). Comma-separated endpoints and multi-A/AAAA DNS records (such as Kubernetes headless Services) are round-robin balanced across per-endpoint HTTP/2 connections.
 
-- **RPC:** `POST /envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit` over HTTP/2 (`h2c`)
+- **RPC:** `POST /envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit` over HTTP/2 (`h2c` or TLS `h2`)
 - **Compatible backends:** `envoyproxy/ratelimit` or any gRPC service implementing `envoy.service.ratelimit.v3.RateLimitService`
 - **Descriptors sent:** one descriptor with two ordered entries, `route=<route_id>` and `<descriptor_key>=<selected_value>`.
 - **Failure modes:**

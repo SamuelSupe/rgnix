@@ -12,7 +12,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 type Target = (String, String, Option<String>);
-pub(super) struct Policies(BTreeMap<Target, std::result::Result<Transport, String>>);
+pub(crate) struct Policies(BTreeMap<Target, std::result::Result<Transport, String>>);
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Spec {
@@ -27,6 +27,11 @@ struct Validation {
     hostname: String,
     #[serde(default)]
     ca_certificate_refs: Vec<super::spec::Reference>,
+    #[serde(
+        default,
+        rename = "wellKnownCACertificates",
+        alias = "wellKnownCaCertificates"
+    )]
     well_known_ca_certificates: Option<String>,
 }
 fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Transport> {
@@ -106,13 +111,21 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
     Ok(transport)
 }
 impl Policies {
-    pub(super) fn build(
+    pub(crate) fn build(
         resources: &Resources,
         options: &Options,
         updates: &mut Vec<Update>,
     ) -> Self {
         let mut policies: Vec<_> = objects(resources, "BackendTLSPolicy").iter().collect();
-        policies.sort_by_key(|p| (p.creation_timestamp(), p.namespace(), p.name_any()));
+        // Timestamped cluster policies strictly sort ahead of untimestamped drafts (CE-20).
+        policies.sort_by_key(|p| {
+            (
+                p.creation_timestamp().is_none(),
+                p.creation_timestamp(),
+                p.namespace(),
+                p.name_any(),
+            )
+        });
         let mut targets = BTreeMap::new();
         for object in policies {
             let namespace = object.namespace().unwrap_or_default();
@@ -183,7 +196,7 @@ impl Policies {
         }
         Self(targets)
     }
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &self,
         namespace: &str,
         service: &str,
@@ -203,10 +216,84 @@ impl Policies {
         transport.protocol = backend.profile.protocol.clone();
         transport.identity_pem = backend.profile.identity_pem.clone();
         transport.identity_digest = backend.profile.identity_digest.clone();
+        transport.tls_policy = backend.profile.tls_policy.clone();
         backend.tls = true;
         backend.hostname = transport.server_name.clone().unwrap();
         backend.ca_pem = transport.ca_pem.clone();
         backend.profile = transport;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls_policy::{KxGroup, PqcMode, TlsPolicy};
+    use kube::core::DynamicObject;
+    use std::sync::Arc;
+
+    #[test]
+    fn backend_tls_policy_preserves_upstream_pqc_policy() {
+        let mut resources = Resources::new();
+        resources.insert(
+            "Service".into(),
+            vec![Arc::new(
+                serde_json::from_value::<DynamicObject>(json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": "api", "namespace": "app"},
+                    "spec": {"ports": [{"name": "https", "port": 443}]}
+                }))
+                .unwrap(),
+            )],
+        );
+        resources.insert(
+            "BackendTLSPolicy".into(),
+            vec![Arc::new(
+                serde_json::from_value::<DynamicObject>(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "BackendTLSPolicy",
+                    "metadata": {"name": "api-tls", "namespace": "app"},
+                    "spec": {
+                        "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+                        "validation": {
+                            "hostname": "api.internal.example.com",
+                            "wellKnownCACertificates": "System"
+                        }
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        let options = Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec!["app".into()],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "test".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        };
+        let mut updates = vec![];
+        let policies = Policies::build(&resources, &options, &mut updates);
+        let mut backend =
+            crate::backend::Backend::new(vec![], false, "api.app.svc".into(), "api.app.svc".into());
+        backend.profile.tls_policy = TlsPolicy {
+            pqc: PqcMode::Required,
+            groups: Some(vec![KxGroup::X25519MLKEM768]),
+        };
+        assert!(policies.apply("app", "api", None, &mut backend).unwrap());
+        assert!(backend.tls);
+        assert_eq!(backend.hostname, "api.internal.example.com");
+        assert_eq!(backend.profile.tls_policy.pqc, PqcMode::Required);
+        assert_eq!(
+            backend.profile.tls_policy.groups,
+            Some(vec![KxGroup::X25519MLKEM768])
+        );
     }
 }

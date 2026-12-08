@@ -216,3 +216,52 @@ fn dns_match(pattern: &str, name: &str) -> bool {
                     .is_some_and(|p| !p.is_empty() && !p.contains('.'))
             }))
 }
+
+#[cfg(test)]
+pub(crate) fn test_self_signed(
+    cn: &str,
+    dns_sans: &[&str],
+    ip_sans: &[&str],
+    valid_days: u32,
+) -> (
+    openssl::x509::X509,
+    openssl::pkey::PKey<openssl::pkey::Private>,
+    Certificate,
+) {
+    let key = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    let name = name.build();
+    let mut builder = openssl::x509::X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(valid_days).unwrap())
+        .unwrap();
+    if !dns_sans.is_empty() || !ip_sans.is_empty() {
+        let mut san = openssl::x509::extension::SubjectAlternativeName::new();
+        for dns in dns_sans {
+            san.dns(dns);
+        }
+        for ip in ip_sans {
+            san.ip(ip);
+        }
+        let ext = san.build(&builder.x509v3_context(None, None)).unwrap();
+        builder.append_extension(ext).unwrap();
+    }
+    builder
+        .sign(&key, openssl::hash::MessageDigest::sha256())
+        .unwrap();
+    let cert = builder.build();
+    let model = Certificate::parse(
+        &cert.to_pem().unwrap(),
+        &key.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    (cert, key, model)
+}

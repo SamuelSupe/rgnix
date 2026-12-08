@@ -146,6 +146,34 @@ pub enum HeaderOp {
     Append(String, String),
     Remove(String),
 }
+/// Applies validated plugin header edits to an `http::HeaderMap`.
+pub(crate) fn apply_header_ops(headers: &mut http::HeaderMap, ops: &[HeaderOp]) {
+    for op in ops {
+        match op {
+            HeaderOp::Set(name, val) => {
+                if let (Ok(hn), Ok(hv)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    http::HeaderValue::from_str(val),
+                ) {
+                    headers.insert(hn, hv);
+                }
+            }
+            HeaderOp::Append(name, val) => {
+                if let (Ok(hn), Ok(hv)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    http::HeaderValue::from_str(val),
+                ) {
+                    headers.append(hn, hv);
+                }
+            }
+            HeaderOp::Remove(name) => {
+                if let Ok(hn) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+                    headers.remove(hn);
+                }
+            }
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Edits {
     pub path: Option<String>,

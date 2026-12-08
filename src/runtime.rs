@@ -64,7 +64,6 @@ pub struct Shared {
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
     pub(crate) ban_client: Arc<crate::xdp::handoff::BanClient>,
-    pub(crate) ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
 #[derive(Clone, clap::Args)]
 pub struct Limits {
@@ -247,6 +246,8 @@ impl Shared {
             admin_read_token_file: None,
             admin_users_file: None,
             admin_audit_file: None,
+            admin_tls_cert: None,
+            admin_tls_key: None,
             history_dir: None,
             admission_listen: None,
             admission_tls_cert: None,
@@ -288,12 +289,13 @@ impl Shared {
                 crate::tls_policy::init_crypto_provider();
                 reqwest::Client::builder().no_proxy().build().unwrap()
             },
-            rls_client: Arc::new(crate::traffic::rls::Client::new()),
+            rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
+                limits.max_inflight.clamp(128, 4096),
+            )),
             upstream_max_fails: 1,
             upstream_fail_timeout: std::time::Duration::from_secs(60),
             controller_publication_failed: AtomicBool::new(false),
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
-            ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
         })
     }
 
@@ -327,7 +329,6 @@ impl Shared {
             upstream_max_fails: self.upstream_max_fails,
             upstream_fail_timeout: self.upstream_fail_timeout,
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
-            ebpf: self.ebpf.clone(),
         }
     }
     pub fn history(&self) -> serde_json::Value {
@@ -589,6 +590,10 @@ pub fn serve(
         "report-replicas requires Ingress or Gateway mode"
     );
     ensure!(
+        diagnostics.admin_tls_cert.is_some() == diagnostics.admin_tls_key.is_some(),
+        "admin-tls-cert and admin-tls-key must be provided together"
+    );
+    ensure!(
         diagnostics.admission_listen.is_some() == diagnostics.admission_tls_cert.is_some()
             && diagnostics.admission_listen.is_some() == diagnostics.admission_tls_key.is_some(),
         "admission-listen requires admission-tls-cert and admission-tls-key"
@@ -759,11 +764,12 @@ pub fn serve(
                 .pool_max_idle_per_host(8)
                 .build()?
         },
-        rls_client: Arc::new(crate::traffic::rls::Client::new()),
+        rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
+            limits.max_inflight.clamp(128, 4096),
+        )),
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
         ban_client,
-        ebpf: limits.ebpf.clone(),
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);
@@ -801,6 +807,15 @@ pub fn serve(
             }
         }
     }
+    let admin_cert = match (&diagnostics.admin_tls_cert, &diagnostics.admin_tls_key) {
+        (Some(cert), Some(key)) => Some(crate::admission::tls::ReloadingCertificate::new_for(
+            cert.clone(),
+            key.clone(),
+            &shared.telemetry.registry,
+            "admin",
+        )?),
+        _ => None,
+    };
     let mut admin_service = background_service(
         "admin",
         http::Listener::bind(
@@ -809,11 +824,14 @@ pub fn serve(
                 shared: shared.clone(),
                 audit,
             },
-            None,
-            None,
+            admin_cert.clone().map(|cert| ("admin", cert)),
+            admin_cert.as_ref().map(|_| shared.telemetry.clone()),
         )?,
     );
     admin_service.threads = Some(1);
+    if let Some(cert) = admin_cert {
+        server.add_service(background_service("admin-certificates", cert));
+    }
     server.add_service(admin_service);
     if let Some(address) = diagnostics.admission_listen {
         let certificate = crate::admission::tls::ReloadingCertificate::new(
@@ -829,7 +847,7 @@ pub fn serve(
                     shared: shared.clone(),
                     controller_user: diagnostics.admission_controller_user.clone(),
                 },
-                Some(certificate.clone()),
+                Some(("admission", certificate.clone())),
                 Some(shared.telemetry.clone()),
             )?,
         );

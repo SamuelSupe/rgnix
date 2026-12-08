@@ -76,6 +76,7 @@ struct HotCacheHit {
     status: http::StatusCode,
     vary: Vec<(String, Vec<Vec<u8>>)>,
     body: Bytes,
+    last_accessed: u64,
     last_touch_bucket: u64,
 }
 
@@ -156,6 +157,7 @@ impl Action {
                 if s.proxy.cache.is_some() {
                     if let Some(zone) = cache
                         && s.proxy.bypass.is_empty()
+                        && s.request_headers.is_empty()
                         && s.proxy.key == "$scheme$proxy_host$request_uri"
                     {
                         Some(Self::CacheProxy {
@@ -320,25 +322,31 @@ fn try_cache_hit(
         map.insert(orig_uri.into(), d.clone());
         d
     };
-    if let Some(hit) = cache
-        .cache_hits
-        .get_mut(&zone_ptr)
-        .and_then(|m| m.get_mut(digest.as_ref()))
+    let inactive_ms = zone.inactive_ms();
+    if let Some(zmap) = cache.cache_hits.get_mut(&zone_ptr)
+        && let Some(hit) = zmap.get_mut(digest.as_ref())
         && hit.generation == epoch
         && now_ms < hit.expires
+        && now_ms.saturating_sub(hit.last_accessed) < inactive_ms
         && vary_matches(&hit.vary, request.headers())
     {
         let bucket = now_ms / 5000;
-        if hit.last_touch_bucket != bucket {
+        let still_live = if hit.last_touch_bucket != bucket {
             hit.last_touch_bucket = bucket;
-            zone.touch_in_memory(&digest, request.headers());
+            zone.touch_in_memory(&digest, request.headers())
+        } else {
+            true
+        };
+        if still_live {
+            hit.last_accessed = now_ms;
+            return Some(CacheHitData {
+                status: hit.status,
+                headers: hit.headers.clone(),
+                stored: hit.stored,
+                body: hit.body.clone(),
+            });
         }
-        return Some(CacheHitData {
-            status: hit.status,
-            headers: hit.headers.clone(),
-            stored: hit.stored,
-            body: hit.body.clone(),
-        });
+        zmap.remove(digest.as_ref());
     }
     drop(cache);
     let (mem_gen, mem_hit) = zone.lookup_in_memory(&digest, request.headers())?;
@@ -357,6 +365,7 @@ fn try_cache_hit(
         status,
         vary: mem_hit.metadata.vary.clone(),
         body: mem_hit.body.clone(),
+        last_accessed: now_ms,
         last_touch_bucket: now_ms / 5000,
     };
     let mut cache = prepared
@@ -374,6 +383,15 @@ fn try_cache_hit(
         stored: mem_hit.metadata.stored,
         body: mem_hit.body,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn selected_for_test(
+    listener: &Listener,
+    request: &Request<Payload>,
+    tls: bool,
+) -> bool {
+    select(listener, request, tls).is_some()
 }
 
 pub(super) fn select(
@@ -539,6 +557,7 @@ pub(crate) struct Guard {
     tls: bool,
     backend_attempted: bool,
     pub upstream_started: bool,
+    pub selected_backend: Option<Box<str>>,
     pub lease: Option<crate::backend::Lease>,
     pub error: Option<Box<crate::error::Error>>,
     pub status: u16,
@@ -573,18 +592,23 @@ impl Guard {
             );
         }
         let route = &self.snapshot.hyper.as_ref().unwrap().routes[self.prepared_route].route;
-        let backend = match &route.action {
-            RouteAction::Proxy { backend, .. } => Some(backend.as_str()),
-            _ => None,
-        };
+        let backend = self
+            .selected_backend
+            .as_deref()
+            .or_else(|| match &route.action {
+                RouteAction::Proxy { backend, .. } => Some(backend.as_str()),
+                _ => None,
+            });
         let telemetry = &self.shared().telemetry;
         let metrics = backend.and_then(|name| {
-            let target = match self.snapshot.hyper.as_ref()?.routes[self.prepared_route]
-                .plain
-                .as_ref()?
-            {
-                Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
-                _ => return None,
+            let prepared = &self.snapshot.hyper.as_ref()?.routes[self.prepared_route];
+            let target = if self.selected_backend.is_some() {
+                prepared.targets.get(name)?
+            } else {
+                match prepared.plain.as_ref()? {
+                    Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
+                    _ => return None,
+                }
             };
             target.backend.metrics(telemetry, name)
         });
@@ -967,36 +991,15 @@ fn eval_plain_script<'a>(
                 .inc_by(*delta);
         }
     }
-    for op in &outcome.edits.headers {
-        match op {
-            crate::script::HeaderOp::Set(name, val) => {
-                if let (Ok(hn), Ok(hv)) = (
-                    http::header::HeaderName::from_bytes(name.as_bytes()),
-                    http::HeaderValue::from_str(val),
-                ) {
-                    request.headers_mut().insert(hn, hv);
-                }
-            }
-            crate::script::HeaderOp::Append(name, val) => {
-                if let (Ok(hn), Ok(hv)) = (
-                    http::header::HeaderName::from_bytes(name.as_bytes()),
-                    http::HeaderValue::from_str(val),
-                ) {
-                    request.headers_mut().append(hn, hv);
-                }
-            }
-            crate::script::HeaderOp::Remove(name) => {
-                if let Ok(hn) = http::header::HeaderName::from_bytes(name.as_bytes()) {
-                    request.headers_mut().remove(hn);
-                }
-            }
-        }
-    }
+    crate::script::apply_header_ops(request.headers_mut(), &outcome.edits.headers);
     if outcome.edits.path.is_some() || outcome.edits.query.is_some() {
-        let p = match outcome.edits.path.as_deref() {
-            Some(raw) => crate::proxy::normalized_decoded_path(raw)
-                .map(std::borrow::Cow::Owned)
-                .map_err(|e| error(400, e.to_string()))?,
+        let encoded = match outcome.edits.path.as_deref() {
+            Some(raw) => {
+                let norm = crate::proxy::normalized_decoded_path(raw)
+                    .map_err(|e| error(400, e.to_string()))?;
+                std::borrow::Cow::Owned(crate::proxy::encode_path(&norm))
+            }
+            // Untouched request URI path is already percent-encoded; avoid double-encoding.
             None => std::borrow::Cow::Borrowed(request.uri().path()),
         };
         let q = outcome
@@ -1004,10 +1007,9 @@ fn eval_plain_script<'a>(
             .query
             .as_deref()
             .or_else(|| request.uri().query());
-        let encoded = crate::proxy::encode_path(&p);
         let target_uri = match q {
             Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
-            _ => encoded,
+            _ => encoded.into_owned(),
         };
         if let Ok(parsed) = target_uri.parse::<http::Uri>() {
             *request.uri_mut() = parsed;
@@ -1062,6 +1064,7 @@ pub(super) fn serve_h1(
         tls: connection.tls,
         backend_attempted: false,
         upstream_started: false,
+        selected_backend: None,
         lease: None,
         error: None,
         status: 499,
@@ -1117,7 +1120,7 @@ pub(super) fn serve_h1(
     if !small_req_headers && let Err(failure) = check_max_body(&request, max_body) {
         return fail_ready(guard, connection, failure, head);
     }
-    let (lease, inline_client, backend_host) = {
+    let (lease, inline_client, backend_host, selected_override) = {
         let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
         let override_target_key = if prepared.route.script.is_some() {
             let fast_plan = (!prepared.fast_scripts.is_empty()).then(|| {
@@ -1157,6 +1160,8 @@ pub(super) fn serve_h1(
         } else {
             None
         };
+        let selected_override: Option<Box<str>> =
+            override_target_key.as_deref().map(Box::<str>::from);
         let target = if let Some(key) = override_target_key.as_deref() {
             let Some(t) = prepared.targets.get(key) else {
                 return fail_ready(guard, connection, error(503, "backend unavailable"), head);
@@ -1192,15 +1197,7 @@ pub(super) fn serve_h1(
                         };
                     }
                     let query = request.uri().query().map(str::to_owned);
-                    let shared_listener = Listener {
-                        worker: listener.worker,
-                        shared: listener.shared.clone(),
-                        worker_shared: listener.worker_shared.clone(),
-                        address: listener.address,
-                        socket: std::sync::Arc::new(std::sync::Mutex::new(None)),
-                        drain_timeout: listener.drain_timeout,
-                        config: listener.config.clone(),
-                    };
+                    let shared_listener = detached_listener(listener);
                     let connection = connection.clone();
                     return PlainFuture::from_slow(Box::pin(async move {
                         let resp = match serve_static_plain(
@@ -1270,9 +1267,15 @@ pub(super) fn serve_h1(
         } else {
             Some(target.backend.host.clone())
         };
-        (lease, target.inline(listener.worker).clone(), backend_host)
+        (
+            lease,
+            target.inline(listener.worker).clone(),
+            backend_host,
+            selected_override,
+        )
     };
     guard.backend_attempted = true;
+    guard.selected_backend = selected_override;
     let address = lease.address;
     guard.lease = Some(lease);
     guard.upstream_started = true;
@@ -1399,6 +1402,19 @@ pub(super) fn serve_h1(
     }
 }
 
+#[inline]
+fn detached_listener(listener: &Listener) -> Listener {
+    Listener {
+        worker: listener.worker,
+        shared: listener.shared.clone(),
+        worker_shared: listener.worker_shared.clone(),
+        address: listener.address,
+        socket: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        drain_timeout: listener.drain_timeout,
+        config: listener.config.clone(),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn serve_h1_rewritten_static(
@@ -1410,15 +1426,7 @@ fn serve_h1_rewritten_static(
     static_path: String,
 ) -> PlainFuture {
     let query = request.uri().query().map(str::to_owned);
-    let shared_listener = Listener {
-        worker: listener.worker,
-        shared: listener.shared.clone(),
-        worker_shared: listener.worker_shared.clone(),
-        address: listener.address,
-        socket: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        drain_timeout: listener.drain_timeout,
-        config: listener.config.clone(),
-    };
+    let shared_listener = detached_listener(listener);
     let connection = connection.clone();
     PlainFuture::from_slow(Box::pin(async move {
         let resp = match serve_static_plain(&shared_listener, head, query, static_path, &mut guard)
@@ -1774,13 +1782,25 @@ fn finish_upstream_response(
 ) -> crate::error::Result<Response<Payload>> {
     let elapsed = received.saturating_duration_since(guard.started);
     let telemetry = &guard.shared().telemetry;
-    let RouteAction::Proxy { backend: name, .. } = &guard.route().action else {
-        unreachable!()
-    };
     let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
-    let target = match prepared.plain.as_ref().unwrap() {
-        Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
-        _ => unreachable!(),
+    let (name, target) = if let Some(override_name) = guard.selected_backend.as_deref() {
+        let target = prepared
+            .targets
+            .get(override_name)
+            .ok_or_else(|| error(503, "backend unavailable"))?;
+        (override_name, target)
+    } else {
+        let RouteAction::Proxy { backend: name, .. } = &guard.route().action else {
+            return Err(error(
+                500,
+                "unexpected upstream response for non-proxy route",
+            ));
+        };
+        let target = match prepared.plain.as_ref() {
+            Some(Action::Proxy(target) | Action::CacheProxy { target, .. }) => target,
+            _ => return Err(error(500, "missing prepared proxy target")),
+        };
+        (name.as_str(), target)
     };
     match target.backend.metrics(telemetry, name) {
         Some(metrics) => {

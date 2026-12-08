@@ -1,8 +1,10 @@
 use crate::{certificates::TlsHosts, model::Listener as ListenerConfig, upstream::Transport};
 use anyhow::{Result, ensure};
 use openssl::ssl::{
-    AlpnError, NameType, SniError, Ssl, SslAcceptor, SslConnector, SslMethod, SslRef, SslVersion,
+    AlpnError, ClientHelloResponse, NameType, SniError, Ssl, SslAcceptor, SslAlert, SslConnector,
+    SslMethod, SslRef, SslVersion,
 };
+use sha2::{Digest, Sha256};
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -25,15 +27,54 @@ pub(super) fn acceptor(
     #[cfg(target_os = "linux")]
     builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
     disable_release_buffers(&mut builder);
-    if certificates.hosts.len() == 1
-        && certificates.hosts[0].client_auth.mode == crate::security::mtls::Mode::Off
+    if !certificates.hosts.is_empty()
+        && certificates
+            .hosts
+            .iter()
+            .all(|host| host.client_auth.mode == crate::security::mtls::Mode::Off)
     {
-        // Each publication owns new ticket keys and an isolated cache. Withdrawn
-        // certificates cannot authenticate new connections through an old session.
-        let mut session_id = [0; 32];
-        openssl::rand::rand_bytes(&mut session_id)?;
-        builder.set_session_id_context(&session_id)?;
+        // Each certificate/policy publication owns new ticket keys, an isolated
+        // cache, and a fresh per-(generation, matched host, normalized SNI)
+        // session_id_context set in ClientHello before ticket/session lookup.
+        // This guarantees TLS 1.2 and TLS 1.3 tickets cannot cross-resume
+        // between SNI hosts or across certificate rotations; any mTLS host
+        // disables resumption completely.
+        let mut acceptor_nonce = [0; 32];
+        openssl::rand::rand_bytes(&mut acceptor_nonce)?;
+        builder.set_session_id_context(&acceptor_nonce)?;
         builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::SERVER);
+        let ch_certs = certificates.clone();
+        builder.set_client_hello_callback(move |ssl, alert| {
+            let Ok(sni) = client_hello_sni(ssl) else {
+                *alert = SslAlert::DECODE_ERROR;
+                return Err(openssl::error::ErrorStack::get());
+            };
+            let sni = sni.unwrap_or("");
+            let Some((host_id, host)) = ch_certs.select(sni) else {
+                *alert = SslAlert::UNRECOGNIZED_NAME;
+                return Err(openssl::error::ErrorStack::get());
+            };
+            let Some(cert) = host.certificate.as_ref() else {
+                *alert = SslAlert::UNRECOGNIZED_NAME;
+                return Err(openssl::error::ErrorStack::get());
+            };
+            if cert.valid_time().is_err() {
+                *alert = SslAlert::UNRECOGNIZED_NAME;
+                return Err(openssl::error::ErrorStack::get());
+            }
+            let normalized = crate::certificates::normalize_sni(sni);
+            let mut hasher = Sha256::new();
+            hasher.update(acceptor_nonce);
+            hasher.update((host_id as u64).to_be_bytes());
+            hasher.update(b"\0");
+            hasher.update(normalized.as_bytes());
+            let sid_ctx: [u8; 32] = hasher.finalize().into();
+            if !set_ssl_session_id_context(ssl, &sid_ctx) {
+                // OpenSSL initializes `*alert` to `SSL_AD_INTERNAL_ERROR` before invoking the callback.
+                return Err(openssl::error::ErrorStack::get());
+            }
+            Ok(ClientHelloResponse::SUCCESS)
+        });
     } else {
         builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
         builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
@@ -52,6 +93,96 @@ pub(super) fn acceptor(
         openssl::ssl::select_next_proto(protocols, offered).ok_or(AlpnError::NOACK)
     });
     Ok(builder.build())
+}
+
+fn client_hello_sni(ssl: &SslRef) -> std::result::Result<Option<&str>, ()> {
+    unsafe extern "C" {
+        fn SSL_client_hello_get0_ext(
+            ssl: *mut libc::c_void,
+            ext_type: libc::c_uint,
+            out: *mut *const u8,
+            outlen: *mut usize,
+        ) -> libc::c_int;
+    }
+    const TLSEXT_TYPE_SERVER_NAME: libc::c_uint = 0;
+    let mut ptr = std::ptr::null();
+    let mut len = 0usize;
+    let present = unsafe {
+        SSL_client_hello_get0_ext(
+            std::ptr::from_ref(ssl).cast_mut().cast(),
+            TLSEXT_TYPE_SERVER_NAME,
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if present == 0 {
+        return Ok(None);
+    }
+    if ptr.is_null() {
+        return Err(());
+    }
+    // Safety: OpenSSL guarantees `ptr` points to `len` valid bytes of the
+    // ClientHello buffer for the duration of the client hello callback.
+    let ext = unsafe { std::slice::from_raw_parts(ptr, len) };
+    parse_client_hello_sni_ext(ext)
+}
+
+/// Pure RFC 6066 `ServerNameList` parser used in `client_hello_callback` before
+/// OpenSSL resolves session tickets/caches. Rejects truncated framing, empty
+/// `host_name`, embedded NULs, and duplicate `host_name` entries.
+pub(crate) fn parse_client_hello_sni_ext(ext: &[u8]) -> std::result::Result<Option<&str>, ()> {
+    if ext.len() < 2 {
+        return Err(());
+    }
+    let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+    if list_len + 2 != ext.len() {
+        return Err(());
+    }
+    let mut pos = 2;
+    let mut found: Option<&str> = None;
+    while pos < ext.len() {
+        if ext.len() - pos < 3 {
+            return Err(());
+        }
+        let name_type = ext[pos];
+        let name_len = u16::from_be_bytes([ext[pos + 1], ext[pos + 2]]) as usize;
+        pos += 3;
+        if ext.len() - pos < name_len {
+            return Err(());
+        }
+        if name_type == 0 {
+            // RFC 6066 forbids empty host_name, duplicate name_type=0 entries,
+            // and embedded NULs (which would diverge from OpenSSL's C-string API).
+            if name_len == 0 || found.is_some() {
+                return Err(());
+            }
+            let raw = &ext[pos..pos + name_len];
+            if raw.contains(&0) {
+                return Err(());
+            }
+            let name = std::str::from_utf8(raw).map_err(|_| ())?;
+            found = Some(name);
+        }
+        pos += name_len;
+    }
+    Ok(found)
+}
+
+fn set_ssl_session_id_context(ssl: &mut SslRef, sid_ctx: &[u8; 32]) -> bool {
+    unsafe extern "C" {
+        fn SSL_set_session_id_context(
+            ssl: *mut libc::c_void,
+            sid_ctx: *const u8,
+            sid_ctx_len: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    unsafe {
+        SSL_set_session_id_context(
+            std::ptr::from_ref(ssl).cast_mut().cast(),
+            sid_ctx.as_ptr(),
+            sid_ctx.len() as libc::c_uint,
+        ) == 1
+    }
 }
 
 fn install_certificate(ssl: &mut SslRef, certificates: &TlsHosts) -> Result<()> {
@@ -88,7 +219,7 @@ pub(crate) async fn accept_ssl(
     Ok(stream)
 }
 
-pub(super) fn connector(transport: &Transport) -> Result<SslConnector> {
+pub(crate) fn connector(transport: &Transport) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     transport.tls_policy.apply_openssl(
@@ -129,7 +260,7 @@ pub(super) fn connector(transport: &Transport) -> Result<SslConnector> {
     Ok(builder.build())
 }
 
-pub(super) async fn connect(
+pub(crate) async fn connect(
     connector: &SslConnector,
     name: &str,
     socket: TcpStream,
@@ -717,35 +848,7 @@ mod tests {
         openssl::pkey::PKey<openssl::pkey::Private>,
         crate::model::Certificate,
     ) {
-        let key =
-            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut builder = openssl::x509::X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder
-            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        let san = openssl::x509::extension::SubjectAlternativeName::new()
-            .dns("localhost")
-            .build(&builder.x509v3_context(None, None))
-            .unwrap();
-        builder.append_extension(san).unwrap();
-        builder
-            .sign(&key, openssl::hash::MessageDigest::sha256())
-            .unwrap();
-        let cert = builder.build();
-        let pem = cert.to_pem().unwrap();
-        let key_pem = key.private_key_to_pem_pkcs8().unwrap();
-        let model_cert = crate::model::Certificate::parse(&pem, &key_pem).unwrap();
-        (cert, key, model_cert)
+        crate::certificates::test_self_signed("localhost", &["localhost"], &[], 1)
     }
 
     async fn openssl_handshake_pair(
@@ -901,6 +1004,185 @@ mod tests {
                 crate::tls_policy::openssl_negotiated_group(cli_tls.ssl()),
                 Some(expected_group)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_sni_resumption_isolates_hosts_rotations_and_mtls() {
+        use openssl::ssl::{SslConnector, SslMethod, SslSession, SslVerifyMode};
+        use openssl::x509::X509;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (cert_a, _, model_a) =
+            crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 1);
+        let (cert_b, _, model_b) =
+            crate::certificates::test_self_signed("b.example.test", &["b.example.test"], &[], 1);
+        let model_a = Arc::new(model_a);
+        let model_b = Arc::new(model_b);
+        let addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let listener = ListenerConfig {
+            address: addr,
+            tls: true,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        };
+
+        let make_acceptor = |mtls_on_b: bool| {
+            let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
+            snap.certificates.push(crate::model::TlsHost {
+                listener: addr,
+                name: "a.example.test".into(),
+                ingress: false,
+                default: true,
+                certificate: Some(model_a.clone()),
+                client_auth: Default::default(),
+            });
+            snap.certificates.push(crate::model::TlsHost {
+                listener: addr,
+                name: "b.example.test".into(),
+                ingress: false,
+                default: false,
+                certificate: Some(model_b.clone()),
+                client_auth: if mtls_on_b {
+                    let mut policy = crate::security::mtls::Policy {
+                        mode: crate::security::mtls::Mode::Required,
+                        ..Default::default()
+                    };
+                    policy
+                        .set_ca(String::from_utf8(cert_b.to_pem().unwrap()).unwrap())
+                        .unwrap();
+                    policy
+                } else {
+                    Default::default()
+                },
+            });
+            snap.reindex();
+            acceptor(snap.tls_names(addr).unwrap().clone(), &listener).unwrap()
+        };
+
+        fn make_client(
+            ca_a: &X509,
+            ca_b: &X509,
+            version: SslVersion,
+        ) -> (SslConnector, Arc<std::sync::Mutex<Option<SslSession>>>) {
+            let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
+            cli_b.set_min_proto_version(Some(version)).unwrap();
+            cli_b.set_max_proto_version(Some(version)).unwrap();
+            cli_b.set_verify(SslVerifyMode::PEER);
+            let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
+            store.add_cert(ca_a.clone()).unwrap();
+            store.add_cert(ca_b.clone()).unwrap();
+            cli_b.set_cert_store(store.build());
+            let captured = Arc::new(std::sync::Mutex::new(None::<SslSession>));
+            let cap_clone = captured.clone();
+            cli_b.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::CLIENT);
+            cli_b.set_new_session_callback(move |_, sess| {
+                *cap_clone.lock().unwrap() = Some(sess);
+            });
+            (cli_b.build(), captured)
+        }
+
+        async fn handshake(
+            srv_acceptor: &SslAcceptor,
+            cli_conn: &SslConnector,
+            captured: &Arc<std::sync::Mutex<Option<SslSession>>>,
+            sni: &str,
+            prev: Option<&SslSession>,
+        ) -> (bool, Option<SslSession>, Vec<u8>) {
+            *captured.lock().unwrap() = None;
+            let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cli_tcp = TcpStream::connect(sock.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (srv_tcp, _) = sock.accept().await.unwrap();
+
+            let mut ssl = cli_conn.configure().unwrap().into_ssl(sni).unwrap();
+            if let Some(sess) = prev {
+                unsafe { ssl.set_session(sess).unwrap() };
+            }
+            let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
+            let srv_fut = async move {
+                let mut srv = accept(srv_acceptor, srv_tcp).await.unwrap();
+                srv.write_all(b"ok").await.unwrap();
+                let mut eof = [0u8; 8];
+                let _ = srv.read(&mut eof).await;
+                let _ = srv.shutdown().await;
+            };
+            let cli_fut = async move {
+                futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
+                    .await
+                    .unwrap();
+                let mut buf = [0u8; 8];
+                let _ = cli_stream.read(&mut buf).await.unwrap();
+                let reused = cli_stream.ssl().session_reused();
+                let peer_der = cli_stream
+                    .ssl()
+                    .peer_certificate()
+                    .unwrap()
+                    .to_der()
+                    .unwrap();
+                let sess = captured
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .or_else(|| cli_stream.ssl().session().map(|s| s.to_owned()));
+                let _ = cli_stream.shutdown().await;
+                (reused, sess, peer_der)
+            };
+            let ((), out) = tokio::join!(srv_fut, cli_fut);
+            out
+        }
+
+        let acc1 = make_acceptor(false);
+        for ver in [SslVersion::TLS1_3, SslVersion::TLS1_2] {
+            let (cli_conn, captured) = make_client(&cert_a, &cert_b, ver);
+            let (r1, s1, der1) =
+                handshake(&acc1, &cli_conn, &captured, "a.example.test", None).await;
+            assert!(!r1);
+            assert_eq!(der1, cert_a.to_der().unwrap());
+            let sess_a = s1.expect("multi-SNI listener must issue session/ticket");
+
+            let (r2, _, der2) =
+                handshake(&acc1, &cli_conn, &captured, "a.example.test", Some(&sess_a)).await;
+            assert!(r2, "same host must resume on multi-SNI listener ({ver:?})");
+            assert_eq!(der2, cert_a.to_der().unwrap());
+
+            // Presenting host A's session ticket for host B must NOT cross-resume host A.
+            let (r_cross, _, der_cross) =
+                handshake(&acc1, &cli_conn, &captured, "b.example.test", Some(&sess_a)).await;
+            assert!(
+                !r_cross,
+                "cross-SNI session ticket must not resume another host ({ver:?})"
+            );
+            assert_eq!(der_cross, cert_b.to_der().unwrap());
+
+            // New acceptor generation (cert/policy rotation) must invalidate old sessions.
+            let acc2 = make_acceptor(false);
+            let (r_rot, _, _) =
+                handshake(&acc2, &cli_conn, &captured, "a.example.test", Some(&sess_a)).await;
+            assert!(
+                !r_rot,
+                "rotated acceptor must invalidate previous multi-SNI session ({ver:?})"
+            );
+        }
+
+        // If any host enables mTLS, resumption must stay completely disabled on that listener.
+        let acc_mtls = make_acceptor(true);
+        let (cli_conn, captured) = make_client(&cert_a, &cert_b, SslVersion::TLS1_3);
+        let (r1, s1, _) = handshake(&acc_mtls, &cli_conn, &captured, "a.example.test", None).await;
+        assert!(!r1);
+        if let Some(sess) = s1 {
+            let (r2, _, _) = handshake(
+                &acc_mtls,
+                &cli_conn,
+                &captured,
+                "a.example.test",
+                Some(&sess),
+            )
+            .await;
+            assert!(!r2, "listener with any mTLS host must disable resumption");
         }
     }
 }

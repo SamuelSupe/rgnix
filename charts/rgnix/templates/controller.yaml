@@ -14,6 +14,12 @@
 {{- end }}
 {{- $hyper := mergeOverwrite (dict "maxConnections" 16384 "maxConnectionsPerIp" 0 "maxConnectionsPerListener" 0 "maxHandshakes" 0 "maxHandshakesPerIp" 0 "workerStallTimeoutSeconds" 5 "http3" false) (default dict .Values.hyper) (default dict .Values.experimentalHyper) }}
 {{- $storage := mergeOverwrite (dict "cache" (dict "enabled" false "maxSizeBytes" 268435456 "inactiveSeconds" 600) "uploadTemp" (dict "enabled" false)) (default dict .Values.storage) }}
+{{- $artifacts := mergeOverwrite (dict "allowedRegistries" (list) "allowedHosts" (list) "cache" (dict "enabled" false "maxSizeBytes" 134217728) "caConfigMap" (dict "name" "" "key" "ca.crt")) (default dict .Values.artifacts) }}
+{{- $tls := mergeOverwrite (dict "requirePqc" false) (default dict .Values.tls) }}
+{{- $pdb := mergeOverwrite (dict "enabled" true "minAvailable" 1) (default dict .Values.pdb) }}
+{{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
+{{- $adminTls := dig "tlsSecret" "" (default dict .Values.admin) }}
+{{- $adminScheme := ternary "HTTPS" "HTTP" (ne $adminTls "") }}
 {{- if eq (dig "enabled" "" (default dict .Values.experimentalHyper) | toString) "false" }}
 {{- fail "Hyper is required; remove experimentalHyper.enabled=false" }}
 {{- end }}
@@ -245,11 +251,30 @@ spec:
       app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       labels:
         app.kubernetes.io/name: rgnix
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       serviceAccountName: {{ .Release.Name }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       terminationGracePeriodSeconds: {{ $shutdown.terminationGracePeriodSeconds }}
       topologySpreadConstraints:
         - maxSkew: 1
@@ -322,6 +347,29 @@ spec:
             {{- if $storage.uploadTemp.enabled }}
             - --upload-temp-dir=/var/cache/rgnix/uploads
             {{- end }}
+            {{- range $artifacts.allowedRegistries }}
+            - --allowed-artifact-registry={{ . }}
+            {{- end }}
+            {{- range $artifacts.allowedHosts }}
+            - --allowed-artifact-host={{ . }}
+            {{- end }}
+            {{- if $artifacts.cache.enabled }}
+            - --plugin-cache-dir=/var/cache/rgnix/plugins
+            - --plugin-cache-max-bytes={{ $artifacts.cache.maxSizeBytes }}
+            {{- end }}
+            {{- if $artifacts.caConfigMap.name }}
+            - --artifact-ca-file=/etc/rgnix/artifact-ca/ca.crt
+            {{- end }}
+            {{- if $tls.requirePqc }}
+            - --require-pqc
+            {{- end }}
+            {{- if $adminTls }}
+            - --admin-tls-cert=/etc/rgnix/admin-tls/tls.crt
+            - --admin-tls-key=/etc/rgnix/admin-tls/tls.key
+            {{- end }}
+            {{- if $xdpBan.enabled }}
+            - --ebpf-ban-socket={{ printf "%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename }}
+            {{- end }}
             {{- if ne .Values.upstreamKeepalivePoolSize nil }}
             - --upstream-keepalive-pool-size={{ .Values.upstreamKeepalivePoolSize }}
             {{- end }}
@@ -358,6 +406,9 @@ spec:
             {{- end }}
             {{- if .Values.tenancy.policyConfigMap.name }}
             - --tenant-policy-file=/etc/rgnix/tenancy/policy.json
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
             {{- end }}
           env:
             - name: RGNIX_ENGINE
@@ -404,6 +455,9 @@ spec:
               value: /etc/rgnix/trace-ca/ca.crt
             {{- end }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -429,17 +483,20 @@ spec:
             httpGet:
               path: /healthz
               port: admin
+              scheme: {{ $adminScheme }}
             failureThreshold: 60
             periodSeconds: 2
           readinessProbe:
             httpGet:
               path: /readyz
               port: admin
+              scheme: {{ $adminScheme }}
             periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /healthz
               port: admin
+              scheme: {{ $adminScheme }}
             periodSeconds: 10
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -454,9 +511,23 @@ spec:
           volumeMounts:
             - name: drain
               mountPath: /var/run/rgnix
-            {{- if or $storage.cache.enabled $storage.uploadTemp.enabled }}
+            {{- if or $storage.cache.enabled $storage.uploadTemp.enabled $artifacts.cache.enabled }}
             - name: cache-storage
               mountPath: /var/cache/rgnix
+            {{- end }}
+            {{- if $artifacts.caConfigMap.name }}
+            - name: artifact-ca
+              mountPath: /etc/rgnix/artifact-ca
+              readOnly: true
+            {{- end }}
+            {{- if $adminTls }}
+            - name: admin-tls
+              mountPath: /etc/rgnix/admin-tls
+              readOnly: true
+            {{- end }}
+            {{- if $xdpBan.enabled }}
+            - name: xdp-ban-socket
+              mountPath: {{ $xdpBan.hostPath | quote }}
             {{- end }}
             {{- if .Values.admission.enabled }}
             - name: admission-tls
@@ -562,15 +633,38 @@ spec:
               - key: {{ .Values.admin.tokenSecret.key | quote }}
                 path: token
         {{- end }}
-        {{- if or $storage.cache.enabled $storage.uploadTemp.enabled }}
+        {{- if or $storage.cache.enabled $storage.uploadTemp.enabled $artifacts.cache.enabled }}
         - name: cache-storage
           emptyDir: {}
+        {{- end }}
+        {{- if $artifacts.caConfigMap.name }}
+        - name: artifact-ca
+          configMap:
+            name: {{ $artifacts.caConfigMap.name | quote }}
+            items:
+              - key: {{ $artifacts.caConfigMap.key | quote }}
+                path: ca.crt
+        {{- end }}
+        {{- if $adminTls }}
+        - name: admin-tls
+          secret:
+            secretName: {{ $adminTls | quote }}
+        {{- end }}
+        {{- if $xdpBan.enabled }}
+        - name: xdp-ban-socket
+          hostPath:
+            path: {{ $xdpBan.hostPath | quote }}
+            type: DirectoryOrCreate
         {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   type: {{ .Values.service.type }}
   {{- if or (eq .Values.service.type "LoadBalancer") (eq .Values.service.type "NodePort") }}
@@ -598,17 +692,19 @@ spec:
       targetPort: http3
       protocol: UDP
     {{- end }}
+{{- if and $pdb.enabled (gt (int .Values.replicaCount) 1) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: {{ .Release.Name }}
 spec:
-  minAvailable: 1
+  minAvailable: {{ $pdb.minAvailable }}
   selector:
     matchLabels:
       app.kubernetes.io/name: rgnix
       app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
 
 {{- if .Values.admission.enabled }}
 ---
@@ -647,13 +743,15 @@ webhooks:
         expression: >-
           {{- if eq .Values.mode "gateway" }}
           [object, oldObject].exists(o, o != null &&
-            (request.kind.kind == 'Gateway' ?
-              o.metadata.namespace == {{ .Release.Namespace | squote }} && o.metadata.name == {{ default .Release.Name .Values.gateway.name | squote }} :
-              has(o.spec.parentRefs) && o.spec.parentRefs.exists(p,
-                (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
-                (!has(p.kind) || p.kind == 'Gateway') &&
-                p.name == {{ default .Release.Name .Values.gateway.name | squote }} &&
-                (has(p.namespace) ? p.namespace : o.metadata.namespace) == {{ .Release.Namespace | squote }})))
+            (request.kind.group == 'rgnix.io' && request.kind.kind == 'RoutePolicy' ?
+              true :
+              request.kind.kind == 'Gateway' ?
+                o.metadata.namespace == {{ .Release.Namespace | squote }} && o.metadata.name == {{ default .Release.Name .Values.gateway.name | squote }} :
+                has(o.spec.parentRefs) && o.spec.parentRefs.exists(p,
+                  (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
+                  (!has(p.kind) || p.kind == 'Gateway') &&
+                  p.name == {{ default .Release.Name .Values.gateway.name | squote }} &&
+                  (has(p.namespace) ? p.namespace : o.metadata.namespace) == {{ .Release.Namespace | squote }})))
           {{- else }}
           [object, oldObject].exists(o, o != null &&
             (has(o.spec.ingressClassName) ? o.spec.ingressClassName == {{ .Values.ingressClass | squote }} : {{ .Values.defaultIngressClass }}))
@@ -685,7 +783,7 @@ webhooks:
         scope: Namespaced
       {{- if eq .Values.mode "gateway" }}
       - apiGroups: [rgnix.io]
-        apiVersions: [v1alpha1]
+        apiVersions: [v1beta1, v1alpha1]
         operations: [CREATE, UPDATE]
         resources: [routepolicies]
         scope: Namespaced

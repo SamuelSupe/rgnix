@@ -9,22 +9,58 @@ use super::{
 use crate::{model::*, runtime::Shared, script::CompiledScript};
 use anyhow::{Context, Result, ensure};
 use k8s_openapi::api::{
-    core::v1::Service,
+    core::v1::{Secret, Service},
     discovery::v1::EndpointSlice,
     networking::v1::{IngressServiceBackend, ServiceBackendPort},
 };
 use kube::{ResourceExt, core::DynamicObject};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
+type TypedEntries<T> = HashMap<usize, (Arc<DynamicObject>, Arc<T>)>;
+
 #[derive(Clone, Default)]
-pub(super) struct History {
+struct TypedCache {
+    services: TypedEntries<Service>,
+    slices: TypedEntries<EndpointSlice>,
+    secrets: TypedEntries<Secret>,
+}
+
+fn convert_cached<T: serde::de::DeserializeOwned>(
+    items: &[Arc<DynamicObject>],
+    prev: &TypedEntries<T>,
+) -> (Vec<Arc<T>>, TypedEntries<T>) {
+    let mut out = Vec::with_capacity(items.len());
+    let mut next = HashMap::with_capacity(items.len());
+    for obj in items {
+        let key = Arc::as_ptr(obj) as usize;
+        if let Some((cached_dyn, cached_typed)) = prev.get(&key)
+            && Arc::ptr_eq(cached_dyn, obj)
+        {
+            out.push(cached_typed.clone());
+            next.insert(key, (cached_dyn.clone(), cached_typed.clone()));
+            continue;
+        }
+        if let Ok(value) = serde_json::to_value(obj)
+            && let Ok(parsed) = serde_json::from_value::<T>(value)
+        {
+            let arc = Arc::new(parsed);
+            out.push(arc.clone());
+            next.insert(key, (obj.clone(), arc));
+        }
+    }
+    (out, next)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct History {
     scripts: BTreeMap<String, GoodScript>,
     pending_restores: BTreeSet<String>,
     pub(super) strict: Option<String>,
+    typed: TypedCache,
 }
 #[derive(Clone)]
 struct GoodScript {
@@ -83,7 +119,7 @@ impl History {
             .collect()
     }
 }
-pub(super) struct Built {
+pub(crate) struct Built {
     pub snapshot: RuntimeSnapshot,
     pub updates: Vec<Update>,
 }
@@ -133,9 +169,15 @@ fn extract_pull_auth(
     resources: &Resources,
     ns: &str,
     secret_name: &str,
+    artifact_url: &str,
 ) -> Result<crate::script::artifact::PullAuth> {
     let secret = find(resources, "Secret", ns, secret_name)
         .with_context(|| format!("artifact pullSecretRef {secret_name} missing"))?;
+    if let Some(raw) = secret_data_field(secret, ".dockerconfigjson")
+        .or_else(|| secret_data_field(secret, ".dockercfg"))
+    {
+        return crate::script::artifact::parse_dockerconfigjson(&raw, artifact_url);
+    }
     if let Some(token) = secret_data_field(secret, "token") {
         let token = String::from_utf8(token).context("pull secret token must be UTF-8")?;
         return Ok(crate::script::artifact::PullAuth::Bearer(token));
@@ -149,7 +191,9 @@ fn extract_pull_auth(
             password: String::from_utf8(p).context("pull secret password must be UTF-8")?,
         });
     }
-    anyhow::bail!("pullSecretRef {secret_name} must contain token or username/password")
+    anyhow::bail!(
+        "pullSecretRef {secret_name} must contain .dockerconfigjson, token, or username/password"
+    )
 }
 
 fn extract_public_key_pem(resources: &Resources, ns: &str, name: &str) -> Result<Vec<u8>> {
@@ -219,7 +263,7 @@ fn script(
         let pull_auth = artifact
             .pull_secret_ref
             .as_deref()
-            .map(|name| extract_pull_auth(resources, &ns, name))
+            .map(|name| extract_pull_auth(resources, &ns, name, &artifact.url))
             .transpose()?;
         let public_key_pem = artifact
             .signature
@@ -556,7 +600,7 @@ pub(super) fn parent_targets(parent: &Reference, route_ns: &str, options: &Optio
         && parent.name == options.name
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     resources: &Resources,
     options: &Options,
     shared: &Shared,
@@ -687,39 +731,28 @@ pub(super) fn build(
             active.push((index, routing.listeners.len() - 1, valid));
         }
     }
-    let services: Vec<Arc<Service>> = objects(resources, "Service")
-        .iter()
-        .filter_map(|s| {
-            serde_json::from_value(serde_json::to_value(s).ok()?)
-                .ok()
-                .map(Arc::new)
-        })
-        .collect();
-    let slices: Vec<Arc<EndpointSlice>> = objects(resources, "EndpointSlice")
-        .iter()
-        .filter_map(|s| {
-            serde_json::from_value(serde_json::to_value(s).ok()?)
-                .ok()
-                .map(Arc::new)
-        })
-        .collect();
+    let (services, next_services) =
+        convert_cached(objects(resources, "Service"), &history.typed.services);
+    let (slices, next_slices) =
+        convert_cached(objects(resources, "EndpointSlice"), &history.typed.slices);
+    let (secrets, next_secrets) =
+        convert_cached(objects(resources, "Secret"), &history.typed.secrets);
+    history.typed = TypedCache {
+        services: next_services,
+        slices: next_slices,
+        secrets: next_secrets,
+    };
     let dependencies = crate::ingress::Resources {
         ingresses: vec![],
         classes: vec![],
         services,
         slices,
-        secrets: objects(resources, "Secret")
-            .iter()
-            .filter_map(|s| {
-                serde_json::from_value(serde_json::to_value(s).ok()?)
-                    .ok()
-                    .map(Arc::new)
-            })
-            .collect(),
+        secrets,
         maps: vec![],
     };
     let backend_index =
-        crate::ingress::BackendResources::new(&dependencies.services, &dependencies.slices);
+        crate::ingress::BackendResources::new(&dependencies.services, &dependencies.slices)
+            .with_secrets(&dependencies.secrets);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
     let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
     let controls = shared.controls.active.load_full();
@@ -731,7 +764,15 @@ pub(super) fn build(
         .into_iter()
         .flat_map(|kind| objects(resources, kind).iter().map(move |o| (kind, o)))
         .collect();
-    route_objects.sort_by_key(|(_, o)| (o.creation_timestamp(), o.namespace(), o.name_any()));
+    // Timestamped cluster routes strictly sort ahead of untimestamped drafts (CE-20).
+    route_objects.sort_by_key(|(_, o)| {
+        (
+            o.creation_timestamp().is_none(),
+            o.creation_timestamp(),
+            o.namespace(),
+            o.name_any(),
+        )
+    });
     for (kind, object) in route_objects {
         let ns = object.namespace().unwrap_or_default();
         let parsed = serde_json::from_value::<RouteSpec>(object.data["spec"].clone());
@@ -1647,6 +1688,7 @@ mod tests {
             allowed_registries: vec!["https://artifacts.internal/plugins/".into()],
             allowed_hosts: vec![],
             cache_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
         });
         let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
             address: "127.0.0.1:18081".parse().unwrap(),

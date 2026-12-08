@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "0.7.0"
+  tag: "1.0.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress
@@ -25,11 +25,24 @@ defaultIngressClass: false
 watchNamespaces: []
 service:
   type: LoadBalancer
+  annotations: {}
   loadBalancerClass: ""
   allocateLoadBalancerNodePorts: true
   httpPort: 80
   httpsPort: 443
   externalTrafficPolicy: Cluster
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+extraArgs: []
+extraEnv: []
+pdb:
+  enabled: true
+  minAvailable: 1
+tls:
+  requirePqc: false
 metrics:
   enabled: true
   serviceMonitor:
@@ -37,6 +50,7 @@ metrics:
     labels: {}
     interval: 30s
     scrapeTimeout: 10s
+    tlsConfig: {}
 resources:
   requests:
     cpu: 100m
@@ -73,6 +87,16 @@ storage:
     inactiveSeconds: 600
   uploadTemp:
     enabled: false
+# Optional Gateway Wasm plugin artifact allowlist, disk cache and custom CA.
+artifacts:
+  allowedRegistries: []
+  allowedHosts: []
+  cache:
+    enabled: false
+    maxSizeBytes: 134217728
+  caConfigMap:
+    name: ""
+    key: ca.crt
 upstreamKeepalivePoolSize: null
 maxInflight: 1024
 maxPluginInstances: 32
@@ -89,6 +113,8 @@ tenancy:
     name: ""
     key: policy.json
 admin:
+  # Optional TLS Secret (tls.crt/tls.key) for HTTPS on the :9090 management listener.
+  tlsSecret: ""
   usersSecret:
     name: ""
     key: users.json
@@ -161,6 +187,10 @@ xdp:
   tolerations: []
   otlpLogsEndpoint: ""
   otlpHeadersSecret: ""
+  banSocket:
+    enabled: false
+    hostPath: /run/rgnix-xdp-bans
+    filename: ban.sock
   resources:
     requests:
       cpu: 50m

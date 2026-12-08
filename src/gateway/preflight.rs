@@ -17,20 +17,55 @@ pub(crate) struct PreviewInput {
     pub(super) history: Arc<build::History>,
 }
 
+#[cfg(test)]
+impl PreviewInput {
+    pub(crate) fn for_test(options: Options, resources: Resources) -> Self {
+        Self {
+            options,
+            resources,
+            history: Arc::new(Default::default()),
+        }
+    }
+}
+
 fn kind(candidate: &DynamicObject) -> Result<&str> {
     let types = candidate
         .types
         .as_ref()
         .context("apiVersion and kind are required")?;
-    if types.api_version == "rgnix.io/v1alpha1" && types.kind == super::route_policy::POLICY_KIND {
+    if super::route_policy::is_supported_api_version(&types.api_version)
+        && types.kind == super::route_policy::POLICY_KIND
+    {
         return Ok(&types.kind);
     }
     ensure!(
         types.api_version == "gateway.networking.k8s.io/v1"
             && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()),
-        "expected a v1 Gateway, HTTPRoute, GRPCRoute or rgnix.io/v1alpha1 RoutePolicy"
+        "expected a v1 Gateway, HTTPRoute, GRPCRoute or rgnix.io/v1beta1 (or deprecated v1alpha1) RoutePolicy"
     );
     Ok(&types.kind)
+}
+
+fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
+    let targets = candidate.data["spec"]["targetRefs"].as_array()?;
+    if targets.len() != 1 {
+        return None;
+    }
+    let target = &targets[0];
+    let group = target["group"].as_str().unwrap_or(super::GROUP);
+    let kind = target["kind"].as_str()?;
+    let name = target["name"].as_str()?;
+    if group == super::GROUP
+        && matches!(kind, "HTTPRoute" | "GRPCRoute")
+        && !name.is_empty()
+        && target.get("namespace").is_none()
+        && target.get("sectionName").is_none()
+        && target.get("port").is_none()
+    {
+        Some((kind.to_owned(), name.to_owned()))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool> {
@@ -50,6 +85,22 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
         return Ok(false);
     }
     if kind == super::route_policy::POLICY_KIND {
+        // If the referenced route exists in cache and explicitly targets a different
+        // Gateway, leave validation to that Gateway controller rather than rejecting it.
+        if let Some((target_kind, target_name)) = policy_target(candidate)
+            && let Some(route_obj) = find(&input.resources, &target_kind, &namespace, &target_name)
+        {
+            let parents: Vec<super::spec::Reference> =
+                serde_json::from_value(route_obj.data["spec"]["parentRefs"].clone())
+                    .unwrap_or_default();
+            if !parents.is_empty()
+                && !parents
+                    .iter()
+                    .any(|p| build::parent_targets(p, &namespace, &input.options))
+            {
+                return Ok(false);
+            }
+        }
         return Ok(true);
     }
     let parents: Vec<super::spec::Reference> =
@@ -61,6 +112,17 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
 
 pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<Value> {
     let kind = kind(&candidate)?.to_owned();
+    let mut warnings = vec![];
+    if kind == super::route_policy::POLICY_KIND
+        && candidate
+            .types
+            .as_ref()
+            .is_some_and(|t| t.api_version == super::route_policy::LEGACY_POLICY_API_VERSION)
+    {
+        warnings.push(json!(
+            "rgnix.io/v1alpha1 RoutePolicy is deprecated; migrate manifests to rgnix.io/v1beta1"
+        ));
+    }
     ensure!(
         managed(shared, &candidate)?,
         "resource does not target this Gateway or watch scope"
@@ -93,8 +155,17 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
             k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::chrono::Utc::now()),
         );
     }
+    let target_route = if kind == super::route_policy::POLICY_KIND {
+        policy_target(&candidate)
+    } else {
+        None
+    };
     let mut history = Arc::unwrap_or_clone(input.history);
-    history.strict = candidate.uid();
+    history.strict = target_route
+        .as_ref()
+        .and_then(|(t_kind, t_name)| find(&input.resources, t_kind, &namespace, t_name))
+        .and_then(|obj| obj.uid())
+        .or_else(|| candidate.uid());
     input.resources.upsert(&kind, Arc::new(candidate));
     let isolated = shared.preview();
     let (built, _) = build::build(&input.resources, &input.options, &isolated, history);
@@ -106,6 +177,12 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
             && update.object.name_any() == name
         {
             reported = true;
+            collect_errors(&update.status, &mut errors);
+        } else if let Some((t_kind, t_name)) = &target_route
+            && update.kind == t_kind.as_str()
+            && update.object.namespace().as_deref() == Some(&namespace)
+            && update.object.name_any() == *t_name
+        {
             collect_errors(&update.status, &mut errors);
         }
     }
@@ -120,7 +197,7 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         &built.snapshot,
         (kind != "Gateway").then_some(namespace),
         errors,
-        vec![],
+        warnings,
     )
 }
 

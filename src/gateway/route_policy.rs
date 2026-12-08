@@ -1,4 +1,4 @@
-//! Gateway API Policy Attachment CRD (`rgnix.io/v1alpha1`, kind `RoutePolicy`).
+//! Gateway API Policy Attachment CRD (`rgnix.io/v1beta1`, legacy `rgnix.io/v1alpha1`, kind `RoutePolicy`).
 //!
 //! Replaces multiline JSON annotations with strongly typed, schema-validated Kubernetes YAML
 //! targeting `HTTPRoute` or `GRPCRoute` resources in the same namespace.
@@ -17,8 +17,19 @@ use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 
 pub const POLICY_GROUP: &str = "rgnix.io";
-pub const POLICY_VERSION: &str = "v1alpha1";
+pub const POLICY_VERSION: &str = "v1beta1";
+pub const LEGACY_POLICY_VERSION: &str = "v1alpha1";
+pub const POLICY_API_VERSION: &str = "rgnix.io/v1beta1";
+pub const LEGACY_POLICY_API_VERSION: &str = "rgnix.io/v1alpha1";
 pub const POLICY_KIND: &str = "RoutePolicy";
+
+pub fn is_supported_version(version: &str) -> bool {
+    matches!(version, POLICY_VERSION | LEGACY_POLICY_VERSION)
+}
+
+pub fn is_supported_api_version(api_version: &str) -> bool {
+    matches!(api_version, POLICY_API_VERSION | LEGACY_POLICY_API_VERSION)
+}
 
 type Target = (String, String, String); // (namespace, kind, name)
 
@@ -174,6 +185,8 @@ pub struct ExternalRateSpec {
     pub descriptor_key: Option<String>,
     #[serde(default = "default_true")]
     pub headers_passthrough: bool,
+    #[serde(default)]
+    pub ca_secret: Option<String>,
 }
 fn default_ip() -> String {
     "ip".into()
@@ -287,6 +300,10 @@ pub struct UpstreamSpec {
     pub ca_secret: Option<String>,
     #[serde(default)]
     pub client_secret: Option<String>,
+    #[serde(default)]
+    pub ssl_pqc: Option<String>,
+    #[serde(default)]
+    pub ssl_groups: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -515,6 +532,12 @@ fn apply_spec_fields(
                 .clone()
                 .unwrap_or_else(|| key.default_descriptor_key());
             let timeout = crate::config::duration(&ext.timeout)?;
+            if let Some(ca) = &ext.ca_secret {
+                ensure!(
+                    crate::tenancy::namespace_name(ca),
+                    "invalid external rateLimit caSecret name"
+                );
+            }
             let parsed = traffic::ExternalRateLimit {
                 endpoint: ext.endpoint.clone(),
                 domain: ext.domain.clone(),
@@ -523,8 +546,18 @@ fn apply_spec_fields(
                 key,
                 descriptor_key,
                 headers_passthrough: ext.headers_passthrough,
+                ca_pem: None,
             };
             parsed.validate()?;
+            if ext.ca_secret.is_some() {
+                ensure!(
+                    parsed
+                        .endpoints()?
+                        .first()
+                        .is_some_and(|u| u.scheme_str() == Some("https")),
+                    "external rateLimit caSecret requires an https:// endpoint"
+                );
+            }
             settings.traffic.external_rate = Some(parsed);
         }
     }
@@ -749,6 +782,14 @@ fn apply_spec_fields(
                 "invalid clientSecret name"
             );
         }
+        if let Some(pqc) = &up.ssl_pqc {
+            settings.upstream.tls_policy.pqc = crate::tls_policy::PqcMode::parse(pqc)?;
+        }
+        if let Some(groups) = &up.ssl_groups {
+            settings.upstream.tls_policy.groups =
+                crate::tls_policy::TlsPolicy::parse_groups_list(groups)?;
+        }
+        settings.upstream.tls_policy.validate(false)?;
         upstream.validate()?;
     }
 
@@ -967,6 +1008,36 @@ impl Policies {
             cache_zone,
             upload_temp_dir,
         )?;
+        if let Some(rl) = &policy.spec.rate_limit
+            && let Some(ext) = &rl.external
+            && let Some(ca_name) = &ext.ca_secret
+            && let Some(external_rate) = settings.traffic.external_rate.as_mut()
+        {
+            let secret = dependencies
+                .1
+                .secret(namespace, ca_name)
+                .or_else(|| {
+                    dependencies
+                        .0
+                        .secrets
+                        .iter()
+                        .find(|s| {
+                            s.metadata.namespace.as_deref() == Some(namespace)
+                                && s.name_any() == *ca_name
+                        })
+                        .map(std::sync::Arc::as_ref)
+                })
+                .with_context(|| format!("external rateLimit caSecret {ca_name} missing"))?;
+            let bytes = secret
+                .data
+                .as_ref()
+                .and_then(|d| d.get("ca.crt"))
+                .with_context(|| format!("external rateLimit caSecret {ca_name} missing ca.crt"))?;
+            let pem = String::from_utf8(bytes.0.clone())
+                .context("external rateLimit caSecret ca.crt must be UTF-8 PEM")?;
+            external_rate.ca_pem = Some(pem);
+            external_rate.validate()?;
+        }
         // Resolve same-namespace Secret/Service dependencies declared in RoutePolicy.
         let mut synthetic_annotations = BTreeMap::new();
         if let Some(sec) = &policy.spec.security {
@@ -1066,6 +1137,10 @@ mod tests {
                             "nextUpstream": ["error", "timeout", "http_503"],
                             "tries": 2,
                             "backoff": "50ms"
+                        },
+                        "upstream": {
+                            "sslPqc": "required",
+                            "sslGroups": "X25519MLKEM768"
                         }
                     }),
                 ),
@@ -1134,5 +1209,13 @@ mod tests {
         assert!(settings.proxy_request.buffering);
         assert_eq!(settings.proxy_request.tries, 2);
         assert_eq!(settings.proxy_request.backoff, Duration::from_millis(50));
+        assert_eq!(
+            settings.upstream.tls_policy.pqc,
+            crate::tls_policy::PqcMode::Required
+        );
+        assert_eq!(
+            settings.upstream.tls_policy.groups,
+            Some(vec![crate::tls_policy::KxGroup::X25519MLKEM768])
+        );
     }
 }

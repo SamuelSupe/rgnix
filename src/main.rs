@@ -58,6 +58,12 @@ struct ControllerArgs {
     /// Optional local directory for content-addressed .wasm artifact caching (defaults to <cache-dir>).
     #[arg(long)]
     plugin_cache_dir: Option<PathBuf>,
+    /// Maximum disk budget in bytes for cached .wasm plugin artifacts (default 128 MiB).
+    #[arg(long, default_value_t = rgnix::script::artifact::DEFAULT_MAX_DISK_BYTES)]
+    plugin_cache_max_bytes: u64,
+    /// Optional PEM CA bundle for HTTPS/OCI Wasm artifact registries (added to system roots).
+    #[arg(long)]
+    artifact_ca_file: Option<PathBuf>,
     #[command(flatten)]
     forwarding: rgnix::identity::Forwarding,
     #[command(flatten)]
@@ -277,6 +283,9 @@ fn main() -> Result<()> {
                     allowed_registries: common.allowed_artifact_registries,
                     allowed_hosts: common.allowed_artifact_hosts,
                     cache_dir: common.plugin_cache_dir.or(common.cache_dir),
+                    ca_cert_path: common.artifact_ca_file,
+                    max_disk_bytes: common.plugin_cache_max_bytes,
+                    ..rgnix::script::artifact::ArtifactPolicy::default()
                 },
             };
             runtime::serve(

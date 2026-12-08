@@ -116,8 +116,8 @@ fn hashed_selection_preserves_health_and_lease_limits() {
 #[tokio::test]
 async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases() -> Result<()> {
     use hickory_resolver::{
-        config::{LookupIpStrategy, NameServerConfigGroup, ResolverConfig},
-        name_server::TokioConnectionProvider,
+        config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
+        net::runtime::TokioRuntimeProvider,
     };
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let address = socket.local_addr()?;
@@ -160,15 +160,15 @@ async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases()
             let _ = socket.send_to(&response, peer).await;
         }
     });
-    let config = ResolverConfig::from_parts(
-        None,
-        vec![],
-        NameServerConfigGroup::from_ips_clear(&[address.ip()], address.port(), true),
-    );
+    let mut udp = ConnectionConfig::udp();
+    udp.port = address.port();
+    let mut ns = NameServerConfig::udp(address.ip());
+    ns.connections = vec![udp];
+    let config = ResolverConfig::from_name_servers(vec![ns]);
     let mut builder =
-        hickory_resolver::Resolver::builder_with_config(config, TokioConnectionProvider::default());
+        hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
-    let resolver = builder.build();
+    let resolver = builder.build()?;
     let mut backend = Backend::new(vec![], false, "backend.test".into(), "backend.test".into());
     backend.origins = vec![Origin {
         host: "backend.test".into(),

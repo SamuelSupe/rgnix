@@ -628,7 +628,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(mut execution) = ctx.execution.take() {
+        let resp_outcome = if let Some(mut execution) = ctx.execution.take() {
             self.shared.telemetry.plugin_calls.inc();
             let result = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
@@ -637,34 +637,7 @@ impl Proxy {
             drop(execution);
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
-            let resp_outcome = result.map_err(|e| {
-                self.shared.telemetry.plugin_errors.inc();
-                log::error!("response plugin: {e:#}");
-                error(500, "response plugin failed")
-            })?;
-            if let Some(route) = ctx.route.clone() {
-                self.record_plugin_effects(
-                    ctx,
-                    &route,
-                    &resp_outcome.logs,
-                    resp_outcome.dropped_logs,
-                    &resp_outcome.trace_attrs,
-                    &resp_outcome.metrics,
-                );
-            }
-            for op in resp_outcome.edits {
-                match op {
-                    script::HeaderOp::Set(key, value) => {
-                        response.insert_header(key, value)?;
-                    }
-                    script::HeaderOp::Append(key, value) => {
-                        response.append_header(key, value)?;
-                    }
-                    script::HeaderOp::Remove(key) => {
-                        response.remove_header(&key);
-                    }
-                }
-            }
+            Some(result)
         } else if let Some(route) = ctx.route.clone()
             && let Some(plugin) = &route.script
             && plugin.abi == script::PluginAbi::V2
@@ -683,27 +656,30 @@ impl Proxy {
             };
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
+            Some(result)
+        } else {
+            None
+        };
+        if let Some(result) = resp_outcome {
             let resp_outcome = result.map_err(|e| {
                 self.shared.telemetry.plugin_errors.inc();
                 log::error!("response plugin: {e:#}");
                 error(500, "response plugin failed")
             })?;
-            self.record_plugin_effects(
-                ctx,
-                &route,
-                &resp_outcome.logs,
-                resp_outcome.dropped_logs,
-                &resp_outcome.trace_attrs,
-                &resp_outcome.metrics,
-            );
+            if let Some(route) = ctx.route.clone() {
+                self.record_plugin_effects(
+                    ctx,
+                    &route,
+                    &resp_outcome.logs,
+                    resp_outcome.dropped_logs,
+                    &resp_outcome.trace_attrs,
+                    &resp_outcome.metrics,
+                );
+            }
             for op in resp_outcome.edits {
                 match op {
-                    script::HeaderOp::Set(key, value) => {
-                        response.insert_header(key, value)?;
-                    }
-                    script::HeaderOp::Append(key, value) => {
-                        response.append_header(key, value)?;
-                    }
+                    script::HeaderOp::Set(key, value) => response.insert_header(key, value)?,
+                    script::HeaderOp::Append(key, value) => response.append_header(key, value)?,
                     script::HeaderOp::Remove(key) => {
                         response.remove_header(&key);
                     }

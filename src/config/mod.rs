@@ -597,7 +597,7 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
         leaf(n)?;
         if cache::apply(s, n, base, context)?
             || request::apply(s, n, base)?
-            || policy::apply(s, n)?
+            || policy::apply(s, n, base)?
             || security::apply(s, n, base, context)?
         {
             return Ok(());

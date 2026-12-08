@@ -1,6 +1,6 @@
 [package]
 name = "rgnix-sdk"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Zero-dependency no_std Rust SDK for writing WebAssembly plugins targeting rgnix_v1 and rgnix_v2 ABIs"

@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v0.7.0.md"><img src="https://img.shields.io/badge/version-v0.7.0-ea580c" alt="v0.7.0"></a>
+  <a href="docs/releases/v1.0.0.md"><img src="https://img.shields.io/badge/version-v1.0.0-0f766e" alt="v1.0.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -30,7 +30,7 @@
 | 维度 | rgnix 的做法 | 典型收益 |
 | :--- | :--- | :--- |
 | **安全可编程边缘** | RGL 使用 `rgnix_v1` ABI，`#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 支持 v1 和 v2；每请求独立沙箱，可检查受限的请求体前缀或完整内容，转发时保留原始请求体 | 应用团队可在资源限制内运行自定义路由。使用 `rgnix test` / `fmt` / `lsp` 与 [VS Code 插件](editors/vscode-rgl/) |
-| **强类型 Gateway 治理** | Gateway API (`HTTPRoute` / `GRPCRoute` / `BackendTLSPolicy` / `ReferenceGrant`) + [`rgnix.io/v1alpha1` `RoutePolicy` CRD](docs/route-policy.md) | 告别多行嵌套 JSON 注解；直接声明灰度发布、审批、自动回退、JWT/外部鉴权、缓存与安全重试 |
+| **强类型 Gateway 治理** | Gateway API (`HTTPRoute` / `GRPCRoute` / `BackendTLSPolicy` / `ReferenceGrant`) + [`rgnix.io/v1beta1` `RoutePolicy` CRD](docs/route-policy.md) | 告别多行嵌套 JSON 注解；直接声明灰度发布、审批、自动回退、JWT/外部鉴权、缓存与安全重试 |
 | **变更检查** | 文件中的未知指令会校验失败。提供管理预检、离线模拟与副本收敛门禁 | 发布前检查路由、权限依赖和插件结果，发布后确认生效范围 |
 | **标准分布式限流与缓存** | 本地进程令牌桶 + 原生 **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC 客户端（`open`/`closed`/`local` 故障策略）；独立模式与 K8s 共享 Hyper 磁盘缓存与安全重试 | 由外置服务管理副本共享配额。调用失败时按配置降级 |
 
@@ -38,7 +38,7 @@
 
 ## 3 分钟快速上手
 
-在 [v0.7.0 预览版](https://github.com/SamuelSupe/rgnix/releases/tag/v0.7.0)下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:0.7.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `0.7.0`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v0.7.0.md)
+在 [v1.0.0 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.0)下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.0.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.0.0`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.0.0.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
 
 ### 方式一：Kubernetes Gateway API（推荐主场景）
 
@@ -48,7 +48,7 @@
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.7.0 -n edge --create-namespace \
+  --version 1.0.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -59,7 +59,7 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
 在 `edge` 命名空间创建名为 `checkout` 的 `HTTPRoute` 和对应的后端 Service。Chart 的默认监听器只接受同命名空间的路由。以下策略还依赖所填地址上的 Envoy 兼容限流服务。基础路由示例见 [Gateway 部署指南（英文）](docs/gateway-api.md)。
 
 ```yaml
-apiVersion: rgnix.io/v1alpha1
+apiVersion: rgnix.io/v1beta1
 kind: RoutePolicy
 metadata:
   name: checkout-policy
@@ -216,7 +216,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](docs/route-policy.md#wasm-plugin-delivery) |
-| **性能、发布与归档** | [v0.7.0 发布说明](docs/releases/v0.7.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
+| **性能、发布与归档** | [v1.0.0 发布说明](docs/releases/v1.0.0.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

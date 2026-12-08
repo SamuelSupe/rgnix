@@ -1,0 +1,20 @@
+# Explicit, audited Trivy misconfiguration waivers for rgnix Helm chart.
+# Zero vulnerability waivers: all Cargo.lock HIGH/CRITICAL CVEs are patched at source.
+
+misconfigurations:
+  - id: KSV-0041
+    paths:
+      - templates/controller.yaml
+    statement: >-
+      ClusterRole read-only access (get/list/watch) to Secrets is required only
+      when watchNamespaces is empty (cluster-wide Ingress/Gateway TLS termination).
+      Production multi-tenant deployments should set watchNamespaces to restrict
+      RBAC to namespace-scoped Roles.
+  - id: KSV-0056
+    paths:
+      - templates/controller.yaml
+    statement: >-
+      Ingress/Gateway controller requires patch on ingresses and ingresses/status
+      to publish LoadBalancer status and manage controller-owned rollout state
+      annotations (protected by the validating admission webhook). Restrict via
+      watchNamespaces for least-privilege namespace-scoped Roles.

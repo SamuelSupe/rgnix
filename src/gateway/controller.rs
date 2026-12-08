@@ -32,13 +32,14 @@ pub struct Options {
 }
 
 pub(super) fn resource(kind: &str) -> ApiResource {
+    resource_with_policy_version(kind, super::route_policy::POLICY_VERSION)
+}
+
+pub(super) fn resource_with_policy_version(kind: &str, policy_version: &str) -> ApiResource {
     let (group, version) = match kind {
         "Service" | "Secret" | "ConfigMap" | "Namespace" => ("", "v1"),
         "EndpointSlice" => ("discovery.k8s.io", "v1"),
-        super::route_policy::POLICY_KIND => (
-            super::route_policy::POLICY_GROUP,
-            super::route_policy::POLICY_VERSION,
-        ),
+        super::route_policy::POLICY_KIND => (super::route_policy::POLICY_GROUP, policy_version),
         _ => (GROUP, "v1"),
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
@@ -149,12 +150,13 @@ fn key(object: &DynamicObject) -> (String, String) {
 fn observe(
     client: Client,
     kind: &str,
+    policy_version: &str,
     namespace: Option<&str>,
     changed: watch::Sender<()>,
     mut shutdown: ShutdownWatch,
     shared: Arc<Shared>,
 ) -> Arc<Mutex<Cache>> {
-    let resource = resource(kind);
+    let resource = resource_with_policy_version(kind, policy_version);
     let api = namespace.map_or_else(
         || Api::all_with(client.clone(), &resource),
         |ns| Api::namespaced_with(client.clone(), ns, &resource),
@@ -218,6 +220,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             observe(
                 client.clone(),
                 kind,
+                super::route_policy::POLICY_VERSION,
                 None,
                 changed.clone(),
                 shutdown.clone(),
@@ -230,6 +233,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         observe(
             client.clone(),
             "Gateway",
+            super::route_policy::POLICY_VERSION,
             Some(&options.namespace),
             changed.clone(),
             shutdown.clone(),
@@ -246,23 +250,40 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         "Secret",
         "ConfigMap",
     ];
-    // Watch RoutePolicy (rgnix.io/v1alpha1) when the CRD is installed in the cluster;
-    // keep existing clusters without the CRD running cleanly without watch degradation.
-    let policy_api: Api<DynamicObject> = Api::namespaced_with(
+    // Prefer RoutePolicy rgnix.io/v1beta1; fall back transparently to rgnix.io/v1alpha1
+    // during rolling upgrades before the dual-served CRD is applied, or skip cleanly if absent.
+    let mut active_policy_version = super::route_policy::POLICY_VERSION;
+    let probe_params = kube::api::ListParams::default().limit(1);
+    let v1beta1_api: Api<DynamicObject> = Api::namespaced_with(
         client.clone(),
         &options.namespace,
-        &resource(super::route_policy::POLICY_KIND),
+        &resource_with_policy_version(
+            super::route_policy::POLICY_KIND,
+            super::route_policy::POLICY_VERSION,
+        ),
     );
-    if policy_api
-        .list(&kube::api::ListParams::default().limit(1))
-        .await
-        .is_ok()
-    {
+    if v1beta1_api.list(&probe_params).await.is_ok() {
         kinds.push(super::route_policy::POLICY_KIND);
     } else {
-        log::info!(
-            "RoutePolicy CRD (rgnix.io/v1alpha1) not installed or inaccessible; running with standard Gateway resources and annotations"
+        let v1alpha1_api: Api<DynamicObject> = Api::namespaced_with(
+            client.clone(),
+            &options.namespace,
+            &resource_with_policy_version(
+                super::route_policy::POLICY_KIND,
+                super::route_policy::LEGACY_POLICY_VERSION,
+            ),
         );
+        if v1alpha1_api.list(&probe_params).await.is_ok() {
+            active_policy_version = super::route_policy::LEGACY_POLICY_VERSION;
+            kinds.push(super::route_policy::POLICY_KIND);
+            log::warn!(
+                "RoutePolicy CRD is still on deprecated rgnix.io/v1alpha1; apply charts/rgnix/crds/rgnix.io_routepolicies.yaml to upgrade to rgnix.io/v1beta1"
+            );
+        } else {
+            log::info!(
+                "RoutePolicy CRD (rgnix.io/v1beta1 or rgnix.io/v1alpha1) not installed or inaccessible; running with standard Gateway resources and annotations"
+            );
+        }
     }
     for kind in kinds {
         if options.namespaces.is_empty() {
@@ -271,6 +292,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                 observe(
                     client.clone(),
                     kind,
+                    active_policy_version,
                     None,
                     changed.clone(),
                     shutdown.clone(),
@@ -289,6 +311,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                     observe(
                         client.clone(),
                         kind,
+                        active_policy_version,
                         Some(&ns),
                         changed.clone(),
                         shutdown.clone(),
@@ -310,6 +333,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     tokio::spawn(status::run(
         client.clone(),
         options.clone(),
+        active_policy_version,
         report_rx,
         shared.clone(),
         shutdown.clone(),

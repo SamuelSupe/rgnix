@@ -28,7 +28,7 @@ pub enum Command {
         gateway_name: String,
         #[arg(long, default_value = "default")]
         namespace: String,
-        /// Emit typed rgnix.io/v1alpha1 RoutePolicy CRDs instead of route annotations where applicable.
+        /// Emit typed rgnix.io/v1beta1 RoutePolicy CRDs instead of route annotations where applicable.
         #[arg(long)]
         emit_policy_crd: bool,
     },

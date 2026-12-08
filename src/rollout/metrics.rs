@@ -93,6 +93,8 @@ impl super::State {
                 let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
                 if !window.rolled_back {
                     window.rolled_back = true;
+                    self.rolled_back_flag
+                        .store(true, std::sync::atomic::Ordering::Release);
                     window.reason = format!(
                         "external metric {name} {}",
                         if result.passed.is_none() {

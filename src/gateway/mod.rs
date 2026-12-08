@@ -1,4 +1,4 @@
-mod build;
+pub(crate) mod build;
 pub(crate) mod checkpoint;
 pub(crate) mod controller;
 mod preflight;
@@ -8,7 +8,7 @@ pub(crate) mod routes;
 pub(crate) mod spec;
 pub(crate) mod status;
 pub(crate) mod timeouts;
-mod tls_policy;
+pub(crate) mod tls_policy;
 pub use controller::{Options, run};
 pub(crate) use preflight::{PreviewInput, managed, validate};
 pub use routes::{Policy, Routing};

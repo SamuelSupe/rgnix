@@ -529,10 +529,7 @@ impl Telemetry {
         metrics.completed_duration_at(worker, self, status, elapsed, grpc_status);
     }
     pub(crate) fn runtime_healthy(&self) -> bool {
-        if !self.data_plane.healthy() {
-            return false;
-        }
-        true
+        self.data_plane.healthy()
     }
     pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)

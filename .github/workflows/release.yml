@@ -12,6 +12,10 @@ on:
         description: 'Scale fixture route count, 1 to 2000'
         type: number
         default: 200
+      run_conformance:
+        description: 'Also run upstream Gateway API v1.6.1 Conformance Suite'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,7 +35,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1.98-trixie
+    container: rust:1.100-trixie
     timeout-minutes: 90
     env:
       RGNIX_CARGO_FEATURES: http3,jemalloc
@@ -41,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -102,6 +106,58 @@ jobs:
             .local/global-rate-results.json
             .local/artifact-validation/
 
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Supply-chain policy check (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --locked check advisories licenses bans sources
+      - name: Trivy filesystem vulnerability and secret scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          skip-dirs: target,.local,vendor,tests/gateway-conformance
+      - name: Trivy Helm chart and CRD misconfiguration scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: config
+          scan-ref: charts/rgnix
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          trivyignores: .trivyignore.yaml
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl clang
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.90
+      - run: cargo check --locked --features http3,jemalloc -j 2
+
+  conformance-inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/gateway-conformance/go.mod
+          cache-dependency-path: tests/gateway-conformance/go.sum
+      - run: python3 scripts/gateway_conformance.py --offline-check
+
   gateway:
     needs: native
     runs-on: ubuntu-24.04
@@ -130,6 +186,13 @@ jobs:
           docker build -f Dockerfile.release -t rgnix:gateway-ci .
           docker build -f scripts/fixtures/gateway-grpc.Dockerfile -t rgnix:gateway-grpc-fixture .
           kind load docker-image rgnix:gateway-ci rgnix:gateway-grpc-fixture --name rgnix
+      - name: Trivy container image vulnerability scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: rgnix:gateway-ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
       - name: Gateway resource, TLS and gRPC behavior
         env:
           SOAK_SECONDS: ${{ inputs.soak_seconds || 120 }}
@@ -138,6 +201,16 @@ jobs:
           python3 -c 'import os; assert 120 <= int(os.environ["SOAK_SECONDS"]) <= 3600'
           python3 scripts/image_smoke.py rgnix:gateway-ci --binary dist/linux-amd64/rgnix --arch amd64 --output image-results.json
           python3 scripts/gateway_e2e.py --context kind-rgnix --namespace gateway-release-qa --image rgnix:gateway-ci --engine hyper --require-multiple-nodes --soak-seconds "$SOAK_SECONDS" --scale-routes "$SCALE_ROUTES" --output gateway-results.json
+      - name: Setup Go for upstream Gateway API v1.6.1 Conformance Suite
+        if: inputs.run_conformance == true
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/gateway-conformance/go.mod
+          cache-dependency-path: tests/gateway-conformance/go.sum
+      - name: Upstream Gateway API v1.6.1 Conformance Suite
+        if: inputs.run_conformance == true
+        run: |
+          python3 scripts/gateway_conformance.py --context kind-rgnix --skip-install-crds --gateway-class rgnix --report-output gateway-conformance-report.yaml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -145,10 +218,11 @@ jobs:
           path: |
             gateway-results.json
             gateway*.jsonl
+            gateway-conformance-report.yaml
             image-results.json
 
   distribution:
-    needs: [native, gateway]
+    needs: [native, security, msrv, conformance-inventory, gateway]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

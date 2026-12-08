@@ -1,6 +1,6 @@
 # Gateway API 支持矩阵 { #gateway-api-conformance-matrix-v161-target }
 
-rgnix v0.7.0 预览版使用 Gateway API v1.6.1 的标准 CRD。下表记录实现范围。发行工作流运行仓库自带的 Kubernetes 行为测试，上游 Gateway API conformance 认证仍待完成。
+rgnix 使用 Gateway API v1.6.1 的标准 CRD。下表记录实现范围、行为门禁以及上游 Gateway API v1.6.1 Conformance Suite 接入方式。
 
 ## 已实现的能力 { #core-extended-feature-status }
 
@@ -11,13 +11,27 @@ rgnix v0.7.0 预览版使用 Gateway API v1.6.1 的标准 CRD。下表记录实�
 | `GRPCRoute` | 支持精确或正则服务名、方法名及请求头匹配，支持 HTTP/2、h2c、双向流及 trailers。 |
 | 正则匹配 | 使用 Rust `regex`，单条模式为 1–512 字节，有编译和缓存大小上限。 |
 | `ReferenceGrant` | 授权跨命名空间引用 Service 或 TLS Secret。授权变更与撤销会重新评估现有路由。 |
-| `BackendTLSPolicy` | 验证上游主机名，支持同命名空间 CA ConfigMap/Secret、系统信任库及按 TLS 策略隔离连接池。 |
+| `BackendTLSPolicy` | 验证上游主机名，支持同命名空间 CA ConfigMap/Secret、系统信任库、上游 PQC 策略及按 TLS 策略隔离连接池。 |
 | HTTP 过滤器 | 支持请求和响应头修改、重定向、URL 重写和每条规则一个镜像。镜像正文上限 64 KiB，发送期限 500 ms。 |
 | 超时与重试 | `HTTPRoute` 支持 `request` 与 `backendRequest` 总期限。默认不重试，可显式配置 `retry.codes`、`attempts` 及 `backoff`。重试受请求可重放性、后端范围与期限约束。 |
-| `RoutePolicy` | rgnix 扩展 CRD 在同一命名空间为单个 HTTPRoute 或 GRPCRoute 附加策略。旧策略优先，检查 `status.ancestors` 获取结果。 |
+| `RoutePolicy` | rgnix 扩展 CRD（`rgnix.io/v1beta1`，兼容双服务已弃用的 `v1alpha1`）在同一命名空间为单个 HTTPRoute 或 GRPCRoute 附加策略。旧策略优先，检查 `status.ancestors` 获取结果。 |
 
 当前范围之外的能力包括自动置备 Gateway 基础设施、任意监听端口、`ListenerSet`、`TCPRoute`、`TLSRoute`、`UDPRoute`、前端 TLS 客户端证书校验、`ExtensionRef`、后端级过滤器、标准会话持久性字段，以及同一规则中的多个 `RequestMirror` 过滤器。部署、超时和授权细节见 [Gateway API 部署指南（英文）](gateway-api.md)。
 
-## 验证行为 { #running-the-behavioral-gateway-harness }
+## 验证行为与上游 Conformance Suite { #running-the-behavioral-gateway-harness }
 
-[发行工作流](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)在 kind 多节点集群运行了 v0.7.0 的 Gateway 行为门禁。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。上游测试及认证范围见 [Gateway API v1.6.1 conformance](https://github.com/kubernetes-sigs/gateway-api/tree/v1.6.1/conformance)。
+1. **仓库内多节点行为门禁**：[发行工作流](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)在 kind 多节点集群运行 Gateway 行为门禁（`scripts/gateway_e2e.py`）。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。
+2. **上游 Gateway API v1.6.1 Conformance Suite 集成**：仓库内置了锁定到 `sigs.k8s.io/gateway-api/conformance v1.6.1` 的 Go 测试套件（[`tests/gateway-conformance/`](../tests/gateway-conformance/conformance_test.go)）及包装脚本（[`scripts/gateway_conformance.py`](../scripts/gateway_conformance.py)），支持 `GATEWAY-HTTP` 与 `GATEWAY-GRPC` Profile 并输出标准 YAML `ConformanceReport`：
+
+```sh
+# 离线校验 Conformance Profile 与特性清单（无需 Kubernetes 集群）
+python3 scripts/gateway_conformance.py --offline-check
+
+# 对已部署 rgnix 的集群运行上游 Gateway API v1.6.1 Conformance 测试并生成报告
+python3 scripts/gateway_conformance.py \
+  --context kind-rgnix \
+  --gateway-class rgnix \
+  --report-output .local/gateway-conformance-report.yaml
+```
+
+上游测试及认证范围见 [Gateway API v1.6.1 conformance](https://github.com/kubernetes-sigs/gateway-api/tree/v1.6.1/conformance)。

@@ -48,12 +48,13 @@ impl RequestBudget {
         let start = worker % SHARDS;
         for offset in 0..SHARDS {
             let idx = (start + offset) % SHARDS;
-            if self.shards[idx]
-                .0
-                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Some(idx);
+            let shard = &self.shards[idx].0;
+            let mut cur = shard.load(Ordering::Relaxed);
+            while let Some(next) = cur.checked_sub(1) {
+                match shard.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                    Ok(_) => return Some(idx),
+                    Err(actual) => cur = actual,
+                }
             }
         }
         None

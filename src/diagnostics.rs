@@ -30,6 +30,12 @@ pub struct Options {
     /// JSON audit output; defaults to stderr when diagnostics are enabled.
     #[arg(long)]
     pub admin_audit_file: Option<PathBuf>,
+    /// Optional TLS certificate for the management/admin listener (reloaded atomically).
+    #[arg(long)]
+    pub admin_tls_cert: Option<PathBuf>,
+    /// Optional TLS private key for the management/admin listener.
+    #[arg(long)]
+    pub admin_tls_key: Option<PathBuf>,
     /// Private persistent configuration history, standalone mode only.
     #[arg(long)]
     pub history_dir: Option<PathBuf>,

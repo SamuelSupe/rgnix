@@ -509,19 +509,32 @@ impl Zone {
         Some((epoch, result))
     }
 
-    pub fn touch_in_memory(&self, key: &str, headers: &HeaderMap) {
+    pub fn inactive_ms(&self) -> u64 {
+        self.config.inactive.as_millis() as u64
+    }
+
+    /// Refreshes access time for a live, non-inactive, non-expired cached variant.
+    /// Returns `false` if the entry is missing, retired, expired, or already past
+    /// `inactive` TTL (preventing worker hot-caches from resurrecting inactive entries).
+    pub fn touch_in_memory(&self, key: &str, headers: &HeaderMap) -> bool {
         let mut index = self.index.lock().unwrap();
         let now_ms = now();
+        let inactive_ms = self.inactive_ms();
         let update = {
             let Some(entry) = index.entries.get_mut(key).and_then(|v| {
                 v.iter_mut()
                     .find(|e| !e.retired && e.metadata.matches(headers))
             }) else {
-                return;
+                return false;
             };
+            if now_ms.saturating_sub(entry.accessed) >= inactive_ms
+                || now_ms >= entry.metadata.expires
+            {
+                return false;
+            }
             let old_accessed = entry.accessed;
             if old_accessed / 5000 == now_ms / 5000 {
-                return;
+                return true;
             }
             entry.accessed = now_ms;
             (
@@ -531,6 +544,7 @@ impl Zone {
         };
         index.lru.remove(&update.0);
         index.lru.insert(update.1);
+        true
     }
 
     pub fn key_lock(&self, key: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {

@@ -42,13 +42,17 @@ pub(crate) fn permitted(
             to.iter().any(|t| {
                 text(t, "group", "").is_empty()
                     && text(t, "kind", "") == to_kind
-                    && t.get("name").is_none_or(|n| n.as_str() == Some(name))
+                    && match t.get("name") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(n)) => n.is_empty() || n == name,
+                        Some(_) => false,
+                    }
             })
         })
     })
 }
 
-pub(super) fn allows(
+pub(crate) fn allows(
     resources: &Resources,
     listener: &Value,
     gateway_ns: &str,
@@ -67,34 +71,61 @@ pub(super) fn allows(
         "Same" => gateway_ns == route_ns,
         "All" => true,
         "Selector" => find(resources, "Namespace", "", route_ns).is_some_and(|ns| {
-            let selector = &allowed["namespaces"]["selector"];
+            let Some(selector) = allowed["namespaces"]["selector"].as_object() else {
+                return false;
+            };
+            // Fail closed on unknown selector fields or malformed types so a broken
+            // selector can never degrade into matching every namespace in the cluster.
+            if !selector
+                .keys()
+                .all(|k| matches!(k.as_str(), "matchLabels" | "matchExpressions"))
+            {
+                return false;
+            }
             let labels = ns.labels();
-            selector.is_object()
-                && selector["matchLabels"].as_object().is_none_or(|wanted| {
-                    wanted
-                        .iter()
-                        .all(|(key, value)| labels.get(key).map(String::as_str) == value.as_str())
-                })
-                && selector["matchExpressions"]
-                    .as_array()
-                    .is_none_or(|expressions| {
-                        expressions.iter().all(|expression| {
-                            let key = text(expression, "key", "");
-                            let value = labels.get(key);
-                            let contains = value.is_some_and(|v| {
-                                expression["values"].as_array().is_some_and(|vs| {
-                                    vs.iter().any(|wanted| wanted.as_str() == Some(v))
-                                })
-                            });
-                            match text(expression, "operator", "") {
-                                "In" => contains,
-                                "NotIn" => !contains,
-                                "Exists" => value.is_some(),
-                                "DoesNotExist" => value.is_none(),
-                                _ => false,
-                            }
-                        })
+            let labels_ok = match selector.get("matchLabels") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(wanted)) => wanted.iter().all(|(key, value)| {
+                    value.as_str().is_some_and(|expected| {
+                        labels.get(key).map(String::as_str) == Some(expected)
                     })
+                }),
+                Some(_) => false,
+            };
+            let exprs_ok = match selector.get("matchExpressions") {
+                None | Some(Value::Null) => true,
+                Some(Value::Array(expressions)) => expressions.iter().all(|expression| {
+                    let Some(expr) = expression.as_object() else {
+                        return false;
+                    };
+                    let Some(key) = expr.get("key").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let Some(op) = expr.get("operator").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let value = labels.get(key);
+                    match op {
+                        "In" | "NotIn" => {
+                            let Some(vs) = expr.get("values").and_then(Value::as_array) else {
+                                return false;
+                            };
+                            if vs.is_empty() || !vs.iter().all(Value::is_string) {
+                                return false;
+                            }
+                            let contains = value.is_some_and(|v| {
+                                vs.iter().any(|wanted| wanted.as_str() == Some(v))
+                            });
+                            if op == "In" { contains } else { !contains }
+                        }
+                        "Exists" => value.is_some(),
+                        "DoesNotExist" => value.is_none(),
+                        _ => false,
+                    }
+                }),
+                Some(_) => false,
+            };
+            labels_ok && exprs_ok
         }),
         _ => false,
     }

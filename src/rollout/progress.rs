@@ -79,7 +79,7 @@ impl State {
             .clone()
     }
     pub fn stage(&self) -> usize {
-        self.progress().stage
+        self.current_stage.load(Ordering::Acquire)
     }
     pub(crate) fn parse_progress(&self, value: Option<&str>) -> Result<Option<Progress>> {
         let progress = if let Some(value) = value {
@@ -109,6 +109,7 @@ impl State {
         };
         let mut current = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         let changed = current.stage != progress.stage || current.started_at != progress.started_at;
+        self.current_stage.store(progress.stage, Ordering::Release);
         *current = progress;
         if changed {
             let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());

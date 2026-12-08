@@ -116,26 +116,8 @@ mod tests {
 
     #[test]
     fn pool_key_tracks_tls_policy_and_client_builder_supports_custom_mtls() {
-        let key =
-            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut builder = openssl::x509::X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder
-            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        builder
-            .sign(&key, openssl::hash::MessageDigest::sha256())
-            .unwrap();
-        let cert_pem = String::from_utf8(builder.build().to_pem().unwrap()).unwrap();
+        let (cert, key, _) = crate::certificates::test_self_signed("localhost", &[], &[], 1);
+        let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
         let key_pem = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
 
         let mut base = Transport::default();

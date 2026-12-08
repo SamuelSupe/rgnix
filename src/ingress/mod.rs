@@ -500,7 +500,8 @@ fn build(
         let mut cert_names = BTreeSet::new();
         let mut uids = BTreeSet::new();
         let mut resolved = BTreeMap::new();
-        let backends = BackendResources::new(&resources.services, &resources.slices);
+        let backends = BackendResources::new(&resources.services, &resources.slices)
+            .with_secrets(&resources.secrets);
         let mut namespace_counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
         let mut listener_tls_policy: Option<crate::tls_policy::TlsPolicy> = None;
         for ingress in &resources.ingresses {

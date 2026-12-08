@@ -134,6 +134,7 @@ impl std::fmt::Display for FastEvalError {
 #[derive(Default)]
 struct LowerCtx {
     locals: HashMap<String, usize>,
+    next_slot: usize,
     uses_host: bool,
     uses_path: bool,
     uses_query: bool,
@@ -145,13 +146,11 @@ impl LowerCtx {
         self.locals.get(name).copied()
     }
     fn declare_local(&mut self, name: &str) -> Option<usize> {
-        if let Some(&idx) = self.locals.get(name) {
-            return Some(idx);
-        }
-        if self.locals.len() >= 16 {
+        if self.next_slot >= 16 {
             return None;
         }
-        let idx = self.locals.len();
+        let idx = self.next_slot;
+        self.next_slot += 1;
         self.locals.insert(name.to_owned(), idx);
         Some(idx)
     }
@@ -238,6 +237,7 @@ fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Option<FastExpr> {
 }
 
 fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
+    let outer_locals = ctx.locals.clone();
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         match stmt {
@@ -317,6 +317,7 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
             Stmt::While(_, _) | Stmt::Return(Some(_)) | Stmt::Call(_) => return None,
         }
     }
+    ctx.locals = outer_locals;
     Some(out)
 }
 
@@ -423,7 +424,7 @@ impl FastRequestPlan {
         let mut ctx = LowerCtx::default();
         let body = lower_block(&func.body, &mut ctx)?;
         Some(Arc::new(Self {
-            locals_count: ctx.locals.len(),
+            locals_count: ctx.next_slot,
             uses_host: ctx.uses_host,
             uses_path: ctx.uses_path,
             uses_query: ctx.uses_query,
@@ -504,15 +505,15 @@ impl FastRequestPlan {
             &mut locals[..self.locals_count],
         )?;
         let rewritten = if path_buf.is_some() || query_buf.is_some() {
-            let p = match path_buf.as_deref() {
-                Some(raw) => Cow::Borrowed(raw),
+            let encoded = match path_buf.as_deref() {
+                Some(raw) => Cow::Owned(crate::proxy::encode_path(raw)),
+                // Untouched `orig_uri_path` is already percent-encoded.
                 None => Cow::Borrowed(orig_uri_path),
             };
             let q = query_buf.as_deref().or(raw_query);
-            let encoded = crate::proxy::encode_path(&p);
             let target = match q {
                 Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
-                _ => encoded,
+                _ => encoded.into_owned(),
             };
             target.parse::<http::Uri>().ok()
         } else {

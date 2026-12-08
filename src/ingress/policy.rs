@@ -517,22 +517,26 @@ pub(crate) fn apply_resources(
     namespace: &str,
 ) -> Result<()> {
     if let Some(name) = values.get("rgnix.io/upstream-ca-secret") {
-        let pem = secret(resources, namespace, name, "ca.crt")?;
+        let pem = secret_indexed(resources, backends, namespace, name, "ca.crt")?;
         settings.upstream.set_ca(String::from_utf8(pem.to_vec())?)?;
     }
     if let Some(name) = values.get("rgnix.io/upstream-client-secret") {
         settings.upstream.set_identity(
-            String::from_utf8(secret(resources, namespace, name, "tls.crt")?.to_vec())?,
-            String::from_utf8(secret(resources, namespace, name, "tls.key")?.to_vec())?,
+            String::from_utf8(
+                secret_indexed(resources, backends, namespace, name, "tls.crt")?.to_vec(),
+            )?,
+            String::from_utf8(
+                secret_indexed(resources, backends, namespace, name, "tls.key")?.to_vec(),
+            )?,
         )?;
     }
     if let Some(name) = values.get("rgnix.io/client-ca-secret") {
         settings.security.mtls.set_ca(String::from_utf8(
-            secret(resources, namespace, name, "ca.crt")?.to_vec(),
+            secret_indexed(resources, backends, namespace, name, "ca.crt")?.to_vec(),
         )?)?;
     }
     if let Some(name) = values.get("rgnix.io/jwt-secret") {
-        let bytes = secret(resources, namespace, name, "jwks.json")?;
+        let bytes = secret_indexed(resources, backends, namespace, name, "jwks.json")?;
         let spec = crate::security::jwt::Spec {
             source: format!("secret:{namespace}/{name}"),
             issuer: values
@@ -654,6 +658,24 @@ pub(crate) fn dependencies(
         services.insert((namespace.into(), backend.name));
     }
 }
+fn secret_indexed<'a>(
+    resources: &'a Resources,
+    backends: &super::BackendResources<'a>,
+    namespace: &str,
+    name: &str,
+    key: &str,
+) -> Result<&'a [u8]> {
+    if let Some(found) = backends.secret(namespace, name) {
+        return found
+            .data
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .map(|v| v.0.as_slice())
+            .with_context(|| format!("Secret {namespace}/{name} key {key} unavailable"));
+    }
+    secret(resources, namespace, name, key)
+}
+
 pub(crate) fn secret<'a>(
     resources: &'a Resources,
     namespace: &str,

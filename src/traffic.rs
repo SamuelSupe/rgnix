@@ -32,13 +32,19 @@ pub struct ExternalRateLimit {
     pub key: Key,
     pub descriptor_key: String,
     pub headers_passthrough: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
 }
 
 impl ExternalRateLimit {
     pub fn parse_args(args: &[&str]) -> Result<Self> {
+        Self::parse_args_with_base(args, None)
+    }
+
+    pub fn parse_args_with_base(args: &[&str], base: Option<&std::path::Path>) -> Result<Self> {
         ensure!(
             args.len() >= 2,
-            "external rate limit expects ENDPOINT domain=NAME [timeout=50ms] [failure=open|closed|local] [key=...] [descriptor=...] [headers=on|off]"
+            "external rate limit expects ENDPOINT[,ENDPOINT...] domain=NAME [timeout=50ms] [failure=open|closed|local] [key=...] [descriptor=...] [headers=on|off] [ca_file=PATH]"
         );
         let endpoint = args[0].to_owned();
         let mut domain = String::new();
@@ -47,6 +53,7 @@ impl ExternalRateLimit {
         let mut key = Key::Ip;
         let mut descriptor_key: Option<String> = None;
         let mut headers_passthrough = true;
+        let mut ca_pem: Option<String> = None;
         for arg in &args[1..] {
             if let Some(v) = arg.strip_prefix("domain=") {
                 domain = v.to_owned();
@@ -69,6 +76,17 @@ impl ExternalRateLimit {
                     "off" | "false" => false,
                     _ => bail!("headers expects on or off"),
                 };
+            } else if let Some(v) = arg.strip_prefix("ca_file=") {
+                let Some(dir) = base else {
+                    bail!(
+                        "ca_file is only supported in standalone configuration; use RoutePolicy caSecret in Kubernetes"
+                    );
+                };
+                let bytes = crate::controls::read_bounded(&dir.join(v), 1024 * 1024)?;
+                let pem = String::from_utf8(bytes).map_err(|_| {
+                    anyhow::anyhow!("external rate-limit CA file must be UTF-8 PEM")
+                })?;
+                ca_pem = Some(pem);
             } else {
                 bail!("unknown external rate-limit option {arg}");
             }
@@ -82,20 +100,76 @@ impl ExternalRateLimit {
             key,
             descriptor_key,
             headers_passthrough,
+            ca_pem,
         };
         policy.validate()?;
         Ok(policy)
     }
 
-    pub fn validate(&self) -> Result<()> {
-        let uri: http::Uri = self
+    pub fn endpoints(&self) -> Result<Vec<http::Uri>> {
+        let raw_list: Vec<&str> = self
             .endpoint
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid external rate-limit endpoint: {e}"))?;
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         ensure!(
-            uri.scheme_str() == Some("http") && uri.authority().is_some(),
-            "external rate-limit endpoint must be an http://host:port h2c URL"
+            !raw_list.is_empty() && raw_list.len() <= 16,
+            "external rate-limit requires 1..=16 endpoints"
         );
+        let mut out = Vec::with_capacity(raw_list.len());
+        let mut expected_scheme: Option<&str> = None;
+        for raw in raw_list {
+            let parsed_url = url::Url::parse(raw).map_err(|e| {
+                anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
+            })?;
+            ensure!(
+                matches!(parsed_url.scheme(), "http" | "https")
+                    && parsed_url.host_str().is_some()
+                    && parsed_url.username().is_empty()
+                    && parsed_url.password().is_none()
+                    && parsed_url.fragment().is_none()
+                    && parsed_url.query().is_none(),
+                "external rate-limit endpoint must be an http(s)://host[:port] URL without credentials, query or fragment"
+            );
+            let uri: http::Uri = raw
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid external rate-limit URI `{raw}`: {e}"))?;
+            let scheme: &'static str = match uri.scheme_str() {
+                Some("http") => "http",
+                Some("https") => "https",
+                _ => bail!("external rate-limit endpoint must use http:// or https://"),
+            };
+            if let Some(prev) = expected_scheme {
+                ensure!(
+                    prev == scheme,
+                    "all external rate-limit endpoints must use the same scheme"
+                );
+            } else {
+                expected_scheme = Some(scheme);
+            }
+            out.push(uri);
+        }
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let uris = self.endpoints()?;
+        let is_https = uris
+            .first()
+            .is_some_and(|u| u.scheme_str() == Some("https"));
+        if let Some(pem) = &self.ca_pem {
+            ensure!(
+                is_https,
+                "external rate-limit CA certificate requires an https:// endpoint"
+            );
+            let certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("invalid external rate-limit CA PEM: {e}"))?;
+            ensure!(
+                !certs.is_empty(),
+                "external rate-limit CA bundle contains no certificates"
+            );
+        }
         ensure!(
             !self.domain.is_empty() && self.domain.len() <= 128,
             "external rate-limit domain must be 1..=128 bytes"

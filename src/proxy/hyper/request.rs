@@ -689,31 +689,7 @@ async fn route_request(
                 }
             }
         }
-        for op in &ctx.edits.headers {
-            match op {
-                crate::script::HeaderOp::Set(name, v) => {
-                    if let (Ok(hn), Ok(hv)) = (
-                        http::header::HeaderName::from_bytes(name.as_bytes()),
-                        http::HeaderValue::from_str(v),
-                    ) {
-                        effective.insert(hn, hv);
-                    }
-                }
-                crate::script::HeaderOp::Append(name, v) => {
-                    if let (Ok(hn), Ok(hv)) = (
-                        http::header::HeaderName::from_bytes(name.as_bytes()),
-                        http::HeaderValue::from_str(v),
-                    ) {
-                        effective.append(hn, hv);
-                    }
-                }
-                crate::script::HeaderOp::Remove(name) => {
-                    if let Ok(hn) = http::header::HeaderName::from_bytes(name.as_bytes()) {
-                        effective.remove(hn);
-                    }
-                }
-            }
-        }
+        crate::script::apply_header_ops(&mut effective, &ctx.edits.headers);
         std::borrow::Cow::Owned(effective)
     } else {
         std::borrow::Cow::Borrowed(request.headers())

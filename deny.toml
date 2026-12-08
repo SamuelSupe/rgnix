@@ -1,0 +1,51 @@
+# cargo-deny supply-chain policy for rgnix
+# Enforces vulnerability advisories, permissive SPDX licenses, crate bans, and source integrity.
+
+[graph]
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-unknown-linux-gnu" },
+]
+all-features = true
+
+[advisories]
+version = 2
+# Deny all known RustSec security vulnerabilities and yanked crates.
+yanked = "deny"
+ignore = [
+    # rgnix configures `kube = { default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }`.
+    # The `openssl-tls` feature covered by RUSTSEC-2026-0600 is never enabled or compiled into rgnix.
+    { id = "RUSTSEC-2026-0600", reason = "Only affects kube-client openssl-tls connector; rgnix uses rustls-tls exclusively" },
+    # k8s-openapi 0.26 depends on chrono for Kubernetes Time/DateTime types.
+    { id = "RUSTSEC-2026-0543", reason = "Transitive unmaintained notice via k8s-openapi; no vulnerability or drop-in patch available" },
+]
+
+[licenses]
+version = 2
+# Permissive OSI/SPDX licenses audited against rgnix's Cargo.lock (Apache-2.0 project).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+# Allow only crates.io and vendored local workspace path patches (vendor/{hyper,hyper-util,h3}).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

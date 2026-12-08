@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 
-pub(super) fn apply(s: &mut Scope, n: &Directive) -> Result<bool> {
+pub(super) fn apply(s: &mut Scope, n: &Directive, base: &std::path::Path) -> Result<bool> {
     match n.name.as_str() {
         "rgnix_log_query" | "rgnix_log_client" | "rgnix_log_referer" => {
             one(n)?;
@@ -146,7 +146,10 @@ pub(super) fn apply(s: &mut Scope, n: &Directive) -> Result<bool> {
                 None
             } else {
                 let refs: Vec<&str> = n.args.iter().map(String::as_str).collect();
-                Some(crate::traffic::ExternalRateLimit::parse_args(&refs)?)
+                Some(crate::traffic::ExternalRateLimit::parse_args_with_base(
+                    &refs,
+                    Some(base),
+                )?)
             };
         }
         _ => return Ok(false),

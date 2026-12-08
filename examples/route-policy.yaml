@@ -1,4 +1,4 @@
-apiVersion: rgnix.io/v1alpha1
+apiVersion: rgnix.io/v1beta1
 kind: RoutePolicy
 metadata:
   name: checkout-policy

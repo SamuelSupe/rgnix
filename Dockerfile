@@ -1,4 +1,4 @@
-FROM rust:1.98-trixie AS build
+FROM rust:1.100-trixie AS build
 ARG TARGETARCH
 ARG CARGO_FEATURES="http3,jemalloc"
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev \

@@ -1,9 +1,48 @@
-# Security policy
+# Security Policy
 
-rgnix is currently a preview. Security fixes target the current development branch and the next preview release; there is no LTS or enterprise support commitment. Use the compatibility and validation records to decide whether a release is suitable for your deployment.
+## Supported Versions & Support Lifecycle
 
-Report suspected vulnerabilities through GitHub's private vulnerability reporting facility when available. Do not post credentials, private keys, customer traffic or an exploit against a live third-party system in a public issue. If private reporting is unavailable, open a minimal issue asking the maintainer for a private reporting channel without disclosing exploit details.
+rgnix `v1.0.0` is Generally Available (GA). Security maintenance follows the support matrix below:
 
-Include the version/commit, a minimal configuration, the affected trust boundary, reproduction steps in an isolated environment and the observed impact. RGL sandbox escapes, tenant isolation failures, unauthorized backend/certificate access and request framing inconsistencies are security-sensitive.
+| Release Line | Security Fix Status | Notes |
+| --- | --- | --- |
+| `1.x` (GA) | Active security maintenance | Current `1.N` minor and previous `1.(N-1)` minor receive security patch releases |
+| `0.7` – `0.9` | Migration window | Upgrade to `1.0.0`; see [Upgrade Guide (1.0)](docs/upgrade-1.0.md) |
+| `< 0.7` | End of life | Unsupported; upgrade to `1.0.0` |
 
-Deploy least-privilege RBAC, protect management endpoints and use dedicated Gateway deployments where a process boundary is required. Wasm fuel and namespace budgets bound application work; they are not OS-level tenant isolation. Use signed image digests and verify release attestations as described in [release engineering](docs/releases.md).
+## Reporting a Vulnerability
+
+Report suspected security vulnerabilities privately through GitHub's **Private Vulnerability Reporting** (Security Advisories) on [SamuelSupe/rgnix](https://github.com/SamuelSupe/rgnix/security/advisories).
+
+- **Do not** open a public GitHub issue with exploit details, credentials, private keys, or customer traffic.
+- If private reporting is unavailable, open a minimal public issue requesting a private reporting channel without disclosing technical exploit details.
+- Include the rgnix version or commit SHA, minimal configuration or Kubernetes manifests, affected trust boundary, isolated reproduction steps, and observed impact.
+
+### Response Targets (SLA)
+
+| Milestone | Target |
+| --- | --- |
+| Initial acknowledgement | Within **72 hours** |
+| Triage & severity assessment (CVSS v3.1) | Within **7 calendar days** |
+| Fix & coordinated disclosure embargo | Up to **90 days** (expedited for actively exploited Critical/High issues) |
+
+## Security Boundaries & High-Priority Scope
+
+The following surfaces are security-critical and prioritized as in-scope vulnerabilities:
+
+1. **HTTP/1.1, HTTP/2, HTTP/3 Request Framing & Smuggling**: Host/authority mismatch, duplicate/conflicting `Content-Length`, `Transfer-Encoding` smuggling, header/hop-by-hop stripping, and static file path traversal/symlink escapes.
+2. **TLS, mTLS, & Hybrid Post-Quantum Cryptography**: Cross-SNI TLS 1.2/1.3 session resumption isolation (`SSL_set_session_id_context` + per-generation ticket keys), mTLS session-ticket suppression, `ssl_pqc required` downgrade protection, and upstream `BackendTLSPolicy` CA/SNI/PQC verification.
+3. **Wasm & RGL Plugin Sandbox**: Fuel exhaustion bypass, host memory/allocation budget escapes, cross-request state leakage across pooled Wasm instances, `FastRequestPlan` vs Wasmtime semantic divergence, OCI/HTTPS artifact SSRF (RFC 1918/link-local/CGNAT/NAT64/localhost redirects), cross-origin credential leakage, and Ed25519 signature verification bypass.
+4. **Kubernetes Multi-Tenant Isolation**: Gateway `allowedRoutes.namespaces.selector` fail-closed evaluation, `ReferenceGrant` cross-namespace scoping, `RoutePolicy` & `BackendTLSPolicy` precedence/preemption, controller-owned rollout annotation tampering, and Admin/Admission API TLS & RBAC boundaries.
+5. **External Control Dependencies**: Envoy RateLimitService (RLS) TLS verification and bounded gRPC response framing (`Limited`), external auth cookie/header preservation, and OTLP/metrics cardinality bounds.
+
+### Explicit Non-Boundaries (Defense in Depth)
+
+- **Wasm fuel and tenant budgets bound application CPU/memory work; they are not an OS-level hardware isolation boundary.** Deploy dedicated Gateway Pods/Deployments where strict process or kernel isolation between mutually untrusted tenants is required.
+- Protect the Admin API with TLS (`--admin-tls-cert` / `--admin-tls-key` or Helm `admin.tlsSecret`) and least-privilege network policies/RBAC. Do not expose `/v1/*` or `/metrics` directly to untrusted networks.
+
+## Supply-Chain & Artifact Verification
+
+- **Rust Dependencies**: Enforced in CI via `cargo-deny` ([`deny.toml`](deny.toml)) checking RustSec advisories, yanked crates, SPDX license compliance, wildcard bans, and crates.io/vendored sources.
+- **Container & Chart Scanning**: Automated Trivy vulnerability and Kubernetes/Helm misconfiguration scanning in CI.
+- **Cryptographic Provenance**: Release container images are signed by digest with Sigstore `cosign` and include SPDX SBOM + SLSA build provenance attestations. Native tarballs and Helm charts ship with signed `SHA256SUMS` and GitHub artifact attestations; see [Release Engineering](docs/releases.md).

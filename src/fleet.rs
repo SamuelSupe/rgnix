@@ -454,6 +454,9 @@ pub struct WaitOptions {
     pub replicas: usize,
     #[arg(long, default_value_t = 60)]
     pub timeout_seconds: u64,
+    /// Optional PEM CA bundle for HTTPS admin-url endpoints (added to system roots).
+    #[arg(long)]
+    pub ca_file: Option<std::path::PathBuf>,
 }
 impl WaitOptions {
     pub fn run(self) -> Result<()> {
@@ -483,11 +486,21 @@ impl WaitOptions {
             "invalid admin token length"
         );
         crate::tls_policy::init_crypto_provider();
-        let client = reqwest::blocking::Client::builder()
+        let mut builder = reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?;
+            .timeout(Duration::from_secs(5));
+        if let Some(ca_path) = &self.ca_file {
+            let pem = crate::controls::read_bounded(ca_path, 1024 * 1024)
+                .with_context(|| format!("read admin CA file {}", ca_path.display()))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .context("invalid admin CA certificate bundle")?;
+            ensure!(!certs.is_empty(), "admin CA bundle has no certificates");
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(self.timeout_seconds);
         loop {
             let response = client.get(url.clone()).bearer_auth(token).send()?;

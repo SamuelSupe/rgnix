@@ -40,6 +40,7 @@ pub(crate) struct Listener {
     handler: Arc<dyn Handler>,
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     tls: Option<(
+        &'static str,
         openssl::ssl::SslContext,
         crate::admission::tls::ReloadingCertificate,
     )>,
@@ -48,12 +49,12 @@ impl Listener {
     pub fn bind(
         address: SocketAddr,
         handler: impl Handler + 'static,
-        certificate: Option<crate::admission::tls::ReloadingCertificate>,
+        certificate: Option<(&'static str, crate::admission::tls::ReloadingCertificate)>,
         telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     ) -> Result<Self> {
         let socket = std::net::TcpListener::bind(address)?;
         socket.set_nonblocking(true)?;
-        let tls = if let Some(certificate) = certificate {
+        let tls = if let Some((role, certificate)) = certificate {
             let mut builder =
                 openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
             builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
@@ -67,7 +68,7 @@ impl Listener {
             builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
             builder.set_num_tickets(0)?;
             builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
-            Some((builder.build().into_context(), certificate))
+            Some((role, builder.build().into_context(), certificate))
         } else {
             None
         };
@@ -129,13 +130,13 @@ impl BackgroundService for Listener {
                         let _permit = permit;
                         // Bound TLS, request headers, handler execution and response delivery.
                         let result = tokio::time::timeout(Duration::from_secs(30), async move {
-                            if let Some((context, certificate)) = tls {
+                            if let Some((role, context, certificate)) = tls {
                                 let mut ssl = openssl::ssl::Ssl::new(&context)?;
                                 certificate.install(&mut ssl)?;
                                 let stream = crate::proxy::hyper::tls::accept_ssl(ssl, stream, Duration::from_secs(5)).await?;
                                 if let Some(telemetry) = &telemetry {
                                     telemetry.record_tls_handshake(
-                                        "admission",
+                                        role,
                                         "h1",
                                         crate::tls_policy::openssl_version_short(stream.ssl()),
                                         crate::tls_policy::openssl_negotiated_group(stream.ssl()),

@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -148,6 +148,12 @@ pub struct State {
     pub owner: String,
     pub uid: String,
     pub backends: BTreeMap<String, String>,
+    cohort_key: Option<crate::traffic::Key>,
+    fallback_backend: Option<String>,
+    default_table: (Vec<(String, u32)>, u64),
+    step_tables: Vec<(Vec<(String, u32)>, u64)>,
+    rolled_back_flag: AtomicBool,
+    current_stage: AtomicUsize,
     cursor: AtomicU64,
     window: Mutex<Window>,
     progress: Mutex<Progress>,
@@ -211,12 +217,45 @@ impl Rollouts {
         states
             .entry(key)
             .or_insert_with(|| {
+                let cohort_key = policy
+                    .cohort
+                    .as_deref()
+                    .and_then(|k| crate::traffic::Key::parse(k).ok());
+                let fallback_backend = policy
+                    .rollback
+                    .as_ref()
+                    .and_then(|r| backends.get(&r.fallback).cloned());
+                let default_entries: Vec<(String, u32)> = policy
+                    .backends
+                    .iter()
+                    .map(|t| (backends[&t.service].clone(), t.weight))
+                    .collect();
+                let default_total = default_entries.iter().map(|(_, w)| u64::from(*w)).sum();
+                let step_tables = policy
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        let entries: Vec<(String, u32)> = policy
+                            .backends
+                            .iter()
+                            .map(|t| (backends[&t.service].clone(), step.weights[&t.service]))
+                            .collect();
+                        let total = entries.iter().map(|(_, w)| u64::from(*w)).sum();
+                        (entries, total)
+                    })
+                    .collect();
                 Arc::new(State {
                     kind: kind.into(),
                     owner: owner.into(),
                     uid: uid.into(),
                     policy,
                     backends,
+                    cohort_key,
+                    fallback_backend,
+                    default_table: (default_entries, default_total),
+                    step_tables,
+                    rolled_back_flag: AtomicBool::new(false),
+                    current_stage: AtomicUsize::new(0),
                     cursor: AtomicU64::new(0),
                     window: Mutex::new(Window::default()),
                     progress: Mutex::new(Progress::default()),
@@ -228,15 +267,13 @@ impl Rollouts {
 }
 impl State {
     pub(crate) fn rolled_back(&self) -> bool {
-        self.window
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rolled_back
+        self.rolled_back_flag.load(Ordering::Acquire)
     }
     pub fn enforce(&self, backend: String) -> String {
-        let window = self.window.lock().unwrap_or_else(|e| e.into_inner());
-        if window.rolled_back {
-            return self.backends[&self.policy.rollback.as_ref().unwrap().fallback].clone();
+        if self.rolled_back_flag.load(Ordering::Acquire)
+            && let Some(fallback) = &self.fallback_backend
+        {
+            return fallback.clone();
         }
         backend
     }
@@ -245,27 +282,25 @@ impl State {
             let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
             window.rolled_back = true;
             window.reason = "persisted rollback".into();
+            self.rolled_back_flag.store(true, Ordering::Release);
         }
     }
     pub fn select(&self, request: &crate::script::RequestData) -> String {
         self.select_at(request, self.cursor.fetch_add(1, Ordering::Relaxed))
     }
     pub fn select_at(&self, request: &crate::script::RequestData, cursor: u64) -> String {
-        if self
-            .window
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rolled_back
+        // P21a: Lock-free, zero-parse rollout selection using atomic rollback/stage
+        // flags, pre-parsed cohort Key, and pre-resolved stage weight tables.
+        if self.rolled_back_flag.load(Ordering::Acquire)
+            && let Some(fallback) = &self.fallback_backend
         {
-            return self.backends[&self.policy.rollback.as_ref().unwrap().fallback].clone();
+            return fallback.clone();
         }
-        let weights = self.stage_weights();
-        let total = weights.iter().map(|b| u64::from(b.weight)).sum::<u64>();
-        let mut n = if let Some(key) = &self.policy.cohort {
+        let stage = self.current_stage.load(Ordering::Acquire);
+        let (table, total) = self.step_tables.get(stage).unwrap_or(&self.default_table);
+        let mut n = if let Some(key) = &self.cohort_key {
             use sha2::{Digest, Sha256};
-            let value = crate::traffic::Key::parse(key)
-                .unwrap()
-                .value(request, &request.claims);
+            let value = key.value(request, &request.claims);
             let value = if value.is_empty() {
                 &request.remote_addr
             } else {
@@ -276,17 +311,17 @@ impl State {
             digest.update([0]);
             digest.update(value.as_bytes());
             let hash: [u8; 32] = digest.finalize().into();
-            u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * total / 10000
+            u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * *total / 10000
         } else {
-            cursor % total
+            cursor % *total
         };
-        for target in &weights {
-            if n < u64::from(target.weight) {
-                return self.backends[&target.service].clone();
+        for (backend, weight) in table {
+            if n < u64::from(*weight) {
+                return backend.clone();
             }
-            n -= u64::from(target.weight);
+            n -= u64::from(*weight);
         }
-        unreachable!()
+        table.last().map(|(b, _)| b.clone()).unwrap_or_default()
     }
     pub fn completed(&self, backend: &str, failed: bool, elapsed: Duration, stage: usize) -> bool {
         let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -326,6 +361,7 @@ impl State {
         let latency_limit = rule.max_p95_ms.is_some() && samples.slow > samples.count / 20;
         if error_limit || latency_limit {
             window.rolled_back = true;
+            self.rolled_back_flag.store(true, Ordering::Release);
             window.reason = if error_limit {
                 "error threshold"
             } else {
