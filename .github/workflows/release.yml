@@ -114,9 +114,11 @@ jobs:
       - name: Supply-chain policy check (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: --locked check advisories licenses bans sources
+          arguments: --locked --all-features
+          command: check
+          command-arguments: advisories licenses bans sources
       - name: Trivy filesystem vulnerability and secret scan
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -126,7 +128,7 @@ jobs:
           ignore-unfixed: false
           skip-dirs: target,.local,vendor,tests/gateway-conformance
       - name: Trivy Helm chart and CRD misconfiguration scan
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
           scan-ref: charts/rgnix
@@ -187,7 +189,7 @@ jobs:
           docker build -f scripts/fixtures/gateway-grpc.Dockerfile -t rgnix:gateway-grpc-fixture .
           kind load docker-image rgnix:gateway-ci rgnix:gateway-grpc-fixture --name rgnix
       - name: Trivy container image vulnerability scan
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: rgnix:gateway-ci
           severity: HIGH,CRITICAL
