@@ -1,0 +1,25 @@
+{
+  "commit": "c4283ee43f124b9c1b75943093bd7514ffdb9af7",
+  "rgnix_version": "rgnix 1.0.0",
+  "rgnix_sha256": "d7ecb325be8b7a2a999d044e179603acd7b682c24df97840b56e0d435c604108",
+  "nginx_version": "nginx version: nginx/1.28.0 (Ubuntu)",
+  "nginx_sha256": "f6543200b866fad21ee74f2e3b753e27c0a5c39c671e95ba001529270471f77d",
+  "pqc_check": "configuration valid: 1 listeners, 1 virtual hosts, 0 backends, engine=hyper",
+  "nginx_parity": {
+    "oracle": "nginx version: nginx/1.28.0 (Ubuntu)",
+    "passed": 49
+  },
+  "cache_buffering_rgnix_http3": {
+    "total": 68,
+    "passed": 68
+  },
+  "cache_buffering_nginx": {
+    "total": 52,
+    "passed": 52
+  },
+  "hyper_integration_threads_2": {
+    "transport": "hyper",
+    "threads": 2,
+    "passed": 84
+  }
+}

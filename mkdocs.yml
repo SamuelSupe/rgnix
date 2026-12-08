@@ -52,10 +52,13 @@ hooks:
 exclude_docs: |
   /requirements.txt
   /validation/
+  !/validation/rgnix-1.0-nginx-2026-12-08/*.png
   /archive/validations/
   /validation-*.json
   /validation-*.md
   !/validation-release-0.6.0.md
+  !/validation-rgnix-1.0-nginx-2026-12-08.md
+  !/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md
   /hyper-performance-plan-*.md
 nav:
   - 首页: index.md
@@ -92,6 +95,8 @@ nav:
       - 日志轮转: log-rotation.md
   - 性能与验证:
       - 生产验收: production-readiness.md
+      - v1.0.0 与 NGINX 对比（中文）: validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md
+      - v1.0.0 vs NGINX (English): validation-rgnix-1.0-nginx-2026-12-08.md
       - 性能记录（英文）: performance.md
       - PGO 构建（英文）: pgo.md
       - v0.6.0 验证范围: validation-release-0.6.0.md

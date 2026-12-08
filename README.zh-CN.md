@@ -216,7 +216,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](docs/route-policy.md#wasm-plugin-delivery) |
-| **性能、发布与归档** | [v1.0.0 发布说明](docs/releases/v1.0.0.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
+| **性能、发布与归档** | [v1.0.0 发布说明](docs/releases/v1.0.0.md) · [v1.0.0 与 NGINX 对比报告（中文）](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [(English)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

@@ -215,7 +215,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.md) · [Proxy Cache & Buffering](docs/proxy-cache.md) · [Request Buffering & Retries](docs/proxy-request.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.md) · [Traffic Policies](docs/product-features.md) · [OTLP Logs](docs/otlp.md) · [Tracing](docs/tracing.md) · [Log Rotation](docs/log-rotation.md) · [Metrics](docs/metrics.md) · [Publication Gates](docs/publication.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance, Releases & Archive** | [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [Upgrade to 1.0](docs/upgrade-1.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
+| **Performance, Releases & Archive** | [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark (EN)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [(中文)](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [Upgrade to 1.0](docs/upgrade-1.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License
