@@ -1,20 +1,16 @@
-# 实验性 Hyper HTTP 数据面
+# Hyper HTTP 数据面 { #实验性-hyper-http-数据面 }
 
-当前开发源码只包含 Hyper 数据面及原生 Tokio 宿主，已移除 Pingora 引擎和依赖。普通构建和 `--no-default-features` 均使用 Hyper；HTTP/3 与 jemalloc 仍为可选特性。历史切换过程见[切换记录](archive/validations/hyper-default-rollout.md)。
+v0.7.0 使用 Hyper 数据面和 Tokio 运行时。源码默认构建包含 Hyper，官方 Linux 发行包和容器还启用了 HTTP/3 与 jemalloc。
 
 旧引擎参数、Cargo 特性和 Helm values 的调整见[单引擎迁移](hyper-only.md)。
 
 ```sh
 cargo build --locked --release
-./target/release/rgnix check -c nginx.conf --engine hyper
-./target/release/rgnix serve -c nginx.conf --engine hyper
+./target/release/rgnix check -c examples/nginx.conf
+./target/release/rgnix serve -c examples/nginx.conf
 ```
 
 Linux GNU 上可同时启用 `--features jemalloc`。jemalloc 静态链接为 Rust 全局分配器，不需要 `LD_PRELOAD`；本地 C 库仍使用各自的分配接口。其他目标继续使用系统分配器。它目前是显式启用选项，普通构建不变；内存代价和正式对照结果见[分配器验证记录](archive/validations/validation-allocator-2026-09-28.md)。
-
-实验构建还启用小消息读缓冲复用、预构造的 hop-by-hop 头名，以及禁止重试时的直接请求路径；旧 body 帧仍可安全持有，重试策略不变。此前两 worker / 1 KiB 对照相对仅启用 jemalloc 观测到吞吐 +3.87%、CPU/请求 −3.21%，双方 A/A 通过；16 KiB 和 NGINX 对照未通过完整校准，不能据此外推整体性能。
-
-完整内核的[后续优化与 NGINX 对照](archive/validations/validation-hyper-performance-2026-09-30.md)复用 HTTP/1 提示响应队列、保留已解析的普通代理 URI，并合并小文件读取。普通 1 KiB 代理分配/重分配调用从约 36.5 降到 30.6 次/请求，累计申请字节减少约 43%。最终 90 窗零错误，但没有场景同时通过优化前后或 NGINX 对照的完整校准；静态文件峰值内存也更高，不能宣布稳定吞吐收益或性能对等。
 
 Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作为兼容参数；旧 `--experimental-hyper` 已移除，应从部署脚本和环境中删除。`check` 和 `serve` 使用同一配置校验；`check` 不绑定监听器，也不验证上游可达性。
 
@@ -33,17 +29,17 @@ Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作
 - 原有请求/路由/上游错误指标、访问日志及轮转、OTLP 日志与 span、W3C 上下文传播。
 - SIGHUP 与管理发布复用原有控制面。候选快照在发布前检查传输兼容性；不支持的更新或回退被拒绝，保留上一有效快照。已开始的请求保持原版本。
 
-请求完成逻辑在两种数据面间共享。并发许可与上游租约覆盖响应流生命周期，不能在收到上游响应头时提前释放。HTTP/1 完成记录随 socket flush；HTTP/2 还受协议库流控队列影响。字节指标表示交给传输编码器的数据，不是远端应用消费确认，传输失败时可能包含未送达数据。
+独立服务、Ingress 和 Gateway 共用同一套请求完成逻辑。并发许可与上游租约覆盖响应流生命周期，不能在收到上游响应头时提前释放。HTTP/1 完成记录随 socket flush；HTTP/2 还受协议库流控队列影响。字节指标表示交给传输编码器的数据，不是远端应用消费确认，传输失败时可能包含未送达数据。
 
 ## 支持边界与差异
 
 可用于独立文件配置、Ingress 和 Gateway 模式。已接入 HTTPS/SNI 热更新、客户端 HTTP/2、h2c、HTTP/HTTPS 上游、gRPC 双向流及 trailers、WebSocket、PROXY protocol、RGL 请求/响应钩子与 body 检查、JWT/外部认证/mTLS、静态文件、gzip/Brotli、sticky cookie、本地租户配额与限流和发布策略。三种模式复用同一数据面；当前默认内核和启动方式见[切换记录](archive/validations/hyper-default-rollout.md)。
 
 ```sh
-rgnix ingress --engine hyper --ingress-class rgnix --publish-service namespace/service
-rgnix gateway --engine hyper --gateway namespace/name --publish-service namespace/service
-# Helm 使用当前源码构建的镜像：
-helm upgrade --install rgnix charts/rgnix --set engine=hyper
+rgnix ingress --ingress-class rgnix --publish-service namespace/service
+rgnix gateway --gateway namespace/name --publish-service namespace/service
+# 使用已发布的 Ingress Chart：
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 0.7.0
 ```
 
 CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中的配置后端或端点，不允许任意目标。路由、认证、RGL 和并发预算覆盖隧道生命周期；隧道空闲读写使用路由超时。HTTP/2 和可选 HTTP/3 支持 Extended CONNECT WebSocket，转发到 H1/H2 上游；自动协商上游的 WebSocket 使用独立 H1 池，显式 H2 上游要求支持 Extended CONNECT。明文 HTTP/2 支持 prior knowledge 和 h2c Upgrade；升级前完整接收初始 HTTP/1 body，最多 1 MiB（也受路由大小/空闲限制），然后执行原请求一次并保留 trailers。HTTPS 上的 h2c Upgrade 被拒绝。WebSocket 握手必须没有请求体；有体握手先执行大小限制，再拒绝升级。配置不能覆盖连接 framing 头，也不能把 1xx 配置为最终响应。上游 102/103 可转发到 HTTP/1、HTTP/2 或 HTTP/3 客户端，不执行最终响应钩子；提示队列最多四条、每条首部最多 64 KiB，过量提示丢弃。
@@ -70,7 +66,7 @@ CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中
 
 以下参数只作用于 Hyper 业务监听器。四个分层限额的 `0` 表示自动选择；进程总限额必须为 1～1000000。分层显式限额不得超过 1000000，实际值受进程总预算及适用的 IP/待建预算限制；非零自动值至少为 1。
 
-| CLI 参数 | 自动值/默认值 | Helm `experimentalHyper` 字段 |
+| CLI 参数 | 自动值/默认值 | Helm `hyper` 字段 |
 |---|---|---|
 | `--hyper-max-connections` | 16384 | `maxConnections` |
 | `--hyper-max-connections-per-ip` | `min(总连接数 / 4, 1024)` | `maxConnectionsPerIp` |
@@ -83,7 +79,7 @@ TCP 待建预算覆盖 PROXY 解析、TLS 握手和第一份完整请求首部�
 
 可信前置代理、NAT 或压测客户端共享 IP 时，应按预期并发提高两个 IP 限额。监听器上限保留地址间容量，未用额度不会自动借给其他地址；原有租户请求预算继续执行，这不是租户级进程/内存隔离。来源计数仅保留仍有连接的 IP，表大小受总连接预算约束。
 
-源码 Docker 构建与未来原生发行包启用 `http3,jemalloc`，仅使用 Hyper。发布门槛覆盖产品流程、原生发行二进制的 Hyper/HTTP3 回归，以及 Gateway 模式。新增门槛的远端运行仍需对应版本 CI 确认；当前实现与本地范围见[主内核加固记录](archive/validations/validation-hyper-primary-2026-10-01.md)。
+发行测试及构建选项见[发行流程（英文）](releases.md)。
 
 ## 代理缓存与缓冲
 
@@ -97,7 +93,7 @@ rgnix serve -c nginx.conf
 # nginx.conf 的 TLS server/http 上下文中加入 http3 on;
 # Ingress/Gateway 的监听由资源生成，用此选项为 TLS 监听开启 UDP：
 rgnix ingress --hyper-http3 --ingress-class rgnix --publish-service namespace/service
-helm upgrade --install rgnix charts/rgnix --set image.repository=YOUR_REPOSITORY --set image.tag=YOUR_TESTED_TAG --set experimentalHyper.http3=true
+helm upgrade --install rgnix charts/rgnix --set image.repository=YOUR_REPOSITORY --set image.tag=YOUR_TESTED_TAG --set hyper.http3=true
 ```
 
 需要包含 `http3` 特性的镜像。UDP 与 TLS TCP 使用相同本地端口，必须是固定非零端口，不能使用 PROXY protocol；改变 UDP 监听集合需要重启。Helm 为 HTTPS 的公开端口同时暴露 UDP。TLS 响应自动提供 `Alt-Svc: h3=":公开端口"; ma=60`，公开端口从合法请求 authority/Host 推导，省略时为 443；已配置的 Alt-Svc 保留，可用于端口映射不同的部署。前置负载均衡必须转发 UDP。
@@ -127,7 +123,11 @@ python3 scripts/integration.py /path/to/rgnix
 
 使用 `scripts/benchmark_compare.py --plain-proxy --cases proxy-1k` 对两个 Hyper 产物进行 A/A 或 A/B；保持相同配置、CPU/并发、窗口长度和共同上游，通过校准后才解释差异。
 
-[本轮实际验证记录](archive/validations/validation-hyper-product-2026-09-28.md)与[独立原型的历史结果](archive/validations/validation-hyper-prototype-2026-09-28.md)分开记录。功能接入与验收见[内核补齐验证记录](archive/validations/validation-hyper-kernel-2026-09-28.md)。此前性能记录对应当时的 HTTP/1 子集，不能直接代表补齐功能后的版本；当前没有新的 NGINX 性能对等或生产容量结论。
+早期候选构建启用了小消息读缓冲复用、预构造的 hop-by-hop 头名，以及禁止重试时的直接请求路径；旧 body 帧仍可安全持有，重试策略不变。此前两 worker / 1 KiB 对照相对仅启用 jemalloc 观测到吞吐 +3.87%、CPU/请求 −3.21%，双方 A/A 通过；16 KiB 和 NGINX 对照未通过完整校准，不能据此外推整体性能。
+
+完整内核的[后续优化与 NGINX 对照](archive/validations/validation-hyper-performance-2026-09-30.md)复用 HTTP/1 提示响应队列、保留已解析的普通代理 URI，并合并小文件读取。普通 1 KiB 代理分配/重分配调用从约 36.5 降到 30.6 次/请求，累计申请字节减少约 43%。最终 90 窗零错误，但没有场景同时通过优化前后或 NGINX 对照的完整校准；静态文件峰值内存也更高，不能宣布稳定吞吐收益或性能对等。
+
+[2026-09-28 产品验证记录](archive/validations/validation-hyper-product-2026-09-28.md)与[独立原型的历史结果](archive/validations/validation-hyper-prototype-2026-09-28.md)分开记录。功能接入与验收见[内核补齐验证记录](archive/validations/validation-hyper-kernel-2026-09-28.md)。此前性能记录对应当时的 HTTP/1 子集，不能直接代表补齐功能后的版本；当前没有新的 NGINX 性能对等或生产容量结论。
 
 后续 [CPU 剖析与上下文搬移优化](archive/validations/validation-hyper-profile-2026-09-28.md)将请求状态放在固定堆位置，减少它在异步状态和完成队列中的按值复制。捕获的 libc 拷贝字节下降约 58.6%，代价是每请求增加一次分配；该操作计数不等同于吞吐提升。
 

@@ -12,7 +12,7 @@ kill -HUP PID
 kill -TERM PID
 ```
 
-SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS/HTTP2 协议开关变化拒绝热更新。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
+SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS、HTTP/2 和 HTTP/3 监听设置变化拒绝热更新。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
 
 相对 root、include、证书、脚本和日志路径均基于主配置文件目录。挂载示例目录只读时无需其他数据卷；日志默认写 stdout/stderr。使用文件日志时预先创建可写目录；显式错误日志在加载配置时检查可打开，访问日志按需打开，两者通过有界后台队列写入。`rgnix_log_rotation` 提供大小/UTC 时间轮转、保留份数及 gzip；SIGUSR1 重开文件，可配合外部 logrotate。独立模式成功的 SIGHUP 也应用轮转策略并重开文件，失败保留旧配置。见[本地日志与轮转](log-rotation.md)。
 
@@ -20,7 +20,7 @@ v0.5.0 将连接任务固定在分配的 worker 上，HTTP/2 流仍分配到不�
 
 独立模式可用 `--shutdown-grace-seconds`（0..3600）、`--shutdown-timeout-seconds`（1..86400）调整停机预算。配置 `--drain-file /path/to/marker` 后，管理员创建该文件即可先让 `/readyz` 返回 503；`/healthz` 仍保持存活，`rgnix_draining` 变为 1。HTTP/1.1 后续响应带 `Connection: close`，已建立的 WebSocket 不因 marker 被直接中断。排空不可通过删除 marker 撤销，启动前需移除旧 marker。HTTP/2 在 SIGTERM 时沿 Hyper 的 GOAWAY/流排空流程退出；超过总停机预算的流仍会关闭。
 
-使用 v0.4.0+ 镜像并设置 `shutdown.enabled: true` 后，Helm 的 `shutdown.preStopSeconds/graceSeconds/timeoutSeconds/terminationGracePeriodSeconds` 控制相同流程；旧 v0.3.0 镜像不接受新增参数，因此开关默认关闭。preStop 在专用 emptyDir 写 marker，再等待端点撤下和存量 HTTP/1.1 连接有机会收到关闭提示，随后发送 SIGTERM。terminationGracePeriodSeconds 必须大于前三项之和。慢客户端、长期空闲连接和无限 WebSocket 不具备无期限连续性保证。
+Helm 默认关闭 `shutdown.enabled`。开启后，`preStop` 在专用 `emptyDir` 写入排空标记，等待 `shutdown.preStopSeconds`（默认 10 秒），随后由 Kubernetes 发送 SIGTERM。默认进程宽限期为 5 秒，请求排空预算为 25 秒，Pod 终止宽限期为 60 秒。调整参数时，给 OTLP 和本地日志队列保留刷新时间。长期连接超过排空预算时会关闭。
 
 ## 镜像
 
@@ -40,7 +40,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:0.7.0` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
 
-当前源码可开启 `reportReplicas: true`，用 [多副本发布状态与 CLI 等待门禁](publication.md)验证实际采用的配置；v0.3.0 旧镜像需保持关闭。
+开启 `reportReplicas: true` 后，可以用 [副本发布状态与 CLI 等待门禁](publication.md)确认各副本已经采用目标配置。
 
 生产集群可设置 `requireMultipleNodes: true`（Kubernetes 1.30+，至少两个副本）。Chart 使用按 Deployment 修订分组的拓扑硬约束：在至少两个可调度节点间将偏斜限制为 1；节点不足时 Pod 保持 Pending，滚动更新仍允许新旧修订暂时共存。默认关闭，便于单节点开发；此时两个副本不构成跨节点高可用保证。业务 Service、PDB、准入及副本发现只匹配 HTTP 控制器，不包含同 release 的 XDP 节点代理。参见 [Kubernetes 拓扑约束](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)。
 
@@ -49,16 +49,15 @@ Gateway API 使用独立的 `rgnix gateway` / Helm `mode=gateway`，其 CRD、�
 ## Kubernetes Ingress
 
 ```sh
-helm upgrade --install rgnix charts/rgnix \
-  --namespace rgnix-system --create-namespace \
-  --set image.repository=YOUR_REGISTRY/rgnix \
-  --set image.tag=YOUR_TESTED_TAG --set shutdown.enabled=true
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
+  --version 0.7.0 --namespace rgnix-system --create-namespace \
+  --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
 
-v0.7.0 Chart 与镜像必须配套使用。将 `engine` 留空或设为 `hyper`，移除旧的 `experimentalHyper.enabled` 选择器。该配置段下的连接限额和 HTTP/3 字段继续有效。回滚时同时恢复旧 Chart、镜像和对应配置。历史验收见[默认内核记录](archive/validations/hyper-default-rollout.md)。
+Chart 与镜像应使用同一版本。升级时将连接限额与 HTTP/3 设置移到 `hyper.*`，清除旧的 `experimentalHyper` 段。两套字段同时存在时，旧字段会覆盖对应的新字段。完整步骤见 [Hyper 单引擎迁移](hyper-only.md)。
 
-Chart 默认：2 个副本、LoadBalancer Service 的 80→8080 / 443→8443、管理端口 9090 不由业务 Service 暴露；只读 rootfs、drop ALL capabilities、seccomp RuntimeDefault；请求 100m CPU/128Mi、限制 2 CPU/512Mi。滚动更新 maxUnavailable=0、maxSurge=1、minReadySeconds=2；preStop 等待 5 秒让端点撤销传播后再接收 SIGTERM，terminationGracePeriodSeconds 为 60，覆盖请求、OTLP logs/traces 和本地日志排空预算；PDB 至少 1 个可用副本。无需 CRD。
+Chart 默认：2 个副本、LoadBalancer Service 的 80→8080 / 443→8443、管理端口 9090 不由业务 Service 暴露；只读 rootfs、drop ALL capabilities、seccomp RuntimeDefault；请求 100m CPU/128Mi、限制 2 CPU/512Mi。滚动更新 maxUnavailable=0、maxSurge=1、minReadySeconds=2。PDB 要求至少保留 1 个可用副本。Ingress 使用 Kubernetes 内置 API 和 Ingress 注解。Chart 附带的 `RoutePolicy` CRD 用于 Gateway 路由策略。
 
 Chart 按节点提供软拓扑分散约束，多节点时优先分散副本；单节点仍可运行，但不具备节点故障容错能力。
 
@@ -223,7 +222,7 @@ kubectl --context orbstack delete namespace rgnix-qa-example
 
 ## 请求速率配额与副本数
 
-route 与 namespace 的速率、并发以及 CPU/内存保护均按进程执行，各副本独立计数。根据副本数量分配每副本速率与 burst；扩缩容会改变部署总额度。旧 Redis 配置的迁移要求见[限流范围与升级](shared-rate-limits.md)。
+路由和命名空间的本地速率、并发及 CPU/内存保护均按进程执行，各副本独立计数。根据副本数量分配每副本速率与 burst；扩缩容会改变部署总额度。旧 Redis 配置的迁移要求见[限流范围与升级](shared-rate-limits.md)。
 
 ## 静态文件 I/O
 

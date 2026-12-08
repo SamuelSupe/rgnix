@@ -4,7 +4,7 @@
 
 ## 启用与观测
 
-使用 v0.4.0+ 镜像，并设置 Helm `reportReplicas: true`，或向控制器传入 `--report-replicas`。分阶段灰度也复用该报告，并按需自动启用。Chart 始终提供控制器 namespace 的 Pod get/list 和 Lease get/list/create/update 权限；不需要 Pod 写权限。`shutdown.enabled` 需显式开启，使用旧 v0.3.0 镜像时保持关闭。
+使用 Helm 时设置 `reportReplicas: true`。直接启动控制器时使用 `--report-replicas`。分阶段灰度也复用该报告，并按需自动启用。Chart 始终提供控制器 namespace 的 Pod get/list 和 Lease get/list/create/update 权限，无需 Pod 写权限。
 
 控制器通过 `--publish-service namespace/name` 的 selector 查找副本，`POD_NAME` 必须对应当前 Pod。每个 Pod 使用独立 Lease 写入配置摘要、控制配置摘要、已观测输入摘要、发布时间、就绪和拒绝状态。Lease 绑定 Pod UID，由 Kubernetes 随 Pod 回收。不同 Service、IngressClass 或 Gateway 绑定使用不同报告分组。不要让发布 Service 同时选中无关工作负载。
 

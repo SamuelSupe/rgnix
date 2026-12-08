@@ -1,6 +1,11 @@
-# rgnix 全栈后量子密码学（PQC）稳定支持设计方案
+---
+search:
+  exclude: true
+---
 
-> 本文保留初始设计及当时的实现基线。v0.7.0 的配置、运行依赖和已交付能力见 [TLS 配置指南](tls-pqc.md)。
+# 后量子 TLS 初始设计（归档） { #rgnix-全栈后量子密码学pqc稳定支持设计方案 }
+
+> 本文是初始设计归档，其中的方案、路径和测试步骤依据撰写时的源码。部署 v0.7.0 请使用 [TLS 配置指南](tls-pqc.md)。
 >
 > 适用范围：`rgnix` 数据面（HTTP/1.1、HTTP/2、HTTP/3、上游回源）、控制面/管理面（Admission HTTPS、Kubernetes Client）及所有辅助外联客户端（`auth_request`、JWKS、主动健康检查、OTLP 遥测导出、Wasm Artifact 拉取、Fleet/XDP 诊断客户端）
 >

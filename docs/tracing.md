@@ -1,8 +1,8 @@
 # 分布式链路与日志关联
 
-`serve` 与 `ingress` 均可同时导出 OTLP logs 和 traces。请求产生 server span，实际后端调用产生 client span；外部鉴权和已发出的流量镜像各有独立 client span。接收的 W3C `traceparent` 决定 trace ID 和父 span，转发请求携带本次 client span 的 `traceparent`，有效的 `tracestate` 同时传递。
+`serve`、`ingress` 和 `gateway` 均可通过 OTLP 同时导出访问日志和链路 span。请求产生 server span，实际后端调用产生 client span；外部鉴权和已发出的流量镜像各有独立 client span。接收的 W3C `traceparent` 决定 trace ID 和父 span，转发请求携带本次 client span 的 `traceparent`，有效的 `tracestate` 同时传递。
 
-本页描述 v0.3.0。该版本在基础 traces 上补充 `tracestate`、严格头校验、鉴权/镜像子 span 和扩展日志关联字段。
+v0.7.0 的外置 Envoy 限流调用也会产生独立的 `rate_limit` client span。
 
 ## 同时开启日志与 span
 
@@ -102,7 +102,7 @@ span 不采集 Body、query、Cookie、Authorization 或任意业务请求头。
 
 `/metrics` 暴露 `rgnix_otlp_traces_exported_total`、`dropped_total{reason}`、`export_errors_total`、`retries_total`、`partial_success_total`、`pending`（后五项同样带 `rgnix_otlp_traces_` 前缀）。先检查接收计数，再按 trace ID 在平台查询。具体 SaaS 平台的索引、查询和保留策略由平台配置决定。
 
-## Ingress / Helm
+## Kubernetes / Helm { #ingress-helm }
 
 ```yaml
 otlpLogs:

@@ -16,12 +16,12 @@
   <a href="#为什么选择-rgnix">核心优势</a> · <a href="#3-分钟快速上手">快速上手</a> · <a href="#可编程路由rgl-与-rust-wasm-sdk">可编程路由</a> · <a href="#能力与边界">能力矩阵</a> · <a href="#文档目录">文档</a>
 </p>
 
-**rgnix** 是面向多租户平台团队的 **Rust Kubernetes Gateway API / Ingress 控制器与独立 HTTP 反向代理**，基于单一 Hyper/OpenSSL 数据面构建，以单个静态部署二进制交付。
+**rgnix** 是面向多租户平台团队的 **Rust Kubernetes Gateway API / Ingress 控制器与独立 HTTP 反向代理**，数据面使用 Hyper，TCP TLS 使用 OpenSSL，可选的 HTTP/3 使用 rustls。官方 Linux 二进制动态链接 glibc 和 OpenSSL。
 
-它解决三个在现役网关中反复出现的工程痛点：
-1. **OpenResty / Lua 难隔离** — `rgnix` 将 **RGL** 或官方 **Rust Wasm SDK** 编译为每请求独立沙箱的 Wasm/Cranelift 机器码，强制 fuel、内存和宿主数据上限，坏脚本自动保留上一有效版本。
-2. **Gateway 治理与灰度发布割裂** — 内置强类型 **`RoutePolicy` CRD**、分阶段权重推进、稳定分组、外部业务指标自动回退、域名显式授权、隔离预检与多副本收敛门禁 (`rgnix wait`)。
-3. **存量迁移与 Day-2 变更风险高** — 支持有界线性时间正则路由与 `rewrite`、标准 **Envoy RateLimitService (gRPC v3)** 分布式限流、K8s 与文件模式统一的缓存/安全重试，以及 `diff` / `explain` / `simulate` / `migrate` / `test` 离线防呆工具链。
+平台团队可用它管理路由插件、灰度发布和存量配置迁移。
+1. **路由插件隔离**。使用 RGL 或 Rust Wasm SDK 编写插件。每个调用插件的请求使用独立 Wasm 实例，执行指令预算（fuel）、内存和宿主数据均有上限。控制器在插件更新失败时沿用上一有效插件，并重新评估当前资源授权。
+2. **路由治理与灰度发布**。使用 `RoutePolicy` 声明阶段权重、稳定分组和指标回退。管理员可配置域名授权、预检配置，并用 `rgnix wait` 检查副本收敛。
+3. **迁移与运维**。支持正则路由和受限 `rewrite`、Envoy RateLimitService 分布式限流、代理缓存和安全重试。使用 `diff`、`explain`、`simulate`、`migrate` 和 `test` 离线检查配置与插件。
 
 ---
 
@@ -29,10 +29,10 @@
 
 | 维度 | rgnix 的做法 | 典型收益 |
 | :--- | :--- | :--- |
-| **安全可编程边缘** | RGL 使用 `rgnix_v1` ABI，`#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 支持 v1 和 v2；每请求独立沙箱，支持显式受限的 POST Body 前缀/全量路由检查（转发保留完整原始请求体） | 多租户安全开放自定义路由逻辑；杜绝死循环、内存泄漏与越权访问；配 `rgnix test` / `fmt` / `lsp` 与 [VS Code 插件](editors/vscode-rgl/) |
+| **安全可编程边缘** | RGL 使用 `rgnix_v1` ABI，`#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 支持 v1 和 v2；每请求独立沙箱，可检查受限的请求体前缀或完整内容，转发时保留原始请求体 | 应用团队可在资源限制内运行自定义路由。使用 `rgnix test` / `fmt` / `lsp` 与 [VS Code 插件](editors/vscode-rgl/) |
 | **强类型 Gateway 治理** | Gateway API (`HTTPRoute` / `GRPCRoute` / `BackendTLSPolicy` / `ReferenceGrant`) + [`rgnix.io/v1alpha1` `RoutePolicy` CRD](docs/route-policy.md) | 告别多行嵌套 JSON 注解；直接声明灰度发布、审批、自动回退、JWT/外部鉴权、缓存与安全重试 |
-| **防呆变更与零猜测诊断** | 未知配置与注解直接拒绝；支持 `check`、`diff`、`explain`、`simulate`、`migrate`、`wait` 及 TLS 准入 Webhook；坏更新保留上一有效快照，安全撤销仍实时生效 | 变更前即可离线验证路由、鉴权、限流与插件结果，阻断拼写错误或坏发布上线 |
-| **标准分布式限流与缓存** | 本地进程令牌桶 + 原生 **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC 客户端（`open`/`closed`/`local` 故障策略）；独立模式与 K8s 共享 Hyper 磁盘缓存与安全重试 | 跨副本配额复用标准生态，无需维护脆弱私有协调器；故障时平滑降级 |
+| **变更检查** | 文件中的未知指令会校验失败。提供管理预检、离线模拟与副本收敛门禁 | 发布前检查路由、权限依赖和插件结果，发布后确认生效范围 |
+| **标准分布式限流与缓存** | 本地进程令牌桶 + 原生 **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC 客户端（`open`/`closed`/`local` 故障策略）；独立模式与 K8s 共享 Hyper 磁盘缓存与安全重试 | 由外置服务管理副本共享配额。调用失败时按配置降级 |
 
 ---
 
@@ -42,7 +42,7 @@
 
 ### 方式一：Kubernetes Gateway API（推荐主场景）
 
-安装 Gateway API v1.6.1 标准 CRD 与 `rgnix` 强类型 `RoutePolicy` CRD，并用 Helm 部署：
+安装 Gateway API v1.6.1 标准 CRD，再用 Helm 部署。首次安装时 Chart 会安装附带的 `RoutePolicy` CRD，升级已有部署时需要单独更新 CRD。
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
@@ -56,14 +56,14 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
   --set storage.uploadTemp.enabled=true
 ```
 
-创建标准 `HTTPRoute`（支持 `Exact` / `PathPrefix` / `RegularExpression` 与原生 `retry` / `timeouts`）并挂载强类型 [`RoutePolicy`](examples/route-policy.yaml)：
+在 `edge` 命名空间创建名为 `checkout` 的 `HTTPRoute` 和对应的后端 Service。Chart 的默认监听器只接受同命名空间的路由。以下策略还依赖所填地址上的 Envoy 兼容限流服务。基础路由示例见 [Gateway 部署指南（英文）](docs/gateway-api.md)。
 
 ```yaml
 apiVersion: rgnix.io/v1alpha1
 kind: RoutePolicy
 metadata:
   name: checkout-policy
-  namespace: payments
+  namespace: edge
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
@@ -94,14 +94,15 @@ spec:
 ### 方式二：独立 NGINX 风格代理（含正则与 Rewrite）
 
 ```sh
-# 源码构建（Linux 需 Rust 1.90+、cmake、pkg-config、libssl-dev）
+# 在 Linux 构建（发行构建使用 Rust 1.98、cmake、pkg-config、libssl-dev）
 cargo build --release --locked --features http3,jemalloc
 
 # 校验并运行示例（含正则 location、rewrite 与 RGL 插件）
 ./target/release/rgnix check -c examples/rewrite-regex.conf
 ./target/release/rgnix check -c examples/nginx.conf
 ./target/release/rgnix serve -c examples/nginx.conf
-curl http://localhost:8080/health
+# 在另一个终端执行
+curl --fail http://localhost:8080/health
 ```
 
 容器运行与二进制校验说明见 [安装与部署指南](docs/deployment.md) 和 [发行流程](docs/releases.md)。
@@ -110,7 +111,7 @@ curl http://localhost:8080/health
 
 ## 可编程路由：RGL 与 Rust Wasm SDK
 
-`rgnix` 同时提供**零门槛内联脚本语言 RGL** 与**标准 Rust Wasm SDK**，RGL 使用 `rgnix_v1`，Rust SDK 同时支持 `rgnix_v1` 和 `rgnix_v2`。下方 RGL 示例使用 v1 沙箱限制（默认 10 万 fuel、8 MiB 线性内存、1 MiB 累计宿主数据、禁止 WASI/文件/网络 API）：
+`rgnix` 同时提供**RGL 脚本语言** 与**标准 Rust Wasm SDK**，RGL 使用 `rgnix_v1`，Rust SDK 同时支持 `rgnix_v1` 和 `rgnix_v2`。下方 RGL 示例使用 v1 沙箱限制（默认 10 万 fuel、8 MiB 线性内存、1 MiB 累计宿主数据、禁止 WASI/文件/网络 API）：
 
 ### 选项 A：轻量 RGL（加载时直接编译为 Cranelift 机器码）
 
@@ -160,7 +161,7 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 | :--- | :--- |
 | **HTTP 与传输** | HTTP/1.1、HTTPS (TLS 1.2+ / SNI 热更新)、客户端/上游 HTTP/2、h2c、gRPC 双向流与 trailers、WebSocket、SSE、受限 CONNECT、可选 HTTP/3 (QUIC) |
 | **路由与重写** | 精确匹配 (`=`)、优先前缀 (`^~`)、最长前缀、线性时间正则 (`~`/`~*` 与 Gateway `RegularExpression`)、`rewrite` (`last`/`break`/`redirect`/`permanent`) |
-| **可编程插件** | RGL (`rgnix_v1`) 与 Rust Wasm SDK；请求/响应钩子、JSON Pointer/query/Cookie/JWT claim/正则 API、受限完整或前缀 Body 检查 |
+| **可编程插件** | RGL (`rgnix_v1`) 与 Rust Wasm SDK；请求/响应钩子、JSON Pointer/query/Cookie/JWT claim/正则 API、受限的完整请求体或前缀检查 |
 | **缓存与重试** | Hyper 磁盘响应缓存（Vary、回源锁、过期回退、Linux sendfile）与请求体内存/磁盘缓冲 + 方法感知安全重试（独立模式与 K8s 均支持） |
 | **流量与安全** | 可信真实 IP、PROXY v1/v2、CIDR ACL、JWT/JWKS、外部鉴权、客户端/上游 mTLS、本地限流与标准 **Envoy RateLimitService (gRPC v3)** |
 | **Kubernetes** | Gateway API (`Gateway`/`HTTPRoute`/`GRPCRoute`/`ReferenceGrant`/`BackendTLSPolicy` + `HTTPRoute` 原生 `retry`/`timeouts`)、`RoutePolicy` CRD、标准 Ingress、持久检查点恢复 |
@@ -168,10 +169,10 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 | **运维与迁移** | OTLP 日志/链路传播、本地日志轮转、Prometheus 低基数指标、`check`/`diff`/`explain`/`simulate`/`wait`、`migrate nginx/ingress/compare` |
 | **可选 Linux 扩展** | 管理员控制的 [RGL XDP 报文策略](docs/xdp.md)（独立节点 DaemonSet，编译为 eBPF，与 HTTP 数据面解耦） |
 
-### 诚实边界与未完成验收
+### 部署与验收边界
 
-- **Gateway Conformance**：当前采用预置单 Gateway Deployment 模型，尚未完成上游 Gateway API 完整 Conformance 认证；逐项支持与差距见 [Gateway Conformance 矩阵](docs/gateway-conformance.md)。
-- **性能与生产容量**：Hyper 单引擎已通过三节点 1 小时 613,597 请求零错误混合负载，但普通 HTTP/1 代理吞吐仍低于 NGINX，且 24 小时压力测试与跨档位容量重复性认证尚未完成。详见 [性能现状与复现](docs/performance.md) 和 [生产验收指南](docs/production-readiness.md)。
+- **Gateway API 一致性**。每个 Deployment 绑定一个预置 Gateway。逐项实现范围与认证状态见 [Gateway API 支持矩阵](docs/gateway-conformance.md)。
+- **性能与生产容量**。2026 年 10 月的一个开发快照在三节点 kind 集群完成一小时混合负载，记录 613,597 次请求，未报告失败。吞吐和尾延迟随场景变化，稳定容量和 24 小时运行需按目标环境独立验证。[历史性能记录（英文）](docs/performance.md) · [生产验收](docs/production-readiness.md)
 - **不支持的 NGINX 特性**：无完整 LuaJIT 模块兼容、无 `stream`/`mail` 四层代理、无嵌套/命名 `@` location、无 `map`/`if`、无内置 ACME 自动签证书（K8s 建议配合 cert-manager）。详见 [NGINX 兼容矩阵](docs/compatibility.md)。
 
 ---

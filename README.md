@@ -12,15 +12,15 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://samuelsupe.github.io/rgnix/">Documentation site</a><br>
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://samuelsupe.github.io/rgnix/en/">Documentation site</a><br>
   <a href="#why-rgnix">Why rgnix</a> · <a href="#quick-start">Quick start</a> · <a href="#programmable-routing-rgl--rust-wasm-sdk">Programmable routing</a> · <a href="#capabilities-and-boundaries">Capabilities</a> · <a href="#documentation">Docs</a>
 </p>
 
-**rgnix** is a single-binary Rust **Kubernetes Gateway API / Ingress controller and standalone HTTP reverse proxy** built on a single Hyper/OpenSSL data plane.
+**rgnix** is a single-binary Rust **Kubernetes Gateway API / Ingress controller and standalone HTTP reverse proxy** built on a Hyper data plane with OpenSSL for TCP TLS and rustls for optional QUIC.
 
 It is designed for platform teams that need:
-1. **Safe multi-tenant programmability** — Write routing plugins in **RGL** or the official **`#![no_std]` Rust Wasm SDK**. Every request runs in an isolated Wasmtime/Cranelift sandbox with deterministic fuel, memory, and host budgets; broken updates keep the last valid snapshot while security revocations stay live.
-2. **Typed Gateway governance & built-in rollouts** — Manage weighted canaries, approvals, external business-metric rollback, domain grants, preflight diffs, and multi-replica publication gates (`rgnix wait`) via [`rgnix.io/v1alpha1` `RoutePolicy`](docs/route-policy.md) instead of fragile multiline JSON annotations.
+1. **Safe multi-tenant programmability** — Write routing plugins in **RGL** or the official **`#![no_std]` Rust Wasm SDK**. Each request that invokes a plugin has an isolated Wasm instance with bounded fuel, memory and host data. Controllers keep the last accepted plugin during a failed update and reevaluate current resource authorization.
+2. **Typed Gateway governance & built-in rollouts** — Attach weighted canaries, approvals and metric-based rollback using [`RoutePolicy`](docs/route-policy.md). Administrators can authorize domains, preview changes and check replica convergence with `rgnix wait`.
 3. **Practical migration & Day-2 safety** — Bounded linear-time regex routing & `rewrite`, standard **Envoy RateLimitService (gRPC v3)** distributed quotas, unified Hyper disk caching & safe retries across standalone and Kubernetes modes, and offline `check`/`diff`/`explain`/`simulate`/`test`/`migrate` tooling.
 
 ---
@@ -29,10 +29,10 @@ It is designed for platform teams that need:
 
 | Pillar | What rgnix delivers | Practical impact |
 | :--- | :--- | :--- |
-| **Sandboxed edge plugins** | RGL and existing Wasm plugins use `rgnix_v1`. The [Rust Wasm SDK](sdk/rust/README.md) also supports `rgnix_v2`; opt-in bounded full or prefix POST body inspection with lossless full-body forwarding | Open custom routing to application teams without risking gateway crashes; ships with `rgnix test`, `rgnix fmt`, `rgnix lsp`, and a [VS Code extension](editors/vscode-rgl/) |
+| **Sandboxed edge plugins** | RGL and existing Wasm plugins use `rgnix_v1`. The [Rust Wasm SDK](sdk/rust/README.md) also supports `rgnix_v2`; opt-in bounded full or prefix request-body inspection with complete body forwarding | Application teams can test their custom routes with `rgnix test`, `rgnix fmt`, `rgnix lsp`, and a [VS Code extension](editors/vscode-rgl/) |
 | **Typed Gateway policies** | Standard Gateway API (`HTTPRoute`, `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`) + [`RoutePolicy` CRD](docs/route-policy.md) | Schema-validated YAML for rollouts, JWT/ext-auth, rate limits, retries, and caching — GitOps-friendly and fail-closed |
-| **Safety-by-default ops** | Unknown directives/annotations fail explicitly; offline simulation & admission preflight; live revocation of deleted Secrets/endpoints even during plugin recovery | Catch misconfigurations before cutover instead of silently dropping auth or limits |
-| **Standard distributed rate limits** | Process-local token buckets + built-in **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC client with `open`/`closed`/`local` fallback | Cluster-wide quotas using standard rate-limit infrastructure without a fragile bespoke Redis coordinator |
+| **Safety-by-default ops** | Unknown file directives fail validation. Management preflight and offline simulation help diagnose configuration changes before rollout. Controllers reevaluate Secret and endpoint withdrawal during plugin recovery | Catch misconfigurations before cutover instead of silently dropping auth or limits |
+| **Standard distributed rate limits** | Process-local token buckets + built-in **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC client with `open`/`closed`/`local` fallback | Share route quotas across replicas through a configured external rate-limit service |
 
 ---
 
@@ -42,7 +42,7 @@ Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v0.7.0 P
 
 ### Option 1: Kubernetes Gateway API (primary workflow)
 
-Install the pinned Gateway API v1.6.1 CRDs and the `rgnix` `RoutePolicy` CRD, then install via Helm:
+Install the Gateway API v1.6.1 standard CRDs, then install the rgnix chart. Helm installs the bundled `RoutePolicy` CRD on first installation. Existing installations must update the CRD explicitly.
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
@@ -56,14 +56,14 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
   --set storage.uploadTemp.enabled=true
 ```
 
-Attach a typed [`RoutePolicy`](examples/route-policy.yaml) to an `HTTPRoute`:
+Create an `HTTPRoute` named `checkout` and a backend Service in the `edge` namespace. The chart’s default listener accepts routes from its own namespace. The example below also assumes an Envoy-compatible rate-limit service at the indicated endpoint. See the [Gateway guide](docs/gateway-api.md) for a basic route without additional policies.
 
 ```yaml
 apiVersion: rgnix.io/v1alpha1
 kind: RoutePolicy
 metadata:
   name: checkout-policy
-  namespace: payments
+  namespace: edge
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
@@ -94,13 +94,14 @@ spec:
 ### Option 2: Standalone NGINX-style proxy (with regex & rewrite)
 
 ```sh
-# Build from source (Linux, Rust 1.90+, cmake, pkg-config, libssl-dev)
+# Build from source on Linux (release toolchain: Rust 1.98, cmake, pkg-config, libssl-dev)
 cargo build --release --locked --features http3,jemalloc
 
 ./target/release/rgnix check -c examples/rewrite-regex.conf
 ./target/release/rgnix check -c examples/nginx.conf
 ./target/release/rgnix serve -c examples/nginx.conf
-curl http://localhost:8080/health
+# In another terminal:
+curl --fail http://localhost:8080/health
 ```
 
 See [deployment & Helm operations](docs/deployment.md) and [release verification](docs/releases.md) for container images and checksums.
@@ -158,8 +159,8 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 | Area | Capabilities |
 | :--- | :--- |
 | **HTTP & transport** | HTTP/1.1, HTTPS (TLS 1.2+ with live SNI reload), client/upstream HTTP/2, h2c, gRPC duplex streams & trailers, WebSocket, SSE, bounded CONNECT, optional HTTP/3 (QUIC) |
-| **Routing & rewrites** | Exact (`=`), preferential prefix (`^~`), longest prefix, linear-time RE2 regex (`~`/`~*` and Gateway `RegularExpression`), `rewrite` (`last`/`break`/`redirect`/`permanent`) |
-| **Programmable plugins** | RGL & Rust Wasm SDK; request/response hooks, JSON Pointer/query/cookie/JWT claim/regex helpers, bounded full or prefix POST body inspection |
+| **Routing & rewrites** | Exact (`=`), preferential prefix (`^~`), longest prefix, bounded Rust regex (`~`/`~*` and Gateway `RegularExpression`), `rewrite` (`last`/`break`/`redirect`/`permanent`) |
+| **Programmable plugins** | RGL & Rust Wasm SDK; request/response hooks, JSON Pointer/query/cookie/JWT claim/regex helpers, bounded full or prefix request-body inspection |
 | **Caching & retries** | Hyper disk response caching (Vary, cache locks, stale fallback, Linux sendfile) and request body buffering + method-aware safe retries across standalone and K8s modes |
 | **Traffic & security** | Trusted real IP, PROXY v1/v2, CIDR ACLs, JWT/JWKS, external auth, client/upstream mTLS, local token buckets & **Envoy RateLimitService (gRPC v3)** |
 | **Kubernetes** | Gateway API (`Gateway`, `HTTPRoute`, `GRPCRoute`, `ReferenceGrant`, `BackendTLSPolicy`, `HTTPRoute` native `retry`/`timeouts`), `RoutePolicy` CRD, standard Ingress, checkpoint recovery |
@@ -167,10 +168,10 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 | **Operations & migration** | OTLP logs/traces with W3C propagation, local log rotation, low-cardinality Prometheus metrics, `check`/`diff`/`explain`/`simulate`/`wait`, `migrate nginx/ingress/compare` |
 | **Optional Linux add-on** | Administrator-owned [RGL XDP packet policies](docs/xdp.md) compiled to eBPF in an isolated node DaemonSet |
 
-### Explicit boundaries (no hidden caveats)
+### Deployment boundaries
 
 - **Gateway API conformance:** uses a pre-provisioned one-Deployment-per-Gateway model and is not yet upstream-certified. Track every Core/Extended item in [docs/gateway-conformance.md](docs/gateway-conformance.md).
-- **Performance & capacity:** Hyper has passed a 1-hour, 613,597-request zero-error mixed Kubernetes soak test, but plain HTTP/1 throughput remains below NGINX and 24-hour soak / multi-profile capacity repeatability qualification are still open. See [docs/performance.md](docs/performance.md) and [docs/production-readiness.md](docs/production-readiness.md).
+- **Performance & capacity:** An October 2026 development snapshot completed 613,597 requests during a one-hour mixed Kubernetes test with zero reported failures. Throughput and tail latency vary by workload. Stable production capacity and 24-hour operation require separate measurements. See [docs/performance.md](docs/performance.md) and [docs/production-readiness.md](docs/production-readiness.md).
 - **Outside NGINX subset:** no arbitrary LuaJIT modules, no L4 `stream`/`mail`, no nested or `@named` locations, no `map`/`if`, and no built-in ACME certificate issuance (pair with cert-manager in Kubernetes). See [docs/compatibility.md](docs/compatibility.md).
 
 ---

@@ -92,7 +92,7 @@ end
 
 请求体读取需显式开启 `rgnix_request_body full SIZE` 或 `prefix SIZE`，最多 256 KiB；默认关闭。预读发生在请求钩子前；响应钩子可读取同一视图，不继续读取客户端。截断只影响插件视图，完整请求体仍原样转发。不开放请求体修改和响应体读取/修改。详见[请求体路由、限制与 Ingress 注解](request-body.md)。协议解析失败或在路由/插件之前生成的错误响应不保证运行响应钩子。
 
-字符串函数：`str.concat(a,b)`、`str.eq(a,b)`（允许 nil 比较）、`str.starts_with(a,b)`、`str.ends_with(a,b)`、`str.contains(a,b)`、`str.len(a)`（UTF-8 字节数）、`str.lower(a)`（ASCII 小写）、`str.trim(a)`、`str.int_to_str(n)`、`str.hash(a)`（SHA-256 前 8 字节的大端整数，清除符号位，跨进程稳定）、`str.regex_match(text, pattern)` 与 `str.regex_replace(text, pattern, replacement)`（有界线性时间 RE2 正则，无回溯 DoS，按长度扣 fuel）。除了相等比较，nil 传给字符串操作会 trap，先做非空判断。hash 不是签名或身份验证；认证由 [JWT/外部认证策略](product-features.md#jwt外部认证及客户端证书)完成。
+字符串函数：`str.concat(a,b)`、`str.eq(a,b)`（允许 nil 比较）、`str.starts_with(a,b)`、`str.ends_with(a,b)`、`str.contains(a,b)`、`str.len(a)`（UTF-8 字节数）、`str.lower(a)`（ASCII 小写）、`str.trim(a)`、`str.int_to_str(n)`、`str.hash(a)`（SHA-256 前 8 字节的大端整数，清除符号位，跨进程稳定）、`str.regex_match(text, pattern)` 与 `str.regex_replace(text, pattern, replacement)`（使用有长度和编译大小上限的 Rust `regex`，并按输入长度扣减 fuel）。除了相等比较，nil 传给字符串操作会 trap，先做非空判断。hash 不是签名或身份验证；认证由 [JWT/外部认证策略](product-features.md#jwt外部认证及客户端证书)完成。
 
 ### 开发者工具链与 Rust Wasm SDK
 
@@ -101,7 +101,7 @@ v0.7.0 开始，Rust SDK 提供独立的 [Wasm ABI v2](../sdk/rust/README.md#was
 - **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`**：离线单元测试运行器，支持同时测试 `.rgl` 与标准 `.wasm` 插件。
 - **`rgnix fmt <file.rgl> [--check]`**：规范化 RGL 代码格式。
 - **`rgnix lsp` + [VS Code 插件](../editors/vscode-rgl/)**：内置 JSON-RPC Language Server，提供实时编译诊断、内置 API 自动补全、悬停文档与格式化。
-- **[官方 Rust Wasm SDK](../sdk/rust/README.md)**：`#![no_std]` `rgnix-sdk` crate，可直接用标准 Rust 编写插件并编译为约 2 KiB 的 `rgnix_v1` `.wasm` 二进制（新增 `str.read(handle, ptr, cap)` 供 guest 线性内存安全读取字符串句柄）。
+- **[官方 Rust Wasm SDK](../sdk/rust/README.md)**：`#![no_std]` `rgnix-sdk` crate，可用 Rust 编写并编译 v1 或 v2 插件。v1 的 `str.read(handle, ptr, cap)` 将字符串句柄指向的数据复制到插件的线性内存。
 
 typed JSON getter 同样要求完整有效 JSON，截断前缀不能当成完整文档；query/cookie/hash 扫描按输入长度扣 fuel。示例见 [typed-body.rgl](../examples/typed-body.rgl)，可用 `rgnix simulate` 离线执行路由和插件。
 

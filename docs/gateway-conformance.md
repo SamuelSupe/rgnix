@@ -1,35 +1,23 @@
-# Gateway API Conformance Matrix (v1.6.1 Target)
+# Gateway API 支持矩阵 { #gateway-api-conformance-matrix-v161-target }
 
-`rgnix` targets Kubernetes **Gateway API v1.6.1 standard CRDs**. Upstream conformance certification has **not** yet been completed; this matrix transparently tracks what is implemented and verified today versus what remains for full v1.0 conformance.
+rgnix v0.7.0 预览版使用 Gateway API v1.6.1 的标准 CRD。下表记录实现范围。发行工作流运行仓库自带的 Kubernetes 行为测试，上游 Gateway API conformance 认证仍待完成。
 
-## Core & Extended Feature Status
+## 已实现的能力 { #core-extended-feature-status }
 
-| Area | Feature | Status | Notes |
-| :--- | :--- | :---: | :--- |
-| **Resources** | `GatewayClass` (`controllerName: rgnix.io/gateway-controller`) | Supported | Rejects `parametersRef` |
-| **Resources** | `Gateway` (HTTP & terminating HTTPS, SNI, `allowedRoutes`) | Partial | Pre-provisioned 1-Deployment-per-Gateway; no dynamic infra provisioning |
-| **Resources** | `HTTPRoute` | Supported | Hostname intersection, exact/segment prefix/regex matching, precedence |
-| **Resources** | `GRPCRoute` | Supported | Exact & regex service/method + header matching, HTTP/2 & h2c duplex streaming |
-| **Resources** | `ReferenceGrant` | Supported | Cross-namespace `Service` and TLS `Secret` authorization with live revocation |
-| **Resources** | `BackendTLSPolicy` | Supported | Hostname validation, local CA ConfigMap/Secret or `System`, pool isolation |
-| **Matching** | `Exact` & `PathPrefix` path matching | Supported | Exact > longest PathPrefix > RegularExpression |
-| **Matching** | `RegularExpression` path, header, query & gRPC matching | **Supported (v0.6.0)** | Bounded linear-time RE2 (`<= 512` bytes, no backtracking DoS) |
-| **Filters** | `RequestHeaderModifier` / `ResponseHeaderModifier` | Supported | Rejects transport-managed headers |
-| **Filters** | `RequestRedirect` / `URLRewrite` | Supported | `ReplaceFullPath`, `ReplacePrefixMatch`, hostname rewrite |
-| **Filters** | `RequestMirror` (percent & fraction) | Supported | One mirror per rule, bounded 64 KiB body / 500 ms async dispatch |
-| **Reliability** | `HTTPRoute` `timeouts` (`request` & `backendRequest`) | Supported | Absolute end-to-end deadlines through H1/H2/H3/WebSocket final flush |
-| **Reliability** | `HTTPRoute` `retry` (`codes`, `attempts`, `backoff`) | **Supported (v0.6.0)** | Method-aware safe retries with bounded upload buffering & backoff |
-| **Policy** | Direct Policy Attachment (`rgnix.io/v1alpha1` `RoutePolicy`) | **Supported (v0.6.0)** | Older-wins conflict arbitration, fail-closed validation, `status.ancestors` |
-| **Not Yet Supported** | Dynamic multi-Gateway provisioning & arbitrary listener ports | Planned (v1.0) | Required for unmodified upstream conformance suite execution |
-| **Not Yet Supported** | `TCPRoute` / `TLSRoute` / `UDPRoute` / `ListenerSet` | Out of scope | L7 HTTP/gRPC/WebSocket/CONNECT focus |
-| **Not Yet Supported** | `ExtensionRef`, backend-level filters, session persistence, multiple mirrors/rule | Planned | Tracked for v1.0 conformance |
+| 能力 | 范围与限制 |
+| --- | --- |
+| `GatewayClass` 与 `Gateway` | 使用 `rgnix.io/gateway-controller`，每个 Deployment 绑定一个预置 Gateway。支持 HTTP 和终止 TLS 的 HTTPS，监听端口须与部署配置匹配。`parametersRef` 不受支持。 |
+| `HTTPRoute` | 支持域名交集、方法、请求头、查询参数与路径匹配。路径优先级依次为精确、最长段前缀和正则。 |
+| `GRPCRoute` | 支持精确或正则服务名、方法名及请求头匹配，支持 HTTP/2、h2c、双向流及 trailers。 |
+| 正则匹配 | 使用 Rust `regex`，单条模式为 1–512 字节，有编译和缓存大小上限。 |
+| `ReferenceGrant` | 授权跨命名空间引用 Service 或 TLS Secret。授权变更与撤销会重新评估现有路由。 |
+| `BackendTLSPolicy` | 验证上游主机名，支持同命名空间 CA ConfigMap/Secret、系统信任库及按 TLS 策略隔离连接池。 |
+| HTTP 过滤器 | 支持请求和响应头修改、重定向、URL 重写和每条规则一个镜像。镜像正文上限 64 KiB，发送期限 500 ms。 |
+| 超时与重试 | `HTTPRoute` 支持 `request` 与 `backendRequest` 总期限。默认不重试，可显式配置 `retry.codes`、`attempts` 及 `backoff`。重试受请求可重放性、后端范围与期限约束。 |
+| `RoutePolicy` | rgnix 扩展 CRD 在同一命名空间为单个 HTTPRoute 或 GRPCRoute 附加策略。旧策略优先，检查 `status.ancestors` 获取结果。 |
 
-## Running the Behavioral Gateway Harness
+当前范围之外的能力包括自动置备 Gateway 基础设施、任意监听端口、`ListenerSet`、`TCPRoute`、`TLSRoute`、`UDPRoute`、前端 TLS 客户端证书校验、`ExtensionRef`、后端级过滤器、标准会话持久性字段，以及同一规则中的多个 `RequestMirror` 过滤器。部署、超时和授权细节见 [Gateway API 部署指南（英文）](gateway-api.md)。
 
-```sh
-python3 scripts/gateway_e2e.py --context YOUR_TEST_CONTEXT \
-  --namespace rgnix-gateway-qa --image YOUR_TEST_IMAGE:TAG \
-  --output gateway-results.json
-```
+## 验证行为 { #running-the-behavioral-gateway-harness }
 
-See [`docs/production-readiness.md`](production-readiness.md) for the exact multi-node Kind acceptance gates and remaining production qualifications.
+[发行工作流](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)在 kind 多节点集群运行了 v0.7.0 的 Gateway 行为门禁。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。上游测试及认证范围见 [Gateway API v1.6.1 conformance](https://github.com/kubernetes-sigs/gateway-api/tree/v1.6.1/conformance)。

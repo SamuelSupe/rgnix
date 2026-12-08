@@ -200,6 +200,6 @@ trace 支持 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT/HEADERS/CERTIFICATE/TIMEOUT/PRO
 
 源码已加入预置数据面的 [Gateway API](gateway-api.md)、[迁移工具](migration.md)和[正式发行流水线](releases.md)。Gateway 预览支持 GatewayClass、Gateway、HTTPRoute、GRPCRoute 和 ReferenceGrant；尚未获得上游 conformance 认证，有效插件与策略已使用绑定 UID 的 ConfigMap 检查点持久化；异步写入边界及不支持的字段见兼容说明。
 
-Hyper 已加入可配置代理[响应缓存与缓冲](proxy-cache.md)及可选 [HTTP/3](hyper-experimental.md#可选-http3)。后续范围仍包括完整 Lua/NGINX 兼容、正则和嵌套 location、rewrite/map/if，以及 Gateway 基础设施自动置备和其余策略能力。
+v0.7.0 支持[代理响应缓存与缓冲](proxy-cache.md)、[可选 HTTP/3](hyper-experimental.md#可选-http3)，以及[正则 location 和受限 rewrite](compatibility.md)。嵌套或命名 location、`map`、`if`、OpenResty Lua 模块和 Gateway 基础设施自动置备仍超出支持范围。
 
 命名空间配额、Service 灰度、镜像、自动回退、管理角色和日志字段策略参见[平台策略及变更管理](platform-policies.zh-CN.md)。

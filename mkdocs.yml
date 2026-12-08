@@ -1,5 +1,5 @@
 site_name: rgnix 文档
-site_description: Rust HTTP server, reverse proxy, and Kubernetes Ingress and Gateway API controller.
+site_description: Rust HTTP 服务、反向代理和 Kubernetes Ingress / Gateway API 控制器。
 site_url: https://samuelsupe.github.io/rgnix/
 repo_name: SamuelSupe/rgnix
 repo_url: https://github.com/SamuelSupe/rgnix
@@ -33,7 +33,7 @@ theme:
     - search.suggest
 plugins:
   - search:
-      lang: [en, ja]
+      lang: [en, zh]
 markdown_extensions:
   - admonition
   - attr_list
@@ -64,22 +64,26 @@ nav:
       - Linux 二进制: install-binary.md
       - 部署与运维: deployment.md
       - NGINX 兼容矩阵: compatibility.md
-      - 迁移指南: migration.md
+      - 迁移指南（英文）: migration.md
   - Kubernetes:
-      - Gateway API: gateway-api.md
+      - Gateway API 部署（英文）: gateway-api.md
+      - Gateway API 支持矩阵: gateway-conformance.md
       - 副本发布状态: publication.md
       - 多租户治理: governance.md
       - 平台策略: platform-policies.zh-CN.md
       - Platform policies (English): platform-policies.md
-      - 本地限流与迁移: shared-rate-limits.md
+      - 本地限流与 Envoy RLS: shared-rate-limits.md
   - 路由与数据面:
       - 功能参考: product-features.md
-      - RoutePolicy 与插件交付: route-policy.md
+      - RoutePolicy 与插件交付（英文）: route-policy.md
       - RGL 语言与 API: rgl.md
       - 混合后量子 TLS: tls-pqc.md
       - 请求体检查: request-body.md
+      - 请求缓冲与重试: proxy-request.md
+      - 响应缓存与缓冲: proxy-cache.md
       - Hyper 数据面: hyper-experimental.md
-      - XDP 报文策略: xdp.md
+      - Hyper 单引擎迁移: hyper-only.md
+      - XDP 报文策略（英文）: xdp.md
   - 可观测性:
       - Prometheus 指标: metrics.md
       - OTLP 导出: otlp.md
@@ -87,11 +91,12 @@ nav:
       - 日志轮转: log-rotation.md
   - 性能与验证:
       - 生产验收: production-readiness.md
-      - 性能记录: performance.md
-      - PGO: pgo.md
+      - 性能记录（英文）: performance.md
+      - PGO 构建（英文）: pgo.md
       - v0.6.0 验证范围: validation-release-0.6.0.md
       - 历史验证索引: archive/README.md
-  - 版本:
+      - PQC 初始设计（归档）: pqc-design.md
+  - 版本（英文）:
       - v0.7.0 Preview: releases/v0.7.0.md
       - v0.6.0 Preview: releases/v0.6.0.md
       - v0.5.0 Preview: releases/v0.5.0.md

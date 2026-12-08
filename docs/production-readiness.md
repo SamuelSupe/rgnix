@@ -1,10 +1,10 @@
 # 生产验收与发布门禁
 
-v0.6.0 的[本地稳定性验证](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度写入隔离与 HTTP/3 证书选择。发行产物执行标签工作流的双架构和 Kubernetes 门禁。24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v0.7.0 发行工作流](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)通过了 Linux amd64/arm64 构建与回归检查，以及 146 项 Gateway 行为检查。标签工作流的 kind 环境用于验证 Kubernetes 行为。24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
-功能存在、行为测试通过和生产容量经过认证是不同的结论。v0.5.0 的范围与升级要求见[发行说明](releases/v0.5.0.md)；历史版本记录保持其原有范围。v0.5.0 是功能预览发布，未通过稳定性能/容量认证；A/A 波动及尾延迟限制见[性能指南](performance.md)。源码验证见[Gateway 完整主流程与修复验证](archive/validations/validation-gateway-hardening-2026-09-26.md)，发行产物的原生双架构与 Kubernetes 门禁见 GitHub Release workflow；此前的[产品验证记录](archive/validations/validation-product-2026-09-26.md)保留为历史证据。
+[v0.6.0 验证记录](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度状态写入隔离与 HTTP/3 证书选择。旧版测试结果按各自的构建、硬件和负载条件解读，详见[历史性能记录（英文）](performance.md)。
 
-[2026-10-25 OrbStack 实测](archive/validations/validation-kubernetes-soak-capacity-2026-10-25.md)补齐当前工作区源码的三节点两副本、1 小时混合负载及三轮容量矩阵：995 项运行检查通过，长测 613,597 次请求零失败、全程 P99 上界 45.5ms；24 个正式容量窗口的 54,706,014 次完成请求零 wrk 错误、全部满足暂定 SLO。仅 1/8 档位通过重复性门槛，高负载还有本地访问日志丢弃，因此仍未认证稳定生产容量。报告保留初始夹具失败、默认握手保护触发及全部正式窗口。
+[2026-10-25 OrbStack 实测](archive/validations/validation-kubernetes-soak-capacity-2026-10-25.md)针对当时的开发快照执行了三节点两副本、1 小时混合负载及三轮容量矩阵：995 项运行检查通过，长测 613,597 次请求零失败、全程 P99 上界 45.5ms；24 个正式容量窗口的 54,706,014 次完成请求零 wrk 错误、全部满足暂定 SLO。仅 1/8 档位通过重复性门槛，高负载还有本地访问日志丢弃，因此仍未认证稳定生产容量。报告保留初始夹具失败、默认握手保护触发及全部正式窗口。
 
 ## 可重复的行为门禁
 

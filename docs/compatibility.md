@@ -1,6 +1,6 @@
 # NGINX 配置兼容矩阵
 
-本表描述 rgnix 当前源码的实际实现。H/S/L 分别表示 `http`、`server`、`location`；“继承”指内层未声明时采用外层值。未知指令、不支持的参数或上下文直接失败，不静默忽略。词法和上下文错误包含源文件、行、列；插件/证书等加载错误还包含相关路径。
+本页描述 rgnix v0.7.0 预览版的 NGINX 风格配置。H/S/L 分别表示 `http`、`server`、`location`；“继承”指内层未声明时采用外层值。未知指令、不支持的参数或上下文直接失败，不静默忽略。词法和上下文错误包含源文件、行、列；插件/证书等加载错误还包含相关路径。
 
 ## 结构与路由
 
@@ -14,14 +14,14 @@
 | upstream `server ADDRESS [weight=N]` | upstream，1–2 个参数 | 默认端口 80、权重 1；权重 1..65535；IPv4/IPv6，域名按 TTL 刷新；不支持 backup/down/max_fails 等 |
 | `listen PORT\|IP:PORT [ssl] [default_server] [proxy_protocol]` | S | 默认 `0.0.0.0:80`；IPv6 使用 `[::]:8080`；PROXY 须声明可信 CIDR；不支持主机名、Unix socket、reuseport、旧式 `listen ... http2` 等 |
 | `server_name NAME...` | S | 精确、前导 `*.` 通配名、`_`；大小写不敏感；NGINX 通配名可跨多个标签；无 regex、尾部通配或 `.example.com` 特殊语义 |
-| `location PATH {}` / `= PATH` / `^~ PATH` / `~ PAT` / `~* PAT` | S | 精确 (`=`) 优先，其次最长前缀；若最长前缀为 `^~` 则跳过正则；否则按声明顺序评估线性时间 RE2 正则 (`~`/`~*`，`<= 512` 字节)，未命中再回退最长普通前缀；无嵌套或命名 `@` location |
-| `rewrite PAT REPL [last\|break\|redirect\|permanent]` | S/L | 每块最多 16 条；线性时间 RE2，支持 `$1..$9` 捕获与查询串规则；`last` 最多 4 次内部重匹配防死循环；`redirect`/`permanent` 返回 302/301 |
+| `location PATH {}` / `= PATH` / `^~ PATH` / `~ PAT` / `~* PAT` | S | 精确 (`=`) 优先，其次最长前缀；若最长前缀为 `^~` 则跳过正则；否则按声明顺序评估Rust `regex` 正则 (`~`/`~*`，`<= 512` 字节)，未命中再回退最长普通前缀；无嵌套或命名 `@` location |
+| `rewrite PAT REPL [last\|break\|redirect\|permanent]` | S/L | 每块最多 16 条；使用 Rust `regex`，支持 `$1..$9` 捕获与查询串规则；`last` 最多 4 次内部重匹配防死循环；`redirect`/`permanent` 返回 302/301 |
 
 同地址 server 的 TLS 和 http2 选项必须一致。默认虚拟主机为该监听的第一个 server，或显式 `default_server`；重复 default_server 报错。同监听上重复的 server_name 保留先定义的主机。Host 精确匹配优先于最长通配后缀。未命中 location 时使用 server 的隐式 `/` 路由。
 
 请求匹配使用 UTF-8、百分号解码、合并重复 `/`、消除 `.` 和 `..` 后的路径；无效编码、NUL、反斜线及逃逸根的路径返回 400。v0.1 不支持 NGINX 接受的任意非 UTF-8 路径字节。
 
-HTTP/1.1 必须有且仅有一个合法、非空的 Host；缺失、重复或非法值在路由前返回 400，绝对 URI 请求也会校验 Host。HTTP/2 和 HTTP/3 支持 `:authority`，HTTP/1.0 可以省略 Host。合法但未配置的主机名仍使用默认虚拟主机。两种内核均在路由前拒绝绝对 URI 或 `:authority` 与 Host 的主机名/端口冲突，避免路由、认证与上游 Host 使用不同身份。Hyper 的 HTTP/1/2 校验忽略 ASCII 大小写，端口表示必须一致，冲突返回 400；HTTP/3 的矛盾字段由协议层以 `H3_MESSAGE_ERROR` 拒绝。NGINX 对绝对 URI 使用目标主机并忽略不同的 Host，此处采用更严格的校验。原始 CONNECT 的目标仍按已配置后端校验，其 Host 不作为上游 HTTP 头转发。
+HTTP/1.1 必须有且仅有一个合法、非空的 Host；缺失、重复或非法值在路由前返回 400，绝对 URI 请求也会校验 Host。HTTP/2 和 HTTP/3 支持 `:authority`，HTTP/1.0 可以省略 Host。合法但未配置的主机名仍使用默认虚拟主机。rgnix 在路由前拒绝绝对 URI 或 `:authority` 与 Host 的主机名/端口冲突，避免路由、认证与上游 Host 使用不同身份。Hyper 的 HTTP/1/2 校验忽略 ASCII 大小写，端口表示必须一致，冲突返回 400；HTTP/3 的矛盾字段由协议层以 `H3_MESSAGE_ERROR` 拒绝。NGINX 对绝对 URI 使用目标主机并忽略不同的 Host，此处采用更严格的校验。原始 CONNECT 的目标仍按已配置后端校验，其 Host 不作为上游 HTTP 头转发。
 
 ## 代理
 
@@ -36,7 +36,7 @@ HTTP/1.1 必须有且仅有一个合法、非空的 Host；缺失、重复或非
 | `client_body_timeout TIME` | H/S/L，1 参数 | 60s，继承；下游请求体读空闲期限，独立于上游超时 |
 | `send_timeout TIME` | H/S/L，1 参数 | 60s，继承；下游响应写空闲期限 |
 | `rgnix_connect on/off` | H/S/L，1 参数 | 默认 off，继承；仅 Hyper，允许 CONNECT 到已选配置后端/端点，目标不匹配返回 403 |
-| `http3 on/off` | H/S，1 参数 | 默认 off，继承；需 http3 构建特性和 Hyper 运行模式；开启对应 TLS 监听的同端口 UDP；细节见 Hyper 文档 |
+| `http3 on/off` | H/S，1 参数 | 默认 off，继承；需启用 `http3` 构建特性，官方发行包已包含该特性；开启对应 TLS 监听的同端口 UDP；细节见 Hyper 文档 |
 | `proxy_http_version 1.1\|2\|auto` | H/S/L，1 参数 | 默认 1.1；2 支持 TLS ALPN H2 和明文 prior-knowledge h2c；auto 仅 TLS 协商 H2/H1 |
 | `proxy_ssl_name NAME` | H/S/L，1 参数 | 固定 SNI/验证名；默认 URL 主机或 upstream 名，无变量 |
 | `proxy_ssl_trusted_certificate FILE` | H/S/L，1 参数 | 自定义 PEM CA，继承；默认系统信任根；连接池按 CA 和协议隔离 |
@@ -60,7 +60,7 @@ URI 示例（location `/api/`，请求 `/api/a%20b?x=1`）：
 
 以 `/` 结尾的代理 location 对对应无尾斜杠路径返回 301，并使用该 location 的响应头及 keepalive 配置；精确 location 可覆盖该行为。相对 Location、重定向响应体、Server 头与 NGINX 不要求逐字节相同。差分验收比较状态、Location 的路径/query、正文及相关头。
 
-文件模式 Hyper 默认完整缓冲请求，支持有安全边界的上游切换，指令及限制见[请求策略](proxy-request.md)。资源生成路由保持原有流式默认值。Hyper 支持可配置的响应内存/磁盘缓冲与代理磁盘缓存，范围见[缓存与缓冲](proxy-cache.md)。WebSocket 保留升级所需头；SSE 无整包聚合。客户端 TLS ALPN 支持 HTTP/2，上游可用 H1/H2/h2c，支持 gRPC 双向流和 trailers。可选 Hyper 构建支持 HTTP/3 下游及 H2 WebSocket/h2c Upgrade/受限 CONNECT，见 [Hyper 范围](hyper-experimental.md)。默认加权轮询，也支持最少活动请求、哈希、黏性 Cookie、主动 HTTP 健康检查及被动故障隔离。重试仅限同一后端组的未尝试地址；关闭请求缓冲且已经消费正文、或最终响应已接受后不重试。
+文件模式 Hyper 默认完整缓冲请求，支持有安全边界的上游切换，指令及限制见[请求策略](proxy-request.md)。资源生成路由保持原有流式默认值。Hyper 支持可配置的响应内存/磁盘缓冲与代理磁盘缓存，范围见[缓存与缓冲](proxy-cache.md)。WebSocket 保留升级所需头；SSE 无整包聚合。客户端 TLS ALPN 支持 HTTP/2，上游可用 H1/H2/h2c，支持 gRPC 双向流和 trailers。HTTP/3 下游需要启用 `http3` 构建特性。H2 WebSocket、h2c Upgrade 和受限 CONNECT 的配置见 [Hyper 数据面](hyper-experimental.md)。默认加权轮询，也支持最少活动请求、哈希、黏性 Cookie、主动 HTTP 健康检查及被动故障隔离。重试仅限同一后端组的未尝试地址；关闭请求缓冲且已经消费正文、或最终响应已接受后不重试。
 
 HTTP/1.1 请求同时带 Transfer-Encoding 和 Content-Length 时，执行明确的分帧校验和连接关闭规则：接受的 chunked 请求移除冲突 Content-Length，响应后关闭连接。正常 chunked 请求可继续复用；HTTP/1.0 未显式请求 keep-alive 时关闭连接。
 

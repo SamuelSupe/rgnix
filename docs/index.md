@@ -1,6 +1,6 @@
 # rgnix
 
-Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。使用 NGINX 风格配置和 RGL 编译式路由，在独立服务或 Kubernetes 中部署。
+Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。支持一组 [NGINX 风格指令](compatibility.md)，可独立运行，也可在 Kubernetes 中管理路由。路由插件可以使用 RGL 或 Rust Wasm SDK。
 
 **v0.7.0 Preview** 增加 Wasm 插件 ABI v2、混合后量子 TLS 和 XDP ABI 3。[版本说明](releases/v0.7.0.md) · [English guide](en/index.md)
 
@@ -16,21 +16,21 @@ Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。�
 
 - **部署到 Kubernetes**
 
-    选择标准 Ingress 或 Gateway API，核对版本兼容性和副本发布状态。
+    为现有 Ingress 部署控制器，或为指定 Gateway 部署数据面。
 
-    [部署与运维](deployment.md) · [Gateway API](gateway-api.md)
+    [部署与运维](deployment.md) · [Gateway API 支持范围](gateway-conformance.md)
 
 - **编写路由策略**
 
-    使用 RGL 按请求头或请求体前缀分流，并保留原始请求体的完整转发。
+    使用 RGL 按请求头或请求体前缀分流。转发时保留完整请求体。
 
     [RGL 语言参考](rgl.md) · [请求体检查](request-body.md)
 
 - **迁移与升级**
 
-    先评估 NGINX 指令，再验证代表性的请求。升级时确认引擎和限流范围。
+    评估现有 NGINX 指令，验证代表性请求，并核对升级后的限流范围。
 
-    [迁移指南](migration.md) · [NGINX 兼容矩阵](compatibility.md)
+    [迁移指南（英文）](migration.md) · [NGINX 兼容矩阵](compatibility.md)
 
 </div>
 
@@ -38,4 +38,4 @@ Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。�
 
 - [副本发布状态](publication.md)说明如何用 `rgnix wait` 验证配置收敛。
 - [Prometheus 指标](metrics.md)和 [OTLP 导出](otlp.md)覆盖请求、资源及配置发布。
-- [v0.6.0 验证范围](validation-release-0.6.0.md)记录故障注入结果。[生产验收](production-readiness.md)列出真实部署前的检查范围。
+- [v0.7.0 发行验证](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)记录双架构与 Kubernetes 行为门禁。[生产验收](production-readiness.md)说明如何验证目标环境的容量、稳定性和故障恢复。

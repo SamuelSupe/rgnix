@@ -1,12 +1,12 @@
 # 多租户、灰度与变更管理
 
-本轮能力复用现有不可变快照和流式代理。完整字段、默认值及边界见[参数参考](platform-policies.md)。
+本页介绍如何配置命名空间预算、分阶段发布、流量镜像与管理权限。完整字段和默认值见[英文参数参考](platform-policies.md)。
 
-## 修复的产品问题
+## 配置要点 { #修复的产品问题 }
 
 - HTTPS 主动健康检查与业务请求使用一致的 SNI、CA、客户端证书；不同 TLS 策略有独立的健康状态与连接池。
 - 从响应头和 trailers 提取 `grpc-status`，在 `rgnix_grpc_requests_total` 中区分 RPC 结果；错误会标记 server/client span。
-- Ingress 外部认证使用就绪端点池，故障时在总认证超时内最多尝试三个端点。业务请求仍不自动重试。
+- Ingress 外部认证使用就绪端点池，故障时在总认证超时内最多尝试三个端点。业务请求是否重试由独立的[代理请求策略](proxy-request.md)决定。
 - IP、路由限流在认证前执行；依赖请求头、Cookie、JWT claim 的限流在认证后执行。
 - `proxy_ssl_certificate` 与 `proxy_ssl_certificate_key` 支持上游 mTLS；Ingress 使用同命名空间的 `rgnix.io/upstream-client-secret`。
 - 本地访问日志默认脱敏常见凭证参数，包含 URI 和 Referer 中的编码参数名；支持 JSON、字段选择、关闭 query/Referer/客户端地址。

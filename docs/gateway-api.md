@@ -1,8 +1,6 @@
 # Gateway API
 
-Gateway support is included in **v0.3.0 Preview**, targeting the **v1.6.1 standard CRDs**. The upstream conformance suite has not been certified; the implementation must not be advertised as a conformant Gateway API implementation.
-
-**v0.4.0 Preview** adds standard RequestMirror, HTTPRoute timeouts, Gateway preflight/admission and optional replica publication reporting, with scoped admission calls, certificate reload and configurable draining.
+This guide covers **rgnix v0.7.0 Preview** with the **Gateway API v1.6.1 standard CRDs**. For the implemented features and limits, see the [Gateway API support matrix](gateway-conformance.md). Upstream conformance certification remains open.
 
 ## Deployment model
 
@@ -10,14 +8,13 @@ Each rgnix deployment serves one explicitly bound `namespace/name` Gateway. Helm
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
-docker build -t YOUR_REGISTRY/rgnix:gateway-preview .
-docker push YOUR_REGISTRY/rgnix:gateway-preview
-helm upgrade --install edge charts/rgnix -n edge --create-namespace \
-  --set mode=gateway --set gateway.className=edge \
-  --set image.repository=YOUR_REGISTRY/rgnix --set image.tag=gateway-preview
+helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
+  --version 0.7.0 -n edge --create-namespace \
+  --set mode=gateway --set gateway.className=edge
+kubectl -n edge rollout status deployment/edge
 ```
 
-The chart creates an `edge/edge` Gateway with an HTTP listener on port 80. Apply an HTTPRoute in `edge` referencing that Gateway and an existing Service, or configure `gateway.listeners[].allowedRoutes` to authorize application namespaces. Set `gateway.createClass=false` to reuse a GatewayClass managed outside this Helm release. Existing Ingress deployments keep `mode=ingress` and need no Gateway CRDs.
+The chart creates an `edge/edge` Gateway with an HTTP listener on port 80. Apply an HTTPRoute in `edge` referencing that Gateway and an existing Service, or configure `gateway.listeners[].allowedRoutes` to authorize application namespaces. Set `gateway.createClass=false` to reuse a GatewayClass managed outside this Helm release. The [HTTPRoute example](../examples/gateway.yaml) assumes `stable` and `canary` Services on port 80 in `edge`. The chart installs its bundled `RoutePolicy` CRD on first installation. For existing installations, apply the updated CRD explicitly before using new fields.
 
 The equivalent process command is:
 
@@ -43,7 +40,7 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 | Traffic split | Relative Service weights independent of each Service's endpoint count; zero weight receives no traffic |
 | HTTP filters | RequestHeaderModifier, ResponseHeaderModifier, RequestRedirect, URLRewrite and one RequestMirror; validated literal header values, full/prefix path replacement |
 | Timeouts | HTTPRoute request and backendRequest transaction deadlines, including continuously streaming responses; zero disables that deadline |
-| Change validation | Isolated Gateway/HTTPRoute/GRPCRoute preflight and optional TLS validating admission webhook |
+| Change validation | Management preflight for Gateway, HTTPRoute, GRPCRoute and RoutePolicy. Optional TLS validating admission for selected Gateway, HTTPRoute and GRPCRoute changes |
 | Publication | Optional per-Pod Lease reports and expected-digest/minimum-replica CLI gate |
 | Cross-namespace references | ReferenceGrant for Service and TLS Secret references, reevaluated on deletion or modification |
 | TLS | One Secret per HTTPS listener, multiple SNI certificates across listeners; certificate/key validation and live replacement/revocation |
@@ -55,7 +52,7 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 
 Gateway wildcards can cover multiple DNS labels. An exact hostname listener with no matching route does not fall back to a broader listener. The upstream Host is preserved unless URLRewrite changes it. Request header operations run before plugin header edits; trace propagation remains owned by the existing tracing layer. Framing, hop-by-hop and Host header modifier operations are rejected; use URLRewrite for hostname changes.
 
-Invalid or unauthorized backend references retain their configured weight and return 500 for that share of traffic. A valid Service with no ready endpoints returns 503. There is no automatic request retry. Redirects retain query strings; prefix replacement respects path segment boundaries.
+Invalid or unauthorized backend references retain their configured weight and return 500 for that share of traffic. A valid Service with no ready endpoints returns 503. Gateway routes stream requests without retries by default. A supported `HTTPRoute` rule can opt in with `retry`. `attempts` counts retries after the initial attempt (1–16, default 1). The default status codes are 502, 503 and 504, and the maximum configured backoff is 30 seconds. Retries also cover eligible transport errors and timeouts and use untried addresses of the selected backend. See [request buffering and retry rules](proxy-request.md). Redirects retain query strings; prefix replacement respects path segment boundaries.
 
 Accepted plugin source, route specification and policy annotations are checkpointed asynchronously into controller-namespace ConfigMaps. Fresh replicas can rebuild the last accepted source when the live plugin fails compilation. Checkpoints bind the Gateway UID, route kind/UID and source ConfigMap UID; a missing or recreated source cannot inherit deleted code. Current quotas, domain/parent authorization, ReferenceGrants, Secrets and endpoints are always rechecked. An unavailable authentication dependency keeps its authorized route match as a 500 response, preventing fallback to a broader public route. Route/source deletion removes stale checkpoints. Monitor `rgnix_checkpoint_healthy` / `rgnix_checkpoint_errors_total` and permit controller-namespace ConfigMap CRUD; persistence is asynchronous and a change not yet checkpointed is not crash-durable. Back up this namespace along with the Gateway resources.
 
@@ -83,7 +80,7 @@ Use `fraction: {numerator: 1, denominator: 10}` instead of `percent` for a ratio
 
 The mirror preserves the forwarded path, Host, edited headers and complete request body. It is asynchronous, has a 64 KiB body cap and a 500 ms deadline, and shares the global/namespace mirror permits. Oversized bodies, WebSocket and gRPC are skipped and counted. It cannot be combined with an annotation-based traffic-policy mirror. Mirror failure never retries or fails the primary request. These bounds mean arbitrary large streaming requests are not guaranteed to be mirrored.
 
-`request` starts after request headers have been read, before authentication, body inspection and request plugins. `backendRequest` starts when dispatching to the selected upstream, including connection establishment, request upload and response streaming. The earlier deadline wins. The deadline is absolute: a trickling response does not reset it. Expiry before response headers produces 504; after headers have been sent it terminates the stream. No business request is replayed. This is separate from idle connect/read/write timeouts and does not bound reading the initial client headers.
+`request` starts after request headers have been read, before authentication, body inspection and request plugins. `backendRequest` starts when dispatching to the selected upstream, including connection establishment, request upload and response streaming. The earlier deadline wins. The deadline is absolute: a trickling response does not reset it. Expiry before response headers produces 504; after headers have been sent it terminates the stream. Expiry never starts another upstream attempt. These deadlines are separate from idle connect/read/write timeouts and does not bound reading the initial client headers.
 
 On Hyper, an error response generated after the operation deadline has expired gets a separate, nonrenewing delivery budget equal to `send_timeout`. This allows the 504 to reach a reading client without reusing an already expired clock. It does not restart upstream work; the error response still retains its permits until delivery or cancellation, and a blocked final flush remains bounded. An ordinary upstream timeout must not reset an otherwise writable HTTP/2 connection or its sibling requests.
 
@@ -99,7 +96,7 @@ Durations use Gateway API units `h`, `m`, `s`, `ms`. `backendRequest` cannot exc
 
 ## Gateway preflight and admission
 
-`POST /v1/validate-gateway` accepts a complete v1 Gateway, HTTPRoute or GRPCRoute object and returns `valid`, `errors`, `warnings`, `base_version` and `diff`. It runs the controller compiler against an isolated copy of the current cached Services, grants, Secrets, scripts and policies. It never publishes or writes Kubernetes resources. A bad candidate plugin cannot hide behind last-good recovery. A namespace reader/writer may preview routes in its scope; previewing Gateway changes requires a global writer because listeners affect other namespaces.
+`POST /v1/validate-gateway` accepts a complete v1 Gateway, HTTPRoute or GRPCRoute, or an `rgnix.io/v1alpha1` RoutePolicy object and returns `valid`, `errors`, `warnings`, `base_version` and `diff`. It runs the controller compiler against an isolated copy of the current cached Services, grants, Secrets, scripts and policies. It never publishes or writes Kubernetes resources. A bad candidate plugin cannot hide behind last-good recovery. A namespace reader/writer may preview routes in its scope; previewing Gateway changes requires a global writer because listeners affect other namespaces.
 
 ```sh
 curl --fail-with-body -H "Authorization: Bearer $TOKEN" \
@@ -107,7 +104,7 @@ curl --fail-with-body -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:9090/v1/validate-gateway
 ```
 
-Enable Helm `admission.enabled` with `tlsSecret` and `caBundle` as for Ingress. In Gateway mode the chart registers `/admission/gateway` for Gateway, HTTPRoute and GRPCRoute CREATE/UPDATE operations in the watch namespaces and the controller namespace. Kubernetes CEL matchConditions filter both new and old ownership before contacting the webhook, so outages do not block unrelated Gateways or routes. Admission certificate/key files reload atomically without restarting Pods; rotate CA trust with overlapping old/new bundles as described in [governance](governance.md). Controller-owned rollout annotations remain protected. DELETE remains effective. Preflight is a point-in-time validation, not a reservation or atomic multi-resource transaction. Monitor both admission and controller outcomes when dependencies change after validation.
+Enable Helm `admission.enabled` with `tlsSecret` and `caBundle` as for Ingress. In Gateway mode the chart registers `/admission/gateway` for Gateway, HTTPRoute and GRPCRoute CREATE/UPDATE operations in the watch namespaces and the controller namespace. Kubernetes CEL matchConditions filter both new and old ownership before contacting the webhook, so outages do not block unrelated Gateways or routes. Admission certificate/key files reload atomically without restarting Pods; rotate CA trust with overlapping old/new bundles as described in [governance](governance.md). The v0.7.0 chart registers RoutePolicy CREATE/UPDATE as well, but the webhook match condition checks `parentRefs`, which RoutePolicy does not have. Use the management preflight to check policy attachment before applying it and inspect `status.ancestors` after reconciliation. Controller-owned rollout annotations on routes remain protected. DELETE remains effective. Preflight is a point-in-time validation, not a reservation or atomic multi-resource transaction. Monitor both admission and controller outcomes when dependencies change after validation.
 
 Bootstrap first enablement in two phases: start the TLS server with `admission.register=false`, wait for the Deployment, then register the webhook. Otherwise Helm can register a fail-closed webhook before its Service is ready and block creation/update of its own Gateway. Put the certificate settings and `admission.enabled: true` in `admission-values.yaml`:
 
@@ -153,7 +150,7 @@ No Gateway infrastructure provisioning, addresses override, parametersRef, Liste
 
 The same [application annotations](product-features.md#ingress-应用注解) now apply to HTTPRoute and GRPCRoute, except frontend client-certificate annotations (rejected explicitly). JWT and external authentication resolve same-namespace dependencies; secret/endpoint withdrawal remains effective during plugin recovery. `auth-service` uses the existing HTTP auth-Service contract. With `traffic-policy`, every target and mirror must appear as a same-namespace numeric-port Service backendRef in every affected rule. A zero-weight ref may declare a mirror-only Service; traffic-policy weights govern the primary split. Missing or unauthorized rollout references fail the rule closed. Mirroring uses the existing bounded HTTP mirror implementation; gRPC/WebSocket and oversized streaming bodies are skipped, with counters. Standard RequestMirror uses the same bounded transport; it does not require a duplicate primary backendRef.
 
-Rollout progress and rollback revision persist on the owning Route. `POST /v1/rollouts` accepts an optional `kind: HTTPRoute|GRPCRoute|Ingress` to disambiguate namespace/name; existing unambiguous commands remain compatible. Reader/writer roles, namespace scope, auditing, approval, pause/resume, stable cohorts and [external metric rollback](governance.md#外部指标门禁) apply. Request rates and namespace quotas apply independently per controller process; see [rate-limit scope](shared-rate-limits.md). Gateway mode has its own preflight endpoint and webhook described above. Authenticated request simulation uses the active Gateway match and forwarding rules, with deterministic weight samples.
+Rollout progress and rollback revision persist on the owning Route. `POST /v1/rollouts` accepts an optional `kind: HTTPRoute|GRPCRoute|Ingress` to disambiguate namespace/name; existing unambiguous commands remain compatible. Reader/writer roles, namespace scope, auditing, approval, pause/resume, stable cohorts and [external metric rollback](governance.md#外部指标门禁) apply. Local rate limits and namespace quotas apply independently per controller process; see [rate-limit scope](shared-rate-limits.md). Gateway mode has its own preflight endpoint and webhook described above. Authenticated request simulation uses the active Gateway match and forwarding rules, with deterministic weight samples.
 
 Controller watch/cache/Lease metrics retain their existing `rgnix_ingress_*` names for compatibility; the `kind` label identifies Gateway resources. Configuration diagnostics and update duration also cover Gateway mode. `rgnix_ingress_selected_resources` specifically describes Ingress selection.
 
@@ -169,6 +166,6 @@ python3 scripts/gateway_e2e.py --context orbstack \
 
 The test owns the explicitly named namespace and a `-peer` namespace, and retains them for inspection. Use dedicated names. Release CI runs the same behavioral checks on Kind before distribution. This harness is not the upstream Gateway API conformance suite.
 
-See the [current-source validation record](archive/validations/validation-gateway-hardening-2026-09-26.md) for the final artifact's complete 115-check run, persistent-connection traffic during Pod replacement, gRPC drain and admission rotation. The [earlier product record](archive/validations/validation-product-2026-09-26.md) and [2026-09-25 record](archive/validations/validation-gateway-migration-release-2026-09-25.md) retain their original evidence and boundaries separately.
+The [v0.7.0 release run](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175) records the 146-check Gateway gate on the tagged build. The [September 2026 hardening report](archive/validations/validation-gateway-hardening-2026-09-26.md) records a separate 115-check run with persistent connections during Pod replacement, gRPC draining and admission certificate rotation.
 
 Specification: [Gateway API v1.6.1](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.6.1), [implementer guidance](https://gateway-api.sigs.k8s.io/guides/implementers-guide/).

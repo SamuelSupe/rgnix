@@ -1,8 +1,6 @@
 # 按请求体路由
 
-**v0.2.0 起支持请求体路由**，可使用该版本下载包或从源码构建。
-
-在匹配 location 后、执行 `on_request()` 和选择上游前，按配置读取请求体。功能默认关闭；只在挂载了插件的路由上生效。支持 POST 以及其他带请求体的方法。插件只能读取，不能修改请求体。
+请求体路由适用于独立文件模式、Ingress 和 Gateway。完成路由匹配后，在执行 `on_request()` 和选择上游前，按配置读取请求体。功能默认关闭；只在挂载了插件的路由上生效。适用于携带请求体的 HTTP 方法。插件只能读取，不能修改请求体。
 
 ## 完整 JSON
 
@@ -72,7 +70,7 @@ end
 
 读取前先占用插件并发额度，额度耗尽返回 503；插件读取和解析受内存限制，不落盘；后续 Hyper 代理缓冲可另行落盘，需保持完全流式时配置 `proxy_request_buffering off`。预读转发缓冲最多 SIZE + 64 KiB（容纳跨过前缀边界的一次传输读取），插件视图始终不超过 SIZE。插件视图、字符串副本和 JSON 解码临时预算计入每请求 1 MiB 宿主额度；扫描和 JSON 查询另扣与输入长度相关的 fuel。JSON 查询遍历借用的子树，不构建整棵动态对象。反复读取/解析可能耗尽额度并返回 500，应保存并复用返回值。`on_response()` 可读取同一视图，不会继续读取客户端。
 
-`Expect: 100-continue` 在预读前得到确认，已处理的 Expect 不继续发送给上游。HTTP/1.1、chunked、客户端 HTTP/2 均使用相同策略。请求在预读期间持有原配置快照，热更新仅影响后续请求。
+`Expect: 100-continue` 在预读前得到确认，已处理的 Expect 不继续发送给上游。HTTP/1.1（含 chunked）、HTTP/2 和启用后的 HTTP/3 使用同一套预读策略。请求在预读期间持有原配置快照，热更新仅影响后续请求。
 
 ## Kubernetes Ingress
 
@@ -88,4 +86,4 @@ metadata:
 
 读取模式和超时与源码、路由定义一起保存检查点，再原子发布。只更新注解也触发更新。脚本或读取策略无效时保留上一有效组合，新副本也能恢复；EndpointSlice 撤销及 Ingress 删除仍立即生效。
 
-完整独立配置见 [body-routing.conf](../examples/body-routing.conf)。
+Gateway 路由可使用对应注解或 [RoutePolicy 的插件配置](route-policy.md#wasm-plugin-delivery)。完整独立配置见 [body-routing.conf](../examples/body-routing.conf)。

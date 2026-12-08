@@ -1,6 +1,6 @@
 # 代理响应缓存与缓冲
 
-当前开发版本的 **Hyper 数据面**支持下列 NGINX 风格指令，覆盖下游 HTTP/1、HTTP/2 和可选 HTTP/3。缓存默认关闭；响应缓冲默认开启。当前源码只包含 Hyper。已有发行包不会因源码更新而获得新功能。
+代理缓存和缓冲适用于下游 HTTP/1.1、HTTP/2 和可选的 HTTP/3。缓存默认关闭。独立文件模式默认开启响应缓冲，Ingress 和 Gateway 默认使用流式转发。
 
 ```nginx
 http {
@@ -77,9 +77,9 @@ Linux 明文 HTTP/1.1 的 GET 缓存命中与 STALE 交付在未配置压缩时�
 
 Unix 响应临时文件在创建独立读写句柄后立即 unlink，进程被强制终止也不会留下此类文件。取消或超时会停止读取任务并释放临时文件、填充预留空间与回源锁；不完整响应不会成为命中。缓存写入失败会放弃填充并继续响应转发。响应缓冲临时文件 I/O 失败会终止该响应。上游空闲超时和 Gateway 绝对期限继续生效，缓存/队列等待不会重置绝对期限。stale 不会绕过 Gateway 的总期限。
 
-## 本轮范围
+## Kubernetes 配置与验证 { #本轮范围 }
 
-请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。Kubernetes Ingress 和 Gateway 模式在控制器开启 `--cache-dir`（或 Helm `storage.cache.enabled=true`）后，可通过 [`RoutePolicy` CRD](route-policy.md) `spec.cache` 或 `rgnix.io/proxy-cache-*` 注解启用同一 Hyper 磁盘缓存与响应缓冲能力。控制器路由默认流式转发。显式启用缓冲时，有缓存卷的路由可使用卷内的临时文件；无缓存卷时使用有界内存与背压。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。
+请求体磁盘缓冲及安全重试见[请求策略](proxy-request.md)。控制器配置 `--cache-dir`（Helm 对应 `storage.cache.enabled=true`）后，Ingress 可用 `rgnix.io/proxy-cache-*` 注解开启磁盘缓存，Gateway 路由可用这些注解或 [RoutePolicy](route-policy.md) 的 `spec.cache`。显式启用缓冲时，有缓存卷的路由可使用卷内的临时文件；无缓存卷时使用有界内存与背压。响应侧尚不支持 proxy_buffer_size 首部尺寸语义、proxy_busy_buffers_size、proxy_temp_file_write_size、后台刷新、304 重新验证、purge、min_uses、缓存 POST、自动 HEAD→GET、切片缓存、stale-if-error/stale-while-revalidate 首部，以及 NGINX 缓存文件兼容。
 
 验证脚本：
 

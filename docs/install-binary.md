@@ -1,26 +1,21 @@
-# Linux amd64 and arm64 binaries
+# 安装 Linux 二进制 { #linux-amd64-and-arm64-binaries }
 
-The v0.7.0 preview provides separate Linux amd64 and arm64 archives, built from the tagged source and locked dependencies on native runners in Debian 13 (Trixie) containers. These are ELF executables for glibc Linux, not macOS or Alpine/musl binaries.
+v0.7.0 预览版为 Linux amd64 和 arm64 分别提供安装包。两个安装包都使用锁定的依赖，在对应架构的 Debian 13（Trixie）构建环境中生成。
 
-## Runtime requirements
+## 运行环境 { #runtime-requirements }
 
-- Linux x86-64 (`amd64`) or AArch64 (`arm64`), matching the selected archive. Debian 13 with glibc 2.41 is the release build and runtime baseline.
-- `libgcc_s.so.1` and the normal glibc runtime libraries. Install `libgcc-s1` on Debian/Ubuntu if absent.
-- System CA certificates for upstream HTTPS verification. Install `ca-certificates` and keep the trust store current.
-- The archives dynamically link OpenSSL 3.5 LTS. Install the distribution package providing `libssl.so.3` and `libcrypto.so.3` at version 3.5 or later, such as `libssl3t64` on Debian 13. Each archive includes `ELF-INFO.txt` with that executable's dynamic dependencies and symbol versions; source builds may differ.
+- 按机器架构选择 `amd64`（x86-64）或 `arm64`（AArch64）。发行包以 Debian 13 的 glibc 2.41 为基准，适用于满足动态库要求的 glibc Linux。macOS 和 Alpine/musl 需要其他构建。
+- 安装提供 `libgcc_s.so.1` 的软件包，例如 Debian 的 `libgcc-s1`。使用系统信任库验证 HTTPS 上游时，安装并更新 `ca-certificates`。
+- 安装 OpenSSL 3.5 LTS 或兼容的更新版本，提供 `libssl.so.3` 与 `libcrypto.so.3`。Debian 13 对应软件包为 `libssl3t64`。每个安装包中的 `ELF-INFO.txt` 列出了该二进制的动态库和符号版本。升级或使用其他 Linux 发行版时，请按这个文件核对实际环境。
 
-The release also includes `rgnix-0.7.0.tgz`, a Helm chart. `SHA256SUMS` lists both binary archives and the chart; the command below checks only the downloaded binary archive.
+## 下载、校验并启动 { #verify-and-run }
 
-See the [release workflow and signature verification guide](releases.md). Runtime compatibility on other distributions is not separately certified. The older v0.2.0 artifact identity remains in its [historical record](archive/validations/raw/release-0.2.0-artifact.json).
-
-## Verify and run
-
-Download the appropriate [v0.7.0 archive](https://github.com/SamuelSupe/rgnix/releases/tag/v0.7.0) and `SHA256SUMS` from the same release. For amd64 (set `arch=arm64` on AArch64):
+从同一个 [v0.7.0 发行页面](https://github.com/SamuelSupe/rgnix/releases/tag/v0.7.0) 下载安装包和 `SHA256SUMS`。以下命令只校验所选安装包。AArch64 请设置 `arch=arm64`。
 
 ```sh
 arch=amd64
 archive="rgnix-0.7.0-linux-$arch.tar.gz"
-grep " $archive\$" SHA256SUMS | sha256sum -c -
+awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --strict -c -
 tar -xzf "$archive"
 cd "rgnix-0.7.0-linux-$arch"
 
@@ -29,8 +24,8 @@ cd "rgnix-0.7.0-linux-$arch"
 ./rgnix serve -c examples/nginx.conf
 ```
 
-In another terminal, `curl http://localhost:8080/health` should return `ok`. The static home page works immediately; `/api/` expects application upstreams on ports 9001–9003.
+在另一个终端执行 `curl --fail http://localhost:8080/health`，应返回 `ok`。静态首页可直接打开。测试 `/api/` 前，需要先启动示例中配置的 9001–9003 端口的上游服务。
 
-If desired, install the executable with `sudo install -m 0755 rgnix /usr/local/bin/rgnix`. Keep your configuration, scripts and static files together: relative paths resolve from the main configuration file's directory.
+可用 `sudo install -m 0755 rgnix /usr/local/bin/rgnix` 将命令装入系统路径。配置中的相对路径仍以主配置文件目录为基准，请一并保留所需的配置、脚本和静态文件。
 
-The archive includes the license, examples, and full documentation under `docs/`. The repository's [operations guide](deployment.md) covers service management, TLS, Kubernetes and limits.
+安装包包含许可证、示例和 `docs/` 中的文档。校验 Chart、镜像和产物证明的方法见[发行流程（英文）](releases.md)，后台服务、容器和 Kubernetes 配置见[部署与运行](deployment.md)。

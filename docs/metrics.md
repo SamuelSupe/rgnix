@@ -2,7 +2,7 @@
 
 可选 [XDP 管理员进程](xdp.md#metrics-and-otlp-packet-events)在独立的 `127.0.0.1:9191/metrics` 暴露内核放行/丢包、规则包数/字节数、观察模式、限速预算/竞争、状态容量、发布收敛及 OTLP 输出指标；这些指标不在 HTTP 进程的 9090 端口中。
 
-v0.3.0 扩展了管理端口的 Prometheus `/metrics`，并提供 Helm metrics Service、ServiceMonitor 与告警规则。
+独立服务、Ingress 和 Gateway 的管理端口均提供 Prometheus `/metrics`。Chart 提供独立的采集 Service、可选的 ServiceMonitor 及[示例告警规则](../examples/prometheus-alerts.yaml)。
 
 ## 接入
 
@@ -55,6 +55,8 @@ Prometheus 的 ServiceAccount 需要对应命名空间的 Service、Endpoints、
 指标与健康接口无需 token；`/v1/*` 仍按管理员身份鉴权。metrics Service 指向同一管理监听端口，应仅允许管理和采集网络访问。通过 OpenTelemetry Collector 的 Prometheus receiver 也可以把这些指标转发到第三方；内置 OTLP exporter 目前只推送日志和 traces，不直接推送 metrics。
 
 ## 指标目录
+
+使用 `rgnix_tls_pqc_capable{engine}` 判断运行时 TLS 库是否支持混合密钥交换。用 `rgnix_tls_handshakes_total{direction,protocol,tls_version,kx_group,pqc}` 查看已完成握手的实际结果。配置见[混合后量子 TLS](tls-pqc.md)。
 
 Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是当前值。直方图提供 `_bucket`、`_sum`、`_count`，多副本分位数先聚合 bucket 再计算。以下目录包含新增和已有的主要运维指标；可选功能的序列在功能启用或发生事件后出现。
 

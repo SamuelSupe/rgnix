@@ -14,9 +14,9 @@
 
 本地微基准测试了两个独立操作。2,000 个 Service、8,000 个 EndpointSlice 和 1,000 个引用时，资源匹配的中位耗时从约 192 ms 降至 1.3 ms，包含一次索引构建。1,000 条 SNI 配置时，单次查找的中位耗时从约 26.2 µs 降至 81 ns。它们仅覆盖查找操作。完整的性能边界、测试条件和历史数据见[性能记录](performance.md)。
 
-## Nginx benchmark
+## 与 NGINX 的本地对照 { #nginx-benchmark }
 
-2026-12-06 在同一 OrbStack Linux arm64 guest 对比本地 Hyper 快照 `731637e` 和 Nginx 1.28.0。每边使用两个 worker，按交替顺序测量八个场景，正式 64 窗共处理 64,717,279 次请求，wrk 报告零错误。下表列出每边四个窗口的中位数。
+2026-12-06 在同一 OrbStack Linux arm64 guest 对比本地 Hyper 快照 `731637e` 和 NGINX 1.28.0。每边使用两个 worker，按交替顺序测量八个场景，正式 64 窗共处理 64,717,279 次请求，wrk 报告零错误。下表列出每边四个窗口的中位数。
 
 | 场景 | 连接 | rgnix req/s | Nginx req/s | rgnix P99 ms | Nginx P99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |

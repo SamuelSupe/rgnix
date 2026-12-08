@@ -1,6 +1,6 @@
 # 请求体缓冲与安全重试
 
-当前版本在 **Hyper 独立配置文件模式**默认开启 `proxy_request_buffering on`、`proxy_next_upstream error timeout`。Kubernetes Ingress/Gateway 路由默认保持流式、不自动重试，同时支持通过标准 `HTTPRoute` `rule.retry`、[`RoutePolicy` CRD](route-policy.md) `spec.request` 或 `rgnix.io/proxy-request-*`/`proxy-next-upstream*` 注解显式开启（建议配合 `--upload-temp-dir` 或 Helm `storage.uploadTemp.enabled=true`）。
+独立文件模式默认启用请求体缓冲，并在符合条件的传输错误和超时后尝试其他上游地址。Kubernetes Ingress 和 Gateway 路由默认流式转发，请求不自动重试。Ingress 可使用 `rgnix.io/proxy-request-buffering`、`rgnix.io/proxy-next-upstream` 等注解。Gateway 路由同样支持注解或 [RoutePolicy](route-policy.md) 的 `spec.request`，HTTPRoute 也可用标准 `rules[].retry`。启用磁盘缓冲时，为控制器提供可写目录（`--upload-temp-dir` 或 Helm `storage.uploadTemp.enabled=true`）。
 
 ```nginx
 http {
@@ -64,11 +64,11 @@ http {
 5. 传输错误、超时、无效上游首部按端点计失败。显式配置的 HTTP 500/502/503/504/429 也计失败；403/404 不作为端点故障。逻辑请求/灰度统计仍只结算一次，上游耗时和传输错误保留各失败尝试的记录；trace 保留一个逻辑上游 span。
 6. 客户端断流、大小超限、客户端读超时及本地请求文件错误不重试。Gateway 总期限耗尽时返回受限交付预算内的 504，缓存 STALE 不能绕过它。
 
-保留的配置差异包括便携的 16 KiB 默认内存阈值、1024 次上限、未知方法的保守分类，以及 `client_body_temp_path` 暂不支持层级参数。尚无 Kubernetes 请求缓冲/重试策略接口，不包含跨进程持久队列、延迟重试或幂等去重。
+保留的配置差异包括便携的 16 KiB 默认内存阈值、1024 次上限、未知方法的保守分类，以及 `client_body_temp_path` 暂不支持层级参数。重试在同一请求的生命周期内完成。进程重启后不会继续该请求，重复请求也不会自动去重。
 
 ## 验证
 
-本轮 OrbStack 构建身份、回归结果与已知边界见[验证报告](archive/validations/validation-request-buffering-retry-2026-10-26.md)。
+初次实现的 OrbStack 构建、回归结果和测试范围见[历史验证报告](archive/validations/validation-request-buffering-retry-2026-10-26.md)。
 
 ```sh
 cargo test --locked --features http3 --lib

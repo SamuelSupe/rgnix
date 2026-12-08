@@ -1,13 +1,13 @@
 # Hyper 单引擎迁移
 
-当前开发源码已移除 Pingora 引擎、代理回调、进程宿主适配及所有 Pingora Cargo 依赖。业务 HTTP、管理 API 和准入 Webhook 均使用 Hyper；后台任务与信号排空使用原生 Tokio。已发布的旧版本产物不受源码变更影响。
+从 v0.6.0 起，rgnix 移除了 Pingora 引擎、代理回调、进程宿主适配及所有 Pingora Cargo 依赖。业务 HTTP、管理 API 和准入 Webhook 均使用 Hyper；后台任务与信号排空使用原生 Tokio。已发布的旧版本产物不受源码变更影响。
 
 ## 配置迁移
 
 - 普通构建和 `cargo build --no-default-features` 均包含 Hyper，不再需要 `hyper-experimental` Cargo 特性。HTTP/3 使用 `--features http3`，Linux GNU 的 jemalloc 继续单独选择。
 - 无需指定引擎；保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 兼容现有部署。其他引擎值会在 CLI 解析时拒绝，不会静默切换。
 - 删除旧 `--experimental-hyper` 参数；移除旧 `RGNIX_EXPERIMENTAL_HYPER` 环境变量，该变量不再参与运行方式选择。
-- Helm `engine` 留空或设为 `hyper`；`experimentalHyper.enabled=false` 不再有效，会给出诊断。`experimentalHyper` 下的连接限额、握手限额和 `http3` 字段保留，以兼容既有 values 文件。源码 Chart 需配合同一源码构建的镜像使用。
+- Helm 的 `engine` 可省略或设为 `hyper`。把连接限额、握手限额和 `http3` 移到 `hyper.*`，删除 `experimentalHyper`，并检查合并后的 values。遗留字段会覆盖同名的 `hyper.*` 字段，`experimentalHyper.enabled=false` 会使 Chart 渲染失败。Chart 应配合同版本镜像使用。
 
 ```sh
 cargo build --release --locked --features http3
