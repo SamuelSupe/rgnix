@@ -364,4 +364,52 @@ mod tests {
             "in-place ConfigMap binaryData updates must change input digest"
         );
     }
+
+    #[test]
+    fn service_backend_host_header_distinguishes_ports_on_same_service() {
+        let service = Arc::new(
+            serde_json::from_value(json!({
+                "metadata": {"name": "catalog", "namespace": "shop", "uid": "svc-1"},
+                "spec": {"ports": [
+                    {"name": "http", "port": 80},
+                    {"name": "alt", "port": 81}
+                ]}
+            }))
+            .unwrap(),
+        );
+        let slice = Arc::new(
+            serde_json::from_value(json!({
+                "metadata": {
+                    "namespace": "shop",
+                    "labels": {"kubernetes.io/service-name": "catalog"},
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "catalog", "uid": "svc-1"}]
+                },
+                "addressType": "IPv4",
+                "ports": [
+                    {"name": "http", "port": 8080},
+                    {"name": "alt", "port": 8081}
+                ],
+                "endpoints": [{"addresses": ["192.0.2.10"]}]
+            }))
+            .unwrap(),
+        );
+        let services = [service];
+        let slices = [slice];
+        let index = BackendResources::new(&services, &slices);
+        let port80 =
+            serde_json::from_value(json!({"name": "catalog", "port": {"number": 80}})).unwrap();
+        let port81 =
+            serde_json::from_value(json!({"name": "catalog", "port": {"number": 81}})).unwrap();
+        let named_alt =
+            serde_json::from_value(json!({"name": "catalog", "port": {"name": "alt"}})).unwrap();
+        let (b80, w80) = index.resolve("shop", &port80);
+        let (b81, w81) = index.resolve("shop", &port81);
+        let (balt, walt) = index.resolve("shop", &named_alt);
+        assert_eq!((w80, w81, walt), (None, None, None));
+        assert_eq!(b80.hostname, "catalog.shop.svc");
+        assert_eq!(b81.hostname, "catalog.shop.svc");
+        assert_eq!(b80.host_header, "catalog.shop.svc:80");
+        assert_eq!(b81.host_header, "catalog.shop.svc:81");
+        assert_eq!(balt.host_header, "catalog.shop.svc:81");
+    }
 }

@@ -55,15 +55,24 @@ impl State {
             )
         )
     }
+    #[cfg(test)]
     pub(crate) fn sample_report(&self) -> (String, Samples) {
-        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        let (key, samples, _) = self.sample_report_with_progress();
+        (key, samples)
+    }
+    pub(crate) fn sample_report_with_progress(&self) -> (String, Samples, Progress) {
+        let progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let key = self.sample_key_at(&progress);
         let Some(rule) = &self.policy.rollback else {
-            return (key, Samples::default());
+            return (key, Samples::default(), progress);
         };
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
         window.prune(Instant::now(), rule);
-        (key, window.totals)
+        (key, window.totals, progress)
     }
     pub fn policy_hash(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -80,6 +89,13 @@ impl State {
     }
     pub fn stage(&self) -> usize {
         self.current_stage.load(Ordering::Acquire)
+    }
+    pub fn window_epoch(&self) -> u64 {
+        self.window_epoch.load(Ordering::Acquire)
+    }
+    pub fn observation_window(&self) -> (usize, u64) {
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        (progress.stage, self.window_epoch.load(Ordering::Acquire))
     }
     pub(crate) fn parse_progress(&self, value: Option<&str>) -> Result<Option<Progress>> {
         let progress = if let Some(value) = value {
@@ -108,10 +124,13 @@ impl State {
             return Ok(());
         };
         let mut current = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = current.stage != progress.stage || current.started_at != progress.started_at;
+        let changed = current.stage != progress.stage
+            || current.started_at != progress.started_at
+            || (current.paused && !progress.paused);
         self.current_stage.store(progress.stage, Ordering::Release);
         *current = progress;
         if changed {
+            self.window_epoch.fetch_add(1, Ordering::AcqRel);
             let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
             window.samples.clear();
             window.totals = Samples::default();

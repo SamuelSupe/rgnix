@@ -41,6 +41,18 @@ pub enum Command {
         #[arg(long)]
         requests: PathBuf,
     },
+    /// Migrate a standalone history directory from a legacy target path to a stable symlink path.
+    History {
+        /// Private persistent configuration history directory to migrate.
+        #[arg(long)]
+        history_dir: PathBuf,
+        /// Logical configuration file (or symlink) path that owns the history directory.
+        #[arg(short = 'c', long)]
+        config: PathBuf,
+        /// Previous configuration path recorded in history.json (required if the symlink was already switched).
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
 }
 
 pub fn run(command: Command) -> Result<()> {
@@ -65,6 +77,11 @@ pub fn run(command: Command) -> Result<()> {
             &namespace,
             emit_policy_crd,
         )?,
+        Command::History {
+            history_dir,
+            config,
+            from,
+        } => crate::history::migrate(&history_dir, &config, from.as_deref())?,
         Command::Compare {
             before,
             after,

@@ -303,7 +303,13 @@ pub async fn simulate(
                             }
                         };
                         result["plugin"] = json!({"decision":decision,"path":outcome.edits.path,"query":outcome.edits.query,"headers":outcome.edits.headers});
-                        edits = outcome.edits;
+                        if let Some(path) = outcome.edits.path {
+                            edits.path = Some(path);
+                        }
+                        if let Some(query) = outcome.edits.query {
+                            edits.query = Some(query);
+                        }
+                        edits.headers.extend(outcome.edits.headers);
                     }
                     Err(e) => {
                         forwarded = false;

@@ -35,7 +35,7 @@ pub(super) fn resource(kind: &str) -> ApiResource {
     resource_with_policy_version(kind, super::route_policy::POLICY_VERSION)
 }
 
-pub(super) fn resource_with_policy_version(kind: &str, policy_version: &str) -> ApiResource {
+pub(crate) fn resource_with_policy_version(kind: &str, policy_version: &str) -> ApiResource {
     let (group, version) = match kind {
         "Service" | "Secret" | "ConfigMap" | "Namespace" => ("", "v1"),
         "EndpointSlice" => ("discovery.k8s.io", "v1"),

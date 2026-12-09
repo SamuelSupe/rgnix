@@ -81,6 +81,8 @@ pub struct TrafficSpec {
     #[serde(default)]
     pub cohort: Option<String>,
     #[serde(default)]
+    pub cohort_hash: Option<rollout::CohortHash>,
+    #[serde(default)]
     pub mirror: Option<TrafficMirror>,
     #[serde(default)]
     pub rollback: Option<TrafficRollback>,
@@ -400,6 +402,9 @@ fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
         });
         if let Some(c) = &t.cohort {
             raw["cohort"] = json!(c);
+        }
+        if let Some(h) = t.cohort_hash {
+            raw["cohort_hash"] = json!(h);
         }
         if let Some(m) = &t.mirror {
             raw["mirror"] = json!({
@@ -868,6 +873,48 @@ fn apply_spec_fields(
         settings.access_log = enabled.then(|| "/dev/stdout".into());
     }
     Ok(())
+}
+
+pub(crate) fn effective_traffic_policy<'a>(
+    policies: impl IntoIterator<Item = &'a kube::core::DynamicObject>,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> Result<Option<rollout::Policy>> {
+    let mut matching: Vec<&kube::core::DynamicObject> = policies
+        .into_iter()
+        .filter(|object| {
+            object.namespace().as_deref() == Some(namespace)
+                && object.data["spec"]["targetRefs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|target| {
+                        let same_ns_route = target.get("namespace").is_none()
+                            && target.get("sectionName").is_none()
+                            && target.get("port").is_none();
+                        same_ns_route
+                            && text(target, "group", GROUP) == GROUP
+                            && text(target, "kind", "") == kind
+                            && text(target, "name", "") == name
+                    })
+        })
+        .collect();
+    matching.sort_by_key(|p| {
+        (
+            p.creation_timestamp().is_none(),
+            p.creation_timestamp(),
+            p.namespace(),
+            p.name_any(),
+        )
+    });
+    let Some(winner) = matching.first() else {
+        return Ok(None);
+    };
+    let spec: Spec = serde_json::from_value(winner.data["spec"].clone())
+        .map_err(|e| anyhow::anyhow!("unsupported RoutePolicy: {e}"))?;
+    let validated = validate_spec(&spec)?;
+    Ok(validated.rollout)
 }
 
 impl Policies {

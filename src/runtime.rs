@@ -277,6 +277,7 @@ impl Shared {
             admin_tls_cert: None,
             admin_tls_key: None,
             history_dir: None,
+            history_migrate_from: None,
             admission_listen: None,
             admission_tls_cert: None,
             admission_tls_key: None,
@@ -545,7 +546,7 @@ impl BackgroundService for Control {
                             let path=path.clone();let compiler=self.shared.compiler.clone();
                             let state=self.shared.clone();
                             let started=std::time::Instant::now();
-                            let result=tokio::task::spawn_blocking(move||state.publish(std::sync::Arc::new(config::bundle::Bundle::capture(&path)?).compile(&compiler,0)?)).await;
+                            let result=tokio::task::spawn_blocking(move||state.publish(config::bundle::Bundle::load(&path,&compiler,0)?)).await;
                             let result=result.context("configuration task failed").and_then(|r|r);
                             self.shared.telemetry.config_update_seconds.with_label_values(&["file",if result.is_ok(){"success"}else{"error"}]).observe(started.elapsed().as_secs_f64());
                             if let Err(e)=result {self.shared.rejected_update(&format!("{e:#}"));self.shared.telemetry.reload_errors.inc();log::error!("configuration rejected; keeping active snapshot: {e:#}");}else{log::info!("configuration reloaded");}
@@ -636,6 +637,10 @@ pub fn serve(
         diagnostics.clone(),
         limits.clone(),
     )?);
+    ensure!(
+        diagnostics.history_migrate_from.is_none() || diagnostics.history_dir.is_some(),
+        "history-migrate-from requires history-dir"
+    );
     ensure!(
         diagnostics.history_dir.is_none() || matches!(source, Source::File(_)),
         "history-dir is only supported in standalone mode"
@@ -750,7 +755,13 @@ pub fn serve(
     }
     let mut publication = Publication::default();
     if let (Some(directory), Source::File(path)) = (&diagnostics.history_dir, &source) {
-        let mut durable = crate::history::History::open(directory, path)?;
+        let migrate_from = diagnostics
+            .history_migrate_from
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()?;
+        let mut durable =
+            crate::history::History::open_with_migration(directory, path, migrate_from.as_deref())?;
         durable.record(&snapshot)?;
         publication.durable = Some(durable);
     }

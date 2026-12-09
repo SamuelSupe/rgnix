@@ -1329,6 +1329,12 @@ pub(crate) fn service_backend(
     reference: &IngressServiceBackend,
 ) -> (Backend, Option<String>) {
     let mut endpoints = vec![];
+    let mut service_port = reference
+        .port
+        .as_ref()
+        .and_then(|p| p.number)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n > 0);
     let result = (|| -> Result<()> {
         let service = service.context("Service missing")?;
         let spec = service.spec.as_ref().context("Service spec missing")?;
@@ -1337,23 +1343,25 @@ pub(crate) fn service_backend(
             "ExternalName Services are unsupported"
         );
         let port_ref = reference.port.as_ref().context("Service port missing")?;
-        let port = spec
+        let matching: Vec<_> = spec
             .ports
             .as_ref()
             .context("Service has no ports")?
             .iter()
-            .find(|p| {
+            .filter(|p| {
                 port_ref.number == Some(p.port)
                     || port_ref
                         .name
                         .as_ref()
                         .is_some_and(|name| p.name.as_ref() == Some(name))
             })
-            .context("Service port not found")?;
-        ensure!(
-            port.protocol.as_deref().unwrap_or("TCP") == "TCP",
-            "only TCP Services are supported"
-        );
+            .collect();
+        ensure!(!matching.is_empty(), "Service port not found");
+        let port = matching
+            .into_iter()
+            .find(|p| p.protocol.as_deref().unwrap_or("TCP") == "TCP")
+            .context("only TCP Services are supported")?;
+        service_port = u16::try_from(port.port).ok().filter(|n| *n > 0);
         let mut unique = BTreeSet::new();
         for slice in slices {
             if !["IPv4", "IPv6"].contains(&slice.address_type.as_str())
@@ -1400,8 +1408,12 @@ pub(crate) fn service_backend(
         Ok(())
     })();
     let hostname = format!("{}.{namespace}.svc", reference.name);
+    let host_header = match service_port {
+        Some(port) => format!("{hostname}:{port}"),
+        None => hostname.clone(),
+    };
     (
-        Backend::new(endpoints, false, hostname.clone(), hostname),
+        Backend::new(endpoints, false, hostname, host_header),
         result
             .err()
             .map(|e| format!("{}: {e:#}", backend_alias(reference))),

@@ -53,6 +53,7 @@ impl Policy {
     }
     pub fn location(
         &self,
+        original_uri: &str,
         request: &RequestData,
         matcher: &PathMatch,
         tls: bool,
@@ -75,10 +76,17 @@ impl Policy {
         } else {
             format!("{host}:{port}")
         };
-        let path = redirect
-            .path
-            .as_ref()
-            .map_or_else(|| request.path.clone(), |p| p.apply(&request.path, matcher));
+        let path = redirect.path.as_ref().map_or_else(
+            || {
+                if original_uri.is_empty() {
+                    crate::proxy::encode_path(&request.path)
+                } else {
+                    let raw = normalize_raw_path(raw_path_from_uri(original_uri));
+                    crate::proxy::encode_configured_path(&raw)
+                }
+            },
+            |p| p.apply_encoded_uri(original_uri, &request.path, matcher),
+        );
         let query = if request.query.is_empty() {
             String::new()
         } else {
@@ -86,10 +94,7 @@ impl Policy {
         };
         Some((
             redirect.status_code.unwrap_or(302),
-            format!(
-                "{scheme}://{authority}{}{query}",
-                crate::proxy::encode_path(&path)
-            ),
+            format!("{scheme}://{authority}{path}{query}"),
         ))
     }
 }
@@ -145,6 +150,32 @@ impl Headers {
         }
         Ok(())
     }
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.add.is_empty() && self.remove.is_empty()
+    }
+    pub fn apply_map(&self, headers: &mut http::HeaderMap) {
+        for name in &self.remove {
+            if let Ok(name) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(&name);
+            }
+        }
+        for h in &self.set {
+            if let (Ok(name), Ok(value)) = (
+                http::header::HeaderName::from_bytes(h.name.as_bytes()),
+                http::header::HeaderValue::from_str(&h.value),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+        for h in &self.add {
+            if let (Ok(name), Ok(value)) = (
+                http::header::HeaderName::from_bytes(h.name.as_bytes()),
+                http::header::HeaderValue::from_str(&h.value),
+            ) {
+                headers.append(name, value);
+            }
+        }
+    }
     pub fn request(&self, headers: &mut crate::headers::RequestHeader) -> crate::error::Result<()> {
         self.apply(headers)
     }
@@ -189,6 +220,138 @@ impl PathModifier {
             prefix.trim_end_matches('/'),
             suffix.trim_start_matches('/')
         )
+    }
+    pub fn apply_encoded(&self, path: &str, matcher: &PathMatch) -> String {
+        if let Some(full) = &self.replace_full_path {
+            return crate::proxy::encode_configured_path(full);
+        }
+        let prefix = self.replace_prefix_match.as_deref().unwrap_or("/");
+        let suffix = path
+            .strip_prefix(matcher.path().trim_end_matches('/'))
+            .unwrap_or("");
+        if suffix.is_empty() {
+            return crate::proxy::encode_configured_path(prefix);
+        }
+        format!(
+            "{}/{}",
+            crate::proxy::encode_configured_path(prefix.trim_end_matches('/')),
+            crate::proxy::encode_path(suffix.trim_start_matches('/'))
+        )
+    }
+    pub fn apply_encoded_uri(
+        &self,
+        original_uri: &str,
+        decoded_path: &str,
+        matcher: &PathMatch,
+    ) -> String {
+        if let Some(full) = &self.replace_full_path {
+            return crate::proxy::encode_configured_path(full);
+        }
+        let prefix = self.replace_prefix_match.as_deref().unwrap_or("/");
+        let match_prefix = matcher.path().trim_end_matches('/');
+        if !original_uri.is_empty() {
+            let raw_path = normalize_raw_path(raw_path_from_uri(original_uri));
+            if let Some(raw_suffix) = strip_raw_prefix(&raw_path, match_prefix) {
+                if raw_suffix.is_empty() {
+                    return crate::proxy::encode_configured_path(prefix);
+                }
+                return format!(
+                    "{}/{}",
+                    crate::proxy::encode_configured_path(prefix.trim_end_matches('/')),
+                    crate::proxy::encode_configured_path(raw_suffix.trim_start_matches('/'))
+                );
+            }
+        }
+        self.apply_encoded(decoded_path, matcher)
+    }
+}
+
+fn raw_path_from_uri(original_uri: &str) -> &str {
+    let without_query = original_uri
+        .split_once('?')
+        .map_or(original_uri, |(path, _)| path);
+    if without_query.starts_with('/') {
+        return without_query;
+    }
+    if let Some(after_scheme) = without_query.find("://").map(|i| &without_query[i + 3..]) {
+        return after_scheme
+            .find('/')
+            .map_or("/", |slash| &after_scheme[slash..]);
+    }
+    "/"
+}
+
+fn normalize_raw_path(raw_path: &str) -> std::borrow::Cow<'_, str> {
+    let has_dots = raw_path.contains("//")
+        || raw_path.split('/').any(|seg| {
+            seg == "."
+                || seg == ".."
+                || seg.eq_ignore_ascii_case("%2e")
+                || seg.eq_ignore_ascii_case("%2e%2e")
+                || seg.eq_ignore_ascii_case(".%2e")
+                || seg.eq_ignore_ascii_case("%2e.")
+        });
+    if !has_dots {
+        return std::borrow::Cow::Borrowed(raw_path);
+    }
+    let trailing_slash = raw_path.len() > 1 && raw_path.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        if seg.is_empty() || seg == "." || seg.eq_ignore_ascii_case("%2e") {
+            continue;
+        }
+        if seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+        {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    let mut out = format!("/{}", parts.join("/"));
+    if trailing_slash && out.len() > 1 {
+        out.push('/');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn strip_raw_prefix<'a>(raw_path: &'a str, match_prefix: &str) -> Option<&'a str> {
+    if match_prefix.is_empty() {
+        return Some(raw_path);
+    }
+    if let Some(rest) = raw_path.strip_prefix(match_prefix)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return Some(rest);
+    }
+    let raw = raw_path.as_bytes();
+    let target = match_prefix.as_bytes();
+    let mut ri = 0usize;
+    let mut ti = 0usize;
+    while ti < target.len() {
+        if ri >= raw.len() {
+            return None;
+        }
+        let (byte, next_ri) = if raw[ri] == b'%' && ri + 2 < raw.len() {
+            let hi = (raw[ri + 1] as char).to_digit(16)?;
+            let lo = (raw[ri + 2] as char).to_digit(16)?;
+            (((hi << 4) | lo) as u8, ri + 3)
+        } else {
+            (raw[ri], ri + 1)
+        };
+        if byte != target[ti] {
+            return None;
+        }
+        ri = next_ri;
+        ti += 1;
+    }
+    let rest = &raw_path[ri..];
+    if rest.is_empty() || rest.starts_with('/') {
+        Some(rest)
+    } else {
+        None
     }
 }
 

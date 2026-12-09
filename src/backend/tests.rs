@@ -232,6 +232,186 @@ async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases()
     Ok(())
 }
 
+#[tokio::test]
+async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_dns() -> Result<()>
+{
+    use hickory_resolver::{
+        config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
+        net::runtime::TokioRuntimeProvider,
+    };
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    // 0 = NXDOMAIN for failing.test, >0 = 127.0.0.<v>
+    let failing_ip = Arc::new(AtomicUsize::new(1));
+    let failing_srv = failing_ip.clone();
+    let task = tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        loop {
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            let mut pos = 12;
+            let mut labels = Vec::new();
+            while pos < length && buffer[pos] != 0 {
+                let len = usize::from(buffer[pos]);
+                pos += 1;
+                if pos + len > length {
+                    break;
+                }
+                labels.push(String::from_utf8_lossy(&buffer[pos..pos + len]).into_owned());
+                pos += len;
+            }
+            let end = pos + 5;
+            if end > length {
+                continue;
+            }
+            let qname = labels.join(".").to_ascii_lowercase();
+            let mut response = buffer[..end].to_vec();
+            let ip_octet = if qname == "failing.test" {
+                failing_srv.load(Ordering::Relaxed)
+            } else if qname == "healthy.test" {
+                2
+            } else {
+                0
+            };
+            if ip_octet == 0 {
+                // NXDOMAIN (rcode = 3)
+                response[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+            } else {
+                response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                response.extend_from_slice(&[
+                    0xc0,
+                    0x0c,
+                    0,
+                    1,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    4,
+                    127,
+                    0,
+                    0,
+                    ip_octet as u8,
+                ]);
+            }
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    let mut udp = ConnectionConfig::udp();
+    udp.port = address.port();
+    let mut ns = NameServerConfig::udp(address.ip());
+    ns.connections = vec![udp];
+    let config = ResolverConfig::from_name_servers(vec![ns]);
+    let mut builder =
+        hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
+    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
+    builder.options_mut().cache_size = 0;
+    let resolver = builder.build()?;
+
+    let mut backend = Backend::new(vec![], false, "mix.test".into(), "mix.test".into());
+    backend.origins = vec![
+        Origin {
+            host: "127.0.0.9".into(),
+            port: 8080,
+            weight: 1,
+        },
+        Origin {
+            host: "failing.test".into(),
+            port: 8080,
+            weight: 1,
+        },
+        Origin {
+            host: "healthy.test".into(),
+            port: 8080,
+            weight: 1,
+        },
+    ];
+    let backend = Arc::new(backend);
+    backend.maintain(Some(&resolver)).await;
+    let current_addrs = |b: &Backend| -> Vec<SocketAddr> {
+        b.pool
+            .lock()
+            .unwrap()
+            .endpoints
+            .iter()
+            .map(|(e, _)| e.address)
+            .collect()
+    };
+    assert_eq!(
+        current_addrs(&backend),
+        vec![
+            "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.2:8080".parse().unwrap(),
+            "127.0.0.9:8080".parse().unwrap(),
+        ]
+    );
+
+    // Switch failing.test to NXDOMAIN and simulate 65s elapsed since its last DNS success.
+    failing_ip.store(0, Ordering::Relaxed);
+    {
+        let mut pool = backend.pool.lock().unwrap();
+        let past = Instant::now() - Duration::from_secs(65);
+        pool.next_dns = past;
+        pool.dns_success = past;
+        if let Some((_, ts)) = pool.dns_origins.get_mut(&1) {
+            *ts = past;
+        }
+    }
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(
+        current_addrs(&backend),
+        vec![
+            "127.0.0.2:8080".parse().unwrap(),
+            "127.0.0.9:8080".parse().unwrap(),
+        ],
+        "fixed IP and healthy DNS origin must stay in pool after another DNS origin fails >60s"
+    );
+    assert!(backend.select("").is_some());
+
+    // Recover failing.test to a new IP and verify it rejoins the pool cleanly.
+    failing_ip.store(3, Ordering::Relaxed);
+    backend.pool.lock().unwrap().next_dns = Instant::now() - Duration::from_secs(1);
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(
+        current_addrs(&backend),
+        vec![
+            "127.0.0.2:8080".parse().unwrap(),
+            "127.0.0.3:8080".parse().unwrap(),
+            "127.0.0.9:8080".parse().unwrap(),
+        ]
+    );
+
+    // A DNS-only backend with no fixed IP still expires to empty after >60s of NXDOMAIN.
+    let mut dns_only = Backend::new(vec![], false, "failing.test".into(), "failing.test".into());
+    dns_only.origins = vec![Origin {
+        host: "failing.test".into(),
+        port: 8080,
+        weight: 1,
+    }];
+    let dns_only = Arc::new(dns_only);
+    dns_only.maintain(Some(&resolver)).await;
+    assert_eq!(current_addrs(&dns_only).len(), 1);
+    failing_ip.store(0, Ordering::Relaxed);
+    {
+        let mut pool = dns_only.pool.lock().unwrap();
+        let past = Instant::now() - Duration::from_secs(65);
+        pool.next_dns = past;
+        pool.dns_success = past;
+        if let Some((_, ts)) = pool.dns_origins.get_mut(&0) {
+            *ts = past;
+        }
+    }
+    dns_only.maintain(Some(&resolver)).await;
+    assert!(current_addrs(&dns_only).is_empty());
+
+    task.abort();
+    Ok(())
+}
+
 #[test]
 fn concurrent_selection_respects_capacity_and_least_connection_distribution() {
     use std::{sync::Barrier, thread};
@@ -315,7 +495,7 @@ fn weighted_round_robin_preserves_sequence_across_health_changes() {
     for (_, state) in states.iter() {
         state.set_active_health(true, &backend.counters.health_revision);
     }
-    let mut cursor = u64::MAX - 10;
+    let cursor = u64::MAX - 10;
     backend.cursor.store(cursor, Ordering::Relaxed);
     for stage in 0..5 {
         match stage {
@@ -336,20 +516,40 @@ fn weighted_round_robin_preserves_sequence_across_health_changes() {
                 .set_active_health(true, &backend.counters.health_revision),
             _ => {}
         }
-        let slots: Vec<_> = endpoints
+        let active: Vec<_> = endpoints
             .iter()
             .enumerate()
-            .filter(|(i, _)| {
-                !((1..=2).contains(&stage) && *i == 2 || (2..=3).contains(&stage) && *i == 3)
+            .filter(|(i, e)| {
+                e.weight > 0
+                    && !((1..=2).contains(&stage) && *i == 2 || (2..=3).contains(&stage) && *i == 3)
             })
-            .flat_map(|(_, e)| std::iter::repeat_n(e.address, e.weight as usize))
+            .map(|(_, e)| e.clone())
             .collect();
-        for _ in 0..100 {
+        let total: usize = active.iter().map(|e| e.weight as usize).sum();
+        let mut expected_current = vec![0i64; active.len()];
+        let mut counts = std::collections::BTreeMap::<SocketAddr, usize>::new();
+        for _ in 0..(total * 3) {
+            let mut best_idx = 0usize;
+            let mut best_weight = i64::MIN;
+            for (idx, ep) in active.iter().enumerate() {
+                expected_current[idx] += i64::from(ep.weight);
+                if expected_current[idx] > best_weight {
+                    best_weight = expected_current[idx];
+                    best_idx = idx;
+                }
+            }
+            expected_current[best_idx] -= total as i64;
+            let chosen = backend.select("").unwrap().address;
+            assert_eq!(chosen, active[best_idx].address, "stage {stage}");
+            *counts.entry(chosen).or_default() += 1;
+        }
+        for ep in &active {
             assert_eq!(
-                backend.select("").unwrap().address,
-                slots[(cursor % slots.len() as u64) as usize]
+                counts.get(&ep.address).copied().unwrap_or(0),
+                ep.weight as usize * 3,
+                "stage {stage} endpoint {}",
+                ep.address
             );
-            cursor = cursor.wrapping_add(1);
         }
     }
 }
@@ -463,4 +663,160 @@ fn retry_selection_excludes_peers_without_bypassing_the_backend_budget() {
         assert!(backend.select_excluding("tenant", &addresses).is_none());
         assert_eq!(backend.counters.active.load(), 0);
     }
+}
+
+#[test]
+fn smooth_weighted_round_robin_matches_short_term_balance_for_scaled_and_coprime_weights() {
+    let ep1: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+    let ep2: SocketAddr = "127.0.0.2:9002".parse().unwrap();
+
+    // Scaled equal weights 5000:5000 must distribute 4/4 across 8 concurrent requests just like 1:1.
+    let scaled = Arc::new(Backend::new(
+        vec![
+            Endpoint {
+                address: ep1,
+                weight: 5000,
+            },
+            Endpoint {
+                address: ep2,
+                weight: 5000,
+            },
+        ],
+        false,
+        "scaled".into(),
+        "scaled".into(),
+    ));
+    let mut seq = Vec::new();
+    for _ in 0..8 {
+        seq.push(scaled.select("").unwrap().address);
+    }
+    let c1 = seq.iter().filter(|&&a| a == ep1).count();
+    let c2 = seq.iter().filter(|&&a| a == ep2).count();
+    assert_eq!(
+        (c1, c2),
+        (4, 4),
+        "5000:5000 produced bursty sequence: {seq:?}"
+    );
+
+    // Coprime large weights 5001:4999 must also stay smooth in the short term and exact over a full cycle.
+    let coprime = Arc::new(Backend::new(
+        vec![
+            Endpoint {
+                address: ep1,
+                weight: 5001,
+            },
+            Endpoint {
+                address: ep2,
+                weight: 4999,
+            },
+        ],
+        false,
+        "coprime".into(),
+        "coprime".into(),
+    ));
+    let mut short = Vec::new();
+    let mut total_ep1 = 0usize;
+    let mut total_ep2 = 0usize;
+    let mut run = 0usize;
+    let mut max_run = 0usize;
+    let mut prev = None;
+    for i in 0..10_000 {
+        let addr = coprime.select("").unwrap().address;
+        if i < 8 {
+            short.push(addr);
+        }
+        if addr == ep1 {
+            total_ep1 += 1;
+        } else {
+            total_ep2 += 1;
+        }
+        if prev == Some(addr) {
+            run += 1;
+        } else {
+            run = 1;
+            prev = Some(addr);
+        }
+        max_run = max_run.max(run);
+    }
+    assert_eq!(
+        (
+            short.iter().filter(|&&a| a == ep1).count(),
+            short.iter().filter(|&&a| a == ep2).count()
+        ),
+        (4, 4),
+        "5001:4999 short-term distribution unbalanced: {short:?}"
+    );
+    assert!(
+        max_run <= 2,
+        "expected smooth interleaving for 5001:4999, got max run {max_run}"
+    );
+    assert_eq!((total_ep1, total_ep2), (5001, 4999));
+}
+
+#[test]
+fn retry_excluding_failed_primary_distributes_smoothly_across_101_to_100_backups() {
+    let primary: SocketAddr = "127.0.0.1:9100".parse().unwrap();
+    let backup_a: SocketAddr = "127.0.0.1:9101".parse().unwrap();
+    let backup_b: SocketAddr = "127.0.0.1:9102".parse().unwrap();
+
+    let backend = Arc::new(Backend::new(
+        vec![
+            Endpoint {
+                address: primary,
+                weight: 10000,
+            },
+            Endpoint {
+                address: backup_a,
+                weight: 101,
+            },
+            Endpoint {
+                address: backup_b,
+                weight: 100,
+            },
+        ],
+        false,
+        "retry-swrr".into(),
+        "retry-swrr".into(),
+    ));
+
+    // Simulate 8 concurrent requests hitting the failing primary (passive ejection disabled),
+    // then each retrying via replace_lease_excluding(&[primary]).
+    let mut leases: Vec<_> = (0..8).map(|_| backend.select("").unwrap()).collect();
+    assert!(leases.iter().all(|l| l.address == primary));
+
+    let mut retried_a = 0usize;
+    let mut retried_b = 0usize;
+    for lease in leases.drain(..) {
+        let next = backend
+            .replace_lease_excluding(lease, "", &[primary])
+            .unwrap_or_else(|_| panic!("retry must pick a backup"));
+        match next.address {
+            a if a == backup_a => retried_a += 1,
+            b if b == backup_b => retried_b += 1,
+            other => panic!("unexpected retry target {other}"),
+        }
+        drop(next);
+    }
+    assert_eq!(
+        (retried_a, retried_b),
+        (4, 4),
+        "101:100 backups must distribute retries smoothly (4/4), not crowd onto 101"
+    );
+
+    // Even after 51 primary picks cause backup_a to win a full-pool turn (skewing primary
+    // SWRR current weights by ~10k), retrying away from primary must still distribute 4/4.
+    for _ in 0..51 {
+        let _ = backend.select("").unwrap();
+    }
+    let mut post_primary_a = 0usize;
+    let mut post_primary_b = 0usize;
+    for _ in 0..8 {
+        let lease = backend.select_excluding("", &[primary]).unwrap();
+        if lease.address == backup_a {
+            post_primary_a += 1;
+        } else if lease.address == backup_b {
+            post_primary_b += 1;
+        }
+    }
+    assert_eq!((post_primary_a, post_primary_b), (4, 4));
 }

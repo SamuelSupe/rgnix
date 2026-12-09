@@ -95,6 +95,7 @@ fn prop_b50_b53_rollout_window_matches_exact_sorted_p95_oracle() {
                 }),
                 steps: vec![],
                 cohort: None,
+                cohort_hash: None,
                 metric_gates: vec![],
                 metric_rollback: None,
             };

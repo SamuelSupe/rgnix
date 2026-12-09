@@ -10,8 +10,73 @@ pub struct Bundle {
     pub nodes: Vec<Directive>,
     #[serde(with = "assets")]
     pub assets: BTreeMap<String, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
+
+fn split_source_location(source: &str) -> (&str, Option<&str>) {
+    if let Some((rest, col)) = source.rsplit_once(':')
+        && !col.is_empty()
+        && col.bytes().all(|b| b.is_ascii_digit())
+        && let Some((file, line)) = rest.rsplit_once(':')
+        && !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (file, Some(&source[file.len() + 1..]));
+    }
+    (source, None)
+}
+
+fn intern_sources(
+    nodes: &mut [Directive],
+    sources: &mut Vec<String>,
+    table: &mut std::collections::HashMap<String, usize>,
+) {
+    for node in nodes {
+        let (file, loc) = split_source_location(&node.source);
+        let id = if let Some(&id) = table.get(file) {
+            id
+        } else {
+            let id = sources.len();
+            sources.push(file.to_owned());
+            table.insert(file.to_owned(), id);
+            id
+        };
+        node.source = match loc {
+            Some(loc) => format!("#{id}:{loc}"),
+            None => format!("#{id}"),
+        };
+        if let Some(children) = &mut node.children {
+            intern_sources(children, sources, table);
+        }
+    }
+}
+
+fn expand_sources(nodes: &mut [Directive], sources: &[String]) {
+    for node in nodes {
+        if let Some(rest) = node.source.strip_prefix('#') {
+            let (id_str, suffix) = rest
+                .split_once(':')
+                .map_or((rest, None), |(id, s)| (id, Some(s)));
+            if let Ok(id) = id_str.parse::<usize>()
+                && let Some(file) = sources.get(id)
+            {
+                node.source = match suffix {
+                    Some(suffix) => format!("{file}:{suffix}"),
+                    None => file.clone(),
+                };
+            }
+        }
+        if let Some(children) = &mut node.children {
+            expand_sources(children, sources);
+        }
+    }
+}
+
 impl Bundle {
+    pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
+        Arc::new(Self::capture(path)?).compile(compiler, version)
+    }
     pub fn capture(path: &Path) -> Result<Self> {
         let path = path.canonicalize()?;
         let base = path.parent().unwrap();
@@ -19,17 +84,45 @@ impl Bundle {
         let mut bundle = Self {
             nodes: Vec::new(),
             assets: BTreeMap::new(),
+            sources: Vec::new(),
         };
         let mut asset_bytes = 0usize;
+        let mut seen: BTreeMap<(PathBuf, String), String> = BTreeMap::new();
+        fn capture_asset(
+            original: &Path,
+            ext: &str,
+            bundle: &mut Bundle,
+            asset_bytes: &mut usize,
+            seen: &mut BTreeMap<(PathBuf, String), String>,
+        ) -> Result<String> {
+            let key_path = original
+                .canonicalize()
+                .unwrap_or_else(|_| original.to_path_buf());
+            let key = (key_path, ext.to_owned());
+            if let Some(existing) = seen.get(&key) {
+                return Ok(existing.clone());
+            }
+            let name = format!("asset-{}.{}", bundle.assets.len(), ext);
+            let bytes = std::fs::read(original).with_context(|| original.display().to_string())?;
+            *asset_bytes = asset_bytes.saturating_add(bytes.len());
+            ensure!(
+                *asset_bytes <= 16 * 1024 * 1024,
+                "configuration assets exceed 16 MiB"
+            );
+            bundle.assets.insert(name.clone(), bytes);
+            seen.insert(key, name.clone());
+            Ok(name)
+        }
         fn visit(
             nodes: &mut [Directive],
             base: &Path,
             bundle: &mut Bundle,
             asset_bytes: &mut usize,
+            seen: &mut BTreeMap<(PathBuf, String), String>,
         ) -> Result<()> {
             for node in nodes {
                 if let Some(children) = &mut node.children {
-                    visit(children, base, bundle, asset_bytes)?;
+                    visit(children, base, bundle, asset_bytes, seen)?;
                 }
                 let asset = matches!(
                     node.name.as_str(),
@@ -47,12 +140,7 @@ impl Bundle {
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("bin");
-                    let name = format!("asset-{}.{}", bundle.assets.len(), ext);
-                    let bytes =
-                        std::fs::read(&original).with_context(|| original.display().to_string())?;
-                    *asset_bytes = asset_bytes.saturating_add(bytes.len());
-                    bundle.assets.insert(name.clone(), bytes);
-                    node.args[0] = name;
+                    node.args[0] = capture_asset(&original, ext, bundle, asset_bytes, seen)?;
                 }
                 if node.name == "rgnix_script_config"
                     && node.args.len() == 1
@@ -61,22 +149,15 @@ impl Bundle {
                     && !node.args[0].starts_with('[')
                 {
                     let original = base.join(&node.args[0]);
-                    let name = format!("asset-{}.json", bundle.assets.len());
-                    let bytes =
-                        std::fs::read(&original).with_context(|| original.display().to_string())?;
-                    *asset_bytes = asset_bytes.saturating_add(bytes.len());
-                    bundle.assets.insert(name.clone(), bytes);
-                    node.args[0] = name;
+                    node.args[0] = capture_asset(&original, "json", bundle, asset_bytes, seen)?;
                 }
                 if node.name == "rgnix_jwt" {
                     for arg in &mut node.args {
                         if let Some(path) = arg.strip_prefix("jwks=")
                             && !path.starts_with("https://")
                         {
-                            let name = format!("asset-{}.json", bundle.assets.len());
-                            let bytes = std::fs::read(base.join(path))?;
-                            *asset_bytes = asset_bytes.saturating_add(bytes.len());
-                            bundle.assets.insert(name.clone(), bytes);
+                            let original = base.join(path);
+                            let name = capture_asset(&original, "json", bundle, asset_bytes, seen)?;
                             *arg = format!("jwks={name}");
                         }
                     }
@@ -103,7 +184,7 @@ impl Bundle {
             }
             Ok(())
         }
-        visit(&mut nodes, base, &mut bundle, &mut asset_bytes)?;
+        visit(&mut nodes, base, &mut bundle, &mut asset_bytes, &mut seen)?;
         if let Some(http) = nodes.iter_mut().find(|n| n.name == "http")
             && let Some(children) = &mut http.children
         {
@@ -117,6 +198,8 @@ impl Bundle {
                 },
             );
         }
+        let mut source_table = std::collections::HashMap::new();
+        intern_sources(&mut nodes, &mut bundle.sources, &mut source_table);
         bundle.nodes = nodes;
         Ok(bundle)
     }
@@ -126,6 +209,7 @@ impl Bundle {
     pub fn compile(self: &Arc<Self>, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
         ensure!(
             self.config_bytes() <= 4 * 1024 * 1024
+                && self.sources.iter().map(String::len).sum::<usize>() <= 256 * 1024
                 && self.assets.values().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024,
             "stored configuration exceeds limits"
         );
@@ -137,7 +221,18 @@ impl Bundle {
             );
             std::fs::write(temp.path().join(name), bytes)?;
         }
-        let mut snapshot = super::load_nodes(&self.nodes, temp.path(), compiler, version)?;
+        let expanded;
+        let nodes = if self.sources.is_empty() {
+            self.nodes.as_slice()
+        } else {
+            expanded = {
+                let mut cloned = self.nodes.clone();
+                expand_sources(&mut cloned, &self.sources);
+                cloned
+            };
+            expanded.as_slice()
+        };
+        let mut snapshot = super::load_nodes(nodes, temp.path(), compiler, version)?;
         snapshot.source_bundle = Some(self.clone());
         Ok(snapshot)
     }
@@ -167,5 +262,88 @@ mod assets {
                     .map_err(serde::de::Error::custom)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_capture_deduplicates_repeated_script_references() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script_path = dir.path().join("shared.rgl");
+        // ~35 KiB RGL script referenced 530 times (> 18 MiB if duplicated, < 40 KiB when deduplicated).
+        let mut script = String::from("function on_request()\n");
+        for i in 0..700 {
+            script.push_str(&format!(
+                "  -- padding line {i:04} to grow script past 34 KiB total size\n"
+            ));
+        }
+        script.push_str("  return route.pass()\nend\n");
+        assert!(script.len() > 34_000);
+        std::fs::write(&script_path, &script)?;
+
+        let mut conf = String::from("events {}\nhttp {\n  server {\n    listen 127.0.0.1:18081;\n");
+        for i in 0..530 {
+            conf.push_str(&format!(
+                "    location /r/{i} {{\n      rgnix_script shared.rgl;\n      return 200 ok;\n    }}\n"
+            ));
+        }
+        conf.push_str("  }\n}\n");
+        let conf_path = dir.path().join("rgnix.conf");
+        std::fs::write(&conf_path, &conf)?;
+
+        let bundle = Arc::new(Bundle::capture(&conf_path)?);
+        assert_eq!(bundle.assets.len(), 1);
+        let compiler = Compiler::new()?;
+        let snapshot = bundle.compile(&compiler, 1)?;
+        assert_eq!(
+            snapshot.hosts[0]
+                .routes
+                .iter()
+                .filter(|r| r.script.is_some())
+                .count(),
+            530
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_config_bytes_is_independent_of_filename_length_for_1700_routes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conf = String::from(
+            "events {}\nhttp {\n  server {\n    listen 127.0.0.1:18085;\n    access_log off;\n",
+        );
+        for i in 0..1700 {
+            conf.push_str(&format!(
+                "    location /route/{i:04} {{\n      add_header X-Route r{i:04};\n      add_header X-Env prod;\n      proxy_read_timeout 5s;\n      proxy_send_timeout 5s;\n      return 200 ok-{i:04};\n    }}\n"
+            ));
+        }
+        conf.push_str("  }\n}\n");
+        let short_path = dir.path().join("a.conf");
+        let long_name = format!("{}.conf", "long_configuration_name_".repeat(7));
+        let long_path = dir.path().join(long_name);
+        std::fs::write(&short_path, &conf)?;
+        std::fs::write(&long_path, &conf)?;
+
+        let short_bundle = Bundle::capture(&short_path)?;
+        let long_bundle = Bundle::capture(&long_path)?;
+        assert_eq!(
+            short_bundle.config_bytes(),
+            long_bundle.config_bytes(),
+            "config_bytes must not depend on config filename length"
+        );
+        assert!(short_bundle.config_bytes() < 4 * 1024 * 1024);
+
+        let compiler = Compiler::new()?;
+        let snap_short = Bundle::load(&short_path, &compiler, 1)?;
+        let snap_long = Bundle::load(&long_path, &compiler, 1)?;
+        assert_eq!(
+            snap_short.hosts[0].routes.len(),
+            snap_long.hosts[0].routes.len()
+        );
+        assert!(snap_long.hosts[0].routes.len() >= 1700);
+        Ok(())
     }
 }

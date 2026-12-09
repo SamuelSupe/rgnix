@@ -199,54 +199,65 @@ async fn reconcile(
     let mut renew =
         tokio::time::interval_at(tokio::time::Instant::now() + LEASE_RENEWAL, LEASE_RENEWAL);
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let route_policies: Arc<Vec<Arc<DynamicObject>>> = Arc::new(
+        updates
+            .iter()
+            .filter(|u| u.kind == super::route_policy::POLICY_KIND)
+            .map(|u| u.object.clone())
+            .collect(),
+    );
     let mut pending = stream::iter(updates)
-        .map(|update| async move {
-            if acquired {
-                let addresses = if update.kind == "Gateway" {
-                    match service_addresses(client, options).await {
-                        Ok(addresses) => Some(addresses),
-                        Err(error) => {
-                            shared.telemetry.report_errors.inc();
-                            log::warn!(
-                                "Gateway publish Service {}/{}: {error:#}",
-                                options.publish_namespace,
-                                options.publish_service
-                            );
-                            None
+        .map(|update| {
+            let route_policies = route_policies.clone();
+            async move {
+                if acquired {
+                    let addresses = if update.kind == "Gateway" {
+                        match service_addresses(client, options).await {
+                            Ok(addresses) => Some(addresses),
+                            Err(error) => {
+                                shared.telemetry.report_errors.inc();
+                                log::warn!(
+                                    "Gateway publish Service {}/{}: {error:#}",
+                                    options.publish_namespace,
+                                    options.publish_service
+                                );
+                                None
+                            }
                         }
+                    } else {
+                        None
+                    };
+                    let result = tokio::time::timeout(
+                        API_TIMEOUT,
+                        publish(client, &update, addresses.as_ref(), options, policy_version),
+                    )
+                    .await;
+                    if !matches!(result, Ok(Ok(()))) {
+                        shared.telemetry.report_errors.inc();
+                        log::warn!(
+                            "Gateway status {} {}: {result:?}",
+                            update.kind,
+                            update.object.name_any()
+                        );
                     }
-                } else {
-                    None
-                };
-                let result = tokio::time::timeout(
-                    API_TIMEOUT,
-                    publish(client, &update, addresses.as_ref(), options, policy_version),
-                )
-                .await;
-                if !matches!(result, Ok(Ok(()))) {
-                    shared.telemetry.report_errors.inc();
+                }
+                if matches!(update.kind.as_str(), "HTTPRoute" | "GRPCRoute")
+                    && let Err(error) = crate::ingress::release::reconcile_object(
+                        client,
+                        shared,
+                        &update.kind,
+                        &update.object,
+                        &route_policies,
+                        acquired,
+                    )
+                    .await
+                {
                     log::warn!(
-                        "Gateway status {} {}: {result:?}",
+                        "Gateway rollout {} {}: {error:#}",
                         update.kind,
                         update.object.name_any()
                     );
                 }
-            }
-            if matches!(update.kind.as_str(), "HTTPRoute" | "GRPCRoute")
-                && let Err(error) = crate::ingress::release::reconcile_object(
-                    client,
-                    shared,
-                    &update.kind,
-                    &update.object,
-                    acquired,
-                )
-                .await
-            {
-                log::warn!(
-                    "Gateway rollout {} {}: {error:#}",
-                    update.kind,
-                    update.object.name_any()
-                );
             }
         })
         .buffer_unordered(STATUS_CONCURRENCY);

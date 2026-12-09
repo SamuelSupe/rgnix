@@ -39,6 +39,9 @@ pub struct Options {
     /// Private persistent configuration history, standalone mode only.
     #[arg(long)]
     pub history_dir: Option<PathBuf>,
+    /// Previous configuration source path to verifiably migrate a legacy --history-dir journal.
+    #[arg(long)]
+    pub history_migrate_from: Option<PathBuf>,
     /// TLS AdmissionReview listener; requires certificate and key in Ingress/Gateway mode.
     #[arg(long)]
     pub admission_listen: Option<SocketAddr>,
@@ -277,7 +280,15 @@ impl Admin {
         let current = self.shared.snapshot.load_full();
         let snapshot = principal.view(&current);
         let data = match path {
-            "/v1/fleet" if principal.global() => self.shared.fleet.diagnostic(),
+            "/v1/fleet" if principal.global() => {
+                let summary = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                    .any(|(k, v)| k == "summary" && (v == "1" || v.eq_ignore_ascii_case("true")));
+                if summary {
+                    self.shared.fleet.summary()
+                } else {
+                    self.shared.fleet.diagnostic()
+                }
+            }
             "/v1/fleet" => return (403, json!({"error":"replica status requires global scope"})),
             "/v1/config" => {
                 let mut value = describe(&snapshot);

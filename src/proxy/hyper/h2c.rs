@@ -28,6 +28,7 @@ pub(crate) fn upgrade(
     mut shutdown: crate::runtime::ShutdownWatch,
 ) -> Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>> {
     Box::pin(async move {
+        let started = std::time::Instant::now();
         let attempt = prepare(&request);
         let settings = match attempt {
             Ok(settings) if !listener.config.tls && listener.config.http2 => settings,
@@ -47,10 +48,46 @@ pub(crate) fn upgrade(
         };
         let snapshot = listener.shared.snapshot.load_full();
         let header_timeout = snapshot.header_timeout(listener.address);
-        let route =
-            crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
-                .ok()
-                .and_then(|host| snapshot.route(listener.address, &host, request.uri().path()));
+        let host = match crate::proxy::request_host_parts(
+            request.headers(),
+            request.uri(),
+            request.version(),
+        ) {
+            Ok(host) => host.into_owned(),
+            Err(_) => return failure_status(state, 400, "invalid Host header"),
+        };
+        let path = match crate::proxy::normalized_path(request.uri().path()) {
+            Ok(path) => path,
+            Err(_) => return failure_status(state, 400, "invalid request path"),
+        };
+        let mut probe_req = crate::script::RequestData {
+            method: request.method().to_string(),
+            host,
+            path,
+            query: request.uri().query().unwrap_or("").into(),
+            headers: if snapshot.gateway.is_some() {
+                crate::script::RequestHeaders::from_gateway(request.headers())
+            } else {
+                crate::script::RequestHeaders::default()
+            },
+            ..Default::default()
+        };
+        let mut probe_edits = crate::script::Edits::default();
+        let route = match snapshot.resolve_with_rewrites(
+            listener.address,
+            &mut probe_req,
+            &mut probe_edits,
+        ) {
+            Ok(crate::model::ResolvedRoute::Matched(route)) => Some(route),
+            Ok(crate::model::ResolvedRoute::Redirect { route, .. }) => route,
+            Ok(crate::model::ResolvedRoute::NotFound) => None,
+            Err(_) => return failure_status(state, 500, "invalid rewrite"),
+        };
+        let request_deadline = route
+            .as_ref()
+            .and_then(|r| r.settings.gateway.as_ref())
+            .and_then(|p| p.timeouts.request)
+            .and_then(|d| started.checked_add(d));
         let timeout = route
             .as_ref()
             .map_or(Duration::from_secs(60), |r| r.settings.client_body_timeout);
@@ -65,9 +102,15 @@ pub(crate) fn upgrade(
         }
         let (mut parts, body) = request.into_parts();
         let counts = Arc::new(Counters::default());
-        let collected = RequestBody::new(Payload::Incoming(body), counts.clone(), max, timeout)
-            .collect()
-            .await;
+        let collect_future =
+            RequestBody::new(Payload::Incoming(body), counts.clone(), max, timeout).collect();
+        let collected = match request_deadline {
+            Some(at) => match tokio::time::timeout_at(at.into(), collect_future).await {
+                Ok(result) => result,
+                Err(_) => return failure_status(state, 504, "request deadline exceeded"),
+            },
+            None => collect_future.await,
+        };
         let collected = match collected {
             Ok(collected) => collected,
             Err(_) => {
@@ -105,9 +148,16 @@ pub(crate) fn upgrade(
         detached.proxy_address = state.proxy_address;
         detached.client_certificate = state.client_certificate.clone();
         let upgrade_state = Arc::new(detached);
-        let mut response = super::request::serve(&listener, request, peer, upgrade_state.clone())
-            .await
-            .unwrap();
+        let mut response = super::request::serve_upgrade(
+            &listener,
+            request,
+            peer,
+            upgrade_state.clone(),
+            started,
+            snapshot,
+        )
+        .await
+        .unwrap();
         if !response.status().is_success() {
             let draining = listener.shared.telemetry.draining.get() != 0;
             let no_keepalive = route

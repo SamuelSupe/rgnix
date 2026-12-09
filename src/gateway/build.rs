@@ -1196,9 +1196,10 @@ pub(crate) fn build(
                                 .and_then(|s| s.spec.as_ref())
                                 .and_then(|s| s.ports.as_ref())
                                 .and_then(|ports| {
-                                    ports
-                                        .iter()
-                                        .find(|p| Some(p.port) == backend.port.map(i32::from))
+                                    ports.iter().find(|p| {
+                                        Some(p.port) == backend.port.map(i32::from)
+                                            && p.protocol.as_deref().unwrap_or("TCP") == "TCP"
+                                    })
                                 });
                             let tls = tls_policies.apply(
                                 backend_ns,
@@ -1768,6 +1769,108 @@ mod tests {
             built_denied.snapshot.gateway.as_ref().unwrap().listeners[0]
                 .entries
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn service_with_udp_before_tcp_on_same_port_resolves_http_route_and_tls_policy() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18082".parse().unwrap(),
+            tls: false,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = test_opts(Default::default());
+
+        let build_with_ports = |ports: serde_json::Value| {
+            let mut res = gw_resources(&[], true, None);
+            res.upsert(
+                "Service",
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "api", "namespace": "app", "uid": "svc-1"},
+                        "spec": { "ports": ports }
+                    }))
+                    .unwrap(),
+                ),
+            );
+            res.upsert(
+                "EndpointSlice",
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "discovery.k8s.io/v1",
+                        "kind": "EndpointSlice",
+                        "metadata": {
+                            "name": "api-1",
+                            "namespace": "app",
+                            "labels": {"kubernetes.io/service-name": "api"}
+                        },
+                        "addressType": "IPv4",
+                        "ports": [
+                            {"name": "dns", "port": 5353, "protocol": "UDP"},
+                            {"name": "http", "port": 8080, "protocol": "TCP"}
+                        ],
+                        "endpoints": [{"addresses": ["10.0.0.9"], "conditions": {"ready": true}}]
+                    }))
+                    .unwrap(),
+                ),
+            );
+            res.upsert(
+                "HTTPRoute",
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "HTTPRoute",
+                        "metadata": {"name": "app", "namespace": "app", "uid": "rt-1"},
+                        "spec": {
+                            "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                            "rules": [{"backendRefs": [{"name": "api", "port": 80}]}]
+                        }
+                    }))
+                    .unwrap(),
+                ),
+            );
+            build(&res, &opts, &shared, History::default()).0
+        };
+
+        let tcp_first = build_with_ports(json!([
+            {"name": "http", "port": 80, "protocol": "TCP"},
+            {"name": "dns", "port": 80, "protocol": "UDP"}
+        ]));
+        let udp_first = build_with_ports(json!([
+            {"name": "dns", "port": 80, "protocol": "UDP"},
+            {"name": "http", "port": 80, "protocol": "TCP"}
+        ]));
+        let udp_only = build_with_ports(json!([
+            {"name": "dns", "port": 80, "protocol": "UDP"}
+        ]));
+
+        let b_tcp = tcp_first
+            .snapshot
+            .backends
+            .get("gateway:rt-1:app/api:80")
+            .expect("TCP-first must resolve backend");
+        let b_udp = udp_first
+            .snapshot
+            .backends
+            .get("gateway:rt-1:app/api:80")
+            .expect("UDP-first must still resolve TCP/80 backend");
+        assert_eq!(b_tcp.endpoints.len(), 1);
+        assert_eq!(b_udp.endpoints, b_tcp.endpoints);
+        assert_eq!(
+            b_udp.endpoints[0].address,
+            "10.0.0.9:8080".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert!(
+            !udp_only
+                .snapshot
+                .backends
+                .contains_key("gateway:rt-1:app/api:80"),
+            "UDP-only Service port must still be rejected"
         );
     }
 }

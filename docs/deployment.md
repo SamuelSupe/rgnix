@@ -24,7 +24,7 @@ Helm 默认关闭 `shutdown.enabled`。开启后，`preStop` 在专用 `emptyDir
 
 ## 镜像
 
-`Dockerfile` 使用 Rust 1.98 / Debian 13（Trixie，OpenSSL 3.5 LTS） 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
+`Dockerfile` 使用 Rust 1.100.1 / Debian 13（Trixie，OpenSSL 3.5 LTS） 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
 
 ```sh
 docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:0.7.0 .

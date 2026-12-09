@@ -140,6 +140,15 @@ impl Proxy {
         let route_id = ctx.route.as_ref().map_or("_unmatched", |r| r.id.as_str());
         let upstream_failed =
             e.is_some_and(|e| e.esource() == &crate::error::ErrorSource::Upstream);
+        let backend_failed = upstream_failed
+            || e.is_some_and(|e| {
+                e.esource() == &crate::error::ErrorSource::Internal
+                    && match e.etype() {
+                        crate::error::ErrorType::HTTPStatus(502 | 503) => true,
+                        crate::error::ErrorType::HTTPStatus(504) => ctx.upstream_started.is_some(),
+                        _ => false,
+                    }
+            });
         let grpc = ctx
             .request
             .headers
@@ -156,15 +165,16 @@ impl Proxy {
         if let Some(rollout) = ctx.route.as_ref().and_then(|r| r.rollout.as_ref())
             && ctx.cache_status != Some("HIT")
             && let Some(backend) = &ctx.backend
-            && (e.is_none() || upstream_failed)
-            && rollout.completed(
+            && (e.is_none() || backend_failed)
+            && rollout.completed_in_window(
                 backend,
-                upstream_failed
+                backend_failed
                     || ctx.cache_origin_failed
                     || status >= 500
                     || grpc_status.is_some_and(|s| s != 0),
                 duration,
                 ctx.rollout_stage,
+                ctx.rollout_epoch,
             )
         {
             self.shared.telemetry.rollbacks.inc();
@@ -181,7 +191,7 @@ impl Proxy {
                 .filter(|_| ctx.cache_status != Some("HIT")),
             status,
             duration.as_secs_f64(),
-            upstream_failed
+            backend_failed
                 || ctx.cache_origin_failed
                 || status >= 500
                 || grpc_status.is_some_and(|s| s != 0),

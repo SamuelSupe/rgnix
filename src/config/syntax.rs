@@ -7,7 +7,9 @@ use std::{
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Directive {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<Directive>>,
     pub source: String,
 }

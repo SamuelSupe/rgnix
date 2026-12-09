@@ -1,6 +1,6 @@
 # 安装 Linux 二进制 { #linux-amd64-and-arm64-binaries }
 
-v1.0.0 正式版为 Linux amd64 和 arm64 分别提供安装包。两个安装包都使用锁定的依赖，在对应架构的 Rust 1.100 / Debian 13（Trixie）构建环境中生成。
+v1.0.1 正式版为 Linux amd64 和 arm64 分别提供安装包。两个安装包都使用锁定的依赖，在对应架构的 Rust 1.100.1 / Debian 13（Trixie）构建环境中生成。
 
 ## 运行环境 { #runtime-requirements }
 
@@ -10,14 +10,14 @@ v1.0.0 正式版为 Linux amd64 和 arm64 分别提供安装包。两个安装�
 
 ## 下载、校验并启动 { #verify-and-run }
 
-从同一个 [v1.0.0 发行页面](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.0) 下载安装包和 `SHA256SUMS`。以下命令只校验所选安装包。AArch64 请设置 `arch=arm64`。
+从同一个 [v1.0.1 发行页面](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.1) 下载安装包和 `SHA256SUMS`。以下命令只校验所选安装包。AArch64 请设置 `arch=arm64`。
 
 ```sh
 arch=amd64
-archive="rgnix-1.0.0-linux-$arch.tar.gz"
+archive="rgnix-1.0.1-linux-$arch.tar.gz"
 awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --strict -c -
 tar -xzf "$archive"
-cd "rgnix-1.0.0-linux-$arch"
+cd "rgnix-1.0.1-linux-$arch"
 
 ./rgnix --version
 ./rgnix check -c examples/nginx.conf

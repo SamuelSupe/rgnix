@@ -88,6 +88,19 @@ pub enum FastDecisionRef<'a> {
     Reply { status: StatusCode, body: &'a Bytes },
 }
 
+#[derive(Debug)]
+pub enum FastHeaderOp {
+    Set(HeaderName, HeaderValue),
+    Remove(HeaderName),
+}
+
+#[derive(Debug)]
+pub struct FastEvalResult<'a> {
+    pub decision: FastDecisionRef<'a>,
+    pub header_ops: Vec<FastHeaderOp>,
+    pub rewritten_path: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum FastStmt {
     Local(usize, FastExpr),
@@ -451,11 +464,20 @@ impl FastRequestPlan {
         }))
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn eval_request<'a, B>(
         &'a self,
         request: &mut http::Request<B>,
     ) -> Result<FastDecisionRef<'a>, FastEvalError> {
+        self.eval_request_detailed(request).map(|r| r.decision)
+    }
+
+    #[inline]
+    pub fn eval_request_detailed<'a, B>(
+        &'a self,
+        request: &mut http::Request<B>,
+    ) -> Result<FastEvalResult<'a>, FastEvalError> {
         let method = request.method().clone();
         let norm_path = if self.uses_path {
             crate::proxy::normalized_path_view(request.uri().path())
@@ -481,7 +503,7 @@ impl FastRequestPlan {
         } else {
             String::new()
         };
-        let (decision, rewritten_uri) = self.eval_parts(
+        let (result, rewritten_uri) = self.eval_parts_detailed(
             method.as_str(),
             &norm_path,
             &orig_path,
@@ -492,11 +514,11 @@ impl FastRequestPlan {
         if let Some(new_uri) = rewritten_uri {
             *request.uri_mut() = new_uri;
         }
-        Ok(decision)
+        Ok(result)
     }
 
     #[inline]
-    pub fn eval_parts<'a>(
+    fn eval_parts_detailed<'a>(
         &'a self,
         method: &str,
         norm_path: &str,
@@ -504,10 +526,11 @@ impl FastRequestPlan {
         raw_query: Option<&str>,
         host: &str,
         headers: &mut HeaderMap,
-    ) -> Result<(FastDecisionRef<'a>, Option<http::Uri>), FastEvalError> {
+    ) -> Result<(FastEvalResult<'a>, Option<http::Uri>), FastEvalError> {
         let mut locals = [const { FastValue::Nil }; 16];
         let mut path_buf: Option<String> = None;
         let mut query_buf: Option<String> = None;
+        let mut header_ops = Vec::new();
         let view = EvalContext {
             method,
             raw_path: norm_path,
@@ -518,6 +541,7 @@ impl FastRequestPlan {
             &self.body,
             &view,
             headers,
+            &mut header_ops,
             &mut path_buf,
             &mut query_buf,
             &mut locals[..self.locals_count],
@@ -537,7 +561,14 @@ impl FastRequestPlan {
         } else {
             None
         };
-        Ok((decision.unwrap_or(FastDecisionRef::Pass), rewritten))
+        Ok((
+            FastEvalResult {
+                decision: decision.unwrap_or(FastDecisionRef::Pass),
+                header_ops,
+                rewritten_path: path_buf,
+            },
+            rewritten,
+        ))
     }
 }
 
@@ -717,6 +748,7 @@ fn eval_block<'a>(
     stmts: &'a [FastStmt],
     ctx: &EvalContext<'_>,
     headers: &mut HeaderMap,
+    header_ops: &mut Vec<FastHeaderOp>,
     path_buf: &mut Option<String>,
     query_buf: &mut Option<String>,
     locals: &mut [FastValue],
@@ -732,7 +764,7 @@ fn eval_block<'a>(
                     if eval_cond(cond, ctx, headers, path_buf, query_buf, locals)? {
                         matched = true;
                         if let Some(d) =
-                            eval_block(body, ctx, headers, path_buf, query_buf, locals)?
+                            eval_block(body, ctx, headers, header_ops, path_buf, query_buf, locals)?
                         {
                             return Ok(Some(d));
                         }
@@ -740,8 +772,9 @@ fn eval_block<'a>(
                     }
                 }
                 if !matched
-                    && let Some(d) =
-                        eval_block(else_body, ctx, headers, path_buf, query_buf, locals)?
+                    && let Some(d) = eval_block(
+                        else_body, ctx, headers, header_ops, path_buf, query_buf, locals,
+                    )?
                 {
                     return Ok(Some(d));
                 }
@@ -749,6 +782,7 @@ fn eval_block<'a>(
             FastStmt::SetHeader { name, val } => match val {
                 HeaderValSpec::Const(hv) => {
                     headers.insert(name.clone(), hv.clone());
+                    header_ops.push(FastHeaderOp::Set(name.clone(), hv.clone()));
                 }
                 HeaderValSpec::Dynamic(expr) => {
                     let v = eval_expr(expr, ctx, headers, path_buf, query_buf, locals)?;
@@ -758,11 +792,13 @@ fn eval_block<'a>(
                     let val_str = cleaned.as_deref().unwrap_or("");
                     let hv = HeaderValue::from_str(val_str)
                         .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
-                    headers.insert(name.clone(), hv);
+                    headers.insert(name.clone(), hv.clone());
+                    header_ops.push(FastHeaderOp::Set(name.clone(), hv));
                 }
             },
             FastStmt::RemoveHeader(hn) => {
                 headers.remove(hn);
+                header_ops.push(FastHeaderOp::Remove(hn.clone()));
             }
             FastStmt::SetPath(expr) => {
                 let v = eval_expr(expr, ctx, headers, path_buf, query_buf, locals)?;

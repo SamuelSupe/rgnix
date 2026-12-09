@@ -36,6 +36,12 @@ pub struct Rollback {
     pub window_seconds: u64,
     pub max_p95_ms: Option<u64>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CohortHash {
+    Mod10000,
+    Full64,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -46,6 +52,8 @@ pub struct Policy {
     #[serde(default)]
     pub steps: Vec<Step>,
     pub cohort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_hash: Option<CohortHash>,
     #[serde(default)]
     pub metric_gates: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +100,8 @@ impl Policy {
                 !matches!(key, crate::traffic::Key::Route),
                 "cohort requires a client-specific key"
             );
+        } else {
+            ensure!(policy.cohort_hash.is_none(), "cohort_hash requires cohort");
         }
         ensure!(
             policy.steps.len() <= 16 && policy.metric_gates.len() <= 8,
@@ -129,7 +139,50 @@ impl Policy {
                 "stage weights must cover every declared target with positive total weight"
             );
         }
+        if policy.cohort_hash == Some(CohortHash::Mod10000) {
+            ensure!(
+                policy.all_stages_reachable_in_mod10000(),
+                "mod10000 cohort_hash cannot represent all positive weights; use full64"
+            );
+        }
         Ok(policy)
+    }
+    fn stage_entries(&self, stage: usize) -> Vec<(String, u32)> {
+        if let Some(step) = self.steps.get(stage) {
+            self.backends
+                .iter()
+                .map(|b| {
+                    (
+                        b.service.clone(),
+                        step.weights.get(&b.service).copied().unwrap_or(0),
+                    )
+                })
+                .collect()
+        } else {
+            self.backends
+                .iter()
+                .map(|b| (b.service.clone(), b.weight))
+                .collect()
+        }
+    }
+    fn all_stages_reachable_in_mod10000(&self) -> bool {
+        let default_entries: Vec<_> = self
+            .backends
+            .iter()
+            .map(|b| (b.service.clone(), b.weight))
+            .collect();
+        if !mod10000_reaches_all_weights(&default_entries) {
+            return false;
+        }
+        (0..self.steps.len()).all(|stage| mod10000_reaches_all_weights(&self.stage_entries(stage)))
+    }
+    #[cfg(test)]
+    pub(crate) fn effective_cohort_hash_for_stage(&self, stage: usize) -> CohortHash {
+        effective_cohort_hash_for_weights(self.cohort_hash, &self.stage_entries(stage))
+    }
+    #[cfg(test)]
+    pub(crate) fn effective_cohort_hash(&self) -> CohortHash {
+        self.effective_cohort_hash_for_stage(0)
     }
     pub fn services(&self) -> impl Iterator<Item = &str> {
         self.backends
@@ -142,6 +195,132 @@ impl Policy {
 pub struct Rollouts {
     states: Mutex<BTreeMap<String, Arc<State>>>,
 }
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn mod10000_reaches_all_weights(entries: &[(String, u32)]) -> bool {
+    let total: u128 = entries.iter().map(|(_, w)| u128::from(*w)).sum();
+    if total == 0 {
+        return true;
+    }
+    let mut prefix = 0u128;
+    for &(_, weight) in entries {
+        let w = u128::from(weight);
+        if w > 0 {
+            let r_min = (prefix * 10_000).div_ceil(total);
+            if r_min >= 10_000 || (r_min * total) / 10_000 >= prefix + w {
+                return false;
+            }
+            prefix += w;
+        }
+    }
+    true
+}
+
+fn effective_cohort_hash_for_weights(
+    explicit: Option<CohortHash>,
+    entries: &[(String, u32)],
+) -> CohortHash {
+    if let Some(explicit) = explicit {
+        return explicit;
+    }
+    // Preserve exact v1.0.0 (mod10000) cohort assignments across rolling upgrades
+    // for every stage whose positive weights are all reachable in 10000 buckets,
+    // without letting future stages alter the active stage's assignments.
+    if mod10000_reaches_all_weights(entries) {
+        CohortHash::Mod10000
+    } else {
+        CohortHash::Full64
+    }
+}
+
+pub(crate) fn cohort_bucket(raw_hash: u64, total: u64, algorithm: CohortHash) -> u64 {
+    match algorithm {
+        CohortHash::Mod10000 => {
+            ((u128::from(raw_hash % 10_000) * u128::from(total)) / 10_000) as u64
+        }
+        CohortHash::Full64 => ((u128::from(raw_hash) * u128::from(total)) >> 64) as u64,
+    }
+}
+
+enum SmoothSchedule {
+    Precomputed(Box<[u8]>),
+    Dynamic {
+        effective: Vec<i128>,
+        total: i128,
+        current: Mutex<Vec<i128>>,
+    },
+}
+
+struct StageTable {
+    entries: Vec<(String, u32)>,
+    total: u64,
+    cohort_hash: CohortHash,
+    smooth: SmoothSchedule,
+}
+
+impl StageTable {
+    fn new(entries: Vec<(String, u32)>, explicit_cohort_hash: Option<CohortHash>) -> Self {
+        let cohort_hash = effective_cohort_hash_for_weights(explicit_cohort_hash, &entries);
+        let total: u64 = entries.iter().map(|(_, w)| u64::from(*w)).sum();
+        let mut g = 0u64;
+        for &(_, w) in &entries {
+            if w > 0 {
+                g = if g == 0 {
+                    u64::from(w)
+                } else {
+                    gcd_u64(g, u64::from(w))
+                };
+            }
+        }
+        let divisor = g.max(1);
+        let effective: Vec<i128> = entries
+            .iter()
+            .map(|(_, w)| i128::from(u64::from(*w) / divisor))
+            .collect();
+        let reduced_total: i128 = effective.iter().copied().sum();
+        let smooth = if reduced_total > 0 && reduced_total <= 100_000 && entries.len() <= 256 {
+            let mut current = vec![0i128; entries.len()];
+            let mut schedule = Vec::with_capacity(reduced_total as usize);
+            for _ in 0..reduced_total {
+                let mut best_idx = 0usize;
+                let mut best_weight = i128::MIN;
+                for (idx, (&eff, cur)) in effective.iter().zip(current.iter_mut()).enumerate() {
+                    if eff == 0 {
+                        continue;
+                    }
+                    *cur += eff;
+                    if *cur > best_weight {
+                        best_weight = *cur;
+                        best_idx = idx;
+                    }
+                }
+                current[best_idx] -= reduced_total;
+                schedule.push(best_idx as u8);
+            }
+            SmoothSchedule::Precomputed(schedule.into_boxed_slice())
+        } else {
+            SmoothSchedule::Dynamic {
+                current: Mutex::new(vec![0i128; entries.len()]),
+                effective,
+                total: reduced_total,
+            }
+        };
+        Self {
+            entries,
+            total,
+            cohort_hash,
+            smooth,
+        }
+    }
+}
+
 pub struct State {
     pub policy: Policy,
     pub kind: String,
@@ -150,10 +329,11 @@ pub struct State {
     pub backends: BTreeMap<String, String>,
     cohort_key: Option<crate::traffic::Key>,
     fallback_backend: Option<String>,
-    default_table: (Vec<(String, u32)>, u64),
-    step_tables: Vec<(Vec<(String, u32)>, u64)>,
+    default_table: StageTable,
+    step_tables: Vec<StageTable>,
     rolled_back_flag: AtomicBool,
     current_stage: AtomicUsize,
+    window_epoch: AtomicU64,
     cursor: AtomicU64,
     window: Mutex<Window>,
     progress: Mutex<Progress>,
@@ -230,7 +410,7 @@ impl Rollouts {
                     .iter()
                     .map(|t| (backends[&t.service].clone(), t.weight))
                     .collect();
-                let default_total = default_entries.iter().map(|(_, w)| u64::from(*w)).sum();
+                let default_table = StageTable::new(default_entries, policy.cohort_hash);
                 let step_tables = policy
                     .steps
                     .iter()
@@ -240,8 +420,7 @@ impl Rollouts {
                             .iter()
                             .map(|t| (backends[&t.service].clone(), step.weights[&t.service]))
                             .collect();
-                        let total = entries.iter().map(|(_, w)| u64::from(*w)).sum();
-                        (entries, total)
+                        StageTable::new(entries, policy.cohort_hash)
                     })
                     .collect();
                 Arc::new(State {
@@ -252,10 +431,11 @@ impl Rollouts {
                     backends,
                     cohort_key,
                     fallback_backend,
-                    default_table: (default_entries, default_total),
+                    default_table,
                     step_tables,
                     rolled_back_flag: AtomicBool::new(false),
                     current_stage: AtomicUsize::new(0),
+                    window_epoch: AtomicU64::new(0),
                     cursor: AtomicU64::new(0),
                     window: Mutex::new(Window::default()),
                     progress: Mutex::new(Progress::default()),
@@ -297,8 +477,15 @@ impl State {
             return fallback.clone();
         }
         let stage = self.current_stage.load(Ordering::Acquire);
-        let (table, total) = self.step_tables.get(stage).unwrap_or(&self.default_table);
-        let mut n = if let Some(key) = &self.cohort_key {
+        let table = self.step_tables.get(stage).unwrap_or(&self.default_table);
+        if table.total == 0 {
+            return table
+                .entries
+                .last()
+                .map(|(b, _)| b.clone())
+                .unwrap_or_default();
+        }
+        if let Some(key) = &self.cohort_key {
             use sha2::{Digest, Sha256};
             let value = key.value(request, &request.claims);
             let value = if value.is_empty() {
@@ -311,21 +498,61 @@ impl State {
             digest.update([0]);
             digest.update(value.as_bytes());
             let hash: [u8; 32] = digest.finalize().into();
-            u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * *total / 10000
-        } else {
-            cursor % *total
-        };
-        for (backend, weight) in table {
-            if n < u64::from(*weight) {
-                return backend.clone();
+            let raw = u64::from_be_bytes(hash[..8].try_into().unwrap());
+            let mut n = cohort_bucket(raw, table.total, table.cohort_hash);
+            for (backend, weight) in &table.entries {
+                if n < u64::from(*weight) {
+                    return backend.clone();
+                }
+                n -= u64::from(*weight);
             }
-            n -= u64::from(*weight);
+            return table
+                .entries
+                .last()
+                .map(|(b, _)| b.clone())
+                .unwrap_or_default();
         }
-        table.last().map(|(b, _)| b.clone()).unwrap_or_default()
+        match &table.smooth {
+            SmoothSchedule::Precomputed(schedule) => {
+                let idx = schedule[(cursor % schedule.len() as u64) as usize] as usize;
+                table.entries[idx].0.clone()
+            }
+            SmoothSchedule::Dynamic {
+                effective,
+                total,
+                current,
+            } => {
+                let mut current = current.lock().unwrap_or_else(|e| e.into_inner());
+                let mut best_idx = 0usize;
+                let mut best_weight = i128::MIN;
+                for (idx, (&eff, cur)) in effective.iter().zip(current.iter_mut()).enumerate() {
+                    if eff == 0 {
+                        continue;
+                    }
+                    *cur += eff;
+                    if *cur > best_weight {
+                        best_weight = *cur;
+                        best_idx = idx;
+                    }
+                }
+                current[best_idx] -= *total;
+                table.entries[best_idx].0.clone()
+            }
+        }
     }
     pub fn completed(&self, backend: &str, failed: bool, elapsed: Duration, stage: usize) -> bool {
+        self.completed_in_window(backend, failed, elapsed, stage, self.window_epoch())
+    }
+    pub fn completed_in_window(
+        &self,
+        backend: &str,
+        failed: bool,
+        elapsed: Duration,
+        stage: usize,
+        window_epoch: u64,
+    ) -> bool {
         let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if stage != progress.stage {
+        if stage != progress.stage || window_epoch != self.window_epoch.load(Ordering::Acquire) {
             return false;
         }
         let Some(rule) = &self.policy.rollback else {

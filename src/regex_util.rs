@@ -61,11 +61,13 @@ impl BoundedRegex {
             replacement,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
+            false,
         )?;
         Ok(Some(out))
     }
 
-    /// Apply split path + query substitution in a single regex match (`CE-14`).
+    /// Apply split path + query substitution in a single regex match (`CE-14`),
+    /// percent-encoding regex captures substituted into the query string.
     pub fn replace_first_split(
         &self,
         text: &str,
@@ -82,6 +84,7 @@ impl BoundedRegex {
             path_repl,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
+            false,
         )?;
         let mut query_out = String::with_capacity(query_repl.len().min(MAX_REWRITE_OUTPUT));
         append_captures(
@@ -90,6 +93,7 @@ impl BoundedRegex {
             query_repl,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
+            true,
         )?;
         Ok(Some((path_out, query_out)))
     }
@@ -112,6 +116,7 @@ impl BoundedRegex {
                 replacement,
                 max_output,
                 "regex replacement exceeds size limit",
+                false,
             )?;
             last = m.end();
         }
@@ -125,12 +130,38 @@ impl BoundedRegex {
     }
 }
 
+const QUERY_CAPTURE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn append_capture_value(
+    out: &mut String,
+    value: &str,
+    max_output: usize,
+    err_msg: &'static str,
+    encode_query: bool,
+) -> Result<()> {
+    if encode_query {
+        let encoded: std::borrow::Cow<'_, str> =
+            percent_encoding::utf8_percent_encode(value, QUERY_CAPTURE_ENCODE_SET).into();
+        ensure!(out.len() + encoded.len() <= max_output, "{err_msg}");
+        out.push_str(&encoded);
+    } else {
+        ensure!(out.len() + value.len() <= max_output, "{err_msg}");
+        out.push_str(value);
+    }
+    Ok(())
+}
+
 fn append_captures(
     out: &mut String,
     captures: &Captures<'_>,
     replacement: &str,
     max_output: usize,
     err_msg: &'static str,
+    encode_query: bool,
 ) -> Result<()> {
     if !replacement.as_bytes().contains(&b'$') {
         ensure!(out.len() + replacement.len() <= max_output, "{err_msg}");
@@ -152,8 +183,7 @@ fn append_captures(
                 if next.is_ascii_digit() {
                     let idx = usize::from(next - b'0');
                     if let Some(m) = captures.get(idx) {
-                        ensure!(out.len() + m.as_str().len() <= max_output, "{err_msg}");
-                        out.push_str(m.as_str());
+                        append_capture_value(out, m.as_str(), max_output, err_msg, encode_query)?;
                     }
                     i += 2;
                     continue;
@@ -166,8 +196,13 @@ fn append_captures(
                         && idx <= 9
                     {
                         if let Some(m) = captures.get(idx) {
-                            ensure!(out.len() + m.as_str().len() <= max_output, "{err_msg}");
-                            out.push_str(m.as_str());
+                            append_capture_value(
+                                out,
+                                m.as_str(),
+                                max_output,
+                                err_msg,
+                                encode_query,
+                            )?;
                         }
                         i += 3 + end;
                         continue;

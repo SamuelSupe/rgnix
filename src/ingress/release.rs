@@ -30,9 +30,67 @@ fn initial(state: &crate::rollout::State) -> Progress {
     }
 }
 pub async fn command(shared: &Shared, command: Command) -> Result<()> {
-    let states: Vec<_> = shared
-        .rollouts
-        .active()
+    crate::tls_policy::init_crypto_provider();
+    let client = Client::try_default().await?;
+    command_with_client(client, shared, command).await
+}
+
+fn published_rollouts(snapshot: &RuntimeSnapshot) -> Vec<Arc<crate::rollout::State>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for state in snapshot
+        .hosts
+        .iter()
+        .flat_map(|host| &host.routes)
+        .filter(|route| {
+            route.settings.gateway.is_some() || !matches!(route.action, Action::Unavailable)
+        })
+        .filter_map(|route| route.rollout.as_ref())
+    {
+        if seen.insert(Arc::as_ptr(state) as usize) {
+            out.push(state.clone());
+        }
+    }
+    out
+}
+
+async fn live_route_policy_traffic(
+    client: &Client,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> Result<Option<crate::rollout::Policy>> {
+    let list_version = |version: &'static str| {
+        let client = client.clone();
+        async move {
+            let ar = crate::gateway::controller::resource_with_policy_version(
+                crate::gateway::route_policy::POLICY_KIND,
+                version,
+            );
+            let api: Api<kube::core::DynamicObject> = Api::namespaced_with(client, namespace, &ar);
+            tokio::time::timeout(Duration::from_secs(5), api.list(&Default::default())).await
+        }
+    };
+    let items = match list_version(crate::gateway::route_policy::POLICY_VERSION).await {
+        Ok(Ok(list)) => list.items,
+        Ok(Err(kube::Error::Api(api))) if api.code == 404 || api.code == 403 => {
+            match list_version(crate::gateway::route_policy::LEGACY_POLICY_VERSION).await {
+                Ok(Ok(list)) => list.items,
+                Ok(Err(kube::Error::Api(api))) if api.code == 404 || api.code == 403 => {
+                    return Ok(None);
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => anyhow::bail!("timed out listing RoutePolicy"),
+            }
+        }
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => anyhow::bail!("timed out listing RoutePolicy"),
+    };
+    crate::gateway::route_policy::effective_traffic_policy(&items, namespace, kind, name)
+}
+
+async fn command_with_client(client: Client, shared: &Shared, command: Command) -> Result<()> {
+    let states: Vec<_> = published_rollouts(&shared.snapshot.load())
         .into_iter()
         .filter(|s| {
             s.owner == command.owner
@@ -49,20 +107,32 @@ pub async fn command(shared: &Shared, command: Command) -> Result<()> {
         .owner
         .split_once('/')
         .context("owner must be namespace/name")?;
-    crate::tls_policy::init_crypto_provider();
-    let api = api(Client::try_default().await?, namespace, &state.kind)?;
+    let api = api(client.clone(), namespace, &state.kind)?;
     let current = tokio::time::timeout(Duration::from_secs(5), api.get(name)).await??;
     ensure!(
         current.uid().as_deref() == Some(&state.uid),
         "rollout owner changed"
     );
-    let policy = current
+    let annotation_policy = current
         .annotations()
         .get("rgnix.io/traffic-policy")
-        .context("traffic policy removed")?;
+        .map(|v| crate::rollout::Policy::parse(v))
+        .transpose()?;
+    let live_policy = if matches!(state.kind.as_str(), "HTTPRoute" | "GRPCRoute") {
+        let route_policy = live_route_policy_traffic(&client, namespace, &state.kind, name).await?;
+        match (annotation_policy, route_policy) {
+            (Some(_), Some(_)) => anyhow::bail!(
+                "RoutePolicy traffic cannot be combined with rgnix.io/traffic-policy annotation on the same route"
+            ),
+            (Some(p), None) | (None, Some(p)) => Some(p),
+            (None, None) => None,
+        }
+    } else {
+        annotation_policy
+    };
+    let policy = live_policy.context("traffic policy removed")?;
     ensure!(
-        serde_json::to_value(crate::rollout::Policy::parse(policy)?)?
-            == serde_json::to_value(&state.policy)?,
+        serde_json::to_value(&policy)? == serde_json::to_value(&state.policy)?,
         "traffic policy changed; refresh diagnostics"
     );
     let mut progress = current
@@ -92,7 +162,9 @@ pub async fn command(shared: &Shared, command: Command) -> Result<()> {
                 Operation::Pause => progress.paused = true,
                 Operation::Resume => {
                     progress.paused = false;
-                    progress.started_at = k8s_openapi::chrono::Utc::now().timestamp();
+                    progress.started_at = k8s_openapi::chrono::Utc::now()
+                        .timestamp()
+                        .max(progress.started_at + 1);
                 }
                 Operation::Approve => {
                     ensure!(
@@ -131,20 +203,38 @@ pub(crate) async fn reconcile_object(
     shared: &Shared,
     kind: &str,
     current: &kube::core::DynamicObject,
+    route_policies: &[Arc<kube::core::DynamicObject>],
     leader: bool,
 ) -> Result<()> {
-    if !current
+    let namespace = current.namespace().unwrap_or_default();
+    let name = current.name_any();
+    let annotation_policy = current
         .annotations()
-        .contains_key("rgnix.io/traffic-policy")
-    {
-        return Ok(());
-    }
-    let states = shared.rollouts.active();
+        .get("rgnix.io/traffic-policy")
+        .and_then(|v| crate::rollout::Policy::parse(v).ok());
+    let route_policy = if matches!(kind, "HTTPRoute" | "GRPCRoute") {
+        crate::gateway::route_policy::effective_traffic_policy(
+            route_policies.iter().map(Arc::as_ref),
+            &namespace,
+            kind,
+            &name,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let policy = match (annotation_policy, route_policy) {
+        (Some(p), None) | (None, Some(p)) => p,
+        _ => return Ok(()),
+    };
+    let states = published_rollouts(&shared.snapshot.load());
     reconcile_with_states(
         client,
         shared,
         kind,
         current,
+        &policy,
         leader,
         states.iter().map(Arc::as_ref),
     )
@@ -156,6 +246,7 @@ async fn reconcile_with_states<'a>(
     shared: &Shared,
     kind: &str,
     current: &kube::core::DynamicObject,
+    policy: &crate::rollout::Policy,
     leader: bool,
     mut states: impl Iterator<Item = &'a crate::rollout::State>,
 ) -> Result<()> {
@@ -165,18 +256,11 @@ async fn reconcile_with_states<'a>(
     let namespace = current.namespace().unwrap_or_default();
     let name = current.name_any();
     let owner = format!("{namespace}/{name}");
-    let policy = current
-        .annotations()
-        .get("rgnix.io/traffic-policy")
-        .and_then(|v| crate::rollout::Policy::parse(v).ok());
-    let Some(policy) = policy else {
-        return Ok(());
-    };
     let Some(state) = states.find(|state| {
         state.kind == kind
             && state.owner == owner
             && current.uid().as_deref() == Some(&state.uid)
-            && serde_json::to_value(&state.policy).ok() == serde_json::to_value(&policy).ok()
+            && serde_json::to_value(&state.policy).ok() == serde_json::to_value(policy).ok()
     }) else {
         return Ok(());
     };
@@ -186,7 +270,7 @@ async fn reconcile_with_states<'a>(
         }
         (
             "rgnix.io/rolled-back-revision",
-            policy.revision,
+            policy.revision.clone(),
             "rolled-back",
         )
     } else {
@@ -212,7 +296,11 @@ async fn reconcile_with_states<'a>(
                     .is_some_and(|r| r.passed(&controls.digest))
             })
         };
-        let samples = shared.fleet.rollout_samples(state, &progress);
+        let active_sha = shared.snapshot.load().content_hash.clone();
+        let samples =
+            shared
+                .fleet
+                .rollout_samples_for(state, &progress, &active_sha, &controls.digest);
         let Some(next) = state.next_progress(
             progress,
             k8s_openapi::chrono::Utc::now().timestamp(),
@@ -337,13 +425,19 @@ async fn reconcile(
                 continue;
             }
         }
-        let current = serde_json::to_value(ingress).and_then(serde_json::from_value);
+        let current: Result<kube::core::DynamicObject, _> =
+            serde_json::to_value(ingress).and_then(serde_json::from_value);
         if let Ok(current) = current
+            && let Some(policy) = current
+                .annotations()
+                .get("rgnix.io/traffic-policy")
+                .and_then(|v| crate::rollout::Policy::parse(v).ok())
             && let Err(error) = reconcile_with_states(
                 client,
                 shared,
                 "Ingress",
                 &current,
+                &policy,
                 leader,
                 std::iter::once(state.as_ref()),
             )
@@ -354,5 +448,283 @@ async fn reconcile(
                 ingress.name_any()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn gateway_route_policy_rollout_advances_and_supports_manual_commands() {
+        let patches: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy_present = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let http_route_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": "shop",
+                "namespace": "app",
+                "uid": "route-uid-1",
+                "resourceVersion": "10"
+            },
+            "spec": {}
+        });
+        let route_policy_json = serde_json::json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "RoutePolicy",
+            "metadata": {
+                "name": "shop-rollout",
+                "namespace": "app",
+                "uid": "pol-uid-1"
+            },
+            "spec": {
+                "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "shop"}],
+                "traffic": {
+                    "revision": "rev-1",
+                    "backends": [
+                        {"service": "stable:80", "weight": 80},
+                        {"service": "canary:80", "weight": 20}
+                    ],
+                    "rollback": {
+                        "fallback": "stable:80",
+                        "minRequests": 10,
+                        "errorPercent": 50,
+                        "windowSeconds": 60
+                    },
+                    "steps": [
+                        {
+                            "weights": {"stable:80": 80, "canary:80": 20},
+                            "durationSeconds": 60,
+                            "minRequests": 10
+                        }
+                    ]
+                }
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let patches_srv = patches.clone();
+        let present_srv = policy_present.clone();
+        let hr_srv = http_route_json.clone();
+        let rp_srv = route_policy_json.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let patches_srv = patches_srv.clone();
+                let present_srv = present_srv.clone();
+                let hr_srv = hr_srv.clone();
+                let rp_srv = rp_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let resp_body = if method == "PATCH" && path.contains("/httproutes/shop") {
+                        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+                        patches_srv.lock().unwrap().push(parsed);
+                        hr_srv.to_string()
+                    } else if method == "GET" && path.contains("/httproutes/shop") {
+                        hr_srv.to_string()
+                    } else if method == "GET" && path.contains("/routepolicies") {
+                        let items = if present_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                            vec![rp_srv.clone()]
+                        } else {
+                            vec![]
+                        };
+                        serde_json::json!({
+                            "apiVersion": "rgnix.io/v1beta1",
+                            "kind": "RoutePolicyList",
+                            "metadata": {"resourceVersion": "1"},
+                            "items": items
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({"kind": "Status", "status": "Failure", "code": 404})
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http_route: kube::core::DynamicObject =
+            serde_json::from_value(http_route_json).unwrap();
+        let route_policy: Arc<kube::core::DynamicObject> =
+            Arc::new(serde_json::from_value(route_policy_json).unwrap());
+        let policy = crate::gateway::route_policy::effective_traffic_policy(
+            std::iter::once(route_policy.as_ref()),
+            "app",
+            "HTTPRoute",
+            "shop",
+        )
+        .unwrap()
+        .expect("RoutePolicy traffic must resolve");
+
+        let listen_addr: std::net::SocketAddr = "127.0.0.1:18310".parse().unwrap();
+        let mut snapshot = RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]);
+        let shared = Shared::for_test(snapshot.clone());
+        let state = shared.rollouts.get_for(
+            "HTTPRoute",
+            "app/shop",
+            "route-uid-1",
+            policy,
+            BTreeMap::from([
+                ("stable:80".into(), "svc-stable".into()),
+                ("canary:80".into(), "svc-canary".into()),
+            ]),
+        );
+        let settings = crate::model::Settings {
+            gateway: Some(crate::gateway::routes::Policy::default()),
+            ..Default::default()
+        };
+        let route = Arc::new(crate::model::Route {
+            metrics: Default::default(),
+            id: "app/shop:0".into(),
+            tenant: None,
+            rollout: Some(state),
+            matcher: crate::model::PathMatch::IngressPrefix("/".into()),
+            action: Action::Unavailable,
+            settings,
+            script: None,
+            plugin_config: None,
+            allowed_backends: Default::default(),
+        });
+        // Attach the same rollout across two hosts to verify deduplication in published_rollouts.
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec!["a.example".into()],
+            default: false,
+            ingress: false,
+            routes: vec![route.clone()],
+            rewrites: vec![],
+        });
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec!["b.example".into()],
+            default: false,
+            ingress: false,
+            routes: vec![route],
+            rewrites: vec![],
+        });
+        snapshot.reindex();
+        shared.publish(snapshot).unwrap();
+
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = kube::Client::try_from(config).unwrap();
+
+        // 1. Automatic reconciliation writes initial stage 0 rollout-state onto HTTPRoute.
+        reconcile_object(
+            &client,
+            &shared,
+            "HTTPRoute",
+            &http_route,
+            std::slice::from_ref(&route_policy),
+            true,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = patches.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let raw_state = recorded[0]["metadata"]["annotations"][PROGRESS]
+                .as_str()
+                .expect("initial stage rollout-state annotation");
+            let progress: Progress = serde_json::from_str(raw_state).unwrap();
+            assert_eq!(progress.revision, "rev-1");
+            assert_eq!(progress.stage, 0);
+        }
+
+        // 2. Manual rollback via command_with_client succeeds and patches rolled-back-revision.
+        command_with_client(
+            client.clone(),
+            &shared,
+            Command {
+                owner: "app/shop".into(),
+                kind: Some("HTTPRoute".into()),
+                revision: "rev-1".into(),
+                operation: Operation::Rollback,
+                stage: None,
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = patches.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[1]["metadata"]["annotations"]["rgnix.io/rolled-back-revision"],
+                "rev-1"
+            );
+        }
+
+        // 3. Manual pause via command_with_client also succeeds.
+        command_with_client(
+            client.clone(),
+            &shared,
+            Command {
+                owner: "app/shop".into(),
+                kind: Some("HTTPRoute".into()),
+                revision: "rev-1".into(),
+                operation: Operation::Pause,
+                stage: None,
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = patches.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            let raw_state = recorded[2]["metadata"]["annotations"][PROGRESS]
+                .as_str()
+                .unwrap();
+            let progress: Progress = serde_json::from_str(raw_state).unwrap();
+            assert!(progress.paused);
+        }
+
+        // 4. Once RoutePolicy is removed on API server, manual rollback fails closed.
+        policy_present.store(false, std::sync::atomic::Ordering::SeqCst);
+        let err = command_with_client(
+            client,
+            &shared,
+            Command {
+                owner: "app/shop".into(),
+                kind: Some("HTTPRoute".into()),
+                revision: "rev-1".into(),
+                operation: Operation::Rollback,
+                stage: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("traffic policy removed"),
+            "unexpected error: {err:#}"
+        );
+
+        server.abort();
     }
 }

@@ -47,6 +47,17 @@ pub(super) struct Failures {
 }
 impl super::State {
     pub fn evaluate_metrics(&self, digest: &str, results: &BTreeMap<String, Observation>) -> bool {
+        self.evaluate_metrics_checked(digest, results, || true)
+    }
+    pub fn evaluate_metrics_checked(
+        &self,
+        digest: &str,
+        results: &BTreeMap<String, Observation>,
+        is_active: impl Fn() -> bool,
+    ) -> bool {
+        if !is_active() {
+            return false;
+        }
         let Some(rule) = &self.policy.metric_rollback else {
             return false;
         };
@@ -90,6 +101,9 @@ impl super::State {
             if entry.2 >= rule.consecutive_failures
                 && entry.1.duration_since(entry.0).as_secs() >= rule.failure_seconds
             {
+                if !is_active() {
+                    return false;
+                }
                 let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
                 if !window.rolled_back {
                     window.rolled_back = true;
@@ -221,6 +235,131 @@ mod tests {
         assert!(!observe(&state, "current", Some(false), now));
         assert!(!state.rolled_back());
     }
+
+    #[tokio::test]
+    async fn inflight_metric_sample_from_old_controls_cannot_rollback_after_hot_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_started = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let started_srv = first_started.clone();
+        let release_srv = release_first.clone();
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let is_first = first;
+                first = false;
+                let started = started_srv.clone();
+                let release = release_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    if is_first {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let body = r#"{"errors":1}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let shared = crate::runtime::Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![]));
+        let policy = crate::rollout::Policy::parse(
+            &serde_json::json!({
+                "revision": "rev-1",
+                "backends": [
+                    {"service": "stable:80", "weight": 10},
+                    {"service": "canary:80", "weight": 90}
+                ],
+                "rollback": {
+                    "fallback": "stable:80",
+                    "min_requests": 100,
+                    "error_percent": 50,
+                    "window_seconds": 60
+                },
+                "metric_gates": ["orders"],
+                "metric_rollback": {
+                    "consecutive_failures": 1,
+                    "failure_seconds": 0,
+                    "unavailable": "pause"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rollout = shared.rollouts.get(
+            "default/app",
+            "uid-1",
+            policy,
+            BTreeMap::from([
+                ("stable:80".into(), "stable".into()),
+                ("canary:80".into(), "canary".into()),
+            ]),
+        );
+
+        let make_controls = |digest: &str, max: f64| {
+            Arc::new(crate::controls::State {
+                credentials: Default::default(),
+                tenant_policy: None,
+                digest: digest.into(),
+                metrics: Metrics {
+                    gates: BTreeMap::from([(
+                        "orders".into(),
+                        Gate {
+                            url: format!("http://{addr}/metric"),
+                            pointer: "/errors".into(),
+                            min: None,
+                            max: Some(max),
+                            bearer_token: None,
+                        },
+                    )]),
+                },
+            })
+        };
+
+        // Old controls: max = 0.0 -> value 1 would trigger immediate rollback.
+        shared
+            .controls
+            .active
+            .store(make_controls("digest-old", 0.0));
+        let (_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let poller = Poller(shared.clone());
+        let poll_task = tokio::spawn(async move { poller.poll_once(&mut shutdown_rx).await });
+
+        // Wait until the probe with old controls is in-flight, then hot-reload max = 2.0.
+        first_started.notified().await;
+        shared
+            .controls
+            .active
+            .store(make_controls("digest-new", 2.0));
+        assert!(!rollout.rolled_back());
+
+        // Release the stale in-flight sample returning value 1: must NOT roll back under new config.
+        release_first.notify_one();
+        assert!(poll_task.await.unwrap());
+        assert!(
+            !rollout.rolled_back(),
+            "stale in-flight metric sample from old controls triggered rollback after hot reload"
+        );
+
+        // Next poll with new controls (max = 2.0) evaluates value 1 as passing.
+        let (_tx2, mut shutdown_rx2) = tokio::sync::watch::channel(false);
+        let poller2 = Poller(shared.clone());
+        assert!(poller2.poll_once(&mut shutdown_rx2).await);
+        assert!(!rollout.rolled_back());
+        let diag = diagnostic(&shared, ["orders"]);
+        assert_eq!(diag["orders"]["passed"], true);
+        server.abort();
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -345,62 +484,91 @@ pub fn diagnostic<'a>(
         (name, serde_json::json!({"passed":passed,"available":result.is_some_and(|r|r.passed.is_some()),"checked_seconds_ago":age,"fresh":age.is_some_and(|age|age<=60)}))
     }).collect::<BTreeMap<_, _>>())
 }
-#[async_trait::async_trait]
-impl crate::runtime::BackgroundService for Poller {
-    async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
+impl Poller {
+    pub(crate) async fn poll_once(&self, shutdown: &mut crate::runtime::ShutdownWatch) -> bool {
         use futures::{StreamExt, stream};
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-        loop {
-            tokio::select! { _=shutdown.changed()=>break, _=tick.tick()=>{} }
-            let state = self.0.controls.active.load_full();
-            let names: Vec<_> = state.metrics.gates.keys().cloned().collect();
-            let mut checks = stream::iter(names.into_iter().map(|name| {
-                let state = state.clone();
-                let client = self.0.auth_client.clone();
-                async move {
-                    let passed = state.metrics.evaluate(&name, &client).await;
-                    (name, passed)
-                }
-            }))
-            .buffer_unordered(8);
-            loop {
-                let result =
-                    tokio::select! { _=shutdown.changed()=>return, result=checks.next()=>result };
-                let Some((name, passed)) = result else {
-                    break;
-                };
-                self.0
-                    .metric_results
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        name,
-                        Observation {
-                            digest: state.digest.clone(),
-                            passed,
-                            checked: Instant::now(),
-                        },
-                    );
+        let state = self.0.controls.active.load_full();
+        let names: Vec<_> = state.metrics.gates.keys().cloned().collect();
+        let mut checks = stream::iter(names.into_iter().map(|name| {
+            let state = state.clone();
+            let client = self.0.auth_client.clone();
+            async move {
+                let passed = state.metrics.evaluate(&name, &client).await;
+                (name, passed, Instant::now())
             }
-            self.0
-                .metric_results
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|name, _| state.metrics.gates.contains_key(name));
-            let results = self
+        }))
+        .buffer_unordered(8);
+        let mut batch = Vec::new();
+        loop {
+            let result =
+                tokio::select! { _=shutdown.changed()=>return false, result=checks.next()=>result };
+            let Some((name, passed, checked)) = result else {
+                break;
+            };
+            if self.0.controls.active.load().digest != state.digest {
+                // Discard stale observations if controls reloaded while probes were in flight.
+                return true;
+            }
+            batch.push((name, passed, checked));
+        }
+        if self.0.controls.active.load().digest != state.digest {
+            return true;
+        }
+        {
+            let mut results = self
                 .0
                 .metric_results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for rollout in self.0.rollouts.active() {
-                if rollout.evaluate_metrics(&state.digest, &results) {
-                    self.0.telemetry.rollbacks.inc();
-                    log::warn!(
-                        "external metric triggered rollback for {} revision {}",
-                        rollout.owner,
-                        rollout.policy.revision
-                    );
-                }
+            if self.0.controls.active.load().digest != state.digest {
+                return true;
+            }
+            for (name, passed, checked) in batch {
+                results.insert(
+                    name,
+                    Observation {
+                        digest: state.digest.clone(),
+                        passed,
+                        checked,
+                    },
+                );
+            }
+            results.retain(|name, _| state.metrics.gates.contains_key(name));
+        }
+        let results = self
+            .0
+            .metric_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let is_active = || self.0.controls.active.load().digest == state.digest;
+        if !is_active() {
+            return true;
+        }
+        for rollout in self.0.rollouts.active() {
+            if !is_active() {
+                break;
+            }
+            if rollout.evaluate_metrics_checked(&state.digest, &results, is_active) {
+                self.0.telemetry.rollbacks.inc();
+                log::warn!(
+                    "external metric triggered rollback for {} revision {}",
+                    rollout.owner,
+                    rollout.policy.revision
+                );
+            }
+        }
+        true
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::BackgroundService for Poller {
+    async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tokio::select! { _=shutdown.changed()=>break, _=tick.tick()=>{} }
+            if !self.poll_once(&mut shutdown).await {
+                break;
             }
         }
     }

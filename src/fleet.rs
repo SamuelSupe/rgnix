@@ -25,6 +25,7 @@ use std::{
 const LABEL: &str = "rgnix.io/fleet";
 const REPORT: &str = "rgnix.io/publication";
 const FRESH_SECONDS: i64 = 20;
+const MAX_REPORTED_ROLLOUT_SAMPLES: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -44,6 +45,8 @@ struct Local {
 struct Report {
     #[serde(default)]
     rollout_samples: BTreeMap<String, crate::rollout::Samples>,
+    #[serde(default)]
+    rollout_samples_truncated: usize,
     pod_uid: String,
     #[serde(flatten)]
     local: Local,
@@ -55,10 +58,34 @@ struct Report {
     published_at: i64,
 }
 impl State {
+    #[cfg(test)]
     pub(crate) fn rollout_samples(
         &self,
         rollout: &crate::rollout::State,
         progress: &crate::rollout::Progress,
+    ) -> Option<crate::rollout::Samples> {
+        self.rollout_samples_matching(rollout, progress, None, None)
+    }
+    pub(crate) fn rollout_samples_for(
+        &self,
+        rollout: &crate::rollout::State,
+        progress: &crate::rollout::Progress,
+        active_sha256: &str,
+        controls_sha256: &str,
+    ) -> Option<crate::rollout::Samples> {
+        self.rollout_samples_matching(
+            rollout,
+            progress,
+            Some(active_sha256),
+            Some(controls_sha256),
+        )
+    }
+    fn rollout_samples_matching(
+        &self,
+        rollout: &crate::rollout::State,
+        progress: &crate::rollout::Progress,
+        expected_active_override: Option<&str>,
+        expected_controls_override: Option<&str>,
     ) -> Option<crate::rollout::Samples> {
         let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
         let age = Utc::now().timestamp() - view["observed_at"].as_i64()?;
@@ -71,21 +98,49 @@ impl State {
         if peers.is_empty() {
             return None;
         }
+        let target = view.get("target").filter(|v| v.is_object());
+        let expected_active = expected_active_override
+            .or_else(|| target.and_then(|t| t["active_sha256"].as_str()))
+            .or_else(|| peers[0]["report"]["active_sha256"].as_str())
+            .filter(|s| !s.is_empty())?;
+        let expected_controls = expected_controls_override
+            .or_else(|| target.and_then(|t| t["controls_sha256"].as_str()))
+            .or_else(|| peers[0]["report"]["controls_sha256"].as_str())?;
+        let expected_desired = target
+            .and_then(|t| t["desired_sha256"].as_str())
+            .filter(|s| !s.is_empty());
         let key = rollout.sample_key_at(progress);
         let mut total = crate::rollout::Samples::default();
         for peer in peers {
             let heartbeat_age = peer["heartbeat_age_seconds"].as_i64()? + age;
+            let report = &peer["report"];
             if !(0..=freshness).contains(&heartbeat_age)
-                || peer["report"]["ready"] != true
-                || matches!(
-                    peer["state"].as_str(),
-                    Some("missing" | "stale" | "unready")
-                )
+                || report["ready"] != true
+                || peer["state"].as_str() != Some("converged")
+                || report["active_sha256"].as_str() != Some(expected_active)
+                || report["controls_sha256"].as_str() != Some(expected_controls)
+                || expected_desired.is_some_and(|desired| {
+                    report["desired_sha256"].as_str() != Some(desired)
+                        || report["observed_sha256"].as_str() != Some(desired)
+                })
             {
                 return None;
             }
+            let Some(sample_value) = report["rollout_samples"].get(&key) else {
+                let truncated = report["rollout_samples_truncated"].as_u64().unwrap_or(0);
+                if truncated > 0 {
+                    log::warn!(
+                        "staged rollout {} paused: peer {} truncated {} active rollout sample(s) above report capacity {}",
+                        rollout.owner,
+                        peer["pod"].as_str().unwrap_or("unknown"),
+                        truncated,
+                        MAX_REPORTED_ROLLOUT_SAMPLES
+                    );
+                }
+                return None;
+            };
             let sample: crate::rollout::Samples =
-                serde_json::from_value(peer["report"]["rollout_samples"][&key].clone()).ok()?;
+                serde_json::from_value(sample_value.clone()).ok()?;
             total.count = total.count.checked_add(sample.count)?;
             total.errors = total.errors.checked_add(sample.errors)?;
             total.slow = total.slow.checked_add(sample.slow)?;
@@ -129,23 +184,61 @@ impl State {
         }
         value
     }
+    pub fn summary(&self) -> Value {
+        fn compact_report(report: &mut Value) {
+            if let Some(obj) = report.as_object_mut()
+                && let Some(samples) = obj.remove("rollout_samples")
+            {
+                let count = samples.as_object().map_or(0, |m| m.len());
+                obj.insert("rollout_samples_count".into(), json!(count));
+            }
+        }
+        let mut value = self.diagnostic();
+        compact_report(&mut value["target"]);
+        if let Some(replicas) = value["replicas"].as_array_mut() {
+            for peer in replicas {
+                compact_report(&mut peer["report"]);
+            }
+        }
+        value
+    }
     fn report(&self, shared: &Shared, pod_uid: String) -> Report {
         let snapshot = shared.snapshot.load();
+        let mut candidates: Vec<(u8, String, crate::rollout::Samples)> = shared
+            .rollouts
+            .active()
+            .iter()
+            .filter_map(|state| {
+                if state.policy.steps.is_empty() || state.rolled_back() {
+                    return None;
+                }
+                let (key, samples, progress) = state.sample_report_with_progress();
+                if progress.promoted {
+                    return None;
+                }
+                // Report active unpaused rollouts awaiting advancement before paused ones.
+                let priority = u8::from(progress.paused);
+                Some((priority, key, samples))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let rollout_samples_truncated = candidates
+            .len()
+            .saturating_sub(MAX_REPORTED_ROLLOUT_SAMPLES);
+        let rollout_samples = candidates
+            .into_iter()
+            .take(MAX_REPORTED_ROLLOUT_SAMPLES)
+            .map(|(_, key, samples)| (key, samples))
+            .collect();
         Report {
-            rollout_samples: shared
-                .rollouts
-                .active()
-                .iter()
-                .filter(|s| !s.policy.steps.is_empty())
-                .take(1024)
-                .map(|s| s.sample_report())
-                .collect(),
+            rollout_samples,
+            rollout_samples_truncated,
             pod_uid,
             local: self.local.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             active_sha256: snapshot.content_hash.clone(),
             controls_sha256: shared.controls.active.load().digest.clone(),
             version: snapshot.version,
-            ready: snapshot.ready && shared.telemetry.draining.get() == 0,
+            ready: snapshot.ready && shared.telemetry.is_ready() && !shared.publication_failed(),
             rejected: shared.telemetry.config_degraded.get(),
             published_at: shared.telemetry.config_updated.get() as i64,
         }
@@ -230,12 +323,18 @@ pub(crate) fn start(
             &["state"],
         )
         .unwrap();
+        let truncated = prometheus::IntGauge::new(
+            "rgnix_fleet_rollout_samples_truncated",
+            "Active staged rollout sample entries dropped because replica report capacity was exceeded",
+        )
+        .unwrap();
         for metric in [
             Box::new(healthy.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(converged.clone()),
             Box::new(observed.clone()),
             Box::new(errors.clone()),
             Box::new(replicas.clone()),
+            Box::new(truncated.clone()),
         ] {
             if let Err(error) = registry.register(metric) {
                 log::error!("fleet metrics: {error}");
@@ -272,6 +371,7 @@ pub(crate) fn start(
                     healthy.set(1);
                     converged.set(i64::from(value["converged"] == true));
                     observed.set(Utc::now().timestamp());
+                    truncated.set(value["rollout_samples_truncated"].as_i64().unwrap_or(0));
                     for state in [
                         "converged",
                         "drifted",
@@ -349,6 +449,13 @@ async fn observe(
         .context("controller identity is not a Pod selected by the publish Service")?;
     let uid = own.uid().context("controller Pod has no UID")?;
     let report = shared.fleet.report(shared, uid.clone());
+    if report.rollout_samples_truncated > 0 {
+        log::warn!(
+            "fleet rollout sample capacity exceeded: truncated {} active staged rollout(s) above limit {}",
+            report.rollout_samples_truncated,
+            MAX_REPORTED_ROLLOUT_SAMPLES
+        );
+    }
     let report_json = serde_json::to_string(&report)?;
     ensure!(
         report_json.len() <= 192 * 1024,
@@ -437,8 +544,12 @@ async fn observe(
             };
             json!({"pod":pod.name_any(),"uid":pod.uid(),"node":pod.spec.as_ref().and_then(|s|s.node_name.as_deref()),"state":state,"heartbeat_age_seconds":peer.as_ref().map(|(_, age)| *age),"report":peer.map(|(p,_)|p)})
         }).collect();
+    let rollout_samples_truncated = peers
+        .iter()
+        .filter_map(|p| p["report"]["rollout_samples_truncated"].as_u64())
+        .fold(report.rollout_samples_truncated as u64, u64::max);
     Ok(
-        json!({"enabled":true,"observed_at":now,"target":report,"converged":!peers.is_empty() && peers.iter().all(|p| p["state"] == "converged"),"replicas":peers}),
+        json!({"enabled":true,"observed_at":now,"target":report,"converged":!peers.is_empty() && peers.iter().all(|p| p["state"] == "converged"),"rollout_samples_truncated":rollout_samples_truncated,"replicas":peers}),
     )
 }
 
@@ -477,7 +588,7 @@ impl WaitOptions {
             "admin-url requires HTTP(S) without credentials"
         );
         url.set_path("/v1/fleet");
-        url.set_query(None);
+        url.set_query(Some("summary=true"));
         url.set_fragment(None);
         let token = crate::controls::read_bounded(&self.token_file, 4098)?;
         let token = std::str::from_utf8(&token)?.trim();
@@ -530,5 +641,682 @@ impl WaitOptions {
             );
             std::thread::sleep(Duration::from_millis(500));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::RuntimeSnapshot,
+        rollout::{Policy, Progress},
+    };
+
+    fn staged_policy(revision: &str, min_requests: usize) -> Policy {
+        Policy::parse(
+            &serde_json::json!({
+                "revision": revision,
+                "backends": [
+                    {"service": "stable", "weight": 90},
+                    {"service": "canary", "weight": 10}
+                ],
+                "rollback": {
+                    "fallback": "stable",
+                    "min_requests": 10,
+                    "error_percent": 50,
+                    "window_seconds": 60
+                },
+                "steps": [
+                    {
+                        "weights": {"stable": 50, "canary": 50},
+                        "duration_seconds": 0,
+                        "min_requests": min_requests
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn backend_map() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("stable".into(), "svc-stable".into()),
+            ("canary".into(), "svc-canary".into()),
+        ])
+    }
+
+    #[test]
+    fn failed_publication_replica_reports_unready_and_rejected_peers_cannot_promote() {
+        let mut snap = RuntimeSnapshot::empty(vec![]);
+        snap.ready = true;
+        let leader = crate::runtime::Shared::for_test(snap.clone());
+        leader.finish_publication(true);
+        let failed = crate::runtime::Shared::for_test(snap);
+        failed.finish_publication(true);
+
+        let policy = staged_policy("rev-1", 1);
+        let rollout = leader.rollouts.get_for(
+            "HTTPRoute",
+            "default/app",
+            "uid-1",
+            policy.clone(),
+            backend_map(),
+        );
+        let failed_rollout =
+            failed
+                .rollouts
+                .get_for("HTTPRoute", "default/app", "uid-1", policy, backend_map());
+        let progress = Progress {
+            revision: "rev-1".into(),
+            policy_hash: rollout.policy_hash(),
+            stage: 0,
+            started_at: 100,
+            ..Default::default()
+        };
+        let progress_json = serde_json::to_string(&progress).unwrap();
+        rollout.sync_progress(Some(&progress_json)).unwrap();
+        failed_rollout.sync_progress(Some(&progress_json)).unwrap();
+
+        // Only the failing replica observed 1 sample before failing publication.
+        assert!(!failed_rollout.completed("svc-canary", false, Duration::from_millis(5), 0));
+        failed.reject_controller_publication("Gateway", &anyhow::anyhow!("invalid config"));
+
+        let leader_report = leader.fleet.report(&leader, "pod-leader".into());
+        let failed_report = failed.fleet.report(&failed, "pod-failed".into());
+        assert!(leader_report.ready);
+        assert!(
+            !failed_report.ready,
+            "replica with failed publication must report ready=false"
+        );
+
+        let now = Utc::now().timestamp();
+        // Even if a lagging peer report still has ready=true while classified as "rejected",
+        // leader must exclude it and pause promotion.
+        let mut forged_rejected = failed_report.clone();
+        forged_rejected.ready = true;
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-failed",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": forged_rejected
+                }
+            ]
+        });
+        assert!(
+            leader.fleet.rollout_samples(&rollout, &progress).is_none(),
+            "rejected replica must not contribute rollout promotion samples"
+        );
+
+        // When classified as unready (using the actual failed_report), promotion is also paused.
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-failed",
+                    "state": "unready",
+                    "heartbeat_age_seconds": 0,
+                    "report": failed_report
+                }
+            ]
+        });
+        assert!(leader.fleet.rollout_samples(&rollout, &progress).is_none());
+
+        // Control: once both replicas are converged and ready, combined samples allow promotion.
+        failed.finish_publication(true);
+        let recovered_report = failed.fleet.report(&failed, "pod-failed".into());
+        assert!(recovered_report.ready);
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-failed",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": recovered_report
+                }
+            ]
+        });
+        let combined = leader
+            .fleet
+            .rollout_samples(&rollout, &progress)
+            .expect("converged replicas should aggregate rollout samples");
+        assert_eq!(combined.count, 1);
+        let next = rollout
+            .next_progress(progress, 101, true, Some(combined))
+            .expect("rollout should promote once all replicas are healthy");
+        assert!(next.promoted);
+    }
+
+    #[test]
+    fn rollout_sample_report_prioritizes_pending_over_promoted_and_reports_truncation() {
+        let mut snap = RuntimeSnapshot::empty(vec![]);
+        snap.ready = true;
+        let shared = crate::runtime::Shared::for_test(snap);
+        shared.finish_publication(true);
+
+        // Keep 1,024 already-promoted staged rollouts alive.
+        let mut retained = Vec::with_capacity(MAX_REPORTED_ROLLOUT_SAMPLES + 1);
+        for i in 0..MAX_REPORTED_ROLLOUT_SAMPLES {
+            let policy = staged_policy(&format!("done-{i:04}"), 1);
+            let state = shared.rollouts.get_for(
+                "HTTPRoute",
+                &format!("default/a-promoted-{i:04}"),
+                &format!("uid-{i:04}"),
+                policy,
+                backend_map(),
+            );
+            let done = Progress {
+                revision: format!("done-{i:04}"),
+                policy_hash: state.policy_hash(),
+                stage: 0,
+                started_at: 10,
+                promoted: true,
+                ..Default::default()
+            };
+            state
+                .sync_progress(Some(&serde_json::to_string(&done).unwrap()))
+                .unwrap();
+            retained.push(state);
+        }
+
+        // Add one new pending staged rollout sorted lexicographically after all promoted ones.
+        let pending_policy = staged_policy("pending-new", 1);
+        let pending = shared.rollouts.get_for(
+            "HTTPRoute",
+            "default/z-pending",
+            "uid-z",
+            pending_policy,
+            backend_map(),
+        );
+        let pending_progress = Progress {
+            revision: "pending-new".into(),
+            policy_hash: pending.policy_hash(),
+            stage: 0,
+            started_at: 50,
+            ..Default::default()
+        };
+        pending
+            .sync_progress(Some(&serde_json::to_string(&pending_progress).unwrap()))
+            .unwrap();
+        assert!(!pending.completed("svc-canary", false, Duration::from_millis(5), 0));
+        retained.push(pending.clone());
+
+        let report = shared.fleet.report(&shared, "pod-1".into());
+        assert_eq!(report.rollout_samples_truncated, 0);
+        assert_eq!(report.rollout_samples.len(), 1);
+        assert!(
+            report.rollout_samples.contains_key(&pending.sample_key()),
+            "pending rollout must not be starved by 1,024 promoted policies"
+        );
+
+        let now = Utc::now().timestamp();
+        *shared.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "error": null,
+            "replicas": [{
+                "pod": "pod-1",
+                "state": "converged",
+                "heartbeat_age_seconds": 0,
+                "report": report
+            }]
+        });
+        let samples = shared
+            .fleet
+            .rollout_samples(&pending, &pending_progress)
+            .expect("leader must receive pending rollout samples");
+        assert_eq!(samples.count, 1);
+        assert!(
+            pending
+                .next_progress(pending_progress, 51, true, Some(samples))
+                .expect("pending rollout should promote")
+                .promoted
+        );
+
+        // Now exceed capacity with 1,025 active unpaused rollouts plus 1 paused rollout:
+        // active unpaused rollouts must take priority over paused ones, and truncation must be explicit.
+        let paused_policy = staged_policy("paused-0", 1);
+        let paused = shared.rollouts.get_for(
+            "HTTPRoute",
+            "default/0-paused",
+            "uid-paused",
+            paused_policy,
+            backend_map(),
+        );
+        let paused_progress = Progress {
+            revision: "paused-0".into(),
+            policy_hash: paused.policy_hash(),
+            stage: 0,
+            started_at: 60,
+            paused: true,
+            ..Default::default()
+        };
+        paused
+            .sync_progress(Some(&serde_json::to_string(&paused_progress).unwrap()))
+            .unwrap();
+        retained.push(paused.clone());
+
+        for i in 0..MAX_REPORTED_ROLLOUT_SAMPLES {
+            let policy = staged_policy(&format!("active-{i:04}"), 1);
+            let state = shared.rollouts.get_for(
+                "HTTPRoute",
+                &format!("default/m-active-{i:04}"),
+                &format!("uid-act-{i:04}"),
+                policy,
+                backend_map(),
+            );
+            let active_progress = Progress {
+                revision: format!("active-{i:04}"),
+                policy_hash: state.policy_hash(),
+                stage: 0,
+                started_at: 70,
+                ..Default::default()
+            };
+            state
+                .sync_progress(Some(&serde_json::to_string(&active_progress).unwrap()))
+                .unwrap();
+            retained.push(state);
+        }
+
+        // Total active unpaused = 1,025 (pending + 1,024 new) + 1 paused = 1,026 -> 2 truncated.
+        let overflow_report = shared.fleet.report(&shared, "pod-1".into());
+        assert_eq!(
+            overflow_report.rollout_samples.len(),
+            MAX_REPORTED_ROLLOUT_SAMPLES
+        );
+        assert_eq!(overflow_report.rollout_samples_truncated, 2);
+        assert!(
+            !overflow_report
+                .rollout_samples
+                .contains_key(&paused.sample_key()),
+            "paused rollout should yield budget to active unpaused rollouts"
+        );
+        drop(retained);
+    }
+
+    #[tokio::test]
+    async fn fleet_summary_and_wait_succeed_when_full_fleet_exceeds_1_mib() {
+        use crate::runtime::http::{Handler, Session as ServerSession};
+
+        let expected_sha = "a".repeat(64);
+        let mut snap = RuntimeSnapshot::empty(vec![]);
+        snap.ready = true;
+        let shared = crate::runtime::Shared::for_test(snap);
+        shared.finish_publication(true);
+
+        // Build 20 converged replicas, 19 of which each hold 700 rollout sample entries (> 1.3 MiB full JSON).
+        let now = Utc::now().timestamp();
+        let big_samples: BTreeMap<String, crate::rollout::Samples> = (0..700)
+            .map(|i| {
+                (
+                    format!("{i:064x}"),
+                    crate::rollout::Samples {
+                        count: 10,
+                        errors: 0,
+                        slow: 0,
+                    },
+                )
+            })
+            .collect();
+        let make_report = |uid: String, with_samples: bool| Report {
+            rollout_samples: if with_samples {
+                big_samples.clone()
+            } else {
+                BTreeMap::new()
+            },
+            rollout_samples_truncated: 0,
+            pod_uid: uid,
+            local: Local {
+                desired_sha256: expected_sha.clone(),
+                observed_sha256: expected_sha.clone(),
+                attempt_at: now,
+                completed_at: now,
+                rejection: None,
+            },
+            active_sha256: expected_sha.clone(),
+            controls_sha256: "b".repeat(64),
+            version: 1,
+            ready: true,
+            rejected: 0,
+            published_at: now,
+        };
+        let target_report = make_report("pod-0".into(), false);
+        let replicas: Vec<_> = (0..20)
+            .map(|i| {
+                json!({
+                    "pod": format!("rgnix-{i}"),
+                    "uid": format!("uid-{i}"),
+                    "node": format!("node-{}", i % 4),
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": make_report(format!("uid-{i}"), i > 0)
+                })
+            })
+            .collect();
+        *shared.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": target_report,
+            "converged": true,
+            "rollout_samples_truncated": 0,
+            "replicas": replicas
+        });
+
+        let full_bytes = serde_json::to_vec(&shared.fleet.diagnostic()).unwrap();
+        assert!(
+            full_bytes.len() > 1024 * 1024,
+            "full diagnostic must exceed 1 MiB to reproduce wait failure, got {} bytes",
+            full_bytes.len()
+        );
+        let summary = shared.fleet.summary();
+        let summary_bytes = serde_json::to_vec(&summary).unwrap();
+        assert!(
+            summary_bytes.len() < 64 * 1024,
+            "summary response should stay compact, got {} bytes",
+            summary_bytes.len()
+        );
+        assert_eq!(summary["converged"], true);
+        assert_eq!(summary["target"]["active_sha256"], expected_sha);
+        assert_eq!(summary["replicas"].as_array().unwrap().len(), 20);
+        assert_eq!(
+            summary["replicas"][1]["report"]["rollout_samples_count"],
+            700
+        );
+        assert!(
+            summary["replicas"][1]["report"]
+                .get("rollout_samples")
+                .is_none()
+        );
+
+        // End-to-end check: run real Admin handler + WaitOptions::run against local HTTP listener.
+        let dir = tempfile::tempdir().unwrap();
+        let token = "t".repeat(48);
+        let token_path = dir.path().join("admin.token");
+        std::fs::write(&token_path, &token).unwrap();
+        let mut diag_opts = crate::diagnostics::Options {
+            admin_token_file: Some(token_path.clone()),
+            admin_read_token_file: None,
+            admin_users_file: None,
+            admin_audit_file: None,
+            admin_tls_cert: None,
+            admin_tls_key: None,
+            history_dir: None,
+            history_migrate_from: None,
+            admission_listen: None,
+            admission_tls_cert: None,
+            admission_tls_key: None,
+            admission_controller_user: None,
+        };
+        let old_controls = shared.controls.active.load_full();
+        let creds = crate::diagnostics::auth::Credentials::load(&diag_opts).unwrap();
+        shared
+            .controls
+            .active
+            .store(Arc::new(crate::controls::State {
+                credentials: creds,
+                tenant_policy: None,
+                digest: old_controls.digest.clone(),
+                metrics: Default::default(),
+            }));
+        diag_opts.admin_token_file = None;
+
+        let admin = Arc::new(crate::diagnostics::Admin {
+            shared: shared.clone(),
+            audit: shared.audit.clone(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use hyper::service::service_fn;
+            while let Ok((stream, _)) = listener.accept().await {
+                let admin = admin.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let service = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let admin = admin.clone();
+                        async move {
+                            let mut session = ServerSession::from_request(req);
+                            let resp = admin.response(&mut session).await;
+                            let (parts, body) = resp.into_parts();
+                            Ok::<_, std::convert::Infallible>(http::Response::from_parts(
+                                parts,
+                                http_body_util::Full::new(bytes::Bytes::from(body)),
+                            ))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        let wait = WaitOptions {
+            admin_url: format!("http://{addr}"),
+            token_file: token_path,
+            expected_sha256: expected_sha,
+            replicas: 20,
+            timeout_seconds: 5,
+            ca_file: None,
+        };
+        tokio::task::spawn_blocking(move || wait.run())
+            .await
+            .unwrap()
+            .expect("rgnix wait must succeed against >1 MiB full fleet via compact summary");
+        srv.abort();
+    }
+
+    #[test]
+    fn drifted_and_reconciling_replicas_cannot_promote_staged_rollout() {
+        let mut target_snap = RuntimeSnapshot::empty(vec![]);
+        target_snap.ready = true;
+        target_snap.content_hash = "1".repeat(64);
+        let leader = crate::runtime::Shared::for_test(target_snap);
+        leader.finish_publication(true);
+
+        let mut old_snap = RuntimeSnapshot::empty(vec![]);
+        old_snap.ready = true;
+        old_snap.content_hash = "2".repeat(64);
+        let drifted = crate::runtime::Shared::for_test(old_snap);
+        drifted.finish_publication(true);
+
+        let policy = staged_policy("rev-drift", 4);
+        let leader_rollout = leader.rollouts.get_for(
+            "HTTPRoute",
+            "default/app",
+            "uid-drift",
+            policy.clone(),
+            backend_map(),
+        );
+        let drifted_rollout = drifted.rollouts.get_for(
+            "HTTPRoute",
+            "default/app",
+            "uid-drift",
+            policy,
+            backend_map(),
+        );
+        let progress = Progress {
+            revision: "rev-drift".into(),
+            policy_hash: leader_rollout.policy_hash(),
+            stage: 0,
+            started_at: 100,
+            ..Default::default()
+        };
+        let progress_json = serde_json::to_string(&progress).unwrap();
+        leader_rollout.sync_progress(Some(&progress_json)).unwrap();
+        drifted_rollout.sync_progress(Some(&progress_json)).unwrap();
+
+        // Only the drifted replica served 4 candidate requests; leader served 0.
+        for _ in 0..4 {
+            assert!(!drifted_rollout.completed("svc-canary", false, Duration::from_millis(5), 0));
+        }
+
+        let mut leader_report = leader.fleet.report(&leader, "pod-leader".into());
+        leader_report.active_sha256 = "1".repeat(64);
+        leader_report.controls_sha256 = "c".repeat(64);
+        leader_report.local.desired_sha256 = "d".repeat(64);
+        leader_report.local.observed_sha256 = "d".repeat(64);
+
+        let mut drifted_report = drifted.fleet.report(&drifted, "pod-drifted".into());
+        drifted_report.active_sha256 = "2".repeat(64);
+        drifted_report.controls_sha256 = "c".repeat(64);
+        drifted_report.local.desired_sha256 = "d".repeat(64);
+        drifted_report.local.observed_sha256 = "d".repeat(64);
+
+        let now = Utc::now().timestamp();
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": false,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-drifted",
+                    "state": "drifted",
+                    "heartbeat_age_seconds": 0,
+                    "report": drifted_report
+                }
+            ]
+        });
+        assert!(
+            leader
+                .fleet
+                .rollout_samples_for(&leader_rollout, &progress, &"1".repeat(64), &"c".repeat(64))
+                .is_none(),
+            "drifted replica samples must not approve staged rollout promotion"
+        );
+
+        // Even if peer state were mislabeled "converged", mismatched data-plane or control digest must block.
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": true,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-drifted",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": drifted_report
+                }
+            ]
+        });
+        assert!(
+            leader
+                .fleet
+                .rollout_samples_for(&leader_rollout, &progress, &"1".repeat(64), &"c".repeat(64))
+                .is_none(),
+            "replica with different active_sha256 must be rejected"
+        );
+
+        // Reconciling replica must also pause promotion.
+        let mut reconciling_report = drifted_report.clone();
+        reconciling_report.active_sha256 = "1".repeat(64);
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": false,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-reconciling",
+                    "state": "reconciling",
+                    "heartbeat_age_seconds": 0,
+                    "report": reconciling_report
+                }
+            ]
+        });
+        assert!(
+            leader
+                .fleet
+                .rollout_samples_for(&leader_rollout, &progress, &"1".repeat(64), &"c".repeat(64))
+                .is_none(),
+            "reconciling replica must pause promotion"
+        );
+
+        // Control: once both replicas match target active_sha256 & controls_sha256 and are converged, promotion proceeds.
+        let mut matched_report = drifted_report;
+        matched_report.active_sha256 = "1".repeat(64);
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": true,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-drifted",
+                    "state": "converged",
+                    "heartbeat_age_seconds": 0,
+                    "report": matched_report
+                }
+            ]
+        });
+        let combined = leader
+            .fleet
+            .rollout_samples_for(&leader_rollout, &progress, &"1".repeat(64), &"c".repeat(64))
+            .expect("converged matching replicas should aggregate samples");
+        assert_eq!(combined.count, 4);
+        assert!(
+            leader_rollout
+                .next_progress(progress, 101, true, Some(combined))
+                .expect("converged matching replicas should promote")
+                .promoted
+        );
     }
 }

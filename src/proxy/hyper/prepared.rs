@@ -18,6 +18,7 @@ use std::{
 
 pub(crate) struct Prepared {
     zones: HashMap<crate::cache::ZoneConfig, Arc<crate::cache::Zone>>,
+    pub(super) all_zones: Box<[Arc<crate::cache::Zone>]>,
     pub acceptors: HashMap<SocketAddr, openssl::ssl::SslAcceptor>,
     #[cfg(feature = "http3")]
     pub quic: HashMap<SocketAddr, quinn::ServerConfig>,
@@ -484,8 +485,14 @@ impl Prepared {
                 quic.insert(listener.address, config);
             }
         }
+        let all_zones = zones
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Self {
             zones,
+            all_zones,
             acceptors,
             #[cfg(feature = "http3")]
             quic,

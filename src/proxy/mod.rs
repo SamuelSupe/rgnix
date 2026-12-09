@@ -22,6 +22,7 @@ pub struct Context {
     pub(crate) route: Option<Arc<Route>>,
     pub(crate) request: RequestData,
     server_name: String,
+    request_authority: String,
     original_uri: String,
     backend: Option<String>,
     uri: Option<String>,
@@ -53,6 +54,7 @@ pub struct Context {
     cache_origin_failed: bool,
     cache_reader: Option<crate::cache::ReaderLease>,
     rollout_stage: usize,
+    rollout_epoch: u64,
     mirror: Option<Box<mirror::MirrorRequest>>,
     tls_protocol: Option<&'static str>,
     tls_cipher: Option<&'static str>,
@@ -161,6 +163,7 @@ impl Proxy {
             route: None,
             request: RequestData::default(),
             server_name: String::new(),
+            request_authority: String::new(),
             original_uri: String::new(),
             backend: None,
             uri: None,
@@ -192,6 +195,7 @@ impl Proxy {
             cache_origin_failed: false,
             cache_reader: None,
             rollout_stage: 0,
+            rollout_epoch: 0,
             mirror: None,
             tls_protocol: None,
             tls_cipher: None,
@@ -324,6 +328,19 @@ pub(crate) fn request_host_parts<'a>(
     request_host_from_field(field, multiple, uri, version)
 }
 
+pub(crate) fn request_authority_str<'a>(
+    headers: &'a http::HeaderMap,
+    uri: &'a http::Uri,
+) -> Option<&'a str> {
+    uri.authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| {
+            headers
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+        })
+}
+
 pub(crate) fn encode_path(path: &str) -> String {
     const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b' ')
@@ -337,6 +354,43 @@ pub(crate) fn encode_path(path: &str) -> String {
         .add(b'{')
         .add(b'}');
     percent_encoding::utf8_percent_encode(path, ESCAPE).to_string()
+}
+
+/// Encodes a configured URI path while preserving valid `%XX` escape triplets.
+pub(crate) fn encode_configured_path(path: &str) -> String {
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'?')
+        .add(b'<')
+        .add(b'>')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}');
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&path[i..i + 3]);
+            i += 3;
+            continue;
+        }
+        let ch = path[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        out.extend(percent_encoding::utf8_percent_encode(
+            &path[i..next],
+            ESCAPE,
+        ));
+        i = next;
+    }
+    out
 }
 pub(crate) const HOP_HEADER_NAMES: [&str; 9] = [
     "connection",

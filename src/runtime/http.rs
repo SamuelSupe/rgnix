@@ -17,6 +17,11 @@ pub(crate) struct Session {
     body: Incoming,
 }
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn from_request(request: Request<Incoming>) -> Self {
+        let (head, body) = request.into_parts();
+        Self { head, body }
+    }
     pub fn req_header(&self) -> &http::request::Parts {
         &self.head
     }

@@ -1,13 +1,94 @@
 use crate::headers::HeaderExt;
 use crate::model::Settings;
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     fs::{File, Metadata},
-    io,
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     time::SystemTime,
 };
+
+const STRONG_ETAG_HASH_LIMIT: u64 = 16 * 1024 * 1024;
+#[cfg(unix)]
+const ETAG_CACHE_MIN_BYTES: u64 = 4096;
+#[cfg(unix)]
+const ETAG_CACHE_CAPACITY: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static ETAG_HASH_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct EtagCacheKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl EtagCacheKey {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct EtagCache {
+    map: std::collections::HashMap<EtagCacheKey, String>,
+    order: std::collections::VecDeque<EtagCacheKey>,
+}
+
+#[cfg(unix)]
+static ETAG_CACHE: std::sync::LazyLock<std::sync::Mutex<EtagCache>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(EtagCache {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    });
+
+#[cfg(unix)]
+fn cached_strong_etag(key: EtagCacheKey) -> Option<String> {
+    ETAG_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map
+        .get(&key)
+        .cloned()
+}
+
+#[cfg(unix)]
+fn store_strong_etag(key: EtagCacheKey, etag: String) {
+    let mut cache = ETAG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.map.contains_key(&key) {
+        while cache.map.len() >= ETAG_CACHE_CAPACITY {
+            let Some(oldest) = cache.order.pop_front() else {
+                cache.map.clear();
+                break;
+            };
+            cache.map.remove(&oldest);
+        }
+        cache.order.push_back(key);
+    }
+    cache.map.insert(key, etag);
+}
 
 pub struct StaticFile {
     pub file: File,
@@ -127,17 +208,112 @@ fn classify(e: io::Error) -> io::Result<Opened> {
         _ => Err(e),
     }
 }
-fn describe(file: File, metadata: Metadata, name: &str, settings: &Settings) -> io::Result<Opened> {
-    let modified = metadata.modified()?;
+fn weak_metadata_etag(metadata: &Metadata, modified: SystemTime) -> String {
     let stamp = modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
-    let etag = format!(
-        "\"{:x}-{:x}-{:x}\"",
-        metadata.len(),
-        stamp.as_secs(),
-        stamp.subsec_nanos()
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "W/\"{:x}-{:x}-{:x}-{:x}-{:x}-{:x}-{:x}\"",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            stamp.as_secs(),
+            stamp.subsec_nanos(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!(
+            "W/\"{:x}-{:x}-{:x}\"",
+            metadata.len(),
+            stamp.as_secs(),
+            stamp.subsec_nanos()
+        )
+    }
+}
+
+fn describe(
+    mut file: File,
+    metadata: Metadata,
+    name: &str,
+    settings: &Settings,
+) -> io::Result<Opened> {
+    let modified = metadata.modified()?;
+    let len = metadata.len();
+    let etag = if len <= STRONG_ETAG_HASH_LIMIT {
+        #[cfg(unix)]
+        let cache_key =
+            (len > ETAG_CACHE_MIN_BYTES).then(|| EtagCacheKey::from_metadata(&metadata));
+        #[cfg(unix)]
+        if let Some(key) = cache_key
+            && let Some(cached) = cached_strong_etag(key)
+        {
+            cached
+        } else {
+            #[cfg(test)]
+            ETAG_HASH_OPS.with(|c| c.set(c.get() + 1));
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            let mut limited = (&mut file).take(STRONG_ETAG_HASH_LIMIT + 1);
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > STRONG_ETAG_HASH_LIMIT {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            file.seek(SeekFrom::Start(0))?;
+            if total > STRONG_ETAG_HASH_LIMIT {
+                weak_metadata_etag(&metadata, modified)
+            } else {
+                let etag = format!("\"{:x}\"", hasher.finalize());
+                if total == len
+                    && let Some(key) = cache_key
+                {
+                    store_strong_etag(key, etag.clone());
+                }
+                etag
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(test)]
+            ETAG_HASH_OPS.with(|c| c.set(c.get() + 1));
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            let mut limited = (&mut file).take(STRONG_ETAG_HASH_LIMIT + 1);
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > STRONG_ETAG_HASH_LIMIT {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            file.seek(SeekFrom::Start(0))?;
+            if total > STRONG_ETAG_HASH_LIMIT {
+                weak_metadata_etag(&metadata, modified)
+            } else {
+                format!("\"{:x}\"", hasher.finalize())
+            }
+        }
+    } else {
+        weak_metadata_etag(&metadata, modified)
+    };
     let extension = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
@@ -204,18 +380,57 @@ pub(crate) fn select(
     file: &StaticFile,
     headers: &crate::script::RequestHeaders,
 ) -> crate::error::Result<Selection> {
+    let modified_secs = file
+        .modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // RFC 9110 §13.2.2 Step 1 & 2: evaluate If-Match (strong comparison), else If-Unmodified-Since.
+    let precondition_failed = if let Some(tag) = headers.get("if-match") {
+        !tag.split(',').any(|s| {
+            let candidate = s.trim();
+            candidate == "*"
+                || (!candidate.starts_with("W/")
+                    && !file.etag.starts_with("W/")
+                    && candidate == file.etag)
+        })
+    } else {
+        headers
+            .get("if-unmodified-since")
+            .and_then(|s| httpdate::parse_http_date(s).ok())
+            .is_some_and(|date| {
+                modified_secs
+                    > date
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+            })
+    };
+    if precondition_failed {
+        let mut response = crate::headers::response(412)?;
+        response.insert_header("Content-Type", file.mime.clone())?;
+        response.insert_header("ETag", file.etag.clone())?;
+        response.insert_header("Last-Modified", httpdate::fmt_http_date(file.modified))?;
+        response.insert_header("Accept-Ranges", "bytes")?;
+        response.insert_header("Content-Length", "0")?;
+        return Ok(Selection {
+            response,
+            start: 0,
+            length: 0,
+        });
+    }
     let not_modified = if let Some(tag) = headers.get("if-none-match") {
-        tag.split(',')
-            .any(|s| s.trim() == "*" || s.trim().trim_start_matches("W/") == file.etag)
+        let current = file.etag.strip_prefix("W/").unwrap_or(&file.etag);
+        tag.split(',').any(|s| {
+            let candidate = s.trim();
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == current
+        })
     } else {
         headers
             .get("if-modified-since")
             .and_then(|s| httpdate::parse_http_date(s).ok())
             .is_some_and(|date| {
-                file.modified
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
+                modified_secs
                     <= date
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -226,17 +441,14 @@ pub(crate) fn select(
     let mut start = 0;
     let mut length = file.length;
     let mut content_range = None;
+    // RFC 9110 §8.8.2.2 & §13.1.5: If-Range requires a strong validator.
+    // Last-Modified has 1-second HTTP-date granularity and a static file server
+    // cannot reliably guarantee that a file was not replaced twice within the
+    // same second, so HTTP-date validators are implicitly weak and must fall
+    // back to a full 200 response instead of risking cross-version range splicing.
     let if_range = headers.get("if-range").is_none_or(|s| {
-        s == file.etag
-            || httpdate::parse_http_date(s).ok().is_some_and(|d| {
-                file.modified
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    == d.duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-            })
+        let trimmed = s.trim();
+        !trimmed.starts_with("W/") && !file.etag.starts_with("W/") && trimmed == file.etag
     });
     if !not_modified
         && if_range
@@ -293,6 +505,318 @@ mod tests {
         ));
         assert_eq!(range("bytes=-5", 3), Ok(Some((0, 2))));
         assert_eq!(range("bytes=3-", 3), Err(()));
+        Ok(())
+    }
+
+    #[test]
+    fn same_length_and_mtime_replacement_changes_strong_etag_and_prevents_corrupt_resume()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("asset.bin");
+        let fixed_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&target, b"AAAABBBB")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(fixed_mtime)?;
+
+        let settings = Settings {
+            root: dir.path().into(),
+            ..Settings::default()
+        };
+        let Opened::File(v1) = open_route(&settings, "/asset.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert!(v1.etag.starts_with('"'));
+
+        // Case 1: atomic replacement with identical length and preserved mtime.
+        let staging = dir.path().join("asset.tmp");
+        std::fs::write(&staging, b"CCCCDDDD")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&staging)?
+            .set_modified(fixed_mtime)?;
+        std::fs::rename(&staging, &target)?;
+
+        let Opened::File(v2) = open_route(&settings, "/asset.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert_ne!(v1.etag, v2.etag, "atomic replacement must change ETag");
+
+        let mut req_headers = http::HeaderMap::new();
+        req_headers.insert(http::header::RANGE, "bytes=4-7".parse()?);
+        req_headers.insert(http::header::IF_RANGE, v1.etag.parse()?);
+        let sel = select(&v2, &crate::script::RequestHeaders::from_http(&req_headers))?;
+        assert_eq!(sel.response.status, 200);
+        assert_eq!(sel.start, 0);
+        assert_eq!(sel.length, 8);
+
+        let mut inm_headers = http::HeaderMap::new();
+        inm_headers.insert(http::header::IF_NONE_MATCH, v1.etag.parse()?);
+        let sel_inm = select(&v2, &crate::script::RequestHeaders::from_http(&inm_headers))?;
+        assert_eq!(sel_inm.response.status, 200);
+
+        // Unchanged file still resumes cleanly with matching strong ETag.
+        let mut match_headers = http::HeaderMap::new();
+        match_headers.insert(http::header::RANGE, "bytes=4-7".parse()?);
+        match_headers.insert(http::header::IF_RANGE, v2.etag.parse()?);
+        let sel_match = select(
+            &v2,
+            &crate::script::RequestHeaders::from_http(&match_headers),
+        )?;
+        assert_eq!(sel_match.response.status, 206);
+        assert_eq!(sel_match.start, 4);
+        assert_eq!(sel_match.length, 4);
+
+        // Case 2: in-place overwrite with identical length and preserved mtime.
+        std::fs::write(&target, b"EEEEFFFF")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(fixed_mtime)?;
+        let Opened::File(v3) = open_route(&settings, "/asset.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert_ne!(v2.etag, v3.etag, "in-place overwrite must change ETag");
+        let sel_in_place = select(
+            &v3,
+            &crate::script::RequestHeaders::from_http(&match_headers),
+        )?;
+        assert_eq!(sel_in_place.response.status, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn large_static_file_reuses_cached_strong_etag_until_file_changes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("blob.bin");
+        let fixed_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&target, vec![b'A'; 32 * 1024])?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(fixed_mtime)?;
+
+        let settings = Settings {
+            root: dir.path().into(),
+            ..Settings::default()
+        };
+        let hashes = || ETAG_HASH_OPS.with(std::cell::Cell::get);
+        let start = hashes();
+
+        let Opened::File(f1) = open_route(&settings, "/blob.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert_eq!(hashes() - start, 1, "first open must hash once");
+        for _ in 0..3 {
+            let Opened::File(fi) = open_route(&settings, "/blob.bin", "/")? else {
+                panic!("expected file");
+            };
+            assert_eq!(fi.etag, f1.etag);
+        }
+        assert_eq!(
+            hashes() - start,
+            1,
+            "repeated opens of unchanged file must reuse cached ETag without re-hashing"
+        );
+
+        // Atomic replacement with identical length and preserved mtime must invalidate cache and re-hash.
+        let staging = dir.path().join("blob.tmp");
+        std::fs::write(&staging, vec![b'B'; 32 * 1024])?;
+        std::fs::File::options()
+            .write(true)
+            .open(&staging)?
+            .set_modified(fixed_mtime)?;
+        std::fs::rename(&staging, &target)?;
+
+        let Opened::File(f2) = open_route(&settings, "/blob.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert_eq!(hashes() - start, 2, "atomic replacement must re-hash once");
+        assert_ne!(f2.etag, f1.etag);
+
+        // In-place overwrite with identical length and preserved mtime must also invalidate cache.
+        std::fs::write(&target, vec![b'C'; 32 * 1024])?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(fixed_mtime)?;
+        let Opened::File(f3) = open_route(&settings, "/blob.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert_eq!(hashes() - start, 3, "in-place overwrite must re-hash once");
+        assert_ne!(f3.etag, f2.etag);
+        Ok(())
+    }
+
+    #[test]
+    fn if_match_and_if_unmodified_since_reject_stale_range_and_full_requests_with_412()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("asset.bin");
+        let t1 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let t2 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
+        std::fs::write(&target, b"AAAABBBB")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(t1)?;
+
+        let settings = Settings {
+            root: dir.path().into(),
+            ..Settings::default()
+        };
+        let Opened::File(v1) = open_route(&settings, "/asset.bin", "/")? else {
+            panic!("expected v1 file");
+        };
+        let etag_v1 = v1.etag.clone();
+
+        // Atomically replace with v2 (CCCCDDDD).
+        let staging = dir.path().join("asset.tmp");
+        std::fs::write(&staging, b"CCCCDDDD")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&staging)?
+            .set_modified(t2)?;
+        std::fs::rename(&staging, &target)?;
+
+        let Opened::File(v2) = open_route(&settings, "/asset.bin", "/")? else {
+            panic!("expected v2 file");
+        };
+        assert_ne!(v2.etag, etag_v1);
+
+        // Stale If-Match + Range must fail with 412 (never 206 DDDD).
+        let stale_range = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([
+                ("if-match".into(), vec![etag_v1.clone()]),
+                ("range".into(), vec!["bytes=4-7".into()]),
+            ])),
+        )?;
+        assert_eq!(stale_range.response.status, 412);
+        assert_eq!(stale_range.length, 0);
+
+        // Weak ETag in If-Match fails strong comparison -> 412.
+        let weak_if_match = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([(
+                "if-match".into(),
+                vec![format!("W/{}", v2.etag)],
+            )])),
+        )?;
+        assert_eq!(weak_if_match.response.status, 412);
+
+        // Matching strong If-Match + Range succeeds with 206.
+        let fresh_range = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([
+                ("if-match".into(), vec![v2.etag.clone()]),
+                ("range".into(), vec!["bytes=4-7".into()]),
+            ])),
+        )?;
+        assert_eq!(fresh_range.response.status, 206);
+        assert_eq!((fresh_range.start, fresh_range.length), (4, 4));
+
+        // Wildcard If-Match succeeds with 200.
+        let star = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([(
+                "if-match".into(),
+                vec!["*".into()],
+            )])),
+        )?;
+        assert_eq!(star.response.status, 200);
+
+        // Stale If-Unmodified-Since without If-Match returns 412.
+        let stale_ius = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([
+                (
+                    "if-unmodified-since".into(),
+                    vec![httpdate::fmt_http_date(t1)],
+                ),
+                ("range".into(), vec!["bytes=4-7".into()]),
+            ])),
+        )?;
+        assert_eq!(stale_ius.response.status, 412);
+        assert_eq!(stale_ius.length, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn if_range_http_date_never_splices_subsecond_replacement_while_strong_etag_still_resumes()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("release.bin");
+        let t1 = SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000)
+            + std::time::Duration::from_millis(100);
+        let t2 = SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000)
+            + std::time::Duration::from_millis(800);
+        std::fs::write(&target, b"AAAABBBB")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(t1)?;
+
+        let settings = Settings {
+            root: dir.path().into(),
+            ..Settings::default()
+        };
+        let Opened::File(v1) = open_route(&settings, "/release.bin", "/")? else {
+            panic!("expected v1");
+        };
+        let last_modified = httpdate::fmt_http_date(v1.modified);
+        let etag_v1 = v1.etag.clone();
+
+        // Atomically replace with v2 (CCCCDDDD) 700ms later inside the same second.
+        let staging = dir.path().join("release.tmp");
+        std::fs::write(&staging, b"CCCCDDDD")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&staging)?
+            .set_modified(t2)?;
+        std::fs::rename(&staging, &target)?;
+
+        let Opened::File(v2) = open_route(&settings, "/release.bin", "/")? else {
+            panic!("expected v2");
+        };
+        assert_eq!(httpdate::fmt_http_date(v2.modified), last_modified);
+        assert_ne!(v2.etag, etag_v1);
+
+        // Date-based If-Range is weak (1s granularity) and must fall back to full 200 (never 206 DDDD).
+        let by_date = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([
+                ("if-range".into(), vec![last_modified]),
+                ("range".into(), vec!["bytes=4-7".into()]),
+            ])),
+        )?;
+        assert_eq!(by_date.response.status, 200);
+        assert_eq!((by_date.start, by_date.length), (0, 8));
+
+        // Stale strong ETag also falls back to full 200.
+        let by_old_etag = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([
+                ("if-range".into(), vec![etag_v1]),
+                ("range".into(), vec!["bytes=4-7".into()]),
+            ])),
+        )?;
+        assert_eq!(by_old_etag.response.status, 200);
+        assert_eq!((by_old_etag.start, by_old_etag.length), (0, 8));
+
+        // Current strong ETag resumes cleanly with 206.
+        let by_new_etag = select(
+            &v2,
+            &crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([
+                ("if-range".into(), vec![v2.etag.clone()]),
+                ("range".into(), vec!["bytes=4-7".into()]),
+            ])),
+        )?;
+        assert_eq!(by_new_etag.response.status, 206);
+        assert_eq!((by_new_etag.start, by_new_etag.length), (4, 4));
         Ok(())
     }
 }

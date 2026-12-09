@@ -462,7 +462,7 @@ fn main() -> Result<()> {
                 rgnix::tls_policy::CryptoCapabilities::detect().verify_require_pqc()?;
             }
             let compiler = Compiler::new()?;
-            let snapshot = config::load(&path, &compiler, 1)?;
+            let snapshot = config::bundle::Bundle::load(&path, &compiler, 1)?;
             let engine = runtime::check(&snapshot, &engine)?;
             println!(
                 "configuration valid: {} listeners, {} virtual hosts, {} backends, engine={}",
@@ -481,20 +481,18 @@ fn main() -> Result<()> {
             diagnostics,
         } => {
             let compiler = Arc::new(Compiler::for_runtime(limits.max_plugin_instances)?);
-            let path = path.canonicalize().or_else(|error| {
-                if diagnostics.history_dir.is_some() {
-                    Ok(std::env::current_dir()?
-                        .join(&path)
-                        .parent()
-                        .unwrap()
-                        .canonicalize()?
-                        .join(path.file_name().unwrap()))
-                } else {
-                    Err(error)
-                }
-            })?;
-            let snapshot =
-                rgnix::history::initial(&path, diagnostics.history_dir.as_deref(), &compiler)?;
+            let path = std::path::absolute(&path)?;
+            let migrate_from = diagnostics
+                .history_migrate_from
+                .as_deref()
+                .map(std::path::absolute)
+                .transpose()?;
+            let snapshot = rgnix::history::initial_with_migration(
+                &path,
+                diagnostics.history_dir.as_deref(),
+                migrate_from.as_deref(),
+                &compiler,
+            )?;
             runtime::serve(
                 snapshot,
                 compiler,

@@ -668,8 +668,9 @@ function on_response() resp.set_header("x-partial", "must-not-escape") while tru
                 check("unsatisfiable range", request(port, "/data.txt", headers={"Range": "bytes=20-"})[0] == 416)
                 etag = request(port, "/data.txt")[1]["etag"]
                 check("conditional GET", request(port, "/data.txt", headers={"If-None-Match": etag})[0] == 304)
+                check("If-Range strong ETag retains partial response", request(port, "/data.txt", headers={"Range": "bytes=2-5", "If-Range": etag})[:3:2] == (206, b"2345"))
                 modified = request(port, "/data.txt")[1]["last-modified"]
-                check("If-Range HTTP date retains partial response", request(port, "/data.txt", headers={"Range": "bytes=2-5", "If-Range": modified})[0] == 206)
+                check("If-Range HTTP date falls back to full representation", request(port, "/data.txt", headers={"Range": "bytes=2-5", "If-Range": modified})[:3:2] == (200, b"0123456789"))
                 check("directory redirect and index", request(port, "/sub")[0] == 301 and request(port, "/sub/")[2] == b"subdirectory\n")
                 check("symlink containment", request(port, "/escape")[0] == 403)
                 check("contained symlink still serves a regular file", request(port, "/data-link")[2] == b"0123456789")

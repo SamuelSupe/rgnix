@@ -3,11 +3,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const HASH_CACHE_CAP: usize = 4096;
+const SWRR_SUBSET_CACHE_CAP: usize = 64;
 
 #[derive(Debug)]
 pub(super) struct Selection {
     endpoints: Vec<(Endpoint, Arc<State>)>,
-    cumulative_weights: Vec<u64>,
     // Bounded exact-assignment cache per Selection generation; cleared automatically
     // whenever `health_revision` or endpoint membership rebuilds `Selection`.
     hash_cache: Mutex<HashMap<String, usize>>,
@@ -17,45 +17,116 @@ pub(super) struct Selection {
 
 impl Selection {
     fn new(backend: &Backend, endpoints: &[(Endpoint, Arc<State>)], revision: u64) -> Self {
-        let mut result = Self {
-            endpoints: Vec::with_capacity(endpoints.len()),
-            cumulative_weights: Vec::with_capacity(endpoints.len()),
-            hash_cache: Mutex::new(HashMap::new()),
-            revision,
-            expires: None,
-        };
-        let mut total = 0;
+        let mut ready = Vec::with_capacity(endpoints.len());
+        let mut expires = None;
         for entry in endpoints {
-            if backend.ready(entry, &mut result.expires) {
-                total += u64::from(entry.0.weight);
-                result.cumulative_weights.push(total);
-                result.endpoints.push(entry.clone());
+            if backend.ready(entry, &mut expires) {
+                ready.push(entry.clone());
             }
         }
-        result
+        Self {
+            endpoints: ready,
+            hash_cache: Mutex::new(HashMap::new()),
+            revision,
+            expires,
+        }
     }
 }
 
+fn swrr_choose_vec<'a>(
+    current: &mut Vec<i128>,
+    eligible: &'a [(Endpoint, Arc<State>)],
+) -> Option<&'a (Endpoint, Arc<State>)> {
+    if eligible.is_empty() {
+        return None;
+    }
+    if current.len() != eligible.len() {
+        current.clear();
+        current.resize(eligible.len(), 0);
+    }
+    let mut total = 0i128;
+    let mut best_idx = 0usize;
+    let mut best_weight = i128::MIN;
+    for (idx, ((endpoint, _), weight_state)) in eligible.iter().zip(current.iter_mut()).enumerate()
+    {
+        let weight = i128::from(endpoint.weight);
+        total += weight;
+        *weight_state += weight;
+        if *weight_state > best_weight {
+            best_weight = *weight_state;
+            best_idx = idx;
+        }
+    }
+    if total <= 0 {
+        return None;
+    }
+    current[best_idx] -= total;
+    Some(&eligible[best_idx])
+}
+
 impl Backend {
+    fn swrr_choose_subset<'a>(
+        &self,
+        pool: &mut Pool,
+        eligible: &'a [(Endpoint, Arc<State>)],
+        revision: u64,
+    ) -> Option<&'a (Endpoint, Arc<State>)> {
+        if eligible.is_empty() {
+            return None;
+        }
+        if pool.swrr_revision != revision {
+            pool.swrr_subsets.clear();
+            pool.swrr_revision = revision;
+        }
+        // Maintain smooth weighted round-robin state per excluded-peer eligible subset so
+        // retries neither reset cumulative progress nor inherit full-pool weight scale skew.
+        if let Some(pos) = pool.swrr_subsets.iter().position(|(keys, _)| {
+            keys.len() == eligible.len()
+                && keys
+                    .iter()
+                    .zip(eligible)
+                    .all(|(&ptr, (_, state))| ptr == Arc::as_ptr(state) as usize)
+        }) {
+            if pos != 0
+                && let Some(entry) = pool.swrr_subsets.remove(pos)
+            {
+                pool.swrr_subsets.push_front(entry);
+            }
+            return swrr_choose_vec(&mut pool.swrr_subsets[0].1, eligible);
+        }
+        if pool.swrr_subsets.len() >= SWRR_SUBSET_CACHE_CAP {
+            pool.swrr_subsets.pop_back();
+        }
+        let keys = eligible
+            .iter()
+            .map(|(_, state)| Arc::as_ptr(state) as usize)
+            .collect();
+        pool.swrr_subsets
+            .push_front((keys, vec![0i128; eligible.len()]));
+        swrr_choose_vec(&mut pool.swrr_subsets[0].1, eligible)
+    }
+
     pub fn replace_lease_excluding(
         self: &Arc<Self>,
         mut current: Lease,
         key: &str,
         excluded: &[SocketAddr],
     ) -> std::result::Result<Lease, Lease> {
-        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let endpoints = pool
             .endpoints
             .iter()
             .filter(|(e, _)| !excluded.contains(&e.address))
             .cloned()
             .collect::<Vec<_>>();
-        let selection = Selection::new(
-            self,
-            &endpoints,
-            self.counters.health_revision.load(Ordering::Acquire),
-        );
-        let Some(chosen) = self.choose(&selection, key) else {
+        let revision = self.counters.health_revision.load(Ordering::Acquire);
+        let selection = Selection::new(self, &endpoints, revision);
+        let chosen = if matches!(self.options.balance, Balance::RoundRobin) {
+            self.swrr_choose_subset(&mut pool, &selection.endpoints, revision)
+        } else {
+            self.choose(&selection, key)
+        };
+        let Some(chosen) = chosen else {
             return Err(current);
         };
         chosen.1.active.shards[current.slot]
@@ -82,19 +153,21 @@ impl Backend {
         if excluded.is_empty() {
             return self.select(key);
         }
-        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let endpoints = pool
             .endpoints
             .iter()
             .filter(|(e, _)| !excluded.contains(&e.address))
             .cloned()
             .collect::<Vec<_>>();
-        let selection = Selection::new(
-            self,
-            &endpoints,
-            self.counters.health_revision.load(Ordering::Acquire),
-        );
-        self.select_from(&selection, key)
+        let revision = self.counters.health_revision.load(Ordering::Acquire);
+        let selection = Selection::new(self, &endpoints, revision);
+        let chosen = if matches!(self.options.balance, Balance::RoundRobin) {
+            self.swrr_choose_subset(&mut pool, &selection.endpoints, revision)?
+        } else {
+            self.choose(&selection, key)?
+        };
+        self.lease(chosen)
     }
     pub fn select(self: &Arc<Self>, key: &str) -> Option<Lease> {
         self.select_slot(key, None)
@@ -164,15 +237,22 @@ impl Backend {
             // Read the revision before scanning. A concurrent health change must
             // invalidate this snapshot, even if the scan has already visited its endpoint.
             pool.selection = Some(Arc::new(Selection::new(self, &pool.endpoints, revision)));
+            pool.swrr_primary.clear();
+            if pool.swrr_revision != revision {
+                pool.swrr_subsets.clear();
+                pool.swrr_revision = revision;
+            }
         }
-        let selection = pool.selection.as_ref().unwrap();
-        if matches!(self.options.balance, Balance::Hash(_) | Balance::Sticky(_)) {
-            let selection = selection.clone();
+        let selection = pool.selection.as_ref().unwrap().clone();
+        if matches!(self.options.balance, Balance::RoundRobin) {
+            let chosen = swrr_choose_vec(&mut pool.swrr_primary, &selection.endpoints)?;
+            self.lease_slot(chosen, worker_slot)
+        } else if matches!(self.options.balance, Balance::Hash(_) | Balance::Sticky(_)) {
             drop(pool);
             self.select_from(&selection, key)
         } else {
             // Least-connections selection and reservation stay under the same lock.
-            self.select_from(selection, key)
+            self.select_from(&selection, key)
         }
     }
 
@@ -181,16 +261,12 @@ impl Backend {
         selection: &'a Selection,
         key: &str,
     ) -> Option<&'a (Endpoint, Arc<State>)> {
-        let total = selection.cumulative_weights.last()?;
         let eligible = &selection.endpoints;
+        if eligible.is_empty() {
+            return None;
+        }
         match &self.options.balance {
-            Balance::RoundRobin => {
-                let n = self.cursor.fetch_add(1, Ordering::Relaxed) % total;
-                let index = selection
-                    .cumulative_weights
-                    .partition_point(|end| *end <= n);
-                Some(&eligible[index])
-            }
+            Balance::RoundRobin => unreachable!("RoundRobin uses pool SWRR state"),
             Balance::LeastConnections => {
                 // Rotate ties to avoid concentrating fresh requests on one endpoint.
                 let offset = self.cursor.fetch_add(1, Ordering::Relaxed) as usize % eligible.len();

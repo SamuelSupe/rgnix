@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{Action, Route},
-    proxy::planning::{Variables, outbound_uri},
+    proxy::planning::{Variables, outbound_uri_with_encoded},
     script::Edits,
 };
 
@@ -43,9 +43,12 @@ impl Preview<'_> {
                 None,
             )
         } else if let Some(policy) = &self.route.settings.gateway {
-            if let Some((status, location)) =
-                policy.location(self.request, &self.route.matcher, self.scheme == "https")
-            {
+            if let Some((status, location)) = policy.location(
+                self.original_uri,
+                self.request,
+                &self.route.matcher,
+                self.scheme == "https",
+            ) {
                 return Ok(json!({"kind":"redirect", "status":status, "location":location}));
             }
             let Some(backend) = self.route.rollout.as_ref().map_or_else(
@@ -77,22 +80,28 @@ impl Preview<'_> {
                 Action::Unavailable => return Ok(json!({"kind":"unavailable","status":503})),
             }
         };
-        let mut edits = self.edits.clone();
-        if edits.path.is_none()
-            && let Some(path) = self
-                .route
+        let gateway_path = if self.edits.path.is_none() {
+            self.route
                 .settings
                 .gateway
                 .as_ref()
                 .and_then(|p| p.rewrite.as_ref())
                 .and_then(|r| r.path.as_ref())
-        {
-            edits.path = Some(path.apply(&self.request.path, &self.route.matcher));
-        }
-        let target = outbound_uri(
+                .map(|path| {
+                    path.apply_encoded_uri(
+                        self.original_uri,
+                        &self.request.path,
+                        &self.route.matcher,
+                    )
+                })
+        } else {
+            None
+        };
+        let target = outbound_uri_with_encoded(
             self.original_uri,
             self.request,
-            &edits,
+            self.edits,
+            gateway_path.as_deref(),
             &self.route.matcher,
             uri,
         );

@@ -165,8 +165,27 @@ fn external_redirect(mut target: String, query: &str, flag: RewriteFlag) -> Resu
 pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<RewriteOutcome> {
     for rule in rules {
         if rule.replacement.starts_with("http://") || rule.replacement.starts_with("https://") {
-            let Some(target) = rule.regex.replace_first(path, &rule.replacement)? else {
-                continue;
+            let target = if let Some((rep_prefix, rep_query)) = rule.replacement.split_once('?') {
+                let drop_original_query = rule.replacement.ends_with('?');
+                let q_tmpl = rep_query.strip_suffix('?').unwrap_or(rep_query);
+                let Some((prefix, q)) = rule.regex.replace_first_split(path, rep_prefix, q_tmpl)?
+                else {
+                    continue;
+                };
+                if drop_original_query {
+                    if q.is_empty() {
+                        format!("{prefix}?")
+                    } else {
+                        format!("{prefix}?{q}?")
+                    }
+                } else {
+                    format!("{prefix}?{q}")
+                }
+            } else {
+                let Some(target) = rule.regex.replace_first(path, &rule.replacement)? else {
+                    continue;
+                };
+                target
             };
             return external_redirect(target, query, rule.flag);
         }

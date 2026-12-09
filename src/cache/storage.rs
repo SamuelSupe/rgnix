@@ -5,7 +5,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
@@ -25,6 +25,10 @@ const SUFFIX: &str = ".rgnix-cache";
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Metadata {
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_resource: Option<String>,
     generation: [u8; 16],
     pub vary: Vec<(String, Vec<Vec<u8>>)>,
     pub status: u16,
@@ -62,6 +66,14 @@ impl Metadata {
     fn replaces(&self, old: &Self) -> bool {
         self.vary == old.vary || !self.same_vary_fields(old)
     }
+    fn resource_ids(&self) -> impl Iterator<Item = &str> {
+        let primary = self.resource.as_deref();
+        let client = self
+            .client_resource
+            .as_deref()
+            .filter(|c| Some(*c) != primary);
+        primary.into_iter().chain(client)
+    }
     fn id(&self) -> String {
         format!(
             "{:x}",
@@ -72,7 +84,9 @@ impl Metadata {
 
 struct Entry {
     seq: u64,
+    fill_order: u64,
     retired: bool,
+    unlinked: bool,
     headers: Arc<HeaderMap>,
     readers: Arc<AtomicUsize>,
     metadata: Arc<Metadata>,
@@ -86,6 +100,7 @@ type LruKey = (bool, u64, u64, String);
 #[derive(Default)]
 struct Index {
     entries: HashMap<String, Vec<Entry>>,
+    by_resource: HashMap<String, HashSet<String>>,
     // Ordered eviction index: retired entries (false < true) first, then oldest accessed, then seq.
     lru: BTreeSet<LruKey>,
     next_seq: u64,
@@ -94,6 +109,10 @@ struct Index {
     index_used: u64,
     ram_used: u64,
     locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+    active_fills: BTreeSet<u64>,
+    invalidated: HashMap<String, u64>,
+    invalidated_resources: HashMap<String, u64>,
+    global_invalidated: u64,
 }
 impl Index {
     fn alloc_seq(&mut self) -> u64 {
@@ -101,15 +120,40 @@ impl Index {
         self.next_seq = self.next_seq.wrapping_add(1);
         seq
     }
+    fn index_resources(&mut self, key: &str, metadata: &Metadata) {
+        for resource in metadata.resource_ids() {
+            self.by_resource
+                .entry(resource.to_owned())
+                .or_default()
+                .insert(key.to_owned());
+        }
+    }
+    fn cleanup_resources(&mut self, key: &str, resources: Vec<String>) {
+        for resource in resources {
+            let still_present = self.entries.get(key).is_some_and(|list| {
+                list.iter()
+                    .any(|e| e.metadata.resource_ids().any(|r| r == resource))
+            });
+            if !still_present && let Some(keys) = self.by_resource.get_mut(&resource) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    self.by_resource.remove(&resource);
+                }
+            }
+        }
+    }
     fn remove_replaced(&mut self, metadata: &Metadata, unlink: &mut Vec<PathBuf>) -> bool {
         let mut removed = false;
+        let mut dropped_resources = Vec::new();
         if let Some(entries) = self.entries.get_mut(&metadata.key) {
             let lru = &mut self.lru;
             let used = &mut self.used;
             let index_used = &mut self.index_used;
             let ram_used = &mut self.ram_used;
             entries.retain(|entry| {
-                if !metadata.replaces(&entry.metadata) {
+                if !metadata.replaces(&entry.metadata)
+                    || (entry.unlinked && entry.readers.load(Ordering::Relaxed) > 0)
+                {
                     return true;
                 }
                 removed = true;
@@ -124,11 +168,71 @@ impl Index {
                 if let Some(b) = &entry.body {
                     *ram_used -= b.len() as u64;
                 }
-                unlink.push(entry.path.clone());
+                if !entry.unlinked {
+                    unlink.push(entry.path.clone());
+                }
+                dropped_resources.extend(entry.metadata.resource_ids().map(str::to_owned));
                 false
             });
         }
+        if !dropped_resources.is_empty() {
+            self.cleanup_resources(&metadata.key, dropped_resources);
+        }
         removed
+    }
+    fn invalidate_key_entries(&mut self, key: &str, unlink: &mut Vec<PathBuf>) -> bool {
+        let mut changed = false;
+        let mut dropped_resources = Vec::new();
+        {
+            let Index {
+                entries,
+                lru,
+                used,
+                index_used,
+                ram_used,
+                ..
+            } = self;
+            if let Some(list) = entries.get_mut(key) {
+                list.retain_mut(|entry| {
+                    if entry.readers.load(Ordering::Relaxed) == 0 {
+                        changed = true;
+                        lru.remove(&(!entry.retired, entry.accessed, entry.seq, key.to_owned()));
+                        *used -= entry.size;
+                        *index_used -= entry.index_size;
+                        if let Some(b) = &entry.body {
+                            *ram_used -= b.len() as u64;
+                        }
+                        if !entry.unlinked {
+                            unlink.push(entry.path.clone());
+                        }
+                        dropped_resources.extend(entry.metadata.resource_ids().map(str::to_owned));
+                        false
+                    } else {
+                        if !entry.retired {
+                            changed = true;
+                            lru.remove(&(true, entry.accessed, entry.seq, key.to_owned()));
+                            entry.retired = true;
+                            lru.insert((false, entry.accessed, entry.seq, key.to_owned()));
+                        }
+                        #[cfg(unix)]
+                        if !entry.unlinked {
+                            // Unlink the directory entry immediately so restart never resurrects
+                            // invalidated data while active readers keep streaming their open fd.
+                            entry.unlinked = true;
+                            unlink.push(entry.path.clone());
+                        }
+                        true
+                    }
+                });
+                if list.is_empty() {
+                    entries.remove(key);
+                }
+            }
+        }
+        if !dropped_resources.is_empty() {
+            self.cleanup_resources(key, dropped_resources);
+        }
+        changed
     }
 }
 fn unlink_paths(paths: Vec<PathBuf>) {
@@ -141,7 +245,32 @@ pub(crate) struct Zone {
     pub config: ZoneConfig,
     index: Mutex<Index>,
     generation: AtomicU64,
+    order: AtomicU64,
     _owner: File,
+}
+
+pub(crate) struct FillToken {
+    zone: Arc<Zone>,
+    order: u64,
+}
+impl Drop for FillToken {
+    fn drop(&mut self) {
+        let mut index = self.zone.index.lock().unwrap_or_else(|e| e.into_inner());
+        index.active_fills.remove(&self.order);
+        if let Some(&min_active) = index.active_fills.first() {
+            index.invalidated.retain(|_, seq| *seq >= min_active);
+            index
+                .invalidated_resources
+                .retain(|_, seq| *seq >= min_active);
+            if index.global_invalidated < min_active {
+                index.global_invalidated = 0;
+            }
+        } else {
+            index.invalidated.clear();
+            index.invalidated_resources.clear();
+            index.global_invalidated = 0;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -151,13 +280,28 @@ pub(crate) struct MemoryHit {
     pub body: Bytes,
 }
 
-#[cfg(unix)]
 impl Drop for Zone {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
+        let mut unlink = Vec::new();
+        {
+            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            for entries in index.entries.values_mut() {
+                for entry in entries {
+                    if entry.retired && !entry.unlinked {
+                        entry.unlinked = true;
+                        unlink.push(entry.path.clone());
+                    }
+                }
+            }
+        }
+        unlink_paths(unlink);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
 
-        // A concurrent fork can retain the descriptor until it execs and closes it.
-        unsafe { libc::flock(self._owner.as_raw_fd(), libc::LOCK_UN) };
+            // A concurrent fork can retain the descriptor until it execs and closes it.
+            unsafe { libc::flock(self._owner.as_raw_fd(), libc::LOCK_UN) };
+        }
     }
 }
 
@@ -168,10 +312,19 @@ pub(crate) struct Hit {
     pub file: tokio::fs::File,
     pub fresh: bool,
 }
-pub(crate) struct ReaderLease(Arc<AtomicUsize>);
+pub(crate) struct ReaderLease {
+    readers: Arc<AtomicUsize>,
+    zone: Weak<Zone>,
+    key: String,
+    seq: u64,
+}
 impl Drop for ReaderLease {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.readers.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(zone) = self.zone.upgrade()
+        {
+            zone.reap_retired(&self.key, self.seq);
+        }
     }
 }
 
@@ -217,6 +370,7 @@ impl Zone {
             config: config.clone(),
             index: Mutex::new(Index::default()),
             generation: AtomicU64::new(1),
+            order: AtomicU64::new(1),
             _owner: owner,
         });
         let mut batch = Vec::new();
@@ -249,11 +403,14 @@ impl Zone {
                             entry.seq,
                             entry.metadata.key.clone(),
                         ));
+                        let meta = entry.metadata.clone();
+                        let entry_key = entry.metadata.key.clone();
                         index
                             .entries
-                            .entry(entry.metadata.key.clone())
+                            .entry(entry_key.clone())
                             .or_default()
                             .push(entry);
+                        index.index_resources(&entry_key, &meta);
                     }
                 }
                 zone.evict(&mut index, 0, 0, &mut unlink);
@@ -311,8 +468,14 @@ impl Zone {
                 let mut bytes = vec![0; length as usize];
                 file.read_exact(&mut bytes)?;
                 let meta: Metadata = serde_json::from_slice(&bytes)?;
+                let valid_digest =
+                    |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
                 ensure!(
-                    meta.length == size - length - 8 && meta.id() == id && meta.key.len() == 64,
+                    meta.length == size - length - 8
+                        && meta.id() == id
+                        && meta.key.len() == 64
+                        && meta.resource.as_deref().is_some_and(valid_digest)
+                        && meta.client_resource.as_deref().is_some_and(valid_digest),
                     "invalid cache metadata"
                 );
                 let headers = Arc::new(meta.headers()?);
@@ -332,7 +495,9 @@ impl Zone {
                 );
                 Ok(Entry {
                     seq: 0,
+                    fill_order: 0,
                     retired: false,
+                    unlinked: false,
                     headers,
                     readers: Arc::new(AtomicUsize::new(0)),
                     metadata: Arc::new(meta),
@@ -370,6 +535,7 @@ impl Zone {
             return true;
         }
         let mut to_remove = Vec::new();
+        let mut dropped_resources = Vec::new();
         for lru_key in &index.lru {
             if index
                 .used
@@ -401,7 +567,12 @@ impl Zone {
             if let Some(b) = &entry.body {
                 index.ram_used -= b.len() as u64;
             }
-            unlink.push(entry.path);
+            if !entry.unlinked {
+                unlink.push(entry.path);
+            }
+            for res in entry.metadata.resource_ids() {
+                dropped_resources.push((key.clone(), res.to_owned()));
+            }
             to_remove.push(lru_key.clone());
         }
         if !to_remove.is_empty() {
@@ -409,6 +580,9 @@ impl Zone {
         }
         for k in to_remove {
             index.lru.remove(&k);
+        }
+        for (key, res) in dropped_resources {
+            index.cleanup_resources(&key, vec![res]);
         }
         index
             .used
@@ -418,7 +592,51 @@ impl Zone {
             && index.index_used.saturating_add(memory) <= self.config.keys_size
     }
 
-    pub async fn lookup(&self, key: &str, headers: &HeaderMap) -> Option<Hit> {
+    fn reap_retired(&self, key: &str, seq: u64) {
+        let mut unlink = Vec::new();
+        {
+            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped_resources = Vec::new();
+            {
+                let Index {
+                    entries,
+                    lru,
+                    used,
+                    index_used,
+                    ram_used,
+                    ..
+                } = &mut *index;
+                if let Some(list) = entries.get_mut(key) {
+                    if let Some(pos) = list.iter().position(|entry| {
+                        entry.seq == seq
+                            && entry.retired
+                            && entry.readers.load(Ordering::Acquire) == 0
+                    }) {
+                        let entry = list.swap_remove(pos);
+                        lru.remove(&(!entry.retired, entry.accessed, entry.seq, key.to_owned()));
+                        *used -= entry.size;
+                        *index_used -= entry.index_size;
+                        if let Some(body) = &entry.body {
+                            *ram_used -= body.len() as u64;
+                        }
+                        if !entry.unlinked {
+                            unlink.push(entry.path);
+                        }
+                        dropped_resources.extend(entry.metadata.resource_ids().map(str::to_owned));
+                    }
+                    if list.is_empty() {
+                        entries.remove(key);
+                    }
+                }
+            }
+            if !dropped_resources.is_empty() {
+                index.cleanup_resources(key, dropped_resources);
+            }
+        }
+        unlink_paths(unlink);
+    }
+
+    pub async fn lookup(self: &Arc<Self>, key: &str, headers: &HeaderMap) -> Option<Hit> {
         let (metadata, cached_headers, path, lease) = {
             let mut index = self.index.lock().unwrap();
             let now_ms = now();
@@ -437,7 +655,7 @@ impl Zone {
                 if update_lru {
                     entry.accessed = now_ms;
                 }
-                entry.readers.fetch_add(1, Ordering::Relaxed);
+                entry.readers.fetch_add(1, Ordering::AcqRel);
                 (
                     update_lru.then(|| (!entry.retired, old_accessed, entry.seq, key.to_owned())),
                     update_lru.then(|| (!entry.retired, now_ms, entry.seq, key.to_owned())),
@@ -445,7 +663,12 @@ impl Zone {
                         entry.metadata.clone(),
                         entry.headers.clone(),
                         entry.path.clone(),
-                        ReaderLease(entry.readers.clone()),
+                        ReaderLease {
+                            readers: entry.readers.clone(),
+                            zone: Arc::downgrade(self),
+                            key: key.to_owned(),
+                            seq: entry.seq,
+                        },
                     ),
                 )
             };
@@ -564,11 +787,87 @@ impl Zone {
         Some(lock)
     }
 
+    fn next_order(&self) -> u64 {
+        self.order.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn begin_fill(self: &Arc<Self>) -> FillToken {
+        let order = self.next_order();
+        self.index.lock().unwrap().active_fills.insert(order);
+        FillToken {
+            zone: self.clone(),
+            order,
+        }
+    }
+
+    pub fn invalidate(&self, key: &str) {
+        let mut unlink = Vec::new();
+        {
+            let mut index = self.index.lock().unwrap();
+            let changed = index.invalidate_key_entries(key, &mut unlink);
+            if !index.active_fills.is_empty() {
+                let seq = self.next_order();
+                let max_inval = ((self.config.keys_size / 256) as usize).max(64);
+                if index.invalidated.len() >= max_inval && !index.invalidated.contains_key(key) {
+                    index.global_invalidated = index.global_invalidated.max(seq);
+                } else {
+                    index.invalidated.insert(key.to_owned(), seq);
+                }
+            }
+            if changed {
+                self.generation.fetch_add(1, Ordering::Release);
+            }
+        }
+        unlink_paths(unlink);
+    }
+
+    pub fn invalidate_resource(&self, resource: &str) {
+        let mut unlink = Vec::new();
+        {
+            let mut index = self.index.lock().unwrap();
+            let keys: Vec<String> = index
+                .by_resource
+                .get(resource)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
+            let mut changed = false;
+            for key in keys {
+                changed |= index.invalidate_key_entries(&key, &mut unlink);
+            }
+            if !index.active_fills.is_empty() {
+                let seq = self.next_order();
+                let max_inval = ((self.config.keys_size / 256) as usize).max(64);
+                if index.invalidated_resources.len() >= max_inval
+                    && !index.invalidated_resources.contains_key(resource)
+                {
+                    index.global_invalidated = index.global_invalidated.max(seq);
+                } else {
+                    index.invalidated_resources.insert(resource.to_owned(), seq);
+                }
+            }
+            if changed {
+                self.generation.fetch_add(1, Ordering::Release);
+            }
+        }
+        unlink_paths(unlink);
+    }
+
+    #[cfg(test)]
     pub async fn writer(
         self: &Arc<Self>,
         metadata: Metadata,
         lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Writer> {
+        self.writer_with_fill(metadata, lock, None).await
+    }
+
+    pub async fn writer_with_fill(
+        self: &Arc<Self>,
+        metadata: Metadata,
+        lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+        fill: Option<FillToken>,
+    ) -> Result<Writer> {
+        let fill = fill.unwrap_or_else(|| self.begin_fill());
         let mut unlink = Vec::new();
         {
             let mut index = self.index.lock().unwrap();
@@ -590,6 +889,7 @@ impl Zone {
             reserved: META_LIMIT + 8,
             headroom: 0,
             lock,
+            fill: Some(fill),
             expected: None,
         };
         let path = self.config.path.clone();
@@ -654,6 +954,7 @@ pub(crate) struct Writer {
     reserved: u64,
     headroom: u64,
     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    fill: Option<FillToken>,
     pub expected: Option<u64>,
 }
 impl Writer {
@@ -720,28 +1021,97 @@ impl Writer {
         let headers = Arc::new(meta.headers()?);
         let temporary = self.temporary.take().unwrap();
         let body = self.body.take();
+        let fill = self.fill.take();
+        let fill_order = fill.as_ref().map_or(0, |f| f.order);
         let reserved = self.reserved;
         self.reserved = 0;
         let index_size = bytes.len() as u64 + 256;
         let size = meta.length + bytes.len() as u64 + 8;
         // The blocking job owns the reservation even if its caller is cancelled during publication.
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _fill = fill;
             let mut unlink = Vec::new();
             let result = (|| -> Result<()> {
                 let mut index = zone.index.lock().unwrap();
                 index.reserved -= reserved;
+                let superseded = index.global_invalidated > fill_order
+                    || index
+                        .invalidated
+                        .get(&meta.key)
+                        .is_some_and(|&inv| inv > fill_order)
+                    || meta.resource_ids().any(|res| {
+                        index
+                            .invalidated_resources
+                            .get(res)
+                            .is_some_and(|&inv| inv > fill_order)
+                    })
+                    || index.entries.get(&meta.key).is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            !entry.retired
+                                && meta.replaces(&entry.metadata)
+                                && (entry.fill_order > fill_order
+                                    || (entry.fill_order == 0
+                                        && entry.metadata.stored > meta.stored))
+                        })
+                    });
+                if superseded {
+                    return Ok(());
+                }
                 let mut retired_updates = Vec::new();
-                if let Some(entries) = index.entries.get_mut(&meta.key) {
-                    for entry in entries {
-                        if !entry.retired && !meta.same_vary_fields(&entry.metadata) {
-                            // An old selector must stop matching immediately, even while its
-                            // open file still counts against the budget and serves active readers.
-                            entry.retired = true;
-                            retired_updates.push((entry.accessed, entry.seq));
+                let mut dropped_resources = Vec::new();
+                let mut removed_idle_vary = false;
+                {
+                    let Index {
+                        entries,
+                        lru,
+                        used,
+                        index_used,
+                        ram_used,
+                        ..
+                    } = &mut *index;
+                    if let Some(list) = entries.get_mut(&meta.key) {
+                        list.retain_mut(|entry| {
+                            if meta.same_vary_fields(&entry.metadata) {
+                                return true;
+                            }
+                            if entry.readers.load(Ordering::Acquire) == 0 {
+                                removed_idle_vary = true;
+                                lru.remove(&(
+                                    !entry.retired,
+                                    entry.accessed,
+                                    entry.seq,
+                                    meta.key.clone(),
+                                ));
+                                *used -= entry.size;
+                                *index_used -= entry.index_size;
+                                if let Some(b) = &entry.body {
+                                    *ram_used -= b.len() as u64;
+                                }
+                                if !entry.unlinked {
+                                    unlink.push(entry.path.clone());
+                                }
+                                dropped_resources
+                                    .extend(entry.metadata.resource_ids().map(str::to_owned));
+                                return false;
+                            }
+                            if !entry.retired {
+                                // An old selector must stop matching immediately, even while its
+                                // open file still counts against the budget and serves active readers;
+                                // ReaderLease::drop (and Zone::drop) unlinks it once readers finish.
+                                entry.retired = true;
+                                retired_updates.push((entry.accessed, entry.seq));
+                            }
+                            true
+                        });
+                        if list.is_empty() {
+                            entries.remove(&meta.key);
                         }
                     }
                 }
-                if !retired_updates.is_empty() {
+                if !dropped_resources.is_empty() {
+                    index.cleanup_resources(&meta.key, dropped_resources);
+                }
+                if !retired_updates.is_empty() || removed_idle_vary {
                     zone.generation.fetch_add(1, Ordering::Release);
                 }
                 for (accessed, seq) in retired_updates {
@@ -749,10 +1119,12 @@ impl Writer {
                     index.lru.insert((false, accessed, seq, meta.key.clone()));
                 }
                 ensure!(
-                    !index.entries.get(&meta.key).is_some_and(|entries| entries
-                        .iter()
-                        .any(|entry| meta.replaces(&entry.metadata)
-                            && entry.readers.load(Ordering::Relaxed) > 0)),
+                    !index
+                        .entries
+                        .get(&meta.key)
+                        .is_some_and(|entries| entries.iter().any(|entry| !entry.unlinked
+                            && meta.replaces(&entry.metadata)
+                            && entry.readers.load(Ordering::Acquire) > 0)),
                     "cache variant is still being read"
                 );
                 std::fs::create_dir_all(&path)?;
@@ -774,23 +1146,27 @@ impl Writer {
                         Bytes::from(buf)
                     })
                 });
-                index.lru.insert((true, accessed, seq, meta.key.clone()));
+                let meta_key = meta.key.clone();
+                index.lru.insert((true, accessed, seq, meta_key.clone()));
                 index
                     .entries
-                    .entry(meta.key.clone())
+                    .entry(meta_key.clone())
                     .or_default()
                     .push(Entry {
                         seq,
+                        fill_order,
                         retired: false,
+                        unlinked: false,
                         headers,
                         readers: Arc::new(AtomicUsize::new(0)),
-                        metadata: meta,
+                        metadata: meta.clone(),
                         body: mem_body,
                         path,
                         size,
                         accessed,
                         index_size,
                     });
+                index.index_resources(&meta_key, &meta);
                 zone.generation.fetch_add(1, Ordering::Release);
                 Ok(())
             })();
@@ -813,6 +1189,24 @@ impl Drop for Writer {
                 .reserved -= self.reserved;
         }
     }
+}
+
+pub(crate) fn initial_age(headers: &HeaderMap, stored_ms: u64) -> u64 {
+    let age_header = headers
+        .get(http::header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let apparent_age = headers
+        .get(http::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| httpdate::parse_http_date(v).ok())
+        .and_then(|date| {
+            let stored_time = UNIX_EPOCH.checked_add(Duration::from_millis(stored_ms))?;
+            stored_time.duration_since(date).ok()
+        })
+        .map_or(0, |d| d.as_secs());
+    age_header.max(apparent_age)
 }
 
 pub(crate) fn metadata(
@@ -885,15 +1279,24 @@ pub(crate) fn metadata(
         }
     }
     if let Some(seconds) = shared_age.or(max_age) {
-        let age = headers
-            .get(http::header::AGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+        let age = initial_age(headers, stored);
         ttl = Some(Duration::from_secs(seconds.saturating_sub(age)));
     } else if let Some(expires) = headers.get(http::header::EXPIRES) {
-        let date = httpdate::parse_http_date(expires.to_str().ok()?).ok()?;
-        ttl = Some(date.duration_since(SystemTime::now()).unwrap_or_default());
+        let expires_time = httpdate::parse_http_date(expires.to_str().ok()?).ok()?;
+        let stored_time = UNIX_EPOCH
+            .checked_add(Duration::from_millis(stored))
+            .unwrap_or_else(SystemTime::now);
+        let remaining = if let Some(origin_date) = headers
+            .get(http::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| httpdate::parse_http_date(v).ok())
+        {
+            let lifetime = expires_time.duration_since(origin_date).unwrap_or_default();
+            lifetime.saturating_sub(Duration::from_secs(initial_age(headers, stored)))
+        } else {
+            expires_time.duration_since(stored_time).unwrap_or_default()
+        };
+        ttl = Some(remaining);
     }
     if let Some(expires) = headers.get("x-accel-expires") {
         let expires = expires.to_str().ok()?;
@@ -918,6 +1321,8 @@ pub(crate) fn metadata(
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
         .collect();
     let meta = Metadata {
+        resource: Some(key.clone()),
+        client_resource: Some(key.clone()),
         key,
         // Immutable generations keep a concurrent lookup's headers paired with
         // its own body even if a new fill replaces that Vary representation.
@@ -1214,5 +1619,261 @@ mod tests {
         );
         let meta = metadata(&policy(), digest("key"), &HeaderMap::new(), 200, &headers).unwrap();
         assert_eq!(meta.expires - meta.stored, 5000);
+    }
+
+    #[tokio::test]
+    async fn slow_older_fill_cannot_overwrite_newer_completed_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let zone = Zone::open(&config(directory.path())).unwrap();
+        let key = digest("/item");
+        let req = HeaderMap::new();
+        let resp = HeaderMap::new();
+
+        // Older request begins first, pauses before finishing.
+        let token1 = zone.begin_fill();
+        let meta1 = metadata(&policy(), key.clone(), &req, 200, &resp).unwrap();
+        let mut w1 = zone
+            .writer_with_fill(meta1, None, Some(token1))
+            .await
+            .unwrap();
+        w1.write(b"version1").await.unwrap();
+
+        // Newer request begins second and finishes first.
+        let token2 = zone.begin_fill();
+        let meta2 = metadata(&policy(), key.clone(), &req, 200, &resp).unwrap();
+        let mut w2 = zone
+            .writer_with_fill(meta2, None, Some(token2))
+            .await
+            .unwrap();
+        w2.write(b"version2").await.unwrap();
+        w2.finish().await.unwrap();
+
+        let hit = zone.lookup_in_memory(&key, &req).unwrap().1;
+        assert_eq!(hit.body.as_ref(), b"version2");
+
+        // Older request finishes afterwards and must not regress the cached entry.
+        w1.finish().await.unwrap();
+        let hit_after = zone.lookup_in_memory(&key, &req).unwrap().1;
+        assert_eq!(hit_after.body.as_ref(), b"version2");
+    }
+
+    #[tokio::test]
+    async fn invalidate_removes_cached_entry_and_blocks_inflight_older_fill() {
+        let directory = tempfile::tempdir().unwrap();
+        let zone = Zone::open(&config(directory.path())).unwrap();
+        let key = digest("/doc");
+        let req = HeaderMap::new();
+        let resp = HeaderMap::new();
+
+        let meta = metadata(&policy(), key.clone(), &req, 200, &resp).unwrap();
+        let mut w = zone.writer(meta, None).await.unwrap();
+        w.write(b"version1").await.unwrap();
+        w.finish().await.unwrap();
+        let gen_before = zone.generation();
+        assert!(zone.lookup_in_memory(&key, &req).is_some());
+
+        // Start a slow fill before PUT invalidates.
+        let slow_token = zone.begin_fill();
+        let slow_meta = metadata(&policy(), key.clone(), &req, 200, &resp).unwrap();
+        let mut slow_w = zone
+            .writer_with_fill(slow_meta, None, Some(slow_token))
+            .await
+            .unwrap();
+        slow_w.write(b"stale-fill").await.unwrap();
+
+        zone.invalidate(&key);
+        assert!(zone.generation() > gen_before);
+        assert!(zone.lookup_in_memory(&key, &req).is_none());
+        assert!(zone.lookup(&key, &req).await.is_none());
+
+        // Pre-PUT slow fill finishes later and must not repopulate stale content.
+        slow_w.finish().await.unwrap();
+        assert!(zone.lookup_in_memory(&key, &req).is_none());
+        assert!(zone.lookup(&key, &req).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn invalidate_with_active_reader_unlinks_disk_entry_so_restart_never_resurrects_old_value()
+     {
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(directory.path());
+        let zone = Zone::open(&cfg).unwrap();
+        let key = digest("/large");
+        let req = HeaderMap::new();
+        let resp = HeaderMap::new();
+
+        let payload = vec![b'1'; 96 * 1024];
+        let meta = metadata(&policy(), key.clone(), &req, 200, &resp).unwrap();
+        let mut w = zone.writer(meta, None).await.unwrap();
+        w.write(&payload).await.unwrap();
+        w.finish().await.unwrap();
+
+        // Pin an active reader streaming v1 while PUT invalidates the key.
+        let mut active_hit = zone.lookup(&key, &req).await.unwrap();
+        zone.invalidate(&key);
+
+        // New lookups immediately miss, while the active reader finishes reading v1 cleanly.
+        assert!(zone.lookup(&key, &req).await.is_none());
+        let mut got = vec![0u8; payload.len()];
+        active_hit.file.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        drop(active_hit);
+
+        // Restarting (reopening the zone from disk) must NOT resurrect invalidated v1.
+        drop(zone);
+        let restarted = Zone::open(&cfg).unwrap();
+        assert!(
+            restarted.lookup(&key, &req).await.is_none(),
+            "invalidated entry with active reader resurrected after restart"
+        );
+    }
+
+    #[test]
+    fn apparent_age_from_date_expires_stale_origin_response_and_reduces_remaining_ttl() {
+        let past_150s = SystemTime::now() - Duration::from_secs(150);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::DATE,
+            HeaderValue::from_str(&httpdate::fmt_http_date(past_150s)).unwrap(),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=60"),
+        );
+        // Already expired by 90s even without an Age header; must not be cached.
+        assert!(
+            metadata(
+                &policy(),
+                digest("expired"),
+                &HeaderMap::new(),
+                200,
+                &headers
+            )
+            .is_none()
+        );
+
+        // Date 20s in the past with max-age=60 leaves ~40s TTL and reports initial age ~20s.
+        let past_20s = SystemTime::now() - Duration::from_secs(20);
+        headers.insert(
+            header::DATE,
+            HeaderValue::from_str(&httpdate::fmt_http_date(past_20s)).unwrap(),
+        );
+        let meta = metadata(
+            &policy(),
+            digest("partial"),
+            &HeaderMap::new(),
+            200,
+            &headers,
+        )
+        .unwrap();
+        let ttl_secs = (meta.expires - meta.stored) / 1000;
+        assert!(
+            (38..=41).contains(&ttl_secs),
+            "expected ~40s remaining TTL, got {ttl_secs}s"
+        );
+        let age = initial_age(&headers, meta.stored);
+        assert!(
+            (19..=22).contains(&age),
+            "expected ~20s initial age, got {age}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_open_discards_legacy_disk_entries_missing_resource_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(directory.path());
+        let zone = Zone::open(&cfg).unwrap();
+        let req = HeaderMap::new();
+        let resp = HeaderMap::new();
+
+        // Write a legacy entry with `resource: None` (simulating an older binary on disk).
+        let legacy_key = digest("http://svc:80/catalog|en");
+        let mut legacy_meta = metadata(&policy(), legacy_key.clone(), &req, 200, &resp).unwrap();
+        legacy_meta.resource = None;
+        let mut w_legacy = zone.writer(legacy_meta, None).await.unwrap();
+        w_legacy.write(b"legacy-en-v1").await.unwrap();
+        w_legacy.finish().await.unwrap();
+
+        // Write two modern custom-key entries sharing a canonical resource digest.
+        let shared_resource = digest("http\0example.test\0svc:80\0/catalog");
+        let modern_en = digest("http://svc:80/catalog|modern-en");
+        let modern_fr = digest("http://svc:80/catalog|modern-fr");
+        for (key, body) in [(modern_en.clone(), b"en-v1"), (modern_fr.clone(), b"fr-v1")] {
+            let mut meta = metadata(&policy(), key, &req, 200, &resp).unwrap();
+            meta.resource = Some(shared_resource.clone());
+            let mut w = zone.writer(meta, None).await.unwrap();
+            w.write(body).await.unwrap();
+            w.finish().await.unwrap();
+        }
+        drop(zone);
+
+        // Reopen (simulating binary upgrade): legacy entry without `resource` must be discarded.
+        let upgraded = Zone::open(&cfg).unwrap();
+        assert!(
+            upgraded.lookup(&legacy_key, &req).await.is_none(),
+            "legacy cache entry lacking resource index must be invalidated on upgrade"
+        );
+        // Modern entries with `resource` survive restart AND invalidate together by resource.
+        assert!(upgraded.lookup(&modern_en, &req).await.is_some());
+        assert!(upgraded.lookup(&modern_fr, &req).await.is_some());
+        upgraded.invalidate_resource(&shared_resource);
+        assert!(upgraded.lookup(&modern_en, &req).await.is_none());
+        assert!(upgraded.lookup(&modern_fr, &req).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn vary_change_while_reader_active_never_resurrects_retired_entry_after_restart() {
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(directory.path());
+        let zone = Zone::open(&cfg).unwrap();
+        let key = digest("/catalog-vary-restart");
+
+        let mut req_de = HeaderMap::new();
+        req_de.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("de"));
+        let resp_old = HeaderMap::new();
+        let mut w_old = zone
+            .writer(
+                metadata(&policy(), key.clone(), &req_de, 200, &resp_old).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        w_old.write(b"OLD-CATALOG").await.unwrap();
+        w_old.finish().await.unwrap();
+
+        // Slow reader pins the old entry while origin introduces Vary: Accept-Language.
+        let mut slow_reader = zone.lookup(&key, &req_de).await.unwrap();
+        let mut resp_new = HeaderMap::new();
+        resp_new.insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+        let mut w_new = zone
+            .writer(
+                metadata(&policy(), key.clone(), &req_de, 200, &resp_new).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        w_new.write(b"NEW-DE").await.unwrap();
+        assert!(w_new.finish().await.is_err());
+
+        // In-memory lookups immediately miss while slow reader finishes streaming OLD-CATALOG.
+        assert!(zone.lookup(&key, &req_de).await.is_none());
+        let mut got = vec![0u8; 11];
+        slow_reader.file.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"OLD-CATALOG");
+
+        // Close the slow reader, then restart cleanly WITHOUT any intervening fill.
+        drop(slow_reader);
+        assert_eq!(zone.test_budget().0, 0);
+        drop(zone);
+
+        let restarted = Zone::open(&cfg).unwrap();
+        assert!(
+            restarted.lookup(&key, &req_de).await.is_none(),
+            "retired pre-Vary entry must never be resurrected after restart"
+        );
     }
 }

@@ -10,8 +10,21 @@ pub(crate) fn outbound_uri(
     matcher: &PathMatch,
     proxy_uri: Option<&str>,
 ) -> String {
+    outbound_uri_with_encoded(original, request, edits, None, matcher, proxy_uri)
+}
+
+pub(crate) fn outbound_uri_with_encoded(
+    original: &str,
+    request: &RequestData,
+    edits: &Edits,
+    encoded_path: Option<&str>,
+    matcher: &PathMatch,
+    proxy_uri: Option<&str>,
+) -> String {
     let path = if let Some(path) = &edits.path {
         super::encode_path(path)
+    } else if let Some(encoded) = encoded_path {
+        encoded.to_owned()
     } else if let Some(uri) = proxy_uri {
         let suffix = request
             .path
@@ -26,7 +39,11 @@ pub(crate) fn outbound_uri(
     } else {
         original.to_owned()
     };
-    if edits.path.is_some() || edits.query.is_some() || proxy_uri.is_some() {
+    if edits.path.is_some()
+        || encoded_path.is_some()
+        || edits.query.is_some()
+        || proxy_uri.is_some()
+    {
         let query = edits.query.as_deref().unwrap_or(&request.query);
         if !query.is_empty() && !path.contains('?') {
             return format!("{path}?{query}");

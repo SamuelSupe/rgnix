@@ -384,4 +384,59 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn rewrite_percent_encodes_path_captures_inserted_into_query_params() {
+        use crate::model::{RewriteFlag, RewriteOutcome, RewriteRule, apply_rewrites};
+        let rules = vec![RewriteRule {
+            regex: crate::regex_util::BoundedRegex::compile(r"^/items/([^/]+)$", false).unwrap(),
+            replacement: "/lookup?name=$1".into(),
+            flag: RewriteFlag::Break,
+        }];
+        assert_eq!(
+            apply_rewrites(&rules, "/items/North Lake", "").unwrap(),
+            RewriteOutcome::Continue {
+                path: "/lookup".into(),
+                query: Some("name=North%20Lake".into()),
+                last: false,
+            }
+        );
+        assert_eq!(
+            apply_rewrites(&rules, "/items/R&D", "src=web").unwrap(),
+            RewriteOutcome::Continue {
+                path: "/lookup".into(),
+                query: Some("name=R%26D&src=web".into()),
+                last: false,
+            }
+        );
+        assert_eq!(
+            apply_rewrites(&rules, "/items/A+B", "").unwrap(),
+            RewriteOutcome::Continue {
+                path: "/lookup".into(),
+                query: Some("name=A%2BB".into()),
+                last: false,
+            }
+        );
+        assert_eq!(
+            apply_rewrites(&rules, "/items/plain-1_2.3~a", "").unwrap(),
+            RewriteOutcome::Continue {
+                path: "/lookup".into(),
+                query: Some("name=plain-1_2.3~a".into()),
+                last: false,
+            }
+        );
+
+        let ext_rules = vec![RewriteRule {
+            regex: crate::regex_util::BoundedRegex::compile(r"^/go/([^/]+)$", false).unwrap(),
+            replacement: "https://example.com/lookup?name=$1".into(),
+            flag: RewriteFlag::Redirect,
+        }];
+        assert_eq!(
+            apply_rewrites(&ext_rules, "/go/North Lake", "src=web").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 302,
+                location: "https://example.com/lookup?name=North%20Lake&src=web".into(),
+            }
+        );
+    }
 }

@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v1.0.0.md"><img src="https://img.shields.io/badge/version-v1.0.0-0f766e" alt="v1.0.0"></a>
+  <a href="docs/releases/v1.0.1.md"><img src="https://img.shields.io/badge/version-v1.0.1-0f766e" alt="v1.0.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -38,7 +38,7 @@
 
 ## 3 分钟快速上手
 
-在 [v1.0.0 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.0)下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.0.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.0.0`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.0.0.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
+在 [v1.0.1 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.1)下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.0.1`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.0.1`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.0.1.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
 
 ### 方式一：Kubernetes Gateway API（推荐主场景）
 
@@ -48,7 +48,7 @@
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.0 -n edge --create-namespace \
+  --version 1.0.1 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -94,7 +94,7 @@ spec:
 ### 方式二：独立 NGINX 风格代理（含正则与 Rewrite）
 
 ```sh
-# 在 Linux 构建（发行构建使用 Rust 1.98、cmake、pkg-config、libssl-dev）
+# 在 Linux 构建（发行构建使用 Rust 1.100.1、cmake、pkg-config、libssl-dev）
 cargo build --release --locked --features http3,jemalloc
 
 # 校验并运行示例（含正则 location、rewrite 与 RGL 插件）
@@ -216,7 +216,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](docs/route-policy.md#wasm-plugin-delivery) |
-| **性能、发布与归档** | [v1.0.0 发布说明](docs/releases/v1.0.0.md) · [v1.0.0 与 NGINX 对比报告（中文）](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [(English)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
+| **性能、发布与归档** | [v1.0.1 发布说明](docs/releases/v1.0.1.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.md) · [v1.0.0 与 NGINX 对比报告（中文）](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [(English)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

@@ -120,6 +120,8 @@ struct StaticEntry {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
     len: u64,
     modified: SystemTime,
     status: http::StatusCode,
@@ -454,8 +456,11 @@ fn try_cache_hit(
     let (mem_gen, mem_hit) = zone.lookup_in_memory(&digest, request.headers())?;
     let status = http::StatusCode::from_u16(mem_hit.metadata.status).ok()?;
     let mut clean_headers = (*mem_hit.headers).clone();
-    let initial_age =
-        super::cache::sanitize_cached_headers_base(&mut clean_headers, mem_hit.metadata.length);
+    let initial_age = super::cache::sanitize_cached_headers_base(
+        &mut clean_headers,
+        mem_hit.metadata.length,
+        mem_hit.metadata.stored,
+    );
     let hot = HotCacheHit {
         generation: mem_gen,
         headers: clean_headers.clone(),
@@ -563,6 +568,17 @@ pub(super) fn select(
     if snapshot.gateway.is_some() || !prepared.has_plain {
         return None;
     }
+    if !prepared.all_zones.is_empty()
+        && !matches!(
+            request.method(),
+            &http::Method::GET
+                | &http::Method::HEAD
+                | &http::Method::OPTIONS
+                | &http::Method::TRACE
+        )
+    {
+        return None;
+    }
     #[cfg(feature = "http3")]
     if tls && prepared.quic.contains_key(&listener.address) {
         return None;
@@ -587,6 +603,8 @@ pub(super) fn select(
             if !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
                 || [
                     header::RANGE,
+                    header::IF_MATCH,
+                    header::IF_UNMODIFIED_SINCE,
                     header::IF_NONE_MATCH,
                     header::IF_MODIFIED_SINCE,
                     header::IF_RANGE,
@@ -970,9 +988,47 @@ fn upstream_failure(guard: &Guard, failure: super::inline::Failure) -> Box<crate
     )
 }
 
+enum PlainScriptHeaderOps {
+    None,
+    Fast(Vec<crate::script::fast::FastHeaderOp>),
+    Wasm(Vec<crate::script::HeaderOp>),
+}
+
+impl PlainScriptHeaderOps {
+    #[inline]
+    fn apply(&self, headers: &mut http::HeaderMap) {
+        match self {
+            Self::None => {}
+            Self::Fast(ops) => {
+                for op in ops {
+                    match op {
+                        crate::script::fast::FastHeaderOp::Set(name, value) => {
+                            headers.insert(name.clone(), value.clone());
+                        }
+                        crate::script::fast::FastHeaderOp::Remove(name) => {
+                            headers.remove(name);
+                        }
+                    }
+                }
+            }
+            Self::Wasm(ops) => {
+                if !ops.is_empty() {
+                    crate::script::apply_header_ops(headers, ops);
+                }
+            }
+        }
+    }
+}
+
 enum PlainScriptOutcome<'a> {
-    Pass,
-    ProxyTargetKey(std::borrow::Cow<'a, str>),
+    Pass {
+        rewritten_path: Option<String>,
+        header_ops: PlainScriptHeaderOps,
+    },
+    ProxyTargetKey {
+        key: std::borrow::Cow<'a, str>,
+        header_ops: PlainScriptHeaderOps,
+    },
     Reply(Response<Payload>),
 }
 
@@ -992,21 +1048,30 @@ fn eval_plain_script<'a>(
             .telemetry
             .plugin_calls
             .inc_at(listener.worker);
-        let decision = fast.eval_request(request).map_err(|e| {
+        let result = fast.eval_request_detailed(request).map_err(|e| {
             listener.shared.telemetry.plugin_errors.inc();
             log::error!("plugin {}: {e}", route.id);
             error(500, "plugin execution failed")
         })?;
-        return match decision {
-            crate::script::fast::FastDecisionRef::Pass => Ok(PlainScriptOutcome::Pass),
+        let header_ops = if result.header_ops.is_empty() {
+            PlainScriptHeaderOps::None
+        } else {
+            PlainScriptHeaderOps::Fast(result.header_ops)
+        };
+        return match result.decision {
+            crate::script::fast::FastDecisionRef::Pass => Ok(PlainScriptOutcome::Pass {
+                rewritten_path: result.rewritten_path,
+                header_ops,
+            }),
             crate::script::fast::FastDecisionRef::Proxy(name) => {
                 let Some(key) = route.allowed_backends.get(name) else {
                     listener.shared.telemetry.plugin_errors.inc();
                     return Err(error(500, "plugin selected an undeclared backend"));
                 };
-                Ok(PlainScriptOutcome::ProxyTargetKey(
-                    std::borrow::Cow::Borrowed(key.as_str()),
-                ))
+                Ok(PlainScriptOutcome::ProxyTargetKey {
+                    key: std::borrow::Cow::Borrowed(key.as_str()),
+                    header_ops,
+                })
             }
             crate::script::fast::FastDecisionRef::Reply { status, body } => {
                 Ok(PlainScriptOutcome::Reply(
@@ -1092,13 +1157,15 @@ fn eval_plain_script<'a>(
                 .inc_by(*delta);
         }
     }
-    crate::script::apply_header_ops(request.headers_mut(), &outcome.edits.headers);
+    let mut rewritten_path = None;
     if outcome.edits.path.is_some() || outcome.edits.query.is_some() {
         let encoded = match outcome.edits.path.as_deref() {
             Some(raw) => {
                 let norm = crate::proxy::normalized_decoded_path(raw)
                     .map_err(|e| error(400, e.to_string()))?;
-                std::borrow::Cow::Owned(crate::proxy::encode_path(&norm))
+                let enc = crate::proxy::encode_path(&norm);
+                rewritten_path = Some(norm);
+                std::borrow::Cow::Owned(enc)
             }
             // Untouched request URI path is already percent-encoded; avoid double-encoding.
             None => std::borrow::Cow::Borrowed(request.uri().path()),
@@ -1116,16 +1183,25 @@ fn eval_plain_script<'a>(
             *request.uri_mut() = parsed;
         }
     }
+    let header_ops = if outcome.edits.headers.is_empty() {
+        PlainScriptHeaderOps::None
+    } else {
+        PlainScriptHeaderOps::Wasm(outcome.edits.headers)
+    };
     match outcome.decision {
-        crate::script::Decision::Pass => Ok(PlainScriptOutcome::Pass),
+        crate::script::Decision::Pass => Ok(PlainScriptOutcome::Pass {
+            rewritten_path,
+            header_ops,
+        }),
         crate::script::Decision::Proxy(name) => {
             let Some(key) = route.allowed_backends.get(&name) else {
                 listener.shared.telemetry.plugin_errors.inc();
                 return Err(error(500, "plugin selected an undeclared backend"));
             };
-            Ok(PlainScriptOutcome::ProxyTargetKey(
-                std::borrow::Cow::Borrowed(key.as_str()),
-            ))
+            Ok(PlainScriptOutcome::ProxyTargetKey {
+                key: std::borrow::Cow::Borrowed(key.as_str()),
+                header_ops,
+            })
         }
         crate::script::Decision::Reply {
             status,
@@ -1221,9 +1297,9 @@ pub(super) fn serve_h1(
     if !small_req_headers && let Err(failure) = check_max_body(&request, max_body) {
         return fail_ready(guard, connection, failure, head);
     }
-    let (lease, inline_client, backend_host, selected_override) = {
+    let (lease, inline_client, backend_host, selected_override, script_header_ops) = {
         let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
-        let override_target_key = if prepared.route.script.is_some() {
+        let (override_target_key, script_header_ops) = if prepared.route.script.is_some() {
             let fast_plan = (!prepared.fast_scripts.is_empty()).then(|| {
                 prepared.fast_scripts[listener.worker % prepared.fast_scripts.len()].as_ref()
             });
@@ -1235,16 +1311,27 @@ pub(super) fn serve_h1(
                 &prepared.route,
                 fast_plan,
             ) {
-                Ok(PlainScriptOutcome::Pass) => {
-                    if !static_path.is_empty() && static_path != request.uri().path() {
-                        let rewritten = request.uri().path().to_owned();
+                Ok(PlainScriptOutcome::Pass {
+                    rewritten_path,
+                    header_ops,
+                }) => {
+                    if !static_path.is_empty()
+                        && let Some(rewritten) = rewritten_path
+                    {
+                        if small_req_headers
+                            && let Err(failure) = check_max_body(&request, max_body)
+                        {
+                            return fail_ready(guard, connection, failure, head);
+                        }
                         return serve_h1_rewritten_static(
                             listener, request, connection, guard, head, rewritten,
                         );
                     }
-                    None
+                    (None, header_ops)
                 }
-                Ok(PlainScriptOutcome::ProxyTargetKey(key)) => Some(key),
+                Ok(PlainScriptOutcome::ProxyTargetKey { key, header_ops }) => {
+                    (Some(key), header_ops)
+                }
                 Ok(PlainScriptOutcome::Reply(resp)) => {
                     return PlainFuture {
                         state: PlainFutureState::Ready(Some(finish_response(
@@ -1259,7 +1346,7 @@ pub(super) fn serve_h1(
                 Err(failure) => return fail_ready(guard, connection, failure, head),
             }
         } else {
-            None
+            (None, PlainScriptHeaderOps::None)
         };
         let selected_override: Option<Box<str>> =
             override_target_key.as_deref().map(Box::<str>::from);
@@ -1374,6 +1461,7 @@ pub(super) fn serve_h1(
             target.inline(listener.worker).clone(),
             backend_host,
             selected_override,
+            script_header_ops,
         )
     };
     guard.backend_attempted = true;
@@ -1467,6 +1555,7 @@ pub(super) fn serve_h1(
     if !touched_host && let Some(backend_host) = backend_host.as_ref() {
         set_header_if_changed(request.headers_mut(), &header::HOST, backend_host);
     }
+    script_header_ops.apply(request.headers_mut());
     if te {
         request
             .headers_mut()
@@ -1582,6 +1671,8 @@ fn static_entry_valid_in_dir(entry: &StaticEntry) -> bool {
             || st.st_size as u64 != entry.len
             || st.st_dev as u64 != entry.dev
             || st.st_ino as u64 != entry.ino
+            || st.st_ctime as i64 != entry.ctime.0
+            || st.st_ctime_nsec as i64 != entry.ctime.1
         {
             return false;
         }
@@ -1618,7 +1709,11 @@ fn static_entry_valid_in_dir(entry: &StaticEntry) -> bool {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;
-        if meta.dev() != entry.dev || meta.ino() != entry.ino {
+        if meta.dev() != entry.dev
+            || meta.ino() != entry.ino
+            || meta.ctime() != entry.ctime.0
+            || meta.ctime_nsec() != entry.ctime.1
+        {
             return false;
         }
     }
@@ -1769,9 +1864,11 @@ fn serve_static_plain<'a>(
                                     (d.dir.symlink_metadata(rel), file.file.metadata())
                                     && m.dev() == file_meta.dev()
                                     && m.ino() == file_meta.ino()
+                                    && m.ctime() == file_meta.ctime()
+                                    && m.ctime_nsec() == file_meta.ctime_nsec()
                                 {
                                     no_sym = true;
-                                    dev_ino = Some((m.dev(), m.ino()));
+                                    dev_ino = Some((m.dev(), m.ino(), (m.ctime(), m.ctime_nsec())));
                                     dir_out = Some(d.clone());
                                 }
                             }
@@ -1833,7 +1930,7 @@ fn serve_static_plain<'a>(
         let status = selected.response.status;
 
         if no_symlink
-            && let (Some(bytes), Some(dir), Some((dev, ino))) =
+            && let (Some(bytes), Some(dir), Some((dev, ino, ctime))) =
                 (initial.clone(), opened_dir, dev_ino)
         {
             let mut cache = prepared
@@ -1867,6 +1964,8 @@ fn serve_static_plain<'a>(
                     dev,
                     #[cfg(unix)]
                     ino,
+                    #[cfg(unix)]
+                    ctime,
                     len: file.length,
                     modified: file.modified,
                     status,

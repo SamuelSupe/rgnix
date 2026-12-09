@@ -27,7 +27,7 @@ impl Proxy {
         }
         if let Some(policy) = &route.settings.gateway {
             if let Some((status, location)) =
-                policy.location(&ctx.request, &route.matcher, self.tls)
+                policy.location(&ctx.original_uri, &ctx.request, &route.matcher, self.tls)
             {
                 return Ok(Dispatch::Reply(status, String::new(), Some(location)));
             }
@@ -402,8 +402,12 @@ impl Proxy {
                     &outcome.metrics,
                 );
                 ctx.phase_ctx = outcome.phase_ctx;
-                ctx.edits.path = outcome.edits.path;
-                ctx.edits.query = outcome.edits.query;
+                if let Some(path) = outcome.edits.path {
+                    ctx.edits.path = Some(path);
+                }
+                if let Some(query) = outcome.edits.query {
+                    ctx.edits.query = Some(query);
+                }
                 ctx.edits.headers.extend(outcome.edits.headers);
                 match outcome.decision {
                     script::Decision::Pass => {}
@@ -516,27 +520,31 @@ impl Proxy {
         let snapshot = ctx.snapshot.as_ref().unwrap();
         let backend = &snapshot.backends[ctx.backend.as_ref().unwrap()];
         let route = ctx.route.as_ref().unwrap();
-        let mut edits = ctx.edits.clone();
-        if edits.path.is_none()
-            && let Some(rewrite) = route
+        let gateway_path = if ctx.edits.path.is_none() {
+            route
                 .settings
                 .gateway
                 .as_ref()
                 .and_then(|p| p.rewrite.as_ref())
-            && let Some(path) = &rewrite.path
-        {
-            edits.path = Some(path.apply(&ctx.request.path, &route.matcher));
-        }
-        if edits.path.is_some()
-            || edits.query.is_some()
+                .and_then(|r| r.path.as_ref())
+                .map(|path| {
+                    path.apply_encoded_uri(&ctx.original_uri, &ctx.request.path, &route.matcher)
+                })
+        } else {
+            None
+        };
+        if ctx.edits.path.is_some()
+            || gateway_path.is_some()
+            || ctx.edits.query.is_some()
             || ctx.uri.is_some()
             || request.uri.scheme().is_some()
             || request.uri.authority().is_some()
         {
-            let target = planning::outbound_uri(
+            let target = planning::outbound_uri_with_encoded(
                 &ctx.original_uri,
                 &ctx.request,
-                &edits,
+                &ctx.edits,
+                gateway_path.as_deref(),
                 &route.matcher,
                 ctx.uri.as_deref(),
             );
@@ -557,6 +565,8 @@ impl Proxy {
                 request.insert_header("Host", host)?;
             } else if let Some(host) = ctx.request.headers.get("host") {
                 request.insert_header("Host", host)?;
+            } else if !ctx.request_authority.is_empty() {
+                request.insert_header("Host", ctx.request_authority.as_str())?;
             } else {
                 request.insert_header("Host", ctx.request.host.as_str())?;
             }

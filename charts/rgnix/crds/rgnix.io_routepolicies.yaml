@@ -85,6 +85,9 @@ spec:
                           weight: { type: integer, minimum: 0 }
                     cohort:
                       type: string
+                    cohortHash:
+                      type: string
+                      enum: [mod10000, full64]
                     mirror:
                       type: object
                       required: [service, percent]
@@ -358,6 +361,9 @@ spec:
                           weight: { type: integer, minimum: 0 }
                     cohort:
                       type: string
+                    cohortHash:
+                      type: string
+                      enum: [mod10000, full64]
                     mirror:
                       type: object
                       required: [service, percent]

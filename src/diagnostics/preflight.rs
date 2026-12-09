@@ -3,12 +3,60 @@ use sha2::{Digest, Sha256};
 
 pub fn diff(before: &RuntimeSnapshot, after: &RuntimeSnapshot) -> Value {
     fn entries(snapshot: &RuntimeSnapshot) -> BTreeMap<String, (String, Value)> {
-        snapshot.hosts.iter().flat_map(|host|host.routes.iter().map(move |route| {
-            let key=format!("{}|{}|{}",host.listener,host.names.join(","),route.id);
-            let value=json!({"settings":route.settings,"action":route.action,"script":route.script.as_ref().map(|s|&s.digest),"backends":route.allowed_backends,"rollout":route.rollout.as_ref().map(|r|&r.policy)});
-            let hash=format!("{:x}",Sha256::digest(serde_json::to_vec(&value).unwrap()));
-            (key,(hash,super::route(route)))
-        })).collect()
+        let mut gateway_matches: BTreeMap<(SocketAddr, String, String), Vec<Value>> =
+            BTreeMap::new();
+        if let Some(gateway) = &snapshot.gateway {
+            for listener in &gateway.listeners {
+                for entry in &listener.entries {
+                    gateway_matches
+                        .entry((
+                            listener.address,
+                            entry.hostname.clone(),
+                            entry.route_id.clone(),
+                        ))
+                        .or_default()
+                        .push(json!({
+                            "matcher": entry.matcher,
+                            "grpc": entry.grpc,
+                            "order": entry.order,
+                        }));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for host in &snapshot.hosts {
+            let host_names = host.names.join(",");
+            if !host.rewrites.is_empty() {
+                let key = format!("{}|{}|#rewrites", host.listener, host_names);
+                let value = json!({"rewrites": host.rewrites});
+                let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()));
+                out.insert(key, (hash, value));
+            }
+            for route in &host.routes {
+                let key = format!("{}|{}|{}", host.listener, host_names, route.id);
+                let gateway_match =
+                    gateway_matches.get(&(host.listener, host_names.clone(), route.id.clone()));
+                let value = json!({
+                    "match": route.matcher,
+                    "gateway_match": gateway_match,
+                    "settings": route.settings,
+                    "action": route.action,
+                    "script": route.script.as_ref().map(|s| &s.digest),
+                    "plugin_config": route.plugin_config.as_ref().map(|c| &c.digest),
+                    "backends": route.allowed_backends,
+                    "rollout": route.rollout.as_ref().map(|r| &r.policy),
+                    "tenant": route.tenant.as_ref().map(|t| t.quota.load_full()),
+                    "default_host": host.default,
+                });
+                let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()));
+                let mut diag = super::route(route);
+                if let Some(gateway_match) = gateway_match {
+                    diag["gateway_match"] = json!(gateway_match);
+                }
+                out.insert(key, (hash, diag));
+            }
+        }
+        out
     }
     let previous = entries(before);
     let next = entries(after);
@@ -153,11 +201,143 @@ impl Admin {
         }
         let compiler = self.shared.compiler.clone();
         let base_version = current.version;
-        match tokio::task::spawn_blocking(move||crate::config::load(&request.config_path,&compiler,current.version).map(|next|json!({"valid":true,"base_version":current.version,"diff":diff(&current,&next)}))).await {
+        match tokio::task::spawn_blocking(move||crate::config::bundle::Bundle::load(&request.config_path,&compiler,current.version).map(|next|json!({"valid":true,"base_version":current.version,"diff":diff(&current,&next)}))).await {
             Ok(Ok(_)) if self.shared.snapshot.load().version != base_version => (409, json!({"error":"configuration changed during preflight; retry"})),
             Ok(Ok(value))=>(200,value),
             Ok(Err(e))=>(400,json!({"valid":false,"error":e.to_string()})),
             Err(_)=>(500,json!({"error":"preflight task failed"})),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Route, VirtualHost};
+
+    #[test]
+    fn diff_detects_server_rewrite_and_gateway_header_matcher_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let before_path = dir.path().join("before.conf");
+        let after_path = dir.path().join("after.conf");
+        let render = |target: &str| {
+            format!(
+                r#"
+events {{}}
+http {{
+    server {{
+        listen 127.0.0.1:18082;
+        rewrite ^/legacy$ {target} last;
+        location /blue {{ return 200 blue; }}
+        location /green {{ return 200 green; }}
+    }}
+}}
+"#
+            )
+        };
+        std::fs::write(&before_path, render("/blue"))?;
+        std::fs::write(&after_path, render("/green"))?;
+        let compiler = crate::script::Compiler::new()?;
+        let before = crate::config::load(&before_path, &compiler, 1)?;
+        let after = crate::config::load(&after_path, &compiler, 2)?;
+        let d = diff(&before, &after);
+        let changed = d["changed"].as_array().unwrap();
+        assert!(
+            !changed.is_empty(),
+            "expected server rewrite change in diff: {d}"
+        );
+        assert!(
+            changed.iter().any(|entry| entry["id"]
+                .as_str()
+                .is_some_and(|id| id.ends_with("#rewrites"))),
+            "expected #rewrites diff entry: {d}"
+        );
+
+        // Gateway HTTPRoute header match value swap must also appear in changed.
+        let addr: SocketAddr = "127.0.0.1:18083".parse()?;
+        let build_gw_snap = |hdr_a: &str, hdr_b: &str| {
+            let mut snap = RuntimeSnapshot::empty(vec![]);
+            let route_a = Arc::new(Route {
+                metrics: Default::default(),
+                id: "default/demo:gateway:HTTPRoute:0:0:0".into(),
+                tenant: None,
+                rollout: None,
+                matcher: crate::model::PathMatch::IngressPrefix("/".into()),
+                action: crate::model::Action::Unavailable,
+                settings: crate::model::Settings::default(),
+                script: None,
+                plugin_config: None,
+                allowed_backends: BTreeMap::new(),
+            });
+            let route_b = Arc::new(Route {
+                metrics: Default::default(),
+                id: "default/demo:gateway:HTTPRoute:0:1:0".into(),
+                tenant: None,
+                rollout: None,
+                matcher: crate::model::PathMatch::IngressPrefix("/".into()),
+                action: crate::model::Action::Unavailable,
+                settings: crate::model::Settings::default(),
+                script: None,
+                plugin_config: None,
+                allowed_backends: BTreeMap::new(),
+            });
+            let entry = |hdr: &str, idx: usize, route: Arc<Route>| crate::gateway::routes::Entry {
+                hostname: "demo.test".into(),
+                matcher: crate::gateway::spec::Match {
+                    headers: vec![crate::gateway::spec::NamedMatch {
+                        type_: "Exact".into(),
+                        name: "X-Tier".into(),
+                        value: hdr.into(),
+                    }],
+                    ..Default::default()
+                },
+                grpc: false,
+                order: (
+                    "2026-01-01T00:00:00Z".into(),
+                    "default".into(),
+                    "demo".into(),
+                    idx,
+                    0,
+                ),
+                route_id: route.id.clone(),
+                route,
+            };
+            let mut routing = crate::gateway::routes::Routing::default();
+            routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
+                address: addr,
+                hostname: "demo.test".into(),
+                entries: vec![
+                    entry(hdr_a, 0, route_a.clone()),
+                    entry(hdr_b, 1, route_b.clone()),
+                ],
+            }];
+            snap.gateway = Some(routing);
+            snap.hosts.push(VirtualHost {
+                listener: addr,
+                names: vec!["demo.test".into()],
+                default: false,
+                ingress: false,
+                routes: vec![route_a],
+                rewrites: vec![],
+            });
+            snap.hosts.push(VirtualHost {
+                listener: addr,
+                names: vec!["demo.test".into()],
+                default: false,
+                ingress: false,
+                routes: vec![route_b],
+                rewrites: vec![],
+            });
+            snap
+        };
+        let gw_before = build_gw_snap("alpha", "beta");
+        let gw_after = build_gw_snap("beta", "alpha");
+        let gw_diff = diff(&gw_before, &gw_after);
+        assert_eq!(
+            gw_diff["changed"].as_array().unwrap().len(),
+            2,
+            "expected both gateway routes in changed diff: {gw_diff}"
+        );
+        Ok(())
     }
 }

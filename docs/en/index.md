@@ -2,7 +2,7 @@
 
 rgnix is a Rust HTTP server, reverse proxy, and Kubernetes Ingress and Gateway API controller. It supports a documented NGINX configuration subset and compiles RGL routing scripts when configuration loads.
 
-**Version 1.0.0 GA** delivers `RoutePolicy` `rgnix.io/v1beta1`, native Admin API TLS, multi-SNI TLS 1.2/1.3 session isolation, Envoy RLS over TLS with multi-endpoint balancing, stable HTTP/3 hybrid post-quantum TLS, and supply-chain security gates. [Release notes](../releases/v1.0.0.md) · [Upgrade to 1.0](../upgrade-1.0.md) · [简体中文](../index.md)
+**Version 1.0.1 GA** builds on v1.0.0 (`RoutePolicy` `rgnix.io/v1beta1`, native Admin API TLS, multi-SNI TLS 1.2/1.3 session isolation, Envoy RLS over TLS, stable HTTP/3 hybrid post-quantum TLS) with 60 reproduced P1 stability and correctness fixes and a Rust 1.100.1 toolchain baseline. [v1.0.1 release notes](../releases/v1.0.1.md) · [Upgrade to 1.0](../upgrade-1.0.md) · [简体中文](../index.md)
 
 ## Get started
 

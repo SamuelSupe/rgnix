@@ -1,8 +1,8 @@
 [package]
 name = "rgnix"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.100.1"
 description = "Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy"
 license = "Apache-2.0"
 repository = "https://github.com/SamuelSupe/rgnix"

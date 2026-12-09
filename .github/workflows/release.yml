@@ -35,7 +35,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: rust:1.100-trixie
+    container: rust:1.100.1-trixie
     timeout-minutes: 90
     env:
       RGNIX_CARGO_FEATURES: http3,jemalloc
@@ -143,10 +143,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl clang
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.90
+          key: msrv-1.100.1
       - run: cargo check --locked --features http3,jemalloc -j 2
 
   conformance-inventory:

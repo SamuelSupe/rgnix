@@ -4,7 +4,7 @@ Bug reports and focused pull requests are welcome. Issues may be written in Engl
 
 ## Development checks
 
-Build and test on Linux. The project is validated with OrbStack Ubuntu arm64; the Docker build uses Rust 1.98.0. Install the native dependencies listed in [README](README.md#quick-start), then run:
+Build and test on Linux. The project is validated with OrbStack Ubuntu arm64; the Docker build uses Rust 1.100.1. Install the native dependencies listed in [README](README.md#quick-start), then run:
 
 ```sh
 bash scripts/check.sh

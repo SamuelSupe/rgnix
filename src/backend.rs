@@ -2,7 +2,7 @@ use crate::{model::Endpoint, traffic::Key};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, Mutex, OnceLock,
@@ -142,7 +142,7 @@ pub struct Backend {
     pub profile: crate::upstream::Transport,
     cursor: AtomicU64,
     counters: Arc<BackendCounters>,
-    inflight_gate: Mutex<()>,
+    inflight_gate: Arc<Mutex<()>>,
     endpoint_count: AtomicUsize,
     pool: Mutex<Pool>,
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
@@ -152,6 +152,10 @@ pub struct Backend {
 struct Pool {
     endpoints: Arc<[(Endpoint, Arc<State>)]>,
     selection: Option<Arc<Selection>>,
+    swrr_primary: Vec<i128>,
+    swrr_subsets: VecDeque<(Vec<usize>, Vec<i128>)>,
+    swrr_revision: u64,
+    dns_origins: BTreeMap<usize, (Vec<SocketAddr>, Instant)>,
     next_dns: Instant,
     dns_success: Instant,
     next_health: Instant,
@@ -282,6 +286,10 @@ impl Backend {
                 })
                 .collect(),
             selection: None,
+            swrr_primary: Vec::new(),
+            swrr_subsets: VecDeque::new(),
+            swrr_revision: 0,
+            dns_origins: BTreeMap::new(),
             next_dns: now,
             dns_success: now,
             next_health: now,
@@ -297,7 +305,7 @@ impl Backend {
             profile: Default::default(),
             cursor: AtomicU64::new(0),
             counters: Arc::new(BackendCounters::default()),
-            inflight_gate: Mutex::new(()),
+            inflight_gate: Arc::new(Mutex::new(())),
             endpoint_count: AtomicUsize::new(pool.endpoints.len()),
             pool: Mutex::new(pool),
             fixed_endpoint: OnceLock::new(),
@@ -310,6 +318,17 @@ impl Backend {
         result.origins = self.origins.clone();
         result.ca_pem = self.ca_pem.clone();
         result.profile = self.profile.clone();
+        result
+    }
+    pub(crate) fn transport_shared_limits(
+        &self,
+        tls: bool,
+        hostname: String,
+        host_header: String,
+    ) -> Self {
+        let mut result = self.transport(tls, hostname, host_header);
+        result.counters = self.counters.clone();
+        result.inflight_gate = self.inflight_gate.clone();
         result
     }
     pub fn same_config(&self, previous: &Self) -> bool {
@@ -372,100 +391,225 @@ impl Backend {
         }
         result
     }
-    pub async fn maintain(&self, resolver: Option<&hickory_resolver::TokioResolver>) {
+    pub(crate) fn needs_dns(&self, has_resolver: bool) -> bool {
+        if !has_resolver
+            || !self
+                .origins
+                .iter()
+                .any(|origin| origin.host.parse::<std::net::IpAddr>().is_err())
+        {
+            return false;
+        }
         let now = Instant::now();
-        let (dns, health) = {
+        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        now >= pool.next_dns
+    }
+    pub(crate) fn needs_health(&self) -> bool {
+        if self.options.health.is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        now >= pool.next_health
+    }
+    pub async fn maintain(&self, resolver: Option<&hickory_resolver::TokioResolver>) {
+        if let Some(resolver) = resolver {
+            self.maintain_dns(resolver, None, 16).await;
+        }
+        self.maintain_health(None, 8).await;
+    }
+    pub(crate) async fn maintain_dns(
+        &self,
+        resolver: &hickory_resolver::TokioResolver,
+        budget: Option<Arc<tokio::sync::Semaphore>>,
+        max_concurrency: usize,
+    ) {
+        let now = Instant::now();
+        let dns = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             let dns = self
                 .origins
                 .iter()
                 .any(|origin| origin.host.parse::<std::net::IpAddr>().is_err())
                 && now >= pool.next_dns;
-            let health = self
+            if dns {
+                pool.next_dns = now + Duration::from_secs(5);
+            }
+            dns
+        };
+        if !dns {
+            return;
+        }
+        use futures::{StreamExt, stream};
+        let origins: Vec<(usize, Origin)> = self.origins.iter().cloned().enumerate().collect();
+        let mut lookups = stream::iter(origins.into_iter().map(|(idx, origin)| {
+            let budget = budget.clone();
+            async move {
+                if let Ok(ip) = origin.host.parse() {
+                    return (
+                        idx,
+                        origin.weight,
+                        Some(vec![SocketAddr::new(ip, origin.port)]),
+                        false,
+                        None,
+                    );
+                }
+                let _permit = match &budget {
+                    Some(sem) => match sem.acquire().await {
+                        Ok(permit) => Some(permit),
+                        Err(_) => return (idx, origin.weight, None, true, None),
+                    },
+                    None => None,
+                };
+                let outcome =
+                    tokio::time::timeout(Duration::from_secs(2), resolver.lookup_ip(&origin.host))
+                        .await;
+                drop(_permit);
+                match outcome {
+                    Ok(Ok(lookup)) => {
+                        let valid_until = lookup.valid_until();
+                        let addrs: Vec<_> = lookup
+                            .iter()
+                            .map(|ip| SocketAddr::new(ip, origin.port))
+                            .collect();
+                        if addrs.is_empty() {
+                            (idx, origin.weight, None, true, None)
+                        } else {
+                            (idx, origin.weight, Some(addrs), true, Some(valid_until))
+                        }
+                    }
+                    _ => (idx, origin.weight, None, true, None),
+                }
+            }
+        }))
+        .buffer_unordered(max_concurrency.max(1));
+        let mut results = Vec::with_capacity(self.origins.len());
+        let mut until = now + Duration::from_secs(3600);
+        let mut any_failed = false;
+        while let Some((idx, weight, resolved, is_dns, valid_until)) = lookups.next().await {
+            if let Some(valid_until) = valid_until {
+                until = until.min(valid_until);
+            }
+            if resolved.is_none() {
+                any_failed = true;
+            }
+            results.push((idx, weight, resolved, is_dns));
+        }
+        let finished = Instant::now();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut endpoints = BTreeMap::new();
+        let mut preserve_untracked_initial = false;
+        for (idx, weight, resolved, is_dns) in results {
+            match resolved {
+                Some(addrs) => {
+                    if is_dns {
+                        pool.dns_origins.insert(idx, (addrs.clone(), finished));
+                    }
+                    for addr in addrs {
+                        endpoints.insert(addr, weight);
+                    }
+                }
+                None => {
+                    if let Some((prev_addrs, prev_success)) = pool.dns_origins.get(&idx) {
+                        if finished.duration_since(*prev_success) <= Duration::from_secs(60) {
+                            for &addr in prev_addrs {
+                                endpoints.insert(addr, weight);
+                            }
+                        } else {
+                            pool.dns_origins.remove(&idx);
+                        }
+                    } else if finished.duration_since(pool.dns_success) <= Duration::from_secs(60) {
+                        preserve_untracked_initial = true;
+                    }
+                }
+            }
+        }
+        if preserve_untracked_initial {
+            // Startup-resolved DNS endpoints have not been observed per-origin yet; keep
+            // them alive during the initial 60s stale-while-error grace window.
+            for (endpoint, _) in pool.endpoints.iter() {
+                endpoints.entry(endpoint.address).or_insert(endpoint.weight);
+            }
+        }
+        let previous: BTreeMap<_, _> = pool
+            .endpoints
+            .iter()
+            .map(|(e, s)| (e.address, s.clone()))
+            .collect();
+        let unchanged = pool.endpoints.len() == endpoints.len()
+            && pool
+                .endpoints
+                .iter()
+                .all(|(e, _)| endpoints.get(&e.address) == Some(&e.weight));
+        if !unchanged {
+            pool.endpoints = endpoints
+                .into_iter()
+                .map(|(address, weight)| {
+                    (
+                        Endpoint { address, weight },
+                        previous
+                            .get(&address)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(State::new(address))),
+                    )
+                })
+                .collect();
+            self.endpoint_count
+                .store(pool.endpoints.len(), Ordering::Relaxed);
+            pool.selection = None;
+            pool.swrr_primary.clear();
+            pool.swrr_subsets.clear();
+        }
+        if !any_failed {
+            pool.next_dns = until.max(finished + Duration::from_secs(1));
+            pool.dns_success = finished;
+        } else {
+            pool.next_dns = (finished + Duration::from_secs(5))
+                .min(until.max(finished + Duration::from_secs(1)));
+        }
+    }
+    pub(crate) async fn maintain_health(
+        &self,
+        budget: Option<Arc<tokio::sync::Semaphore>>,
+        max_concurrency: usize,
+    ) {
+        let now = Instant::now();
+        let (check, endpoints) = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(check) = self
                 .options
                 .health
                 .as_ref()
                 .filter(|_| now >= pool.next_health)
-                .cloned();
-            if dns {
-                pool.next_dns = now + Duration::from_secs(5);
-            }
-            if let Some(h) = &health {
-                pool.next_health = now + h.interval;
-            }
-            (dns, health)
+                .cloned()
+            else {
+                return;
+            };
+            pool.next_health = now + check.interval;
+            (check, pool.endpoints.to_vec())
         };
-        if dns && let Some(resolver) = resolver {
-            let mut endpoints = BTreeMap::new();
-            let mut until = now + Duration::from_secs(3600);
-            let mut failed = false;
-            for origin in &self.origins {
-                if let Ok(ip) = origin.host.parse() {
-                    endpoints.insert(SocketAddr::new(ip, origin.port), origin.weight);
-                    continue;
-                }
-                match tokio::time::timeout(Duration::from_secs(2), resolver.lookup_ip(&origin.host))
-                    .await
-                {
-                    Ok(Ok(lookup)) => {
-                        until = until.min(lookup.valid_until());
-                        for ip in lookup.iter() {
-                            endpoints.insert(SocketAddr::new(ip, origin.port), origin.weight);
-                        }
-                    }
-                    _ => {
-                        failed = true;
-                        break;
-                    }
-                }
+        use futures::{StreamExt, stream};
+        let mut checks = stream::iter(endpoints.into_iter().map(|(endpoint, state)| {
+            let check = &check;
+            let budget = budget.clone();
+            async move {
+                let _permit = match &budget {
+                    Some(sem) => match sem.acquire().await {
+                        Ok(permit) => Some(permit),
+                        Err(_) => return,
+                    },
+                    None => None,
+                };
+                let ok = self.probe(endpoint.address, check).await;
+                drop(_permit);
+                state.set_active_health(ok, &self.counters.health_revision);
             }
+        }))
+        .buffer_unordered(max_concurrency.max(1));
+        while checks.next().await.is_some() {}
+        if now.elapsed() >= check.interval {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            if !failed {
-                let previous: BTreeMap<_, _> = pool
-                    .endpoints
-                    .iter()
-                    .map(|(e, s)| (e.address, s.clone()))
-                    .collect();
-                pool.endpoints = endpoints
-                    .into_iter()
-                    .map(|(address, weight)| {
-                        (
-                            Endpoint { address, weight },
-                            previous
-                                .get(&address)
-                                .cloned()
-                                .unwrap_or_else(|| Arc::new(State::new(address))),
-                        )
-                    })
-                    .collect();
-                self.endpoint_count
-                    .store(pool.endpoints.len(), Ordering::Relaxed);
-                pool.selection = None;
-                pool.next_dns = until.max(now + Duration::from_secs(1));
-                pool.dns_success = now;
-            } else if now.duration_since(pool.dns_success) > Duration::from_secs(60) {
-                pool.endpoints = Arc::from([]);
-                self.endpoint_count.store(0, Ordering::Relaxed);
-                pool.selection = None;
-            }
-        }
-        if let Some(check) = health {
-            let endpoints = self
-                .pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .endpoints
-                .to_vec();
-            use futures::{StreamExt, stream};
-            let mut checks = stream::iter(endpoints.into_iter().map(|(endpoint, state)| {
-                let check = &check;
-                async move {
-                    let ok = self.probe(endpoint.address, check).await;
-                    state.set_active_health(ok, &self.counters.health_revision);
-                }
-            }))
-            .buffer_unordered(8);
-            while checks.next().await.is_some() {}
+            pool.next_health = pool.next_health.max(Instant::now() + check.interval);
         }
     }
     async fn probe(&self, address: SocketAddr, check: &HealthCheck) -> bool {

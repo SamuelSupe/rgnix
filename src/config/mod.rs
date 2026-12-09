@@ -365,6 +365,23 @@ pub(crate) fn load_nodes(
         .map(|(k, b)| (k.clone(), b.clone()))
         .collect();
     if !health_backends.is_empty() {
+        let mut canonical_keys: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
+        for (k, b) in &result.backends {
+            if b.options.health.is_none() {
+                continue;
+            }
+            let ptr = Arc::as_ptr(b) as usize;
+            match canonical_keys.get(&ptr) {
+                None => {
+                    canonical_keys.insert(ptr, k.clone());
+                }
+                Some(existing) if !existing.contains("://") && k.contains("://") => {
+                    canonical_keys.insert(ptr, k.clone());
+                }
+                Some(_) => {}
+            }
+        }
         for host in &mut result.hosts {
             for route in &mut host.routes {
                 let needs_action = matches!(&route.action, Action::Proxy { backend, .. } if health_backends.contains_key(backend));
@@ -380,12 +397,16 @@ pub(crate) fn load_nodes(
                 let pool_key = profile.pool_key();
                 let mut ensure_configured = |key: &str| -> Option<String> {
                     let backend = health_backends.get(key)?;
-                    let configured_key = format!("{key}#tls-{pool_key:016x}");
+                    let canonical = canonical_keys
+                        .get(&(Arc::as_ptr(backend) as usize))
+                        .map(String::as_str)
+                        .unwrap_or(key);
+                    let configured_key = format!("{canonical}#tls-{pool_key:016x}");
                     result
                         .backends
                         .entry(configured_key.clone())
                         .or_insert_with(|| {
-                            let mut configured = backend.transport(
+                            let mut configured = backend.transport_shared_limits(
                                 backend.tls,
                                 backend.hostname.clone(),
                                 backend.host_header.clone(),
@@ -460,7 +481,11 @@ fn build_route(
                 "named upstream cannot have an explicit port"
             );
             snapshot.backends.entry(key.clone()).or_insert_with(|| {
-                Arc::new(group.transport(parsed.scheme() == "https", host.clone(), host.clone()))
+                Arc::new(group.transport_shared_limits(
+                    parsed.scheme() == "https",
+                    host.clone(),
+                    host.clone(),
+                ))
             });
         } else if !snapshot.backends.contains_key(&key) {
             let port = parsed
