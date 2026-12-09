@@ -54,6 +54,8 @@ struct Report {
     controls_sha256: String,
     version: u64,
     ready: bool,
+    #[serde(default)]
+    publication_failed: bool,
     rejected: i64,
     published_at: i64,
 }
@@ -114,15 +116,24 @@ impl State {
         for peer in peers {
             let heartbeat_age = peer["heartbeat_age_seconds"].as_i64()? + age;
             let report = &peer["report"];
+            let publication_failed = match report.get("publication_failed").and_then(Value::as_bool)
+            {
+                Some(failed) => failed,
+                None => report["rejection"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("publication failed")),
+            };
+            let desired = report["desired_sha256"].as_str().unwrap_or_default();
+            let observed = report["observed_sha256"].as_str().unwrap_or_default();
             if !(0..=freshness).contains(&heartbeat_age)
                 || report["ready"] != true
-                || peer["state"].as_str() != Some("converged")
+                || publication_failed
+                || !matches!(peer["state"].as_str(), Some("converged" | "rejected"))
                 || report["active_sha256"].as_str() != Some(expected_active)
                 || report["controls_sha256"].as_str() != Some(expected_controls)
-                || expected_desired.is_some_and(|desired| {
-                    report["desired_sha256"].as_str() != Some(desired)
-                        || report["observed_sha256"].as_str() != Some(desired)
-                })
+                || (!desired.is_empty() && desired != observed)
+                || expected_desired
+                    .is_some_and(|expected| desired != expected || observed != expected)
             {
                 return None;
             }
@@ -239,6 +250,7 @@ impl State {
             controls_sha256: shared.controls.active.load().digest.clone(),
             version: snapshot.version,
             ready: snapshot.ready && shared.telemetry.is_ready() && !shared.publication_failed(),
+            publication_failed: shared.publication_failed(),
             rejected: shared.telemetry.config_degraded.get(),
             published_at: shared.telemetry.config_updated.get() as i64,
         }
@@ -1005,6 +1017,7 @@ mod tests {
             controls_sha256: "b".repeat(64),
             version: 1,
             ready: true,
+            publication_failed: false,
             rejected: 0,
             published_at: now,
         };
@@ -1317,6 +1330,174 @@ mod tests {
                 .next_progress(progress, 101, true, Some(combined))
                 .expect("converged matching replicas should promote")
                 .promoted
+        );
+    }
+
+    #[test]
+    fn unrelated_degraded_route_does_not_block_healthy_staged_rollout_while_publication_failure_still_blocks()
+     {
+        let mut snap = RuntimeSnapshot::empty(vec![]);
+        snap.ready = true;
+        snap.content_hash = "a".repeat(64);
+        let leader = crate::runtime::Shared::for_test(snap.clone());
+        leader.finish_publication(true);
+        let follower = crate::runtime::Shared::for_test(snap);
+        follower.finish_publication(true);
+
+        // Simulate an unrelated degraded route (e.g. deleted JWT Secret on another HTTPRoute):
+        // config_degraded > 0 causes fleet::observe to classify replicas as "rejected", yet
+        // publication succeeded and both replicas serve identical ready snapshots.
+        leader.telemetry.config_degraded.set(1);
+        follower.telemetry.config_degraded.set(1);
+        leader.fleet.begin("d".repeat(64));
+        leader
+            .fleet
+            .complete(Some("HTTPRoute qa/jwt generation 1: InvalidSecret".into()));
+        follower.fleet.begin("d".repeat(64));
+        follower
+            .fleet
+            .complete(Some("HTTPRoute qa/jwt generation 1: InvalidSecret".into()));
+
+        let policy = staged_policy("rev-multi-tenant", 4);
+        let leader_rollout = leader.rollouts.get_for(
+            "HTTPRoute",
+            "qa/release",
+            "uid-rel",
+            policy.clone(),
+            backend_map(),
+        );
+        let follower_rollout =
+            follower
+                .rollouts
+                .get_for("HTTPRoute", "qa/release", "uid-rel", policy, backend_map());
+        let progress = Progress {
+            revision: "rev-multi-tenant".into(),
+            policy_hash: leader_rollout.policy_hash(),
+            stage: 0,
+            started_at: 100,
+            ..Default::default()
+        };
+        let progress_json = serde_json::to_string(&progress).unwrap();
+        leader_rollout.sync_progress(Some(&progress_json)).unwrap();
+        follower_rollout
+            .sync_progress(Some(&progress_json))
+            .unwrap();
+        for _ in 0..4 {
+            assert!(!follower_rollout.completed("svc-canary", false, Duration::from_millis(5), 0));
+        }
+
+        let mut leader_report = leader.fleet.report(&leader, "pod-leader".into());
+        leader_report.active_sha256 = "a".repeat(64);
+        leader_report.controls_sha256 = "c".repeat(64);
+        leader_report.local.desired_sha256 = "d".repeat(64);
+        leader_report.local.observed_sha256 = "d".repeat(64);
+        leader_report.local.rejection = Some("HTTPRoute qa/jwt generation 1: InvalidSecret".into());
+        let mut follower_report = follower.fleet.report(&follower, "pod-follower".into());
+        follower_report.active_sha256 = "a".repeat(64);
+        follower_report.controls_sha256 = "c".repeat(64);
+        follower_report.local.desired_sha256 = "d".repeat(64);
+        follower_report.local.observed_sha256 = "d".repeat(64);
+        follower_report.local.rejection =
+            Some("HTTPRoute qa/jwt generation 1: InvalidSecret".into());
+        assert!(leader_report.ready && !leader_report.publication_failed);
+        assert!(follower_report.ready && !follower_report.publication_failed);
+
+        let now = Utc::now().timestamp();
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": false,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-follower",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": follower_report
+                }
+            ]
+        });
+        let combined = leader
+            .fleet
+            .rollout_samples_for(&leader_rollout, &progress, &"a".repeat(64), &"c".repeat(64))
+            .expect("unrelated degraded route must not starve healthy rollout");
+        assert_eq!(combined.count, 4);
+        assert!(
+            leader_rollout
+                .next_progress(progress.clone(), 101, true, Some(combined))
+                .expect("healthy rollout should promote")
+                .promoted
+        );
+
+        // Even in "rejected" state, a drifted active_sha256 on the follower must still block.
+        let mut drifted_follower = follower_report.clone();
+        drifted_follower.active_sha256 = "b".repeat(64);
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": false,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-follower",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": drifted_follower
+                }
+            ]
+        });
+        assert!(
+            leader
+                .fleet
+                .rollout_samples_for(&leader_rollout, &progress, &"a".repeat(64), &"c".repeat(64),)
+                .is_none(),
+            "drifted replica in rejected state must still block promotion"
+        );
+
+        // And an actual controller publication failure on a peer must still block.
+        let mut pub_failed_follower = follower_report;
+        pub_failed_follower.publication_failed = true;
+        *leader.fleet.view.lock().unwrap() = json!({
+            "enabled": true,
+            "observed_at": now,
+            "target": leader_report,
+            "converged": false,
+            "error": null,
+            "replicas": [
+                {
+                    "pod": "pod-leader",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": leader_report
+                },
+                {
+                    "pod": "pod-follower",
+                    "state": "rejected",
+                    "heartbeat_age_seconds": 0,
+                    "report": pub_failed_follower
+                }
+            ]
+        });
+        assert!(
+            leader
+                .fleet
+                .rollout_samples_for(&leader_rollout, &progress, &"a".repeat(64), &"c".repeat(64),)
+                .is_none(),
+            "publication-failed replica must still block promotion"
         );
     }
 }
