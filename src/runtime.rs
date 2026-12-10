@@ -160,7 +160,8 @@ impl Shared {
     pub(crate) fn worker_snapshot(&self) -> Arc<WorkerSnapshot> {
         let shared_id = self.shared_id;
         let seq = self.snapshot_seq.load(Ordering::Acquire);
-        WORKER_SNAPSHOT_CACHE.with(|cell| {
+        let mut evicted: Option<Arc<WorkerSnapshot>> = None;
+        let result = WORKER_SNAPSHOT_CACHE.try_with(|cell| {
             let mut slot = cell.borrow_mut();
             if let Some(entry) = slot.as_mut()
                 && entry.shared_id == shared_id
@@ -169,45 +170,62 @@ impl Shared {
                     return entry.snap.clone();
                 }
                 entry.seq = seq;
-                entry.snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
-                return entry.snap.clone();
+                let fresh = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
+                evicted = Some(std::mem::replace(&mut entry.snap, fresh.clone()));
+                return fresh;
             }
             let snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
-            *slot = Some(WorkerSnapshotCache {
+            if let Some(prev) = slot.replace(WorkerSnapshotCache {
                 shared_id,
                 seq,
                 snap: snap.clone(),
-            });
+            }) {
+                evicted = Some(prev.snap);
+            }
             snap
-        })
+        });
+        drop(evicted);
+        result.unwrap_or_else(|_| Arc::new(WorkerSnapshot(self.snapshot.load_full())))
     }
 
     #[inline]
     pub(crate) fn evict_stale_worker_snapshot(&self) {
         let shared_id = self.shared_id;
         let seq = self.snapshot_seq.load(Ordering::Acquire);
-        WORKER_SNAPSHOT_CACHE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot
-                .as_ref()
-                .is_some_and(|entry| entry.shared_id == shared_id && entry.seq != seq)
-            {
-                *slot = None;
-            }
-        });
+        let evicted = WORKER_SNAPSHOT_CACHE
+            .try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|entry| entry.shared_id == shared_id && entry.seq != seq)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        drop(evicted);
     }
 
     pub(crate) fn clear_worker_snapshot(&self) {
         let shared_id = self.shared_id;
-        WORKER_SNAPSHOT_CACHE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot
-                .as_ref()
-                .is_some_and(|entry| entry.shared_id == shared_id)
-            {
-                *slot = None;
-            }
-        });
+        let evicted = WORKER_SNAPSHOT_CACHE
+            .try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|entry| entry.shared_id == shared_id)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        drop(evicted);
     }
 
     #[cfg(test)]

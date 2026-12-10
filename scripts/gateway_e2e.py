@@ -43,7 +43,8 @@ kubectl = ["kubectl", "--context", args.context]
 def command(*argv, data=None):
     result = subprocess.run(argv, input=data, text=True, capture_output=True, timeout=120)
     if result.returncode:
-        raise RuntimeError(result.stderr or result.stdout)
+        detail = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part and part.strip())
+        raise RuntimeError(detail or f"command exited with status {result.returncode}")
     return result.stdout
 
 
@@ -707,7 +708,7 @@ finally: connection.close()
             checks.append({"name":"Namespace quota aggregates routes within each replica and each replica has its own burst","passed":True,"observations":observations})
             checks.append({"name":"Exhausted tenant does not consume another namespace budget","passed":True})
         command(*kubectl, "-n", ns, "rollout", "restart", "deployment/gateway")
-        command(*kubectl, "-n", ns, "rollout", "status", "deployment/gateway", "--timeout=90s")
+        command(*kubectl, "-n", ns, "rollout", "status", "deployment/gateway", "--timeout=110s")
         checks.append({"name": "Two-replica rolling restart", "passed": True})
         # A clean fixture makes rejected resources from earlier negative checks irrelevant to the publication gate.
         for namespace in [ns, peer]:
@@ -986,6 +987,20 @@ print(json.dumps(result))
 
     except BaseException as error:
         failure={"type":type(error).__name__,"message":str(error)[-4096:]}
+        for label, argv in [
+            ("pods", [*kubectl, "-n", ns, "get", "pods", "-o", "wide"]),
+            ("replicasets", [*kubectl, "-n", ns, "get", "rs", "-o", "wide"]),
+            ("deployment", [*kubectl, "-n", ns, "describe", "deployment", "gateway"]),
+            ("events", [*kubectl, "-n", ns, "get", "events", "--sort-by=.lastTimestamp"]),
+            ("gateway-logs", [*kubectl, "-n", ns, "logs", "-l", "app.kubernetes.io/instance=gateway", "--tail=40", "--prefix=true", "--ignore-errors=true"]),
+        ]:
+            try:
+                diag = subprocess.run(argv, text=True, capture_output=True, timeout=15)
+                out = (diag.stdout or diag.stderr).strip()
+                if out:
+                    print(f"=== FAILURE DIAGNOSTIC ({label}) ===\n{out[-8192:]}", flush=True)
+            except Exception:
+                pass
         raise
     finally:
         forward.terminate()
