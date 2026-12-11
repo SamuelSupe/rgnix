@@ -294,6 +294,8 @@ pub struct Settings {
     pub write_timeout: Duration,
     pub client_header_timeout: Duration,
     pub client_body_timeout: Duration,
+    #[serde(skip_serializing_if = "Duration::is_zero")]
+    pub client_body_total_timeout: Duration,
     pub send_timeout: Duration,
     pub connect_tunnel: bool,
     pub http3: bool,
@@ -334,6 +336,7 @@ impl Default for Settings {
             write_timeout: Duration::from_secs(60),
             client_header_timeout: Duration::from_secs(60),
             client_body_timeout: Duration::from_secs(60),
+            client_body_total_timeout: Duration::ZERO,
             send_timeout: Duration::from_secs(60),
             connect_tunnel: false,
             http3: false,

@@ -344,6 +344,9 @@ spec:
             - --cache-max-size={{ $storage.cache.maxSizeBytes }}
             - --cache-inactive-secs={{ $storage.cache.inactiveSeconds }}
             {{- end }}
+            {{- with $storage.uploadTemp.maxBytes }}
+            - --max-upload-temp-bytes={{ . | toJson | trimAll "\"" }}
+            {{- end }}
             {{- if $storage.uploadTemp.enabled }}
             - --upload-temp-dir=/var/cache/rgnix/uploads
             {{- end }}

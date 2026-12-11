@@ -289,6 +289,7 @@ spec:
                     read: { type: string }
                     send: { type: string }
                     keepalive: { type: string }
+                    clientBodyTotal: { type: string }
                 accessLog:
                   type: boolean
             status:
@@ -556,6 +557,7 @@ spec:
                     read: { type: string }
                     send: { type: string }
                     keepalive: { type: string }
+                    clientBodyTotal: { type: string }
                 accessLog:
                   type: boolean
             status:

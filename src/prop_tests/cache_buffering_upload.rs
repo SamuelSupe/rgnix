@@ -503,7 +503,7 @@ async fn prop_b47_b49_upload_replay_and_retry_policy() {
             temp_path: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let replay = Replay::prepare(body, buffered, &policy, counts.clone())
+        let replay = Replay::prepare(body, buffered, &policy, counts.clone(), None)
             .await
             .unwrap();
         if buffered {

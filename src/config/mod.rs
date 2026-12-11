@@ -857,6 +857,10 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                 );
                 s.settings.client_header_timeout = duration(&n.args[0])?;
             }
+            "rgnix_client_body_total_timeout" => {
+                one(n)?;
+                s.settings.client_body_total_timeout = upload_timeout(&n.args[0])?;
+            }
             "client_body_timeout" => {
                 one(n)?;
                 s.settings.client_body_timeout = duration(&n.args[0])?;
@@ -1093,6 +1097,14 @@ pub(crate) fn size(s: &str) -> Result<u64> {
     n.parse::<u64>()?
         .checked_mul(multiplier)
         .context("size overflow")
+}
+pub(crate) fn upload_timeout(s: &str) -> Result<Duration> {
+    let timeout = duration(s)?;
+    ensure!(
+        timeout <= Duration::from_secs(86400),
+        "upload timeout must be 0..=24h"
+    );
+    Ok(timeout)
 }
 pub(crate) fn duration(s: &str) -> Result<Duration> {
     let (n, multiplier) = if let Some(n) = s.strip_suffix("ms") {

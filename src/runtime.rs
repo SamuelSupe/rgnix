@@ -59,6 +59,7 @@ pub struct Shared {
     pub(crate) rcu: Arc<crate::script::rcu::RcuDomain>,
     pub telemetry: Arc<Telemetry>,
     pub requests: Arc<RequestBudget>,
+    pub(crate) upload_temp_remaining: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub plugins: Arc<tokio::sync::Semaphore>,
     pub traffic: Arc<crate::traffic::Limiter>,
     pub tenants: crate::tenancy::Tenants,
@@ -131,6 +132,9 @@ pub struct Limits {
     pub upstream_keepalive_pool_size: usize,
     #[arg(long, default_value_t = 1024)]
     pub max_inflight: usize,
+    /// Maximum combined length of live upload temporary files (bytes or k/m/g); 0 is unlimited.
+    #[arg(long, default_value = "0", value_parser = crate::config::size)]
+    pub max_upload_temp_bytes: u64,
     #[arg(long, default_value_t = 32)]
     pub max_plugin_instances: usize,
     #[arg(long, default_value_t = 3)]
@@ -257,6 +261,7 @@ impl Shared {
             threads: 1,
             upstream_keepalive_pool_size: 16,
             max_inflight: 64,
+            max_upload_temp_bytes: 0,
             max_plugin_instances: 8,
             upstream_max_fails: 1,
             upstream_fail_timeout_secs: 60,
@@ -321,6 +326,7 @@ impl Shared {
             rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
             telemetry,
             requests: Arc::new(RequestBudget::new(64)),
+            upload_temp_remaining: None,
             plugins: Arc::new(tokio::sync::Semaphore::new(max_plugins)),
             traffic: Arc::new(crate::traffic::Limiter::default()),
             tenants: Default::default(),
@@ -360,6 +366,7 @@ impl Shared {
             rcu: self.rcu.clone(),
             telemetry: self.telemetry.clone(),
             requests: Arc::new(RequestBudget::new(1)),
+            upload_temp_remaining: self.upload_temp_remaining.clone(),
             plugins: Arc::new(tokio::sync::Semaphore::new(1)),
             traffic: Default::default(),
             tenants: Default::default(),
@@ -801,6 +808,11 @@ pub fn serve(
         rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
         telemetry: telemetry.clone(),
         requests: Arc::new(RequestBudget::new(limits.max_inflight)),
+        upload_temp_remaining: (limits.max_upload_temp_bytes != 0).then(|| {
+            Arc::new(std::sync::atomic::AtomicU64::new(
+                limits.max_upload_temp_bytes,
+            ))
+        }),
         plugins: Arc::new(tokio::sync::Semaphore::new(limits.max_plugin_instances)),
         traffic: Arc::new(crate::traffic::Limiter::default()),
         tenants: Default::default(),

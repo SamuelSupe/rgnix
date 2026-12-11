@@ -3,12 +3,14 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     pin::Pin,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
-use tokio::io::AsyncWriteExt;
 
 pub(crate) enum Replay {
     Empty,
@@ -29,7 +31,37 @@ pub(crate) struct Stored {
 }
 enum Data {
     Memory(Bytes),
-    Disk(Mutex<std::fs::File>),
+    Disk(Mutex<SpoolFile>),
+}
+
+struct SpoolFile {
+    file: std::fs::File,
+    // Close the file before returning its bytes, including on a cancelled blocking write.
+    reservation: Reservation,
+}
+struct Reservation {
+    remaining: Option<Arc<AtomicU64>>,
+    bytes: u64,
+}
+impl Reservation {
+    fn grow(&mut self, additional: u64) -> crate::error::Result<()> {
+        if let Some(remaining) = &self.remaining {
+            remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(additional)
+                })
+                .map_err(|_| crate::proxy::error(503, "upload temporary file quota exhausted"))?;
+            self.bytes += additional;
+        }
+        Ok(())
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(remaining) = &self.remaining {
+            remaining.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
 }
 impl Replay {
     pub async fn prepare(
@@ -37,6 +69,7 @@ impl Replay {
         buffered: bool,
         policy: &crate::upstream::RequestPolicy,
         counts: Arc<Counters>,
+        remaining: Option<&Arc<AtomicU64>>,
     ) -> crate::error::Result<Self> {
         if body.is_end_stream() {
             return Ok(Self::Empty);
@@ -50,7 +83,7 @@ impl Replay {
             }))));
         }
         let mut memory = BytesMut::new();
-        let mut disk: Option<tokio::fs::File> = None;
+        let mut disk: Option<SpoolFile> = None;
         let mut length = 0;
         let mut trailers = None;
         while let Some(frame) = body.frame().await {
@@ -67,32 +100,43 @@ impl Replay {
                 memory.extend_from_slice(&bytes);
                 continue;
             }
-            if disk.is_none() {
-                let path = policy.temp_path.clone();
-                let file = tokio::task::spawn_blocking(move || {
-                    std::fs::create_dir_all(&path)?;
-                    // tempfile_in is anonymous on Unix, including after SIGKILL.
-                    tempfile::tempfile_in(path)
+            let prefix = std::mem::take(&mut memory).freeze();
+            let additional = (prefix.len() + bytes.len()) as u64;
+            let mut spool = match disk.take() {
+                Some(mut spool) => {
+                    spool.reservation.grow(additional)?;
+                    spool
+                }
+                None => {
+                    let mut reservation = Reservation {
+                        remaining: remaining.cloned(),
+                        bytes: 0,
+                    };
+                    reservation.grow(additional)?;
+                    let path = policy.temp_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        std::fs::create_dir_all(&path)?;
+                        let file = tempfile::tempfile_in(path)?;
+                        Ok::<_, std::io::Error>(SpoolFile { file, reservation })
+                    })
+                    .await
+                    .map_err(|e| crate::proxy::error(500, e.to_string()))?
+                    .map_err(spool_error)?
+                }
+            };
+            disk = Some(
+                tokio::task::spawn_blocking(move || {
+                    spool.file.write_all(&prefix)?;
+                    spool.file.write_all(&bytes)?;
+                    Ok::<_, std::io::Error>(spool)
                 })
                 .await
                 .map_err(|e| crate::proxy::error(500, e.to_string()))?
-                .map_err(|e| crate::proxy::error(500, format!("request spool: {e}")))?;
-                let mut file = tokio::fs::File::from_std(file);
-                file.write_all(&memory).await.map_err(spool_error)?;
-                memory.clear();
-                disk = Some(file);
-            }
-            for chunk in bytes.chunks(64 * 1024) {
-                disk.as_mut()
-                    .unwrap()
-                    .write_all(chunk)
-                    .await
-                    .map_err(spool_error)?;
-            }
+                .map_err(spool_error)?,
+            );
         }
-        let data = if let Some(mut file) = disk {
-            file.flush().await.map_err(spool_error)?;
-            Data::Disk(Mutex::new(file.into_std().await))
+        let data = if let Some(file) = disk {
+            Data::Disk(Mutex::new(file))
         } else {
             Data::Memory(memory.freeze())
         };
@@ -149,7 +193,8 @@ impl Replay {
                                         };
                                         // Seek+read are serialized so a cancelled attempt cannot
                                         // change a retry's logical file offset.
-                                        let mut file = file.lock().unwrap();
+                                        let mut spool = file.lock().unwrap();
+                                        let file = &mut spool.file;
                                         file.seek(SeekFrom::Start(offset))?;
                                         let mut bytes = vec![0; length];
                                         file.read_exact(&mut bytes)?;
@@ -201,6 +246,16 @@ fn spool_error(error: std::io::Error) -> Box<crate::error::Error> {
 struct Stream {
     state: Arc<Mutex<Streaming>>,
     generation: u64,
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation == self.generation && state.started {
+            // A consumed stream cannot be retried. A fixed-length HTTP/1 sender
+            // may finish at the last byte without polling the client's FIN.
+            state.body.finish_upload_time();
+        }
+    }
 }
 impl Body for Stream {
     type Data = Bytes;
@@ -269,7 +324,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(inspected.bytes, expected.slice(..5));
-            let replay = Replay::prepare(body, true, &policy, counts.clone())
+            let replay = Replay::prepare(body, true, &policy, counts.clone(), None)
                 .await
                 .unwrap();
             let (a, b) = tokio::join!(replay.body().collect(), replay.body().collect());
@@ -297,7 +352,7 @@ mod tests {
             6,
             Duration::from_secs(1),
         );
-        let replay = Replay::prepare(body, false, &Default::default(), counts.clone())
+        let replay = Replay::prepare(body, false, &Default::default(), counts.clone(), None)
             .await
             .unwrap();
         let old = replay.body();
@@ -311,6 +366,38 @@ mod tests {
         assert!(!replay.can_retry());
         assert_eq!(counts.request.load(Ordering::Relaxed), 6);
     }
+    #[tokio::test(start_paused = true)]
+    async fn inspection_and_buffering_share_one_upload_deadline_across_progress() {
+        use futures::StreamExt;
+        let frames = futures::stream::iter(0..4).then(|_| async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"x")))
+        });
+        let counts = Arc::new(Counters::default());
+        let mut body = RequestBody::new(
+            Payload::Stream(Box::pin(StreamBody::new(frames))),
+            counts.clone(),
+            10,
+            Duration::from_millis(60),
+        );
+        let _ = body.limit_upload_time(Duration::from_millis(75));
+        body.inspect(crate::body::BodyPolicy {
+            inspection: crate::body::Inspection::Prefix(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let error = Replay::prepare(body, true, &Default::default(), counts.clone(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error.etype(),
+            crate::error::ErrorType::HTTPStatus(408)
+        ));
+        assert_eq!(counts.request.load(Ordering::Relaxed), 2);
+    }
+
     #[tokio::test]
     async fn buffering_retains_client_size_and_idle_timeout_failures() {
         let counts = Arc::new(Counters::default());
@@ -320,7 +407,7 @@ mod tests {
             3,
             Duration::from_secs(1),
         );
-        let error = Replay::prepare(body, true, &Default::default(), counts)
+        let error = Replay::prepare(body, true, &Default::default(), counts, None)
             .await
             .err()
             .unwrap();
@@ -339,7 +426,7 @@ mod tests {
         );
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            Replay::prepare(body, true, &Default::default(), counts),
+            Replay::prepare(body, true, &Default::default(), counts, None),
         )
         .await
         .unwrap()

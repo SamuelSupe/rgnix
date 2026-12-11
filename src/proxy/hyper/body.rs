@@ -178,7 +178,7 @@ pub(crate) struct RequestBody {
     stream: Option<Box<Upload>>,
 }
 impl RequestBody {
-    pub async fn empty_for_cache(&mut self) -> crate::error::Result<bool> {
+    pub async fn probe_empty(&mut self) -> crate::error::Result<bool> {
         let Some(stream) = &mut self.stream else {
             return Ok(true);
         };
@@ -190,7 +190,7 @@ impl RequestBody {
             return Ok(false);
         }
         // QUIC request bodies have no synchronous end-of-stream hint. Observe
-        // FIN before serving a hit, retaining the first real frame for forwarding.
+        // FIN before treating the body as empty. Keep a real frame for forwarding.
         loop {
             let frame = futures::future::poll_fn(|cx| stream.poll_inner(cx)).await;
             let Some(frame) = frame else {
@@ -227,6 +227,26 @@ impl RequestBody {
             stream: (!inner.is_end_stream())
                 .then(|| Box::new(Upload::new(inner, counts, max, timeout))),
         }
+    }
+
+    pub(super) fn finish_upload_time(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            stream.total = None;
+        }
+    }
+
+    pub(super) fn limit_upload_time(
+        &mut self,
+        timeout: Duration,
+    ) -> Option<(tokio::time::Instant, tokio::sync::oneshot::Receiver<()>)> {
+        if timeout.is_zero() {
+            return None;
+        }
+        let stream = self.stream.as_mut()?;
+        let at = tokio::time::Instant::now() + timeout;
+        let (receiving, received) = tokio::sync::oneshot::channel();
+        stream.total = Some((Box::pin(tokio::time::sleep_until(at)), receiving));
+        Some((at, received))
     }
 
     pub async fn inspect(
@@ -299,6 +319,10 @@ struct Upload {
     max: u64,
     replay: VecDeque<Frame<Bytes>>,
     read: super::io::Deadline,
+    total: Option<(
+        Pin<Box<tokio::time::Sleep>>,
+        tokio::sync::oneshot::Sender<()>,
+    )>,
     timeout: Duration,
 }
 impl Upload {
@@ -311,6 +335,7 @@ impl Upload {
             replay: VecDeque::new(),
             mirror: None,
             read: Default::default(),
+            total: None,
             timeout,
         }
     }
@@ -376,6 +401,13 @@ impl Upload {
         if !self.observe {
             return Pin::new(&mut self.inner).poll_frame(cx);
         }
+        if let Some((timer, _)) = &mut self.total
+            && (tokio::time::Instant::now() >= timer.deadline()
+                || timer.as_mut().poll(cx).is_ready())
+        {
+            self.counts.request_error.store(3, Ordering::Relaxed);
+            return Poll::Ready(Some(Err("request body upload deadline exceeded".into())));
+        }
         let frame = match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => {
                 if let Poll::Ready(Err(error)) = self.read.check(cx, self.timeout) {
@@ -389,6 +421,14 @@ impl Upload {
                 frame
             }
         };
+        if self.total.is_some()
+            && (self.inner.is_end_stream()
+                || frame
+                    .as_ref()
+                    .is_none_or(|f| f.as_ref().is_ok_and(Frame::is_trailers)))
+        {
+            self.total = None;
+        }
         match frame {
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref() {

@@ -18,6 +18,9 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
+#[derive(Clone)]
+pub(super) struct InitialBodyReceived;
+
 #[cold]
 #[inline(never)]
 pub(crate) fn upgrade(
@@ -102,8 +105,11 @@ pub(crate) fn upgrade(
         }
         let (mut parts, body) = request.into_parts();
         let counts = Arc::new(Counters::default());
-        let collect_future =
-            RequestBody::new(Payload::Incoming(body), counts.clone(), max, timeout).collect();
+        let mut body = RequestBody::new(Payload::Incoming(body), counts.clone(), max, timeout);
+        if let Some(route) = &route {
+            let _ = body.limit_upload_time(route.settings.client_body_total_timeout);
+        }
+        let collect_future = body.collect();
         let collected = match request_deadline {
             Some(at) => match tokio::time::timeout_at(at.into(), collect_future).await {
                 Ok(result) => result,
@@ -123,6 +129,7 @@ pub(crate) fn upgrade(
         };
         drop(permit);
         parts.version = http::Version::HTTP_2;
+        parts.extensions.insert(InitialBodyReceived);
         // Preserve trailers as well as bytes when replaying the bounded body.
         let trailers = collected.trailers().cloned();
         let bytes = collected.to_bytes();

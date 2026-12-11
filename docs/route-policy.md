@@ -28,7 +28,7 @@ To enable disk caching or upload spooling for Ingress/Gateway routes (configured
 helm upgrade --install edge charts/rgnix \
   --set mode=gateway \
   --set storage.cache.enabled=true \
-  --set storage.uploadTemp.enabled=true
+  --set storage.uploadTemp.enabled=true --set storage.uploadTemp.maxBytes=268435456
 ```
 
 Or via CLI flags on `rgnix gateway` / `rgnix ingress`:
@@ -36,8 +36,10 @@ Or via CLI flags on `rgnix gateway` / `rgnix ingress`:
 ```sh
 rgnix gateway --gateway edge/edge --publish-service edge/edge \
   --cache-dir /var/cache/rgnix/proxy --cache-max-size 268435456 \
-  --upload-temp-dir /var/cache/rgnix/uploads
+  --upload-temp-dir /var/cache/rgnix/uploads --max-upload-temp-bytes 256m
 ```
+
+Set `spec.timeouts.clientBodyTotal: 30s` on a RoutePolicy or `rgnix.io/client-body-total-timeout: "30s"` on the route to bound the entire upload phase. Both the route timeout and the process-wide spool quota default to zero (disabled). See [upload deadlines and storage](proxy-request.md).
 
 Routes that do not enable caching or retries retain the existing zero-buffering streaming defaults.
 

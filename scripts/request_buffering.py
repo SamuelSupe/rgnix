@@ -62,7 +62,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             if self.path == "/hold":
                 self.held.set()
                 self.release.wait(5)
-            if self.path == "/window" or self.path == "/deadline":
+            if self.path in ("/window", "/deadline", "/after-upload", "/after-stream"):
                 time.sleep(.14)
             if role == "bad" and self.path in ["/read-timeout", "/timeout-off"]:
                 time.sleep(.25)
@@ -112,17 +112,18 @@ def raw_response(sock):
     return response.status, response.read()
 
 
-def spool_fds(pid, directory):
-    count = 0
+def spool_sizes(pid, directory):
+    sizes = []
     for path in Path(f"/proc/{pid}/fd").iterdir():
         try:
-            count += str(directory) in os.readlink(path)
+            if str(directory) in os.readlink(path):
+                sizes.append(path.stat().st_size)
         except FileNotFoundError:
             pass
-    return count
+    return sizes
 
 
-def h2_upload(port, path, body):
+def h2_upload(port, path, body, end_stream=True):
     from h2.config import H2Configuration
     from h2.connection import H2Connection
     from h2.events import DataReceived, ResponseReceived, StreamEnded
@@ -130,8 +131,8 @@ def h2_upload(port, path, body):
     connection.initiate_connection()
     connection.send_headers(1, [(":method", "PUT"), (":scheme", "http"), (":authority", "localhost"), (":path", path)])
     for offset in range(0, len(body), 16384):
-        connection.send_data(1, body[offset:offset + 16384], end_stream=offset + 16384 >= len(body))
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        connection.send_data(1, body[offset:offset + 16384], end_stream=end_stream and offset + 16384 >= len(body))
+    with socket.create_connection(("127.0.0.1", port), timeout=5 if end_stream else 2) as sock:
         sock.sendall(connection.data_to_send())
         status, received, ended = 0, bytearray(), False
         while not ended:
@@ -151,7 +152,7 @@ def h2_upload(port, path, body):
         return status, bytes(received)
 
 
-async def h3_upload(port, body):
+async def h3_upload(port, body, path=b"/h3", end_stream=True, fixed_length=False):
     import ssl
     from aioquic.asyncio import connect, QuicConnectionProtocol
     from aioquic.h3.connection import H3Connection
@@ -177,10 +178,13 @@ async def h3_upload(port, body):
     configuration = QuicConfiguration(is_client=True, alpn_protocols=["h3"], server_name="localhost", verify_mode=ssl.CERT_NONE)
     async with connect("127.0.0.1", port, configuration=configuration, create_protocol=Client) as client:
         stream = client._quic.get_next_available_stream_id()
-        client.http.send_headers(stream, [(b":method", b"PUT"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/h3")])
-        client.http.send_data(stream, body, end_stream=True)
+        headers = [(b":method", b"PUT"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path)]
+        if fixed_length:
+            headers.append((b"content-length", str(len(body)).encode()))
+        client.http.send_headers(stream, headers)
+        client.http.send_data(stream, body, end_stream=end_stream)
         client.transmit()
-        return await asyncio.wait_for(client.done, 10)
+        return await asyncio.wait_for(client.done, 10 if end_stream else 2)
 
 
 def main():
@@ -241,6 +245,15 @@ def main():
             "deadline": ([bad, bad2, good], "proxy_next_upstream http_503;", "GET"),
             "cache-deadline": ([bad, bad2, good], "proxy_next_upstream http_503; proxy_cache qa; proxy_cache_valid 200 1s; proxy_cache_use_stale error timeout http_503;", "GET"),
         }
+        if not args.nginx:
+            total = "rgnix_client_body_total_timeout 100ms; client_body_timeout 5s;"
+            cases.update({
+                "total": ([good], total, "POST"),
+                "stream-total": ([good], total + " proxy_request_buffering off;", "POST"),
+                "after-upload": ([good], total, "POST"),
+                "after-stream": ([good], total + " proxy_request_buffering off;", "POST"),
+                "quota": ([good], "", "POST"),
+            })
         codes = [500, 502, 503, 504, 403, 404, 429]
         cases.update({f"http-{code}": ([bad, good], f"proxy_next_upstream http_{code};", "GET") for code in codes})
         groups, locations = [], []
@@ -264,7 +277,7 @@ events {{}} http {{ access_log off; client_max_body_size 128k; client_body_buffe
 proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
 {''.join(groups)} server {{ listen 127.0.0.1:{port}; location = /ready {{ return 200 ok; }} {content} }} {cleartext_http2} {secure} }}""")
         log = open(root / "proxy.log", "wb")
-        command = [str(args.binary.resolve()), "-p", str(root), "-c", str(config), "-g", "daemon off;"] if args.nginx else [str(args.binary.resolve()), "serve", "-c", str(config), "--engine", "hyper", "--threads", "2", "--admin", f"127.0.0.1:{admin}", "--upstream-max-fails", "0"]
+        command = [str(args.binary.resolve()), "-p", str(root), "-c", str(config), "-g", "daemon off;"] if args.nginx else [str(args.binary.resolve()), "serve", "-c", str(config), "--engine", "hyper", "--threads", "2", "--admin", f"127.0.0.1:{admin}", "--max-upload-temp-bytes", "64k", "--upstream-max-fails", "0"]
         def start(command):
             result = subprocess.Popen(command, stdout=log, stderr=log)
             wait_for(lambda: request(port, "/ready")[0], 200)
@@ -311,7 +324,7 @@ proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
                 check("forwarded early hints prevent retrying a different response", b"103 Early Hints" in data and b"503" in data and len(Origin.records["/hints"]) == 1)
             with raw_upload(port, "/large", len(payload), payload[:8192]) as sock:
                 if not args.nginx:
-                    wait_for(lambda: spool_fds(process.pid, spool) > 0)
+                    wait_for(lambda: bool(spool_sizes(process.pid, spool)))
                     check("large pending uploads use an anonymous temporary file", not list(spool.iterdir()))
                 time.sleep(.03)
                 check("buffering does not contact the origin before the upload completes", Origin.seen["/large"] == 0)
@@ -345,25 +358,64 @@ proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
                 status, body = raw_response(sock)
                 check("buffered forwarding does not ask the origin for another 100 Continue", status == 200 and json.loads(body)["expect"] is None)
             if not args.nginx:
+                for path in ("/total", "/stream-total"):
+                    with raw_upload(port, path, len(payload), payload[:8192]) as sock:
+                        sock.settimeout(2)  # The configured five-second idle timer cannot satisfy this check.
+                        check(f"{path} upload deadline returns 408", raw_response(sock)[0] == 408)
+                check("the timed-out buffered upload never reaches the origin", not Origin.seen["/total"])
+                for path in ("/after-upload", "/after-stream"):
+                    status, _, data = request(port, path, "POST", body=payload)
+                    check(f"{path} can finish after the upload deadline once the body is received",
+                          status == 200 and json.loads(data)["sha256"] == sha)
+
+                limit = 64 * 1024
+                half = b"q" * (limit // 2)
+                with raw_upload(port, "/cancel", limit, half):
+                    wait_for(lambda: spool_sizes(process.pid, spool), [len(half)])
+                    check("two routes can use the exact shared upload byte quota",
+                          request(port, "/quota", "POST", body=half)[0] == 200)
+                    seen = Origin.seen["/quota"]
+                    status, headers, _ = request(port, "/quota", "POST", body=half + b"x")
+                    check("one extra spool byte across routes is rejected before contacting the origin",
+                          status == 503 and headers.get("retry-after") == "1" and Origin.seen["/quota"] == seen)
+                    metrics = request(admin, "/metrics")[2].decode()
+                    check("spool admission records a local rejection without a failed backend request",
+                          metric_value(metrics, "rgnix_rejected_requests_total", budget="upload_temp_bytes") == 1 and
+                          metric_value(metrics, "rgnix_backend_requests_total", backend="http://qa_quota", result="error") == 0)
+                wait_for(lambda: spool_sizes(process.pid, spool), [])
+                check("cancelling a partial upload restores the full quota for another route",
+                      request(port, "/quota", "POST", body=half * 2)[0] == 200)
+
                 sock = raw_upload(port, "/cancel", len(payload), payload[:8192])
-                wait_for(lambda: spool_fds(process.pid, spool) > 0)
+                wait_for(lambda: bool(spool_sizes(process.pid, spool)))
                 sock.close()
-                wait_for(lambda: spool_fds(process.pid, spool), 0)
+                wait_for(lambda: spool_sizes(process.pid, spool), [])
                 check("cancelled partial uploads release their spool without contacting an origin", Origin.seen["/cancel"] == 0)
                 sock = raw_upload(port, "/hold", len(payload), payload)
                 assert Origin.held.wait(2)
+                check("a completed upload keeps its spool reservation while awaiting the origin",
+                      request(port, "/quota", "POST", body=b"x" * (limit - len(payload) + 1))[0] == 503)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 sock.close()
                 try:
-                    wait_for(lambda: spool_fds(process.pid, spool), 0, timeout=2)
-                    check("a client reset releases a completed upload while its origin is still blocked", not Origin.release.is_set())
+                    wait_for(lambda: spool_sizes(process.pid, spool), [], timeout=2)
+                    check("a client reset releases a completed upload while its origin is still blocked",
+                          not Origin.release.is_set() and request(port, "/quota", "POST", body=half * 2)[0] == 200)
                 finally:
                     Origin.release.set()
+                status, _ = h2_upload(cleartext_h2_port, "/total", payload, end_stream=False)
+                check("HTTP/2 enforces the route upload deadline before forwarding", status == 408 and not Origin.seen["/total"])
                 status, body = h2_upload(cleartext_h2_port, "/h2", payload)
                 check("HTTP/2 buffered uploads retry with the complete body", status == 200 and json.loads(body)["sha256"] == sha and len(Origin.records["/h2"]) == 2)
                 status, _, body = request(port, "/h2-upstream", "PUT", body=payload)
                 check("HTTP/2 upstream connect failover preserves uploads", status == 200 and body == payload)
                 if args.http3:
+                    status, _ = asyncio.run(h3_upload(tls, payload, path=b"/total", end_stream=False))
+                    check("HTTP/3 enforces the route upload deadline before forwarding", status == 408 and not Origin.seen["/total"])
+                    for data in (payload, b""):
+                        status, body = asyncio.run(h3_upload(tls, data, path=b"/after-stream", fixed_length=True))
+                        check(f"HTTP/3 fixed-length streaming of {len(data)} bytes ends the upload clock before the response",
+                              status == 200 and json.loads(body)["sha256"] == hashlib.sha256(data).hexdigest())
                     status, body = asyncio.run(h3_upload(tls, payload))
                     check("HTTP/3 buffered uploads retry with the complete body", status == 200 and json.loads(body)["sha256"] == sha and len(Origin.records["/h3"]) == 2)
             process.terminate()
@@ -381,7 +433,7 @@ proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
                     if deadline == "--request-ms":
                         with raw_upload(port, "/cancel", len(payload), payload[:8192]) as sock:
                             check("the Gateway request deadline also bounds buffering before origin selection", raw_response(sock)[0] == 504 and Origin.seen["/cancel"] == 0)
-                        wait_for(lambda: spool_fds(process.pid, spool), 0)
+                        wait_for(lambda: spool_sizes(process.pid, spool), [])
                     else:
                         check("the Gateway cache fixture publishes a complete representation", request(port, "/cache-deadline")[0] == 200)
                         time.sleep(1.2)
@@ -391,7 +443,10 @@ proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
             if not args.nginx:
                 process = start(command[:-1] + ["1"])
                 check("a retried HTTP 503 marks its failed endpoint while delivering the healthy response", request(port, "/status")[0] == 200 and metric_value(request(admin, "/metrics")[2].decode(), "rgnix_upstream_ejections_total") == 1)
-                check("a single-peer fast path counts configured HTTP 503 as an endpoint failure", request(port, "/single-503")[0] == 503 and metric_value(request(admin, "/metrics")[2].decode(), "rgnix_upstream_ejections_total") == 2)
+                status = request(port, "/single-503")[0]
+                # Endpoint accounting runs on completion and can follow the client's final read.
+                wait_for(lambda: metric_value(request(admin, "/metrics")[2].decode(), "rgnix_upstream_ejections_total"), 2)
+                check("a single-peer fast path counts configured HTTP 503 as an endpoint failure", status == 503)
                 check("HTTP 403 retry does not eject an otherwise healthy endpoint", request(port, "/http-403")[0] == 200 and metric_value(request(admin, "/metrics")[2].decode(), "rgnix_upstream_ejections_total") == 2)
         except Exception:
             log.flush()

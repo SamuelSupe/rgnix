@@ -81,7 +81,7 @@ Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是�
 | DNS | `rgnix_backend_dns_age_seconds{backend}` | 域名上游上次成功 DNS 解析距今秒数，含初始配置解析；IP 上游不产生该序列 |
 | 故障隔离 | `rgnix_upstream_ejections_total` | 连续传输失败引起的端点摘除次数 |
 | 进程预算 | `rgnix_budget_in_use{budget}`、`rgnix_budget_limit{budget}` | 当前占用和容量，`budget=inflight/plugin/mirror/simulation`；请求槽不等于 TCP 连接数 |
-| 拒绝 | `rgnix_rejected_requests_total{budget}` | 请求、插件、路由速率/并发限制导致的拒绝 |
+| 拒绝 | `rgnix_rejected_requests_total{budget}` | 请求、插件、路由速率/并发或上传临时文件配额导致的拒绝；磁盘额度使用 `budget="upload_temp_bytes"` |
 | 租户预算 | `rgnix_namespace_budget_in_use{tenant_namespace,resource}`、`rgnix_namespace_budget_limit{tenant_namespace,resource}` | 命名空间 request/plugin/auth/mirror 占用及配额，按进程计数，包含仍被运行快照保留的租户状态 |
 | 租户拒绝 | `rgnix_namespace_rejections_total{namespace,resource}` | 命名空间 request/rate/plugin/auth/mirror 配额拒绝；保持原有 namespace 标签，遇抓取目标同名标签时由 Prometheus 改为 exported_namespace |
 | 限流器 | `rgnix_limiter_entries{tenant_namespace}`、`rgnix_limiter_capacity{tenant_namespace}` | 已分配的速率/并发限流键数与容量；独立模式为 `_standalone` |

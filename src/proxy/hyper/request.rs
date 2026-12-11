@@ -481,18 +481,15 @@ async fn forward(
 
 async fn route_request(
     listener: &Listener,
-    mut request: Request<Payload>,
+    request: Request<Payload>,
     peer: SocketAddr,
     guard: &mut RequestGuard,
     connection: &Connection,
     redirect: bool,
 ) -> crate::error::Result<Response<Payload>> {
     let ctx = &mut guard.ctx;
-    let snapshot = ctx.snapshot.as_ref().unwrap().clone();
     let route = ctx.route.as_ref().unwrap().clone();
     let settings = &route.settings;
-    let hyper_prepared = snapshot.hyper.as_ref().unwrap();
-    let prepared = hyper_prepared.route(listener.address, &route);
     let client = settings.identity.resolve(
         peer.ip(),
         request.headers(),
@@ -542,16 +539,70 @@ async fn route_request(
             )),
         ));
     }
-    if settings.max_body > 0
-        && request
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|n| n > settings.max_body)
-    {
+    let content_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if settings.max_body > 0 && content_length.is_some_and(|n| n > settings.max_body) {
         return Err(error(413, "request body too large"));
     }
+    let mut request = request.map(|body| {
+        RequestBody::new(
+            body,
+            guard.counts.clone(),
+            settings.max_body,
+            settings.client_body_timeout,
+        )
+    });
+    let upload_timeout = if request.method() == http::Method::CONNECT
+        || request
+            .extensions()
+            .get::<super::h2c::InitialBodyReceived>()
+            .is_some()
+    {
+        None
+    } else {
+        request
+            .body_mut()
+            .limit_upload_time(settings.client_body_total_timeout)
+    };
+    if upload_timeout.is_some() && content_length == Some(0) {
+        // HTTP/1 upstreams need never poll a zero-length body. Observe the
+        // client FIN (and retain any trailers) while the upload clock is active.
+        request.body_mut().probe_empty().await?;
+    }
+    let dispatch = dispatch_request(listener, request, guard, connection);
+    let Some((at, received)) = upload_timeout else {
+        return dispatch.await;
+    };
+    tokio::pin!(dispatch);
+    // Backpressure can stop the upstream from polling the body. Keep the same
+    // clock active in the request task until the original body reaches EOF.
+    tokio::select! {
+        biased;
+        done = tokio::time::timeout_at(at, received) => {
+            if done.is_err() {
+                return Err(error(408, "request body upload deadline exceeded").into_down());
+            }
+        }
+        result = &mut dispatch => return result,
+    }
+    dispatch.await
+}
+
+async fn dispatch_request(
+    listener: &Listener,
+    mut request: Request<RequestBody>,
+    guard: &mut RequestGuard,
+    connection: &Connection,
+) -> crate::error::Result<Response<Payload>> {
+    let ctx = &mut guard.ctx;
+    let snapshot = ctx.snapshot.as_ref().unwrap().clone();
+    let route = ctx.route.as_ref().unwrap().clone();
+    let settings = &route.settings;
+    let hyper_prepared = snapshot.hyper.as_ref().unwrap();
+    let prepared = hyper_prepared.route(listener.address, &route);
     let extended = request
         .extensions()
         .get::<hyper::ext::Protocol>()
@@ -606,14 +657,7 @@ async fn route_request(
         .get(header::TE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
     let mut trailer = request.headers().get(header::TRAILER).cloned();
-    let mut request = request.map(|body| {
-        RequestBody::new(
-            body,
-            guard.counts.clone(),
-            settings.max_body,
-            settings.client_body_timeout,
-        )
-    });
+
     if websocket && !request.body().is_end_stream() {
         request.body_mut().reject_upgrade_body().await?;
     }
@@ -646,6 +690,7 @@ async fn route_request(
     match guard.proxy.dispatch(ctx)? {
         Dispatch::Reply(status, body, location) => return Ok(reply(status, body, location)),
         Dispatch::Static(route) => {
+            request.body_mut().finish_upload_time();
             return responses::file(ctx, route, sendfile).await;
         }
         Dispatch::Proxy => {}
@@ -669,8 +714,21 @@ async fn route_request(
         buffered,
         &settings.proxy_request,
         guard.counts.clone(),
+        listener.shared.upload_temp_remaining.as_ref(),
     )
-    .await?;
+    .await
+    .inspect_err(|failure| {
+        if failure.etype() == &crate::error::ErrorType::HTTPStatus(503) {
+            // Spool admission failed before any backend attempt. Do not charge the rollout.
+            ctx.backend = None;
+            listener
+                .shared
+                .telemetry
+                .rejected
+                .with_label_values(&["upload_temp_bytes"])
+                .inc();
+        }
+    })?;
     if let super::upload::Replay::Buffered(stored) = &upload {
         if let Some(trailers) = &stored.trailers {
             request.headers_mut().remove(header::CONTENT_LENGTH);
@@ -701,7 +759,7 @@ async fn route_request(
         && !raw_connect
         && ["GET", "HEAD"].contains(&ctx.request.method.as_str())
     {
-        request.body_mut().empty_for_cache().await?
+        request.body_mut().probe_empty().await?
     } else {
         request.body().is_end_stream()
     };

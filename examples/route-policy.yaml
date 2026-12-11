@@ -46,6 +46,8 @@ spec:
       timeout: 50ms
       failureMode: local
       key: header:x-tenant
+  timeouts:
+    clientBodyTotal: 30s
   request:
     buffering: true
     bufferSize: 16k

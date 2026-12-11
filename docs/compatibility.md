@@ -34,6 +34,7 @@ HTTP/1.1 必须有且仅有一个合法、非空的 Host；缺失、重复或非
 | `proxy_send_timeout TIME` | H/S/L，1 参数 | 60s，继承；上游写空闲期限 |
 | `client_header_timeout TIME` | H/S，1 参数 | 60s，继承；路由前采用监听默认虚拟主机值。Hyper H1 总期限；H2 前言、分片 frame header 和 HEADERS/CONTINUATION 使用总期限，超时关闭连接；H3 按请求解析首部总期限 |
 | `client_body_timeout TIME` | H/S/L，1 参数 | 60s，继承；下游请求体读空闲期限，独立于上游超时 |
+| `rgnix_client_body_total_timeout TIME` | H/S/L，1 参数 | 继承；正文接收总时限，0（默认）关闭，最大 24h，超时 408 |
 | `send_timeout TIME` | H/S/L，1 参数 | 60s，继承；下游响应写空闲期限 |
 | `rgnix_connect on/off` | H/S/L，1 参数 | 默认 off，继承；仅 Hyper，允许 CONNECT 到已选配置后端/端点，目标不匹配返回 403 |
 | `http3 on/off` | H/S，1 参数 | 默认 off，继承；需启用 `http3` 构建特性，官方发行包已包含该特性；开启对应 TLS 监听的同端口 UDP；细节见 Hyper 文档 |

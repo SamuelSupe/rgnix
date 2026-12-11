@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v1.0.1.md"><img src="https://img.shields.io/badge/version-v1.0.1-0f766e" alt="v1.0.1"></a>
+  <a href="docs/releases/v1.0.2.md"><img src="https://img.shields.io/badge/version-v1.0.2-0f766e" alt="v1.0.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -38,7 +38,7 @@ It is designed for platform teams that need:
 
 ## Quick start
 
-Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v1.0.1](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.1). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:1.0.1` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `1.0.1`. [Install and verify](docs/install-binary.md) · [Release notes](docs/releases/v1.0.1.md) · [Upgrade to 1.0](docs/upgrade-1.0.md)
+Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v1.0.2](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.2). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:1.0.2` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `1.0.2`. [Install and verify](docs/install-binary.md) · [Release notes](docs/releases/v1.0.2.md) · [Upgrade to 1.0](docs/upgrade-1.0.md)
 
 ### Option 1: Kubernetes Gateway API (primary workflow)
 
@@ -48,7 +48,7 @@ Install the Gateway API v1.6.1 standard CRDs, then install the rgnix chart. Helm
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.1 -n edge --create-namespace \
+  --version 1.0.2 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -215,7 +215,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.md) · [Proxy Cache & Buffering](docs/proxy-cache.md) · [Request Buffering & Retries](docs/proxy-request.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.md) · [Traffic Policies](docs/product-features.md) · [OTLP Logs](docs/otlp.md) · [Tracing](docs/tracing.md) · [Log Rotation](docs/log-rotation.md) · [Metrics](docs/metrics.md) · [Publication Gates](docs/publication.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance, Releases & Archive** | [v1.0.1 Release Notes](docs/releases/v1.0.1.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark (EN)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [(中文)](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [Upgrade to 1.0](docs/upgrade-1.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
+| **Performance, Releases & Archive** | [v1.0.2 Release Notes](docs/releases/v1.0.2.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark (EN)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [(中文)](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [Upgrade to 1.0](docs/upgrade-1.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License

@@ -1,6 +1,6 @@
 # Release engineering
 
-The current GA release is [v1.0.1](releases/v1.0.1.md) (patch release on top of [v1.0.0](releases/v1.0.0.md); the [tagged v1.0.0 workflow](https://github.com/SamuelSupe/rgnix/actions/runs/48023519503) records the GA baseline native, security, conformance-inventory, multi-node Kubernetes Gateway, and signed publication gates).
+The current stable release is [v1.0.2](releases/v1.0.2.md). The [tagged v1.0.1 workflow](https://github.com/SamuelSupe/rgnix/actions/runs/48475266795) records the previous native, supply-chain, Kubernetes Gateway, and signed distribution checks.
 
 Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
 

@@ -146,6 +146,7 @@ rgnix ingress --ingress-class rgnix \
 | CLI / Helm 值 | 默认值 | 行为 |
 |---|---|---|
 | `--upstream-keepalive-pool-size` / `upstreamKeepalivePoolSize` | 128 | 每 worker 的上游空闲连接预算，范围 1–65,536；每个业务监听服务及 HTTP/1、HTTP/2 空闲池分别计数 |
+| `--max-upload-temp-bytes` / `storage.uploadTemp.maxBytes` | 0（不限） | 实例内所有在途上传临时文件的总字节上限，超额返回 503；见[上传时限和配额](proxy-request.md) |
 | `--max-inflight` / `maxInflight` | 1,024 | 请求头读取后限制并发请求数，含流式请求；超额返回 503，管理接口独立 |
 | `--max-plugin-instances` / `maxPluginInstances` | 32 | 限制同时存活的请求插件实例；不排队，超额返回 503 |
 | `--upstream-max-fails` / `upstreamMaxFails` | 3 | 同一端点连续传输错误达到阈值后暂时摘除；0 关闭 |
@@ -185,7 +186,7 @@ v0.5.0 提供可调的上游空闲池预算，默认保持每 worker 128。每�
 | `rgnix_config_diagnostics` | 当前 Ingress 配置诊断数量 |
 | `rgnix_checkpoint_healthy` / `rgnix_checkpoint_errors_total` | 最近检查点持久化是否成功、累计失败次数 |
 | `rgnix_report_errors_total` | Kubernetes Event/status 写入失败或超时 |
-| `rgnix_rejected_requests_total{budget}` | 请求/插件实例及路由速率/并发额度耗尽 |
+| `rgnix_rejected_requests_total{budget}` | 请求、插件、路由速率/并发或上传临时文件额度耗尽 |
 | `rgnix_upstream_ejections_total` | 因连续传输失败暂时摘除的端点次数 |
 
 当前源码还提供上游分阶段耗时、body 字节/预读、后端健康、进程及命名空间预算、watch/Lease、发布门禁和 Linux CPU/RSS/FD 指标。Helm 提供独立 metrics Service 与可选 ServiceMonitor；完整目录、计量边界、基数限制、PromQL 和告警见[运维指标](metrics.md)。`otlpTraces.*` 可独立启用 W3C 上下文传播、server/client spans 和访问日志关联，详见[可观测性](product-features.md#可观测性)。

@@ -59,6 +59,9 @@ pub(crate) fn parse(
                     auth_service(&format!("{service}/"))?;
                 }
             }
+            "client-body-total-timeout" => {
+                settings.client_body_total_timeout = crate::config::upload_timeout(value)?;
+            }
             "client-max-body-size" => {
                 settings.max_body = crate::config::size(value)?;
                 ensure!(

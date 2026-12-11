@@ -591,7 +591,8 @@ pub(super) fn select(
     let prepared_route = prepared.route_positions[h][r];
     let route = &prepared.routes[prepared_route].route;
     if (matches!(route.action, RouteAction::Proxy { .. }) || route.script.is_some())
-        && route.settings.proxy_request.buffering
+        && (route.settings.proxy_request.buffering
+            || !route.settings.client_body_total_timeout.is_zero())
         && !request.body().is_end_stream()
     {
         return None;

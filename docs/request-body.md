@@ -66,7 +66,7 @@ end
 | `req.body_contains(pattern)` | 在可见字节内搜索，pattern 最多 8 KiB；未启用时 false，已启用时空模式匹配 |
 | `req.json_string(pointer)` | 完整 JSON 的字符串字段；Pointer 最多 1024 字节和 32 层，超出时插件失败 |
 
-`rgnix_request_body off;` / `full SIZE;` / `prefix SIZE;` 支持 H/S/L，内层覆盖，默认 off。SIZE 必须显式提供，范围 **1 字节到 256 KiB**，支持字节和 k/m/g 单位。`rgnix_request_body_timeout TIME;` 独立继承，默认 **5s**，必须大于零且不超过 60s；这是整个预读阶段的总时间，不会被持续发送少量数据无限延长，超时返回 **408**。
+`rgnix_request_body off;` / `full SIZE;` / `prefix SIZE;` 支持 H/S/L，内层覆盖，默认 off。SIZE 必须显式提供，范围 **1 字节到 256 KiB**，支持字节和 k/m/g 单位。`rgnix_request_body_timeout TIME;` 独立继承，默认 **5s**，必须大于零且不超过 60s；这是整个预读阶段的总时间，不会被持续发送少量数据无限延长，超时返回 **408**。如需同时约束预读之后的上传，可配置 [`rgnix_client_body_total_timeout`](proxy-request.md)，同一总时限覆盖两个阶段。
 
 读取前先占用插件并发额度，额度耗尽返回 503；插件读取和解析受内存限制，不落盘；后续 Hyper 代理缓冲可另行落盘，需保持完全流式时配置 `proxy_request_buffering off`。预读转发缓冲最多 SIZE + 64 KiB（容纳跨过前缀边界的一次传输读取），插件视图始终不超过 SIZE。插件视图、字符串副本和 JSON 解码临时预算计入每请求 1 MiB 宿主额度；扫描和 JSON 查询另扣与输入长度相关的 fuel。JSON 查询遍历借用的子树，不构建整棵动态对象。反复读取/解析可能耗尽额度并返回 500，应保存并复用返回值。`on_response()` 可读取同一视图，不会继续读取客户端。
 

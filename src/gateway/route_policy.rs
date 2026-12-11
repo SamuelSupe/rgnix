@@ -374,6 +374,8 @@ pub struct IoTimeoutsSpec {
     pub send: Option<String>,
     #[serde(default)]
     pub keepalive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_body_total: Option<String>,
 }
 
 fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
@@ -864,6 +866,9 @@ fn apply_spec_fields(
         if let Some(v) = &t.send {
             settings.write_timeout = check(v, false)?;
         }
+        if let Some(v) = &t.client_body_total {
+            settings.client_body_total_timeout = crate::config::upload_timeout(v)?;
+        }
         if let Some(v) = &t.keepalive {
             settings.keepalive = check(v, true)?;
         }
@@ -1179,6 +1184,7 @@ mod tests {
                                 "key": "header:x-tenant"
                             }
                         },
+                        "timeouts": {"clientBodyTotal": "12s"},
                         "request": {
                             "buffering": true,
                             "nextUpstream": ["error", "timeout", "http_503"],
@@ -1256,6 +1262,7 @@ mod tests {
         assert!(settings.proxy_request.buffering);
         assert_eq!(settings.proxy_request.tries, 2);
         assert_eq!(settings.proxy_request.backoff, Duration::from_millis(50));
+        assert_eq!(settings.client_body_total_timeout, Duration::from_secs(12));
         assert_eq!(
             settings.upstream.tls_policy.pqc,
             crate::tls_policy::PqcMode::Required

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 — 2026-12-11 · Patch Release
+
+- Add a per-route request body upload deadline (408) and a process-wide byte quota for upload temporary files (503). Both default to disabled. See the [v1.0.2 release notes](docs/releases/v1.0.2.md) and [request buffering guide](docs/proxy-request.md).
+
 ## 1.0.1 — 2026-12-09 · Patch Release
 
 Stability, correctness, and RFC-compliance patch release fixing 60 reproduced P1 issues across Gateway/Ingress controllers, progressive rollouts, proxy caching, HTTP/1.1 & HTTP/2/h2c forwarding, static file range validation, and upstream/config lifecycle management. See the [v1.0.1 release notes](docs/releases/v1.0.1.md) for upgrade notes and verification instructions.
