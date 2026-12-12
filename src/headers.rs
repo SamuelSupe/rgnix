@@ -2,6 +2,16 @@ use crate::error::{Error, ErrorType, Result};
 pub(crate) type RequestHeader = http::request::Parts;
 pub(crate) type ResponseHeader = http::response::Parts;
 
+// Proxy streaming and mirroring also cover gRPC variants such as grpc-web.
+// GRPCRoute matches the narrower native media type in gateway::routes.
+pub(crate) fn has_grpc_prefix(value: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"application/grpc";
+    value
+        .trim_ascii_start()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
 pub(crate) fn response(status: u16) -> Result<ResponseHeader> {
     http::Response::builder()
         .status(status)

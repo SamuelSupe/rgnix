@@ -7,6 +7,7 @@ import hashlib
 import http.server
 import json
 from pathlib import Path
+import select
 import signal
 import socket
 import ssl
@@ -42,7 +43,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             elif self.path == "/sibling":
                 time.sleep(.08)
             websocket = self.path == "/ws"
-            size = BULK if self.path in ("/bulk", "/ws") else (0 if self.path in ("/empty", "/slow-empty") else 32)
+            size = BULK if self.path in ("/bulk", "/ws", "/stall") else (0 if self.path in ("/empty", "/slow-empty") else 32)
             self.send_response(101 if websocket else 200)
             if websocket:
                 key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -52,11 +53,16 @@ class Origin(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
             else:
                 self.send_header("Content-Length", str(size))
+            if self.path == "/stall":
+                self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             if self.path == "/small":
                 self.server.small.set()
             if self.command != "HEAD":
                 for offset in range(0, size, 65536):
+                    if (self.path == "/stall" and not self.server.stalled.is_set()
+                            and not select.select([], [self.connection], [], .02)[1]):
+                        self.server.stalled.set()
                     self.wfile.write(b"x" * min(65536, size - offset))
             self.wfile.flush()
         except OSError:
@@ -75,6 +81,7 @@ def budgets(admin):
 
 def tcp_flush(port, admin, source, finite, tls=False, error_reply=False):
     source.small.clear()
+    source.stalled.clear()
     client = socket.socket()
     if tls:
         context = ssl._create_unverified_context()
@@ -96,8 +103,10 @@ def tcp_flush(port, admin, source, finite, tls=False, error_reply=False):
             client.sendall(peer.data_to_send())
 
         started = time.monotonic()
-        get(1, "/bulk")
-        time.sleep(.05)
+        # A fixed delay can let the small response finish before the shared
+        # socket fills. Wait for backpressure to reach the unbuffered origin.
+        get(1, "/stall")
+        assert source.stalled.wait(1), "bulk response did not block at the origin"
         get(3, "/slow" if error_reply else "/small")
         if not error_reply:
             assert source.small.wait(.3), "small response was never dispatched"
@@ -360,6 +369,7 @@ def main():
     source = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
     source.daemon_threads = True
     source.small = threading.Event()
+    source.stalled = threading.Event()
     threading.Thread(target=source.serve_forever, daemon=True).start()
     measured = []
     try:

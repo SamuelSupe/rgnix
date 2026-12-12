@@ -457,13 +457,7 @@ impl Shared {
             "changing listener addresses or TLS/http2 options requires restart"
         );
         snapshot.version = current.version + 1;
-        for (name, backend) in &mut snapshot.backends {
-            if let Some(previous) = current.backends.get(name)
-                && backend.same_config(previous)
-            {
-                *backend = previous.clone();
-            }
-        }
+        crate::backend::Backend::reuse_on_reload(&mut snapshot.backends, &current.backends);
         snapshot.reindex();
         {
             snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
@@ -986,6 +980,53 @@ mod rcu_hot_reload_tests {
     use crate::model::{Action, Listener, PathMatch, Route, VirtualHost};
     use crate::script::{Decision, PluginConfig, RequestData};
     use std::sync::Weak;
+
+    #[test]
+    fn reload_keeps_inflight_leases_across_new_transports_and_changed_endpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("limits.conf");
+        let compiler = crate::script::Compiler::new().unwrap();
+        let load = |port: u16, extra: &str, limit: usize| {
+            std::fs::write(&path, format!(
+                "http {{
+                    upstream app {{ server 127.0.0.1:{port}; rgnix_max_inflight {limit}; }}
+                    server {{ listen 127.0.0.1:18266; location / {{ proxy_pass http://app; }} {extra} }}
+                }}"
+            )).unwrap();
+            crate::config::load(&path, &compiler, 1).unwrap()
+        };
+        let tls = "location /tls { proxy_pass https://app; }";
+        let shared = Shared::for_test(load(8080, "", 1));
+        let lease = shared.snapshot.load().backends["http://app"]
+            .select("")
+            .unwrap();
+        for port in [8080, 8081] {
+            shared.publish(load(port, tls, 1)).unwrap();
+            let current = shared.snapshot.load();
+            for key in ["app", "http://app", "https://app"] {
+                assert!(
+                    current.backends[key].select("").is_none(),
+                    "{key} port {port}"
+                );
+            }
+        }
+        drop(lease);
+        let current = shared.snapshot.load();
+        let next = current.backends["https://app"].select("").unwrap();
+        assert_eq!(next.address.port(), 8081);
+        assert!(current.backends["http://app"].select("").is_none());
+
+        let shared = Shared::for_test(load(8080, "", 0));
+        let active = shared.snapshot.load().backends["http://app"]
+            .select("")
+            .unwrap();
+        shared.publish(load(8080, tls, 0)).unwrap();
+        shared.publish(load(8080, tls, 1)).unwrap();
+        let current = shared.snapshot.load();
+        assert!(current.backends["https://app"].select("").is_none());
+        drop(active);
+        assert!(current.backends["https://app"].select("").is_some());
+    }
 
     #[test]
     fn rcu_50_hot_reloads_reclaim_old_wasm_modules_and_configs_zero_leak() {

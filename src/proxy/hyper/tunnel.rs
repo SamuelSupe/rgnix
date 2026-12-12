@@ -25,7 +25,7 @@ pub(crate) enum Downstream {
 pub(crate) struct H3Transport {
     pub ready: tokio::sync::oneshot::Receiver<tokio::io::DuplexStream>,
     pub delivered: tokio::sync::oneshot::Receiver<bool>,
-    pub closed: Arc<std::sync::atomic::AtomicBool>,
+    pub write_shutdown: tokio::sync::oneshot::Sender<()>,
 }
 
 #[cfg(feature = "http3")]
@@ -73,13 +73,13 @@ pub(super) async fn run(tunnel: Tunnel, mut guard: Box<RequestGuard>) {
         #[cfg(feature = "http3")]
         let mut delivered = None;
         #[cfg(feature = "http3")]
-        let mut closed = None;
+        let mut write_shutdown = None;
         let downstream: Box<dyn Io> = match tunnel.downstream {
             Downstream::Hyper(upgrade) => Box::new(hyper_util::rt::TokioIo::new(upgrade.await?)),
             #[cfg(feature = "http3")]
             Downstream::H3(upgrade) => {
                 delivered = Some(upgrade.delivered);
-                closed = Some(upgrade.closed);
+                write_shutdown = Some(upgrade.write_shutdown);
                 Box::new(upgrade.ready.await?)
             }
         };
@@ -88,7 +88,7 @@ pub(super) async fn run(tunnel: Tunnel, mut guard: Box<RequestGuard>) {
                 stream: downstream,
                 counts: guard.counts.clone(),
                 #[cfg(feature = "http3")]
-                closed,
+                write_shutdown,
             },
             client_read,
             client_write,
@@ -151,7 +151,7 @@ struct Counted<T> {
     stream: T,
     counts: Arc<Counters>,
     #[cfg(feature = "http3")]
-    closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    write_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
     fn poll_read(
@@ -186,9 +186,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
         let result = Pin::new(&mut self.stream).poll_shutdown(cx);
         #[cfg(feature = "http3")]
         if let Poll::Ready(Ok(())) = result
-            && let Some(closed) = &self.closed
+            && let Some(shutdown) = self.write_shutdown.take()
         {
-            closed.store(true, Ordering::Release);
+            let _ = shutdown.send(());
         }
         result
     }

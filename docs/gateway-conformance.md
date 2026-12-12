@@ -13,7 +13,7 @@ rgnix 使用 Gateway API v1.6.1 的标准 CRD。下表记录实现范围、行�
 | `ReferenceGrant` | 授权跨命名空间引用 Service 或 TLS Secret。授权变更与撤销会重新评估现有路由。 |
 | `BackendTLSPolicy` | 验证上游主机名，支持同命名空间 CA ConfigMap/Secret、系统信任库、上游 PQC 策略及按 TLS 策略隔离连接池。 |
 | HTTP 过滤器 | 支持请求和响应头修改、重定向、URL 重写和每条规则一个镜像。镜像正文上限 64 KiB，发送期限 500 ms。 |
-| 超时与重试 | `HTTPRoute` 支持 `request` 与 `backendRequest` 总期限。默认不重试，可显式配置 `retry.codes`、`attempts` 及 `backoff`。重试受请求可重放性、后端范围与期限约束。 |
+| 超时与重试 | `HTTPRoute` 支持 `request` 与 `backendRequest` 总期限。默认不重试。原生 `retry.codes`、`attempts` 和 `backoff` 需要包含 `rules[].retry` 的 CRD，v1.6.1 标准 CRD 不含此字段。重试受请求可重放性、后端范围与期限约束。 |
 | `RoutePolicy` | rgnix 扩展 CRD（`rgnix.io/v1beta1`，兼容双服务已弃用的 `v1alpha1`）在同一命名空间为单个 HTTPRoute 或 GRPCRoute 附加策略。旧策略优先，检查 `status.ancestors` 获取结果。 |
 
 当前范围之外的能力包括自动置备 Gateway 基础设施、任意监听端口、`ListenerSet`、`TCPRoute`、`TLSRoute`、`UDPRoute`、前端 TLS 客户端证书校验、`ExtensionRef`、后端级过滤器、标准会话持久性字段，以及同一规则中的多个 `RequestMirror` 过滤器。部署、超时和授权细节见 [Gateway API 部署指南（英文）](gateway-api.md)。

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.3 — 2026-12-12 · Patch Release
+
+This patch fixes request handling, cache consistency and controller reconciliation. See the [v1.0.3 release notes](docs/releases/v1.0.3.md) for upgrade guidance and verification.
+
+- Preserve upstream concurrency limits across reloads, merge overlapping DNS weights, age failed DNS answers independently and probe new addresses promptly. Avoid synchronous system trust store reads for plain HTTP probes.
+- Return a complete 504 when a Gateway deadline and upstream headers become ready together before final response delivery.
+- Transfer unread streaming uploads before retry backoff. Limit same-address status retries to native HTTPRoute retry rules. Deliver queued HTTP/3 informational responses before final headers and preserve successful tunnel half-closes across workers. Recognize mixed-case gRPC media types consistently across routing, streaming and accounting.
+- Keep cache fills ordered through eviction, retire incompatible Vary entries across restarts and share inactivity timestamps across workers. Respect rewritten request headers and the age of responses with Expires.
+- Preserve Gateway status ownership and transition times. Avoid redundant Ingress status writes for Service-only load balancer fields. Keep rollout samples associated with their stage and apply precise window and latency thresholds.
+- Handle repeated static file conditions and serve files whose timestamps fall outside the HTTP date range.
+
 ## 1.0.2 — 2026-12-11 · Patch Release
 
 - Add a per-route request body upload deadline (408) and a process-wide byte quota for upload temporary files (503). Both default to disabled. See the [v1.0.2 release notes](docs/releases/v1.0.2.md) and [request buffering guide](docs/proxy-request.md).

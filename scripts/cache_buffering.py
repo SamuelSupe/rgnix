@@ -66,6 +66,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return
         status = 503 if path in self.failed else 200
         body = f"{self.path}|{count}|{self.headers.get('Accept-Language', '')}|{self.headers.get('Authorization', '')}|{self.headers.get('Cookie', '')}".encode() + b"|" + uploaded
+        if path == "/edited" and self.headers.get("Range") == "bytes=0-2":
+            status, body = 206, body[:3]
         if path == "/compressed":
             body = b"z" * (128 * 1024)
         if path in ["/cache-pin", "/cache-timeout"]:
@@ -272,6 +274,11 @@ http {{
         proxy_no_cache $upstream_http_x_no_cache $http_x_no_store $http_authorization $http_cookie $http_range $http_if_none_match;
         add_header X-Cache $upstream_cache_status always;
         location / {{ proxy_pass http://127.0.0.1:{upstream}; }}
+        location /edited {{
+            proxy_pass http://127.0.0.1:{upstream};
+            proxy_set_header Range $http_x_slice;
+            proxy_set_header Cache-Control $http_x_cache_directive;
+        }}
         location /cache-timeout {{ proxy_pass http://127.0.0.1:{upstream}; send_timeout 200ms; }}
         location /compressed {{ proxy_pass http://127.0.0.1:{upstream}; gzip on; gzip_min_length 1; gzip_types text/plain; }}
         location /unbuffered-cache {{ proxy_pass http://127.0.0.1:{upstream}; proxy_buffering off; }}
@@ -415,6 +422,13 @@ http {{
                 check(f"{key} request bypasses shared representation", response[1]["x-cache"] == "BYPASS")
             if not nginx:
                 check("bypassed private requests do not replace public entry", fetch(address, "/basic")[2] == first[2])
+                full = fetch(address, "/edited")
+                partial = fetch(address, "/edited", {"X-Slice": "bytes=0-2"})
+                check("a rewritten Range reaches the origin on a warm cache",
+                      partial[0] == 206 and partial[1]["x-cache"] == "BYPASS" and partial[2] == full[2][:3])
+                bypass = fetch(address, "/edited", {"X-Cache-Directive": "no-store"})
+                check("a rewritten no-store bypasses reads and writes",
+                      bypass[1]["x-cache"] == "BYPASS" and bypass[2] != full[2] and fetch(address, "/edited")[2] == full[2])
             for _ in range(2):
                 fetch(address, "/request-no-store", {"X-No-Store": "1"})
             check("proxy_no_cache request expression prevents publication", Origin.counts["/request-no-store"] == 2)

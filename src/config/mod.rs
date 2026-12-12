@@ -9,7 +9,7 @@ use crate::{model::*, script::Compiler};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{SocketAddr, ToSocketAddrs},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -491,24 +491,18 @@ fn build_route(
             let port = parsed
                 .port_or_known_default()
                 .context("missing upstream port")?;
-            let addresses: Vec<_> = (host.as_str(), port)
-                .to_socket_addrs()?
-                .map(|address| Endpoint { address, weight: 1 })
-                .collect();
-            ensure!(!addresses.is_empty(), "upstream has no resolved addresses");
             let host_header =
                 parsed[url::Position::BeforeHost..url::Position::AfterPort].to_string();
-            let mut resolved = Backend::new(
-                addresses,
+            let resolved = Backend::resolve_origins(
+                vec![crate::backend::Origin {
+                    host: host.clone(),
+                    port,
+                    weight: 1,
+                }],
                 parsed.scheme() == "https",
-                host.clone(),
-                host_header,
-            );
-            resolved.origins.push(crate::backend::Origin {
                 host,
-                port,
-                weight: 1,
-            });
+                host_header,
+            )?;
             snapshot.backends.insert(key.clone(), Arc::new(resolved));
         }
         *backend = key;

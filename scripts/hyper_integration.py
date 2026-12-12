@@ -540,7 +540,10 @@ server {{ listen 127.0.0.1:{auxiliary_config}; http2 on; location / {{ return 20
             check("prepared exact and prefix routes with the same path stay distinct",
                   request(port, "/same")[2] == b"exact-same" and status == 200
                   and prepared_headers["x-prepared"] == "old" and "x-remove" not in prepared_headers)
+            # Both slots may still be settling after the client received the two responses.
+            wait_for(budget, 0)
             check("virtual host selects its route", request(port, "/", headers={"Host": "other.test"})[2] == b"other")
+            wait_for(budget, 0)
             response = request(port, "/rewrite/a%20b?q=x")
             value = json.loads(response[2]); headers = {k.lower(): v for k, v in value["headers"].items()}
             check("URI replacement preserves query and variable expansion", value["path"] == "/base/a%20b?q=x" and headers["x-seen"] == "/rewrite/a%20b?q=x")

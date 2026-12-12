@@ -154,9 +154,7 @@ pub(crate) fn selected_encoding(
         || no_transform
         || small
         || content_type.eq_ignore_ascii_case("text/event-stream")
-        || content_type
-            .get(.."application/grpc".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/grpc"))
+        || crate::headers::has_grpc_prefix(content_type.as_bytes())
         || !policy
             .types
             .iter()

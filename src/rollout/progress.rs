@@ -61,18 +61,14 @@ impl State {
         (key, samples)
     }
     pub(crate) fn sample_report_with_progress(&self) -> (String, Samples, Progress) {
-        let progress = self
-            .progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let key = self.sample_key_at(&progress);
-        let Some(rule) = &self.policy.rollback else {
-            return (key, Samples::default(), progress);
+        // Keep the same lock order as sync_progress so a stage transition cannot
+        // associate the next window's totals with the previous stage's key.
+        let (progress, samples) = {
+            let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let samples = self.current_window().totals;
+            (progress.clone(), samples)
         };
-        let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
-        window.prune(Instant::now(), rule);
-        (key, window.totals, progress)
+        (self.sample_key_at(&progress), samples, progress)
     }
     pub fn policy_hash(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -138,7 +134,9 @@ impl State {
         Ok(())
     }
     pub fn stage_weights(&self) -> Vec<Target> {
-        let stage = self.stage();
+        self.stage_weights_at(self.stage())
+    }
+    fn stage_weights_at(&self, stage: usize) -> Vec<Target> {
         let weights = self.policy.steps.get(stage).map(|step| &step.weights);
         self.policy
             .backends
@@ -203,6 +201,9 @@ impl State {
         Some(progress)
     }
     pub fn progress_diagnostic(&self) -> Value {
-        serde_json::json!({"progress":self.progress(),"weights":self.stage_weights(),"metric_gates":self.policy.metric_gates})
+        self.progress_diagnostic_at(&self.progress())
+    }
+    pub(super) fn progress_diagnostic_at(&self, progress: &Progress) -> Value {
+        serde_json::json!({"progress":progress,"weights":self.stage_weights_at(progress.stage),"metric_gates":self.policy.metric_gates})
     }
 }

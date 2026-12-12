@@ -5,7 +5,7 @@ use futures::{StreamExt, stream};
 use k8s_openapi::{
     api::{
         core::v1::{Event, EventSource, ObjectReference, Service},
-        networking::v1::Ingress,
+        networking::v1::{Ingress, IngressLoadBalancerIngress, IngressPortStatus},
     },
     apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time},
     chrono::Utc,
@@ -170,12 +170,29 @@ impl Reporter {
             Api::<Service>::namespaced(self.client.clone(), &self.options.publish_namespace);
         let service =
             tokio::time::timeout(timeout, services.get(&self.options.publish_service)).await??;
-        let desired = serde_json::to_value(
-            service
-                .status
-                .and_then(|s| s.load_balancer)
-                .unwrap_or_default(),
-        )?;
+        // Service may supply ipMode, which the API server drops from Ingress
+        // status. Compare and publish the same Ingress representation.
+        let desired: Vec<_> = service
+            .status
+            .and_then(|s| s.load_balancer)
+            .and_then(|lb| lb.ingress)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|address| IngressLoadBalancerIngress {
+                ip: address.ip,
+                hostname: address.hostname,
+                ports: address.ports.filter(|p| !p.is_empty()).map(|ports| {
+                    ports
+                        .into_iter()
+                        .map(|p| IngressPortStatus {
+                            port: p.port,
+                            protocol: p.protocol,
+                            error: p.error,
+                        })
+                        .collect()
+                }),
+            })
+            .collect();
         let updates: Vec<_> = ingresses
             .iter()
             .map(|ingress| {
@@ -211,7 +228,11 @@ impl Reporter {
         Ok(())
     }
 
-    async fn update_ingress(&self, ingress: &Ingress, desired: &serde_json::Value) -> Result<()> {
+    async fn update_ingress(
+        &self,
+        ingress: &Ingress,
+        desired: &[IngressLoadBalancerIngress],
+    ) -> Result<()> {
         let namespace = ingress.namespace().unwrap_or_default();
         let api = Api::<Ingress>::namespaced(self.client.clone(), &namespace);
         let Some(current) = api.get_opt(&ingress.name_any()).await? else {
@@ -229,17 +250,20 @@ impl Reporter {
         {
             return Ok(());
         }
-        if serde_json::to_value(
-            current
-                .status
-                .as_ref()
-                .and_then(|s| s.load_balancer.as_ref()),
-        )? == *desired
-        {
+        let published = current
+            .status
+            .as_ref()
+            .and_then(|s| s.load_balancer.as_ref())
+            .and_then(|lb| lb.ingress.as_deref())
+            .unwrap_or_default();
+        if published == desired {
             return Ok(());
         }
         // Merge-patch needs an explicit null to withdraw a previously published address.
-        let patch = serde_json::json!({"metadata":{"resourceVersion":current.resource_version()},"status":{"loadBalancer":{"ingress":desired.get("ingress")}}});
+        let patch = serde_json::json!({
+            "metadata": {"resourceVersion": current.resource_version()},
+            "status": {"loadBalancer": {"ingress": (!desired.is_empty()).then_some(desired)}}
+        });
         match api
             .patch_status(
                 &ingress.name_any(),

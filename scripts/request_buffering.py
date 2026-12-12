@@ -336,6 +336,14 @@ proxy_cache_path {root}/cache keys_zone=qa:1m max_size=1m use_temp_path=off;
                 check("proxy_request_buffering off starts forwarding before upload EOF", True)
                 sock.sendall(payload[100:])
                 check("streamed uploads preserve the body", json.loads(raw_response(sock)[1])["sha256"] == sha)
+            if not args.nginx:
+                seen = Origin.seen["/large"]
+                with raw_upload(port, "/large", len(payload), payload[:100],
+                                b"Content-Type: Application/GRPC+proto; charset=utf-8\r\n") as sock:
+                    wait_for(lambda: Origin.seen["/large"] > seen)
+                    sock.sendall(payload[100:])
+                    check("mixed-case gRPC stays streaming on a buffered route and preserves the body",
+                          json.loads(raw_response(sock)[1])["sha256"] == sha)
             with raw_upload(port, "/idle", len(payload), b"x") as sock:
                 try:
                     status = raw_response(sock)[0]

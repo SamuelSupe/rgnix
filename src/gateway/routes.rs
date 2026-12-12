@@ -20,6 +20,8 @@ pub struct Policy {
     pub listener_port: u16,
     pub mirror: Option<MirrorPolicy>,
     pub timeouts: super::timeouts::Budgets,
+    /// Only HTTPRoute rule.retry allows status retries on an already tried address.
+    pub native_retry: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -358,6 +360,7 @@ fn strip_raw_prefix<'a>(raw_path: &'a str, match_prefix: &str) -> Option<&'a str
 pub fn filters(rule: &Rule, port: u16, prefix: bool) -> Result<Policy> {
     let mut policy = Policy {
         listener_port: port,
+        native_retry: rule.retry.is_some(),
         timeouts: rule
             .timeouts
             .as_ref()
@@ -625,9 +628,9 @@ impl Match {
         if entry.grpc {
             if request.method != "POST"
                 || !request.headers.get("content-type").is_some_and(|v| {
-                    v.split(';').next().is_some_and(|t| {
-                        t == "application/grpc" || t.starts_with("application/grpc+")
-                    })
+                    v.split([';', '+'])
+                        .next()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/grpc"))
                 })
             {
                 return false;

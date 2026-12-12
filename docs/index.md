@@ -2,7 +2,7 @@
 
 Rust HTTP 服务、反向代理和 Kubernetes Ingress/Gateway API 控制器。支持一组 [NGINX 风格指令](compatibility.md)，可独立运行，也可在 Kubernetes 中管理路由。路由插件可以使用 RGL 或 Rust Wasm SDK。
 
-**v1.0.2** 增加路由级请求体上传总时限和实例级上传临时文件总配额。两项能力可按需启用。[v1.0.2 版本说明](releases/v1.0.2.md) · [配置示例](proxy-request.md) · [升级至 1.0](upgrade-1.0.md) · [English guide](en/index.md)
+**v1.0.3** 修复了热重载后上游并发限制失效、重试时丢失上传内容、缓存返回旧响应和灰度发布样本跨阶段混用等问题。[v1.0.3 版本说明](releases/v1.0.3.md) · [安装与校验](install-binary.md) · [升级至 1.0](upgrade-1.0.md) · [English guide](en/index.md)
 
 ## 开始使用
 

@@ -44,12 +44,13 @@ pub(super) fn condition(
 }
 
 fn stable_conditions(new: &mut Value, old: &Value) {
-    if let Some(conditions) = new["conditions"].as_array_mut() {
+    if let Some(conditions) = new.get_mut("conditions").and_then(Value::as_array_mut) {
         for condition in conditions {
             if let Some(previous) = old["conditions"].as_array().and_then(|cs| {
                 cs.iter()
                     .find(|c| c["type"] == condition["type"] && c["status"] == condition["status"])
-            }) {
+            }) && previous["lastTransitionTime"].is_string()
+            {
                 condition["lastTransitionTime"] = previous["lastTransitionTime"].clone();
             }
         }
@@ -59,17 +60,36 @@ fn stable_conditions(new: &mut Value, old: &Value) {
         ("parents", "parentRef"),
         ("ancestors", "ancestorRef"),
     ] {
-        if let Some(entries) = new[array].as_array_mut() {
+        if let Some(entries) = new.get_mut(array).and_then(Value::as_array_mut) {
             for entry in entries {
-                if let Some(previous) = old[array]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|item| item[key] == entry[key]))
-                {
+                if let Some(previous) = old[array].as_array().and_then(|items| {
+                    items.iter().find(|item| {
+                        item[key] == entry[key] && item["controllerName"] == entry["controllerName"]
+                    })
+                }) {
                     stable_conditions(entry, previous);
                 }
             }
         }
     }
+}
+
+fn merge_owned_entries(
+    desired: &mut Vec<Value>,
+    current: &[Value],
+    owned: impl Fn(&Value) -> bool,
+) {
+    // Each Gateway reconciles independently. Prepending its entries on every pass
+    // makes two otherwise converged controllers continually reorder each other.
+    let mut replacements = std::mem::take(desired).into_iter();
+    for entry in current {
+        if !owned(entry) {
+            desired.push(entry.clone());
+        } else if let Some(next) = replacements.next() {
+            desired.push(next);
+        }
+    }
+    desired.extend(replacements);
 }
 
 async fn refresh_leadership(client: &Client, options: &Options, shared: &Shared) -> bool {
@@ -128,6 +148,7 @@ async fn publish(
     {
         status["addresses"] = addresses.clone();
     }
+    stable_conditions(&mut status, &current.data["status"]);
     if update.kind.ends_with("Route")
         || update.kind == "BackendTLSPolicy"
         || update.kind == super::route_policy::POLICY_KIND
@@ -142,19 +163,16 @@ async fn publish(
         // Merge this controller's parent entries while retaining other implementations' status.
         let desired = status[array].as_array_mut().unwrap();
         if let Some(parents) = current.data["status"][array].as_array() {
-            desired.extend(
-                parents
-                    .iter()
-                    .filter(|p| {
-                        p["controllerName"] != CONTROLLER
-                            || !owns_parent(&p[reference], &current, options)
-                    })
-                    .cloned(),
-            );
+            merge_owned_entries(desired, parents, |p| {
+                p["controllerName"] == CONTROLLER && owns_parent(&p[reference], &current, options)
+            });
         }
     }
-    stable_conditions(&mut status, &current.data["status"]);
-    if status == current.data["status"] {
+    if status.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .all(|(key, value)| current.data["status"].get(key) == Some(value))
+    }) {
         return Ok(());
     }
     let patch = json!({"metadata":{"resourceVersion":current.resource_version()},"status":status});
@@ -293,5 +311,44 @@ pub(super) async fn run(
             _ = shutdown.changed() => break,
             _ = reconcile(&client, &options, policy_version, &shared, updates) => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_status_preserves_each_controllers_transition_without_adding_fields() {
+        let parent = |controller: &str, time: &str| {
+            json!({
+                "controllerName": controller,
+                "parentRef": {"name": "edge"},
+                "conditions": [{"type": "Accepted", "status": "True", "lastTransitionTime": time}]
+            })
+        };
+        let old = json!({"parents": [
+            parent("example.test/other", "2026-11-01T00:00:00Z"),
+            parent(CONTROLLER, "2026-11-02T00:00:00Z")
+        ]});
+        let mut new = old.clone();
+        new["parents"][1]["conditions"][0]["lastTransitionTime"] = json!("2026-12-01T00:00:00Z");
+        stable_conditions(&mut new, &old);
+        assert_eq!(new, old);
+
+        let mut changed = json!({"parents": [parent(CONTROLLER, "2026-12-01T00:00:00Z")]});
+        changed["parents"][0]["conditions"][0]["status"] = json!("False");
+        let expected = changed.clone();
+        stable_conditions(&mut changed, &old);
+        assert_eq!(changed, expected);
+
+        let mut ours = vec![old["parents"][1].clone()];
+        let current = old["parents"].as_array().unwrap();
+        let owned = |entry: &Value| entry["controllerName"] == CONTROLLER;
+        merge_owned_entries(&mut ours, current, owned);
+        assert_eq!(&ours, current);
+        let mut detached = Vec::new();
+        merge_owned_entries(&mut detached, current, owned);
+        assert_eq!(detached, [current[0].clone()]);
     }
 }

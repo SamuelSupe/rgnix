@@ -81,14 +81,16 @@ location / {
 | `ip_hash` | 对解析后的客户端 IP 做稳定哈希 |
 | `rgnix_balance hash KEY` | 加权 rendezvous 哈希；KEY 同流量预算选择器 |
 | `rgnix_balance sticky COOKIE` | 自动签发 32 位随机十六进制 Cookie，后续稳定选择后端；没有服务端会话表 |
-| `rgnix_max_inflight N` | 后端总活动请求预算，默认 0 不单独限制，最大 1,000,000；超额 503 |
+| `rgnix_max_inflight N` | 同一 upstream 的总活动请求预算，默认 0 不单独限制，最大 1,000,000。HTTP、HTTPS 和不同探测配置共享额度。热重载新增传输方式、切换端点或开始限流时，旧请求仍占用额度，超额的新请求返回 503 |
 | `rgnix_health_check PATH [interval=10s] [timeout=1s] [status=200]` | GET 探测；interval 1s..1h、timeout 1ms..30s，期望状态 200..399 |
 
 黏性 Cookie 使用 Path=/、Max-Age=86400、HttpOnly、SameSite=Lax；HTTPS 增加 Secure。不同服务应使用不同 Cookie 名。后端摘除时哈希选择另一个健康节点，恢复后可能返回原节点；不是业务会话复制或永久后端绑定。
 
-主动检查默认关闭；启用后新节点在首次成功探测前不可选，之后按每次结果摘除/恢复。探测沿用路由的协议、SNI、CA 和客户端证书；不同 TLS 设置使用独立健康状态。探测为 HTTP GET，不是 gRPC Health Checking RPC。被动故障隔离同时生效；文件模式 Hyper 的请求切换遵守[重试安全边界](proxy-request.md)。
+主动检查默认关闭。启用后新节点在首次成功探测前不可选，之后按每次结果摘除或恢复。探测使用 HTTP GET，不跟随重定向。明文 HTTP 探测不加载系统根证书，HTTPS 探测沿用路由的 SNI、CA 和客户端证书，不同 TLS 设置使用独立健康状态。探测不调用 gRPC Health Checking RPC。被动故障隔离同时生效，文件模式 Hyper 的请求切换遵守[重试安全边界](proxy-request.md)。
 
-域名在初次加载时使用系统解析，运行期间在控制面按 DNS TTL 刷新 A/AAAA；刷新间隔限制为 1s..1h。固定 IP 不做 DNS 请求。每次查询最多等待 2s，失败后约 5s 重试，最多保留上次成功答案 60s，随后撤下过期地址。地址替换不取消已经选定旧地址的请求。Kubernetes Service 后端完全使用 EndpointSlice，不依赖这套 DNS 刷新。
+域名在初次加载时使用系统解析，运行期间在控制面按 DNS TTL 刷新 A/AAAA，刷新间隔限制为 1s..1h。固定 IP 不做 DNS 请求。每次查询最多等待 2s，失败后约 5s 重试。每个域名单独保留最近一次成功答案最多 60s，包括启动时的解析结果。其他域名已撤下的地址不会因本次失败而保留。
+
+同一条 `server` 记录内的重复地址只计一次。多条记录指向同一 IP 和端口时合并权重，共用该端点的健康状态。DNS 新增端点会安排尽快探测，启用主动检查时仍需探测成功才能接流量。地址替换不取消已经选定旧地址的请求。Kubernetes Service 后端完全使用 EndpointSlice，不依赖这套 DNS 刷新。
 
 ## JWT、外部认证及客户端证书
 
@@ -200,6 +202,6 @@ trace 支持 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT/HEADERS/CERTIFICATE/TIMEOUT/PRO
 
 源码已加入预置数据面的 [Gateway API](gateway-api.md)、[迁移工具](migration.md)和[正式发行流水线](releases.md)。Gateway 预览支持 GatewayClass、Gateway、HTTPRoute、GRPCRoute 和 ReferenceGrant；尚未获得上游 conformance 认证，有效插件与策略已使用绑定 UID 的 ConfigMap 检查点持久化；异步写入边界及不支持的字段见兼容说明。
 
-v0.7.0 支持[代理响应缓存与缓冲](proxy-cache.md)、[可选 HTTP/3](hyper-experimental.md#可选-http3)，以及[正则 location 和受限 rewrite](compatibility.md)。嵌套或命名 location、`map`、`if`、OpenResty Lua 模块和 Gateway 基础设施自动置备仍超出支持范围。
+rgnix 支持[代理响应缓存与缓冲](proxy-cache.md)、[可选 HTTP/3](hyper-experimental.md#可选-http3)，以及[正则 location 和受限 rewrite](compatibility.md)。嵌套或命名 location、`map`、`if`、OpenResty Lua 模块和 Gateway 基础设施自动置备仍超出支持范围。
 
 命名空间配额、Service 灰度、镜像、自动回退、管理角色和日志字段策略参见[平台策略及变更管理](platform-policies.zh-CN.md)。

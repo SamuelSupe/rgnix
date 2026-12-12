@@ -291,28 +291,51 @@ async fn handle(
     request.extensions_mut().insert(sender);
     let response = super::request::serve(&listener, request, peer, state);
     tokio::pin!(response);
-    let mut hints_open = true;
-    let response = loop {
-        tokio::select! {
-            biased;
-            hint = std::future::poll_fn(|cx| hints.poll_recv(cx)), if hints_open => {
-                if let Some(hint) = hint {
-                    let timeout = hint.extensions().get::<hyper::ext::H2Timeouts>().map_or(Duration::from_secs(60), |t| t.write);
-                    let idle = std::time::Instant::now() + timeout;
-                    let deadline = hint.extensions().get::<ResponseDeadline>().map_or(idle, |d| idle.min(d.0));
-                    let result = tokio::time::timeout_at(deadline.into(), send.send_response(hint)).await
-                        .map_err(anyhow::Error::from).and_then(|r| r.map_err(Into::into));
-                    if let Err(error) = result {
-                        send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                        return Err(error);
-                    }
-                } else { hints_open = false; }
-            }
-            response = &mut response => break response.unwrap(),
+    let mut completed = None;
+    while let Some(hint) = next_hint(response.as_mut(), &mut hints, &mut completed).await {
+        let timeout = hint
+            .extensions()
+            .get::<hyper::ext::H2Timeouts>()
+            .map_or(Duration::from_secs(60), |t| t.write);
+        let idle = std::time::Instant::now() + timeout;
+        let deadline = hint
+            .extensions()
+            .get::<ResponseDeadline>()
+            .map_or(idle, |d| idle.min(d.0));
+        let result = tokio::time::timeout_at(deadline.into(), send.send_response(hint))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r.map_err(Into::into));
+        if let Err(error) = result {
+            send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            return Err(error);
         }
-    };
+    }
     drop(hints);
-    deliver(response, &mut send).await
+    deliver(completed.unwrap().unwrap(), &mut send).await
+}
+
+async fn next_hint<T>(
+    mut response: std::pin::Pin<&mut impl Future<Output = T>>,
+    hints: &mut hyper::ext::InformationalReceiver,
+    completed: &mut Option<T>,
+) -> Option<http::Response<()>> {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| {
+        // Polling the service can enqueue 1xx responses and complete in the same
+        // turn. Drain the queue before final headers without waiting for clones.
+        if completed.is_none()
+            && let Poll::Ready(result) = response.as_mut().poll(cx)
+        {
+            *completed = Some(result);
+        }
+        match hints.poll_recv(cx) {
+            Poll::Ready(Some(hint)) => Poll::Ready(Some(hint)),
+            _ if completed.is_some() => Poll::Ready(None),
+            _ => Poll::Pending,
+        }
+    })
+    .await
 }
 
 async fn deliver(
@@ -378,14 +401,14 @@ async fn handle_tunnel(
 ) -> Result<()> {
     let (ready, upgrade) = tokio::sync::oneshot::channel();
     let (mut delivered, delivery) = tokio::sync::oneshot::channel();
-    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (write_shutdown, shutdown_complete) = tokio::sync::oneshot::channel();
     request
         .extensions_mut()
         .insert(super::tunnel::H3Upgrade(Arc::new(Mutex::new(Some(
             super::tunnel::H3Transport {
                 ready: upgrade,
                 delivered: delivery,
-                closed: closed.clone(),
+                write_shutdown,
             },
         )))));
     let response = super::request::serve(
@@ -447,11 +470,12 @@ async fn handle_tunnel(
                 )
                 .await??;
             }
-            // Dropping a failed duplex bridge also produces EOF. Only a completed
-            // upstream half-close is an orderly QUIC FIN; errors require RESET_STREAM.
-            if !closed.load(std::sync::atomic::Ordering::Acquire) {
-                anyhow::bail!("HTTP/3 tunnel transport failed");
-            }
+            // Duplex shutdown wakes the reader before poll_shutdown returns on
+            // another worker. Wait for its outcome: dropping a failed bridge
+            // also produces EOF, but only an orderly half-close permits QUIC FIN.
+            shutdown_complete
+                .await
+                .map_err(|_| anyhow::anyhow!("HTTP/3 tunnel transport failed"))?;
             tokio::time::timeout(settings.write, send.finish()).await??;
             Ok::<_, anyhow::Error>(())
         };
@@ -471,5 +495,32 @@ async fn handle_tunnel(
     }
     let _ = delivered.send(result.is_ok());
     result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_hints_precede_a_final_response_ready_in_the_same_poll() -> Result<()> {
+    let (sender, mut hints) = hyper::ext::SendInformational::channel();
+    let response = async {
+        for status in [102, 103] {
+            sender
+                .try_send(http::Response::builder().status(status).body(()).unwrap())
+                .unwrap();
+        }
+        200
+    };
+    let mut statuses = Vec::new();
+    tokio::pin!(response);
+    let mut completed = None;
+    while let Some(hint) = tokio::time::timeout(
+        Duration::from_secs(1),
+        next_hint(response.as_mut(), &mut hints, &mut completed),
+    )
+    .await?
+    {
+        statuses.push(hint.status().as_u16());
+    }
+    statuses.push(completed.unwrap());
+    assert_eq!(statuses, [102, 103, 200]);
     Ok(())
 }

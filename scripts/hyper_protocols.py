@@ -76,7 +76,10 @@ class H2Echo(socketserver.BaseRequestHandler):
                     connection.send_headers(event.stream_id, [(":status", "200")])
                 elif isinstance(event, DataReceived):
                     connection.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
-                    connection.send_data(event.stream_id, event.data)
+                    # StreamEnded sends FIN. Echoing an empty last DATA frame
+                    # separately would add an empty non-final frame per tunnel.
+                    if event.data:
+                        connection.send_data(event.stream_id, event.data)
                 elif isinstance(event, StreamEnded):
                     connection.send_data(event.stream_id, b"", end_stream=True)
             self.request.sendall(connection.data_to_send())
@@ -232,15 +235,14 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
             self.headers_ready = {}
             self.handshake = None
             self.statuses = []
-            self.resets = {}
 
         def quic_event_received(self, event):
             if isinstance(event, HandshakeCompleted):
                 self.handshake = event
             elif isinstance(event, StreamReset):
-                self.resets[event.stream_id] = event.error_code
-                if event.stream_id in self.responses and event.stream_id not in self.headers_ready:
-                    future = self.responses[event.stream_id][0]
+                if event.stream_id in self.responses:
+                    ready = self.headers_ready.get(event.stream_id)
+                    future = ready if ready is not None and not ready.done() else self.responses[event.stream_id][0]
                     if not future.done(): future.set_exception(ConnectionResetError(event.error_code))
             elif isinstance(event, ConnectionTerminated):
                 for future, _, _ in self.responses.values():
@@ -284,7 +286,7 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
             finally:
                 self.responses.pop(stream, None)
 
-        async def tunnel(self, authority, path=None, protocol=None, payload=b"opaque-h3", extra=(), half_close=False):
+        async def tunnel(self, authority, path=None, protocol=None, payload=b"opaque-h3", extra=(), half_close=False, wait_for_reset=False):
             stream = self._quic.get_next_available_stream_id()
             loop = asyncio.get_running_loop()
             completed, ready = loop.create_future(), loop.create_future()
@@ -299,6 +301,13 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
                 headers = await asyncio.wait_for(ready, 3)
                 if headers[b":status"] != b"200":
                     return headers, b""
+                if wait_for_reset:
+                    # The client's observation of a QUIC reset can lag the server's idle timeout.
+                    try:
+                        await asyncio.wait_for(completed, 1)
+                    except ConnectionResetError as error:
+                        return headers, error.args[0]
+                    raise AssertionError("idle tunnel ended with FIN instead of a reset")
                 if payload is None:
                     return headers, stream
                 self.http.send_data(stream, payload, end_stream=not half_close)
@@ -347,6 +356,15 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
         for path in ["/ws", "/ws-h2", "/ws-auto"]:
             headers, body = await client.tunnel("example.test", path, "websocket", b"\x81\x00")
             check("HTTP/3 WebSocket forwards through " + path, headers[b":status"] == b"200" and body == b"\x81\x00")
+        # Reader EOF and successful upstream shutdown may run on different workers.
+        replies = []
+        for _ in range(16):
+            replies.extend(await asyncio.gather(*(
+                client.tunnel("example.test", path, "websocket", b"\x81\x00")
+                for path in ["/ws", "/ws-auto", "/ws-h2"] * 2
+            )))
+        check("HTTP/3 concurrent WebSocket half-closes deliver the last frame and FIN",
+              all(h[b":status"] == b"200" and data == b"\x81\x00" for h, data in replies))
         check("HTTP/3 WebSocket enforces route access rules", (await client.tunnel("example.test", "/ws-denied", "websocket"))[0][b":status"] == b"403")
         check("HTTP/3 WebSocket executes RGL before opening the upstream", (await client.tunnel("example.test", "/ws-rgl", "websocket", extra=[(b"x-deny", b"1")]))[0][b":status"] == b"403")
         headers, stream = await client.tunnel("example.test", "/ws-limited", "websocket", payload=None)
@@ -357,9 +375,8 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
         await asyncio.sleep(.1)
         headers, body = await client.tunnel("example.test", "/ws-limited", "websocket", b"\x81\x00")
         check("HTTP/3 cancellation releases the tunnel concurrency lease", headers[b":status"] == b"200" and body == b"\x81\x00")
-        headers, stream = await client.tunnel(raw, payload=None)
-        await asyncio.sleep(.3)
-        check("HTTP/3 idle tunnel failures reset their stream instead of sending a successful FIN", headers[b":status"] == b"200" and client.resets.get(stream) == 0x10c)
+        headers, reset_code = await client.tunnel(raw, wait_for_reset=True)
+        check("HTTP/3 idle tunnel failures reset their stream instead of sending a successful FIN", headers[b":status"] == b"200" and reset_code == 0x10c)
         check("HTTP/3 unknown CONNECT protocol returns 501", (await client.tunnel("example.test", "/ws", "unknown"))[0][b":status"] == b"501")
         check("HTTP/3 rejected tunnels do not disrupt sibling requests", (await client.get("/health"))[1] == b"alive")
     check("HTTP/3 issues bounded session resumption tickets", len(tickets) == 2)

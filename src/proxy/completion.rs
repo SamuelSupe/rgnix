@@ -153,7 +153,7 @@ impl Proxy {
             .request
             .headers
             .get("content-type")
-            .is_some_and(|v| v.starts_with("application/grpc"));
+            .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
         let grpc_status = grpc.then(|| {
             ctx.grpc_status.unwrap_or(match status {
                 401 => 16,

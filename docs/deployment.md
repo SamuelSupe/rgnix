@@ -27,18 +27,18 @@ Helm 默认关闭 `shutdown.enabled`。开启后，`preStop` 在专用 `emptyDir
 `Dockerfile` 使用 Rust 1.100.1 / Debian 13（Trixie，OpenSSL 3.5 LTS） 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:0.7.0 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:1.0.3 .
 ```
 
 双架构 OCI 镜像构建（需要 buildx 以及本机或远端相应架构 builder）：
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:0.7.0 \
-  --output type=oci,dest=rgnix-0.7.0.oci.tar .
+  -t YOUR_REGISTRY/rgnix:1.0.3 \
+  --output type=oci,dest=rgnix-1.0.3.oci.tar .
 ```
 
-本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:0.7.0` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
+本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:1.0.3` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
 
 开启 `reportReplicas: true` 后，可以用 [副本发布状态与 CLI 等待门禁](publication.md)确认各副本已经采用目标配置。
 
@@ -50,7 +50,7 @@ Gateway API 使用独立的 `rgnix gateway` / Helm `mode=gateway`，其 CRD、�
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.7.0 --namespace rgnix-system --create-namespace \
+  --version 1.0.3 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
@@ -123,7 +123,7 @@ Event 仅在 API 确认创建成功后去重，按 Ingress UID、原因和诊断
 
 ### Lease 与地址回写
 
-两个副本都维护数据面，Lease 用于状态回写与灰度阶段推进。Lease 位于 publish-service 的命名空间，名为 `CLASS-leader`，30 秒租期；身份默认 POD_NAME。领导者把 `--publish-service namespace/name` 的 `status.loadBalancer` 地址复制到所选 Ingress，撤销地址时清空旧值。状态更新使用 resourceVersion，资源删除和冲突不覆盖新版本。灰度回退在触发副本立即生效，不等待选主。
+两个副本都维护数据面，Lease 用于状态回写与灰度阶段推进。Lease 位于 publish-service 的命名空间，名为 `CLASS-leader`，租期 30 秒，身份默认 POD_NAME。领导者把 `--publish-service namespace/name` 的负载均衡地址、主机名和端口状态写入所选 Ingress，撤销地址时清空旧值。控制器仅比较 Ingress 支持的字段。地址列表已一致时跳过写入，包括仅变更 Service 特有字段 `ipMode` 的情况。状态更新使用 resourceVersion，资源删除和冲突不覆盖新版本。灰度回退在触发副本立即生效，不等待选主。
 
 在本地 kubeconfig 下也可运行：
 
@@ -211,6 +211,8 @@ RGNIX_IMAGE_REPOSITORY=rgnix RGNIX_IMAGE_TAG=hyper-dev python3 scripts/product_k
 ```
 
 脚本只接受专用命名空间，并要求现有 namespace 带 `rgnix-qa=true`；使用专属 IngressClass，不修改其他 controller 或工作负载。它会创建两个 NGINX 后端、插件、临时证书，执行删除/恢复和滚动升级。结束后保留环境便于检查。QA 的 LoadBalancerClass 为 `rgnix.io/acceptance`、禁用 NodePort，通过 port-forward 和集群内 Service 验证；地址 `192.0.2.10` 仅是 status 回写测试数据，不是真实公网 LB。
+
+滚动升级完成时，已退出的 Pod 可能仍持有最长 30 秒的 Lease。验收脚本先等待在运行且未进入终止流程的副本持有 Lease，再分别验证地址发布、撤销和主动删除主副本后的选主。读取 Ingress 失败时，脚本会报错，避免把读取失败当成地址已清空。
 
 随后运行 product_kubernetes.py 会在同一 QA 命名空间创建 HTTP/TLS 业务 fixture、认证资源和真实 OpenTelemetry Collector，并升级测试控制器以验证 Helm 参数、策略恢复、Secret/Service 撤销和 traces。它不适用于业务命名空间。运行镜像需要集群预先可用；应用 fixture 使用 python:3.13-alpine，Collector 使用 0.123.0。
 

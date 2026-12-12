@@ -341,7 +341,7 @@ pub struct State {
 }
 #[derive(Default)]
 struct Window {
-    samples: VecDeque<(Instant, bool, u64)>,
+    samples: VecDeque<(Instant, bool, bool)>,
     totals: Samples,
     rolled_back: bool,
     reason: String,
@@ -351,13 +351,13 @@ impl Window {
         while self
             .samples
             .front()
-            .is_some_and(|s| now.duration_since(s.0).as_secs() > rule.window_seconds)
+            .is_some_and(|s| now.duration_since(s.0) > Duration::from_secs(rule.window_seconds))
             || self.samples.len() > 10000
         {
-            let (_, failed, elapsed) = self.samples.pop_front().unwrap();
+            let (_, failed, slow) = self.samples.pop_front().unwrap();
             self.totals.count -= 1;
             self.totals.errors -= u64::from(failed);
-            self.totals.slow -= u64::from(rule.max_p95_ms.is_some_and(|limit| elapsed > limit));
+            self.totals.slow -= u64::from(slow);
         }
     }
 }
@@ -572,11 +572,13 @@ impl State {
             return false;
         }
         let now = Instant::now();
-        let elapsed = elapsed.as_millis().min(u64::MAX as u128) as u64;
-        window.samples.push_back((now, failed, elapsed));
+        let slow = rule
+            .max_p95_ms
+            .is_some_and(|limit| elapsed > Duration::from_millis(limit));
+        window.samples.push_back((now, failed, slow));
         window.totals.count += 1;
         window.totals.errors += u64::from(failed);
-        window.totals.slow += u64::from(rule.max_p95_ms.is_some_and(|limit| elapsed > limit));
+        window.totals.slow += u64::from(slow);
         window.prune(now, rule);
         let samples = window.totals;
         if samples.count < rule.min_requests as u64 {
@@ -599,12 +601,32 @@ impl State {
         }
         false
     }
+    fn current_window(&self) -> std::sync::MutexGuard<'_, Window> {
+        let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rule) = &self.policy.rollback {
+            window.prune(Instant::now(), rule);
+        }
+        window
+    }
     pub fn diagnostic(&self) -> serde_json::Value {
-        let w = self.window.lock().unwrap_or_else(|e| e.into_inner());
-        let mut result = serde_json::json!({"kind":self.kind,"policy":self.policy,"rolled_back":w.rolled_back,"reason":w.reason,"samples":w.samples.len()});
-        drop(w);
-        result["release"] = self.progress_diagnostic();
-        result
+        let (progress, rolled_back, reason, samples) = {
+            let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let w = self.current_window();
+            (
+                progress.clone(),
+                w.rolled_back,
+                w.reason.clone(),
+                w.totals.count,
+            )
+        };
+        serde_json::json!({
+            "kind": self.kind,
+            "policy": self.policy,
+            "rolled_back": rolled_back,
+            "reason": reason,
+            "samples": samples,
+            "release": self.progress_diagnostic_at(&progress),
+        })
     }
 }
 

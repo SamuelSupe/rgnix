@@ -38,10 +38,7 @@ pub(super) enum Decision {
     Forward(Option<Session>),
 }
 
-pub(super) fn has_bypass_request_headers(
-    headers: &HeaderMap,
-    vary_headers: Option<&HeaderMap>,
-) -> bool {
+pub(super) fn has_bypass_request_headers(headers: &HeaderMap) -> bool {
     [
         header::AUTHORIZATION,
         header::COOKIE,
@@ -54,16 +51,13 @@ pub(super) fn has_bypass_request_headers(
     ]
     .iter()
     .any(|name| headers.contains_key(name))
-        || vary_headers.is_some_and(|v| {
-            v.contains_key(header::AUTHORIZATION) || v.contains_key(header::COOKIE)
-        })
         || headers
             .get_all(header::CACHE_CONTROL)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
             .any(|v| {
-                let directive = v.trim().split('=').next().unwrap_or("");
+                let directive = v.split('=').next().unwrap_or("").trim();
                 directive.eq_ignore_ascii_case("no-cache")
                     || directive.eq_ignore_ascii_case("no-store")
             })
@@ -275,7 +269,8 @@ pub(super) async fn begin(
         || upgrade
         || !empty_body
         || !["GET", "HEAD"].contains(&ctx.request.method.as_str())
-        || has_bypass_request_headers(headers, Some(vary_headers));
+        || has_bypass_request_headers(headers)
+        || (!std::ptr::eq(headers, vary_headers) && has_bypass_request_headers(vary_headers));
     if bypass {
         ctx.cache_status = Some("BYPASS");
         return Decision::Forward(None);
@@ -543,9 +538,11 @@ impl Session {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
-            .to_ascii_lowercase();
-        if content_type.starts_with("application/grpc")
-            || content_type.starts_with("text/event-stream")
+            .trim_start();
+        if crate::headers::has_grpc_prefix(content_type.as_bytes())
+            || content_type
+                .get(.."text/event-stream".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/event-stream"))
         {
             return None;
         }

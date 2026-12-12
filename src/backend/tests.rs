@@ -232,9 +232,11 @@ async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases()
     Ok(())
 }
 
-#[tokio::test]
-async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_dns() -> Result<()>
-{
+async fn changing_dns() -> Result<(
+    hickory_resolver::TokioResolver,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
     use hickory_resolver::{
         config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
         net::runtime::TokioRuntimeProvider,
@@ -310,8 +312,13 @@ async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_
         hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
     builder.options_mut().cache_size = 0;
-    let resolver = builder.build()?;
+    Ok((builder.build()?, failing_ip, task))
+}
 
+#[tokio::test]
+async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_dns() -> Result<()>
+{
+    let (resolver, failing_ip, task) = changing_dns().await?;
     let mut backend = Backend::new(vec![], false, "mix.test".into(), "mix.test".into());
     backend.origins = vec![
         Origin {
@@ -408,6 +415,142 @@ async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_
     dns_only.maintain(Some(&resolver)).await;
     assert!(current_addrs(&dns_only).is_empty());
 
+    // A sibling with no successful answers must not preserve withdrawn addresses
+    // of the healthy name when that name returns a different answer.
+    let mut partial = Backend::new(vec![], false, "mixed".into(), "mixed".into());
+    partial.origins = vec![
+        Origin {
+            host: "missing.test".into(),
+            port: 8080,
+            weight: 1,
+        },
+        Origin {
+            host: "failing.test".into(),
+            port: 8080,
+            weight: 1,
+        },
+    ];
+    for octet in [4, 5] {
+        failing_ip.store(octet, Ordering::Relaxed);
+        partial.pool.lock().unwrap().next_dns = Instant::now();
+        partial.maintain(Some(&resolver)).await;
+        assert_eq!(
+            current_addrs(&partial),
+            [format!("127.0.0.{octet}:8080").parse::<SocketAddr>()?]
+        );
+    }
+
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_first_failure_keeps_only_the_initial_answers_of_that_origin() -> Result<()> {
+    let (resolver, _, task) = changing_dns().await?;
+    let initial = Backend::resolve_origins(
+        vec![Origin {
+            host: "localhost".into(),
+            port: 8080,
+            weight: 1,
+        }],
+        false,
+        "app".into(),
+        "app".into(),
+    )?;
+    let mut backend = initial.transport(true, "app".into(), "app".into());
+    backend.origins[0].host = "missing.test".into();
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(backend.observation().endpoints, initial.endpoints.len());
+    {
+        let mut pool = backend.pool.lock().unwrap();
+        pool.next_dns = Instant::now();
+        pool.dns_origins.get_mut(&0).unwrap().1 -= Duration::from_secs(65);
+    }
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(backend.observation().endpoints, 0);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_overlap_preserves_the_total_weight_of_each_address() -> Result<()> {
+    let (resolver, octet, task) = changing_dns().await?;
+    let mut backend = Backend::new(vec![], false, "app".into(), "app".into());
+    backend.origins = vec![
+        Origin {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            weight: 2,
+        },
+        Origin {
+            host: "failing.test".into(),
+            port: 8080,
+            weight: 3,
+        },
+    ];
+    for (ip, weights) in [(1, vec![5]), (2, vec![2, 3]), (1, vec![5]), (0, vec![5])] {
+        octet.store(ip, Ordering::Relaxed);
+        backend.pool.lock().unwrap().next_dns = Instant::now();
+        backend.maintain(Some(&resolver)).await;
+        assert_eq!(
+            backend
+                .pool
+                .lock()
+                .unwrap()
+                .endpoints
+                .iter()
+                .map(|(endpoint, _)| endpoint.weight)
+                .collect::<Vec<_>>(),
+            weights
+        );
+    }
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_replacement_is_probed_before_the_old_health_interval_elapses() -> Result<()> {
+    let (resolver, octet, task) = changing_dns().await?;
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = origin.local_addr()?;
+    let mut backend = Backend::new(vec![], false, "app".into(), "app".into());
+    backend.origins = vec![Origin {
+        host: "failing.test".into(),
+        port: address.port(),
+        weight: 1,
+    }];
+    backend.options.health = Some(HealthCheck {
+        path: "/health".into(),
+        interval: Duration::from_secs(3600),
+        timeout: Duration::from_secs(2),
+        status: 200,
+    });
+    let backend = Arc::new(backend);
+    octet.store(2, Ordering::Relaxed);
+    backend.maintain_dns(&resolver, None, 1).await;
+    {
+        let mut pool = backend.pool.lock().unwrap();
+        pool.next_health = Instant::now() + Duration::from_secs(3600);
+        pool.next_dns = Instant::now();
+    }
+    octet.store(1, Ordering::Relaxed);
+    backend.maintain_dns(&resolver, None, 1).await;
+    assert!(backend.select("").is_none());
+    assert!(backend.needs_health());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = origin.accept().await.unwrap();
+        let mut buf = [0; 11];
+        socket.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET /health");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    backend.maintain_health(None, 1).await;
+    assert_eq!(backend.select("").unwrap().address, address);
+    assert!(!backend.needs_health());
     task.abort();
     Ok(())
 }

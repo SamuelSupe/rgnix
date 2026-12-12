@@ -470,13 +470,25 @@ async fn forward(
         );
     }
     let deadline = guard.deadline;
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(error(504, "request deadline exceeded"));
+    }
     let future = route_request(listener, request, peer, guard, connection, redirect);
-    match deadline {
+    let response = match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline.into(), future)
             .await
             .map_err(|_| error(504, "request deadline exceeded"))?,
         None => future.await,
+    }?;
+    // timeout_at polls the operation first. After a scheduler stall both the
+    // headers and the timer can be ready, but we still owe a deliverable 504.
+    if guard
+        .response_deadline()
+        .is_some_and(|at| Instant::now() >= at)
+    {
+        return Err(error(504, "request deadline exceeded"));
     }
+    Ok(response)
 }
 
 async fn route_request(
@@ -707,7 +719,7 @@ async fn dispatch_request(
         && !request
             .headers()
             .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+            .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
     let body = std::mem::replace(request.body_mut(), RequestBody::empty());
     let upload = super::upload::Replay::prepare(
         body,
@@ -2443,6 +2455,191 @@ mod tests {
             retried_ok,
             "expected an attempt starting on ep1 to retry to ep2"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_retry_transfers_the_unread_upload_before_backoff() {
+        use http_body_util::BodyExt;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.conf");
+        std::fs::write(
+            &path,
+            format!(
+                "http {{
+                upstream pair {{ server {}; server {}; }}
+                server {{ listen 127.0.0.1:18267; location / {{
+                    proxy_pass http://pair;
+                    proxy_http_version 2;
+                    proxy_request_buffering off;
+                    proxy_next_upstream http_503;
+                }} }}
+            }}",
+                first.local_addr().unwrap(),
+                second.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        for (listener, early) in [(first, true), (second, false)] {
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = hyper::service::service_fn(
+                    move |req: Request<hyper::body::Incoming>| async move {
+                        let response = if early {
+                            // HTTP/2 permits a final response while the upload pipe is still polling.
+                            tokio::spawn(req.into_body().collect());
+                            Response::builder()
+                                .status(503)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()
+                        } else {
+                            let body = req.into_body().collect().await?.to_bytes();
+                            Response::new(Full::new(body))
+                        };
+                        Ok::<_, hyper::Error>(response)
+                    },
+                );
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+        let mut snapshot =
+            crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+        let address = snapshot.listeners[0].address;
+        let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
+        route.settings.proxy_request.backoff = Duration::from_millis(200);
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (proxy, _) = start_test_proxy(shared.clone(), address).await;
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        client.write_all(b"PUT / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 6\r\nConnection: close\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shared.telemetry.upstream_ejections.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        client.write_all(b"upload").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("upload"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_gateway_deadline_wins_over_ready_upstream_headers() {
+        use http_body_util::BodyExt;
+
+        let dispatched = Arc::new(tokio::sync::Notify::new());
+        let notify = dispatched.clone();
+        let origin = spawn_http_mock(move |_, _| {
+            notify.notify_one();
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate".into()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deadline.conf");
+        std::fs::write(&path, format!(
+            "http {{ server {{ listen 127.0.0.1:18268; location / {{ proxy_pass http://{origin}; }} }} }}"
+        )).unwrap();
+        let mut snapshot =
+            crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+        let config = snapshot.listeners[0].clone();
+        let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
+        let Action::Proxy { backend, .. } = &route.action else {
+            panic!()
+        };
+        let mut policy = crate::gateway::Policy::default();
+        policy.backends.push((Some(backend.clone()), 1));
+        policy.timeouts.backend_request = Some(Duration::from_millis(150));
+        route.settings.gateway = Some(policy);
+        let listener = Listener::for_test(crate::runtime::Shared::for_test(snapshot), config);
+        let request = Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("http://app.test/")
+            .body(Payload::Full(Full::new(Bytes::new())))
+            .unwrap();
+        let response = serve(&listener, request, origin, Arc::new(Connection::default()));
+        tokio::pin!(response);
+        tokio::select! {
+            biased;
+            _ = dispatched.notified() => {}
+            result = &mut response => panic!("unexpected early status {}", result.unwrap().status()),
+        }
+        // The HTTP client driver can receive a complete response while the
+        // request task is not scheduled. No downstream headers have been sent.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 504);
+        response.into_body().collect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_native_gateway_status_retries_can_reuse_a_single_endpoint() {
+        use std::sync::atomic::AtomicUsize;
+
+        for native in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let origin = spawn_http_mock(move |_, _| {
+                let status = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            })
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("retry.conf");
+            std::fs::write(&path, format!(
+                "http {{ server {{ listen 127.0.0.1:18265; location / {{ proxy_pass http://{origin}; proxy_next_upstream http_503; proxy_next_upstream_tries 2; }} }} }}"
+            )).unwrap();
+            let mut snapshot =
+                crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+            let address = snapshot.listeners[0].address;
+            let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
+            let Action::Proxy { backend, .. } = &route.action else {
+                panic!()
+            };
+            let rule = serde_json::from_value(serde_json::json!({
+                "retry": native.then(|| serde_json::json!({"codes":[503], "attempts":1}))
+            }))
+            .unwrap();
+            let mut policy = crate::gateway::routes::filters(&rule, 80, true).unwrap();
+            policy.backends.push((Some(backend.clone()), 1));
+            route.settings.gateway = Some(policy);
+            let shared = crate::runtime::Shared::for_test(snapshot);
+            let (proxy, _) = start_test_proxy(shared.clone(), address).await;
+            let response = raw_http1_exchange(
+                proxy,
+                "GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), if native { 2 } else { 1 });
+            assert!(
+                response.starts_with(if native {
+                    "HTTP/1.1 200"
+                } else {
+                    "HTTP/1.1 503"
+                }),
+                "{response}"
+            );
+            assert_eq!(
+                shared.telemetry.upstream_ejections.get(),
+                u64::from(!native)
+            );
+        }
     }
 
     #[tokio::test]

@@ -360,7 +360,11 @@ impl Backend {
                 None => self.counters.active.inc(),
             })
         } else {
-            let _gate = self.inflight_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = self
+                .counters
+                .inflight_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if self.counters.active.load() >= self.options.max_inflight {
                 return None;
             }

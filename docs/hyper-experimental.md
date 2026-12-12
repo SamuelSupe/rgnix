@@ -1,6 +1,6 @@
 # Hyper HTTP 数据面 { #实验性-hyper-http-数据面 }
 
-v0.7.0 使用 Hyper 数据面和 Tokio 运行时。源码默认构建包含 Hyper，官方 Linux 发行包和容器还启用了 HTTP/3 与 jemalloc。
+rgnix 使用 Hyper 数据面和 Tokio 运行时。源码默认构建包含 Hyper，官方 Linux 发行包和容器还启用了 HTTP/3 与 jemalloc。
 
 旧引擎参数、Cargo 特性和 Helm values 的调整见[单引擎迁移](hyper-only.md)。
 
@@ -39,7 +39,7 @@ Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作
 rgnix ingress --ingress-class rgnix --publish-service namespace/service
 rgnix gateway --gateway namespace/name --publish-service namespace/service
 # 使用已发布的 Ingress Chart：
-helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 0.7.0
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.0.3
 ```
 
 CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中的配置后端或端点，不允许任意目标。路由、认证、RGL 和并发预算覆盖隧道生命周期；隧道空闲读写使用路由超时。HTTP/2 和可选 HTTP/3 支持 Extended CONNECT WebSocket，转发到 H1/H2 上游；自动协商上游的 WebSocket 使用独立 H1 池，显式 H2 上游要求支持 Extended CONNECT。明文 HTTP/2 支持 prior knowledge 和 h2c Upgrade；升级前完整接收初始 HTTP/1 body，最多 1 MiB（也受路由大小/空闲限制），然后执行原请求一次并保留 trailers。HTTPS 上的 h2c Upgrade 被拒绝。WebSocket 握手必须没有请求体；有体握手先执行大小限制，再拒绝升级。配置不能覆盖连接 framing 头，也不能把 1xx 配置为最终响应。上游 102/103 可转发到 HTTP/1、HTTP/2 或 HTTP/3 客户端，不执行最终响应钩子；提示队列最多四条、每条首部最多 64 KiB，过量提示丢弃。
@@ -102,9 +102,11 @@ HTTP/3 使用 TLS 1.3、流式上传/响应、头与 trailers、RGL/body 检查�
 
 Gateway 的绝对 request/backendRequest 期限覆盖 HTTP/3 的 102/103 提示、最终响应首部、DATA、trailers 和结束操作，等待 QUIC 发送容量时也持续计时；超时重置对应流并释放额度，同连接其他流可继续使用。已完成提示首部后仍可发送最终 504；未发完的提示首部超时则取消该流。HTTP/2 的逐流流控超时仍只重置该流；若完整响应已进入共享 TCP/TLS 输出队列而最终 flush 阻塞，绝对期限到达后会中止整个连接并丢弃尚未发送的 socket 数据，防止过期响应随后交付。期限关闭时保留原有 I/O 限制。
 
+HTTP/3 在最终响应之前按顺序发送已排队的 102/103 提示。即使上游一次送达提示和最终响应，也遵守这个顺序。提示发送受阻时仍受 `send_timeout` 和已配置的绝对期限约束。
+
 操作期限耗尽后生成的错误响应另有一次、不可续期的 `send_timeout` 交付预算，覆盖响应体与最终 flush。它允许正常读取的客户端收到完整 504，不重启上游请求，也不因上游超时误断 HTTP/2 兄弟流；错误响应发送受阻仍会到期取消并释放额度。
 
-HTTP/3 宣告 Extended CONNECT，支持 [RFC 9220 WebSocket](https://www.rfc-editor.org/rfc/rfc9220.html) 和受限 TCP CONNECT。隧道通过 64 KiB 有界桥接缓冲流式转发，保留双向半关闭；取消、超时和失败重置对应 QUIC stream，不影响其他请求。CONNECT 不允许 Content-Length；未知扩展协议返回 501。RGL、认证及并发许可继续覆盖整个隧道生命周期。原始 TCP CONNECT 不自动添加 Alt-Svc，避免把目标上游端口误宣告为入口 QUIC 端口。
+HTTP/3 宣告 Extended CONNECT，支持 [RFC 9220 WebSocket](https://www.rfc-editor.org/rfc/rfc9220.html) 和受限 TCP CONNECT。隧道通过 64 KiB 有界桥接缓冲流式转发，保留双向半关闭。上游结束发送后，代理交付剩余数据并等待桥接写端确认正常关闭，再发送 QUIC FIN。取消、超时和失败重置对应 QUIC stream，不影响其他请求。CONNECT 不允许 Content-Length。未知扩展协议返回 501。RGL、认证及并发许可继续覆盖整个隧道生命周期。原始 TCP CONNECT 不自动添加 Alt-Svc，避免把目标上游端口误宣告为入口 QUIC 端口。
 
 隧道守卫的取消会通知 QUIC 桥接任务，包括等待接受响应首部、DATA 发送及结束操作的阶段。到期后中断正在等待的发送并丢弃桥接缓冲，客户端恢复流控额度也不会使这些过期数据继续发送。
 

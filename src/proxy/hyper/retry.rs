@@ -30,11 +30,20 @@ pub(super) async fn send(
     let retry_until = (!policy.timeout.is_zero())
         .then(|| first.checked_add(policy.timeout))
         .flatten();
-    let maximum = target.backend.backend.endpoint_count().min(1024);
-    let maximum = if policy.tries == 0 {
-        maximum
+    let gateway_retry = route
+        .settings
+        .gateway
+        .as_ref()
+        .is_some_and(|p| p.native_retry);
+    let maximum = if gateway_retry {
+        policy.tries
     } else {
-        maximum.min(policy.tries)
+        let distinct_endpoints = target.backend.backend.endpoint_count().min(1024);
+        if policy.tries == 0 {
+            distinct_endpoints
+        } else {
+            distinct_endpoints.min(policy.tries)
+        }
     };
     let upgrade = request.method() == http::Method::CONNECT
         || request.headers().contains_key(http::header::UPGRADE);
@@ -80,7 +89,8 @@ pub(super) async fn send(
         let (condition, sent, failed) = match &result {
             Ok(response) => {
                 let condition = format!("http_{}", response.status().as_u16());
-                let failed = policy.failed_status(response.status().as_u16());
+                // Gateway retry codes select responses to replay without sidelining a reachable peer.
+                let failed = !gateway_retry && policy.failed_status(response.status().as_u16());
                 (condition, true, failed)
             }
             Err(failure) => {
@@ -129,7 +139,6 @@ pub(super) async fn send(
             && policy.retries()
             && policy.next.contains(&condition)
             && (!non_idempotent || !sent || policy.next.contains("non_idempotent"))
-            && replay.can_retry()
             && !informational.load(Ordering::Relaxed)
             && attempted.len() < maximum
             && retry_until.is_none_or(|at| next_attempt_at.is_some_and(|next| next < at))
@@ -139,10 +148,18 @@ pub(super) async fn send(
             // max_inflight=1 and keeping the existing lease live if no peer is ready).
             let previous_address = guard.ctx.upstream_address.unwrap();
             let previous_started = guard.ctx.upstream_attempt_started;
-            let chosen = guard
-                .proxy
-                .select_endpoint_excluding(&mut guard.ctx, &attempted);
-            if let Ok(backend) = chosen {
+            let chosen = replay.retry(|| {
+                let chosen = guard
+                    .proxy
+                    .select_endpoint_excluding(&mut guard.ctx, &attempted);
+                // Only native Gateway status retries may reuse a previously tried peer.
+                if chosen.is_err() && gateway_retry && result.is_ok() {
+                    guard.proxy.select_endpoint(&mut guard.ctx).ok()
+                } else {
+                    chosen.ok()
+                }
+            });
+            if let Some((backend, body)) = chosen {
                 if backend.record_result(
                     previous_address,
                     failed,
@@ -185,7 +202,7 @@ pub(super) async fn send(
                 }
                 attempted.push(guard.ctx.upstream_address.unwrap());
                 guard.ctx.upstream_attempt_started = Some(Instant::now());
-                next_body = Some(replay.body());
+                next_body = Some(body);
                 continue;
             }
         }

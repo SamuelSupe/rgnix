@@ -1,6 +1,6 @@
 # NGINX 配置兼容矩阵
 
-本页描述 rgnix v0.7.0 预览版的 NGINX 风格配置。H/S/L 分别表示 `http`、`server`、`location`；“继承”指内层未声明时采用外层值。未知指令、不支持的参数或上下文直接失败，不静默忽略。词法和上下文错误包含源文件、行、列；插件/证书等加载错误还包含相关路径。
+本页描述 rgnix 1.0 的 NGINX 风格配置。H/S/L 分别表示 `http`、`server`、`location`；“继承”指内层未声明时采用外层值。未知指令、不支持的参数或上下文直接失败，不静默忽略。词法和上下文错误包含源文件、行、列；插件/证书等加载错误还包含相关路径。
 
 ## 结构与路由
 
@@ -86,9 +86,11 @@ HTTP/1.1 请求同时带 Transfer-Encoding 和 Content-Length 时，执行明确
 | `error_log PATH [LEVEL]` | **仅 H** | 未配置时 stderr，`RUST_LOG` 控制；显式 LEVEL 默认 error，可取 error/warn/info/debug；不支持分层 error_log 和 syslog |
 | `rgnix_log_rotation off` 或 `size=N interval=TIME keep=N gzip=on\|off` | **仅 H** | 默认 off；开启时 size/interval 至少一个，keep 默认 7、gzip 默认 off；全局作用于普通文件日志，支持 SIGHUP 更新和 USR1 重开；rgnix 扩展，[完整语义](log-rotation.md) |
 
-静态文件仅 GET/HEAD，支持 MIME、ETag、Last-Modified、If-None-Match、If-Modified-Since、If-Range 和单个字节 Range；多段 Range 忽略后返回完整文件。无索引目录返回 403，缺失文件返回 404。不提供目录内容列表。文件通过 `cap-std` 的目录能力打开，符号链接不能逃出 root；相较 NGINX 默认行为更严格。
+静态文件仅支持 GET/HEAD。支持 MIME、ETag、Last-Modified、If-Match、If-None-Match、If-Modified-Since、If-Unmodified-Since、If-Range 和单个字节 Range。多行 If-Match 或 If-None-Match 合并判断全部标签。多段或多行 Range 均忽略并返回完整文件。文件时间早于 1970 年或晚于 9999 年时省略 Last-Modified，忽略日期条件，仍支持 ETag 条件请求。
 
-`If-Range` 使用日期时，必须与文件的 Last-Modified 精确相等（秒精度）才发送范围响应；较新、较旧或无效的日期均返回完整文件。它与 If-Modified-Since 的日期比较规则不同。
+无索引目录返回 403，缺失文件返回 404。不提供目录内容列表。文件通过 `cap-std` 的目录能力打开，符号链接不能逃出 root；相较 NGINX 默认行为更严格。
+
+`If-Range` 仅在强 ETag 与当前文件匹配时允许断点续传。文件可能在同一秒内被替换，因此即使日期与 Last-Modified 完全相同，rgnix 也会返回完整文件（200）。这是与 NGINX 1.28.0 的已知差异，后者在日期相等时返回部分内容（206）。
 
 只读取普通文件，FIFO、设备和套接字等特殊文件返回 403，目录 index 使用同样规则。打开前检查类型，并使用非阻塞打开防止文件在检查后被替换为 FIFO；打开后仍检查实际类型。root 内指向普通文件的相对符号链接可以正常访问。
 

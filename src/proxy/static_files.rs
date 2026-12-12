@@ -380,66 +380,57 @@ pub(crate) fn select(
     file: &StaticFile,
     headers: &crate::script::RequestHeaders,
 ) -> crate::error::Result<Selection> {
+    // httpdate accepts only 1970 through 9999 and panics outside that range.
+    // Keep the representation and its ETag available for older archive files.
     let modified_secs = file
         .modified
         .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+        .ok()
+        .map(|age| age.as_secs())
+        .filter(|&seconds| seconds < 253_402_300_800);
+    let modified_since = |name: &str| -> Option<bool> {
+        if headers.count_all(name) != 1 {
+            return None;
+        }
+        let date = httpdate::parse_http_date(headers.get(name)?).ok()?;
+        Some(modified_secs? > date.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs())
+    };
     // RFC 9110 §13.2.2 Step 1 & 2: evaluate If-Match (strong comparison), else If-Unmodified-Since.
-    let precondition_failed = if let Some(tag) = headers.get("if-match") {
-        !tag.split(',').any(|s| {
-            let candidate = s.trim();
-            candidate == "*"
-                || (!candidate.starts_with("W/")
-                    && !file.etag.starts_with("W/")
-                    && candidate == file.etag)
-        })
-    } else {
-        headers
-            .get("if-unmodified-since")
-            .and_then(|s| httpdate::parse_http_date(s).ok())
-            .is_some_and(|date| {
-                modified_secs
-                    > date
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
+    let precondition_failed = if headers.contains_key("if-match") {
+        !headers
+            .iter_all("if-match")
+            .flat_map(|tag| tag.split(','))
+            .any(|s| {
+                let candidate = s.trim();
+                candidate == "*"
+                    || (!candidate.starts_with("W/")
+                        && !file.etag.starts_with("W/")
+                        && candidate == file.etag)
             })
+    } else {
+        modified_since("if-unmodified-since") == Some(true)
     };
-    if precondition_failed {
-        let mut response = crate::headers::response(412)?;
-        response.insert_header("Content-Type", file.mime.clone())?;
-        response.insert_header("ETag", file.etag.clone())?;
-        response.insert_header("Last-Modified", httpdate::fmt_http_date(file.modified))?;
-        response.insert_header("Accept-Ranges", "bytes")?;
-        response.insert_header("Content-Length", "0")?;
-        return Ok(Selection {
-            response,
-            start: 0,
-            length: 0,
-        });
-    }
-    let not_modified = if let Some(tag) = headers.get("if-none-match") {
+    let not_modified = if headers.contains_key("if-none-match") {
         let current = file.etag.strip_prefix("W/").unwrap_or(&file.etag);
-        tag.split(',').any(|s| {
-            let candidate = s.trim();
-            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == current
-        })
-    } else {
         headers
-            .get("if-modified-since")
-            .and_then(|s| httpdate::parse_http_date(s).ok())
-            .is_some_and(|date| {
-                modified_secs
-                    <= date
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
+            .iter_all("if-none-match")
+            .flat_map(|tag| tag.split(','))
+            .any(|s| {
+                let candidate = s.trim();
+                candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == current
             })
+    } else {
+        modified_since("if-modified-since") == Some(false)
     };
-    let mut status = if not_modified { 304 } else { 200 };
+    let mut status = if precondition_failed {
+        412
+    } else if not_modified {
+        304
+    } else {
+        200
+    };
     let mut start = 0;
-    let mut length = file.length;
+    let mut length = if precondition_failed { 0 } else { file.length };
     let mut content_range = None;
     // RFC 9110 §8.8.2.2 & §13.1.5: If-Range requires a strong validator.
     // Last-Modified has 1-second HTTP-date granularity and a static file server
@@ -450,8 +441,10 @@ pub(crate) fn select(
         let trimmed = s.trim();
         !trimmed.starts_with("W/") && !file.etag.starts_with("W/") && trimmed == file.etag
     });
-    if !not_modified
+    if status == 200
         && if_range
+        && headers.count_all("if-range") <= 1
+        && headers.count_all("range") == 1
         && let Some(range) = headers.get("range")
     {
         match self::range(range, file.length) {
@@ -472,7 +465,9 @@ pub(crate) fn select(
     let mut response = crate::headers::response(status)?;
     response.insert_header("Content-Type", file.mime.clone())?;
     response.insert_header("ETag", file.etag.clone())?;
-    response.insert_header("Last-Modified", httpdate::fmt_http_date(file.modified))?;
+    if modified_secs.is_some() {
+        response.insert_header("Last-Modified", httpdate::fmt_http_date(file.modified))?;
+    }
     response.insert_header("Accept-Ranges", "bytes")?;
     if status != 304 {
         response.insert_header("Content-Length", length.to_string())?;
@@ -505,6 +500,68 @@ mod tests {
         ));
         assert_eq!(range("bytes=-5", 3), Ok(Some((0, 2))));
         assert_eq!(range("bytes=3-", 3), Err(()));
+        Ok(())
+    }
+
+    #[test]
+    fn unrepresentable_mtimes_preserve_etag_and_content_delivery() -> anyhow::Result<()> {
+        use crate::script::RequestHeaders;
+        use std::time::Duration;
+
+        let mut file = StaticFile {
+            file: tempfile::tempfile()?,
+            length: 4,
+            mime: "text/plain".into(),
+            etag: "\"test\"".into(),
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::IF_MODIFIED_SINCE,
+            "Tue, 01 Jan 2019 00:00:00 GMT".parse()?,
+        );
+        for modified in [
+            SystemTime::UNIX_EPOCH - Duration::from_secs(1),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_800),
+        ] {
+            file.modified = modified;
+            let full = select(&file, &RequestHeaders::from_http(&headers))?;
+            assert_eq!(full.response.status, 200);
+            assert_eq!(full.response.headers["etag"], file.etag);
+            assert!(!full.response.headers.contains_key("last-modified"));
+            let mut conditional = headers.clone();
+            conditional.insert(http::header::IF_MATCH, "\"old\"".parse()?);
+            assert_eq!(
+                select(&file, &RequestHeaders::from_http(&conditional))?
+                    .response
+                    .status,
+                412
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_conditional_headers_match_all_supplied_tags() -> anyhow::Result<()> {
+        let file = StaticFile {
+            file: tempfile::tempfile()?,
+            length: 4,
+            mime: "text/plain".into(),
+            etag: "\"current\"".into(),
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        for (name, status) in [("if-match", 200), ("if-none-match", 304)] {
+            let headers =
+                crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from([(
+                    name.into(),
+                    vec![file.etag.clone(), "\"old\"".into()],
+                )]));
+            assert_eq!(select(&file, &headers)?.response.status, status);
+        }
+        let headers = crate::script::RequestHeaders::from_multi(std::collections::BTreeMap::from(
+            [("range".into(), vec!["bytes=0-1".into(), "bytes=3-3".into()])],
+        ));
+        assert_eq!(select(&file, &headers)?.response.status, 200);
         Ok(())
     }
 

@@ -381,7 +381,9 @@ def main():
             check("Event is delivered after permission recovery without a resource edit", True)
             time.sleep(10.5)
             check("successfully published Event is deduplicated", event_attempts.count(("InvalidPlugin", 201)) == 1)
-            publisher = publish("services", "publish", {"spec": {"ports": [{"port": 80}]}, "status": {"loadBalancer": {"ingress": [{"ip": "192.0.2.10"}]}}}, namespace="system")
+            address = {"ip": "192.0.2.10", "ports": [{"port": 80, "protocol": "TCP"}]}
+            publisher = publish("services", "publish", {"spec": {"ports": [{"port": 80}]},
+                "status": {"loadBalancer": {"ingress": [{**address, "ipMode": "VIP"}]}}}, namespace="system")
             before_reports = metric(admin, "rgnix_report_errors_total")
             leader_identity = "first"
             reject_status = True
@@ -389,8 +391,9 @@ def main():
             wait_for(lambda: metric(admin, "rgnix_report_errors_total") > before_reports)
             check("Ingress status API rejection is counted", True)
             reject_status = False
-            wait_for(lambda: objects["ingresses"][("qa", "app")].get("status", {}).get("loadBalancer", {}).get("ingress") == [{"ip": "192.0.2.10"}], timeout=12)
-            check("Ingress status is retried after permission recovery", True)
+            wait_for(lambda: bool(objects["ingresses"][("qa", "app")].get("status", {}).get("loadBalancer", {}).get("ingress")), timeout=12)
+            check("Ingress status recovery publishes the address and ports in the Ingress schema",
+                  objects["ingresses"][("qa", "app")]["status"]["loadBalancer"]["ingress"] == [address])
             metrics = request(admin, "/metrics")[2].decode()
             check("successful Lease claims are observable on the leader", metric_value(metrics, "rgnix_ingress_leader") == 1 and metric_value(metrics, "rgnix_ingress_lease_attempts_total", result="acquired") > 0)
             report_delay = 8

@@ -21,6 +21,7 @@ def main():
     if "nginx/1.28.0" not in version:
         raise RuntimeError(f"expected pinned oracle NGINX 1.28.0; got {version}")
     passed = []
+    differences = []
     with tempfile.TemporaryDirectory(prefix="rgnix-parity-") as temp:
         directory = Path(temp)
         root = directory / "html"
@@ -94,7 +95,6 @@ http {{
                 wait_for(lambda: request(port)[0], 200)
             cases = [("/", {}), ("/plain", {}), ("/plain-more", {}), ("/headers", {}),
                      ("/data.txt", {}), ("/data.txt", {"Range": "bytes=3-5"}),
-                     ("/data.txt", {"Range": "bytes=3-5", "If-Range": "Tue, 14 Nov 2023 22:13:20 GMT"}),
                      ("/data.txt", {"Range": "bytes=3-5", "If-Range": "Tue, 02 Jan 2024 00:00:00 GMT"}),
                      ("/data.txt", {"Range": "bytes=3-5", "If-Range": "Mon, 01 Jan 2001 00:00:00 GMT"}),
                      ("/slash", {}),
@@ -131,6 +131,23 @@ http {{
                     assert all(result[0] == 200 for result in followed), (path, followed)
                     bodies = [json.loads(result[2])["path"] if result[1].get("content-type") == "application/json" else result[2] for result in followed]
                     assert bodies[0] == bodies[1], (path, bodies)
+            # A seconds-only timestamp cannot distinguish same-second file replacements.
+            by_date = []
+            for port in ports:
+                _, validators, _ = request(port, "/data.txt")
+                assert validators["last-modified"] == "Tue, 14 Nov 2023 22:13:20 GMT"
+                status, headers, body = request(port, "/data.txt", headers={
+                    "Range": "bytes=3-5", "If-Range": validators["etag"],
+                })
+                assert (status, body, headers.get("content-range")) == (206, b"345", "bytes 3-5/10")
+                status, headers, body = request(port, "/data.txt", headers={
+                    "Range": "bytes=3-5", "If-Range": validators["last-modified"],
+                })
+                by_date.append((status, body, headers.get("content-range")))
+            assert by_date == [(200, b"0123456789", None), (206, b"345", "bytes 3-5/10")], by_date
+            passed.append("If-Range with the server's strong ETag resumes the file")
+            differences.append("Matching If-Range date returns the full file in rgnix and a range in NGINX")
+            print("PASS expected difference", differences[-1], flush=True)
             raw_cases = [
                 ("missing HTTP/1.1 Host", b"GET / HTTP/1.1\r\n", 400),
                 ("empty HTTP/1.1 Host", b"GET / HTTP/1.1\r\nHost:\r\n", 400),
@@ -193,7 +210,8 @@ http {{
             upstream.shutdown()
     output = Path(".local/nginx-parity.json")
     output.parent.mkdir(exist_ok=True)
-    output.write_text(json.dumps({"oracle": version, "passed": len(passed), "checks": passed}, indent=2) + "\n")
+    output.write_text(json.dumps({"oracle": version, "passed": len(passed), "checks": passed,
+                                  "expected_differences": differences}, indent=2) + "\n")
     print(f"{len(passed)} NGINX parity scenarios passed")
 
 

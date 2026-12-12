@@ -22,7 +22,9 @@ See the complete runnable manifest in [`examples/route-policy.yaml`](../examples
 
 ## Kubernetes Proxy Cache & Safe Request Retries
 
-To enable disk caching or upload spooling for Ingress/Gateway routes (configured via `RoutePolicy` `spec.cache` / `spec.request`, `HTTPRoute` `rule.retry`, or `rgnix.io/proxy-*` annotations), configure writable storage on the controller:
+Configure writable storage on the controller for disk caching or upload spooling. Gateway routes can use RoutePolicy `spec.cache` and `spec.request`. Both Ingress and Gateway support `rgnix.io/proxy-*` annotations.
+
+Native HTTPRoute `rules[].retry` also enables request buffering. It requires a CRD that exposes the retry field, which the Gateway API v1.6.1 standard schema omits. See the [Gateway guide](gateway-api.md) for retry behavior.
 
 ```sh
 helm upgrade --install edge charts/rgnix \

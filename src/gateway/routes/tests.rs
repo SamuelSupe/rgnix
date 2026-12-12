@@ -645,7 +645,10 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
     );
     // gRPC regex matching
     let mut grpc_headers = std::collections::BTreeMap::new();
-    grpc_headers.insert("content-type".into(), "application/grpc".into());
+    grpc_headers.insert(
+        "content-type".into(),
+        "Application/GRPC+proto; charset=utf-8".into(),
+    );
     let grpc_req = RequestData {
         method: "POST".into(),
         host: "api.example.test".into(),

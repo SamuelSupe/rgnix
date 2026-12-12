@@ -1,15 +1,17 @@
 # Gateway API
 
-This guide covers **rgnix v0.7.0 Preview** with the **Gateway API v1.6.1 standard CRDs**. For the implemented features and limits, see the [Gateway API support matrix](gateway-conformance.md). Upstream conformance certification remains open.
+This guide covers **rgnix 1.0** with the **Gateway API v1.6.1 standard CRDs**. The optional native `HTTPRoute` retry field requires a CRD schema that includes `spec.rules[].retry`. The v1.6.1 standard schema omits this field. See the [Gateway API support matrix](gateway-conformance.md) for implementation limits and the status of upstream conformance testing.
 
 ## Deployment model
 
 Each rgnix deployment serves one explicitly bound `namespace/name` Gateway. Helm provisions its Deployment and Service; the controller does not dynamically create infrastructure for arbitrary Gateway objects. Replicas independently watch resources and publish immutable snapshots. A Lease selects the status writer.
 
+The writer preserves other controllers' parent and ancestor entries. It keeps `lastTransitionTime` when the same controller reports an unchanged condition status for the same object, listener or reference. Reconciliation skips the status patch when all managed fields already match.
+
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 0.7.0 -n edge --create-namespace \
+  --version 1.0.3 -n edge --create-namespace \
   --set mode=gateway --set gateway.className=edge
 kubectl -n edge rollout status deployment/edge
 ```
@@ -35,7 +37,7 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 | Listener authorization | Same, All and namespace label Selector; allowed route kinds; parentRef sectionName and port |
 | HTTPRoute | Exact, segment PathPrefix, and bounded linear-time `RegularExpression` path/header/query matches; method matching; native `rule.retry` (`codes`, `attempts`, `backoff`) |
 | Route precedence | Specific hostname, Exact > longest PathPrefix > RegularExpression, method, header/query specificity, creation time, namespace/name and rule order |
-| GRPCRoute | Exact and `RegularExpression` service/method and header matching; HTTP/2 and h2c, unary and bidirectional streams, trailers |
+| GRPCRoute | Exact and `RegularExpression` service/method and header matching, case-insensitive recognition of `application/grpc` and `application/grpc+…`, HTTP/2 and h2c, unary and bidirectional streams, trailers |
 | Backend references | Numeric Service ports, ready/non-terminating IPv4/IPv6 EndpointSlice addresses; Service UID ownership checks |
 | Traffic split | Relative Service weights independent of each Service's endpoint count; zero weight receives no traffic |
 | HTTP filters | RequestHeaderModifier, ResponseHeaderModifier, RequestRedirect, URLRewrite and one RequestMirror; validated literal header values, full/prefix path replacement |
@@ -52,7 +54,7 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 
 Gateway wildcards can cover multiple DNS labels. An exact hostname listener with no matching route does not fall back to a broader listener. The upstream Host is preserved unless URLRewrite changes it. Request header operations run before plugin header edits; trace propagation remains owned by the existing tracing layer. Framing, hop-by-hop and Host header modifier operations are rejected; use URLRewrite for hostname changes.
 
-Invalid or unauthorized backend references retain their configured weight and return 500 for that share of traffic. A valid Service with no ready endpoints returns 503. Gateway routes stream requests without retries by default. A supported `HTTPRoute` rule can opt in with `retry`. `attempts` counts retries after the initial attempt (1–16, default 1). The default status codes are 502, 503 and 504, and the maximum configured backoff is 30 seconds. Retries also cover eligible transport errors and timeouts and use untried addresses of the selected backend. See [request buffering and retry rules](proxy-request.md). Redirects retain query strings; prefix replacement respects path segment boundaries.
+Invalid or unauthorized backend references retain their configured weight and return 500 for that share of traffic. A valid Service with no ready endpoints returns 503. Gateway routes stream requests without retries by default. A supported `HTTPRoute` rule can opt in with `retry`. `attempts` counts retries after the initial attempt (1–16, default 1). The default status codes are 502, 503 and 504, and the maximum configured backoff is 30 seconds. Retries prefer untried addresses of the selected backend. An HTTP status retry can reuse an eligible address after all eligible addresses have been tried. A configured HTTP retry code alone does not trigger passive endpoint ejection. Transport failures still count toward passive ejection, and transport retries require an untried address. See [request buffering and retry rules](proxy-request.md). Redirects retain query strings; prefix replacement respects path segment boundaries.
 
 Accepted plugin source, route specification and policy annotations are checkpointed asynchronously into controller-namespace ConfigMaps. Fresh replicas can rebuild the last accepted source when the live plugin fails compilation. Checkpoints bind the Gateway UID, route kind/UID and source ConfigMap UID; a missing or recreated source cannot inherit deleted code. Current quotas, domain/parent authorization, ReferenceGrants, Secrets and endpoints are always rechecked. An unavailable authentication dependency keeps its authorized route match as a 500 response, preventing fallback to a broader public route. Route/source deletion removes stale checkpoints. Monitor `rgnix_checkpoint_healthy` / `rgnix_checkpoint_errors_total` and permit controller-namespace ConfigMap CRUD; persistence is asynchronous and a change not yet checkpointed is not crash-durable. Back up this namespace along with the Gateway resources.
 
@@ -80,9 +82,11 @@ Use `fraction: {numerator: 1, denominator: 10}` instead of `percent` for a ratio
 
 The mirror preserves the forwarded path, Host, edited headers and complete request body. It is asynchronous, has a 64 KiB body cap and a 500 ms deadline, and shares the global/namespace mirror permits. Oversized bodies, WebSocket and gRPC are skipped and counted. It cannot be combined with an annotation-based traffic-policy mirror. Mirror failure never retries or fails the primary request. These bounds mean arbitrary large streaming requests are not guaranteed to be mirrored.
 
-`request` starts after request headers have been read, before authentication, body inspection and request plugins. `backendRequest` starts when dispatching to the selected upstream, including connection establishment, request upload and response streaming. The earlier deadline wins. The deadline is absolute: a trickling response does not reset it. Expiry before response headers produces 504; after headers have been sent it terminates the stream. Expiry never starts another upstream attempt. These deadlines are separate from idle connect/read/write timeouts and does not bound reading the initial client headers.
+`request` starts after request headers have been read, before authentication, body inspection and request plugins. `backendRequest` starts when dispatching to the selected upstream, including connection establishment, request upload and response streaming. The earlier deadline wins. The deadline is absolute: a trickling response does not reset it. Expiry before response headers produces 504; after headers have been sent it terminates the stream. Expiry never starts another upstream attempt. These deadlines are separate from idle connect/read/write timeouts and do not bound reading the initial client headers.
 
-On Hyper, an error response generated after the operation deadline has expired gets a separate, nonrenewing delivery budget equal to `send_timeout`. This allows the 504 to reach a reading client without reusing an already expired clock. It does not restart upstream work; the error response still retains its permits until delivery or cancellation, and a blocked final flush remains bounded. An ordinary upstream timeout must not reset an otherwise writable HTTP/2 connection or its sibling requests.
+The proxy checks the absolute deadline again before handing off a successful response. When a delayed task observes both an upstream response and an expired deadline, it returns 504 while final headers are still unsent.
+
+On Hyper, an error response generated after the operation deadline has expired gets a separate, nonrenewing delivery budget equal to `send_timeout`. This allows the 504 to reach a reading client without reusing an already expired clock. It does not restart upstream work. The error response retains its permits until delivery or cancellation, and a blocked final flush remains bounded. An ordinary upstream timeout must not reset an otherwise writable HTTP/2 connection or its sibling requests.
 
 On Hyper, these same absolute deadlines continue through WebSocket upgrades, including tunnel establishment and bidirectional transfer. An upgrade does not restart either clock, and active tunnel traffic does not extend them. Expiry closes both directions and releases request/backend concurrency permits; it cannot replace an already-sent upgrade response with a 504. Explicit `0s` keeps the corresponding absolute deadline disabled.
 
@@ -91,6 +95,8 @@ For ordinary HTTP/2 responses, the absolute deadline also runs while waiting for
 The deadline continues until the final transport flush. If completed responses are stuck in the shared TCP/TLS output queue, expiry aborts that connection and releases its pending request/backend permits. This connection-level cancellation is necessary because already serialized output cannot be withdrawn per stream; bytes still queued in the socket are discarded. Successful flushes disarm this timer. Responses without an absolute deadline retain their existing I/O limits.
 
 HTTP/3 responses use the same earlier absolute deadline across informational 102/103 headers, final response headers, DATA, trailers and stream completion, including QUIC send-capacity waits. If an informational header section is blocked when the deadline expires, the partially written section is cancelled with the stream; a completed informational response can still be followed by a final 504. Deadline expiry resets the affected stream with `H3_REQUEST_CANCELLED` and releases its permits while leaving other streams usable. Accepted CONNECT/WebSocket tunnels propagate guarded-tunnel cancellation to the QUIC bridge, interrupting blocked writes and discarding its unsent buffered bytes before a peer can resume them. Explicit `0s` disables the absolute timer without disabling the independent send timeout.
+
+HTTP/3 sends queued 102 and 103 responses in order before the final response, including when the upstream sends them together.
 
 Durations use Gateway API units `h`, `m`, `s`, `ms`. `backendRequest` cannot exceed a finite `request`; explicitly disabling backendRequest while request is finite is rejected. `0s` disables that absolute deadline; independent I/O and administrator limits remain. Omitted deadlines are unset. Administrator `max_timeout_seconds` caps configured finite deadlines as well as existing I/O limits; it does not create an absolute deadline when none is configured. Long-lived SSE/WebSocket routes should choose budgets deliberately. GRPCRoute `timeouts` are rejected because this field is not part of its supported schema.
 

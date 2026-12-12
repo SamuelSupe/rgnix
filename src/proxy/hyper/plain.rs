@@ -150,7 +150,7 @@ struct HotCacheHit {
     status: http::StatusCode,
     vary: Vec<(String, Vec<Vec<u8>>)>,
     body: Bytes,
-    last_accessed: u64,
+    access: Arc<crate::cache::storage::EntryAccess>,
     last_touch_bucket: u64,
 }
 
@@ -368,7 +368,7 @@ pub(super) struct Selected {
 fn cache_request_bypass(request: &Request<Payload>) -> bool {
     !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
         || !request.body().is_end_stream()
-        || super::cache::has_bypass_request_headers(request.headers(), None)
+        || super::cache::has_bypass_request_headers(request.headers())
 }
 
 fn vary_matches(vary: &[(String, Vec<Vec<u8>>)], headers: &http::HeaderMap) -> bool {
@@ -397,8 +397,6 @@ fn try_cache_hit(
     if orig_uri.len() > 8000 {
         return None;
     }
-    let now_ms = crate::cache::now();
-    let epoch = zone.generation();
     let zone_ptr = Arc::as_ptr(zone) as usize;
     let mut cache = prepared
         .worker_cache(listener.worker)
@@ -425,13 +423,13 @@ fn try_cache_hit(
         map.insert(orig_uri.into(), d.clone());
         d
     };
-    let inactive_ms = zone.inactive_ms();
+    let now_ms = crate::cache::now();
     if let Some(zmap) = cache.cache_hits.get_mut(&zone_ptr)
         && let Some(hit) = zmap.get_mut(digest.as_ref())
-        && hit.generation == epoch
+        && hit.generation == zone.generation()
         && now_ms < hit.expires
-        && now_ms.saturating_sub(hit.last_accessed) < inactive_ms
         && vary_matches(&hit.vary, request.headers())
+        && hit.access.touch(now_ms, zone.inactive_ms())
     {
         let bucket = now_ms / 5000;
         let still_live = if hit.last_touch_bucket != bucket {
@@ -441,7 +439,6 @@ fn try_cache_hit(
             true
         };
         if still_live {
-            hit.last_accessed = now_ms;
             return Some(CacheHitData {
                 status: hit.status,
                 headers: hit.headers.clone(),
@@ -470,7 +467,7 @@ fn try_cache_hit(
         status,
         vary: mem_hit.metadata.vary.clone(),
         body: mem_hit.body.clone(),
-        last_accessed: now_ms,
+        access: mem_hit.access,
         last_touch_bucket: now_ms / 5000,
     };
     let mut cache = prepared
@@ -522,7 +519,7 @@ pub(super) fn select(
             }
             if *name == header::CONTENT_TYPE && first_content_type {
                 first_content_type = false;
-                if value.as_bytes().starts_with(b"application/grpc") {
+                if crate::headers::has_grpc_prefix(value.as_bytes()) {
                     return None;
                 }
             } else if *name == header::CONNECTION {
@@ -552,7 +549,7 @@ pub(super) fn select(
             || request
                 .headers()
                 .get(header::CONTENT_TYPE)
-                .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"))
+                .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()))
         {
             return None;
         }

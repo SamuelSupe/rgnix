@@ -342,6 +342,15 @@ async fn ce18_plain_cache_enforces_inactive_ttl_and_proxy_set_header_vary_isolat
     w.finish().await.unwrap();
     assert!(zone.touch_in_memory(&key, &req_h));
 
+    // Consecutive hits are 1.1s apart. They must keep the entry active even
+    // when the eviction index is refreshed only once every five seconds.
+    for _ in 0..3 {
+        zone.test_age_entries(&key, 1_100);
+        assert!(zone.touch_in_memory(&key, &req_h));
+    }
+    zone.test_age_entries(&key, 1_100);
+    assert!(zone.lookup(&key, &req_h).await.is_some());
+
     // Age past the 2-second inactive threshold while still far below 600s `expires`.
     zone.test_age_entries(&key, 5_000);
     assert!(

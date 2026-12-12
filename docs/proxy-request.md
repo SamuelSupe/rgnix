@@ -1,6 +1,6 @@
 # 请求体缓冲与安全重试
 
-独立文件模式默认启用请求体缓冲，并在符合条件的传输错误和超时后尝试其他上游地址。Kubernetes Ingress 和 Gateway 路由默认流式转发，请求不自动重试。Ingress 可使用 `rgnix.io/proxy-request-buffering`、`rgnix.io/proxy-next-upstream` 等注解。Gateway 路由同样支持注解或 [RoutePolicy](route-policy.md) 的 `spec.request`，HTTPRoute 也可用标准 `rules[].retry`。启用磁盘缓冲时，为控制器提供可写目录（`--upload-temp-dir` 或 Helm `storage.uploadTemp.enabled=true`）。
+独立文件模式默认启用请求体缓冲，并在符合条件的传输错误和超时后尝试其他上游地址。Kubernetes Ingress 和 Gateway 路由默认流式转发，请求不自动重试。Ingress 可使用 `rgnix.io/proxy-request-buffering`、`rgnix.io/proxy-next-upstream` 等注解。Gateway 路由同样支持注解或 [RoutePolicy](route-policy.md) 的 `spec.request`，安装的 HTTPRoute CRD 如包含 `rules[].retry`，即可使用原生重试。Gateway API v1.6.1 标准 CRD 不包含该字段。启用磁盘缓冲时，为控制器提供可写目录（`--upload-temp-dir` 或 Helm `storage.uploadTemp.enabled=true`）。
 
 ```nginx
 http {
@@ -55,7 +55,7 @@ http {
 - `client_max_body_size` 继续约束完整解码后的正文，默认 1 MiB，0 表示不设大小上限。按实例设置的 `--max-upload-temp-bytes` 另行约束所有在途请求临时文件的总正文长度。
 - chunked 请求在缓冲后按完整正文转发；实际请求 trailers 保留，有 trailers 时使用允许携带它们的上游 framing。100 Continue 在读客户端正文时由下游协议处理，原始 Expect 不再传给业务上游。
 - 文件通过匿名临时文件保存，Unix 上不会留下命名文件；取消、客户端 reset、超时和结束时释放。创建/写入/重放失败不切换上游继续重试。文件读写放在阻塞工作线程，重放使用独立逻辑偏移，避免旧尝试与新尝试混读。
-- HTTP/1、HTTP/2 和可选 HTTP/3 共用此实现；支持 HTTP/1、HTTPS、HTTP/2/h2c 上游。gRPC 内容保持流式，避免破坏双向流；WebSocket 与 CONNECT 不进入完整请求体缓冲和 HTTP 重试循环。
+- HTTP/1、HTTP/2 和可选 HTTP/3 共用此实现，支持 HTTP/1、HTTPS、HTTP/2/h2c 上游。gRPC 媒体类型识别不区分大小写，例如 `Application/GRPC+proto` 也会保持流式，避免阻塞双向流。WebSocket 与 CONNECT 不进入完整请求体缓冲和 HTTP 重试循环。
 - 单请求的上游首部、路径、认证和插件决策准备一次；不会因尝试次数重复执行插件。响应钩子只处理最终选中的响应。镜像仍是尽力而为，与首次发送关联，不因主请求重试再次发送。
 
 ## 上传时限与临时文件总量
@@ -70,9 +70,9 @@ Ingress/Gateway 可用注解 `rgnix.io/client-body-total-timeout: "30s"`；Gatew
 
 1. 只在最终响应尚未接受并交付时切换；接受成功响应后发生的正文截断或超时不重试。已转发 102/103 提示时也保守地停止切换。
 2. 默认允许 GET/HEAD/OPTIONS/PUT/DELETE/TRACE 重放。POST/PATCH/LOCK 及未知扩展方法在请求可能已发送后不重试；连接建立失败且尚未发送请求时仍可切换。显式 `non_idempotent` 才允许重放非幂等请求，业务需能承担重复执行；不自动推断 Idempotency-Key 的业务含义。
-3. 关闭缓冲时仍可在尚未消费正文的连接失败后切换；一旦开始消费正文或 trailers，就不再重试，`non_idempotent` 也不能恢复已丢弃的流。
-4. 每次只选择同一后端组中未尝试、当前健康且有容量的地址；不跨灰度版本或 Gateway backendRef 自动切换。先释放旧许可再申请下一地址，后端并发上限为 1 也不会阻止合法重试。
-5. 传输错误、超时、无效上游首部按端点计失败。显式配置的 HTTP 500/502/503/504/429 也计失败；403/404 不作为端点故障。逻辑请求/灰度统计仍只结算一次，上游耗时和传输错误保留各失败尝试的记录；trace 保留一个逻辑上游 span。
+3. 关闭缓冲时，只有未消费正文或 trailers 的请求才能切换。选定下一端点时即移交读取权，退避期间到达的正文留给下一次尝试。流一旦开始消费，`non_idempotent` 也不能使其重放。
+4. 在同一后端组内转移并发许可，优先选择未尝试的健康地址，并发上限为 1 时也能切换。只有原生 `HTTPRoute.rules[].retry` 针对响应状态码的重试可在没有其他可选地址时复用已尝试的健康地址。文件指令、注解、RoutePolicy 和传输错误重试均要求未尝试的地址。重试不会跨灰度版本或 Gateway backendRef。
+5. 传输错误、超时、无效上游首部按端点计失败。文件指令、注解和 RoutePolicy 显式配置的 HTTP 500/502/503/504/429 也计失败，403/404 不作为端点故障。原生 `HTTPRoute` 的重试状态码本身不会触发端点摘除。逻辑请求和灰度统计只结算一次，上游耗时和传输错误保留各失败尝试的记录，trace 保留一个逻辑上游 span。
 6. 客户端断流、大小超限、客户端读超时及本地请求文件错误不重试。Gateway 总期限耗尽时返回受限交付预算内的 504，缓存 STALE 不能绕过它。
 
 保留的配置差异包括便携的 16 KiB 默认内存阈值、1024 次上限、未知方法的保守分类，以及 `client_body_temp_path` 暂不支持层级参数。重试在同一请求的生命周期内完成。进程重启后不会继续该请求，重复请求也不会自动去重。

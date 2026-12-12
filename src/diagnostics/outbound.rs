@@ -202,12 +202,17 @@ impl Preview<'_> {
                 *value = "[redacted]".into();
             }
         }
+        let grpc = self
+            .request
+            .headers
+            .get("content-type")
+            .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
         let mirror=self.route.rollout.as_ref().and_then(|r|r.policy.mirror.as_ref()).map(|m| {
-            let protocol=self.request.headers.get("content-type").is_some_and(|v|v.starts_with("application/grpc")) || self.request.headers.get("upgrade").is_some_and(|v|v.eq_ignore_ascii_case("websocket"));
+            let protocol=grpc || self.request.headers.get("upgrade").is_some_and(|v|v.eq_ignore_ascii_case("websocket"));
             let eligible=!protocol && self.body_len<=m.max_body_bytes;
             json!({"backend":m.service,"eligible":eligible,"selected":eligible && self.sample%100 < u64::from(m.percent),"percent":m.percent,"reason":if protocol {"streaming protocol"} else if self.body_len>m.max_body_bytes {"body exceeds mirror cap"} else {"sampling"}})
         }).or_else(|| self.route.settings.gateway.as_ref().and_then(|p| p.mirror.as_ref()).map(|m| {
-            let protocol = self.request.headers.get("content-type").is_some_and(|v| v.starts_with("application/grpc")) || self.request.headers.contains_key("upgrade");
+            let protocol = grpc || self.request.headers.contains_key("upgrade");
             let eligible = m.backend.is_some() && !protocol && self.body_len <= 64 * 1024;
             json!({"backend":m.backend,"eligible":eligible,"selected":eligible && self.sample % u64::from(m.denominator) < u64::from(m.numerator),"fraction":{"numerator":m.numerator,"denominator":m.denominator},"reason":if m.backend.is_none() {"unresolved mirror reference"} else if protocol {"streaming protocol"} else if self.body_len > 64 * 1024 {"body exceeds mirror cap"} else {"sampling"}})
         }));

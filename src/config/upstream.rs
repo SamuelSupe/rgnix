@@ -1,11 +1,10 @@
 use super::{block, duration, leaf, one, syntax::Directive};
 use crate::{
     backend::{Backend, Balance, HealthCheck, Origin},
-    model::Endpoint,
     traffic::Key,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{net::ToSocketAddrs, time::Duration};
+use std::time::Duration;
 
 pub(super) fn load(n: &Directive) -> Result<Backend> {
     one(n)?;
@@ -119,19 +118,8 @@ pub(super) fn load(n: &Directive) -> Result<Backend> {
         !origins.is_empty() && origins.len() <= 1024,
         "upstream requires 1..1024 servers"
     );
-    let mut endpoints = Vec::new();
-    for origin in &origins {
-        for address in (origin.host.as_str(), origin.port).to_socket_addrs()? {
-            endpoints.push(Endpoint {
-                address,
-                weight: origin.weight,
-            });
-        }
-    }
-    ensure!(!endpoints.is_empty(), "upstream has no addresses");
     let name = n.args[0].clone();
-    let mut backend = Backend::new(endpoints, false, name.clone(), name);
+    let mut backend = Backend::resolve_origins(origins, false, name.clone(), name)?;
     backend.options = options;
-    backend.origins = origins;
     Ok(backend)
 }

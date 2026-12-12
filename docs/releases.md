@@ -1,12 +1,12 @@
 # Release engineering
 
-The current stable release is [v1.0.2](releases/v1.0.2.md). The [tagged v1.0.1 workflow](https://github.com/SamuelSupe/rgnix/actions/runs/48475266795) records the previous native, supply-chain, Kubernetes Gateway, and signed distribution checks.
+The current stable release is [v1.0.3](releases/v1.0.3.md). [Download the Linux archives, Helm chart and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.3) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.0.3+event%3Apush). The [v1.0.2 release notes](releases/v1.0.2.md) describe the opt-in upload limits.
 
 Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
 
 ## Gates and artifacts
 
-1. Native Linux amd64 and arm64 runners build inside Rust 1.100 / Debian 13 (Trixie) containers. The native archives and runtime image use the same Debian baseline with dynamically linked OpenSSL 3.5.
+1. Native Linux amd64 and arm64 runners build inside Rust 1.100.1 / Debian 13 (Trixie) containers. The native archives and runtime image use the same Debian baseline with dynamically linked OpenSSL 3.5.
 2. Both run formatting, Clippy, unit tests and socket/controller/logging/migration regression suites with locked dependencies as an unprivileged user, so filesystem-permission fault checks exercise the non-root runtime contract.
 3. The amd64 binary runs the Gateway API Kubernetes/TLS/gRPC behavioral harness in kind with SHA256-verified v1.6.1 CRDs. The harness uses two worker nodes, verifies replica placement, then exercises route scale and mixed load during configuration publication and Pod replacement.
 4. Only after these gates pass, assemble the native binaries into an amd64/arm64 image with BuildKit SBOM and provenance, sign the published digest using Sigstore OIDC, package a chart pointing to the versioned GHCR image, and generate archive SHA256 checksums.

@@ -35,9 +35,20 @@ fn p95_rollback_preserves_nearest_rank_and_strict_threshold_boundaries() {
     assert!(!state.completed("canary", false, Duration::from_millis(101), 0));
     assert_eq!(samples(&state), (20, 0, 1));
     assert!(!state.completed("canary", false, Duration::from_millis(100), 0));
-    assert!(state.completed("canary", false, Duration::from_millis(101), 0));
+    assert!(state.completed("canary", false, Duration::from_micros(100_001), 0));
     assert_eq!(state.select(&Default::default()), "stable");
     assert_eq!(samples(&state), (22, 0, 2));
+}
+
+#[test]
+fn expired_errors_do_not_trigger_rollback_or_appear_in_diagnostics() {
+    let state = state(2, 50);
+    assert!(!state.completed("canary", true, Duration::ZERO, 0));
+    state.window.lock().unwrap().samples[0].0 -= Duration::from_millis(60_100);
+    assert!(!state.completed("canary", false, Duration::ZERO, 0));
+    assert_eq!(samples(&state), (1, 0, 0));
+    state.window.lock().unwrap().samples[0].0 -= Duration::from_secs(61);
+    assert_eq!(state.diagnostic()["samples"], 0);
 }
 
 #[test]
@@ -89,6 +100,43 @@ fn sample_capacity_expiry_and_stage_changes_remove_all_old_counts() {
     assert!(!state.completed("canary", true, Duration::from_secs(1), 0));
     assert!(!state.completed("canary", false, Duration::ZERO, 1));
     assert_eq!(samples(&state), (1, 0, 0));
+}
+
+#[test]
+fn replica_reports_keep_error_counts_with_their_stage_during_transitions() {
+    let state = state(20, 100);
+    let stages = [0, 1].map(|stage| {
+        serde_json::to_string(&Progress {
+            revision: state.policy.revision.clone(),
+            policy_hash: state.policy_hash(),
+            stage,
+            started_at: 1,
+            ..Default::default()
+        })
+        .unwrap()
+    });
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for i in 0..512 {
+                let stage = i % 2;
+                state.sync_progress(Some(&stages[stage])).unwrap();
+                state.completed("canary", stage == 1, Duration::ZERO, stage);
+            }
+        });
+        start.wait();
+        for _ in 0..512 {
+            let (_, samples, progress) = state.sample_report_with_progress();
+            // Only stage 1 ever sees failures, even if reporting starts mid-transition.
+            let expected = if progress.stage == 1 {
+                samples.count
+            } else {
+                0
+            };
+            assert_eq!(samples.errors, expected, "stage {}", progress.stage);
+        }
+    });
 }
 
 #[test]

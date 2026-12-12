@@ -1,6 +1,6 @@
 # 混合后量子 TLS
 
-v0.7.0 的官方 Linux 二进制和容器使用 Debian 13 与动态链接的 OpenSSL 3.5 LTS。HTTP/1.1 和 HTTP/2 的 TLS 使用 OpenSSL，HTTP/3 使用 rustls 与 AWS-LC。这里的 PQC 指 TLS 密钥交换，现有 RSA 或 ECDSA 证书仍可使用。
+rgnix 1.0 的官方 Linux 二进制和容器使用 Debian 13 与动态链接的 OpenSSL 3.5 LTS。HTTP/1.1 和 HTTP/2 的 TLS 使用 OpenSSL，HTTP/3 使用 rustls 与 AWS-LC。这里的 PQC 指 TLS 密钥交换，现有 RSA 或 ECDSA 证书仍可使用。
 
 | 模式 | 行为 |
 | --- | --- |

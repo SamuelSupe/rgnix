@@ -337,6 +337,25 @@ expect 'TLS Secret recreation' blue -k --resolve qa.example.test:${https_forward
 echo 'PASS recovered TLS owner serves its replacement certificate'
 "${k[@]}" delete ingress tls-conflicting
 "${k[@]}" delete secret qa-tls-fallback
+# The previous rollout can leave a terminating or deleted holder with a
+# 30-second Lease. Exclude that election from the address propagation checks.
+live_ingress_leader() {
+  local holder state
+  for _ in $(seq 1 240); do
+    holder="$("${k[@]}" get lease "$class-leader" -o jsonpath='{.spec.holderIdentity}')" || return 1
+    if [[ -n "$holder" ]]; then
+      state="$("${k[@]}" get pod "$holder" --ignore-not-found -o jsonpath='{.status.phase}:{.metadata.deletionTimestamp}:{.metadata.labels.app\.kubernetes\.io/name}')" || return 1
+      if [[ "$state" == 'Running::rgnix' ]]; then
+        printf '%s\n' "$holder"
+        return 0
+      fi
+    fi
+    sleep .25
+  done
+  echo 'FAIL no running Ingress leader after rollout' >&2
+  return 1
+}
+live_ingress_leader >/dev/null
 "${k[@]}" patch service "$release" --subresource=status --type merge -p '{"status":{"loadBalancer":{"ingress":[{"ip":"192.0.2.10"}]}}}'
 for _ in $(seq 1 300); do
   [[ "$("${k[@]}" get ingress app -o jsonpath='{.status.loadBalancer.ingress[0].ip}')" == 192.0.2.10 ]] && break
@@ -346,19 +365,16 @@ done
 echo 'PASS elected leader publishes Service address'
 "${k[@]}" patch service "$release" --subresource=status --type merge -p '{"status":{"loadBalancer":{"ingress":null}}}'
 for _ in $(seq 1 100); do
-  [[ -z "$("${k[@]}" get ingress app -o jsonpath='{.status.loadBalancer.ingress}')" ]] && break
+  addresses="$("${k[@]}" get ingress app -o jsonpath='{.status.loadBalancer.ingress}')"
+  [[ -z "$addresses" ]] && break
   sleep .2
 done
-[[ -z "$("${k[@]}" get ingress app -o jsonpath='{.status.loadBalancer.ingress}')" ]]
+if [[ -n "$addresses" ]]; then
+  echo "FAIL withdrawn Service address remains on Ingress: $addresses" >&2
+  exit 1
+fi
 echo 'PASS withdrawn Service address clears Ingress status'
-# The earlier rollout can remove the old holder before its Lease expires.
-for _ in $(seq 1 240); do
-  leader="$("${k[@]}" get lease "$class-leader" -o jsonpath='{.spec.holderIdentity}')"
-  leader_state="$("${k[@]}" get pod "$leader" -o jsonpath='{.status.phase}:{.metadata.deletionTimestamp}:{.metadata.labels.app\.kubernetes\.io/name}' 2>/dev/null || true)"
-  [[ "$leader_state" == 'Running::rgnix' ]] && break
-  sleep .25
-done
-[[ "$leader_state" == 'Running::rgnix' ]]
+leader="$(live_ingress_leader)"
 "${k[@]}" delete pod "$leader" --wait=false
 for _ in $(seq 1 180); do
   next_leader="$("${k[@]}" get lease "$class-leader" -o jsonpath='{.spec.holderIdentity}')"

@@ -2,8 +2,8 @@ use crate::{model::Endpoint, traffic::Key};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    net::SocketAddr,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    net::{SocketAddr, ToSocketAddrs},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -70,6 +70,11 @@ pub struct Origin {
     pub weight: u32,
 }
 
+fn distinct_addresses(addresses: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    addresses.filter(|address| seen.insert(*address)).collect()
+}
+
 const ACTIVE_SHARDS: usize = 8;
 
 #[repr(align(128))]
@@ -113,6 +118,7 @@ impl ActiveCounter {
 #[derive(Debug, Default)]
 struct BackendCounters {
     active: ActiveCounter,
+    inflight_gate: Mutex<()>,
     health_revision: AtomicU64,
 }
 
@@ -142,7 +148,6 @@ pub struct Backend {
     pub profile: crate::upstream::Transport,
     cursor: AtomicU64,
     counters: Arc<BackendCounters>,
-    inflight_gate: Arc<Mutex<()>>,
     endpoint_count: AtomicUsize,
     pool: Mutex<Pool>,
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
@@ -305,17 +310,52 @@ impl Backend {
             profile: Default::default(),
             cursor: AtomicU64::new(0),
             counters: Arc::new(BackendCounters::default()),
-            inflight_gate: Arc::new(Mutex::new(())),
             endpoint_count: AtomicUsize::new(pool.endpoints.len()),
             pool: Mutex::new(pool),
             fixed_endpoint: OnceLock::new(),
             http_probe_client: OnceLock::new(),
         }
     }
+    pub(crate) fn resolve_origins(
+        origins: Vec<Origin>,
+        tls: bool,
+        hostname: String,
+        host_header: String,
+    ) -> Result<Self> {
+        let mut endpoints: Vec<Endpoint> = Vec::new();
+        let mut positions = HashMap::new();
+        let mut dns_origins = BTreeMap::new();
+        for (idx, origin) in origins.iter().enumerate() {
+            let addresses =
+                distinct_addresses((origin.host.as_str(), origin.port).to_socket_addrs()?);
+            // Keep declaration order, with a single health state per address.
+            for &address in &addresses {
+                let pos = positions.entry(address).or_insert_with(|| {
+                    endpoints.push(Endpoint { address, weight: 0 });
+                    endpoints.len() - 1
+                });
+                endpoints[*pos].weight += origin.weight;
+            }
+            if origin.host.parse::<std::net::IpAddr>().is_err() {
+                dns_origins.insert(idx, (addresses, Instant::now()));
+            }
+        }
+        ensure!(!endpoints.is_empty(), "upstream has no resolved addresses");
+        let mut backend = Self::new(endpoints, tls, hostname, host_header);
+        backend.origins = origins;
+        backend.pool.get_mut().unwrap().dns_origins = dns_origins;
+        Ok(backend)
+    }
     pub fn transport(&self, tls: bool, hostname: String, host_header: String) -> Self {
         let mut result = Self::new(self.endpoints.clone(), tls, hostname, host_header);
         result.options = self.options.clone();
         result.origins = self.origins.clone();
+        result.pool.get_mut().unwrap().dns_origins = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dns_origins
+            .clone();
         result.ca_pem = self.ca_pem.clone();
         result.profile = self.profile.clone();
         result
@@ -328,8 +368,47 @@ impl Backend {
     ) -> Self {
         let mut result = self.transport(tls, hostname, host_header);
         result.counters = self.counters.clone();
-        result.inflight_gate = self.inflight_gate.clone();
         result
+    }
+    pub(crate) fn reuse_on_reload(
+        next: &mut BTreeMap<String, Arc<Self>>,
+        current: &BTreeMap<String, Arc<Self>>,
+    ) {
+        // A named upstream can have aliases and multiple transport-specific pools.
+        // Resolve the previous budget for the whole group before replacing any alias.
+        let mut budgets = HashMap::new();
+        let mut pools = HashMap::new();
+        for (key, backend) in next.iter() {
+            let Some(previous) = current.get(key) else {
+                continue;
+            };
+            // Even unlimited groups may acquire a limit on a subsequent reload.
+            budgets.insert(Arc::as_ptr(&backend.counters), previous.counters.clone());
+            if backend.same_config(previous) {
+                pools.insert(Arc::as_ptr(backend), previous.clone());
+            }
+        }
+        for backend in next.values_mut() {
+            let id = Arc::as_ptr(backend);
+            if let Some(previous) = pools.get(&id) {
+                *backend = previous.clone();
+            } else if let Some(counters) = budgets.get(&Arc::as_ptr(&backend.counters)) {
+                if let Some(fresh) = Arc::get_mut(backend)
+                    && fresh.fixed_endpoint.get().is_none()
+                {
+                    fresh.counters = counters.clone();
+                    continue;
+                }
+                let mut refreshed = backend.transport(
+                    backend.tls,
+                    backend.hostname.clone(),
+                    backend.host_header.clone(),
+                );
+                refreshed.counters = counters.clone();
+                *backend = Arc::new(refreshed);
+                pools.insert(id, backend.clone());
+            }
+        }
     }
     pub fn same_config(&self, previous: &Self) -> bool {
         self.endpoints == previous.endpoints
@@ -468,10 +547,9 @@ impl Backend {
                 match outcome {
                     Ok(Ok(lookup)) => {
                         let valid_until = lookup.valid_until();
-                        let addrs: Vec<_> = lookup
-                            .iter()
-                            .map(|ip| SocketAddr::new(ip, origin.port))
-                            .collect();
+                        let addrs = distinct_addresses(
+                            lookup.iter().map(|ip| SocketAddr::new(ip, origin.port)),
+                        );
                         if addrs.is_empty() {
                             (idx, origin.weight, None, true, None)
                         } else {
@@ -498,37 +576,27 @@ impl Backend {
         let finished = Instant::now();
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let mut endpoints = BTreeMap::new();
-        let mut preserve_untracked_initial = false;
         for (idx, weight, resolved, is_dns) in results {
-            match resolved {
-                Some(addrs) => {
-                    if is_dns {
-                        pool.dns_origins.insert(idx, (addrs.clone(), finished));
-                    }
-                    for addr in addrs {
-                        endpoints.insert(addr, weight);
-                    }
+            let addresses = if !is_dns {
+                resolved.as_deref().unwrap_or_default()
+            } else {
+                if let Some(addrs) = resolved {
+                    pool.dns_origins.insert(idx, (addrs, finished));
                 }
-                None => {
-                    if let Some((prev_addrs, prev_success)) = pool.dns_origins.get(&idx) {
-                        if finished.duration_since(*prev_success) <= Duration::from_secs(60) {
-                            for &addr in prev_addrs {
-                                endpoints.insert(addr, weight);
-                            }
-                        } else {
-                            pool.dns_origins.remove(&idx);
-                        }
-                    } else if finished.duration_since(pool.dns_success) <= Duration::from_secs(60) {
-                        preserve_untracked_initial = true;
-                    }
+                let Some((addrs, success)) = pool.dns_origins.get(&idx) else {
+                    continue;
+                };
+                if finished.saturating_duration_since(*success) > Duration::from_secs(60) {
+                    pool.dns_origins.remove(&idx);
+                    continue;
                 }
-            }
-        }
-        if preserve_untracked_initial {
-            // Startup-resolved DNS endpoints have not been observed per-origin yet; keep
-            // them alive during the initial 60s stale-while-error grace window.
-            for (endpoint, _) in pool.endpoints.iter() {
-                endpoints.entry(endpoint.address).or_insert(endpoint.weight);
+                addrs.as_slice()
+            };
+            // Different origins can resolve to the same peer. Completion order
+            // must not decide its weight, including during DNS failure fallback.
+            for &addr in addresses {
+                let total = endpoints.entry(addr).or_insert(0u32);
+                *total = total.saturating_add(weight);
             }
         }
         let previous: BTreeMap<_, _> = pool
@@ -542,6 +610,11 @@ impl Backend {
                 .iter()
                 .all(|(e, _)| endpoints.get(&e.address) == Some(&e.weight));
         if !unchanged {
+            if self.options.health.is_some()
+                && endpoints.keys().any(|addr| !previous.contains_key(addr))
+            {
+                pool.next_health = finished;
+            }
             pool.endpoints = endpoints
                 .into_iter()
                 .map(|(address, weight)| {
@@ -609,7 +682,10 @@ impl Backend {
         while checks.next().await.is_some() {}
         if now.elapsed() >= check.interval {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.next_health = pool.next_health.max(Instant::now() + check.interval);
+            // A DNS refresh may have scheduled an immediate check for new peers.
+            if pool.next_health == now + check.interval {
+                pool.next_health = Instant::now() + check.interval;
+            }
         }
     }
     async fn probe(&self, address: SocketAddr, check: &HealthCheck) -> bool {
@@ -654,6 +730,10 @@ impl Backend {
             // HTTPS needs the configured name for SNI and verification, while
             // the resolver override keeps this probe on the selected endpoint.
             client = client.resolve(name, address);
+        } else {
+            // A plain HTTP probe cannot follow redirects. Loading the native
+            // trust store synchronously per pool can starve the probe executor.
+            client = client.tls_built_in_root_certs(false);
         }
         let client = client.build().ok()?;
         if !self.tls {

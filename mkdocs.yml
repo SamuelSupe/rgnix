@@ -103,6 +103,7 @@ nav:
       - 历史验证索引: archive/README.md
       - PQC 初始设计（归档）: pqc-design.md
   - 版本（英文）:
+      - v1.0.3 Patch: releases/v1.0.3.md
       - v1.0.2 Patch: releases/v1.0.2.md
       - v1.0.1 Patch: releases/v1.0.1.md
       - v1.0.0 GA: releases/v1.0.0.md

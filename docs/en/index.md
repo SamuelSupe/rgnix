@@ -2,7 +2,7 @@
 
 rgnix is a Rust HTTP server, reverse proxy, and Kubernetes Ingress and Gateway API controller. It supports a documented NGINX configuration subset and compiles RGL routing scripts when configuration loads.
 
-**v1.0.2** adds a per-route request body upload deadline and a per-process quota for upload temporary files. Both limits are opt-in. [v1.0.2 release notes](../releases/v1.0.2.md) · [Configuration guide](../proxy-request.md) · [Upgrade to 1.0](../upgrade-1.0.md)
+**v1.0.3** preserves upstream limits across reloads, protects streaming uploads during retries, and fixes stale cache hits and rollout samples attributed to the wrong stage. [v1.0.3 release notes](../releases/v1.0.3.md) · [Install and verify](../install-binary.md) · [Upgrade to 1.0](../upgrade-1.0.md)
 
 ## Get started
 

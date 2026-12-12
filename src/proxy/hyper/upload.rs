@@ -22,6 +22,12 @@ pub(crate) struct Streaming {
     counts: Arc<Counters>,
     generation: u64,
     started: bool,
+    waiting: Option<std::task::Waker>,
+}
+impl Streaming {
+    fn can_retry(&self) -> bool {
+        !self.started && self.counts.request_error.load(Ordering::Relaxed) == 0
+    }
 }
 pub(crate) struct Stored {
     data: Data,
@@ -80,6 +86,7 @@ impl Replay {
                 counts,
                 generation: 0,
                 started: false,
+                waiting: None,
             }))));
         }
         let mut memory = BytesMut::new();
@@ -150,20 +157,51 @@ impl Replay {
             counts,
         })))
     }
+    #[cfg(test)]
     pub fn can_retry(&self) -> bool {
         match self {
             Self::Empty => true,
             Self::Buffered(_) => true,
-            Self::Streaming(state) => !state.lock().unwrap().started,
+            Self::Streaming(state) => state.lock().unwrap().can_retry(),
         }
     }
-    pub fn body(&self) -> RequestBody {
-        let counts = match self {
-            Self::Empty => return RequestBody::empty(),
-            Self::Buffered(stored) => stored.counts.clone(),
-            Self::Streaming(state) => state.lock().unwrap().counts.clone(),
+
+    pub(super) fn retry<T>(&self, select: impl FnOnce() -> Option<T>) -> Option<(T, RequestBody)> {
+        let Self::Streaming(state) = self else {
+            return Some((select()?, self.body()));
         };
-        let payload = match self {
+        // An HTTP/2 upload may still be polled after its early response. Transfer
+        // ownership with the endpoint lease, before that task can consume a frame.
+        let inner = state.lock().unwrap();
+        if !inner.can_retry() {
+            return None;
+        }
+        Some((select()?, Self::streaming_body(state, inner)))
+    }
+
+    fn streaming_body(
+        state: &Arc<Mutex<Streaming>>,
+        mut inner: std::sync::MutexGuard<'_, Streaming>,
+    ) -> RequestBody {
+        inner.generation += 1;
+        let generation = inner.generation;
+        let counts = inner.counts.clone();
+        let waiting = inner.waiting.take();
+        drop(inner);
+        if let Some(waker) = waiting {
+            waker.wake();
+        }
+        RequestBody::replayed(
+            Payload::Stream(Box::pin(Stream {
+                state: state.clone(),
+                generation,
+            })),
+            counts,
+        )
+    }
+
+    pub fn body(&self) -> RequestBody {
+        let (payload, counts) = match self {
             Self::Empty => return RequestBody::empty(),
             Self::Buffered(stored) => {
                 let stream = futures::stream::try_unfold(
@@ -219,20 +257,16 @@ impl Replay {
                         )))
                     },
                 );
-                super::buffering::stream_payload(
-                    stream,
-                    stored.trailers.is_none().then_some(stored.length),
+                (
+                    super::buffering::stream_payload(
+                        stream,
+                        stored.trailers.is_none().then_some(stored.length),
+                    ),
+                    stored.counts.clone(),
                 )
             }
             Self::Streaming(state) => {
-                let mut inner = state.lock().unwrap();
-                inner.generation += 1;
-                let generation = inner.generation;
-                drop(inner);
-                Payload::Stream(Box::pin(Stream {
-                    state: state.clone(),
-                    generation,
-                }))
+                return Self::streaming_body(state, state.lock().unwrap());
             }
         };
         // Client accounting and upload deadlines belong to the original body;
@@ -250,7 +284,11 @@ struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
-        if state.generation == self.generation && state.started {
+        if state.generation == self.generation {
+            state.waiting = None;
+            if !state.started {
+                return;
+            }
             // A consumed stream cannot be retried. A fixed-length HTTP/1 sender
             // may finish at the last byte without polling the client's FIN.
             state.body.finish_upload_time();
@@ -268,7 +306,13 @@ impl Body for Stream {
         if state.generation != self.generation {
             return Poll::Ready(None);
         }
-        let frame = std::task::ready!(Pin::new(&mut state.body).poll_frame(cx));
+        let Poll::Ready(frame) = Pin::new(&mut state.body).poll_frame(cx) else {
+            if !state.started {
+                state.waiting = Some(cx.waker().clone());
+            }
+            return Poll::Pending;
+        };
+        state.waiting = None;
         if frame.as_ref().is_some_and(|f| {
             f.as_ref()
                 .is_ok_and(|f| f.is_trailers() || f.data_ref().is_some_and(|b| !b.is_empty()))
@@ -278,10 +322,16 @@ impl Body for Stream {
         Poll::Ready(frame)
     }
     fn size_hint(&self) -> SizeHint {
-        self.state.lock().unwrap().body.size_hint()
+        let state = self.state.lock().unwrap();
+        if state.generation == self.generation {
+            state.body.size_hint()
+        } else {
+            SizeHint::with_exact(0)
+        }
     }
     fn is_end_stream(&self) -> bool {
-        self.state.lock().unwrap().body.is_end_stream()
+        let state = self.state.lock().unwrap();
+        state.generation != self.generation || state.body.is_end_stream()
     }
 }
 
@@ -356,14 +406,17 @@ mod tests {
             .await
             .unwrap();
         let old = replay.body();
-        let mut current = replay.body();
+        let (_, mut current) = replay.retry(|| Some(())).unwrap();
         assert!(replay.can_retry());
         assert!(old.collect().await.unwrap().to_bytes().is_empty());
+        // A failed selection must leave the current sender in possession of the body.
+        assert!(replay.retry(|| None::<()>).is_none());
         assert_eq!(
             current.frame().await.unwrap().unwrap().into_data().unwrap(),
             b"upload"[..]
         );
         assert!(!replay.can_retry());
+        assert!(replay.retry(|| Some(())).is_none());
         assert_eq!(counts.request.load(Ordering::Relaxed), 6);
     }
     #[tokio::test(start_paused = true)]

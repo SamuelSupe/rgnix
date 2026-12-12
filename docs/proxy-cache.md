@@ -61,9 +61,13 @@ http {
 
 ## 可观察行为与安全边界
 
-缓存文件按不可变代次发布，避免并发更新把旧首部与新正文拼接。缓存只存储完整的 GET 响应。HEAD 可以读取已缓存的 GET，HEAD 未命中时直接回源且不填充。POST、带请求体的 GET、升级和隧道不缓存。Range、条件请求、Authorization、Cookie、请求 no-cache/no-store，以及启用 JWT、外部认证或客户端证书的路由，保守地跳过缓存读写；这些保护不需要用户额外声明 bypass/no_cache。
+缓存文件按不可变代次发布，避免并发更新把旧首部与新正文拼接。即使较新的填充结果已被淘汰，仍在回源的旧请求也不能重新发布被取代的内容。运行期间，各 worker 的内存命中和文件命中共享每个变体的最近访问时间，`inactive` 从最近一次访问起算。
 
-响应 `Set-Cookie`、`Cache-Control: private/no-store/no-cache`、`Vary: *`、206/204/304、SSE、gRPC、显式或实际 trailers 均不发布。其他 Vary 字段按请求首部的完整值保存独立版本。完整新响应改变或移除 Vary 字段时，同一主键下不兼容的旧规则立即停止匹配，并删除旧路径；旧文件若仍在传输，会暂缓新版本发布并继续计入磁盘预算，直至在途读取释放。源站 Cache-Control 的 s-maxage 优先于 max-age，并扣除 Age；Expires 和 X-Accel-Expires 也可提供有效期，X-Accel-Expires: 0 禁止缓存。未声明有效期的响应不会因开启 proxy_cache 而永久缓存。
+缓存只存储完整的 GET 响应。HEAD 可以读取已缓存的 GET，HEAD 未命中时直接回源且不填充。POST、带请求体的 GET、升级和隧道不缓存。原始请求或改写后的上游请求含有 Range、条件请求首部、Authorization、Cookie、请求 no-cache/no-store 时均跳过缓存读写。启用 JWT、外部认证或客户端证书的路由也会跳过缓存，无需额外声明 bypass/no_cache。
+
+响应 `Set-Cookie`、`Cache-Control: private/no-store/no-cache`、`Vary: *`、206/204/304、SSE、gRPC、显式或实际 trailers 均不发布。其他 Vary 字段按请求首部的完整值保存独立版本。完整新响应改变或移除 Vary 字段时，同一主键下不兼容的旧规则立即停止匹配。若旧文件仍在传输，会先移除其磁盘元数据以阻止重启恢复，保留在途读取所需的正文并暂缓新版本发布。旧文件在最后一个读者释放前仍计入磁盘预算。
+
+源站 Cache-Control 的 s-maxage 优先于 max-age，其次是 Expires。计算剩余有效期时取 Age 与 Date 推算出的响应年龄中的较大值。即使没有 Date，Expires 也会扣除 Age。X-Accel-Expires 可直接指定有效期，`X-Accel-Expires: 0` 禁止缓存。未声明有效期的响应不会因开启 proxy_cache 而永久缓存。
 
 认证、访问控制、租户与请求预算、请求插件在读取缓存之前运行；响应插件、add_header、压缩在缓存命中后仍按当前请求执行。缓存保存上游的原始响应，gzip/Brotli 不会污染另一种编码的命中。HIT 不计为上游请求或灰度成功样本；STALE 保留上游失败统计及传输故障隔离。命中不需要选择可用端点，也不向业务上游或镜像后端发送请求。
 
