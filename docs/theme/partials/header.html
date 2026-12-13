@@ -1,0 +1,37 @@
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="{{ lang.t('header') }}">
+    <label class="md-header__button md-icon" for="__drawer" aria-label="{{ lang.t('nav') }}">
+      {% include ".icons/octicons/three-bars-24.svg" %}
+    </label>
+    <a class="brand wordmark" href="{{ nav.homepage.url | url }}" aria-label="{{ config.site_name }}">
+      <img src="{{ config.theme.logo | url }}" alt="" width="36" height="27">rgnix
+    </a>
+    <a class="header-link" href="{{ 'install-binary/' | url }}">
+      {{ "文档" if zh else "Docs" }}
+    </a>
+    <a class="header-link" href="{{ latest | url }}">
+      {{ "版本发布" if zh else "Releases" }}
+    </a>
+    <label class="md-header__button md-icon" for="__search" aria-label="{{ lang.t('search') }}">
+      {% include ".icons/octicons/search-24.svg" %}
+    </label>
+    {% set search %}{% include "partials/search.html" %}{% endset %}
+    {{ search | replace('placeholder="' ~ lang.t('search.placeholder') ~ '"', 'placeholder="' ~ ("搜索文档" if zh else "Search docs") ~ '"') }}
+    <details class="language">
+      <summary class="md-icon" aria-label="{{ lang.t('select.language') }}">
+        {% include ".icons/octicons/globe-24.svg" %}
+        <span>{{ "简体中文" if zh else "English" }}</span>
+        {% include ".icons/octicons/chevron-down-16.svg" %}
+      </summary>
+      <div>
+        <a href="{{ english }}" lang="en" hreflang="en" {% if not zh %}aria-current="page"{% endif %}>English</a>
+        <a href="{{ chinese }}" lang="zh-CN" hreflang="zh-CN" {% if zh %}aria-current="page"{% endif %}>简体中文</a>
+      </div>
+    </details>
+    {% include "partials/palette.html" %}
+    {% include "partials/javascripts/palette.html" %}
+    <a href="{{ config.repo_url }}" class="github md-icon" aria-label="GitHub">
+      {% include ".icons/octicons/mark-github-24.svg" %}
+    </a>
+  </nav>
+</header>

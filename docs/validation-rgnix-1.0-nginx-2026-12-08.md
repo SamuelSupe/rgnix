@@ -1,6 +1,6 @@
 # rgnix v1.0.0 vs. NGINX 1.28.0 Comprehensive Comparison Report
 
-2026-12-08 · Apple M5 Max · OrbStack Linux arm64 · 2 workers per frontend · [简体中文版](validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md)
+2026-12-08 · Apple M5 Max · OrbStack Linux arm64 · 2 workers per frontend
 
 ## Executive Summary
 

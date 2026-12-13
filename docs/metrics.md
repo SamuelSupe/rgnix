@@ -150,11 +150,12 @@ rate(process_cpu_seconds_total{job="rgnix"}[5m])
 promtool check rules examples/prometheus-alerts.yaml
 curl -fsS http://127.0.0.1:9090/metrics | promtool check metrics
 ```
-# Admission and drain lifecycle metrics
 
-Admission TLS exposes `rgnix_admission_certificate_expiry_timestamp_seconds`, `rgnix_admission_certificate_valid`, and `rgnix_admission_certificate_reload_errors_total`. Use these for certificate expiry and rejected-update alerts. `rgnix_draining` becomes 1 when irreversible connection draining begins. `rgnix_fleet_reporting_active` is 1 when reporting is requested or required by staged rollouts; use it to gate replica-observation alerts when reporting is disabled.
+## 准入与连接排空指标 { #admission-and-drain-lifecycle-metrics }
 
-### 实验性 Hyper 连接预算
+准入 TLS 提供 `rgnix_admission_certificate_expiry_timestamp_seconds`、`rgnix_admission_certificate_valid` 和 `rgnix_admission_certificate_reload_errors_total`，可用于证书到期与更新被拒告警。开始不可逆的连接排空后，`rgnix_draining` 变为 1。显式开启上报或分阶段发布要求上报时，`rgnix_fleet_reporting_active` 为 1。用它限定副本观测告警的触发条件，避免在上报关闭时误报。
+
+## 实验性 Hyper 连接预算
 
 所有构建均注册以下指标。仅 Hyper 业务监听器产生连接观测，管理端口不计入其预算；原生宿主服务心跳覆盖业务和控制服务。
 

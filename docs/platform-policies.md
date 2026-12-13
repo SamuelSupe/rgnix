@@ -1,6 +1,6 @@
 # Production policies and change management
 
-These capabilities extend the existing Pingora data plane and immutable configuration snapshots. All new policies are opt-in except query credential redaction and correct gRPC status reporting.
+These policies use the Hyper data plane and immutable configuration snapshots. All new policies are opt-in except query credential redaction and correct gRPC status reporting.
 
 ## Namespace governance
 

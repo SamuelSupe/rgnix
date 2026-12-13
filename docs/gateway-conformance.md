@@ -20,7 +20,7 @@ HTTPS 监听器指定域名时，引用的证书须覆盖该域名。监听器�
 
 `parentRef.port` 可选择已配置的 HTTP 或 HTTPS 端口。上游 `HTTPRouteListenerPortMatching` 用例要求同一 Gateway 同时绑定多个 HTTP 端口，超出当前部署模型。
 
-当前范围之外的能力包括自动置备 Gateway 基础设施、任意监听端口、`ListenerSet`、`TCPRoute`、`TLSRoute`、`UDPRoute`、前端 TLS 客户端证书校验、`ExtensionRef`、后端级过滤器、标准会话持久性字段，以及同一规则中的多个 `RequestMirror` 过滤器。部署、超时和授权细节见 [Gateway API 部署指南（英文）](gateway-api.md)。
+当前范围之外的能力包括自动置备 Gateway 基础设施、任意监听端口、`ListenerSet`、`TCPRoute`、`TLSRoute`、`UDPRoute`、前端 TLS 客户端证书校验、`ExtensionRef`、后端级过滤器、标准会话持久性字段，以及同一规则中的多个 `RequestMirror` 过滤器。部署、超时和授权细节见 [Gateway API 部署指南](gateway-api.md)。
 
 ## 验证行为与上游 Conformance Suite { #running-the-behavioral-gateway-harness }
 

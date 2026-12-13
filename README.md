@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://samuelsupe.github.io/rgnix/en/">Documentation site</a><br>
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://samuelsupe.github.io/rgnix/">Documentation site</a><br>
   <a href="#why-rgnix">Why rgnix</a> · <a href="#quick-start">Quick start</a> · <a href="#programmable-routing-rgl--rust-wasm-sdk">Programmable routing</a> · <a href="#capabilities-and-boundaries">Capabilities</a> · <a href="#documentation">Docs</a>
 </p>
 
@@ -38,7 +38,7 @@ It is designed for platform teams that need:
 
 ## Quick start
 
-Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v1.0.4](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:1.0.4` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `1.0.4`. [Install and verify](docs/install-binary.md) · [Release notes](docs/releases/v1.0.4.md) · [Upgrade to 1.0](docs/upgrade-1.0.md)
+Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v1.0.4](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:1.0.4` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `1.0.4`. [Install and verify](docs/install-binary.en.md) · [Release notes](docs/releases/v1.0.4.md) · [Upgrade to 1.0](docs/upgrade-1.0.en.md)
 
 ### Option 1: Kubernetes Gateway API (primary workflow)
 
@@ -104,7 +104,7 @@ cargo build --release --locked --features http3,jemalloc
 curl --fail http://localhost:8080/health
 ```
 
-See [deployment & Helm operations](docs/deployment.md) and [release verification](docs/releases.md) for container images and checksums.
+See [deployment & Helm operations](docs/deployment.en.md) and [release verification](docs/releases.md) for container images and checksums.
 
 ---
 
@@ -170,9 +170,9 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 
 ### Deployment boundaries
 
-- **Gateway API conformance:** uses a pre-provisioned one-Deployment-per-Gateway model and is not yet upstream-certified. Track every Core/Extended item in [docs/gateway-conformance.md](docs/gateway-conformance.md).
-- **Performance & capacity:** An October 2026 development snapshot completed 613,597 requests during a one-hour mixed Kubernetes test with zero reported failures. Throughput and tail latency vary by workload. Stable production capacity and 24-hour operation require separate measurements. See [docs/performance.md](docs/performance.md) and [docs/production-readiness.md](docs/production-readiness.md).
-- **Outside NGINX subset:** no arbitrary LuaJIT modules, no L4 `stream`/`mail`, no nested or `@named` locations, no `map`/`if`, and no built-in ACME certificate issuance (pair with cert-manager in Kubernetes). See [docs/compatibility.md](docs/compatibility.md).
+- **Gateway API conformance:** uses a pre-provisioned one-Deployment-per-Gateway model and is not yet upstream-certified. Track every Core/Extended item in [Gateway API support](docs/gateway-conformance.en.md).
+- **Performance & capacity:** An October 2026 development snapshot completed 613,597 requests during a one-hour mixed Kubernetes test with zero reported failures. Throughput and tail latency vary by workload. Stable production capacity and 24-hour operation require separate measurements. See [Performance history](docs/performance.md) and [Production readiness](docs/production-readiness.en.md).
+- **Outside NGINX subset:** no arbitrary LuaJIT modules, no L4 `stream`/`mail`, no nested or `@named` locations, no `map`/`if`, and no built-in ACME certificate issuance (pair with cert-manager in Kubernetes). See [NGINX compatibility](docs/compatibility.en.md).
 
 ---
 
@@ -210,12 +210,12 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 
 | Category | Guides |
 | :--- | :--- |
-| **Kubernetes & Gateway** | [Gateway API](docs/gateway-api.md) · [RoutePolicy CRD & Envoy RLS](docs/route-policy.md) · [Gateway Conformance Matrix](docs/gateway-conformance.md) · [Governance & Rollouts](docs/governance.md) |
-| **Plugins & SDK** | [RGL Language & ABI](docs/rgl.md) · [Request Body Routing](docs/request-body.md) · [Rust Wasm SDK](sdk/rust/README.md) · [VS Code Extension](editors/vscode-rgl/README.md) |
-| **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.md) · [Proxy Cache & Buffering](docs/proxy-cache.md) · [Request Buffering & Retries](docs/proxy-request.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.md) · [Migration Tools](docs/migration.md) |
-| **Operations & Observability** | [Deployment & Helm](docs/deployment.md) · [Traffic Policies](docs/product-features.md) · [OTLP Logs](docs/otlp.md) · [Tracing](docs/tracing.md) · [Log Rotation](docs/log-rotation.md) · [Metrics](docs/metrics.md) · [Publication Gates](docs/publication.md) |
-| **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance, Releases & Archive** | [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark (EN)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [(中文)](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [Upgrade to 1.0](docs/upgrade-1.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.md) · [Validation Archive](docs/archive/README.md) |
+| **Kubernetes & Gateway** | [Gateway API](docs/gateway-api.md) · [RoutePolicy CRD & Envoy RLS](docs/route-policy.md) · [Gateway Conformance Matrix](docs/gateway-conformance.en.md) · [Governance & Rollouts](docs/governance.en.md) |
+| **Plugins & SDK** | [RGL Language & ABI](docs/rgl.en.md) · [Request Body Routing](docs/request-body.en.md) · [Rust Wasm SDK](sdk/rust/README.md) · [VS Code Extension](editors/vscode-rgl/README.md) |
+| **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.en.md) · [Proxy Cache & Buffering](docs/proxy-cache.en.md) · [Request Buffering & Retries](docs/proxy-request.en.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.en.md) · [Migration Tools](docs/migration.md) |
+| **Operations & Observability** | [Deployment & Helm](docs/deployment.en.md) · [Traffic Policies](docs/product-features.en.md) · [OTLP Logs](docs/otlp.en.md) · [Tracing](docs/tracing.en.md) · [Log Rotation](docs/log-rotation.en.md) · [Metrics](docs/metrics.en.md) · [Publication Gates](docs/publication.en.md) |
+| **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.en.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
+| **Performance, Releases & Archive** | [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 1.0](docs/upgrade-1.0.en.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) · [Validation Archive](docs/archive/README.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License

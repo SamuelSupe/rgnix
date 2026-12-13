@@ -37,17 +37,31 @@ The cluster must have the image available. This is an acceptance fixture, not a 
 - Document compatibility changes, plugin ABI effects, and operational limits. Distinguish compilation, mock API tests and real cluster validation.
 - Follow the existing formatting and keep `Cargo.lock` checked in. Dependency changes should explain their purpose.
 
-The [compatibility matrix](docs/compatibility.md) and [RGL contract](docs/rgl.md) define the current scope. Propose substantial language or protocol changes in an issue before implementing them.
+The [compatibility matrix](docs/compatibility.en.md) and [RGL contract](docs/rgl.en.md) define the current scope. Propose substantial language or protocol changes in an issue before implementing them.
 
 ## Documentation site
 
-The site uses the Markdown sources in `docs/`. Its navigation and theme live in
-`mkdocs.yml`. Build it locally with Python 3.12:
+The [English manual](https://samuelsupe.github.io/rgnix/) is the default.
+The [Simplified Chinese manual](https://samuelsupe.github.io/rgnix/zh/) uses
+the same routes under `zh/`. Both use the templates in `docs/theme/`.
+
+Keep each guide in the same directory as its translation. For a new guide,
+write English in `name.md` and Chinese in `name.zh-CN.md`. Existing guides
+written in Chinese use `name.md` and `name.en.md`. Add `name.md` to both
+`mkdocs.yml` and `mkdocs.zh.yml`. Link to the base filename and give linked
+sections matching IDs in both languages. When publishing a release, update
+`extra.release` in `mkdocs.yml` and add both release notes.
+
+Run the two strict builds in this order with Python 3.12 in Linux. The first
+cleans the output directory and the second adds the Chinese site and its
+own search index.
 
 ```sh
 python3 -m venv .local/docs-venv
 .local/docs-venv/bin/python -m pip install -r docs/requirements.txt
 .local/docs-venv/bin/python -m mkdocs build --strict
+.local/docs-venv/bin/python -m mkdocs build --strict -f mkdocs.zh.yml
+.local/docs-venv/bin/python scripts/check_docs.py
 ```
 
 The generated site is in `dist/docs`. The Documentation workflow checks links

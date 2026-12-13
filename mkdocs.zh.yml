@@ -1,0 +1,74 @@
+INHERIT: mkdocs.yml
+site_name: rgnix 文档
+site_description: rgnix 用一个 Rust 二进制文件提供 HTTP 服务、反向代理和 Kubernetes Gateway API 控制器。
+site_url: https://samuelsupe.github.io/rgnix/zh/
+site_dir: dist/docs/zh
+theme:
+  language: zh
+  palette:
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: octicons/sun-24
+        name: 切换到深色模式
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: octicons/moon-24
+        name: 切换到浅色模式
+plugins:
+  - search:
+      lang: [zh, en]
+nav:
+  - 首页: index.md
+  - 入门与安装:
+      - 安装 Linux 二进制: install-binary.md
+      - 部署与运维: deployment.md
+      - NGINX 兼容矩阵: compatibility.md
+      - 升级至 1.0: upgrade-1.0.md
+      - 迁移指南: migration.md
+  - Kubernetes:
+      - Gateway API 部署: gateway-api.md
+      - Gateway API 支持矩阵: gateway-conformance.md
+      - 副本发布状态: publication.md
+      - 多租户治理: governance.md
+      - 平台策略: platform-policies.md
+      - 本地限流与 Envoy RLS: shared-rate-limits.md
+  - 路由与代理:
+      - 功能参考: product-features.md
+      - RoutePolicy 与插件交付: route-policy.md
+      - RGL 语言与 API: rgl.md
+      - 混合后量子 TLS: tls-pqc.md
+      - 请求体检查: request-body.md
+      - 请求缓冲与重试: proxy-request.md
+      - 响应缓存与缓冲: proxy-cache.md
+      - Hyper 数据面: hyper-experimental.md
+      - Hyper 单引擎迁移: hyper-only.md
+      - XDP 报文策略: xdp.md
+  - 可观测性:
+      - Prometheus 指标: metrics.md
+      - OTLP 导出: otlp.md
+      - 分布式链路: tracing.md
+      - 日志轮转: log-rotation.md
+  - 性能与验证:
+      - 生产验收: production-readiness.md
+      - v1.0.0 与 NGINX 对比: validation-rgnix-1.0-nginx-2026-12-08.md
+      - 性能记录: performance.md
+      - PGO 构建: pgo.md
+      - v0.6.0 验证范围: validation-release-0.6.0.md
+      - 历史验证索引: archive/README.md
+      - PQC 初始设计: pqc-design.md
+  - 版本发布:
+      - v1.0.4: releases/v1.0.4.md
+      - v1.0.3: releases/v1.0.3.md
+      - v1.0.2: releases/v1.0.2.md
+      - v1.0.1: releases/v1.0.1.md
+      - v1.0.0: releases/v1.0.0.md
+      - v0.7.0 预览版: releases/v0.7.0.md
+      - v0.6.0 预览版: releases/v0.6.0.md
+      - v0.5.0 预览版: releases/v0.5.0.md
+      - v0.4.0 预览版: releases/v0.4.0.md
+      - v0.3.0 预览版: releases/v0.3.0.md
+      - 发行流程与签名: releases.md

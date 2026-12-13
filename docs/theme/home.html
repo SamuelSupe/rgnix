@@ -1,0 +1,47 @@
+{% extends "main.html" %}
+
+{% block container %}
+  <div class="landing md-content" data-md-component="content">
+    <section class="hero">
+      <div class="intro">
+        {% if zh %}
+          <h1>反向代理。<br>Kubernetes<br><span>网关。</span></h1>
+        {% else %}
+          <h1>Reverse proxy.<br>Kubernetes<br><span>Gateway.</span></h1>
+        {% endif %}
+        {{ page.content }}
+        <div class="actions">
+          <a class="action primary md-icon" href="{{ 'install-binary/' | url }}">
+            {{ "快速开始" if zh else "Get started" }}
+            {% include ".icons/octicons/arrow-right-24.svg" %}
+          </a>
+          <a class="action md-icon" href="{{ config.repo_url }}">
+            {% include ".icons/octicons/mark-github-24.svg" %}
+            {{ "查看 GitHub" if zh else "View on GitHub" }}
+          </a>
+        </div>
+      </div>
+      <img src="{{ 'assets/gateway.webp' | url }}" alt="" width="1254" height="1254" fetchpriority="high">
+    </section>
+    {% set guides = [
+      ("terminal-24", "install-binary/", "安装指南", "Installation",
+       "安装 Linux 二进制文件，启动第一个 HTTP 服务。", "Install the Linux binary and run your first server."),
+      ("share-android-24", "gateway-api/", "Gateway API", "Gateway API",
+       "部署网关，把流量转发到 Kubernetes 服务。", "Deploy a Gateway and connect Kubernetes services."),
+      ("sliders-24", "compatibility/", "配置参考", "Configuration",
+       "查看 rgnix 支持的 NGINX 指令和适用范围。", "Check which NGINX directives rgnix supports.")
+    ] %}
+    <nav class="guides" aria-label="{{ '使用指南' if zh else 'Guides' }}">
+      {% for icon, url, title_zh, title, text_zh, text in guides %}
+        <a href="{{ url | url }}">
+          <h2 class="md-icon">
+            {% include ".icons/octicons/" ~ icon ~ ".svg" %}
+            {{ title_zh if zh else title }}
+            {% include ".icons/octicons/arrow-up-right-24.svg" %}
+          </h2>
+          <p>{{ text_zh if zh else text }}</p>
+        </a>
+      {% endfor %}
+    </nav>
+  </div>
+{% endblock %}

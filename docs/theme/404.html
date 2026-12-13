@@ -1,0 +1,6 @@
+{% extends "main.html" %}
+
+{% block content %}
+  <h1>{{ "404 · 未找到页面" if zh else "404 · Page not found" }}</h1>
+  <a href="{{ nav.homepage.url | url }}">{{ "返回首页" if zh else "Back to home" }}</a>
+{% endblock %}

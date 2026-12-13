@@ -72,11 +72,12 @@ helm upgrade edge charts/rgnix \
   --set admission.enabled=true
 ```
 
-等待副本滚动完成并确认配置发布收敛：
+等待副本滚动完成。若已启用 `reportReplicas: true` 并配置全局管理令牌，可用 [`rgnix wait` 检查发布收敛](publication.md)。将 `ADMIN_URL` 设为管理接口的完整 HTTPS 地址，`TOKEN_FILE` 设为令牌文件路径，`EXPECTED_SHA256` 设为已确认对应此次发布的 64 位十六进制配置摘要。以下示例假设至少有两个副本。
 
 ```sh
 kubectl -n edge rollout status deployment/edge
-rgnix wait --admin https://<admin-host>:<port> --timeout 60s
+rgnix wait --admin-url "$ADMIN_URL" --token-file "$TOKEN_FILE" \
+  --expected-sha256 "$EXPECTED_SHA256" --replicas 2 --timeout-seconds 60
 ```
 
 ### 第 4 步：将 `RoutePolicy` 清单迁移至 `rgnix.io/v1beta1`

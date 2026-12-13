@@ -28,4 +28,4 @@ cd "rgnix-1.0.4-linux-$arch"
 
 可用 `sudo install -m 0755 rgnix /usr/local/bin/rgnix` 将命令装入系统路径。配置中的相对路径仍以主配置文件目录为基准，请一并保留所需的配置、脚本和静态文件。
 
-安装包包含许可证、示例和 `docs/` 中的文档。校验 Chart、镜像和产物证明的方法见[发行流程（英文）](releases.md)，后台服务、容器和 Kubernetes 配置见[部署与运行](deployment.md)。
+安装包包含许可证、示例和 `docs/` 中的文档。校验 Chart、镜像和产物证明的方法见[发行流程](releases.md)，后台服务、容器和 Kubernetes 配置见[部署与运行](deployment.md)。

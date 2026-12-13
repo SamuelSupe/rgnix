@@ -1,6 +1,6 @@
 # rgnix v1.0.0 与 NGINX 1.28.0 完整对比报告
 
-2026-12-08 · Apple M5 Max · OrbStack Linux arm64 · 每个前端 2 个 worker · [English version](validation-rgnix-1.0-nginx-2026-12-08.md)
+2026-12-08 · Apple M5 Max · OrbStack Linux arm64 · 每个前端 2 个 worker
 
 ## 核心结论
 

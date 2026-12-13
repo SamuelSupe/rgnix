@@ -1,0 +1,31 @@
+# Install on Linux { #linux-amd64-and-arm64-binaries }
+
+rgnix v1.0.4 provides separate Linux packages for amd64 and arm64. Each package is built natively with locked dependencies, Rust 1.100.1 and Debian 13 (Trixie).
+
+## Runtime requirements { #runtime-requirements }
+
+- Choose `amd64` (x86-64) or `arm64` (AArch64) to match your machine. The packages target glibc Linux with Debian 13's glibc 2.41 baseline. macOS and Alpine/musl need separate builds.
+- Install a package that provides `libgcc_s.so.1`, such as `libgcc-s1` on Debian. Keep `ca-certificates` up to date if you use the system trust store to verify HTTPS upstreams.
+- Install OpenSSL 3.5 LTS or a compatible newer version that provides `libssl.so.3` and `libcrypto.so.3` (`libssl3t64` on Debian 13). Check the dynamic libraries and symbol versions in the archive's `ELF-INFO.txt` when upgrading or installing on a different distribution.
+
+## Verify and run { #verify-and-run }
+
+Download your archive and `SHA256SUMS` from the same [v1.0.4 release](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4). In the download directory, verify the selected archive and start the example server. Set `arch=arm64` on AArch64.
+
+```sh
+arch=amd64
+archive="rgnix-1.0.4-linux-$arch.tar.gz"
+awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --strict -c -
+tar -xzf "$archive"
+cd "rgnix-1.0.4-linux-$arch"
+
+./rgnix --version
+./rgnix check -c examples/nginx.conf
+./rgnix serve -c examples/nginx.conf
+```
+
+Run `curl --fail http://localhost:8080/health` in another terminal. The response should be `ok`. The static home page is ready to use. Before testing `/api/`, start the upstream services on ports 9001–9003 configured in the example.
+
+To put the binary on your system path, run `sudo install -m 0755 rgnix /usr/local/bin/rgnix`. Relative paths resolve from the main configuration directory. Keep the configuration, scripts and static files together.
+
+The archive includes the license, examples and the contents of `docs/`. See [Release engineering](releases.md) for chart, image and provenance verification. See [Deployment](deployment.md) for service, container and Kubernetes setup.

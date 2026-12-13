@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <b>简体中文</b> · <a href="https://samuelsupe.github.io/rgnix/">在线文档</a><br>
+  <a href="README.md">English</a> · <b>简体中文</b> · <a href="https://samuelsupe.github.io/rgnix/zh/">在线文档</a><br>
   <a href="#为什么选择-rgnix">核心优势</a> · <a href="#3-分钟快速上手">快速上手</a> · <a href="#可编程路由rgl-与-rust-wasm-sdk">可编程路由</a> · <a href="#能力与边界">能力矩阵</a> · <a href="#文档目录">文档</a>
 </p>
 
@@ -30,7 +30,7 @@
 | 维度 | rgnix 的做法 | 典型收益 |
 | :--- | :--- | :--- |
 | **安全可编程边缘** | RGL 使用 `rgnix_v1` ABI，`#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 支持 v1 和 v2；每请求独立沙箱，可检查受限的请求体前缀或完整内容，转发时保留原始请求体 | 应用团队可在资源限制内运行自定义路由。使用 `rgnix test` / `fmt` / `lsp` 与 [VS Code 插件](editors/vscode-rgl/) |
-| **强类型 Gateway 治理** | Gateway API (`HTTPRoute` / `GRPCRoute` / `BackendTLSPolicy` / `ReferenceGrant`) + [`rgnix.io/v1beta1` `RoutePolicy` CRD](docs/route-policy.md) | 告别多行嵌套 JSON 注解；直接声明灰度发布、审批、自动回退、JWT/外部鉴权、缓存与安全重试 |
+| **强类型 Gateway 治理** | Gateway API (`HTTPRoute` / `GRPCRoute` / `BackendTLSPolicy` / `ReferenceGrant`) + [`rgnix.io/v1beta1` `RoutePolicy` CRD](docs/route-policy.zh-CN.md) | 告别多行嵌套 JSON 注解；直接声明灰度发布、审批、自动回退、JWT/外部鉴权、缓存与安全重试 |
 | **变更检查** | 文件中的未知指令会校验失败。提供管理预检、离线模拟与副本收敛门禁 | 发布前检查路由、权限依赖和插件结果，发布后确认生效范围 |
 | **标准分布式限流与缓存** | 本地进程令牌桶 + 原生 **Envoy RateLimitService (`envoy.service.ratelimit.v3`)** gRPC 客户端（`open`/`closed`/`local` 故障策略）；独立模式与 K8s 共享 Hyper 磁盘缓存与安全重试 | 由外置服务管理副本共享配额。调用失败时按配置降级 |
 
@@ -38,7 +38,7 @@
 
 ## 3 分钟快速上手
 
-在 [v1.0.4 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4) 下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.0.4`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.0.4`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.0.4.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
+在 [v1.0.4 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4) 下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.0.4`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.0.4`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.0.4.zh-CN.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
 
 ### 方式一：Kubernetes Gateway API（推荐主场景）
 
@@ -56,7 +56,7 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
   --set storage.uploadTemp.enabled=true
 ```
 
-在 `edge` 命名空间创建名为 `checkout` 的 `HTTPRoute` 和对应的后端 Service。Chart 的默认监听器只接受同命名空间的路由。以下策略还依赖所填地址上的 Envoy 兼容限流服务。基础路由示例见 [Gateway 部署指南（英文）](docs/gateway-api.md)。
+在 `edge` 命名空间创建名为 `checkout` 的 `HTTPRoute` 和对应的后端 Service。Chart 的默认监听器只接受同命名空间的路由。以下策略还依赖所填地址上的 Envoy 兼容限流服务。基础路由示例见 [Gateway 部署指南](docs/gateway-api.zh-CN.md)。
 
 ```yaml
 apiVersion: rgnix.io/v1beta1
@@ -105,7 +105,7 @@ cargo build --release --locked --features http3,jemalloc
 curl --fail http://localhost:8080/health
 ```
 
-容器运行与二进制校验说明见 [安装与部署指南](docs/deployment.md) 和 [发行流程](docs/releases.md)。
+容器运行与二进制校验说明见 [安装与部署指南](docs/deployment.md) 和 [发行流程](docs/releases.zh-CN.md)。
 
 ---
 
@@ -167,12 +167,12 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 | **Kubernetes** | Gateway API (`Gateway`/`HTTPRoute`/`GRPCRoute`/`ReferenceGrant`/`BackendTLSPolicy` + `HTTPRoute` 超时及原生重试，重试需 CRD 支持 `rules[].retry`)、`RoutePolicy` CRD、标准 Ingress、持久检查点恢复 |
 | **多租户与发布** | 域名显式授权、namespace 配额与 watch/RBAC 隔离、具名 reader/writer 审计、分阶段灰度、审批、外部指标门禁与自动回退 |
 | **运维与迁移** | OTLP 日志/链路传播、本地日志轮转、Prometheus 低基数指标、`check`/`diff`/`explain`/`simulate`/`wait`、`migrate nginx/ingress/compare` |
-| **可选 Linux 扩展** | 管理员控制的 [RGL XDP 报文策略](docs/xdp.md)（独立节点 DaemonSet，编译为 eBPF，与 HTTP 数据面解耦） |
+| **可选 Linux 扩展** | 管理员控制的 [RGL XDP 报文策略](docs/xdp.zh-CN.md)（独立节点 DaemonSet，编译为 eBPF，与 HTTP 数据面解耦） |
 
 ### 部署与验收边界
 
 - **Gateway API 一致性**。每个 Deployment 绑定一个预置 Gateway。逐项实现范围与认证状态见 [Gateway API 支持矩阵](docs/gateway-conformance.md)。
-- **性能与生产容量**。2026 年 10 月的一个开发快照在三节点 kind 集群完成一小时混合负载，记录 613,597 次请求，未报告失败。吞吐和尾延迟随场景变化，稳定容量和 24 小时运行需按目标环境独立验证。[历史性能记录（英文）](docs/performance.md) · [生产验收](docs/production-readiness.md)
+- **性能与生产容量**。2026 年 10 月的一个开发快照在三节点 kind 集群完成一小时混合负载，记录 613,597 次请求，未报告失败。吞吐和尾延迟随场景变化，稳定容量和 24 小时运行需按目标环境独立验证。[历史性能记录](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md)
 - **不支持的 NGINX 特性**：无完整 LuaJIT 模块兼容、无 `stream`/`mail` 四层代理、无嵌套/命名 `@` location、无 `map`/`if`、无内置 ACME 自动签证书（K8s 建议配合 cert-manager）。详见 [NGINX 兼容矩阵](docs/compatibility.md)。
 
 ---
@@ -211,13 +211,13 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 
 | 分类 | 文档 |
 | :--- | :--- |
-| **Kubernetes 与 Gateway** | [Gateway API 指南](docs/gateway-api.md) · [RoutePolicy CRD 与外置限流](docs/route-policy.md) · [Gateway Conformance 矩阵](docs/gateway-conformance.md) · [多租户治理与灰度](docs/governance.md) |
+| **Kubernetes 与 Gateway** | [Gateway API 指南](docs/gateway-api.zh-CN.md) · [RoutePolicy CRD 与外置限流](docs/route-policy.zh-CN.md) · [Gateway Conformance 矩阵](docs/gateway-conformance.md) · [多租户治理与灰度](docs/governance.md) |
 | **插件与可编程路由** | [RGL 语言与 ABI](docs/rgl.md) · [Body 路由边界](docs/request-body.md) · [Rust Wasm SDK](sdk/rust/README.md) · [VS Code 插件](editors/vscode-rgl/README.md) |
-| **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.md) |
+| **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.zh-CN.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
-| **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](docs/route-policy.md#wasm-plugin-delivery) |
-| **性能、发布与归档** | [v1.0.4 发布说明](docs/releases/v1.0.4.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.md) · [v1.0.0 与 NGINX 对比报告（中文）](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [(English)](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.md) |
-| **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
+| **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](https://samuelsupe.github.io/rgnix/zh/route-policy/#wasm-plugin-delivery) |
+| **性能、发布与归档** | [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.zh-CN.md) |
+| **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.zh-CN.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证
 

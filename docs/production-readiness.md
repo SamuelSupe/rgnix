@@ -2,7 +2,7 @@
 
 [v1.0.4 发布说明](releases/v1.0.4.md)列出本次修复与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.0.4+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
-[v0.6.0 验证记录](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度状态写入隔离与 HTTP/3 证书选择。旧版测试结果按各自的构建、硬件和负载条件解读，详见[历史性能记录（英文）](performance.md)。
+[v0.6.0 验证记录](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度状态写入隔离与 HTTP/3 证书选择。旧版测试结果按各自的构建、硬件和负载条件解读，详见[历史性能记录](performance.md)。
 
 [2026-10-25 OrbStack 实测](archive/validations/validation-kubernetes-soak-capacity-2026-10-25.md)针对当时的开发快照执行了三节点两副本、1 小时混合负载及三轮容量矩阵：995 项运行检查通过，长测 613,597 次请求零失败、全程 P99 上界 45.5ms；24 个正式容量窗口的 54,706,014 次完成请求零 wrk 错误、全部满足暂定 SLO。仅 1/8 档位通过重复性门槛，高负载还有本地访问日志丢弃，因此仍未认证稳定生产容量。报告保留初始夹具失败、默认握手保护触发及全部正式窗口。
 
