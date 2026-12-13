@@ -279,6 +279,16 @@ http {{
             proxy_set_header Range $http_x_slice;
             proxy_set_header Cache-Control $http_x_cache_directive;
         }}
+        location /read-item {{
+            proxy_pass http://127.0.0.1:{upstream}/item;
+            proxy_set_header Host catalog.test;
+            proxy_cache_key "$scheme$proxy_host$request_uri";
+        }}
+        location /write-item {{
+            proxy_pass http://127.0.0.1:{upstream}/item;
+            proxy_set_header Host catalog.test;
+            proxy_cache off;
+        }}
         location /cache-timeout {{ proxy_pass http://127.0.0.1:{upstream}; send_timeout 200ms; }}
         location /compressed {{ proxy_pass http://127.0.0.1:{upstream}; gzip on; gzip_min_length 1; gzip_types text/plain; }}
         location /unbuffered-cache {{ proxy_pass http://127.0.0.1:{upstream}; proxy_buffering off; }}
@@ -324,6 +334,15 @@ http {{
                 time.sleep(0.05)
                 check("cache hits do not count as upstream requests", counter("rgnix_backend_requests_total") == backend_before)
             check("complete response MISS then HIT without another origin request", first[1]["x-cache"] == "MISS" and second[1]["x-cache"] == "HIT" and first[2] == second[2] and Origin.counts["/basic"] == 1)
+            if not nginx:
+                original = fetch(address, "/read-item")
+                cached = fetch(address, "/read-item")
+                write = fetch(address, "/write-item", method="POST", body=b"update")
+                refreshed = fetch(address, "/read-item")
+                check("uncached writes invalidate the same rewritten upstream Host and URI",
+                      cached[1]["x-cache"] == "HIT" and cached[2] == original[2]
+                      and write[0] == 200 and refreshed[1]["x-cache"] == "MISS"
+                      and refreshed[2] != original[2] and Origin.counts["/item"] == 3)
             h2_results = h2_requests(h2_address, "/h2-cache")
             check("HTTP/2 cache fill and hit preserve stream responses", h2_results[0][0]["x-cache"] == "MISS" and h2_results[1][0]["x-cache"] == "HIT" and h2_results[0][1] == h2_results[1][1])
             check("HTTP/1 and HTTP/2 share complete cache representations", fetch(address, "/h2-cache")[1]["x-cache"] == "HIT")

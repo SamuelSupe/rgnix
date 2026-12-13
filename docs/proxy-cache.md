@@ -47,7 +47,7 @@ http {
 | `proxy_temp_path PATH` | 固定目录，默认系统临时目录；暂不支持目录层级参数 |
 | `proxy_cache_path PATH keys_zone=NAME:SIZE ...` | 支持 `levels`、`max_size`、`inactive` 和 `use_temp_path=off`；zone 名唯一、路径唯一。默认 max_size=1g、inactive=10m；keys_zone 为 8k..256m，max_size 至少 128k |
 | `proxy_cache NAME\|off` | 默认 off；固定 zone 名 |
-| `proxy_cache_key TEMPLATE` | 默认 `$scheme$proxy_host$request_uri`；支持现有请求变量，展开后最多 8 KiB。若上游 Host 随入口主机变化，应把 `$host` 加入 key |
+| `proxy_cache_key TEMPLATE` | 默认模板为 `$scheme$proxy_host$request_uri`，按下述规则处理上游 Host 与 URI。自定义模板支持请求变量，展开后最多 8 KiB |
 | `proxy_cache_valid [STATUS ...\|any] TIME` | 无默认有效期。省略状态时应用于 200、301、302；支持 ms/s/m/h/d。内层有声明时替换继承的整组，当前层多条合并 |
 | `proxy_cache_bypass VALUE...` | 任意值非空且不等于 `0` 则跳过读取；响应仍可写入缓存 |
 | `proxy_no_cache VALUE...` | 同样的真假规则，只禁止写入，不阻止读取已有缓存；另支持 `$upstream_http_NAME` 响应变量。条件整组覆盖继承，同层多条合并 |
@@ -59,13 +59,21 @@ http {
 
 缓存文件采用 SHA-256 文件名和 rgnix 自身格式，不能直接复用 NGINX 的缓存文件。`levels` 仅决定目录布局；缓存填充始终在所属缓存目录完成，因此不接受 `use_temp_path=on`。相同缓存区配置可以跨 SIGHUP 发布复用；修改缓存区参数需要重启进程。重启会扫描缓存文件、验证元数据及完整长度、清理遗留填充文件，并重新应用容量限制。重启后的 inactive 判定以文件最后修改时间为基准，运行期间的访问时间不持续写回磁盘。
 
+## 主机名与缓存键
+
+使用默认模板时，rgnix 按协议、代理目标和改写后的请求 URI 查找缓存。从 v1.0.4 起，Gateway 保留的主机名、`URLRewrite` 指定的主机名或 `proxy_set_header Host $host;` 传给上游的主机名与代理目标不同时，默认键还包含转为小写的上游 Host。例如，`a.example.com` 和 `b.example.com` 访问同一 Service 的 `/catalog` 时，保留各自主机名的请求会分别回源并缓存。升级后这些请求可能首次未命中。
+
+使用其他自定义模板时，rgnix 只展开模板中的变量。若按入口域名区分内容，可像上方示例一样加入 `$host`。多个后端共用缓存区时，还应保留 `$proxy_host` 以区分代理目标。
+
+读写路由可以使用不同的入口域名或路径。例如，GET `/read-item` 和 POST `/write-item` 都转发到同一后端的 `catalog.test/item` 时，即使写路由设置了 `proxy_cache off;`，成功写入仍会使对应的 GET 缓存失效。下一次读取会重新回源。写入返回 4xx 或 5xx 时保留已有缓存。
+
 ## 可观察行为与安全边界
 
 缓存文件按不可变代次发布，避免并发更新把旧首部与新正文拼接。即使较新的填充结果已被淘汰，仍在回源的旧请求也不能重新发布被取代的内容。运行期间，各 worker 的内存命中和文件命中共享每个变体的最近访问时间，`inactive` 从最近一次访问起算。
 
 缓存只存储完整的 GET 响应。HEAD 可以读取已缓存的 GET，HEAD 未命中时直接回源且不填充。POST、带请求体的 GET、升级和隧道不缓存。原始请求或改写后的上游请求含有 Range、条件请求首部、Authorization、Cookie、请求 no-cache/no-store 时均跳过缓存读写。启用 JWT、外部认证或客户端证书的路由也会跳过缓存，无需额外声明 bypass/no_cache。
 
-响应 `Set-Cookie`、`Cache-Control: private/no-store/no-cache`、`Vary: *`、206/204/304、SSE、gRPC、显式或实际 trailers 均不发布。其他 Vary 字段按请求首部的完整值保存独立版本。完整新响应改变或移除 Vary 字段时，同一主键下不兼容的旧规则立即停止匹配。若旧文件仍在传输，会先移除其磁盘元数据以阻止重启恢复，保留在途读取所需的正文并暂缓新版本发布。旧文件在最后一个读者释放前仍计入磁盘预算。
+响应 `Set-Cookie`、`Cache-Control: private/no-store/no-cache`、`Vary: *`、206/204/304、SSE、gRPC、显式或实际 trailers 均不发布。其他 Vary 字段按移除逐跳首部并应用请求头改写后的值保存独立版本。完整新响应改变或移除 Vary 字段时，同一主键下不兼容的旧规则立即停止匹配。若旧文件仍在传输，会先移除其磁盘元数据以阻止重启恢复，保留在途读取所需的正文并暂缓新版本发布。旧文件在最后一个读者释放前仍计入磁盘预算。
 
 源站 Cache-Control 的 s-maxage 优先于 max-age，其次是 Expires。计算剩余有效期时取 Age 与 Date 推算出的响应年龄中的较大值。即使没有 Date，Expires 也会扣除 Age。X-Accel-Expires 可直接指定有效期，`X-Accel-Expires: 0` 禁止缓存。未声明有效期的响应不会因开启 proxy_cache 而永久缓存。
 

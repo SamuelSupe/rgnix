@@ -791,7 +791,21 @@ async fn dispatch_request(
         || request.headers().contains_key(header::PROXY_AUTHORIZATION)
         || request.headers().contains_key("keep-alive")
         || request.headers().contains_key("proxy-connection");
-    let vary_headers = if prepared.cache.is_some()
+    let has_custom_host = settings.gateway.is_some()
+        || prepared
+            .request_headers
+            .iter()
+            .any(|(name, _)| name == header::HOST)
+        || ctx
+            .edits
+            .headers
+            .iter()
+            .any(|op| op.name().eq_ignore_ascii_case("host"));
+    // A write through an uncached route can invalidate a cached read on another
+    // route. Both must identify the resource by the Host sent to the origin.
+    let needs_invalidation_host =
+        has_custom_host && !hyper_prepared.all_zones.is_empty() && !request.method().is_safe();
+    let vary_headers = if (prepared.cache.is_some() || needs_invalidation_host)
         && (has_gateway_header_edits
             || !ctx.edits.headers.is_empty()
             || !prepared.request_headers.is_empty()
@@ -871,16 +885,6 @@ async fn dispatch_request(
         .as_ref()
         .and_then(|policy| policy.rewrite.as_ref())
         .and_then(|rewrite| rewrite.hostname.as_deref());
-    let has_custom_host = settings.gateway.is_some()
-        || prepared
-            .request_headers
-            .iter()
-            .any(|(name, _)| name == header::HOST)
-        || ctx
-            .edits
-            .headers
-            .iter()
-            .any(|op| op.name().eq_ignore_ascii_case("host"));
     let outbound_host_fallback = if has_custom_host
         && vary_headers
             .get(header::HOST)
