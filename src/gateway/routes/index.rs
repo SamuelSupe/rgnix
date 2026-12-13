@@ -233,6 +233,8 @@ impl Bucket {
 struct Paths {
     exact: HashMap<String, Bucket>,
     prefix: HashMap<String, Bucket>,
+    regex_set: Option<regex::RegexSet>,
+    regex_entries: Vec<usize>,
     other: Bucket,
 }
 
@@ -315,6 +317,22 @@ impl Index {
                     bucket.select(listener, entries, &input, &mut best);
                 }
             }
+            if let Some(set) = &paths.regex_set {
+                for idx in set.matches(&request.path) {
+                    let id = paths.regex_entries[idx];
+                    if best.is_some_and(|previous| !listener.compare(id, previous, entries).is_gt())
+                    {
+                        continue;
+                    }
+                    let entry = &entries[id];
+                    if entry
+                        .matcher
+                        .matches(entry, &input, &listener.predicates[id])
+                    {
+                        best = Some(id);
+                    }
+                }
+            }
             paths.other.select(listener, entries, &input, &mut best);
             if let Some(id) = best {
                 return Some(entries[id].route.clone());
@@ -330,6 +348,7 @@ impl ListenerIndex {
         struct RawPaths {
             exact: HashMap<String, Vec<usize>>,
             prefix: HashMap<String, Vec<usize>>,
+            regex: Vec<(usize, String)>,
             other: Vec<usize>,
         }
         let mut groups: BTreeMap<&str, RawPaths> = BTreeMap::new();
@@ -339,16 +358,19 @@ impl ListenerIndex {
             .map(|(id, entry)| {
                 let paths = groups.entry(&entry.hostname).or_default();
                 match &entry.route.matcher {
-                    PathMatch::Exact(path) => paths.exact.entry(path.clone()).or_default(),
+                    PathMatch::Exact(path) => paths.exact.entry(path.clone()).or_default().push(id),
                     PathMatch::IngressPrefix(path) if !path.trim_end_matches('/').is_empty() => {
                         paths
                             .prefix
                             .entry(path.trim_end_matches('/').into())
                             .or_default()
+                            .push(id)
                     }
-                    _ => &mut paths.other,
+                    PathMatch::GatewayRegex(re) => {
+                        paths.regex.push((id, re.pattern().to_owned()));
+                    }
+                    _ => paths.other.push(id),
                 }
-                .push(id);
                 let grpc_is_regex = entry.grpc
                     && entry
                         .matcher
@@ -416,7 +438,29 @@ impl ListenerIndex {
             paths: Vec::with_capacity(groups.len()),
             predicates,
         };
-        for (host, raw) in groups {
+        for (host, mut raw) in groups {
+            let (regex_set, regex_entries) = if raw.regex.len() >= 4 {
+                raw.regex
+                    .sort_unstable_by(|(a, _), (b, _)| index.compare(*b, *a, entries));
+                let patterns: Vec<&str> = raw.regex.iter().map(|(_, p)| p.as_str()).collect();
+                match regex::RegexSetBuilder::new(&patterns)
+                    .size_limit(2 * 1024 * 1024)
+                    .dfa_size_limit(2 * 1024 * 1024)
+                    .build()
+                {
+                    Ok(set) => {
+                        let ids = raw.regex.into_iter().map(|(id, _)| id).collect();
+                        (Some(set), ids)
+                    }
+                    Err(_) => {
+                        raw.other.extend(raw.regex.into_iter().map(|(id, _)| id));
+                        (None, Vec::new())
+                    }
+                }
+            } else {
+                raw.other.extend(raw.regex.into_iter().map(|(id, _)| id));
+                (None, Vec::new())
+            };
             let paths = Paths {
                 exact: raw
                     .exact
@@ -428,6 +472,8 @@ impl ListenerIndex {
                     .into_iter()
                     .map(|(k, ids)| (k, Bucket::from_ids(ids, entries, &index)))
                     .collect(),
+                regex_set,
+                regex_entries,
                 other: Bucket::from_ids(raw.other, entries, &index),
             };
             index.hosts.insert(host, index.paths.len());

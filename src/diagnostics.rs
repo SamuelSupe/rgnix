@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 pub use simulation::{Simulation, simulate};
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
 
-#[derive(Clone, clap::Args)]
+#[derive(Clone, Default, clap::Args)]
 #[group(id = "diagnostics")]
 pub struct Options {
     /// Enables protected /v1 diagnostics and rollback endpoints. File contains a bearer token.

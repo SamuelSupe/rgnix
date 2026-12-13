@@ -77,6 +77,9 @@ impl External {
                 .header("X-Original-URI", uri)
                 .header("X-Original-Host", &request.host)
                 .header("X-Real-IP", &request.remote_addr);
+            if request.headers.count_all("authorization") > 1 {
+                return Err(400);
+            }
             if let Some(value) = request.headers.get("authorization") {
                 if value.len() > 16384 {
                     return Err(400);

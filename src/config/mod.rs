@@ -39,6 +39,8 @@ struct Scope {
     tls_policy: crate::tls_policy::TlsPolicy,
     error_log: Option<Arc<crate::logging::ErrorOutput>>,
     log_rotation: crate::logging::Rotation,
+    gzip_level: Option<u32>,
+    brotli_level: Option<u32>,
 }
 
 pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {

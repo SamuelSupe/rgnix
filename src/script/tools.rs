@@ -549,302 +549,307 @@ struct ApiDoc {
     doc: &'static str,
 }
 
-const API_DOCS: &[ApiDoc] = &[
-    ApiDoc {
-        name: "req.method",
-        signature: "req.method() -> string",
-        doc: "HTTP request method (e.g. \"GET\", \"POST\").",
-    },
-    ApiDoc {
-        name: "req.path",
-        signature: "req.path() -> string",
-        doc: "Normalized decoded request path (or staged path from req.set_path).",
-    },
-    ApiDoc {
-        name: "req.query",
-        signature: "req.query() -> string",
-        doc: "Raw query string without leading `?`.",
-    },
-    ApiDoc {
-        name: "req.host",
-        signature: "req.host() -> string",
-        doc: "Lowercase request authority host without port.",
-    },
-    ApiDoc {
-        name: "req.remote_addr",
-        signature: "req.remote_addr() -> string",
-        doc: "Client IP resolved by the trusted-proxy policy.",
-    },
-    ApiDoc {
-        name: "req.header",
-        signature: "req.header(name: string) -> string?",
-        doc: "Case-insensitive request header lookup; nil if absent.",
-    },
-    ApiDoc {
-        name: "req.arg",
-        signature: "req.arg(name: string) -> string?",
-        doc: "First form-decoded query parameter matching `name`; nil if absent.",
-    },
-    ApiDoc {
-        name: "req.cookie",
-        signature: "req.cookie(name: string) -> string?",
-        doc: "First raw Cookie value matching `name`; nil if absent.",
-    },
-    ApiDoc {
-        name: "req.claim",
-        signature: "req.claim(name: string) -> string?",
-        doc: "Verified scalar JWT claim (available after JWT authentication).",
-    },
-    ApiDoc {
-        name: "req.body",
-        signature: "req.body() -> string?",
-        doc: "Visible UTF-8 request body view when `rgnix_request_body` is enabled.",
-    },
-    ApiDoc {
-        name: "req.body_len",
-        signature: "req.body_len() -> int",
-        doc: "Length in bytes of the visible request body view.",
-    },
-    ApiDoc {
-        name: "req.body_complete",
-        signature: "req.body_complete() -> bool",
-        doc: "True when the full request body was buffered.",
-    },
-    ApiDoc {
-        name: "req.body_truncated",
-        signature: "req.body_truncated() -> bool",
-        doc: "True when only a prefix of the body was inspected.",
-    },
-    ApiDoc {
-        name: "req.body_contains",
-        signature: "req.body_contains(pattern: string) -> bool",
-        doc: "Subslice byte search across the visible request body (works on non-UTF-8).",
-    },
-    ApiDoc {
-        name: "req.json_string",
-        signature: "req.json_string(pointer: string) -> string?",
-        doc: "RFC 6901 JSON Pointer string lookup on complete JSON bodies.",
-    },
-    ApiDoc {
-        name: "req.json_int",
-        signature: "req.json_int(pointer: string, fallback: int) -> int",
-        doc: "RFC 6901 JSON Pointer i64 lookup with fallback.",
-    },
-    ApiDoc {
-        name: "req.json_bool",
-        signature: "req.json_bool(pointer: string, fallback: bool) -> bool",
-        doc: "RFC 6901 JSON Pointer boolean lookup with fallback.",
-    },
-    ApiDoc {
-        name: "req.set_path",
-        signature: "req.set_path(path: string)",
-        doc: "Rewrite outbound decoded path (must start with `/`, max 8 KiB).",
-    },
-    ApiDoc {
-        name: "req.set_query",
-        signature: "req.set_query(query: string)",
-        doc: "Set raw outbound query string (empty string clears query).",
-    },
-    ApiDoc {
-        name: "req.set_header",
-        signature: "req.set_header(name: string, value: string)",
-        doc: "Set/replace an outbound request header (transport headers forbidden).",
-    },
-    ApiDoc {
-        name: "req.remove_header",
-        signature: "req.remove_header(name: string)",
-        doc: "Remove an outbound request header.",
-    },
-    ApiDoc {
-        name: "route.pass",
-        signature: "route.pass() -> Action",
-        doc: "Continue with the matched route's default action.",
-    },
-    ApiDoc {
-        name: "route.proxy",
-        signature: "route.proxy(backend: string) -> Action",
-        doc: "Route to an authorized upstream alias or `service:port`.",
-    },
-    ApiDoc {
-        name: "resp.reply",
-        signature: "resp.reply(status: int, body: string) -> Action",
-        doc: "Short-circuit with a direct HTTP response (200..599, max 64 KiB).",
-    },
-    ApiDoc {
-        name: "resp.status",
-        signature: "resp.status() -> int",
-        doc: "Response status code (only in `on_response`).",
-    },
-    ApiDoc {
-        name: "resp.header",
-        signature: "resp.header(name: string) -> string?",
-        doc: "Read response header in `on_response`.",
-    },
-    ApiDoc {
-        name: "resp.set_header",
-        signature: "resp.set_header(name: string, value: string)",
-        doc: "Set response header in `on_response`.",
-    },
-    ApiDoc {
-        name: "resp.remove_header",
-        signature: "resp.remove_header(name: string)",
-        doc: "Remove response header in `on_response`.",
-    },
-    ApiDoc {
-        name: "str.concat",
-        signature: "str.concat(a: string, b: string) -> string",
-        doc: "Concatenate two strings (max 64 KiB).",
-    },
-    ApiDoc {
-        name: "str.eq",
-        signature: "str.eq(a: string?, b: string?) -> bool",
-        doc: "Compare two strings safely (nil-safe).",
-    },
-    ApiDoc {
-        name: "str.starts_with",
-        signature: "str.starts_with(s: string, prefix: string) -> bool",
-        doc: "Check whether `s` starts with `prefix`.",
-    },
-    ApiDoc {
-        name: "str.ends_with",
-        signature: "str.ends_with(s: string, suffix: string) -> bool",
-        doc: "Check whether `s` ends with `suffix`.",
-    },
-    ApiDoc {
-        name: "str.contains",
-        signature: "str.contains(s: string, needle: string) -> bool",
-        doc: "Check whether `s` contains `needle`.",
-    },
-    ApiDoc {
-        name: "str.len",
-        signature: "str.len(s: string) -> int",
-        doc: "UTF-8 byte length of `s`.",
-    },
-    ApiDoc {
-        name: "str.lower",
-        signature: "str.lower(s: string) -> string",
-        doc: "ASCII lowercase copy of `s`.",
-    },
-    ApiDoc {
-        name: "str.trim",
-        signature: "str.trim(s: string) -> string",
-        doc: "Strip leading and trailing Unicode whitespace.",
-    },
-    ApiDoc {
-        name: "str.int_to_str",
-        signature: "str.int_to_str(n: int) -> string",
-        doc: "Format a 64-bit integer as base-10 text.",
-    },
-    ApiDoc {
-        name: "str.hash",
-        signature: "str.hash(s: string) -> int",
-        doc: "Deterministic non-negative SHA-256 prefix hash for stable bucketing.",
-    },
-    ApiDoc {
-        name: "str.regex_match",
-        signature: "str.regex_match(s: string, pattern: string) -> bool",
-        doc: "Bounded linear-time RE2 regex match (no catastrophic backtracking).",
-    },
-    ApiDoc {
-        name: "str.regex_replace",
-        signature: "str.regex_replace(s: string, pattern: string, repl: string) -> string",
-        doc: "Bounded linear-time RE2 regex replace supporting `$1..$9` captures.",
-    },
-    ApiDoc {
-        name: "pkt.src_in",
-        signature: "pkt.src_in(cidr: string) -> bool",
-        doc: "XDP only: check whether packet source IP belongs to CIDR.",
-    },
-    ApiDoc {
-        name: "pkt.src_in_set",
-        signature: "pkt.src_in_set(name: string) -> bool",
-        doc: "XDP only: check dynamic LPM address set membership.",
-    },
-    ApiDoc {
-        name: "pkt.tcp_syn",
-        signature: "pkt.tcp_syn() -> bool",
-        doc: "XDP/TC only: true for TCP SYN without ACK.",
-    },
-    ApiDoc {
-        name: "pkt.tcp_ack",
-        signature: "pkt.tcp_ack() -> bool",
-        doc: "XDP/TC only: true when TCP ACK flag is set.",
-    },
-    ApiDoc {
-        name: "pkt.tcp_rst",
-        signature: "pkt.tcp_rst() -> bool",
-        doc: "XDP/TC only: true when TCP RST flag is set.",
-    },
-    ApiDoc {
-        name: "pkt.tcp_fin",
-        signature: "pkt.tcp_fin() -> bool",
-        doc: "XDP/TC only: true when TCP FIN flag is set.",
-    },
-    ApiDoc {
-        name: "pkt.tcp_flags",
-        signature: "pkt.tcp_flags() -> int",
-        doc: "XDP/TC only: return raw 8-bit TCP flags bitmask.",
-    },
-    ApiDoc {
-        name: "pkt.tcp_invalid_flags",
-        signature: "pkt.tcp_invalid_flags() -> bool",
-        doc: "XDP/TC only: true for malformed TCP flag combinations (NULL, XMAS, SYN+FIN, SYN+RST).",
-    },
-    ApiDoc {
-        name: "pkt.icmp_type",
-        signature: "pkt.icmp_type() -> int",
-        doc: "XDP/TC only: return ICMPv4/ICMPv6 type or -1 if not ICMP.",
-    },
-    ApiDoc {
-        name: "pkt.icmp_code",
-        signature: "pkt.icmp_code() -> int",
-        doc: "XDP/TC only: return ICMPv4/ICMPv6 code or -1 if not ICMP.",
-    },
-    ApiDoc {
-        name: "pkt.skb_mark",
-        signature: "pkt.skb_mark() -> int",
-        doc: "TC only: read sk_buff->mark.",
-    },
-    ApiDoc {
-        name: "xdp.allow",
-        signature: "xdp.allow(id: string, key: string, rate: int, burst: int) -> bool",
-        doc: "XDP/TC only: consume 1 packet token from named GCRA bucket.",
-    },
-    ApiDoc {
-        name: "xdp.pass",
-        signature: "xdp.pass(rule: string)",
-        doc: "XDP only: pass packet with named metric rule.",
-    },
-    ApiDoc {
-        name: "xdp.drop",
-        signature: "xdp.drop(rule: string)",
-        doc: "XDP only: drop packet with named metric rule.",
-    },
-    ApiDoc {
-        name: "tc.pass",
-        signature: "tc.pass(rule: string)",
-        doc: "TC only: pass packet with named metric rule.",
-    },
-    ApiDoc {
-        name: "tc.drop",
-        signature: "tc.drop(rule: string)",
-        doc: "TC only: drop packet with named metric rule.",
-    },
-    ApiDoc {
-        name: "tc.set_mark",
-        signature: "tc.set_mark(mark: int)",
-        doc: "TC only: set sk_buff->mark.",
-    },
-    ApiDoc {
-        name: "tc.set_dscp",
-        signature: "tc.set_dscp(dscp: int)",
-        doc: "TC only: rewrite DSCP bits in IPv4/IPv6 header.",
-    },
-    ApiDoc {
-        name: "tc.pace_bps",
-        signature: "tc.pace_bps(bps: int)",
-        doc: "TC egress only: pace packet via EDT skb->tstamp.",
-    },
+macro_rules! api_docs {
+    ($(($name:expr, $sig:expr, $doc:expr)),* $(,)?) => {
+        &[$(ApiDoc { name: $name, signature: $sig, doc: $doc }),*]
+    };
+}
+const API_DOCS: &[ApiDoc] = api_docs![
+    (
+        "req.method",
+        "req.method() -> string",
+        "HTTP request method (e.g. \"GET\", \"POST\")."
+    ),
+    (
+        "req.path",
+        "req.path() -> string",
+        "Normalized decoded request path (or staged path from req.set_path)."
+    ),
+    (
+        "req.query",
+        "req.query() -> string",
+        "Raw query string without leading `?`."
+    ),
+    (
+        "req.host",
+        "req.host() -> string",
+        "Lowercase request authority host without port."
+    ),
+    (
+        "req.remote_addr",
+        "req.remote_addr() -> string",
+        "Client IP resolved by the trusted-proxy policy."
+    ),
+    (
+        "req.header",
+        "req.header(name: string) -> string?",
+        "Case-insensitive request header lookup; nil if absent."
+    ),
+    (
+        "req.arg",
+        "req.arg(name: string) -> string?",
+        "First form-decoded query parameter matching `name`; nil if absent."
+    ),
+    (
+        "req.cookie",
+        "req.cookie(name: string) -> string?",
+        "First raw Cookie value matching `name`; nil if absent."
+    ),
+    (
+        "req.claim",
+        "req.claim(name: string) -> string?",
+        "Verified scalar JWT claim (available after JWT authentication)."
+    ),
+    (
+        "req.body",
+        "req.body() -> string?",
+        "Visible UTF-8 request body view when `rgnix_request_body` is enabled."
+    ),
+    (
+        "req.body_len",
+        "req.body_len() -> int",
+        "Length in bytes of the visible request body view."
+    ),
+    (
+        "req.body_complete",
+        "req.body_complete() -> bool",
+        "True when the full request body was buffered."
+    ),
+    (
+        "req.body_truncated",
+        "req.body_truncated() -> bool",
+        "True when only a prefix of the body was inspected."
+    ),
+    (
+        "req.body_contains",
+        "req.body_contains(pattern: string) -> bool",
+        "Subslice byte search across the visible request body (works on non-UTF-8)."
+    ),
+    (
+        "req.json_string",
+        "req.json_string(pointer: string) -> string?",
+        "RFC 6901 JSON Pointer string lookup on complete JSON bodies."
+    ),
+    (
+        "req.json_int",
+        "req.json_int(pointer: string, fallback: int) -> int",
+        "RFC 6901 JSON Pointer i64 lookup with fallback."
+    ),
+    (
+        "req.json_bool",
+        "req.json_bool(pointer: string, fallback: bool) -> bool",
+        "RFC 6901 JSON Pointer boolean lookup with fallback."
+    ),
+    (
+        "req.set_path",
+        "req.set_path(path: string)",
+        "Rewrite outbound decoded path (must start with `/`, max 8 KiB)."
+    ),
+    (
+        "req.set_query",
+        "req.set_query(query: string)",
+        "Set raw outbound query string (empty string clears query)."
+    ),
+    (
+        "req.set_header",
+        "req.set_header(name: string, value: string)",
+        "Set/replace an outbound request header (transport headers forbidden)."
+    ),
+    (
+        "req.remove_header",
+        "req.remove_header(name: string)",
+        "Remove an outbound request header."
+    ),
+    (
+        "route.pass",
+        "route.pass() -> Action",
+        "Continue with the matched route's default action."
+    ),
+    (
+        "route.proxy",
+        "route.proxy(backend: string) -> Action",
+        "Route to an authorized upstream alias or `service:port`."
+    ),
+    (
+        "resp.reply",
+        "resp.reply(status: int, body: string) -> Action",
+        "Short-circuit with a direct HTTP response (200..599, max 64 KiB)."
+    ),
+    (
+        "resp.status",
+        "resp.status() -> int",
+        "Response status code (only in `on_response`)."
+    ),
+    (
+        "resp.header",
+        "resp.header(name: string) -> string?",
+        "Read response header in `on_response`."
+    ),
+    (
+        "resp.set_header",
+        "resp.set_header(name: string, value: string)",
+        "Set response header in `on_response`."
+    ),
+    (
+        "resp.remove_header",
+        "resp.remove_header(name: string)",
+        "Remove response header in `on_response`."
+    ),
+    (
+        "str.concat",
+        "str.concat(a: string, b: string) -> string",
+        "Concatenate two strings (max 64 KiB)."
+    ),
+    (
+        "str.eq",
+        "str.eq(a: string?, b: string?) -> bool",
+        "Compare two strings safely (nil-safe)."
+    ),
+    (
+        "str.starts_with",
+        "str.starts_with(s: string, prefix: string) -> bool",
+        "Check whether `s` starts with `prefix`."
+    ),
+    (
+        "str.ends_with",
+        "str.ends_with(s: string, suffix: string) -> bool",
+        "Check whether `s` ends with `suffix`."
+    ),
+    (
+        "str.contains",
+        "str.contains(s: string, needle: string) -> bool",
+        "Check whether `s` contains `needle`."
+    ),
+    (
+        "str.len",
+        "str.len(s: string) -> int",
+        "UTF-8 byte length of `s`."
+    ),
+    (
+        "str.lower",
+        "str.lower(s: string) -> string",
+        "ASCII lowercase copy of `s`."
+    ),
+    (
+        "str.trim",
+        "str.trim(s: string) -> string",
+        "Strip leading and trailing Unicode whitespace."
+    ),
+    (
+        "str.int_to_str",
+        "str.int_to_str(n: int) -> string",
+        "Format a 64-bit integer as base-10 text."
+    ),
+    (
+        "str.hash",
+        "str.hash(s: string) -> int",
+        "Deterministic non-negative SHA-256 prefix hash for stable bucketing."
+    ),
+    (
+        "str.regex_match",
+        "str.regex_match(s: string, pattern: string) -> bool",
+        "Bounded linear-time RE2 regex match (no catastrophic backtracking)."
+    ),
+    (
+        "str.regex_replace",
+        "str.regex_replace(s: string, pattern: string, repl: string) -> string",
+        "Bounded linear-time RE2 regex replace supporting `$1..$9` captures."
+    ),
+    (
+        "pkt.src_in",
+        "pkt.src_in(cidr: string) -> bool",
+        "XDP only: check whether packet source IP belongs to CIDR."
+    ),
+    (
+        "pkt.src_in_set",
+        "pkt.src_in_set(name: string) -> bool",
+        "XDP only: check dynamic LPM address set membership."
+    ),
+    (
+        "pkt.tcp_syn",
+        "pkt.tcp_syn() -> bool",
+        "XDP/TC only: true for TCP SYN without ACK."
+    ),
+    (
+        "pkt.tcp_ack",
+        "pkt.tcp_ack() -> bool",
+        "XDP/TC only: true when TCP ACK flag is set."
+    ),
+    (
+        "pkt.tcp_rst",
+        "pkt.tcp_rst() -> bool",
+        "XDP/TC only: true when TCP RST flag is set."
+    ),
+    (
+        "pkt.tcp_fin",
+        "pkt.tcp_fin() -> bool",
+        "XDP/TC only: true when TCP FIN flag is set."
+    ),
+    (
+        "pkt.tcp_flags",
+        "pkt.tcp_flags() -> int",
+        "XDP/TC only: return raw 8-bit TCP flags bitmask."
+    ),
+    (
+        "pkt.tcp_invalid_flags",
+        "pkt.tcp_invalid_flags() -> bool",
+        "XDP/TC only: true for malformed TCP flag combinations (NULL, XMAS, SYN+FIN, SYN+RST)."
+    ),
+    (
+        "pkt.icmp_type",
+        "pkt.icmp_type() -> int",
+        "XDP/TC only: return ICMPv4/ICMPv6 type or -1 if not ICMP."
+    ),
+    (
+        "pkt.icmp_code",
+        "pkt.icmp_code() -> int",
+        "XDP/TC only: return ICMPv4/ICMPv6 code or -1 if not ICMP."
+    ),
+    (
+        "pkt.skb_mark",
+        "pkt.skb_mark() -> int",
+        "TC only: read sk_buff->mark."
+    ),
+    (
+        "xdp.allow",
+        "xdp.allow(id: string, key: string, rate: int, burst: int) -> bool",
+        "XDP/TC only: consume 1 packet token from named GCRA bucket."
+    ),
+    (
+        "xdp.pass",
+        "xdp.pass(rule: string)",
+        "XDP only: pass packet with named metric rule."
+    ),
+    (
+        "xdp.drop",
+        "xdp.drop(rule: string)",
+        "XDP only: drop packet with named metric rule."
+    ),
+    (
+        "tc.pass",
+        "tc.pass(rule: string)",
+        "TC only: pass packet with named metric rule."
+    ),
+    (
+        "tc.drop",
+        "tc.drop(rule: string)",
+        "TC only: drop packet with named metric rule."
+    ),
+    (
+        "tc.set_mark",
+        "tc.set_mark(mark: int)",
+        "TC only: set sk_buff->mark."
+    ),
+    (
+        "tc.set_dscp",
+        "tc.set_dscp(dscp: int)",
+        "TC only: rewrite DSCP bits in IPv4/IPv6 header."
+    ),
+    (
+        "tc.pace_bps",
+        "tc.pace_bps(bps: int)",
+        "TC egress only: pace packet via EDT skb->tstamp."
+    ),
 ];
 
 pub fn run_lsp() -> Result<()> {

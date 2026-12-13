@@ -177,10 +177,10 @@ async fn serve(
         for cert in identity.iter().skip(1) {
             chain.push(openssl::x509::X509::from_der(cert.as_ref())?)?;
         }
-        state.client_certificate = Some(Arc::new(crate::security::mtls::Peer {
-            leaf: openssl::x509::X509::from_der(leaf.as_ref())?,
+        state.client_certificate = Some(Arc::new(crate::security::mtls::Peer::new(
+            openssl::x509::X509::from_der(leaf.as_ref())?,
             chain,
-        }));
+        )));
     }
     let state = Arc::new(state);
     let mut server = h3::server::builder()

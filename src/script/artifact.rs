@@ -113,13 +113,61 @@ impl ArtifactPolicy {
                 host == allowed || host_port == allowed
             }
         });
+        ensure!(
+            !raw.contains('\\'),
+            "artifact URL cannot contain backslashes"
+        );
+        let raw_path_part = raw
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+            .unwrap_or("")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        let lower_raw_path = raw_path_part.to_ascii_lowercase();
+        ensure!(
+            !raw_path_part
+                .split('/')
+                .any(|seg| matches!(seg, "." | ".."))
+                && !lower_raw_path.contains("%2e")
+                && !lower_raw_path.contains("%2f")
+                && !lower_raw_path.contains("%5c"),
+            "artifact URL path cannot contain dot-segments or encoded separators"
+        );
+        let canonical = match parsed.scheme {
+            ArtifactScheme::Oci => format!(
+                "oci://{}",
+                parsed
+                    .url
+                    .as_str()
+                    .strip_prefix("https://")
+                    .unwrap_or(parsed.url.as_str())
+            ),
+            ArtifactScheme::Https => parsed.url.as_str().to_owned(),
+        };
         let registry_ok = self.allowed_registries.iter().any(|prefix| {
             let prefix = prefix.trim();
-            !prefix.is_empty()
-                && (raw == prefix
-                    || raw.starts_with(prefix)
-                        && (prefix.ends_with('/')
-                            || raw.as_bytes().get(prefix.len()) == Some(&b'/')))
+            if prefix.is_empty() || prefix.contains('\\') {
+                return false;
+            }
+            let prefix_canon = if let Some(rest) = prefix.strip_prefix("oci://") {
+                Url::parse(&format!("https://{rest}")).ok().map(|u| {
+                    format!(
+                        "oci://{}",
+                        u.as_str().strip_prefix("https://").unwrap_or(u.as_str())
+                    )
+                })
+            } else {
+                Url::parse(prefix).ok().map(|u| u.to_string())
+            };
+            let matches_prefix = |candidate: &str, p: &str| {
+                candidate == p
+                    || candidate.starts_with(p)
+                        && (p.ends_with('/') || candidate.as_bytes().get(p.len()) == Some(&b'/'))
+            };
+            prefix_canon
+                .as_deref()
+                .is_some_and(|p| matches_prefix(&canonical, p))
         });
         ensure!(
             host_ok || registry_ok,
@@ -845,13 +893,15 @@ async fn download_oci(
     ))?;
     let mut current_url = registry_blob_url.clone();
     let mut hops = 0usize;
+    let mut pinned_client: Option<reqwest::Client> = None;
     let blob_resp = loop {
         let send_auth = if same_origin(&registry_blob_url, &current_url) {
             token.as_ref()
         } else {
             None
         };
-        let resp = oci_get(client, current_url.as_str(), send_auth, None).await?;
+        let active_client = pinned_client.as_ref().unwrap_or(client);
+        let resp = oci_get(active_client, current_url.as_str(), send_auth, None).await?;
         if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             ensure!(
                 hops < MAX_OCI_BLOB_REDIRECTS,
@@ -863,22 +913,35 @@ async fn download_oci(
                 .and_then(|v| v.to_str().ok())
                 .context("OCI blob redirect missing valid Location header")?;
             current_url = validate_oci_blob_redirect(&current_url, location, policy)?;
+            pinned_client = None;
             if policy.validate_url(current_url.as_str()).is_err()
                 && let Some(host) = current_url.host_str()
             {
                 let norm = host.trim_matches(['[', ']']).trim_end_matches('.');
                 if norm.parse::<std::net::IpAddr>().is_err() {
                     let port = current_url.port_or_known_default().unwrap_or(443);
-                    let addrs = tokio::net::lookup_host((norm, port))
+                    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((norm, port))
                         .await
-                        .context("OCI blob redirect DNS lookup failed")?;
-                    for addr in addrs {
+                        .context("OCI blob redirect DNS lookup failed")?
+                        .collect();
+                    ensure!(
+                        !addrs.is_empty(),
+                        "OCI blob redirect DNS lookup returned no addresses"
+                    );
+                    for addr in &addrs {
                         ensure!(
                             !is_forbidden_redirect_ip(addr.ip()),
                             "OCI blob redirect resolved to forbidden IP {}",
                             addr.ip()
                         );
                     }
+                    // Pin verified socket addresses so reqwest cannot re-resolve to an internal IP (DNS rebinding).
+                    let ca_pem = policy
+                        .ca_cert_path
+                        .as_deref()
+                        .map(|p| crate::controls::read_bounded(p, MAX_CA_BUNDLE_BYTES))
+                        .transpose()?;
+                    pinned_client = Some(build_pinned_client(ca_pem.as_deref(), norm, &addrs)?);
                 }
             }
             hops += 1;
@@ -893,6 +956,30 @@ async fn download_oci(
     );
     let bytes = read_bounded_body(blob_resp, max_bytes).await?;
     Ok((bytes, None))
+}
+
+fn build_pinned_client(
+    ca_pem: Option<&[u8]>,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client> {
+    crate::tls_policy::init_crypto_provider();
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(FETCH_TIMEOUT)
+        .no_proxy()
+        .resolve_to_addrs(host, addrs);
+    if let Some(pem) = ca_pem {
+        let certs = reqwest::Certificate::from_pem_bundle(pem)
+            .context("invalid artifact CA certificate bundle")?;
+        ensure!(!certs.is_empty(), "artifact CA bundle has no certificates");
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+        .build()
+        .context("build pinned artifact redirect client")
 }
 
 async fn oci_get(

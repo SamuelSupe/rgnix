@@ -1,4 +1,6 @@
-use super::references::{allows, certificate, find, objects, permitted, text};
+use super::references::{
+    allows, certificate, find, listener_route_kinds, objects, permitted, text,
+};
 use super::{
     CONTROLLER, GROUP,
     controller::{Options, Resources},
@@ -141,6 +143,8 @@ fn conditions(
             ref_reason,
             if resolved {
                 "References resolved"
+            } else if ref_reason == "InvalidRouteKinds" {
+                "Listener allows an unsupported route kind"
             } else {
                 "A backend or certificate reference cannot be used"
             },
@@ -600,6 +604,23 @@ pub(super) fn parent_targets(parent: &Reference, route_ns: &str, options: &Optio
         && parent.name == options.name
 }
 
+/// Lexicographic ordering key isomorphic to `(ts.is_none(), ts.utc_nanos)` so
+/// timestamped cluster routes strictly beat untimestamped drafts (CE-20) and
+/// subsecond/timezone-offset timestamps compare in exact chronological order.
+pub(crate) fn canonical_timestamp_order(
+    ts: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
+) -> String {
+    match ts {
+        Some(t) => {
+            const EPOCH_BIAS: i128 = 100_000_000_000;
+            let secs = (i128::from(t.0.timestamp()) + EPOCH_BIAS).max(0) as u128;
+            let nanos = t.0.timestamp_subsec_nanos();
+            format!("0:{secs:020}.{nanos:09}")
+        }
+        None => "1".to_owned(),
+    }
+}
+
 pub(crate) fn build(
     resources: &Resources,
     options: &Options,
@@ -611,6 +632,32 @@ pub(crate) fn build(
     snapshot.ready = false;
     snapshot.gateway = Some(Routing::default());
     let mut updates = vec![];
+    for class in objects(resources, "GatewayClass")
+        .iter()
+        .filter(|class| text(&class.data["spec"], "controllerName", "") == CONTROLLER)
+    {
+        let accepted = class.data["spec"]
+            .get("parametersRef")
+            .is_none_or(Value::is_null);
+        let (reason, message) = if accepted {
+            (
+                "Accepted",
+                "GatewayClass accepted for pre-provisioned Gateways",
+            )
+        } else {
+            (
+                "InvalidParameters",
+                "GatewayClass parametersRef is unsupported",
+            )
+        };
+        updates.push(Update::new(
+            "GatewayClass",
+            class,
+            json!({
+                "conditions": [condition(class, "Accepted", accepted, reason, message)]
+            }),
+        ));
+    }
     let Some(gateway) = find(resources, "Gateway", &options.namespace, &options.name) else {
         history.scripts.clear();
         return (Built { snapshot, updates }, history);
@@ -623,8 +670,9 @@ pub(crate) fn build(
         return (Built { snapshot, updates }, history);
     }
     let class = class.unwrap();
-    let class_valid = class.data["spec"].get("parametersRef").is_none();
-    updates.push(Update::new("GatewayClass", class, json!({"conditions":[condition(class, "Accepted", class_valid, if class_valid {"Accepted"} else {"InvalidParameters"}, "Pre-provisioned rgnix Gateway; parametersRef is unsupported")]})));
+    let class_valid = class.data["spec"]
+        .get("parametersRef")
+        .is_none_or(Value::is_null);
     let spec = &gateway.data["spec"];
     let gateway_tls_policy = crate::ingress::policy::parse_listener_tls_policy(
         &crate::ingress::policy::annotations(gateway.annotations()),
@@ -649,6 +697,7 @@ pub(crate) fn build(
         let hostname = text(listener, "hostname", "");
         let protocol = text(listener, "protocol", "");
         let port = listener["port"].as_u64().unwrap_or(0);
+        let (supported_kinds, invalid_route_kinds) = listener_route_kinds(listener);
         let address = snapshot
             .listeners
             .iter()
@@ -673,9 +722,14 @@ pub(crate) fn build(
                 .contains(&k.as_str())
             })
         });
-        valid &= seen.insert((port, hostname));
+        let unique = seen.insert((port, hostname));
+        valid &= unique;
         let mut reason = if valid {
             "Accepted"
+        } else if !matches!(protocol, "HTTP" | "HTTPS") {
+            "UnsupportedProtocol"
+        } else if address.is_none() {
+            "PortUnavailable"
         } else {
             "UnsupportedValue"
         };
@@ -706,10 +760,14 @@ pub(crate) fn build(
                 "InvalidCertificateRef"
             };
         }
-        if protocol == "HTTP" && listener.get("tls").is_some() {
+        if protocol == "HTTP" && listener.get("tls").is_some_and(|v| !v.is_null()) {
             valid = false;
             reason = "UnsupportedValue";
             message = "HTTP listener cannot configure TLS".into();
+        }
+        if resolved && invalid_route_kinds {
+            resolved = false;
+            ref_reason = "InvalidRouteKinds";
         }
         let mut conditions = conditions(gateway, valid, reason, &message, resolved, ref_reason);
         conditions.push(condition(
@@ -719,9 +777,19 @@ pub(crate) fn build(
             if valid { "Programmed" } else { "Invalid" },
             &message,
         ));
-        listener_statuses.push(json!({"name":name,"supportedKinds":[{"group":GROUP,"kind":"HTTPRoute"},{"group":GROUP,"kind":"GRPCRoute"}],"attachedRoutes":0,"conditions":conditions}));
+        let supported_kinds: Vec<_> = supported_kinds
+            .into_iter()
+            .map(|kind| json!({"group": GROUP, "kind": kind}))
+            .collect();
+        listener_statuses.push(json!({
+            "name": name,
+            "supportedKinds": supported_kinds,
+            "attachedRoutes": 0,
+            "conditions": conditions
+        }));
         // Retain the hostname even when its TLS configuration is invalid, preventing fallback to a broader listener.
-        if let Some(address) = address {
+        // Never overwrite an earlier accepted listener with a duplicate invalid listener on the same (port, hostname).
+        if unique && let Some(address) = address {
             let routing = snapshot.gateway.as_mut().unwrap();
             routing.listeners.push(ListenerRoutes {
                 address,
@@ -916,10 +984,11 @@ pub(crate) fn build(
                 .sum::<usize>()
                 * spec.hostnames.len().max(1)
                 * active.len().max(1);
+            let added_backends = backends.iter().filter(|b| !count.2.contains(*b)).count();
             ensure!(
                 quota.is_none_or(|q| count.0 < q.max_ingresses
                     && count.1 + matches <= q.max_routes
-                    && count.2.union(&backends).count() <= q.max_backends),
+                    && count.2.len() + added_backends <= q.max_backends),
                 "namespace configuration quota exceeded"
             );
             count.0 += 1;
@@ -1084,9 +1153,11 @@ pub(crate) fn build(
                     {
                         continue;
                     }
-                    if !valid || !allows(resources, listener, &options.namespace, &ns, kind) {
-                        reason = "NotAllowedByListeners";
-                        message = "Listener is invalid or does not allow this route".into();
+                    if !allows(resources, listener, &options.namespace, &ns, kind) {
+                        if !accepted {
+                            reason = "NotAllowedByListeners";
+                            message = "Listener does not allow this route".into();
+                        }
                         continue;
                     }
                     let route_hosts = if spec.hostnames.is_empty() {
@@ -1099,8 +1170,10 @@ pub(crate) fn build(
                         .filter_map(|h| routes::intersect(text(listener, "hostname", ""), h))
                         .collect();
                     if hosts.is_empty() {
-                        reason = "NoMatchingListenerHostname";
-                        message = "Route and listener hostnames do not intersect".into();
+                        if !accepted {
+                            reason = "NoMatchingListenerHostname";
+                            message = "Route and listener hostnames do not intersect".into();
+                        }
                         continue;
                     }
                     accepted = !failed_policy;
@@ -1119,6 +1192,11 @@ pub(crate) fn build(
                         resolved = false;
                         ref_reason = "InvalidPolicy";
                         message = format!("{:#}", prepared.as_ref().err().unwrap());
+                    } else {
+                        domains
+                            .entry(*listener_index)
+                            .or_insert_with(BTreeSet::new)
+                            .insert((kind, ns.clone(), object.name_any()));
                     }
                     for (rule_index, rule) in spec.rules.iter().enumerate() {
                         let mut weights = vec![];
@@ -1216,8 +1294,11 @@ pub(crate) fn build(
                                 continue;
                             }
                             match service_port.and_then(|p| p.app_protocol.as_deref()) {
-                                None | Some("http") | Some("kubernetes.io/ws") => {}
-                                Some("https") if backend_value.tls => {}
+                                None | Some("kubernetes.io/ws") => {}
+                                Some(protocol)
+                                    if protocol.eq_ignore_ascii_case("http")
+                                        || (backend_value.tls
+                                            && protocol.eq_ignore_ascii_case("https")) => {}
                                 Some("kubernetes.io/h2c") => {
                                     backend_value.profile.protocol =
                                         crate::upstream::Protocol::Http2
@@ -1230,6 +1311,9 @@ pub(crate) fn build(
                                     }
                                     continue;
                                 }
+                            }
+                            if !valid {
+                                continue;
                             }
                             snapshot
                                 .backends
@@ -1250,6 +1334,10 @@ pub(crate) fn build(
                                 );
                             }
                             weights.push((Some(key), weight));
+                        }
+                        // Attachment and reference status still apply when a listener cannot serve traffic.
+                        if !valid {
+                            continue;
                         }
                         let rollout = traffic.as_ref().and_then(|policy| {
                             if !policy.services().all(|s| bindings.contains_key(s)) {
@@ -1356,10 +1444,7 @@ pub(crate) fn build(
                                     matcher: matcher.clone(),
                                     grpc: kind == "GRPCRoute",
                                     order: (
-                                        object
-                                            .creation_timestamp()
-                                            .map(|t| t.0.to_rfc3339())
-                                            .unwrap_or_default(),
+                                        canonical_timestamp_order(object.creation_timestamp()),
                                         ns.clone(),
                                         object.name_any(),
                                         rule_index,
@@ -1379,10 +1464,6 @@ pub(crate) fn build(
                             }
                         }
                     }
-                    domains
-                        .entry(*listener_index)
-                        .or_insert_with(BTreeSet::new)
-                        .insert((kind, ns.clone(), object.name_any()));
                 }
             } else if let Err(error) = &prepared {
                 reason = "UnsupportedValue";
@@ -1406,11 +1487,42 @@ pub(crate) fn build(
     for (index, status) in listener_statuses.iter_mut().enumerate() {
         status["attachedRoutes"] = json!(domains.get(&index).map_or(0, BTreeSet::len));
     }
-    let listeners_ready = active.iter().any(|(_, _, valid)| *valid);
+    let accepted_listeners = active.iter().filter(|(_, _, valid)| *valid).count();
+    let listeners_ready = accepted_listeners > 0;
     snapshot.ready =
         listeners_ready && (shared.snapshot.load().ready || history.pending_restores.is_empty());
     let programmed = snapshot.ready;
-    updates.push(Update::new("Gateway", gateway, json!({"listeners":listener_statuses,"conditions":[condition(gateway,"Accepted",gateway_valid,if gateway_valid {"Accepted"} else {"UnsupportedValue"},"Pre-provisioned Gateway uses the configured HTTP and HTTPS ports"),condition(gateway,"Programmed",programmed,if programmed {"Programmed"} else if listeners_ready {"Pending"} else {"Invalid"},if programmed {"Configuration published"} else if listeners_ready {"Waiting for accepted plugins to restore"} else {"No valid listener"})]})));
+    let (accepted_reason, accepted_message) =
+        if !class_valid || spec["infrastructure"]["parametersRef"].is_object() {
+            ("InvalidParameters", "Gateway parametersRef is unsupported")
+        } else if !gateway_valid {
+            ("UnsupportedValue", "Unsupported Gateway configuration")
+        } else if accepted_listeners != listeners.len() || !listeners_ready {
+            (
+                "ListenersNotValid",
+                "One or more Gateway listeners could not be accepted",
+            )
+        } else {
+            ("Accepted", "All Gateway listeners accepted")
+        };
+    let (programmed_reason, programmed_message) = if programmed {
+        ("Programmed", "Configuration published")
+    } else if listeners_ready {
+        ("Pending", "Waiting for accepted plugins to restore")
+    } else {
+        ("Invalid", "No valid listener")
+    };
+    updates.push(Update::new(
+        "Gateway",
+        gateway,
+        json!({
+            "listeners": listener_statuses,
+            "conditions": [
+                condition(gateway, "Accepted", listeners_ready, accepted_reason, accepted_message),
+                condition(gateway, "Programmed", programmed, programmed_reason, programmed_message)
+            ]
+        }),
+    ));
     (Built { snapshot, updates }, history)
 }
 
@@ -1599,6 +1711,145 @@ mod tests {
             upload_temp_dir: None,
             artifact_policy,
         }
+    }
+
+    #[test]
+    fn gateway_listener_status_reports_supported_kinds_and_partial_acceptance() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18080".parse().unwrap(),
+            tls: false,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = test_opts(Default::default());
+        let mut resources = gw_resources(&[], true, None);
+        let mut gateway = (**resources.find("Gateway", "edge", "edge").unwrap()).clone();
+        let mut route = (**resources.find("HTTPRoute", "app", "app").unwrap()).clone();
+        route.metadata.annotations = None;
+        resources.insert("HTTPRoute".into(), vec![Arc::new(route)]);
+
+        let unsupported = json!({"name": "unknown", "port": 1111, "protocol": "INVALID"});
+        gateway.data["spec"]["listeners"] = json!([unsupported]);
+        resources.insert("Gateway".into(), vec![Arc::new(gateway.clone())]);
+        let (built, _) = build(&resources, &opts, &shared, History::default());
+        let status = &built
+            .updates
+            .iter()
+            .find(|u| u.kind == "Gateway")
+            .unwrap()
+            .status;
+        assert_eq!(status["conditions"][0]["status"], "False");
+        assert_eq!(status["conditions"][0]["reason"], "ListenersNotValid");
+        assert_eq!(
+            status["listeners"][0]["conditions"][0]["reason"],
+            "UnsupportedProtocol"
+        );
+        assert_eq!(status["listeners"][0]["supportedKinds"], json!([]));
+
+        gateway.data["spec"]["listeners"] = json!([
+            unsupported,
+            {
+                "name": "http", "port": 80, "protocol": "HTTP",
+                "allowedRoutes": {
+                    "namespaces": {"from": "All"},
+                    "kinds": [{"kind": "InvalidRoute"}, {"kind": "HTTPRoute"}]
+                }
+            }
+        ]);
+        resources.insert("Gateway".into(), vec![Arc::new(gateway)]);
+        let (built, _) = build(&resources, &opts, &shared, History::default());
+        let status = &built
+            .updates
+            .iter()
+            .find(|u| u.kind == "Gateway")
+            .unwrap()
+            .status;
+        assert_eq!(status["conditions"][0]["status"], "True");
+        assert_eq!(status["conditions"][0]["reason"], "ListenersNotValid");
+        let http = &status["listeners"][1];
+        assert_eq!(
+            http["supportedKinds"],
+            json!([{"group": GROUP, "kind": "HTTPRoute"}])
+        );
+        assert_eq!(http["conditions"][1]["status"], "False");
+        assert_eq!(http["conditions"][1]["reason"], "InvalidRouteKinds");
+        assert_eq!(http["attachedRoutes"], 1);
+    }
+
+    #[test]
+    fn gateway_class_status_is_published_without_a_bound_gateway() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
+        let opts = test_opts(Default::default());
+        let mut resources = Resources::new();
+        let class = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": {"name": "other-rgnix", "generation": 2},
+            "spec": {"controllerName": CONTROLLER, "description": "updated"}
+        }))
+        .unwrap();
+        resources.insert("GatewayClass".into(), vec![Arc::new(class)]);
+        let (built, _) = build(&resources, &opts, &shared, History::default());
+        assert_eq!(built.updates.len(), 1);
+        let accepted = &built.updates[0].status["conditions"][0];
+        assert_eq!(accepted["status"], "True");
+        assert_eq!(accepted["observedGeneration"], 2);
+    }
+
+    #[test]
+    fn gateway_reports_attached_route_with_unresolved_refs_without_programming_listener() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18443".parse().unwrap(),
+            tls: true,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = test_opts(Default::default());
+        let mut resources = gw_resources(&[], true, None);
+        let mut gateway = (**resources.find("Gateway", "edge", "edge").unwrap()).clone();
+        gateway.data["spec"]["listeners"] = json!([{
+            "name": "https", "port": 443, "protocol": "HTTPS",
+            "tls": {"certificateRefs": [{"name": "missing-secret"}]},
+            "allowedRoutes": {"namespaces": {"from": "All"}}
+        }]);
+        resources.insert("Gateway".into(), vec![Arc::new(gateway)]);
+        let mut route = (**resources.find("HTTPRoute", "app", "app").unwrap()).clone();
+        route.metadata.annotations = None;
+        resources.insert("HTTPRoute".into(), vec![Arc::new(route)]);
+        resources.insert("Service".into(), vec![]);
+
+        let (built, _) = build(&resources, &opts, &shared, History::default());
+        let gateway_status = &built
+            .updates
+            .iter()
+            .find(|u| u.kind == "Gateway")
+            .unwrap()
+            .status;
+        let https = &gateway_status["listeners"][0];
+        assert_eq!(https["attachedRoutes"], 1);
+        assert_eq!(https["conditions"][1]["reason"], "InvalidCertificateRef");
+        assert_eq!(https["conditions"][2]["status"], "False");
+
+        let route_status = &built
+            .updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute")
+            .unwrap()
+            .status;
+        let conditions = &route_status["parents"][0]["conditions"];
+        assert_eq!(conditions[0]["status"], "True");
+        assert_eq!(conditions[1]["status"], "False");
+        assert_eq!(conditions[1]["reason"], "BackendNotFound");
+        assert!(!built.snapshot.ready);
+        assert!(
+            built.snapshot.gateway.unwrap().listeners[0]
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]

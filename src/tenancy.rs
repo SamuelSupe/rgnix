@@ -145,7 +145,7 @@ pub struct Tenant {
     pub name: String,
     pub quota: ArcSwap<Quota>,
     pub traffic: Arc<crate::traffic::Limiter>,
-    active: Mutex<[usize; 4]>,
+    active: [std::sync::atomic::AtomicUsize; 4],
 }
 #[derive(Clone, Copy)]
 pub enum Resource {
@@ -160,12 +160,18 @@ pub struct Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.tenant.active.lock().unwrap_or_else(|e| e.into_inner())[self.resource as usize] -= 1;
+        self.tenant.active[self.resource as usize]
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 impl Tenant {
     pub(crate) fn active(&self) -> [usize; 4] {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+        [
+            self.active[0].load(std::sync::atomic::Ordering::Acquire),
+            self.active[1].load(std::sync::atomic::Ordering::Acquire),
+            self.active[2].load(std::sync::atomic::Ordering::Acquire),
+            self.active[3].load(std::sync::atomic::Ordering::Acquire),
+        ]
     }
     pub fn acquire(self: &Arc<Self>, resource: Resource) -> std::result::Result<Permit, u16> {
         let quota = self.quota.load();
@@ -175,15 +181,27 @@ impl Tenant {
             Resource::Auth => quota.max_auth,
             Resource::Mirror => quota.max_mirrors,
         };
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active[resource as usize] >= limit {
-            return Err(503);
+        let slot = &self.active[resource as usize];
+        let mut current = slot.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return Err(503);
+            }
+            match slot.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Permit {
+                        tenant: self.clone(),
+                        resource,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
         }
-        active[resource as usize] += 1;
-        Ok(Permit {
-            tenant: self.clone(),
-            resource,
-        })
     }
     pub fn rate(
         self: &Arc<Self>,
@@ -207,7 +225,7 @@ impl Tenant {
         Ok(())
     }
     pub fn diagnostic(&self) -> serde_json::Value {
-        serde_json::json!({"namespace":self.name,"quota":**self.quota.load(),"active":*self.active.lock().unwrap_or_else(|e|e.into_inner())})
+        serde_json::json!({"namespace":self.name,"quota":**self.quota.load(),"active":self.active()})
     }
 }
 impl Tenants {
@@ -224,7 +242,7 @@ impl Tenants {
                     name: namespace.into(),
                     quota: ArcSwap::from_pointee(quota.clone()),
                     traffic: Arc::new(crate::traffic::Limiter::default()),
-                    active: Mutex::new([0; 4]),
+                    active: [const { std::sync::atomic::AtomicUsize::new(0) }; 4],
                 })
             })
             .clone();

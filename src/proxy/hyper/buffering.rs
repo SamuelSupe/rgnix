@@ -48,107 +48,30 @@ pub(super) fn buffering_enabled(headers: &http::HeaderMap, default: bool) -> boo
     }
 }
 
-pub(crate) fn wrap(
-    mut response: Response<Payload>,
+fn response_content_length(parts: &http::response::Parts) -> Option<u64> {
+    (parts.version < http::Version::HTTP_2 && !parts.headers.contains_key(http::header::TRAILER))
+        .then(|| {
+            parts
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+        })
+        .flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_buffered_response(
+    parts: http::response::Parts,
+    body: Payload,
     policy: &crate::cache::Policy,
+    enabled: bool,
     read_timeout: Duration,
     deadline: Option<Instant>,
     writer: Option<crate::cache::Writer>,
+    pre: Prebuffered,
+    length: Option<u64>,
 ) -> Response<Payload> {
-    use hyper::body::Body;
-    let enabled = buffering_enabled(response.headers(), policy.buffering);
-    response.headers_mut().remove("x-accel-buffering");
-    response.headers_mut().remove("x-accel-expires");
-    if (!enabled && writer.is_none()) || response.body().is_end_stream() {
-        return response;
-    }
-    let length = (response.version() < http::Version::HTTP_2
-        && !response.headers().contains_key(http::header::TRAILER))
-    .then(|| {
-        response
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-    })
-    .flatten();
-    let (parts, mut body) = response.into_parts();
-    let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
-    let mut first: Option<Bytes> = None;
-    let mut initial = Vec::new();
-    let mut pending_overflow: Option<Bytes> = None;
-    let mut pending_trailer: Option<http::HeaderMap> = None;
-    if enabled
-        && writer.is_none()
-        && mem_budget > 0
-        && length.is_none_or(|l| l <= mem_budget as u64)
-    {
-        let waker = futures::task::noop_waker_ref();
-        let mut cx = Context::from_waker(waker);
-        loop {
-            match Pin::new(&mut body).poll_frame(&mut cx) {
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Some(trailers) = frame.trailers_ref() {
-                        pending_trailer = Some(trailers.clone());
-                        break;
-                    }
-                    if let Ok(data) = frame.into_data()
-                        && !data.is_empty()
-                    {
-                        let current_len = first.as_ref().map_or(initial.len(), Bytes::len);
-                        if current_len.saturating_add(data.len()) > mem_budget {
-                            pending_overflow = Some(data);
-                            break;
-                        }
-                        if first.is_none() && initial.is_empty() {
-                            if body.is_end_stream() {
-                                return Response::from_parts(parts, Payload::Full(Full::new(data)));
-                            }
-                            first = Some(data);
-                        } else {
-                            if let Some(prev) = first.take() {
-                                initial.reserve(
-                                    length.unwrap_or(0).max((prev.len() + data.len()) as u64)
-                                        as usize,
-                                );
-                                initial.extend_from_slice(&prev);
-                            }
-                            initial.extend_from_slice(&data);
-                        }
-                    }
-                    if body.is_end_stream() {
-                        let bytes = if let Some(chunk) = first {
-                            chunk
-                        } else {
-                            Bytes::from(initial)
-                        };
-                        return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
-                    }
-                }
-                Poll::Ready(None) => {
-                    let bytes = if let Some(chunk) = first {
-                        chunk
-                    } else {
-                        Bytes::from(initial)
-                    };
-                    return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    let err_msg = err;
-                    let prefix =
-                        first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
-                    let stream = futures::stream::iter(
-                        prefix
-                            .into_iter()
-                            .map(|b| Ok(Frame::data(b)))
-                            .chain(std::iter::once(Err(err_msg))),
-                    );
-                    return Response::from_parts(parts, stream_payload(stream, length));
-                }
-                Poll::Pending => break,
-            }
-        }
-    }
     let response_buf_policy = policy.clone();
     // Queue metadata is bounded independently of disk bytes and upstream frame sizes.
     let slots = if enabled {
@@ -158,25 +81,17 @@ pub(crate) fn wrap(
         1
     };
     let (send, receive) = mpsc::channel(slots);
-    let initial_bytes = first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
     let task = tokio::spawn(async move {
-        let pump = async {
-            let mut pre = Prebuffered {
-                initial: initial_bytes,
-                overflow: pending_overflow,
-                trailer: pending_trailer,
-            };
-            pump_with_prefix(
-                body,
-                &response_buf_policy,
-                enabled,
-                read_timeout,
-                writer,
-                &send,
-                &mut pre,
-            )
-            .await
-        };
+        let mut pre = pre;
+        let pump = pump_with_prefix(
+            body,
+            &response_buf_policy,
+            enabled,
+            read_timeout,
+            writer,
+            &send,
+            &mut pre,
+        );
         let result = match deadline {
             Some(at) => tokio::time::timeout_at(at.into(), pump)
                 .await
@@ -184,11 +99,12 @@ pub(crate) fn wrap(
                 .and_then(|r| r),
             None => pump.await,
         };
-        let end = match result {
-            Ok(()) => Chunk::End,
-            Err(error) => Chunk::Failure(error),
-        };
-        let _ = send.send(end).await;
+        let _ = send
+            .send(match result {
+                Ok(()) => Chunk::End,
+                Err(error) => Chunk::Failure(error),
+            })
+            .await;
     });
     let reader = Reader {
         receive,
@@ -233,110 +149,104 @@ pub(crate) fn wrap(
     Response::from_parts(parts, stream_payload(stream, length))
 }
 
-struct CoalesceState {
-    parts: Option<http::response::Parts>,
-    body: Payload,
-    first: Option<Bytes>,
-    buf: Vec<u8>,
-    expected: usize,
-    length: Option<u64>,
-    mem_budget: usize,
-}
-
-enum CoalesceStep {
-    Done(Response<Payload>),
-    Pending,
-}
-
-impl CoalesceState {
-    fn step(
-        &mut self,
-        next: Option<Result<Frame<Bytes>, BoxError>>,
-        policy: &crate::cache::Policy,
-        read_timeout: Duration,
-    ) -> Result<CoalesceStep, BoxError> {
-        use hyper::body::Body;
-        let Some(frame) = next else {
-            let body_bytes = if let Some(chunk) = self.first.take() {
-                chunk
-            } else {
-                Bytes::from(std::mem::take(&mut self.buf))
-            };
-            return Ok(CoalesceStep::Done(Response::from_parts(
-                self.parts.take().unwrap(),
-                Payload::Full(Full::new(body_bytes)),
-            )));
-        };
-        let frame = frame?;
-        if let Some(trailers) = frame.trailers_ref() {
-            let trailers = trailers.clone();
-            let prefix = self.first.take().or_else(|| {
-                (!self.buf.is_empty()).then(|| Bytes::from(std::mem::take(&mut self.buf)))
-            });
-            let stream = futures::stream::iter(
-                prefix
-                    .into_iter()
-                    .map(|b| Ok(Frame::data(b)))
-                    .chain(std::iter::once(Ok(Frame::trailers(trailers)))),
-            );
-            return Ok(CoalesceStep::Done(Response::from_parts(
-                self.parts.take().unwrap(),
-                stream_payload(stream, self.length),
-            )));
-        }
-        if let Ok(data) = frame.into_data()
-            && !data.is_empty()
-        {
-            let current_len = self.first.as_ref().map_or(self.buf.len(), Bytes::len);
-            if current_len.saturating_add(data.len()) > self.mem_budget {
-                return Ok(CoalesceStep::Done(self.finish_wrapped(
-                    policy,
-                    read_timeout,
-                    Some(data),
-                )));
-            }
-            if self.first.is_none() && self.buf.is_empty() {
-                if self.body.is_end_stream() {
-                    return Ok(CoalesceStep::Done(Response::from_parts(
-                        self.parts.take().unwrap(),
-                        Payload::Full(Full::new(data)),
-                    )));
+pub(crate) fn wrap(
+    mut response: Response<Payload>,
+    policy: &crate::cache::Policy,
+    read_timeout: Duration,
+    deadline: Option<Instant>,
+    writer: Option<crate::cache::Writer>,
+) -> Response<Payload> {
+    use hyper::body::Body;
+    let enabled = buffering_enabled(response.headers(), policy.buffering);
+    response.headers_mut().remove("x-accel-buffering");
+    response.headers_mut().remove("x-accel-expires");
+    if (!enabled && writer.is_none()) || response.body().is_end_stream() {
+        return response;
+    }
+    let (parts, mut body) = response.into_parts();
+    let length = response_content_length(&parts);
+    let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
+    let mut first: Option<Bytes> = None;
+    let mut initial = Vec::new();
+    let mut pending_overflow: Option<Bytes> = None;
+    let mut pending_trailer: Option<http::HeaderMap> = None;
+    if enabled
+        && writer.is_none()
+        && mem_budget > 0
+        && length.is_none_or(|l| l <= mem_budget as u64)
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        loop {
+            match Pin::new(&mut body).poll_frame(&mut cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(trailers) = frame.trailers_ref() {
+                        pending_trailer = Some(trailers.clone());
+                        break;
+                    }
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        let current_len = first.as_ref().map_or(initial.len(), Bytes::len);
+                        if current_len.saturating_add(data.len()) > mem_budget {
+                            pending_overflow = Some(data);
+                            break;
+                        }
+                        if first.is_none() && initial.is_empty() {
+                            if body.is_end_stream() {
+                                return Response::from_parts(parts, Payload::Full(Full::new(data)));
+                            }
+                            first = Some(data);
+                        } else {
+                            if let Some(prev) = first.take() {
+                                initial.reserve(
+                                    length.unwrap_or(0).max((prev.len() + data.len()) as u64)
+                                        as usize,
+                                );
+                                initial.extend_from_slice(&prev);
+                            }
+                            initial.extend_from_slice(&data);
+                        }
+                    }
+                    if body.is_end_stream() {
+                        let bytes = first.unwrap_or_else(|| Bytes::from(initial));
+                        return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
+                    }
                 }
-                self.first = Some(data);
-            } else {
-                if let Some(prev) = self.first.take() {
-                    self.buf.reserve(self.expected.max(prev.len() + data.len()));
-                    self.buf.extend_from_slice(&prev);
+                Poll::Ready(None) => {
+                    let bytes = first.unwrap_or_else(|| Bytes::from(initial));
+                    return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
                 }
-                self.buf.extend_from_slice(&data);
-                if self.body.is_end_stream() {
-                    return Ok(CoalesceStep::Done(Response::from_parts(
-                        self.parts.take().unwrap(),
-                        Payload::Full(Full::new(Bytes::from(std::mem::take(&mut self.buf)))),
-                    )));
+                Poll::Ready(Some(Err(err))) => {
+                    let prefix =
+                        first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
+                    let stream = futures::stream::iter(
+                        prefix
+                            .into_iter()
+                            .map(|b| Ok(Frame::data(b)))
+                            .chain(std::iter::once(Err(err))),
+                    );
+                    return Response::from_parts(parts, stream_payload(stream, length));
                 }
+                Poll::Pending => break,
             }
         }
-        Ok(CoalesceStep::Pending)
     }
-
-    fn finish_wrapped(
-        &mut self,
-        policy: &crate::cache::Policy,
-        read_timeout: Duration,
-        overflow: Option<Bytes>,
-    ) -> Response<Payload> {
-        let prefix = self
-            .first
-            .take()
-            .or_else(|| (!self.buf.is_empty()).then(|| Bytes::from(std::mem::take(&mut self.buf))));
-        let empty_body = Payload::Full(Full::new(Bytes::new()));
-        let rebuilt = Response::from_parts(
-            self.parts.take().unwrap(),
-            std::mem::replace(&mut self.body, empty_body),
-        );
-        wrap_with_pre(rebuilt, policy, read_timeout, None, None, prefix, overflow)
-    }
+    let initial_bytes = first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
+    spawn_buffered_response(
+        parts,
+        body,
+        policy,
+        enabled,
+        read_timeout,
+        deadline,
+        writer,
+        Prebuffered {
+            initial: initial_bytes,
+            overflow: pending_overflow,
+            trailer: pending_trailer,
+        },
+        length,
+    )
 }
 
 pub(super) fn try_coalesce_sync(
@@ -376,127 +286,88 @@ pub(super) fn try_coalesce_sync(
     if has_accel_expires {
         response.headers_mut().remove("x-accel-expires");
     }
-    let (parts, body) = response.into_parts();
-    let mut state = CoalesceState {
-        parts: Some(parts),
-        body,
-        first: None,
-        buf: Vec::new(),
-        expected: length.unwrap_or(0) as usize,
-        length,
-        mem_budget,
-    };
-    let waker = futures::task::noop_waker_ref();
+    let (parts, mut body) = response.into_parts();
+    let expected = length.unwrap_or(0) as usize;
+    let mut first: Option<Bytes> = None;
+    let mut buf = Vec::new();
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     loop {
-        let ready = {
-            let mut cx = Context::from_waker(waker);
-            Pin::new(&mut state.body).poll_frame(&mut cx)
-        };
-        let Poll::Ready(next) = ready else {
-            return Ok(state.finish_wrapped(policy, read_timeout, None));
-        };
-        if let CoalesceStep::Done(resp) = state.step(next, policy, read_timeout)? {
-            return Ok(resp);
-        }
-    }
-}
-
-fn wrap_with_pre(
-    response: Response<Payload>,
-    policy: &crate::cache::Policy,
-    read_timeout: Duration,
-    deadline: Option<Instant>,
-    writer: Option<crate::cache::Writer>,
-    initial_bytes: Option<Bytes>,
-    pending_overflow: Option<Bytes>,
-) -> Response<Payload> {
-    let length = (response.version() < http::Version::HTTP_2
-        && !response.headers().contains_key(http::header::TRAILER))
-    .then(|| {
-        response
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-    })
-    .flatten();
-    let (parts, body) = response.into_parts();
-    let response_buf_policy = policy.clone();
-    let slots = (policy.max_temp_file_size / policy.buffer_size as u64 + policy.buffers as u64)
-        .clamp(2, 16384) as usize;
-    let (send, receive) = mpsc::channel(slots);
-    let task = tokio::spawn(async move {
-        let pump = async {
-            let mut pre = Prebuffered {
-                initial: initial_bytes,
-                overflow: pending_overflow,
-                trailer: None,
-            };
-            pump_with_prefix(
+        let Poll::Ready(next) = Pin::new(&mut body).poll_frame(&mut cx) else {
+            let initial = first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
+            return Ok(spawn_buffered_response(
+                parts,
                 body,
-                &response_buf_policy,
+                policy,
                 true,
                 read_timeout,
-                writer,
-                &send,
-                &mut pre,
-            )
-            .await
+                None,
+                None,
+                Prebuffered {
+                    initial,
+                    overflow: None,
+                    trailer: None,
+                },
+                length,
+            ));
         };
-        let result = match deadline {
-            Some(at) => tokio::time::timeout_at(at.into(), pump)
-                .await
-                .map_err(|_| -> BoxError { "request deadline exceeded".into() })
-                .and_then(|r| r),
-            None => pump.await,
+        let Some(frame) = next else {
+            let bytes = first.unwrap_or_else(|| Bytes::from(buf));
+            return Ok(Response::from_parts(parts, Payload::Full(Full::new(bytes))));
         };
-        let end = match result {
-            Ok(()) => Chunk::End,
-            Err(error) => Chunk::Failure(error),
-        };
-        let _ = send.send(end).await;
-    });
-    let reader = Reader {
-        receive,
-        file: None,
-        temporary: None,
-        _task: Abort(task.abort_handle()),
-        finished: false,
-    };
-    let stream = futures::stream::try_unfold(reader, |mut reader| async move {
-        if reader.finished {
-            return Ok::<_, BoxError>(None);
+        let frame = frame?;
+        if let Some(trailers) = frame.trailers_ref() {
+            let trailers = trailers.clone();
+            let prefix = first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
+            let stream = futures::stream::iter(
+                prefix
+                    .into_iter()
+                    .map(|b| Ok(Frame::data(b)))
+                    .chain(std::iter::once(Ok(Frame::trailers(trailers)))),
+            );
+            return Ok(Response::from_parts(parts, stream_payload(stream, length)));
         }
-        let frame = match reader.receive.recv().await {
-            Some(Chunk::Memory(bytes, permit)) => {
-                drop(permit);
-                Frame::data(bytes)
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
+            if current_len.saturating_add(data.len()) > mem_budget {
+                let initial = first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
+                return Ok(spawn_buffered_response(
+                    parts,
+                    body,
+                    policy,
+                    true,
+                    read_timeout,
+                    None,
+                    None,
+                    Prebuffered {
+                        initial,
+                        overflow: Some(data),
+                        trailer: None,
+                    },
+                    length,
+                ));
             }
-            Some(Chunk::Disk { length, first }) => {
-                if let Some((file, temporary)) = first {
-                    reader.file = Some(file);
-                    reader.temporary = Some(temporary);
+            if first.is_none() && buf.is_empty() {
+                if body.is_end_stream() {
+                    return Ok(Response::from_parts(parts, Payload::Full(Full::new(data))));
                 }
-                let mut bytes = vec![0; length];
-                reader
-                    .file
-                    .as_mut()
-                    .ok_or("missing response spool")?
-                    .read_exact(&mut bytes)
-                    .await?;
-                Frame::data(Bytes::from(bytes))
+                first = Some(data);
+            } else {
+                if let Some(prev) = first.take() {
+                    buf.reserve(expected.max(prev.len() + data.len()));
+                    buf.extend_from_slice(&prev);
+                }
+                buf.extend_from_slice(&data);
+                if body.is_end_stream() {
+                    return Ok(Response::from_parts(
+                        parts,
+                        Payload::Full(Full::new(Bytes::from(buf))),
+                    ));
+                }
             }
-            Some(Chunk::Trailers(trailers)) => {
-                reader.finished = true;
-                Frame::trailers(trailers)
-            }
-            Some(Chunk::Failure(error)) => return Err(error),
-            Some(Chunk::End) => return Ok(None),
-            None => return Err("response buffer task stopped".into()),
-        };
-        Ok(Some((frame, reader)))
-    });
-    Response::from_parts(parts, stream_payload(stream, length))
+        }
+    }
 }
 
 struct Prebuffered {

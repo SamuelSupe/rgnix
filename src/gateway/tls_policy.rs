@@ -67,14 +67,18 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
         );
         let mut pem = String::new();
         for reference in &spec.validation.ca_certificate_refs {
+            let kind = reference.kind.as_deref().unwrap_or("ConfigMap");
             ensure!(
                 reference.group.as_deref().unwrap_or("").is_empty()
-                    && reference.namespace.is_none()
+                    && matches!(kind, "ConfigMap" | "Secret"),
+                "InvalidKind: unsupported CA group or kind"
+            );
+            ensure!(
+                reference.namespace.is_none()
                     && reference.section_name.is_none()
                     && reference.port.is_none(),
                 "InvalidCACertificateRef: CA references must be local objects"
             );
-            let kind = reference.kind.as_deref().unwrap_or("ConfigMap");
             let object = find(resources, kind, namespace, &reference.name)
                 .context("InvalidCACertificateRef: CA object is missing")?;
             let ca = match kind {
@@ -93,9 +97,10 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
                             .context("InvalidCACertificateRef: ca.crt missing")?
                             .0
                             .clone(),
-                    )?
+                    )
+                    .context("InvalidCACertificateRef: ca.crt must be valid UTF-8")?
                 }
-                _ => anyhow::bail!("InvalidCACertificateRef: unsupported CA kind"),
+                _ => unreachable!(),
             };
             ensure!(
                 pem.len() + ca.len() < 1024 * 1024,
@@ -143,7 +148,13 @@ impl Policies {
                 .into_iter()
                 .flatten()
             {
-                if text(target, "group", "").is_empty() && text(target, "kind", "") == "Service" {
+                if text(target, "group", "").is_empty()
+                    && text(target, "kind", "") == "Service"
+                    && target
+                        .get("namespace")
+                        .is_none_or(serde_json::Value::is_null)
+                    && target.get("port").is_none_or(serde_json::Value::is_null)
+                {
                     let name = text(target, "name", "");
                     let section = target["sectionName"].as_str().map(str::to_owned);
                     found |= find(resources, "Service", &namespace, name).is_some_and(|service| {
@@ -164,15 +175,16 @@ impl Policies {
                 }
             }
             let accepted = result.is_ok() && found && !conflicted;
-            let ca_error = result
-                .as_ref()
-                .err()
-                .is_some_and(|e| e.contains("InvalidCACertificateRef"));
+            let ref_reason = result.as_ref().err().and_then(|message| {
+                ["InvalidKind", "InvalidCACertificateRef"]
+                    .into_iter()
+                    .find(|&reason| message.starts_with(reason))
+            });
             let reason = if conflicted {
                 "Conflicted"
             } else if !found {
                 "TargetNotFound"
-            } else if ca_error {
+            } else if ref_reason.is_some() {
                 "NoValidCACertificate"
             } else if accepted {
                 "Accepted"
@@ -191,7 +203,7 @@ impl Policies {
             updates.push(Update::new("BackendTLSPolicy", object, json!({"ancestors":[{
                 "ancestorRef":{"group":GROUP,"kind":"Gateway","namespace":options.namespace,"name":options.name},
                 "controllerName":CONTROLLER,"conditions":[condition(object,"Accepted",accepted,reason,message),
-                    condition(object,"ResolvedRefs",!ca_error,if ca_error {"InvalidCACertificateRef"} else {"ResolvedRefs"},message)]
+                    condition(object,"ResolvedRefs",ref_reason.is_none(),ref_reason.unwrap_or("ResolvedRefs"),message)]
             }]})));
         }
         Self(targets)

@@ -119,24 +119,46 @@ impl Telemetry {
             workers,
         )?;
         registry.register(Box::new(plugin_calls.clone()))?;
-        let dropped_logs = register_int_counter_with_registry!(
+        macro_rules! ic {
+            ($n:expr, $h:expr) => {
+                register_int_counter_with_registry!($n, $h, registry)?
+            };
+        }
+        macro_rules! icv {
+            ($n:expr, $h:expr, $l:expr) => {
+                register_int_counter_vec_with_registry!($n, $h, $l, registry)?
+            };
+        }
+        macro_rules! ig {
+            ($n:expr, $h:expr) => {
+                register_int_gauge_with_registry!($n, $h, registry)?
+            };
+        }
+        macro_rules! igv {
+            ($n:expr, $h:expr, $l:expr) => {
+                register_int_gauge_vec_with_registry!($n, $h, $l, registry)?
+            };
+        }
+        macro_rules! scv {
+            ($n:expr, $h:expr, $l:expr) => {
+                reg(sharded::CounterVec::new(Opts::new($n, $h), $l, workers)?)?
+            };
+        }
+        let dropped_logs = ic!(
             "rgnix_access_logs_dropped_total",
-            "Access records dropped by queue overflow or file I/O failure",
-            registry
-        )?;
+            "Access records dropped by queue overflow or file I/O failure"
+        );
         let files = crate::logging::FileLogs::start(&registry, dropped_logs.clone())?;
-        let tls_handshakes = register_int_counter_vec_with_registry!(
+        let tls_handshakes = icv!(
             "rgnix_tls_handshakes_total",
             "Completed TLS handshakes by direction, protocol, TLS version, key exchange group, and PQC status",
-            &["direction", "protocol", "tls_version", "kx_group", "pqc"],
-            registry
-        )?;
-        let tls_pqc_capable = register_int_gauge_vec_with_registry!(
+            &["direction", "protocol", "tls_version", "kx_group", "pqc"]
+        );
+        let tls_pqc_capable = igv!(
             "rgnix_tls_pqc_capable",
             "Whether runtime TLS engines support ML-KEM hybrid PQC key exchange",
-            &["engine"],
-            registry
-        )?;
+            &["engine"]
+        );
         let caps = crate::tls_policy::CryptoCapabilities::detect();
         tls_pqc_capable
             .with_label_values(&["openssl"])
@@ -158,85 +180,62 @@ impl Telemetry {
                 &["source", "result"],
                 registry
             )?,
-            label_overflow: register_int_counter_vec_with_registry!(
+            label_overflow: icv!(
                 "rgnix_metric_label_overflow_total",
                 "Metric observations assigned to the overflow label",
-                &["kind"],
-                registry
-            )?,
-            certificate_expiry: register_int_gauge_vec_with_registry!(
+                &["kind"]
+            ),
+            certificate_expiry: igv!(
                 "rgnix_certificate_expiry_timestamp_seconds",
                 "Certificate expiration time",
-                &["listener", "host"],
-                registry
-            )?,
-            certificate_valid: register_int_gauge_vec_with_registry!(
+                &["listener", "host"]
+            ),
+            certificate_valid: igv!(
                 "rgnix_certificate_valid",
                 "Certificate time and hostname validity",
-                &["listener", "host"],
-                registry
-            )?,
-            control_reloads: register_int_counter_with_registry!(
+                &["listener", "host"]
+            ),
+            control_reloads: ic!(
                 "rgnix_control_reloads_total",
-                "Access and tenant policy updates",
-                registry
-            )?,
-            control_reload_errors: register_int_counter_with_registry!(
+                "Access and tenant policy updates"
+            ),
+            control_reload_errors: ic!(
                 "rgnix_control_reload_errors_total",
-                "Rejected access and tenant policy updates",
-                registry
-            )?,
+                "Rejected access and tenant policy updates"
+            ),
             otlp,
             traces,
             trace_ratio,
-            route_requests: reg(sharded::CounterVec::new(
-                Opts::new(
-                    "rgnix_route_requests_total",
-                    "Completed requests by configured route",
-                ),
-                &["route", "status_class"],
-                workers,
-            )?)?,
-            grpc_requests: reg(sharded::CounterVec::new(
-                Opts::new(
-                    "rgnix_grpc_requests_total",
-                    "Completed RPCs by route and gRPC status",
-                ),
-                &["route", "grpc_status"],
-                workers,
-            )?)?,
+            route_requests: scv!(
+                "rgnix_route_requests_total",
+                "Completed requests by configured route",
+                &["route", "status_class"]
+            ),
+            grpc_requests: scv!(
+                "rgnix_grpc_requests_total",
+                "Completed RPCs by route and gRPC status",
+                &["route", "grpc_status"]
+            ),
             route_duration,
-            backend_requests: reg(sharded::CounterVec::new(
-                Opts::new(
-                    "rgnix_backend_requests_total",
-                    "Completed requests by configured backend",
-                ),
-                &["backend", "result"],
-                workers,
-            )?)?,
+            backend_requests: scv!(
+                "rgnix_backend_requests_total",
+                "Completed requests by configured backend",
+                &["backend", "result"]
+            ),
             status_counts: (0..1000).map(|_| std::sync::OnceLock::new()).collect(),
             unmatched: Default::default(),
             labels: Default::default(),
             data_plane,
             healthy: AtomicBool::new(true),
-            draining: register_int_gauge_with_registry!(
-                "rgnix_draining",
-                "Process has begun connection draining",
-                registry
-            )?,
+            draining: ig!("rgnix_draining", "Process has begun connection draining"),
             ready: AtomicBool::new(false),
             listeners_ready: AtomicBool::new(true),
-            requests: reg(sharded::CounterVec::new(
-                Opts::new("rgnix_requests_total", "Completed requests"),
-                &["status"],
-                workers,
-            )?)?,
+            requests: scv!("rgnix_requests_total", "Completed requests", &["status"]),
             duration,
-            plugin_errors: register_int_counter_with_registry!(
+            plugin_errors: ic!(
                 "rgnix_plugin_errors_total",
-                "Plugin traps or invalid actions",
-                registry
-            )?,
+                "Plugin traps or invalid actions"
+            ),
             plugin_calls,
             plugin_duration: register_histogram_with_registry!(
                 "rgnix_plugin_seconds",
@@ -246,93 +245,68 @@ impl Telemetry {
                 ],
                 registry
             )?,
-            plugin_logs_dropped: register_int_counter_with_registry!(
+            plugin_logs_dropped: ic!(
                 "rgnix_plugin_logs_dropped_total",
-                "Plugin logs dropped by request cap or tenant rate limit",
-                registry
-            )?,
-            plugin_metrics: register_int_counter_vec_with_registry!(
+                "Plugin logs dropped by request cap or tenant rate limit"
+            ),
+            plugin_metrics: icv!(
                 "rgnix_plugin_metric_total",
                 "Allowlisted custom counter metrics incremented by Wasm plugins",
-                &["name"],
-                registry
-            )?,
+                &["name"]
+            ),
             plugin_log_bucket: std::sync::Mutex::new(std::collections::HashMap::new()),
-            upstream_errors: register_int_counter_with_registry!(
-                "rgnix_upstream_errors_total",
-                "Upstream errors",
-                registry
-            )?,
-            reload_errors: register_int_counter_with_registry!(
+            upstream_errors: ic!("rgnix_upstream_errors_total", "Upstream errors"),
+            reload_errors: ic!(
                 "rgnix_reload_errors_total",
-                "Rejected configuration updates",
-                registry
-            )?,
-            reloads: register_int_counter_with_registry!(
-                "rgnix_reloads_total",
-                "Published configuration updates",
-                registry
-            )?,
-            version: register_int_gauge_with_registry!(
-                "rgnix_config_version",
-                "Current configuration version",
-                registry
-            )?,
+                "Rejected configuration updates"
+            ),
+            reloads: ic!("rgnix_reloads_total", "Published configuration updates"),
+            version: ig!("rgnix_config_version", "Current configuration version"),
             dropped_logs,
-            config_degraded: register_int_gauge_with_registry!(
+            config_degraded: ig!(
                 "rgnix_config_diagnostics",
-                "Current configuration diagnostics",
-                registry
-            )?,
-            checkpoint_healthy: register_int_gauge_with_registry!(
+                "Current configuration diagnostics"
+            ),
+            checkpoint_healthy: ig!(
                 "rgnix_checkpoint_healthy",
-                "Last checkpoint persistence succeeded",
-                registry
-            )?,
-            checkpoint_errors: register_int_counter_with_registry!(
+                "Last checkpoint persistence succeeded"
+            ),
+            checkpoint_errors: ic!(
                 "rgnix_checkpoint_errors_total",
-                "Checkpoint persistence failures",
-                registry
-            )?,
-            report_errors: register_int_counter_with_registry!(
+                "Checkpoint persistence failures"
+            ),
+            report_errors: ic!(
                 "rgnix_report_errors_total",
-                "Kubernetes reporting failures or timeouts",
-                registry
-            )?,
-            config_info: register_int_gauge_vec_with_registry!(
+                "Kubernetes reporting failures or timeouts"
+            ),
+            config_info: igv!(
                 "rgnix_config_info",
                 "Active configuration fingerprint",
-                &["sha256"],
-                registry
-            )?,
-            rejected: register_int_counter_vec_with_registry!(
+                &["sha256"]
+            ),
+            rejected: icv!(
                 "rgnix_rejected_requests_total",
                 "Requests rejected by process resource budgets",
-                &["budget"],
-                registry
-            )?,
-            upstream_ejections: register_int_counter_with_registry!(
+                &["budget"]
+            ),
+            upstream_ejections: ic!(
                 "rgnix_upstream_ejections_total",
-                "Endpoints excluded after repeated transport failures",
-                registry
-            )?,
-            rollbacks: register_int_counter_with_registry!(
+                "Endpoints excluded after repeated transport failures"
+            ),
+            rollbacks: ic!(
                 "rgnix_traffic_rollbacks_total",
-                "Automatic traffic rollbacks",
-                registry
-            )?,
-            mirror_results: register_int_counter_vec_with_registry!(
+                "Automatic traffic rollbacks"
+            ),
+            mirror_results: icv!(
                 "rgnix_mirror_requests_total",
                 "Mirror outcomes",
-                &["result"],
-                registry
-            )?,
-            tenant_rejected: register_int_counter_vec_with_registry!(
+                &["result"]
+            ),
+            tenant_rejected: icv!(
                 "rgnix_namespace_rejections_total",
                 "Requests rejected by namespace budgets",
-                &["namespace", "resource"],
-                registry
-            )?,
+                &["namespace", "resource"]
+            ),
             files,
             tls_handshakes,
             tls_handshakes_fast: std::array::from_fn(|_| std::sync::OnceLock::new()),

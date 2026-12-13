@@ -56,11 +56,20 @@ pub struct AccessRule {
     pub allow: bool,
 }
 
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 impl IdentityPolicy {
     pub fn trusts(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         self.trusted.iter().any(|net| net.contains(&ip))
     }
     pub fn allows(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         self.access
             .iter()
             .find(|r| r.network.is_none_or(|net| net.contains(&ip)))
@@ -83,11 +92,12 @@ impl IdentityPolicy {
         headers: &http::HeaderMap,
         proxy: Option<IpAddr>,
     ) -> IpAddr {
+        let peer = canonical_ip(peer);
         if !self.trusts(peer) {
             return peer;
         }
         if self.header == "proxy_protocol" {
-            return proxy.unwrap_or(peer);
+            return proxy.map(canonical_ip).unwrap_or(peer);
         }
         let mut chain = Vec::new();
         let mut bytes = 0;
@@ -161,11 +171,12 @@ fn parse_address(value: &str) -> Option<IpAddr> {
         .ok()
         .or_else(|| value.parse::<SocketAddr>().ok().map(|s| s.ip()))
         .or_else(|| value.strip_prefix('[')?.strip_suffix(']')?.parse().ok())
+        .map(canonical_ip)
 }
 
 pub fn network(value: &str) -> Result<IpNet> {
     value
         .parse()
-        .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
+        .or_else(|_| value.parse::<IpAddr>().map(canonical_ip).map(IpNet::from))
         .map_err(Into::into)
 }

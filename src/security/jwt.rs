@@ -6,13 +6,30 @@ use jsonwebtoken::{
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+const JWT_CACHE_SHARDS: usize = 16;
+const JWT_CACHE_SHARD_CAP: usize = 256;
+
+struct CachedJwt {
+    jwks_gen: u64,
+    exp: i64,
+    nbf: Option<i64>,
+    claims: BTreeMap<String, String>,
+}
+
+#[inline]
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
 
 fn monotonic_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -34,6 +51,8 @@ pub struct Jwt {
     pub spec: Spec,
     digest: String,
     keys: ArcSwap<Keys>,
+    jwks_generation: AtomicU64,
+    verified_cache: [Mutex<HashMap<[u8; 32], CachedJwt>>; JWT_CACHE_SHARDS],
     next_refresh_ns: AtomicU64,
     last_refreshed_ns: AtomicU64,
 }
@@ -92,6 +111,8 @@ impl Jwt {
             spec,
             digest: format!("{:x}", sha2::Sha256::digest(bytes)),
             keys: ArcSwap::from_pointee(keys),
+            jwks_generation: AtomicU64::new(1),
+            verified_cache: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             next_refresh_ns: AtomicU64::new(now_ns.saturating_add(30_000_000_000)),
             last_refreshed_ns: AtomicU64::new(now_ns),
         }))
@@ -104,6 +125,22 @@ impl Jwt {
                 monotonic_ns().saturating_sub(last_ns) <= 300_000_000_000,
                 "JWKS is stale"
             );
+        }
+        // P30: Sharded verified-token cache avoids repeating asymmetric RS256/ES256
+        // signature verification on identical valid Bearer tokens before expiry.
+        use sha2::Digest;
+        let token_hash: [u8; 32] = sha2::Sha256::digest(token.as_bytes()).into();
+        let shard = (token_hash[0] as usize) & (JWT_CACHE_SHARDS - 1);
+        let jwks_gen = self.jwks_generation.load(Ordering::Acquire);
+        let now = now_unix_secs();
+        if let Some(claims) = self.verified_cache[shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&token_hash)
+            .filter(|c| c.jwks_gen == jwks_gen && now < c.exp && c.nbf.is_none_or(|n| now >= n))
+            .map(|c| c.claims.clone())
+        {
+            return Ok(claims);
         }
         let header = decode_header(token)?;
         let keys = self.keys.load();
@@ -122,6 +159,8 @@ impl Jwt {
             .context("unknown JWT key")?;
         let decoded = decode::<BTreeMap<String, serde_json::Value>>(token, key, &keys.validation)?;
         ensure!(decoded.claims.len() <= 64, "too many JWT claims");
+        let exp = decoded.claims.get("exp").and_then(|v| v.as_i64());
+        let nbf = decoded.claims.get("nbf").and_then(|v| v.as_i64());
         let mut claims = BTreeMap::new();
         for (key, value) in decoded.claims {
             let value = match value {
@@ -135,6 +174,29 @@ impl Jwt {
                 "JWT claim too large"
             );
             claims.insert(key, value);
+        }
+        if let Some(exp) = exp
+            && now < exp
+            && nbf.is_none_or(|n| now >= n)
+        {
+            let mut cache = self.verified_cache[shard]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= JWT_CACHE_SHARD_CAP {
+                cache.retain(|_, v| v.jwks_gen == jwks_gen && now < v.exp);
+                if cache.len() >= JWT_CACHE_SHARD_CAP {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                token_hash,
+                CachedJwt {
+                    jwks_gen,
+                    exp,
+                    nbf,
+                    claims: claims.clone(),
+                },
+            );
         }
         Ok(claims)
     }
@@ -183,6 +245,7 @@ impl Jwt {
         match result {
             Ok(keys) => {
                 self.keys.store(Arc::new(keys));
+                self.jwks_generation.fetch_add(1, Ordering::Release);
                 self.last_refreshed_ns
                     .store(monotonic_ns(), Ordering::Release);
             }

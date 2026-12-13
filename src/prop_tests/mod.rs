@@ -17,6 +17,7 @@ pub mod pqc_wasm_invariants;
 pub mod rollout_backend_traffic;
 pub mod routing_gateway;
 pub mod v08_invariants;
+pub mod v104_bugfixes_invariants;
 
 /// Deterministic SplitMix64 PRNG with zero external dependencies.
 #[derive(Clone, Debug)]

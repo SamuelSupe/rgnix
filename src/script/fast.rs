@@ -517,6 +517,67 @@ impl FastRequestPlan {
         Ok(result)
     }
 
+    /// Evaluate a `FastRequestPlan` directly against `RequestData` (for `serve_full`
+    /// routes that run RGL without `on_response`), avoiding Wasmtime instantiation.
+    pub fn eval_request_data(
+        &self,
+        req: &crate::script::RequestData,
+    ) -> anyhow::Result<crate::script::RequestOutcome> {
+        let mut locals = [const { FastValue::Nil }; 16];
+        let mut path_buf: Option<String> = None;
+        let mut query_buf: Option<String> = None;
+        let mut header_ops = Vec::new();
+        let mut headers = req.headers.http_headers().into_owned();
+        let view = EvalContext {
+            method: &req.method,
+            raw_path: &req.path,
+            raw_query: &req.query,
+            host: &req.host,
+        };
+        let decision_ref = eval_block(
+            &self.body,
+            &view,
+            &mut headers,
+            &mut header_ops,
+            &mut path_buf,
+            &mut query_buf,
+            &mut locals[..self.locals_count],
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let decision = match decision_ref.unwrap_or(FastDecisionRef::Pass) {
+            FastDecisionRef::Pass => crate::script::Decision::Pass,
+            FastDecisionRef::Proxy(target) => crate::script::Decision::Proxy(target.to_owned()),
+            FastDecisionRef::Reply { status, body } => {
+                crate::script::Decision::reply(status.as_u16(), body.as_ref())
+            }
+        };
+        let mut edits = crate::script::Edits {
+            path: path_buf,
+            query: query_buf,
+            ..Default::default()
+        };
+        for op in header_ops {
+            match op {
+                FastHeaderOp::Set(name, val) => {
+                    edits.headers.push(crate::script::HeaderOp::Set(
+                        name.as_str().to_owned(),
+                        val.to_str().unwrap_or("").to_owned(),
+                    ));
+                }
+                FastHeaderOp::Remove(name) => {
+                    edits
+                        .headers
+                        .push(crate::script::HeaderOp::Remove(name.as_str().to_owned()));
+                }
+            }
+        }
+        Ok(crate::script::RequestOutcome {
+            decision,
+            edits,
+            ..Default::default()
+        })
+    }
+
     #[inline]
     fn eval_parts_detailed<'a>(
         &'a self,
@@ -557,7 +618,11 @@ impl FastRequestPlan {
                 Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
                 _ => encoded.into_owned(),
             };
-            target.parse::<http::Uri>().ok()
+            Some(
+                target
+                    .parse::<http::Uri>()
+                    .map_err(|_| FastEvalError::BadPathRewrite(target))?,
+            )
         } else {
             None
         };

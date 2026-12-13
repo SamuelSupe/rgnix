@@ -16,7 +16,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 #[derive(Clone)]
 pub(super) struct InitialBodyReceived;
@@ -38,6 +38,7 @@ pub(crate) fn upgrade(
             _ => return failure(state, "invalid h2c upgrade"),
         };
         let downstream = hyper::upgrade::on(&mut request);
+        super::request::strip_hop_headers(request.headers_mut());
         request.headers_mut().remove(header::CONNECTION);
         request.headers_mut().remove(header::UPGRADE);
         request.headers_mut().remove("http2-settings");
@@ -166,6 +167,7 @@ pub(crate) fn upgrade(
         .await
         .unwrap();
         if !response.status().is_success() {
+            response.body_mut().rebind_connection(state.clone());
             let draining = listener.shared.telemetry.draining.get() != 0;
             let no_keepalive = route
                 .as_ref()
@@ -182,7 +184,8 @@ pub(crate) fn upgrade(
             return response;
         }
         state.multiplexed.store(true, Ordering::Relaxed);
-        let (mut parts, body) = response.into_parts();
+        let (mut parts, mut body) = response.into_parts();
+        body.rebind_connection(state.clone());
         super::request::strip_hop_headers(&mut parts.headers);
         let response = Arc::new(Mutex::new(Some(Response::from_parts(parts, body))));
         let task_state = state.clone();
@@ -255,31 +258,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Prefixed<T> {
         }
     }
 }
-impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, buf)
-    }
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
+super::delegate_async_write!(Prefixed, stream);
 
 fn failure(state: Arc<Connection>, text: &str) -> Response<ResponseBody> {
     failure_status(state, 400, text)
@@ -369,6 +348,7 @@ fn encode(request: &Request<Incoming>, settings: &[u8], marker: &str) -> Vec<u8>
             "proxy-connection",
         ]
         .contains(&name.as_str())
+            && (name.as_str() != "te" || value.as_bytes().eq_ignore_ascii_case(b"trailers"))
         {
             literal(&mut header, name.as_str().as_bytes(), value.as_bytes());
         }

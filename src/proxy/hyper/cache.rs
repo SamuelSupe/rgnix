@@ -13,6 +13,7 @@ pub(super) struct Target<'a> {
     pub request_authority: Option<&'a str>,
     pub rewritten_uri: Option<&'a str>,
     pub rewritten_host: Option<&'a str>,
+    pub outbound_host: Option<&'a str>,
     pub rewrite_path: Option<&'a str>,
 }
 
@@ -74,11 +75,15 @@ fn expand_default_key(ctx: &Context, target: &Target<'_>) -> String {
         ctx.scheme.as_str()
     };
     let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
-    let outbound_host = target.rewritten_host.unwrap_or(&ctx.request.host);
-    if outbound_host != ctx.request.host {
+    let effective_host = target.rewritten_host.or(target.outbound_host);
+    if let Some(host) =
+        effective_host.filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(target.proxy_host))
+    {
         format!(
             "{scheme}{}\0{}{}",
-            target.proxy_host, outbound_host, outbound_uri
+            target.proxy_host,
+            host.to_ascii_lowercase(),
+            outbound_uri
         )
     } else {
         format!("{scheme}{}{}", target.proxy_host, outbound_uri)
@@ -207,17 +212,24 @@ pub(super) async fn begin(
         ctx.request.method.as_str(),
         "GET" | "HEAD" | "OPTIONS" | "TRACE"
     );
-    let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
-    let outbound_host = target.rewritten_host.unwrap_or(&ctx.request.host);
-    let resource = resource_key(&ctx.scheme, outbound_host, target.proxy_host, outbound_uri);
-    let client_resource = client_resource_key(&ctx.scheme, &ctx.request.host, &ctx.original_uri);
-    let request_authority = target
-        .request_authority
-        .filter(|a| !a.is_empty())
-        .unwrap_or(&ctx.request.host)
-        .to_owned();
-    let outbound_uri = outbound_uri.to_owned();
-    let outbound_host = outbound_host.to_owned();
+    let make_session_meta = |ctx: &Context| {
+        let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
+        let outbound_host = target
+            .rewritten_host
+            .or(target.outbound_host)
+            .unwrap_or(&ctx.request.host);
+        (
+            resource_key(&ctx.scheme, outbound_host, target.proxy_host, outbound_uri),
+            client_resource_key(&ctx.scheme, &ctx.request.host, &ctx.original_uri),
+            target
+                .request_authority
+                .filter(|a| !a.is_empty())
+                .unwrap_or(&ctx.request.host)
+                .to_owned(),
+            outbound_uri.to_owned(),
+            outbound_host.to_owned(),
+        )
+    };
     if !upgrade && unsafe_method {
         let mut invalidate_zones: Vec<Arc<Zone>> = all_zones.to_vec();
         if let Some(route_zone) = zone
@@ -241,6 +253,8 @@ pub(super) async fn begin(
         } else {
             String::new()
         };
+        let (resource, client_resource, request_authority, outbound_uri, outbound_host) =
+            make_session_meta(ctx);
         return Decision::Forward(Some(Session {
             zone: zone.cloned(),
             invalidate_zones,
@@ -284,6 +298,8 @@ pub(super) async fn begin(
     if conditions(&policy.bypass, ctx, target.proxy_host, None) {
         ctx.cache_status = Some("BYPASS");
         let store = ctx.request.method == "GET";
+        let (resource, client_resource, request_authority, outbound_uri, outbound_host) =
+            make_session_meta(ctx);
         return Decision::Forward(Some(Session {
             zone: Some(zone.clone()),
             invalidate_zones: Vec::new(),
@@ -343,6 +359,8 @@ pub(super) async fn begin(
         None
     };
     ctx.cache_status = Some(if expired { "EXPIRED" } else { "MISS" });
+    let (resource, client_resource, request_authority, outbound_uri, outbound_host) =
+        make_session_meta(ctx);
     Decision::Forward(Some(Session {
         zone: Some(zone.clone()),
         invalidate_zones: Vec::new(),
@@ -514,6 +532,7 @@ impl Session {
                                     request_authority: Some(&self.request_authority),
                                     rewritten_uri: Some(&uri),
                                     rewritten_host: Some(&self.outbound_host),
+                                    outbound_host: Some(&self.outbound_host),
                                     rewrite_path: None,
                                 };
                                 let raw = expand_default_key(ctx, &target);

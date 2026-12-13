@@ -1,5 +1,5 @@
 use super::{
-    Options, Resources,
+    Options,
     k8s::{
         CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_DATA as DATA,
         CHECKPOINT_TIMEOUT as TIMEOUT, delete_configmap_guarded, short_digest as digest,
@@ -69,19 +69,18 @@ pub(crate) fn name(class: &str, uid: &str) -> String {
     format!("rgnix-state-{}", digest(&format!("{class}/{uid}")))
 }
 
-pub(crate) fn restore(
-    resources: &Resources,
+pub(crate) fn restore_indexed(
+    maps_by_key: &std::collections::HashMap<(String, String), &std::sync::Arc<ConfigMap>>,
     options: &Options,
     uid: &str,
     plugin_uid: &str,
 ) -> Option<Accepted> {
     let expected = name(&options.class, uid);
     let class_digest = digest(&options.class);
-    let map = resources.maps.iter().find(|map| {
-        map.namespace().as_deref() == Some(&options.publish_namespace)
-            && map.name_any() == expected
-            && map.labels().get(LABEL) == Some(&class_digest)
-    })?;
+    let map = maps_by_key
+        .get(&(options.publish_namespace.clone(), expected))
+        .copied()
+        .filter(|map| map.labels().get(LABEL) == Some(&class_digest))?;
     let data = map.data.as_ref()?.get(DATA)?;
     if data.len() > 900 * 1024 {
         return None;
@@ -94,6 +93,22 @@ pub(crate) fn restore(
         && accepted.class == options.class
         && accepted.plugin_uid == plugin_uid)
         .then_some(accepted)
+}
+
+#[cfg(test)]
+pub(crate) fn restore(
+    resources: &super::Resources,
+    options: &Options,
+    uid: &str,
+    plugin_uid: &str,
+) -> Option<Accepted> {
+    let maps_by_key: std::collections::HashMap<(String, String), &std::sync::Arc<ConfigMap>> =
+        resources
+            .maps
+            .iter()
+            .filter_map(|m| Some(((m.namespace()?, m.name_any()), m)))
+            .collect();
+    restore_indexed(&maps_by_key, options, uid, plugin_uid)
 }
 
 pub(super) async fn persist(

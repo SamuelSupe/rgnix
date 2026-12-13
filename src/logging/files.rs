@@ -184,53 +184,78 @@ fn run(
                 }
             }
         }
-        let message = match receiver.recv_timeout(Duration::from_millis(100)) {
+        let first = match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(message) => message,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let Message::Record(path, line, kind) = message else {
-            continue;
-        };
-        if !files.contains_key(&path) {
-            if files.len() >= 128 {
-                files.clear();
-            }
-            match FileSink::open(&path, &policy) {
-                Ok(file) => {
-                    files.insert(path.clone(), file);
-                }
-                Err(e) => {
-                    report(&metrics, &mut warning, "open", &path, &e);
-                    metrics.drop_record(kind);
-                    metrics.pending.dec();
-                    continue;
-                }
+        // P26: Drain up to 256 immediately queued records into BufWriter before flushing.
+        let mut batch = Vec::with_capacity(64);
+        batch.push(first);
+        while batch.len() < 256 {
+            match receiver.try_recv() {
+                Ok(msg) => batch.push(msg),
+                Err(_) => break,
             }
         }
-        let file = files.get_mut(&path).unwrap();
-        file.set_policy(&policy);
-        match file.rotate_if_needed(&path, line.len() + 1) {
-            Ok(Some(archive)) => {
-                metrics.rotations.inc();
-                if policy.gzip
-                    && let Err(e) = rotation::compress(&archive)
-                {
-                    report(&metrics, &mut warning, "compress", &path, &e);
+        let mut dirty: Vec<PathBuf> = Vec::new();
+        for message in batch {
+            let Message::Record(path, line, kind) = message else {
+                continue;
+            };
+            if !files.contains_key(&path) {
+                if files.len() >= 128 {
+                    for f in files.values_mut() {
+                        let _ = f.flush();
+                    }
+                    files.clear();
                 }
-                if let Err(e) = rotation::prune(&path, policy.keep) {
-                    report(&metrics, &mut warning, "cleanup", &path, &e);
+                match FileSink::open(&path, &policy) {
+                    Ok(file) => {
+                        files.insert(path.clone(), file);
+                    }
+                    Err(e) => {
+                        report(&metrics, &mut warning, "open", &path, &e);
+                        metrics.drop_record(kind);
+                        metrics.pending.dec();
+                        continue;
+                    }
                 }
             }
-            Ok(None) => {}
-            Err(e) => report(&metrics, &mut warning, "rotate", &path, &e),
+            let file = files.get_mut(&path).unwrap();
+            file.set_policy(&policy);
+            match file.rotate_if_needed(&path, line.len() + 1) {
+                Ok(Some(archive)) => {
+                    metrics.rotations.inc();
+                    if policy.gzip
+                        && let Err(e) = rotation::compress(&archive)
+                    {
+                        report(&metrics, &mut warning, "compress", &path, &e);
+                    }
+                    if let Err(e) = rotation::prune(&path, policy.keep) {
+                        report(&metrics, &mut warning, "cleanup", &path, &e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => report(&metrics, &mut warning, "rotate", &path, &e),
+            }
+            if let Err(e) = file.write(&line) {
+                report(&metrics, &mut warning, "write", &path, &e);
+                metrics.drop_record(kind);
+                files.remove(&path);
+            } else if !dirty.contains(&path) {
+                dirty.push(path);
+            }
+            metrics.pending.dec();
         }
-        if let Err(e) = file.write(&line) {
-            report(&metrics, &mut warning, "write", &path, &e);
-            metrics.drop_record(kind);
-            files.remove(&path);
+        for path in dirty {
+            if let Some(file) = files.get_mut(&path)
+                && let Err(e) = file.flush()
+            {
+                report(&metrics, &mut warning, "write", &path, &e);
+                files.remove(&path);
+            }
         }
-        metrics.pending.dec();
     }
 }
 

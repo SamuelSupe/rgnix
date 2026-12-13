@@ -146,6 +146,13 @@ pub enum HeaderOp {
     Append(String, String),
     Remove(String),
 }
+impl HeaderOp {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Set(name, _) | Self::Append(name, _) | Self::Remove(name) => name,
+        }
+    }
+}
 /// Applies validated plugin header edits to an `http::HeaderMap`.
 pub(crate) fn apply_header_ops(headers: &mut http::HeaderMap, ops: &[HeaderOp]) {
     for op in ops {
@@ -418,11 +425,16 @@ impl Compiler {
                 Ok(script)
             }
             Err(error) => {
-                // Endpoint changes must not repeatedly JIT the same rejected tenant plugin.
-                cache.insert(
-                    key,
-                    Cached::Rejected(format!("{error:#}").chars().take(1024).collect()),
-                );
+                // Never poison the negative cache with transient pooling-allocator exhaustion
+                // caused by other scripts' idle reusable instances or concurrent live traffic.
+                let msg = format!("{error:#}");
+                let transient = msg.contains("maximum concurrent instances")
+                    || msg.contains("allocation limit")
+                    || msg.contains("pool") && msg.contains("exhausted");
+                if !transient {
+                    // Endpoint changes must not repeatedly JIT the same rejected tenant plugin.
+                    cache.insert(key, Cached::Rejected(msg.chars().take(1024).collect()));
+                }
                 Err(error)
             }
         }
@@ -574,11 +586,20 @@ impl Compiler {
         } else {
             (std::borrow::Cow::Borrowed(binary.as_slice()), Vec::new())
         };
-        let can_try_reuse = abi == PluginAbi::V2
-            && !inspection.has_table_mutation
-            && inspection.initial_memory_pages <= (FAST_RESET_MEMORY_LIMIT / 65536) as u64
-            && (inspection.unexported_mutable_globals.is_empty()
-                || !global_export_names.is_empty());
+        let can_try_reuse = match abi {
+            PluginAbi::V2 => {
+                !inspection.has_table_mutation
+                    && inspection.initial_memory_pages <= (FAST_RESET_MEMORY_LIMIT / 65536) as u64
+                    && (inspection.unexported_mutable_globals.is_empty()
+                        || !global_export_names.is_empty())
+            }
+            PluginAbi::V1 => {
+                !inspection.has_table_mutation
+                    && inspection.memories == 0
+                    && inspection.unexported_mutable_globals.is_empty()
+                    && inspection.exported_mutable_globals.is_empty()
+            }
+        };
         let module = Module::from_binary(&self.engine, &compiled_binary)?;
         for import in module.imports() {
             match abi {
@@ -617,51 +638,67 @@ impl Compiler {
             let dummy_host = Host::new_empty(constants.clone().unwrap_or_default(), abi);
             let mut probe_store = Store::new(&self.engine, dummy_host);
             probe_store.limiter(|h| &mut h.limits);
-            probe_store.set_fuel(FUEL_V2)?;
-            let probe_inst = instance_pre.instantiate(&mut probe_store)?;
-            let mem_ok = if let Some(mem) = probe_inst.get_memory(&mut probe_store, "memory") {
-                let sz = mem.data_size(&probe_store);
-                (sz <= FAST_RESET_MEMORY_LIMIT).then(|| {
-                    (
-                        mem.size(&probe_store),
-                        Arc::<[u8]>::from(mem.data(&probe_store)),
-                    )
-                })
-            } else if inspection.memories == 0 {
-                Some((0, Arc::from([])))
-            } else {
-                // Private unexported linear memory cannot be zeroed or restored across requests.
-                None
+            probe_store.set_fuel(match abi {
+                PluginAbi::V1 => FUEL,
+                PluginAbi::V2 => FUEL_V2,
+            })?;
+            let probe_inst = match instance_pre.instantiate(&mut probe_store) {
+                Ok(inst) => Some(inst),
+                Err(_) => {
+                    if evict_reusable_registry(&self.reusable) > 0 {
+                        instance_pre.instantiate(&mut probe_store).ok()
+                    } else {
+                        None
+                    }
+                }
             };
-            if let Some((initial_pages, initial_memory)) = mem_ok {
-                let mut snap_globals = Vec::with_capacity(global_export_names.len());
-                let mut globals_ok = true;
-                for gname in global_export_names.drain(..) {
-                    if let Some(g) = probe_inst.get_global(&mut probe_store, &gname) {
-                        let val = g.get(&mut probe_store);
-                        if matches!(
-                            val,
-                            wasmtime::Val::I32(_)
-                                | wasmtime::Val::I64(_)
-                                | wasmtime::Val::F32(_)
-                                | wasmtime::Val::F64(_)
-                        ) {
-                            snap_globals.push((gname, val));
+            if let Some(probe_inst) = probe_inst {
+                let mem_ok = if let Some(mem) = probe_inst.get_memory(&mut probe_store, "memory") {
+                    let sz = mem.data_size(&probe_store);
+                    (sz <= FAST_RESET_MEMORY_LIMIT).then(|| {
+                        (
+                            mem.size(&probe_store),
+                            Arc::<[u8]>::from(mem.data(&probe_store)),
+                        )
+                    })
+                } else if inspection.memories == 0 {
+                    Some((0, Arc::from([])))
+                } else {
+                    // Private unexported linear memory cannot be zeroed or restored across requests.
+                    None
+                };
+                if let Some((initial_pages, initial_memory)) = mem_ok {
+                    let mut snap_globals = Vec::with_capacity(global_export_names.len());
+                    let mut globals_ok = true;
+                    for gname in global_export_names.drain(..) {
+                        if let Some(g) = probe_inst.get_global(&mut probe_store, &gname) {
+                            let val = g.get(&mut probe_store);
+                            if matches!(
+                                val,
+                                wasmtime::Val::I32(_)
+                                    | wasmtime::Val::I64(_)
+                                    | wasmtime::Val::F32(_)
+                                    | wasmtime::Val::F64(_)
+                            ) {
+                                snap_globals.push((gname, val));
+                            } else {
+                                globals_ok = false;
+                                break;
+                            }
                         } else {
                             globals_ok = false;
                             break;
                         }
-                    } else {
-                        globals_ok = false;
-                        break;
                     }
-                }
-                if globals_ok {
-                    Some(ReuseTemplate {
-                        initial_pages,
-                        initial_memory,
-                        mutable_globals: snap_globals,
-                    })
+                    if globals_ok {
+                        Some(ReuseTemplate {
+                            initial_pages,
+                            initial_memory,
+                            mutable_globals: snap_globals,
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -850,23 +887,7 @@ impl CompiledScript {
     }
 
     fn evict_idle_reusable(&self) -> usize {
-        let mut drained = 0usize;
-        let scripts: Vec<Arc<CompiledScript>> = {
-            let mut reg = self
-                .reusable_registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            reg.retain(|w| w.strong_count() > 0);
-            reg.iter().filter_map(Weak::upgrade).collect()
-        };
-        for script in scripts {
-            for shard in &script.reuse_shards {
-                let mut vec = shard.lock().unwrap_or_else(|e| e.into_inner());
-                drained += vec.len();
-                vec.clear();
-            }
-        }
-        drained
+        evict_reusable_registry(&self.reusable_registry)
     }
 
     fn request_host_bytes(request: &RequestData) -> Result<usize> {
@@ -993,6 +1014,23 @@ impl CompiledScript {
         self.return_fast(execution);
         Ok(outcome)
     }
+}
+
+fn evict_reusable_registry(registry: &Mutex<Vec<Weak<CompiledScript>>>) -> usize {
+    let mut drained = 0usize;
+    let scripts: Vec<Arc<CompiledScript>> = {
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        reg.iter().filter_map(Weak::upgrade).collect()
+    };
+    for script in scripts {
+        for shard in &script.reuse_shards {
+            let mut vec = shard.lock().unwrap_or_else(|e| e.into_inner());
+            drained += vec.len();
+            vec.clear();
+        }
+    }
+    drained
 }
 
 fn export_mutable_globals(binary: &[u8], unexported: &[u32]) -> Result<(Vec<u8>, Vec<String>)> {
@@ -1474,6 +1512,15 @@ pub(crate) fn validate_rewrite_uri(value: &str, is_path: bool) -> Result<()> {
             "set_path requires an absolute path without query"
         );
         crate::proxy::normalized_decoded_path(value)?;
+    } else {
+        ensure!(
+            value.bytes().all(|b| (0x21..=0x7e).contains(&b)
+                && !matches!(
+                    b,
+                    b'<' | b'>' | b'"' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+                )),
+            "set_query requires valid RFC 3986 ASCII URI query characters"
+        );
     }
     Ok(())
 }

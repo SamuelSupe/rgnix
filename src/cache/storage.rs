@@ -137,7 +137,9 @@ struct Index {
     locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
     active_fills: BTreeSet<u64>,
     invalidated: HashMap<String, u64>,
+    invalidated_order: BTreeSet<(u64, String)>,
     invalidated_resources: HashMap<String, u64>,
+    invalidated_res_order: BTreeSet<(u64, String)>,
     global_invalidated: u64,
 }
 impl Index {
@@ -282,18 +284,39 @@ pub(crate) struct FillToken {
 impl Drop for FillToken {
     fn drop(&mut self) {
         let mut index = self.zone.index.lock().unwrap_or_else(|e| e.into_inner());
+        let was_min = index.active_fills.first().copied() == Some(self.order);
         index.active_fills.remove(&self.order);
+        if !was_min {
+            return;
+        }
         if let Some(&min_active) = index.active_fills.first() {
-            index.invalidated.retain(|_, seq| *seq >= min_active);
-            index
-                .invalidated_resources
-                .retain(|_, seq| *seq >= min_active);
+            // P27: Pop only expired entries in O(k log L) instead of scanning all L entries.
+            while let Some((seq, _)) = index.invalidated_order.first() {
+                if *seq >= min_active {
+                    break;
+                }
+                let (seq, key) = index.invalidated_order.pop_first().unwrap();
+                if index.invalidated.get(&key).copied() == Some(seq) {
+                    index.invalidated.remove(&key);
+                }
+            }
+            while let Some((seq, _)) = index.invalidated_res_order.first() {
+                if *seq >= min_active {
+                    break;
+                }
+                let (seq, key) = index.invalidated_res_order.pop_first().unwrap();
+                if index.invalidated_resources.get(&key).copied() == Some(seq) {
+                    index.invalidated_resources.remove(&key);
+                }
+            }
             if index.global_invalidated < min_active {
                 index.global_invalidated = 0;
             }
         } else {
             index.invalidated.clear();
+            index.invalidated_order.clear();
             index.invalidated_resources.clear();
+            index.invalidated_res_order.clear();
             index.global_invalidated = 0;
         }
     }
@@ -837,9 +860,15 @@ impl Zone {
         }
         let limit = ((self.config.keys_size / 256) as usize).max(64);
         if let Some(previous) = index.invalidated.get_mut(key) {
-            *previous = (*previous).max(order);
+            let old = *previous;
+            if order > old {
+                *previous = order;
+                index.invalidated_order.remove(&(old, key.to_owned()));
+                index.invalidated_order.insert((order, key.to_owned()));
+            }
         } else if index.invalidated.len() < limit {
             index.invalidated.insert(key.to_owned(), order);
+            index.invalidated_order.insert((order, key.to_owned()));
         } else {
             index.global_invalidated = index.global_invalidated.max(order);
         }
@@ -879,7 +908,15 @@ impl Zone {
                 {
                     index.global_invalidated = index.global_invalidated.max(seq);
                 } else {
-                    index.invalidated_resources.insert(resource.to_owned(), seq);
+                    if let Some(old) = index.invalidated_resources.insert(resource.to_owned(), seq)
+                    {
+                        index
+                            .invalidated_res_order
+                            .remove(&(old, resource.to_owned()));
+                    }
+                    index
+                        .invalidated_res_order
+                        .insert((seq, resource.to_owned()));
                 }
             }
             if changed {

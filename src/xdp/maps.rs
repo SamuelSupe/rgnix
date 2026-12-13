@@ -389,6 +389,23 @@ impl Loaded {
         Ok(events)
     }
     pub fn upsert_dynamic_ban(&mut self, cidr: ipnet::IpNet, ttl_secs: u64) -> Result<()> {
+        let max_entries = self.candidate.config.dynamic_bans.max_entries as usize;
+        let (key, prefix) = ban_lpm_key(cidr);
+        let already_exists = {
+            let bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
+                self.bpf
+                    .map("rgnix_dynamic_bans")
+                    .context("missing rgnix_dynamic_bans map")?,
+            )?;
+            bans.get(&key, 0).is_ok()
+        };
+        if !already_exists {
+            let (active, _) = self.prune_dynamic_bans()?;
+            ensure!(
+                active < max_entries,
+                "dynamic_bans capacity exceeded (max_entries={max_entries})"
+            );
+        }
         let mut bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
             self.bpf
                 .map_mut("rgnix_dynamic_bans")
@@ -400,7 +417,6 @@ impl Loaded {
         } else {
             mono.saturating_add(ttl_secs.saturating_mul(1_000_000_000))
         };
-        let (key, prefix) = ban_lpm_key(cidr);
         bans.insert(
             &key,
             BanValue {

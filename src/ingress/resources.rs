@@ -126,6 +126,11 @@ impl Resources {
         let mut secrets = BTreeSet::new();
         let mut maps = BTreeSet::new();
         let mut checkpoints = BTreeSet::new();
+        let maps_by_key: HashMap<(String, String), &Arc<k8s_openapi::api::core::v1::ConfigMap>> =
+            self.maps
+                .iter()
+                .map(|m| ((m.namespace().unwrap_or_default(), m.name_any()), m))
+                .collect();
         for ingress in &self.ingresses {
             let ns = ingress.namespace().unwrap_or_default();
             let uid = ingress.uid().unwrap_or_default();
@@ -148,7 +153,9 @@ impl Resources {
             if ingress.annotations().get("rgnix.io/script").is_none()
                 && (!policies.is_empty() || history.accepted.contains_key(&uid))
             {
-                if let Some(accepted) = super::checkpoint::restore(self, options, &uid, "builtin") {
+                if let Some(accepted) =
+                    super::checkpoint::restore_indexed(&maps_by_key, options, &uid, "builtin")
+                {
                     service_dependencies(&accepted.spec, &ns, &mut services);
                     super::policy::dependencies(&accepted.policy, &ns, &mut services, &mut secrets);
                 }
@@ -159,17 +166,15 @@ impl Resources {
                 .get("rgnix.io/script")
                 .and_then(|r| r.split_once('/'))
             {
-                maps.insert((ns, name.to_string()));
+                maps.insert((ns.clone(), name.to_string()));
                 {
-                    let plugin_uid = self
-                        .maps
-                        .iter()
-                        .find(|m| m.namespace() == ingress.namespace() && m.name_any() == name)
+                    let plugin_uid = maps_by_key
+                        .get(&(ns, name.to_owned()))
+                        .copied()
                         .and_then(|m| m.uid());
-                    if let Some(accepted) = plugin_uid
-                        .as_deref()
-                        .and_then(|id| super::checkpoint::restore(self, options, &uid, id))
-                        && accepted.namespace == ingress.namespace().unwrap_or_default()
+                    if let Some(accepted) = plugin_uid.as_deref().and_then(|id| {
+                        super::checkpoint::restore_indexed(&maps_by_key, options, &uid, id)
+                    }) && accepted.namespace == ingress.namespace().unwrap_or_default()
                         && accepted.name == ingress.name_any()
                     {
                         service_dependencies(&accepted.spec, &accepted.namespace, &mut services);

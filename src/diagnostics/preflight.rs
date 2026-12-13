@@ -85,7 +85,7 @@ pub fn diff(before: &RuntimeSnapshot, after: &RuntimeSnapshot) -> Value {
         .chain(after.backends.keys())
         .collect();
     let backend_changes: Vec<_>=backend_names.into_iter().filter(|name|match (before.backends.get(*name),after.backends.get(*name)) {(Some(a),Some(b))=>!a.same_config(b),_=>true}).map(|name|json!({"backend":name,"before":before.backends.get(name).map(|b|b.diagnostic()),"after":after.backends.get(name).map(|b|b.diagnostic())})).collect();
-    json!({"backend_changes":backend_changes,"added":added,"removed":removed,"changed":changed,"restart_required":before.listeners!=after.listeners,"certificate_changes":certificate_ids(before)!=certificate_ids(after)})
+    json!({"backend_changes":backend_changes,"added":added,"removed":removed,"changed":changed,"restart_required":!crate::model::Listener::same_bindings(&before.listeners,&after.listeners),"certificate_changes":certificate_ids(before)!=certificate_ids(after)})
 }
 fn certificate_ids(snapshot: &RuntimeSnapshot) -> Vec<(String, String)> {
     snapshot

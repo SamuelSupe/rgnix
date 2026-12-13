@@ -26,25 +26,35 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &std::path::Path) -> Res
         }
         "gzip" | "brotli" => {
             one(n)?;
-            let level = if switch(&n.args[0])? {
-                if n.name == "gzip" { 1 } else { 4 }
-            } else {
-                0
-            };
+            let enabled = switch(&n.args[0])?;
             if n.name == "gzip" {
-                s.settings.compression.gzip = level;
+                s.settings.compression.gzip = if enabled {
+                    s.gzip_level.unwrap_or(1)
+                } else {
+                    0
+                };
             } else {
-                s.settings.compression.brotli = level;
+                s.settings.compression.brotli = if enabled {
+                    s.brotli_level.unwrap_or(4)
+                } else {
+                    0
+                };
             }
         }
         "gzip_comp_level" | "brotli_comp_level" => {
             one(n)?;
-            let level = n.args[0].parse()?;
+            let level: u32 = n.args[0].parse()?;
             ensure!((1..=9).contains(&level), "compression level must be 1..9");
             if n.name == "gzip_comp_level" {
-                s.settings.compression.gzip = level;
+                s.gzip_level = Some(level);
+                if s.settings.compression.gzip > 0 {
+                    s.settings.compression.gzip = level;
+                }
             } else {
-                s.settings.compression.brotli = level;
+                s.brotli_level = Some(level);
+                if s.settings.compression.brotli > 0 {
+                    s.settings.compression.brotli = level;
+                }
             }
         }
         "gzip_min_length" => {

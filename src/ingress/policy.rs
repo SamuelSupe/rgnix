@@ -211,21 +211,7 @@ pub(crate) fn parse(
                 auth.validate()?;
             }
             "balance" => {
-                upstream.balance = match value.as_str() {
-                    "round_robin" => backend::Balance::RoundRobin,
-                    "least_conn" => backend::Balance::LeastConnections,
-                    _ if value.starts_with("sticky ") => {
-                        let cookie = value.trim_start_matches("sticky ");
-                        http::header::HeaderName::from_bytes(cookie.as_bytes())?;
-                        ensure!(cookie.len() <= 64, "affinity cookie name exceeds 64 bytes");
-                        backend::Balance::Sticky(cookie.into())
-                    }
-                    _ => backend::Balance::Hash(crate::traffic::Key::parse(
-                        value
-                            .strip_prefix("hash ")
-                            .context("balance expects round_robin, least_conn or hash KEY")?,
-                    )?),
-                };
+                upstream.balance = backend::Balance::parse(value)?;
             }
             "backend-max-inflight" => upstream.max_inflight = value.parse()?,
             "health-path" => {

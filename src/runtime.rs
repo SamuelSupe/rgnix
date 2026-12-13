@@ -453,7 +453,7 @@ impl Shared {
         crate::proxy::hyper::validate(&snapshot)?;
         let current = self.snapshot.load_full();
         ensure!(
-            current.listeners == snapshot.listeners,
+            crate::model::Listener::same_bindings(&current.listeners, &snapshot.listeners),
             "changing listener addresses or TLS/http2 options requires restart"
         );
         snapshot.version = current.version + 1;

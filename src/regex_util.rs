@@ -295,13 +295,13 @@ pub fn compile_set<'a>(items: impl IntoIterator<Item = &'a BoundedRegex>) -> Opt
 
 #[derive(Default)]
 struct RuntimeCache {
-    exact: HashMap<Arc<str>, BoundedRegex>,
-    nocase: HashMap<Arc<str>, BoundedRegex>,
+    exact: HashMap<Arc<str>, Arc<BoundedRegex>>,
+    nocase: HashMap<Arc<str>, Arc<BoundedRegex>>,
     order: VecDeque<(Arc<str>, bool)>,
 }
 
 impl RuntimeCache {
-    fn get(&self, pattern: &str, case_insensitive: bool) -> Option<BoundedRegex> {
+    fn get(&self, pattern: &str, case_insensitive: bool) -> Option<Arc<BoundedRegex>> {
         let map = if case_insensitive {
             &self.nocase
         } else {
@@ -310,7 +310,7 @@ impl RuntimeCache {
         map.get(pattern).cloned()
     }
 
-    fn insert(&mut self, pattern: &str, case_insensitive: bool, compiled: BoundedRegex) {
+    fn insert(&mut self, pattern: &str, case_insensitive: bool, compiled: Arc<BoundedRegex>) {
         let map = if case_insensitive {
             &mut self.nocase
         } else {
@@ -339,24 +339,55 @@ impl RuntimeCache {
     }
 }
 
-/// Cached compilation for RGL runtime regex functions. Bounded FIFO cache with zero-allocation hits.
-pub fn cached(pattern: &str, case_insensitive: bool) -> Result<BoundedRegex> {
+/// Lock-free thread-local L1 + shared L2 cached `Arc<BoundedRegex>` lookup for Wasm v2 & RGL.
+pub fn cached_arc(pattern: &str, case_insensitive: bool) -> Result<Arc<BoundedRegex>> {
+    const TLS_CACHE_CAP: usize = 64;
+    thread_local! {
+        static TLS_CACHE: std::cell::RefCell<HashMap<(String, bool), Arc<BoundedRegex>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = TLS_CACHE.with(|cell| {
+        let map = cell.borrow();
+        // Linear probe only when small; avoid String allocation on lookup by checking exact/nocase.
+        map.iter()
+            .find(|((p, ci), _)| *ci == case_insensitive && p.as_str() == pattern)
+            .map(|(_, re)| Arc::clone(re))
+    }) {
+        return Ok(hit);
+    }
     static CACHE: OnceLock<Mutex<RuntimeCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(RuntimeCache::default()));
-    if let Some(existing) = cache
+    let compiled = if let Some(existing) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(pattern, case_insensitive)
     {
-        return Ok(existing);
-    }
-    let compiled = BoundedRegex::compile(pattern, case_insensitive)?;
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        pattern,
-        case_insensitive,
-        compiled.clone(),
-    );
+        existing
+    } else {
+        let re = Arc::new(BoundedRegex::compile(pattern, case_insensitive)?);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            pattern,
+            case_insensitive,
+            Arc::clone(&re),
+        );
+        re
+    };
+    TLS_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= TLS_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(
+            (pattern.to_owned(), case_insensitive),
+            Arc::clone(&compiled),
+        );
+    });
     Ok(compiled)
+}
+
+/// Cached compilation for RGL runtime regex functions. Bounded FIFO cache with zero-allocation hits.
+pub fn cached(pattern: &str, case_insensitive: bool) -> Result<BoundedRegex> {
+    Ok((*cached_arc(pattern, case_insensitive)?).clone())
 }
 
 #[cfg(test)]

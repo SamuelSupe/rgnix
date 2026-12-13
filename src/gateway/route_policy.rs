@@ -743,21 +743,7 @@ fn apply_spec_fields(
 
     if let Some(up) = &spec.upstream {
         if let Some(bal) = &up.balance {
-            upstream.balance = match bal.as_str() {
-                "round_robin" => backend::Balance::RoundRobin,
-                "least_conn" => backend::Balance::LeastConnections,
-                _ if bal.starts_with("sticky ") => {
-                    let cookie = bal.trim_start_matches("sticky ");
-                    http::header::HeaderName::from_bytes(cookie.as_bytes())?;
-                    ensure!(cookie.len() <= 64, "affinity cookie name exceeds 64 bytes");
-                    backend::Balance::Sticky(cookie.into())
-                }
-                _ => backend::Balance::Hash(traffic::Key::parse(
-                    bal.strip_prefix("hash ").context(
-                        "balance expects round_robin, least_conn, sticky COOKIE or hash KEY",
-                    )?,
-                )?),
-            };
+            upstream.balance = backend::Balance::parse(bal)?;
         }
         if let Some(mi) = up.max_inflight {
             upstream.max_inflight = mi;

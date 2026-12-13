@@ -32,7 +32,7 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 
 | Resource / behavior | Current implementation |
 | --- | --- |
-| GatewayClass | `controllerName: rgnix.io/gateway-controller`; bound classes receive Accepted status; parametersRef is rejected |
+| GatewayClass | `controllerName: rgnix.io/gateway-controller`; matching classes receive Accepted status; parametersRef is rejected |
 | Gateway | HTTP and terminating HTTPS; multiple hostnames on the two configured ports; hostname-specific listener isolation |
 | Listener authorization | Same, All and namespace label Selector; allowed route kinds; parentRef sectionName and port |
 | HTTPRoute | Exact, segment PathPrefix, and bounded linear-time `RegularExpression` path/header/query matches; method matching; native `rule.retry` (`codes`, `attempts`, `backoff`) |

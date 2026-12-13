@@ -86,7 +86,9 @@ impl Rotation {
 }
 
 pub(super) struct FileSink {
-    file: File,
+    file: io::BufWriter<File>,
+    bytes_written: u64,
+    is_regular_file: bool,
     period: u64,
     policy: Rotation,
 }
@@ -99,12 +101,12 @@ pub(super) fn open_file(path: &Path) -> io::Result<File> {
 impl FileSink {
     pub fn open(path: &Path, policy: &Rotation) -> io::Result<Self> {
         let file = open_file(path)?;
-        let modified = file
-            .metadata()?
-            .modified()
-            .unwrap_or_else(|_| SystemTime::now());
+        let meta = file.metadata()?;
+        let modified = meta.modified().unwrap_or_else(|_| SystemTime::now());
         Ok(Self {
-            file,
+            bytes_written: meta.len(),
+            is_regular_file: meta.is_file(),
+            file: io::BufWriter::with_capacity(64 * 1024, file),
             period: policy.period(modified),
             policy: policy.clone(),
         })
@@ -112,12 +114,20 @@ impl FileSink {
 
     pub fn write(&mut self, line: &str) -> io::Result<()> {
         self.file.write_all(line.as_bytes())?;
-        self.file.write_all(b"\n")
+        self.file.write_all(b"\n")?;
+        self.bytes_written = self.bytes_written.saturating_add(line.len() as u64 + 1);
+        Ok(())
     }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+
     pub fn set_policy(&mut self, policy: &Rotation) {
         if &self.policy != policy {
             self.period = policy.period(
                 self.file
+                    .get_ref()
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or_else(|_| SystemTime::now()),
@@ -132,21 +142,34 @@ impl FileSink {
         path: &Path,
         incoming: usize,
     ) -> io::Result<Option<PathBuf>> {
-        if !self.policy.enabled() {
+        if !self.policy.enabled() || !self.is_regular_file {
             return Ok(None);
         }
-        let metadata = self.file.metadata()?;
-        let now = self.policy.period(SystemTime::now());
+        // P26: Fast-path size & time check in memory; avoid fstat(2) on every log line.
+        let size_due_est = self.policy.max_bytes > 0
+            && self.bytes_written.saturating_add(incoming as u64) > self.policy.max_bytes;
+        let now = if self.policy.interval_seconds > 0 || size_due_est {
+            self.policy.period(SystemTime::now())
+        } else {
+            self.period
+        };
+        let time_due = self.policy.interval_seconds > 0 && now > self.period;
+        if !size_due_est && !time_due {
+            return Ok(None);
+        }
+        self.file.flush()?;
+        let metadata = self.file.get_ref().metadata()?;
         if !metadata.is_file() {
+            self.is_regular_file = false;
             return Ok(None);
         }
+        self.bytes_written = metadata.len();
         if metadata.len() == 0 {
             self.period = now;
             return Ok(None);
         }
         let size_due = self.policy.max_bytes > 0
             && metadata.len().saturating_add(incoming as u64) > self.policy.max_bytes;
-        let time_due = self.policy.interval_seconds > 0 && now > self.period;
         if !size_due && !time_due {
             return Ok(None);
         }
@@ -184,7 +207,8 @@ impl FileSink {
             let _ = fs::remove_file(&archive);
             return Err(e.error);
         }
-        self.file = writer;
+        self.file = io::BufWriter::with_capacity(64 * 1024, writer);
+        self.bytes_written = 0;
         self.period = now;
         Ok(Some(archive))
     }

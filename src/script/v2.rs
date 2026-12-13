@@ -397,102 +397,72 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         },
     )?;
 
-    linker.func_wrap(
-        MODULE,
-        "req_header_count",
-        |mut caller: Caller<'_, Host>, name_ptr: i32, name_len: i32| -> Result<i64> {
-            header_count_impl(&mut caller, name_ptr, name_len, false)
-        },
-    )?;
+    let register_headers =
+        |linker: &mut Linker<Host>, prefix: &str, is_response: bool| -> Result<()> {
+            linker.func_wrap(
+                MODULE,
+                &format!("{prefix}_header_count"),
+                move |mut caller: Caller<'_, Host>, n: i32, l: i32| {
+                    header_count_impl(&mut caller, n, l, is_response)
+                },
+            )?;
+            linker.func_wrap(
+                MODULE,
+                &format!("{prefix}_header_get"),
+                move |mut caller: Caller<'_, Host>, n: i32, l: i32, i: i32, op: i32, oc: i32| {
+                    header_get_impl(&mut caller, n, l, i, op, oc, is_response)
+                },
+            )?;
+            linker.func_wrap(
+                MODULE,
+                &format!("{prefix}_edit_header"),
+                move |mut caller: Caller<'_, Host>, np: i32, nl: i32, vp: i32, vl: i32, m: i32| {
+                    header_edit_impl(&mut caller, np, nl, vp, vl, m, is_response)
+                },
+            )?;
+            Ok(())
+        };
+    register_headers(&mut linker, "req", false)?;
+    register_headers(&mut linker, "resp", true)?;
 
-    linker.func_wrap(
-        MODULE,
-        "req_header_get",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         idx: i32,
-         out_ptr: i32,
-         out_cap: i32|
-         -> Result<i64> {
-            header_get_impl(
-                &mut caller,
-                name_ptr,
-                name_len,
-                idx,
-                out_ptr,
-                out_cap,
-                false,
-            )
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
-        "req_arg_get",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         out_ptr: i32,
-         out_cap: i32|
-         -> Result<i64> {
-            let mem = guest_memory(&mut caller)?;
-            let mut name_buf = [0u8; 256];
-            let name =
-                read_guest_str_stack(mem, &caller, name_ptr, name_len, &mut name_buf, false)?;
-            let found = {
-                let d = caller.data();
-                let query = d.outcome.edits.query.as_deref().unwrap_or(&d.request.query);
-                url::form_urlencoded::parse(query.as_bytes())
-                    .find(|(k, _)| k == name)
-                    .map(|(_, v)| StackOrVec::from_slice(v.as_bytes()))
-            };
-            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
-        "req_cookie_get",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         out_ptr: i32,
-         out_cap: i32|
-         -> Result<i64> {
-            let mem = guest_memory(&mut caller)?;
-            let mut name_buf = [0u8; 256];
-            let name =
-                read_guest_str_stack(mem, &caller, name_ptr, name_len, &mut name_buf, false)?;
-            let d = caller.data();
-            let found = effective_cookie_find(&d.request.headers, &d.outcome.edits.headers, name)
-                .map(|v| StackOrVec::from_slice(v.as_bytes()));
-            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
-        "req_claim_get",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         out_ptr: i32,
-         out_cap: i32|
-         -> Result<i64> {
-            let mem = guest_memory(&mut caller)?;
-            let mut name_buf = [0u8; 256];
-            let name =
-                read_guest_str_stack(mem, &caller, name_ptr, name_len, &mut name_buf, false)?;
-            let found = caller
-                .data()
-                .request
-                .claims
-                .get(name)
-                .map(|v| StackOrVec::from_slice(v.as_bytes()));
-            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
-        },
-    )?;
+    macro_rules! wrap_lookup {
+        ($name:expr, $buf_len:expr, |$d:ident, $key:ident| $body:expr) => {
+            linker.func_wrap(
+                MODULE,
+                $name,
+                |mut caller: Caller<'_, Host>, kp: i32, kl: i32, op: i32, oc: i32| -> Result<i64> {
+                    let mem = guest_memory(&mut caller)?;
+                    let mut buf = [0u8; $buf_len];
+                    let $key = read_guest_str_stack(mem, &caller, kp, kl, &mut buf, false)?;
+                    let $d = caller.data();
+                    let found = $body;
+                    write_optional_bytes(&mut caller, op, oc, found)
+                },
+            )?;
+        };
+    }
+    wrap_lookup!("req_arg_get", 256, |d, name| {
+        let query = d.outcome.edits.query.as_deref().unwrap_or(&d.request.query);
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| StackOrVec::from_slice(v.as_bytes()))
+    });
+    wrap_lookup!("req_cookie_get", 256, |d, name| {
+        effective_cookie_find(&d.request.headers, &d.outcome.edits.headers, name)
+            .map(|v| StackOrVec::from_slice(v.as_bytes()))
+    });
+    wrap_lookup!("req_claim_get", 256, |d, name| {
+        d.request
+            .claims
+            .get(name)
+            .map(|v| StackOrVec::from_slice(v.as_bytes()))
+    });
+    wrap_lookup!("config_lookup", 512, |d, key| {
+        d.plugin_config
+            .as_ref()
+            .and_then(|c| c.lookup(key))
+            .map(|v| StackOrVec::from_slice(v.as_bytes()))
+    });
 
     linker.func_wrap(
         MODULE,
@@ -580,28 +550,6 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
 
     linker.func_wrap(
         MODULE,
-        "req_edit_header",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         val_ptr: i32,
-         val_len: i32,
-         mode: i32|
-         -> Result<i32> {
-            header_edit_impl(
-                &mut caller,
-                name_ptr,
-                name_len,
-                val_ptr,
-                val_len,
-                mode,
-                false,
-            )
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
         "config_read",
         |mut caller: Caller<'_, Host>, offset: i32, out_ptr: i32, out_cap: i32| -> Result<i64> {
             ensure!(
@@ -628,28 +576,6 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
                 write_guest_fixed(&mut caller, out_ptr, &slice)?;
             }
             Ok(slice.len() as i64)
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
-        "config_lookup",
-        |mut caller: Caller<'_, Host>,
-         key_ptr: i32,
-         key_len: i32,
-         out_ptr: i32,
-         out_cap: i32|
-         -> Result<i64> {
-            let mem = guest_memory(&mut caller)?;
-            let mut key_buf = [0u8; 512];
-            let key = read_guest_str_stack(mem, &caller, key_ptr, key_len, &mut key_buf, false)?;
-            let found = caller
-                .data()
-                .plugin_config
-                .as_ref()
-                .and_then(|c| c.lookup(key))
-                .map(|v| StackOrVec::from_slice(v.as_bytes()));
-            write_optional_bytes(&mut caller, out_ptr, out_cap, found)
         },
     )?;
 
@@ -795,50 +721,6 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
 
     linker.func_wrap(
         MODULE,
-        "resp_header_count",
-        |mut caller: Caller<'_, Host>, name_ptr: i32, name_len: i32| -> Result<i64> {
-            header_count_impl(&mut caller, name_ptr, name_len, true)
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
-        "resp_header_get",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         idx: i32,
-         out_ptr: i32,
-         out_cap: i32|
-         -> Result<i64> {
-            header_get_impl(&mut caller, name_ptr, name_len, idx, out_ptr, out_cap, true)
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
-        "resp_edit_header",
-        |mut caller: Caller<'_, Host>,
-         name_ptr: i32,
-         name_len: i32,
-         val_ptr: i32,
-         val_len: i32,
-         mode: i32|
-         -> Result<i32> {
-            header_edit_impl(
-                &mut caller,
-                name_ptr,
-                name_len,
-                val_ptr,
-                val_len,
-                mode,
-                true,
-            )
-        },
-    )?;
-
-    linker.func_wrap(
-        MODULE,
         "phase_ctx_set",
         |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> Result<i32> {
             caller.data().request_phase()?;
@@ -877,11 +759,22 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          pat_ptr: i32,
          pat_len: i32|
          -> Result<i32> {
-            let text = read_guest_str(&mut caller, text_ptr, text_len, 65536)?;
-            let pattern = read_guest_str(&mut caller, pat_ptr, pat_len, 4096)?;
-            charge_fuel(&mut caller, text.len(), 500)?;
-            let matched =
-                crate::regex_util::BoundedRegex::compile(&pattern, false)?.is_match(&text);
+            let mem = guest_memory(&mut caller)?;
+            let text_len_usize = {
+                let text_bytes = guest_slice(mem, &caller, text_ptr, text_len, 65536)?;
+                let pat_bytes = guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?;
+                std::str::from_utf8(text_bytes).context("guest string is not valid UTF-8")?;
+                std::str::from_utf8(pat_bytes).context("guest string is not valid UTF-8")?;
+                text_bytes.len()
+            };
+            charge_fuel(&mut caller, text_len_usize, 500)?;
+            let matched = {
+                let text =
+                    std::str::from_utf8(guest_slice(mem, &caller, text_ptr, text_len, 65536)?)?;
+                let pattern =
+                    std::str::from_utf8(guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?)?;
+                crate::regex_util::cached_arc(pattern, false)?.is_match(text)
+            };
             Ok(i32::from(matched))
         },
     )?;

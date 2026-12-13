@@ -187,6 +187,12 @@ impl Value {
 }
 
 impl Prepared {
+    #[cfg(test)]
+    pub(crate) fn original_headers_for_test(&self, idx: usize) -> Option<&[HeaderName]> {
+        self.routes
+            .get(idx)
+            .and_then(|r| r.original_headers.as_deref())
+    }
     pub fn new(
         snapshot: &RuntimeSnapshot,
         previous: Option<&Self>,
@@ -615,6 +621,9 @@ fn original_headers(route: &Route, backend: Option<&PreparedBackend>) -> Option<
     }
     if let Some(concurrency) = &settings.traffic.concurrency {
         key(&concurrency.key);
+    }
+    if let Some(external_rate) = &settings.traffic.external_rate {
+        key(&external_rate.key);
     }
     if let Some(backend) = backend
         && let crate::backend::Balance::Hash(hash) = &backend.backend.options.balance

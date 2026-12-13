@@ -340,6 +340,22 @@ impl Proxy {
     ) -> Result<Option<PluginReply>> {
         let route = ctx.route.as_ref().unwrap().clone();
         let plugin = route.script.as_ref().unwrap();
+        self.shared.telemetry.plugin_calls.inc();
+        // P23: Dispatch fast-plan-eligible RGL scripts natively on `serve_full` too
+        // (~100 ns vs ~100 us Wasmtime instantiate), and pool stateless V1 scripts.
+        if plugin.abi == script::PluginAbi::V1
+            && !plugin.has_response_hook
+            && route.plugin_config.is_none()
+            && let Some(fast_plan) = plugin.fast_request.as_deref()
+        {
+            let outcome = {
+                let _timer = self.shared.telemetry.plugin_duration.start_timer();
+                fast_plan.eval_request_data(&ctx.request)
+            };
+            ctx.plugin_permit.take();
+            ctx.tenant_plugin.take();
+            return self.finish_request_plugin(ctx, &route, outcome);
+        }
         let mut plugin_request = std::mem::take(&mut ctx.request);
         plugin_request.body = inspected;
         plugin_request.scheme = ctx.scheme.clone();
@@ -349,14 +365,13 @@ impl Proxy {
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         }
         let plugin_request = Arc::new(plugin_request);
-        self.shared.telemetry.plugin_calls.inc();
-        if plugin.abi == script::PluginAbi::V2 {
+        if plugin.abi == script::PluginAbi::V2 || !plugin.has_response_hook {
             let outcome = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
                 plugin.eval_request_fast(plugin_request.clone(), route.plugin_config.clone())
             };
-            // Always release V2 instance permits immediately after on_request finishes;
-            // on_response re-acquires briefly with ctx.phase_ctx so slow upstreams hold 0 slots.
+            // Always release V2 / stateless V1 instance permits immediately after on_request;
+            // V2 on_response re-acquires briefly with ctx.phase_ctx so slow upstreams hold 0 slots.
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
             ctx.request = Arc::unwrap_or_clone(plugin_request);

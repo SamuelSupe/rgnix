@@ -715,6 +715,11 @@ impl Body for ResponseBody {
         self.done
     }
 }
+impl ResponseBody {
+    pub(super) fn rebind_connection(&mut self, connection: Arc<Connection>) {
+        self.connection = connection;
+    }
+}
 impl Drop for ResponseBody {
     fn drop(&mut self) {
         // A discarded body owns the permits until here and records cancellation once.

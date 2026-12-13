@@ -50,12 +50,16 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
             if (l3 + 40 > end || l4_off != l3_off + 40 || l4 + 20 > end) return 0;
             rc = tcp_raw_check_syncookie_ipv6(l3, l4);
         }
+        u32 sc_key = 0;
+        struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);
         if (rc == 0) {
+            if (sc) __sync_fetch_and_add(&sc->valid_count, 1);
             count(11);
             count(0);
             record_rule(6, 0, p);
             return 2;
         }
+        if (sc) __sync_fetch_and_add(&sc->invalid_count, 1);
         count(12);
         p->reason = 5;
         if (cfg->observe) {
@@ -217,6 +221,11 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
     u16 tcp_csum = csum_fold32(tcp_sum);
     l4[16] = (u8)(tcp_csum >> 8);
     l4[17] = (u8)(tcp_csum & 0xff);
+    {
+        u32 sc_key = 0;
+        struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);
+        if (sc) __sync_fetch_and_add(&sc->challenge_count, 1);
+    }
     count(10);
     return 3;
 }
@@ -254,10 +263,6 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         record_rule(7, 1, &packet);
         return 1;
     }
-    if (parsed > 0 && !packet.fragmented) {
-        int sc = try_syncookie(ctx, &packet, cfg);
-        if (sc > 0) return sc;
-    }
     int verdict;
     if (!parsed) { count(2); packet.reason = 1; verdict = 2 * 4 + cfg->malformed; }
     else if (parsed < 0) { packet.reason = 2; verdict = 3 * 4 + cfg->unsupported; }
@@ -270,6 +275,10 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         sample_drop(&packet, cfg, rule);
         if (cfg->observe) { count(4); count(0); return 2; }
         count(1); return 1;
+    }
+    if (parsed > 0 && !packet.fragmented) {
+        int sc = try_syncookie(ctx, &packet, cfg);
+        if (sc > 0) return sc;
     }
     record_rule(rule, 0, &packet); count(0); return 2;
 }

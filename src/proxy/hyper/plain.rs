@@ -365,10 +365,25 @@ pub(super) struct Selected {
     static_hit: Option<StaticHitData>,
 }
 
+fn has_custom_connection_tokens(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|tok| {
+            !tok.is_empty()
+                && !tok.eq_ignore_ascii_case("keep-alive")
+                && !tok.eq_ignore_ascii_case("close")
+        })
+}
+
 fn cache_request_bypass(request: &Request<Payload>) -> bool {
     !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
         || !request.body().is_end_stream()
         || super::cache::has_bypass_request_headers(request.headers())
+        || has_custom_connection_tokens(request.headers())
 }
 
 fn vary_matches(vary: &[(String, Vec<Vec<u8>>)], headers: &http::HeaderMap) -> bool {
@@ -1292,7 +1307,9 @@ pub(super) fn serve_h1(
     let max_body = guard.route().settings.max_body;
     let client_body_timeout = guard.route().settings.client_body_timeout;
     let small_req_headers = request.headers().len() <= 16;
-    if !small_req_headers && let Err(failure) = check_max_body(&request, max_body) {
+    if (!small_req_headers || guard.route().script.is_some())
+        && let Err(failure) = check_max_body(&request, max_body)
+    {
         return fail_ready(guard, connection, failure, head);
     }
     let (lease, inline_client, backend_host, selected_override, script_header_ops) = {

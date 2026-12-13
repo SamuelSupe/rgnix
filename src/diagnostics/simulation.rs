@@ -118,7 +118,7 @@ pub async fn simulate(
             for cert in certs {
                 chain.push(cert)?;
             }
-            Ok(crate::security::mtls::Peer { leaf, chain })
+            Ok(crate::security::mtls::Peer::new(leaf, chain))
         })
         .transpose()?;
     let limiter = Arc::new(Limiter::default());

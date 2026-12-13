@@ -478,9 +478,14 @@ fn build(
             .annotations()
             .get("ingressclass.kubernetes.io/is-default-class")
             .is_some_and(|s| s == "true");
-        resources
-            .ingresses
-            .sort_by_key(|i| (i.creation_timestamp(), i.namespace(), i.name_any()));
+        resources.ingresses.sort_by_key(|i| {
+            (
+                i.creation_timestamp().is_none(),
+                i.creation_timestamp(),
+                i.namespace(),
+                i.name_any(),
+            )
+        });
         let mut groups: BTreeMap<(std::net::SocketAddr, String), Vec<Arc<Route>>> = BTreeMap::new();
         let mut group_matchers: std::collections::HashMap<
             (std::net::SocketAddr, String),
@@ -536,7 +541,7 @@ fn build(
                         })
                         .and_then(|m| m.uid())
                         .unwrap_or_else(|| "builtin".into());
-                    checkpoint::restore(&resources, options, &resource_uid, &plugin_uid)
+                    checkpoint::restore_indexed(&maps_by_key, options, &resource_uid, &plugin_uid)
                 };
                 let retained = history
                     .routes
@@ -569,15 +574,15 @@ fn build(
                     })
                     .collect();
                 let route_count = references.len().max(retained_references.len());
-                let mut backends = counts.2.clone();
+                let mut new_backends = BTreeSet::new();
                 for service in retained_references
                     .iter()
                     .filter_map(|b| b.service.as_ref())
                 {
-                    backends.insert(backend_alias(service));
+                    new_backends.insert(backend_alias(service));
                 }
                 for service in references.iter().filter_map(|b| b.service.as_ref()) {
-                    backends.insert(backend_alias(service));
+                    new_backends.insert(backend_alias(service));
                 }
                 let policy_values = policy::annotations(ingress.annotations());
                 for policy_values in std::iter::once(&policy_values).chain(
@@ -592,16 +597,20 @@ fn build(
                         .and_then(|v| crate::rollout::Policy::parse(v).ok())
                     {
                         for service in traffic.services() {
-                            backends.insert(service.into());
+                            new_backends.insert(service.into());
                         }
                     }
                     if let Some(auth) = policy_values
                         .get("rgnix.io/auth-service")
                         .and_then(|v| policy::auth_service(v).ok())
                     {
-                        backends.insert(backend_alias(&auth.0));
+                        new_backends.insert(backend_alias(&auth.0));
                     }
                 }
+                let added_backends = new_backends
+                    .iter()
+                    .filter(|b| !counts.2.contains(*b))
+                    .count();
                 let script_limit_exceeded = ingress
                     .annotations()
                     .get("rgnix.io/script")
@@ -626,7 +635,7 @@ fn build(
                     .unwrap_or(false);
                 if counts.0 >= quota.max_ingresses
                     || counts.1 + route_count > quota.max_routes
-                    || backends.len() > quota.max_backends
+                    || counts.2.len() + added_backends > quota.max_backends
                     || (ingress.annotations().contains_key("rgnix.io/script")
                         && !quota.allow_scripts)
                     || script_limit_exceeded
@@ -640,7 +649,7 @@ fn build(
                 }
                 counts.0 += 1;
                 counts.1 += route_count;
-                counts.2 = backends;
+                counts.2.extend(new_backends);
             }
             let uid = ingress
                 .uid()
@@ -713,8 +722,9 @@ fn build(
                             history.proposals.remove(&uid);
                             history.revoked.insert(uid.clone());
                         }
-                        let durable = checkpoint::restore(&resources, options, &uid, &plugin_uid)
-                            .filter(|a| a.namespace == ns && a.name == ingress.name_any());
+                        let durable =
+                            checkpoint::restore_indexed(&maps_by_key, options, &uid, &plugin_uid)
+                                .filter(|a| a.namespace == ns && a.name == ingress.name_any());
                         if !history.revoked.contains(&uid)
                             && let Some(accepted) = durable.as_ref()
                             && history.accepted.get(&uid) != Some(accepted)
@@ -1000,6 +1010,16 @@ fn build(
                     (None, Vec::new())
                 }
             };
+            if traffic_policy.as_ref().is_some_and(|p| p.mirror.is_some())
+                && quota.is_some_and(|q| !q.allow_mirroring)
+            {
+                invalid = true;
+                diagnostics.push(Diagnostic {
+                    ingress: ingress.clone(),
+                    reason: "NamespaceQuota",
+                    message: "administrator policy forbids mirroring".into(),
+                });
+            }
             if !invalid {
                 match policy::parse_listener_tls_policy(effective_policy) {
                     Ok(Some(tls_policy)) => match &listener_tls_policy {
@@ -1048,16 +1068,6 @@ fn build(
                         declared.push(service.clone());
                     }
                 }
-            }
-            if traffic_policy.as_ref().is_some_and(|p| p.mirror.is_some())
-                && quota.is_some_and(|q| !q.allow_mirroring)
-            {
-                invalid = true;
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "NamespaceQuota",
-                    message: "administrator policy forbids mirroring".into(),
-                });
             }
             declared.extend(traffic_services);
             let mut allowed = BTreeMap::new();

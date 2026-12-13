@@ -785,13 +785,23 @@ async fn dispatch_request(
     });
     let needs_synthetic_host = !request.headers().contains_key(header::HOST)
         && (!ctx.request_authority.is_empty() || !ctx.request.host.is_empty());
+    let has_hop_headers = request.headers().contains_key(header::CONNECTION)
+        || request.headers().contains_key(header::TE)
+        || request.headers().contains_key(header::UPGRADE)
+        || request.headers().contains_key(header::PROXY_AUTHORIZATION)
+        || request.headers().contains_key("keep-alive")
+        || request.headers().contains_key("proxy-connection");
     let vary_headers = if prepared.cache.is_some()
         && (has_gateway_header_edits
             || !ctx.edits.headers.is_empty()
             || !prepared.request_headers.is_empty()
-            || needs_synthetic_host)
+            || needs_synthetic_host
+            || has_hop_headers)
     {
         let mut effective = request.headers().clone();
+        // Mirror upstream hop-by-hop stripping before Vary evaluation so a client
+        // cannot poison Vary variants using `Connection: <vary-header>`.
+        strip_hop_headers(&mut effective);
         if !effective.contains_key(header::HOST) {
             let authority = if !ctx.request_authority.is_empty() {
                 ctx.request_authority.as_str()
@@ -861,12 +871,43 @@ async fn dispatch_request(
         .as_ref()
         .and_then(|policy| policy.rewrite.as_ref())
         .and_then(|rewrite| rewrite.hostname.as_deref());
+    let has_custom_host = settings.gateway.is_some()
+        || prepared
+            .request_headers
+            .iter()
+            .any(|(name, _)| name == header::HOST)
+        || ctx
+            .edits
+            .headers
+            .iter()
+            .any(|op| op.name().eq_ignore_ascii_case("host"));
+    let outbound_host_fallback = if has_custom_host
+        && vary_headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(str::is_empty)
+        && !ctx.request.host.is_empty()
+    {
+        Some(ctx.request.host.clone())
+    } else {
+        None
+    };
+    let outbound_host = if has_custom_host {
+        vary_headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|h| !h.is_empty())
+            .or(outbound_host_fallback.as_deref())
+    } else {
+        None
+    };
     let request_authority = crate::proxy::request_authority_str(request.headers(), request.uri());
     let cache_target = super::cache::Target {
         proxy_host: &selected.backend.backend.host_header,
         request_authority,
         rewritten_uri: rewritten_uri.as_deref(),
         rewritten_host,
+        outbound_host,
         rewrite_path: gateway_rewrite_path.as_deref(),
     };
     let mut cache = match super::cache::begin(
@@ -950,7 +991,10 @@ async fn dispatch_request(
         });
         return Ok(reply(200, String::new(), None));
     }
-    if route.script.is_some() || settings.gateway.is_some() || settings.security.external.is_some()
+    if route.script.is_some()
+        || settings.gateway.is_some()
+        || settings.security.external.is_some()
+        || !ctx.edits.headers.is_empty()
     {
         let (parts, body) = request.into_parts();
         let mut header = parts;
@@ -1302,415 +1346,410 @@ pub(super) fn upstream_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use http_body_util::BodyExt;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn failure_response_propagates_rls_headers_before_default_retry_after() {
-        let err = crate::error::Error::explain(
-            crate::error::ErrorType::HTTPStatus(429),
-            "external rate limit exceeded",
-        )
-        .with_headers(vec![
-            ("x-ratelimit-remaining".into(), "0".into()),
-            ("retry-after".into(), "42".into()),
-        ]);
-        let resp = failure_response(&err);
-        assert_eq!(resp.status(), 429);
-        assert_eq!(resp.headers().get("x-ratelimit-remaining").unwrap(), "0");
-        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "42");
+    const TEST_TRACEPARENT: &str =
+        "Traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n";
 
-        let plain_429 = crate::error::Error::explain(
-            crate::error::ErrorType::HTTPStatus(429),
-            "local limit exceeded",
-        );
-        let fallback = failure_response(&plain_429);
-        assert_eq!(fallback.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
     }
 
-    #[tokio::test]
-    async fn v2_two_phase_plugin_does_not_exhaust_pool_on_slow_upstream_and_plain_fast_path_works()
-    {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use wasm_encoder::{
-            CodeSection, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
-            Function, FunctionSection, ImportSection, Instruction as I, MemorySection, MemoryType,
-            Module as WasmModule, TypeSection, ValType,
-        };
+    fn test_listener(address: SocketAddr) -> crate::model::Listener {
+        test_listener_h2(address, false)
+    }
 
-        // Build a slow upstream that delays response headers by 150ms across 8 concurrent requests.
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream.local_addr().unwrap();
-        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
-        let hold_shared = tokio::sync::watch::channel(false);
-        tokio::spawn(async move {
-            let rx = hold_shared.1;
-            let _ = hold_rx.await;
-            let _ = hold_shared.0.send(true);
-            drop(rx);
-        });
-        let barrier = Arc::new(tokio::sync::Notify::new());
-        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen_srv = seen.clone();
-        let barrier_srv = barrier.clone();
-        tokio::spawn(async move {
-            let mut held_streams = Vec::new();
-            for _ in 0..8 {
-                let (mut s, _) = upstream.accept().await.unwrap();
-                let mut buf = [0u8; 512];
-                let _ = s.read(&mut buf).await;
-                held_streams.push(s);
-                if seen_srv.fetch_add(1, Ordering::AcqRel) + 1 == 8 {
-                    barrier_srv.notify_waiters();
-                }
-            }
-            // Wait until all 8 requests arrived concurrently at the slow upstream before responding.
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            for mut s in held_streams {
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-            }
-        });
-        let _ = hold_tx.send(());
-
-        // V2 plugin with BOTH on_request (phase_ctx_set("p1"), decide_pass) AND on_response (phase_ctx_get -> resp_edit_header("x-phase", ...)).
-        let mut mem = [0u8; 128];
-        mem[0..7].copy_from_slice(b"x-phase");
-        let imports = [
-            (
-                "rgnix_v2",
-                "phase_ctx_set",
-                vec![ValType::I32, ValType::I32],
-                vec![ValType::I32],
-            ),
-            ("rgnix_v2", "decide_pass", vec![], vec![ValType::I32]),
-            (
-                "rgnix_v2",
-                "phase_ctx_get",
-                vec![ValType::I32, ValType::I32],
-                vec![ValType::I64],
-            ),
-            (
-                "rgnix_v2",
-                "resp_edit_header",
-                vec![
-                    ValType::I32,
-                    ValType::I32,
-                    ValType::I32,
-                    ValType::I32,
-                    ValType::I32,
-                ],
-                vec![ValType::I32],
-            ),
-        ];
-        let mut wm = WasmModule::new();
-        let mut ts = TypeSection::new();
-        for (_, _, p, r) in &imports {
-            ts.ty().function(p.clone(), r.clone());
-        }
-        ts.ty().function([], [ValType::I32]);
-        wm.section(&ts);
-        let mut isec = ImportSection::new();
-        for (idx, (m, n, _, _)) in imports.iter().enumerate() {
-            isec.import(m, n, EntityType::Function(idx as u32));
-        }
-        wm.section(&isec);
-        let mut fsec = FunctionSection::new();
-        fsec.function(4);
-        fsec.function(4);
-        wm.section(&fsec);
-        let mut msec = MemorySection::new();
-        msec.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(2),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
-        });
-        wm.section(&msec);
-        let mut esec = ExportSection::new();
-        esec.export("memory", ExportKind::Memory, 0);
-        esec.export("on_request", ExportKind::Func, 4);
-        esec.export("on_response", ExportKind::Func, 5);
-        wm.section(&esec);
-        let mut csec = CodeSection::new();
-        let mut fr = Function::new([]);
-        fr.instruction(&I::I32Const(0));
-        fr.instruction(&I::I32Const(7));
-        fr.instruction(&I::Call(0));
-        fr.instruction(&I::Drop);
-        fr.instruction(&I::Call(1));
-        fr.instruction(&I::End);
-        csec.function(&fr);
-        let mut fp = Function::new([]);
-        fp.instruction(&I::I32Const(64));
-        fp.instruction(&I::I32Const(16));
-        fp.instruction(&I::Call(2));
-        fp.instruction(&I::Drop);
-        fp.instruction(&I::I32Const(0));
-        fp.instruction(&I::I32Const(7));
-        fp.instruction(&I::I32Const(64));
-        fp.instruction(&I::I32Const(7));
-        fp.instruction(&I::I32Const(0));
-        fp.instruction(&I::Call(3));
-        fp.instruction(&I::Drop);
-        fp.instruction(&I::I32Const(0));
-        fp.instruction(&I::End);
-        csec.function(&fp);
-        wm.section(&csec);
-        let mut dsec = DataSection::new();
-        dsec.active(
-            0,
-            &wasm_encoder::ConstExpr::i32_const(0),
-            mem.iter().copied(),
-        );
-        wm.section(&dsec);
-        wm.section(&CustomSection {
-            name: "rgnix.abi".into(),
-            data: b"2".as_slice().into(),
-        });
-
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
+    fn test_listener_h2(address: SocketAddr, http2: bool) -> crate::model::Listener {
+        crate::model::Listener {
+            address,
             tls: false,
-            http2: false,
+            http2,
             proxy_protocol: false,
             proxy_trusted: vec![],
             tls_policy: Default::default(),
-        }]);
-        let backend = Arc::new(crate::model::Backend::new(
-            vec![crate::model::Endpoint {
-                address: upstream_addr,
-                weight: 1,
-            }],
+        }
+    }
+
+    fn test_backend(
+        address: SocketAddr,
+        host: &str,
+        host_header: &str,
+    ) -> Arc<crate::backend::Backend> {
+        Arc::new(crate::backend::Backend::new(
+            vec![crate::model::Endpoint { address, weight: 1 }],
             false,
-            "127.0.0.1".into(),
-            "127.0.0.1".into(),
-        ));
-        snapshot.backends.insert("slow".into(), backend);
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test_plugins(snapshot.clone(), 2);
-        let compiler = shared.compiler.clone();
-        let two_phase_script = compiler.from_bytes(&wm.finish(), true).unwrap();
+            host.into(),
+            host_header.into(),
+        ))
+    }
 
-        // Also build a lightweight request-only V2 script to verify plain fast path!
-        let mut wm_plain = WasmModule::new();
-        let mut ts2 = TypeSection::new();
-        ts2.ty().function(
-            [
-                ValType::I32,
-                ValType::I32,
-                ValType::I32,
-                ValType::I32,
-                ValType::I32,
-            ],
-            [ValType::I32],
+    fn test_backend_with_origins(
+        addrs: &[SocketAddr],
+        host: &str,
+        host_header: &str,
+        balance: crate::backend::Balance,
+    ) -> Arc<crate::backend::Backend> {
+        let mut backend = crate::backend::Backend::new(
+            addrs
+                .iter()
+                .map(|&address| crate::model::Endpoint { address, weight: 1 })
+                .collect(),
+            false,
+            host.into(),
+            host_header.into(),
         );
-        ts2.ty().function([], [ValType::I32]);
-        wm_plain.section(&ts2);
-        let mut isec2 = ImportSection::new();
-        isec2.import("rgnix_v2", "req_edit_header", EntityType::Function(0));
-        isec2.import("rgnix_v2", "decide_pass", EntityType::Function(1));
-        wm_plain.section(&isec2);
-        let mut fsec2 = FunctionSection::new();
-        fsec2.function(1);
-        wm_plain.section(&fsec2);
-        let mut msec2 = MemorySection::new();
-        msec2.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(2),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
-        });
-        wm_plain.section(&msec2);
-        let mut esec2 = ExportSection::new();
-        esec2.export("memory", ExportKind::Memory, 0);
-        esec2.export("on_request", ExportKind::Func, 2);
-        wm_plain.section(&esec2);
-        let mut csec2 = CodeSection::new();
-        let mut fp2 = Function::new([]);
-        fp2.instruction(&I::I32Const(0));
-        fp2.instruction(&I::I32Const(7));
-        fp2.instruction(&I::I32Const(0));
-        fp2.instruction(&I::I32Const(7));
-        fp2.instruction(&I::I32Const(0));
-        fp2.instruction(&I::Call(0));
-        fp2.instruction(&I::Drop);
-        fp2.instruction(&I::Call(1));
-        fp2.instruction(&I::End);
-        csec2.function(&fp2);
-        wm_plain.section(&csec2);
-        let mut dsec2 = DataSection::new();
-        dsec2.active(
-            0,
-            &wasm_encoder::ConstExpr::i32_const(0),
-            mem.iter().copied(),
-        );
-        wm_plain.section(&dsec2);
-        wm_plain.section(&CustomSection {
-            name: "rgnix.abi".into(),
-            data: b"2".as_slice().into(),
-        });
-        let plain_script = compiler.from_bytes(&wm_plain.finish(), true).unwrap();
+        backend.origins = addrs
+            .iter()
+            .map(|a| crate::backend::Origin {
+                host: a.ip().to_string(),
+                port: a.port(),
+                weight: 1,
+            })
+            .collect();
+        backend.options = crate::backend::Options {
+            balance,
+            ..Default::default()
+        };
+        Arc::new(backend)
+    }
 
-        let r_slow = Arc::new(crate::model::Route {
-            id: "slow-two-phase".into(),
+    fn test_cache_zone(name: &str, dir: &tempfile::TempDir) -> crate::cache::ZoneConfig {
+        crate::cache::ZoneConfig {
+            name: name.into(),
+            path: dir.path().to_path_buf(),
+            keys_size: 1024 * 1024,
+            max_size: 4 * 1024 * 1024,
+            inactive: Duration::from_secs(600),
+            levels: vec![1, 2],
+        }
+    }
+
+    fn test_cache_settings(
+        zone: crate::cache::ZoneConfig,
+        configure: impl FnOnce(&mut crate::cache::Policy),
+    ) -> crate::model::Settings {
+        let mut proxy = crate::cache::Policy {
+            configured: true,
+            cache: Some(zone.name.clone()),
+            zone: Some(zone),
+            ..Default::default()
+        };
+        configure(&mut proxy);
+        crate::model::Settings {
+            proxy,
+            access_log: None,
+            response_headers: vec![crate::model::AddedHeader {
+                name: "X-Cache".into(),
+                value: "$upstream_cache_status".into(),
+                always: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn test_route_raw(
+        id: &str,
+        matcher: PathMatch,
+        action: Action,
+        settings: crate::model::Settings,
+    ) -> crate::model::Route {
+        let allowed_backends = match &action {
+            Action::Proxy { backend, .. } => BTreeMap::from([(backend.clone(), backend.clone())]),
+            _ => BTreeMap::new(),
+        };
+        crate::model::Route {
+            id: id.into(),
             metrics: Default::default(),
             tenant: None,
             rollout: None,
-            matcher: PathMatch::NginxPrefix("/slow".into()),
-            action: Action::Proxy {
-                backend: "slow".into(),
-                uri: None,
-            },
-            settings: crate::model::Settings {
-                access_log: None,
-                ..Default::default()
-            },
-            script: Some(two_phase_script),
+            matcher,
+            action,
+            settings,
+            script: None,
             plugin_config: None,
-            allowed_backends: BTreeMap::from([("slow".into(), "slow".into())]),
-        });
-        let r_plain = Arc::new(crate::model::Route {
-            id: "plain-script".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::NginxPrefix("/fast".into()),
-            action: Action::Return {
-                status: 200,
-                text: "plain-ok".into(),
-            },
-            settings: crate::model::Settings {
-                access_log: None,
-                ..Default::default()
-            },
-            script: Some(plain_script),
-            plugin_config: None,
-            allowed_backends: Default::default(),
-        });
-        assert!(
-            super::super::plain::Action::prepare(
-                &r_plain,
-                None,
-                &std::collections::HashMap::new(),
-                None,
-                1,
-            )
-            .unwrap()
-            .is_some(),
-            "lightweight rgnix_v2 request-only route must enter plain fast path"
-        );
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
+            allowed_backends,
+        }
+    }
+
+    fn test_route(
+        id: &str,
+        matcher: PathMatch,
+        action: Action,
+        settings: crate::model::Settings,
+    ) -> Arc<crate::model::Route> {
+        Arc::new(test_route_raw(id, matcher, action, settings))
+    }
+
+    fn default_vhost(
+        listener: SocketAddr,
+        routes: Vec<Arc<crate::model::Route>>,
+    ) -> crate::model::VirtualHost {
+        crate::model::VirtualHost {
+            listener,
             names: vec![String::new()],
             default: true,
             ingress: false,
-            routes: vec![r_slow, r_plain],
+            routes,
             rewrites: vec![],
-        });
+        }
+    }
+
+    fn test_snapshot(
+        listen_addr: SocketAddr,
+        backends: Vec<(&str, Arc<crate::backend::Backend>)>,
+        routes: Vec<Arc<crate::model::Route>>,
+    ) -> crate::model::RuntimeSnapshot {
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![test_listener(listen_addr)]);
+        for (name, backend) in backends {
+            snapshot.backends.insert(name.into(), backend);
+        }
+        snapshot.hosts.push(default_vhost(listen_addr, routes));
         snapshot.reindex();
-        shared.publish(snapshot).unwrap();
+        snapshot
+    }
 
-        let server_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = server_sock.local_addr().unwrap();
-        let listener = Arc::new(crate::proxy::hyper::Listener {
-            worker: 0,
-            shared: shared.clone(),
-            worker_shared: Arc::new(crate::proxy::hyper::WorkerShared {
-                shared: shared.clone(),
+    fn gw_path_match(prefix: &str) -> crate::gateway::spec::Match {
+        crate::gateway::spec::Match {
+            path: Some(crate::gateway::spec::Path {
+                type_: "PathPrefix".into(),
+                value: prefix.into(),
             }),
-            address: listen_addr,
-            socket: Arc::new(std::sync::Mutex::new(None)),
-            drain_timeout: Duration::from_secs(1),
-            config: crate::model::Listener {
-                address: listen_addr,
-                tls: false,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
+            ..Default::default()
+        }
+    }
+
+    fn gw_method_match(prefix: &str, method: &str) -> crate::gateway::spec::Match {
+        let mut matcher = gw_path_match(prefix);
+        matcher.method = Some(serde_json::json!(method));
+        matcher
+    }
+
+    fn gw_header_match(prefix: &str, name: &str, value: &str) -> crate::gateway::spec::Match {
+        let mut matcher = gw_path_match(prefix);
+        matcher.headers.push(crate::gateway::spec::NamedMatch {
+            type_: "Exact".into(),
+            name: name.into(),
+            value: value.into(),
+        });
+        matcher
+    }
+
+    fn gw_replace_full_path(path: &str) -> crate::gateway::spec::PathModifier {
+        crate::gateway::spec::PathModifier {
+            type_: "ReplaceFullPath".into(),
+            replace_full_path: Some(path.into()),
+            replace_prefix_match: None,
+        }
+    }
+
+    fn gw_replace_prefix(prefix: &str) -> crate::gateway::spec::PathModifier {
+        crate::gateway::spec::PathModifier {
+            type_: "ReplacePrefixMatch".into(),
+            replace_full_path: None,
+            replace_prefix_match: Some(prefix.into()),
+        }
+    }
+
+    fn no_log_settings() -> crate::model::Settings {
+        crate::model::Settings {
+            access_log: None,
+            ..Default::default()
+        }
+    }
+
+    fn proxy_action(backend: &str) -> Action {
+        Action::Proxy {
+            backend: backend.into(),
+            uri: None,
+        }
+    }
+
+    fn gw_backend_policy(backend: &str) -> crate::gateway::Policy {
+        crate::gateway::Policy {
+            backends: vec![(Some(backend.into()), 1)],
+            ..Default::default()
+        }
+    }
+
+    fn gw_rewrite(
+        hostname: Option<&str>,
+        path: Option<crate::gateway::spec::PathModifier>,
+    ) -> crate::gateway::spec::Rewrite {
+        crate::gateway::spec::Rewrite {
+            hostname: hostname.map(Into::into),
+            path,
+        }
+    }
+
+    fn gw_svc_backend(addr: SocketAddr, svc: &str) -> Arc<crate::backend::Backend> {
+        let host = format!("{svc}.default.svc");
+        test_backend(addr, &host, &format!("{host}:80"))
+    }
+
+    fn gw_redirect_302(
+        hostname: Option<&str>,
+        path: Option<crate::gateway::spec::PathModifier>,
+    ) -> crate::gateway::spec::Redirect {
+        crate::gateway::spec::Redirect {
+            scheme: None,
+            hostname: hostname.map(Into::into),
+            port: None,
+            path,
+            status_code: Some(302),
+        }
+    }
+
+    fn gw_route(
+        id: &str,
+        prefix: &str,
+        backend: Option<&str>,
+        settings: crate::model::Settings,
+    ) -> Arc<crate::model::Route> {
+        let allowed_backends = backend
+            .map(|b| BTreeMap::from([(b.into(), b.into())]))
+            .unwrap_or_default();
+        Arc::new(crate::model::Route {
+            allowed_backends,
+            ..test_route_raw(
+                id,
+                PathMatch::IngressPrefix(prefix.into()),
+                Action::Unavailable,
+                settings,
+            )
+        })
+    }
+
+    fn gw_entry(
+        hostname: &str,
+        matcher: crate::gateway::spec::Match,
+        rule_idx: usize,
+        route: Arc<crate::model::Route>,
+    ) -> crate::gateway::routes::Entry {
+        crate::gateway::routes::Entry {
+            hostname: hostname.into(),
+            matcher,
+            grpc: false,
+            order: (
+                "2026-01-01T00:00:00Z".into(),
+                "default".into(),
+                "r".into(),
+                rule_idx,
+                0,
+            ),
+            route_id: route.id.clone(),
+            route,
+        }
+    }
+
+    fn gw_rule(
+        id: &str,
+        prefix: &str,
+        backend: Option<&str>,
+        rule_idx: usize,
+        policy: crate::gateway::Policy,
+    ) -> (Arc<crate::model::Route>, crate::gateway::routes::Entry) {
+        let route = gw_route(
+            id,
+            prefix,
+            backend,
+            crate::model::Settings {
+                gateway: Some(policy),
+                ..Default::default()
             },
-        });
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, peer)) = server_sock.accept().await else {
-                    break;
-                };
-                let l = listener.clone();
-                tokio::spawn(async move {
-                    let state = Arc::new(super::super::io::Connection::default());
-                    let io = super::super::io::TrackedIo::new(
-                        super::super::tls::Stream::Plain(stream),
-                        state.clone(),
-                        Duration::from_secs(5),
-                        false,
-                    );
-                    let svc = hyper::service::service_fn(
-                        move |req: hyper::Request<hyper::body::Incoming>| {
-                            serve_h1(
-                                &l,
-                                req.map(super::super::body::Payload::Incoming),
-                                peer,
-                                &state,
-                            )
-                        },
-                    );
-                    let _ = hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .serve_connection_with_upgrades(io, svc)
-                    .await;
-                });
-            }
-        });
+        );
+        let entry = gw_entry("", gw_path_match(prefix), rule_idx, route.clone());
+        (route, entry)
+    }
 
-        // 1. Plain fast path request with lightweight rgnix_v2 script returns 200 "plain-ok".
-        let mut plain_conn = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-        plain_conn
-            .write_all(b"GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
+    fn gw_snapshot(
+        listen_addr: SocketAddr,
+        http2: bool,
+        backends: Vec<(&str, Arc<crate::backend::Backend>)>,
+        routes: Vec<Arc<crate::model::Route>>,
+        entries: Vec<crate::gateway::routes::Entry>,
+    ) -> crate::model::RuntimeSnapshot {
+        let mut snapshot =
+            crate::model::RuntimeSnapshot::empty(vec![test_listener_h2(listen_addr, http2)]);
+        for (name, backend) in backends {
+            snapshot.backends.insert(name.into(), backend);
+        }
+        let mut gw = crate::gateway::routes::Routing::default();
+        gw.listeners = vec![crate::gateway::routes::ListenerRoutes {
+            address: listen_addr,
+            hostname: String::new(),
+            entries,
+        }];
+        snapshot.gateway = Some(gw);
+        snapshot.hosts.push(default_vhost(listen_addr, routes));
+        snapshot.reindex();
+        snapshot
+    }
+
+    async fn start_gw_proxy(
+        listen_addr: SocketAddr,
+        http2: bool,
+        backends: Vec<(&str, Arc<crate::backend::Backend>)>,
+        routes: Vec<Arc<crate::model::Route>>,
+        entries: Vec<crate::gateway::routes::Entry>,
+    ) -> (SocketAddr, Arc<Listener>) {
+        let snapshot = gw_snapshot(listen_addr, http2, backends, routes, entries);
+        start_test_proxy(crate::runtime::Shared::for_test(snapshot), listen_addr).await
+    }
+
+    fn load_inline_config(
+        filename: &str,
+        conf: &str,
+    ) -> (tempfile::TempDir, crate::model::RuntimeSnapshot) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(filename);
+        std::fs::write(&path, conf).unwrap();
+        let snapshot =
+            crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+        (dir, snapshot)
+    }
+
+    fn http_resp(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn raw_header(raw: &str, name: &str) -> Option<String> {
+        raw.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_owned())
+        })
+    }
+
+    fn raw_request_path(raw: &str) -> &str {
+        raw.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/")
+    }
+
+    fn is_plain_fast_path(listener: &Listener, uri: &str, host: &str) -> bool {
+        let probe = Request::builder()
+            .uri(uri)
+            .header(header::HOST, host)
+            .body(Payload::Full(Full::new(Bytes::new())))
             .unwrap();
-        let mut plain_resp = String::new();
-        plain_conn.read_to_string(&mut plain_resp).await.unwrap();
-        assert!(plain_resp.starts_with("HTTP/1.1 200 OK"), "{plain_resp}");
-        assert!(plain_resp.ends_with("plain-ok"), "{plain_resp}");
-
-        // 2. 8 concurrent slow-upstream requests with plugins=2 ALL pass without 503 exhaustion and receive phase_ctx header!
-        let mut joins = Vec::new();
-        for _ in 0..8 {
-            joins.push(tokio::spawn(async move {
-                let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-                c.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-                let mut out = String::new();
-                c.read_to_string(&mut out).await.unwrap();
-                out
-            }));
-        }
-        for j in joins {
-            let resp = j.await.unwrap();
-            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
-            assert!(
-                resp.to_ascii_lowercase().contains("x-phase: x-phase"),
-                "{resp}"
-            );
-        }
+        super::super::plain::selected_for_test(listener, &probe, false)
     }
 
     async fn spawn_http_mock(
         handler: impl Fn(usize, String) -> String + Send + Sync + 'static,
     ) -> SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handler = Arc::new(handler);
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -1725,7 +1764,7 @@ mod tests {
                             break;
                         }
                         let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        let idx = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let idx = count.fetch_add(1, Ordering::SeqCst);
                         let resp = handler(idx, req);
                         if stream.write_all(resp.as_bytes()).await.is_err() {
                             break;
@@ -1755,14 +1794,7 @@ mod tests {
             address: listen_addr,
             socket: Arc::new(std::sync::Mutex::new(None)),
             drain_timeout: Duration::from_secs(1),
-            config: crate::model::Listener {
-                address: listen_addr,
-                tls: false,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            },
+            config: test_listener(listen_addr),
         });
         let accept_listener = listener.clone();
         tokio::spawn(async move {
@@ -1800,8 +1832,38 @@ mod tests {
         (proxy_addr, listener)
     }
 
+    async fn start_routes_proxy(
+        listen_addr: SocketAddr,
+        backends: Vec<(&str, Arc<crate::backend::Backend>)>,
+        routes: Vec<Arc<crate::model::Route>>,
+    ) -> (SocketAddr, Arc<Listener>) {
+        let snapshot = test_snapshot(listen_addr, backends, routes);
+        start_test_proxy(crate::runtime::Shared::for_test(snapshot), listen_addr).await
+    }
+
+    async fn start_single_backend_cache_proxy(
+        listen_addr: SocketAddr,
+        upstream: SocketAddr,
+        zone_name: &str,
+        prefix: &str,
+        configure_cache: impl FnOnce(&mut crate::cache::Policy),
+    ) -> (tempfile::TempDir, SocketAddr, Arc<Listener>) {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let settings = test_cache_settings(test_cache_zone(zone_name, &cache_dir), configure_cache);
+        let backend =
+            test_backend_with_origins(&[upstream], "up", "up", crate::backend::Balance::RoundRobin);
+        let route = test_route(
+            zone_name,
+            PathMatch::NginxPrefix(prefix.into()),
+            proxy_action("up"),
+            settings,
+        );
+        let (proxy_addr, listener) =
+            start_routes_proxy(listen_addr, vec![("up", backend)], vec![route]).await;
+        (cache_dir, proxy_addr, listener)
+    }
+
     async fn raw_http1_exchange(addr: SocketAddr, request: &str) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
         conn.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
@@ -1809,44 +1871,428 @@ mod tests {
         out
     }
 
+    async fn test_get(addr: SocketAddr, path: &str, host: &str) -> String {
+        test_get_headers(addr, path, host, "").await
+    }
+
+    async fn test_get_headers(
+        addr: SocketAddr,
+        path: &str,
+        host: &str,
+        extra_headers: &str,
+    ) -> String {
+        raw_http1_exchange(
+            addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra_headers}Connection: close\r\n\r\n"
+            ),
+        )
+        .await
+    }
+
+    async fn test_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        host: &str,
+        extra_headers: &str,
+        body: &str,
+    ) -> String {
+        raw_http1_exchange(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await
+    }
+
+    fn spawn_h2c_duplex(
+        listener: Arc<super::super::Listener>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let conn = Arc::new(super::super::io::Connection::default());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let listener = listener.clone();
+                let conn = conn.clone();
+                let rx = rx.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        super::super::h2c::upgrade(
+                            listener,
+                            req,
+                            addr("127.0.0.1:50000"),
+                            conn,
+                            rx,
+                        )
+                        .await,
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), service)
+                .with_upgrades()
+                .await;
+        });
+        (client_io, server)
+    }
+
+    async fn spawn_versioned_catalog_mock() -> SocketAddr {
+        let version = Arc::new(AtomicUsize::new(1));
+        spawn_http_mock(move |_, text| {
+            if text.starts_with("PUT /catalog ") {
+                version.store(2, Ordering::Release);
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".into()
+            } else {
+                let body = format!("version{}", version.load(Ordering::Acquire));
+                http_resp("200 OK", "Cache-Control: max-age=60\r\n", &body)
+            }
+        })
+        .await
+    }
+
+    async fn assert_split_catalog_put_invalidates_get(
+        listen_addr: SocketAddr,
+        zone_name: &str,
+        read_backend: &str,
+        write_backend: &str,
+        backends: Vec<(&str, Arc<crate::backend::Backend>)>,
+        failure_msg: &str,
+    ) {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let mut get_settings = test_cache_settings(test_cache_zone(zone_name, &cache_dir), |_| {});
+        get_settings.gateway = Some(gw_backend_policy(read_backend));
+        let get_route = gw_route("gw-get", "/catalog", Some(read_backend), get_settings);
+        let put_route = gw_route(
+            "gw-put",
+            "/catalog",
+            Some(write_backend),
+            crate::model::Settings {
+                gateway: Some(gw_backend_policy(write_backend)),
+                ..Default::default()
+            },
+        );
+        let (proxy_addr, _listener) = start_gw_proxy(
+            listen_addr,
+            false,
+            backends,
+            vec![get_route.clone(), put_route.clone()],
+            vec![
+                gw_entry("", gw_method_match("/catalog", "GET"), 0, get_route),
+                gw_entry("", gw_method_match("/catalog", "PUT"), 1, put_route),
+            ],
+        )
+        .await;
+
+        let g1 = test_get(proxy_addr, "/catalog", "shop.test").await;
+        assert!(
+            g1.contains("x-cache: MISS") && g1.ends_with("version1"),
+            "{g1}"
+        );
+        let g2 = test_get(proxy_addr, "/catalog", "shop.test").await;
+        assert!(
+            g2.contains("x-cache: HIT") && g2.ends_with("version1"),
+            "{g2}"
+        );
+
+        let put = test_req(proxy_addr, "PUT", "/catalog", "shop.test", "", "v2").await;
+        assert!(put.starts_with("HTTP/1.1 204"), "{put}");
+
+        let g3 = test_get(proxy_addr, "/catalog", "shop.test").await;
+        assert!(
+            g3.contains("x-cache: MISS") && g3.ends_with("version2"),
+            "{failure_msg}: {g3}"
+        );
+    }
+
+    #[test]
+    fn failure_response_propagates_rls_headers_before_default_retry_after() {
+        let err = crate::error::Error::explain(
+            crate::error::ErrorType::HTTPStatus(429),
+            "external rate limit exceeded",
+        )
+        .with_headers(vec![
+            ("x-ratelimit-remaining".into(), "0".into()),
+            ("retry-after".into(), "42".into()),
+        ]);
+        let resp = failure_response(&err);
+        assert_eq!(resp.status(), 429);
+        assert_eq!(resp.headers().get("x-ratelimit-remaining").unwrap(), "0");
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "42");
+
+        let plain_429 = crate::error::Error::explain(
+            crate::error::ErrorType::HTTPStatus(429),
+            "local limit exceeded",
+        );
+        let fallback = failure_response(&plain_429);
+        assert_eq!(fallback.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn v2_two_phase_plugin_does_not_exhaust_pool_on_slow_upstream_and_plain_fast_path_works()
+    {
+        use wasm_encoder::{
+            CodeSection, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
+            Function, FunctionSection, ImportSection, Instruction as I, MemorySection, MemoryType,
+            Module as WasmModule, TypeSection, ValType,
+        };
+
+        // Build a slow upstream that delays response headers by 150ms across 8 concurrent requests.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            for _ in 0..8 {
+                let (mut s, _) = upstream.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                held_streams.push(s);
+            }
+            // Wait until all 8 requests arrived concurrently at the slow upstream before responding.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            for mut s in held_streams {
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let build_v2_wasm = |imports: &[(&str, &str, Vec<ValType>, Vec<ValType>)],
+                             exports: &[&str],
+                             bodies: Vec<Function>,
+                             mem: &[u8]|
+         -> Vec<u8> {
+            let mut wm = WasmModule::new();
+            let mut ts = TypeSection::new();
+            for (_, _, p, r) in imports {
+                ts.ty().function(p.clone(), r.clone());
+            }
+            let fn_ty = imports.len() as u32;
+            ts.ty().function([], [ValType::I32]);
+            wm.section(&ts);
+            let mut isec = ImportSection::new();
+            for (idx, (m, n, _, _)) in imports.iter().enumerate() {
+                isec.import(m, n, EntityType::Function(idx as u32));
+            }
+            wm.section(&isec);
+            let mut fsec = FunctionSection::new();
+            for _ in &bodies {
+                fsec.function(fn_ty);
+            }
+            wm.section(&fsec);
+            let mut msec = MemorySection::new();
+            msec.memory(MemoryType {
+                minimum: 1,
+                maximum: Some(2),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            wm.section(&msec);
+            let mut esec = ExportSection::new();
+            esec.export("memory", ExportKind::Memory, 0);
+            for (i, name) in exports.iter().enumerate() {
+                esec.export(name, ExportKind::Func, fn_ty + i as u32);
+            }
+            wm.section(&esec);
+            let mut csec = CodeSection::new();
+            for f in &bodies {
+                csec.function(f);
+            }
+            wm.section(&csec);
+            let mut dsec = DataSection::new();
+            dsec.active(
+                0,
+                &wasm_encoder::ConstExpr::i32_const(0),
+                mem.iter().copied(),
+            );
+            wm.section(&dsec);
+            wm.section(&CustomSection {
+                name: "rgnix.abi".into(),
+                data: b"2".as_slice().into(),
+            });
+            wm.finish()
+        };
+
+        // V2 plugin with BOTH on_request (phase_ctx_set("x-phase"), decide_pass) AND on_response (phase_ctx_get -> resp_edit_header("x-phase", ...)).
+        let mut mem = [0u8; 128];
+        mem[0..7].copy_from_slice(b"x-phase");
+        let mut fr = Function::new([]);
+        for instr in [
+            I::I32Const(0),
+            I::I32Const(7),
+            I::Call(0),
+            I::Drop,
+            I::Call(1),
+            I::End,
+        ] {
+            fr.instruction(&instr);
+        }
+        let mut fp = Function::new([]);
+        for instr in [
+            I::I32Const(64),
+            I::I32Const(16),
+            I::Call(2),
+            I::Drop,
+            I::I32Const(0),
+            I::I32Const(7),
+            I::I32Const(64),
+            I::I32Const(7),
+            I::I32Const(0),
+            I::Call(3),
+            I::Drop,
+            I::I32Const(0),
+            I::End,
+        ] {
+            fp.instruction(&instr);
+        }
+        let two_phase_bytes = build_v2_wasm(
+            &[
+                (
+                    "rgnix_v2",
+                    "phase_ctx_set",
+                    vec![ValType::I32; 2],
+                    vec![ValType::I32],
+                ),
+                ("rgnix_v2", "decide_pass", vec![], vec![ValType::I32]),
+                (
+                    "rgnix_v2",
+                    "phase_ctx_get",
+                    vec![ValType::I32; 2],
+                    vec![ValType::I64],
+                ),
+                (
+                    "rgnix_v2",
+                    "resp_edit_header",
+                    vec![ValType::I32; 5],
+                    vec![ValType::I32],
+                ),
+            ],
+            &["on_request", "on_response"],
+            vec![fr, fp],
+            &mem,
+        );
+
+        // Lightweight request-only V2 script to verify plain fast path!
+        let mut fp2 = Function::new([]);
+        for instr in [
+            I::I32Const(0),
+            I::I32Const(7),
+            I::I32Const(0),
+            I::I32Const(7),
+            I::I32Const(0),
+            I::Call(0),
+            I::Drop,
+            I::Call(1),
+            I::End,
+        ] {
+            fp2.instruction(&instr);
+        }
+        let plain_bytes = build_v2_wasm(
+            &[
+                (
+                    "rgnix_v2",
+                    "req_edit_header",
+                    vec![ValType::I32; 5],
+                    vec![ValType::I32],
+                ),
+                ("rgnix_v2", "decide_pass", vec![], vec![ValType::I32]),
+            ],
+            &["on_request"],
+            vec![fp2],
+            &mem,
+        );
+
+        let listen_addr = addr("127.0.0.1:0");
+        let mut snapshot = test_snapshot(
+            listen_addr,
+            vec![(
+                "slow",
+                test_backend(upstream_addr, "127.0.0.1", "127.0.0.1"),
+            )],
+            vec![],
+        );
+        let shared = crate::runtime::Shared::for_test_plugins(snapshot.clone(), 2);
+        let two_phase_script = shared.compiler.from_bytes(&two_phase_bytes, true).unwrap();
+        let plain_script = shared.compiler.from_bytes(&plain_bytes, true).unwrap();
+
+        let r_slow = Arc::new(crate::model::Route {
+            script: Some(two_phase_script),
+            ..test_route_raw(
+                "slow-two-phase",
+                PathMatch::NginxPrefix("/slow".into()),
+                proxy_action("slow"),
+                no_log_settings(),
+            )
+        });
+        let r_plain = Arc::new(crate::model::Route {
+            script: Some(plain_script),
+            ..test_route_raw(
+                "plain-script",
+                PathMatch::NginxPrefix("/fast".into()),
+                Action::Return {
+                    status: 200,
+                    text: "plain-ok".into(),
+                },
+                no_log_settings(),
+            )
+        });
+        assert!(
+            super::super::plain::Action::prepare(
+                &r_plain,
+                None,
+                &std::collections::HashMap::new(),
+                None,
+                1,
+            )
+            .unwrap()
+            .is_some(),
+            "lightweight rgnix_v2 request-only route must enter plain fast path"
+        );
+        snapshot.hosts = vec![default_vhost(listen_addr, vec![r_slow, r_plain])];
+        snapshot.reindex();
+        shared.publish(snapshot).unwrap();
+
+        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+
+        // 1. Plain fast path request with lightweight rgnix_v2 script returns 200 "plain-ok".
+        let plain_resp = test_get(proxy_addr, "/fast", "localhost").await;
+        assert!(plain_resp.starts_with("HTTP/1.1 200 OK"), "{plain_resp}");
+        assert!(plain_resp.ends_with("plain-ok"), "{plain_resp}");
+
+        // 2. 8 concurrent slow-upstream requests with plugins=2 ALL pass without 503 exhaustion and receive phase_ctx header!
+        let joins: Vec<_> = (0..8)
+            .map(|_| tokio::spawn(test_get(proxy_addr, "/slow", "localhost")))
+            .collect();
+        for j in joins {
+            let resp = j.await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            assert!(
+                resp.to_ascii_lowercase().contains("x-phase: x-phase"),
+                "{resp}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn script_upstream_override_preserves_retries_and_sticky_cookies_on_http1() {
-        use std::collections::{BTreeMap, BTreeSet};
-
-        let single_addr = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsingle".into()
-        })
-        .await;
-        let bad_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let single_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "single")).await;
+        let bad_hits = Arc::new(AtomicUsize::new(0));
         let bad_hits_srv = bad_hits.clone();
         let bad_addr = spawn_http_mock(move |_, _| {
-            bad_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
-                .into()
+            bad_hits_srv.fetch_add(1, Ordering::SeqCst);
+            http_resp("503 Service Unavailable", "", "bad")
         })
         .await;
-        let good_addr = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood".into()
-        })
-        .await;
-        let sticky_a = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA".into()
-        })
-        .await;
-        let sticky_b = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nB".into()
-        })
-        .await;
+        let good_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "good")).await;
+        let sticky_a = spawn_http_mock(|_, _| http_resp("200 OK", "", "A")).await;
+        let sticky_b = spawn_http_mock(|_, _| http_resp("200 OK", "", "B")).await;
 
-        let listen_addr: SocketAddr = "127.0.0.1:18251".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
         let compiler = crate::script::Compiler::for_runtime(4).unwrap();
         let retry_script = compiler
             .from_bytes(
@@ -1867,160 +2313,96 @@ mod tests {
             )
             .unwrap();
 
-        let mk_backend = |addrs: &[SocketAddr], balance: crate::backend::Balance| {
-            let mut b = crate::backend::Backend::new(
-                addrs
-                    .iter()
-                    .map(|a| crate::model::Endpoint {
-                        address: *a,
-                        weight: 1,
-                    })
-                    .collect(),
-                false,
-                "127.0.0.1".into(),
-                "127.0.0.1".into(),
-            );
-            b.origins = addrs
-                .iter()
-                .map(|a| crate::backend::Origin {
-                    host: a.ip().to_string(),
-                    port: a.port(),
-                    weight: 1,
-                })
-                .collect();
-            b.options = crate::backend::Options {
-                balance,
-                ..Default::default()
-            };
-            Arc::new(b)
-        };
-        snapshot.backends.insert(
-            "single".into(),
-            mk_backend(&[single_addr], crate::backend::Balance::RoundRobin),
-        );
-        snapshot.backends.insert(
-            "dual".into(),
-            mk_backend(&[bad_addr, good_addr], crate::backend::Balance::RoundRobin),
-        );
-        snapshot.backends.insert(
-            "sticky".into(),
-            mk_backend(
-                &[sticky_a, sticky_b],
-                crate::backend::Balance::Sticky("srv".into()),
-            ),
-        );
         let all_allowed = BTreeMap::from([
             ("single".into(), "single".into()),
             ("dual".into(), "dual".into()),
             ("sticky".into(), "sticky".into()),
         ]);
-
-        let mut retry_settings = crate::model::Settings {
-            access_log: None,
-            ..Default::default()
-        };
+        let mut retry_settings = no_log_settings();
         retry_settings.proxy_request.next = BTreeSet::from(["http_503".into(), "error".into()]);
         retry_settings.proxy_request.tries = 2;
+        let plain_settings = no_log_settings();
 
-        let plain_settings = crate::model::Settings {
-            access_log: None,
-            ..Default::default()
-        };
+        let mk_script_route =
+            |id: &str, prefix: &str, settings, script| -> Arc<crate::model::Route> {
+                Arc::new(crate::model::Route {
+                    script: Some(script),
+                    allowed_backends: all_allowed.clone(),
+                    ..test_route_raw(
+                        id,
+                        PathMatch::NginxPrefix(prefix.into()),
+                        proxy_action("single"),
+                        settings,
+                    )
+                })
+            };
 
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![
-                Arc::new(crate::model::Route {
-                    id: "retry-override".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/retry".into()),
-                    action: Action::Proxy {
-                        backend: "single".into(),
-                        uri: None,
-                    },
-                    settings: retry_settings,
-                    script: Some(retry_script),
-                    plugin_config: None,
-                    allowed_backends: all_allowed.clone(),
-                }),
-                Arc::new(crate::model::Route {
-                    id: "sticky-override".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/sticky".into()),
-                    action: Action::Proxy {
-                        backend: "single".into(),
-                        uri: None,
-                    },
-                    settings: plain_settings.clone(),
-                    script: Some(sticky_script),
-                    plugin_config: None,
-                    allowed_backends: all_allowed.clone(),
-                }),
-                Arc::new(crate::model::Route {
-                    id: "pass-only".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/pass".into()),
-                    action: Action::Proxy {
-                        backend: "single".into(),
-                        uri: None,
-                    },
-                    settings: plain_settings,
-                    script: Some(pass_script),
-                    plugin_config: None,
-                    allowed_backends: all_allowed,
-                }),
+        let listen_addr = addr("127.0.0.1:18251");
+        let snapshot = test_snapshot(
+            listen_addr,
+            vec![
+                (
+                    "single",
+                    test_backend_with_origins(
+                        &[single_addr],
+                        "127.0.0.1",
+                        "127.0.0.1",
+                        crate::backend::Balance::RoundRobin,
+                    ),
+                ),
+                (
+                    "dual",
+                    test_backend_with_origins(
+                        &[bad_addr, good_addr],
+                        "127.0.0.1",
+                        "127.0.0.1",
+                        crate::backend::Balance::RoundRobin,
+                    ),
+                ),
+                (
+                    "sticky",
+                    test_backend_with_origins(
+                        &[sticky_a, sticky_b],
+                        "127.0.0.1",
+                        "127.0.0.1",
+                        crate::backend::Balance::Sticky("srv".into()),
+                    ),
+                ),
             ],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
+            vec![
+                mk_script_route("retry-override", "/retry", retry_settings, retry_script),
+                mk_script_route(
+                    "sticky-override",
+                    "/sticky",
+                    plain_settings.clone(),
+                    sticky_script,
+                ),
+                mk_script_route("pass-only", "/pass", plain_settings, pass_script),
+            ],
+        );
         let mut shared = (*crate::runtime::Shared::for_test(snapshot)).preview();
         shared.upstream_max_fails = 100;
-        let shared = Arc::new(shared);
-        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
+        let (proxy_addr, listener) = start_test_proxy(Arc::new(shared), listen_addr).await;
 
         // Route whose script never calls route.proxy(...) stays on plain fast path.
-        let pass_req = Request::builder()
-            .uri("/pass")
-            .header(header::HOST, "localhost")
-            .body(Payload::Full(Full::new(Bytes::new())))
-            .unwrap();
-        assert!(super::super::plain::selected_for_test(
-            &listener, &pass_req, false
-        ));
+        assert!(is_plain_fast_path(&listener, "/pass", "localhost"));
 
         // 6/6 requests to script-selected 2-node pool succeed via retry despite 1 node returning 503.
         for i in 0..6 {
-            let resp = raw_http1_exchange(
-                proxy_addr,
-                "GET /retry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let resp = test_get(proxy_addr, "/retry", "localhost").await;
             assert!(
                 resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("good"),
                 "attempt {i} failed: {resp}"
             );
         }
         assert!(
-            bad_hits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            bad_hits.load(Ordering::SeqCst) >= 3,
             "expected round-robin to hit the 503 node and retry to the healthy peer"
         );
 
         // 6/6 requests to script-selected sticky pool issue the affinity Set-Cookie header.
         for i in 0..6 {
-            let resp = raw_http1_exchange(
-                proxy_addr,
-                "GET /sticky HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let resp = test_get(proxy_addr, "/sticky", "localhost").await;
             assert!(
                 resp.starts_with("HTTP/1.1 200 OK")
                     && resp.to_ascii_lowercase().contains("set-cookie: srv="),
@@ -2043,57 +2425,22 @@ mod tests {
         let current = dir.path().join("current");
         std::os::unix::fs::symlink(&v1, &current).unwrap();
 
-        let listen_addr: SocketAddr = "127.0.0.1:18252".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "static-release".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Static,
-                settings: crate::model::Settings {
-                    root: current.clone(),
-                    access_log: None,
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
-
-        let req = Request::builder()
-            .uri("/index.txt")
-            .header(header::HOST, "localhost")
-            .body(Payload::Full(Full::new(Bytes::new())))
-            .unwrap();
-        assert!(super::super::plain::selected_for_test(
-            &listener, &req, false
-        ));
+        let route = test_route(
+            "static-release",
+            PathMatch::NginxPrefix("/".into()),
+            Action::Static,
+            crate::model::Settings {
+                root: current.clone(),
+                access_log: None,
+                ..Default::default()
+            },
+        );
+        let (proxy_addr, listener) =
+            start_routes_proxy(addr("127.0.0.1:18252"), vec![], vec![route]).await;
+        assert!(is_plain_fast_path(&listener, "/index.txt", "localhost"));
 
         // Warm up cache on v1 via plain fast path.
-        let r1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /index.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r1 = test_get(proxy_addr, "/index.txt", "localhost").await;
         assert!(
             r1.starts_with("HTTP/1.1 200 OK") && r1.ends_with("old"),
             "{r1}"
@@ -2105,22 +2452,14 @@ mod tests {
         std::fs::rename(&next_link, &current).unwrap();
 
         // Subsequent plain fast-path request must immediately serve "new", not stale "old".
-        let r2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /index.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r2 = test_get(proxy_addr, "/index.txt", "localhost").await;
         assert!(
             r2.starts_with("HTTP/1.1 200 OK") && r2.ends_with("new"),
             "{r2}"
         );
 
         // A file not previously cached in static_files must also resolve against v2, not stale static_dirs.
-        let r3 = raw_http1_exchange(
-            proxy_addr,
-            "GET /other.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r3 = test_get(proxy_addr, "/other.txt", "localhost").await;
         assert!(
             r3.starts_with("HTTP/1.1 200 OK") && r3.ends_with("other-new"),
             "{r3}"
@@ -2130,90 +2469,24 @@ mod tests {
     #[tokio::test]
     async fn cache_fast_path_preserves_origin_initial_age_on_hits() {
         let origin = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\nAge: 3590\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
-                .into()
+            http_resp(
+                "200 OK",
+                "Cache-Control: max-age=3600\r\nAge: 3590\r\n",
+                "hello",
+            )
         })
         .await;
-
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "testzone".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18253".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        let mut origin_backend = crate::backend::Backend::new(
-            vec![crate::model::Endpoint {
-                address: origin,
-                weight: 1,
-            }],
-            false,
-            "127.0.0.1".into(),
-            "127.0.0.1".into(),
-        );
-        origin_backend.origins = vec![crate::backend::Origin {
-            host: origin.ip().to_string(),
-            port: origin.port(),
-            weight: 1,
-        }];
-        snapshot
-            .backends
-            .insert("origin".into(), Arc::new(origin_backend));
-        let mut settings = crate::model::Settings {
-            access_log: None,
-            ..Default::default()
-        };
-        settings.proxy.cache = Some("testzone".into());
-        settings.proxy.zone = Some(zone_cfg);
-        settings.response_headers.push(crate::model::AddedHeader {
-            name: "X-Cache".into(),
-            value: "$upstream_cache_status".into(),
-            always: true,
-        });
-
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "cached".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "origin".into(),
-                    uri: None,
-                },
-                settings,
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
-
-        // First request populates cache (MISS).
-        let miss = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        let (_cache_dir, proxy_addr, listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18253"),
+            origin,
+            "testzone",
+            "/",
+            |_| {},
         )
         .await;
+
+        // First request populates cache (MISS).
+        let miss = test_get(proxy_addr, "/item", "localhost").await;
         assert!(miss.starts_with("HTTP/1.1 200 OK"), "{miss}");
         assert!(
             miss.to_ascii_lowercase().contains("x-cache: miss"),
@@ -2222,33 +2495,19 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(2100)).await;
 
-        let probe = Request::builder()
-            .uri("/item")
-            .header(header::HOST, "localhost")
-            .body(Payload::Full(Full::new(Bytes::new())))
-            .unwrap();
         assert!(
-            super::super::plain::selected_for_test(&listener, &probe, false),
+            is_plain_fast_path(&listener, "/item", "localhost"),
             "cached GET should hit HTTP/1.1 fast path"
         );
 
         let parse_age = |resp: &str| -> u64 {
-            resp.lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("age")
-                        .then(|| v.trim().parse::<u64>().ok())?
-                })
+            raw_header(resp, "age")
+                .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(|| panic!("missing Age header in: {resp}"))
         };
 
         // First fast-path hit (populates HotCacheHit) and second fast-path hit (reads HotCacheHit).
-        let hit1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let hit1 = test_get(proxy_addr, "/item", "localhost").await;
         assert!(hit1.to_ascii_lowercase().contains("x-cache: hit"), "{hit1}");
         let age1 = parse_age(&hit1);
         assert!(
@@ -2256,11 +2515,7 @@ mod tests {
             "fast path hit1 must preserve initial_age + elapsed, got Age: {age1}"
         );
 
-        let hit2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let hit2 = test_get(proxy_addr, "/item", "localhost").await;
         assert!(hit2.to_ascii_lowercase().contains("x-cache: hit"), "{hit2}");
         let age2 = parse_age(&hit2);
         assert!(
@@ -2269,11 +2524,7 @@ mod tests {
         );
 
         // Full-path request (bypassing plain via traceparent) agrees with fast path.
-        let full = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nTraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let full = test_get_headers(proxy_addr, "/item", "localhost", TEST_TRACEPARENT).await;
         assert!(full.to_ascii_lowercase().contains("x-cache: hit"), "{full}");
         let age_full = parse_age(&full);
         assert!(
@@ -2284,129 +2535,68 @@ mod tests {
 
     #[tokio::test]
     async fn retry_skips_second_upstream_when_backoff_exceeds_retry_window() {
-        use std::collections::BTreeSet;
-        use std::sync::atomic::AtomicUsize;
-
         let first_hits = Arc::new(AtomicUsize::new(0));
         let second_hits = Arc::new(AtomicUsize::new(0));
         let h1 = first_hits.clone();
         let h2 = second_hits.clone();
         let ep1 = spawn_http_mock(move |_, _| {
             h1.fetch_add(1, Ordering::SeqCst);
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfirst-503"
-                .into()
+            http_resp("503 Service Unavailable", "", "first-503")
         })
         .await;
         let ep2 = spawn_http_mock(move |_, _| {
             h2.fetch_add(1, Ordering::SeqCst);
-            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsecond-ok".into()
+            http_resp("200 OK", "", "second-ok")
         })
         .await;
 
-        let listen_addr: SocketAddr = "127.0.0.1:18254".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
         let mk_pair = || {
-            let mut b = crate::backend::Backend::new(
-                vec![
-                    crate::model::Endpoint {
-                        address: ep1,
-                        weight: 1,
-                    },
-                    crate::model::Endpoint {
-                        address: ep2,
-                        weight: 1,
-                    },
-                ],
-                false,
-                "127.0.0.1".into(),
-                "127.0.0.1".into(),
-            );
-            b.origins = vec![
-                crate::backend::Origin {
-                    host: ep1.ip().to_string(),
-                    port: ep1.port(),
-                    weight: 1,
-                },
-                crate::backend::Origin {
-                    host: ep2.ip().to_string(),
-                    port: ep2.port(),
-                    weight: 1,
-                },
-            ];
-            Arc::new(b)
+            test_backend_with_origins(
+                &[ep1, ep2],
+                "127.0.0.1",
+                "127.0.0.1",
+                crate::backend::Balance::RoundRobin,
+            )
         };
-        snapshot.backends.insert("pair_blocked".into(), mk_pair());
-        snapshot.backends.insert("pair_allowed".into(), mk_pair());
+        let mk_retry_route = |id: &str, prefix: &str, backend: &str, timeout, backoff| {
+            let mut settings = crate::model::Settings::default();
+            settings.proxy_request.next = BTreeSet::from(["http_503".into()]);
+            settings.proxy_request.tries = 2;
+            settings.proxy_request.timeout = timeout;
+            settings.proxy_request.backoff = backoff;
+            test_route(
+                id,
+                PathMatch::NginxPrefix(prefix.into()),
+                proxy_action(backend),
+                settings,
+            )
+        };
 
-        let mut blocked_settings = crate::model::Settings::default();
-        blocked_settings.proxy_request.next = BTreeSet::from(["http_503".into()]);
-        blocked_settings.proxy_request.tries = 2;
-        blocked_settings.proxy_request.timeout = Duration::from_millis(100);
-        blocked_settings.proxy_request.backoff = Duration::from_secs(2);
-
-        let mut allowed_settings = crate::model::Settings::default();
-        allowed_settings.proxy_request.next = BTreeSet::from(["http_503".into()]);
-        allowed_settings.proxy_request.tries = 2;
-        allowed_settings.proxy_request.timeout = Duration::from_millis(500);
-        allowed_settings.proxy_request.backoff = Duration::from_millis(40);
-
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![
-                Arc::new(crate::model::Route {
-                    id: "retry-blocked".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/blocked".into()),
-                    action: Action::Proxy {
-                        backend: "pair_blocked".into(),
-                        uri: None,
-                    },
-                    settings: blocked_settings,
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: Default::default(),
-                }),
-                Arc::new(crate::model::Route {
-                    id: "retry-allowed".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/allowed".into()),
-                    action: Action::Proxy {
-                        backend: "pair_allowed".into(),
-                        uri: None,
-                    },
-                    settings: allowed_settings,
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: Default::default(),
-                }),
+        let (proxy_addr, _listener) = start_routes_proxy(
+            addr("127.0.0.1:18254"),
+            vec![("pair_blocked", mk_pair()), ("pair_allowed", mk_pair())],
+            vec![
+                mk_retry_route(
+                    "retry-blocked",
+                    "/blocked",
+                    "pair_blocked",
+                    Duration::from_millis(100),
+                    Duration::from_secs(2),
+                ),
+                mk_retry_route(
+                    "retry-allowed",
+                    "/allowed",
+                    "pair_allowed",
+                    Duration::from_millis(500),
+                    Duration::from_millis(40),
+                ),
             ],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        )
+        .await;
 
         // 1. Backoff (2s) exceeds retry window (100ms): must return ep1's 503 without calling ep2.
         let started = Instant::now();
-        let resp = raw_http1_exchange(
-            proxy_addr,
-            "GET /blocked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp = test_get(proxy_addr, "/blocked", "localhost").await;
         let elapsed = started.elapsed();
         assert!(
             resp.starts_with("HTTP/1.1 503 Service Unavailable"),
@@ -2424,18 +2614,12 @@ mod tests {
         );
 
         // 2. Backoff (40ms) fits within retry window (500ms): full backoff runs and ep2 succeeds.
-        // Round-robin advances to ep2 on the next call, so hit once to reset RR back to ep1 if needed.
-        // Even better: send two requests and verify at least one retries from ep1 -> ep2 after >=35ms.
         let mut retried_ok = false;
         for _ in 0..2 {
             let before_ep1 = first_hits.load(Ordering::SeqCst);
             let before_ep2 = second_hits.load(Ordering::SeqCst);
             let t0 = Instant::now();
-            let resp = raw_http1_exchange(
-                proxy_addr,
-                "GET /allowed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let resp = test_get(proxy_addr, "/allowed", "localhost").await;
             let dt = t0.elapsed();
             assert!(
                 resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("second-ok"),
@@ -2459,17 +2643,13 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_retry_transfers_the_unread_upload_before_backoff() {
-        use http_body_util::BodyExt;
         use hyper_util::rt::{TokioExecutor, TokioIo};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stream.conf");
-        std::fs::write(
-            &path,
-            format!(
+        let (_dir, mut snapshot) = load_inline_config(
+            "stream.conf",
+            &format!(
                 "http {{
                 upstream pair {{ server {}; server {}; }}
                 server {{ listen 127.0.0.1:18267; location / {{
@@ -2482,8 +2662,7 @@ mod tests {
                 first.local_addr().unwrap(),
                 second.local_addr().unwrap()
             ),
-        )
-        .unwrap();
+        );
         for (listener, early) in [(first, true), (second, false)] {
             tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -2508,15 +2687,18 @@ mod tests {
                     .await;
             });
         }
-        let mut snapshot =
-            crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
         let address = snapshot.listeners[0].address;
         let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
         route.settings.proxy_request.backoff = Duration::from_millis(200);
         let shared = crate::runtime::Shared::for_test(snapshot);
         let (proxy, _) = start_test_proxy(shared.clone(), address).await;
         let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
-        client.write_all(b"PUT / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 6\r\nConnection: close\r\n\r\n").await.unwrap();
+        client
+            .write_all(
+                b"PUT / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 6\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while shared.telemetry.upstream_ejections.get() == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2538,22 +2720,19 @@ mod tests {
 
     #[tokio::test]
     async fn expired_gateway_deadline_wins_over_ready_upstream_headers() {
-        use http_body_util::BodyExt;
-
         let dispatched = Arc::new(tokio::sync::Notify::new());
         let notify = dispatched.clone();
         let origin = spawn_http_mock(move |_, _| {
             notify.notify_one();
-            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate".into()
+            http_resp("200 OK", "", "late")
         })
         .await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("deadline.conf");
-        std::fs::write(&path, format!(
-            "http {{ server {{ listen 127.0.0.1:18268; location / {{ proxy_pass http://{origin}; }} }} }}"
-        )).unwrap();
-        let mut snapshot =
-            crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+        let (_dir, mut snapshot) = load_inline_config(
+            "deadline.conf",
+            &format!(
+                "http {{ server {{ listen 127.0.0.1:18268; location / {{ proxy_pass http://{origin}; }} }} }}"
+            ),
+        );
         let config = snapshot.listeners[0].clone();
         let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
         let Action::Proxy { backend, .. } = &route.action else {
@@ -2586,8 +2765,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_native_gateway_status_retries_can_reuse_a_single_endpoint() {
-        use std::sync::atomic::AtomicUsize;
-
         for native in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
             let counter = calls.clone();
@@ -2597,16 +2774,15 @@ mod tests {
                 } else {
                     "200 OK"
                 };
-                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                http_resp(status, "", "")
             })
             .await;
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("retry.conf");
-            std::fs::write(&path, format!(
-                "http {{ server {{ listen 127.0.0.1:18265; location / {{ proxy_pass http://{origin}; proxy_next_upstream http_503; proxy_next_upstream_tries 2; }} }} }}"
-            )).unwrap();
-            let mut snapshot =
-                crate::config::load(&path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+            let (_dir, mut snapshot) = load_inline_config(
+                "retry.conf",
+                &format!(
+                    "http {{ server {{ listen 127.0.0.1:18265; location / {{ proxy_pass http://{origin}; proxy_next_upstream http_503; proxy_next_upstream_tries 2; }} }} }}"
+                ),
+            );
             let address = snapshot.listeners[0].address;
             let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
             let Action::Proxy { backend, .. } = &route.action else {
@@ -2621,11 +2797,7 @@ mod tests {
             route.settings.gateway = Some(policy);
             let shared = crate::runtime::Shared::for_test(snapshot);
             let (proxy, _) = start_test_proxy(shared.clone(), address).await;
-            let response = raw_http1_exchange(
-                proxy,
-                "GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let response = test_get(proxy, "/", "app.test").await;
             assert_eq!(calls.load(Ordering::SeqCst), if native { 2 } else { 1 });
             assert!(
                 response.starts_with(if native {
@@ -2644,24 +2816,17 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_default_cache_key_isolates_different_ports_of_same_service() {
-        let ep80 = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfrom-80"
-                .into()
-        })
-        .await;
-        let ep81 = spawn_http_mock(|_, _| {
-            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfrom-81"
-                .into()
-        })
-        .await;
+        let ep80 =
+            spawn_http_mock(|_, _| http_resp("200 OK", "Cache-Control: max-age=60\r\n", "from-80"))
+                .await;
+        let ep81 =
+            spawn_http_mock(|_, _| http_resp("200 OK", "Cache-Control: max-age=60\r\n", "from-81"))
+                .await;
 
         let service: Arc<k8s_openapi::api::core::v1::Service> = Arc::new(
             serde_json::from_value(serde_json::json!({
                 "metadata": {"name": "catalog", "namespace": "default", "uid": "cat-uid"},
-                "spec": {"ports": [
-                    {"name": "p80", "port": 80},
-                    {"name": "p81", "port": 81}
-                ]}
+                "spec": {"ports": [{"name": "p80", "port": 80}, {"name": "p81", "port": 81}]}
             }))
             .unwrap(),
         );
@@ -2673,10 +2838,7 @@ mod tests {
                     "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "catalog", "uid": "cat-uid"}]
                 },
                 "addressType": "IPv4",
-                "ports": [
-                    {"name": "p80", "port": ep80.port()},
-                    {"name": "p81", "port": ep81.port()}
-                ],
+                "ports": [{"name": "p80", "port": ep80.port()}, {"name": "p81", "port": ep81.port()}],
                 "endpoints": [{"addresses": ["127.0.0.1"]}]
             }))
             .unwrap(),
@@ -2695,85 +2857,52 @@ mod tests {
         assert!(w80.is_none() && w81.is_none());
 
         let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "gwzone".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18255".parse().unwrap();
+        let zone_cfg = test_cache_zone("gwzone", &cache_dir);
+        let listen_addr = addr("127.0.0.1:18255");
         let build_snap = |backend_key: &str| {
-            let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-                address: listen_addr,
-                tls: false,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            }]);
-            snapshot.backends.insert(
-                "cat80".into(),
-                Arc::new(b80.transport(false, b80.hostname.clone(), b80.host_header.clone())),
-            );
-            snapshot.backends.insert(
-                "cat81".into(),
-                Arc::new(b81.transport(false, b81.hostname.clone(), b81.host_header.clone())),
-            );
-            let mut settings = crate::model::Settings::default();
-            settings.proxy.cache = Some("gwzone".into());
-            settings.proxy.zone = Some(zone_cfg.clone());
-            settings.response_headers.push(crate::model::AddedHeader {
-                name: "X-Cache".into(),
-                value: "$upstream_cache_status".into(),
-                always: true,
-            });
-            let gw_policy = crate::gateway::routes::Policy {
+            let mut settings = test_cache_settings(zone_cfg.clone(), |_| {});
+            settings.gateway = Some(crate::gateway::routes::Policy {
                 backends: vec![(Some(backend_key.into()), 1)],
                 ..Default::default()
-            };
-            settings.gateway = Some(gw_policy);
-            snapshot.hosts.push(crate::model::VirtualHost {
-                listener: listen_addr,
-                names: vec![String::new()],
-                default: true,
-                ingress: false,
-                routes: vec![Arc::new(crate::model::Route {
-                    id: format!("gw-{backend_key}"),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/catalog".into()),
-                    action: Action::Unavailable,
-                    settings,
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: Default::default(),
-                })],
-                rewrites: vec![],
             });
-            snapshot.reindex();
-            snapshot
+            test_snapshot(
+                listen_addr,
+                vec![
+                    (
+                        "cat80",
+                        Arc::new(b80.transport(
+                            false,
+                            b80.hostname.clone(),
+                            b80.host_header.clone(),
+                        )),
+                    ),
+                    (
+                        "cat81",
+                        Arc::new(b81.transport(
+                            false,
+                            b81.hostname.clone(),
+                            b81.host_header.clone(),
+                        )),
+                    ),
+                ],
+                vec![test_route(
+                    &format!("gw-{backend_key}"),
+                    PathMatch::NginxPrefix("/catalog".into()),
+                    Action::Unavailable,
+                    settings,
+                )],
+            )
         };
 
         let shared = crate::runtime::Shared::for_test(build_snap("cat80"));
         let (proxy_addr, _listener) = start_test_proxy(shared.clone(), listen_addr).await;
 
-        let r1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r1 = test_get(proxy_addr, "/catalog", "localhost").await;
         assert!(
             r1.ends_with("from-80") && r1.to_ascii_lowercase().contains("x-cache: miss"),
             "{r1}"
         );
-        let r2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r2 = test_get(proxy_addr, "/catalog", "localhost").await;
         assert!(
             r2.ends_with("from-80") && r2.to_ascii_lowercase().contains("x-cache: hit"),
             "{r2}"
@@ -2781,20 +2910,12 @@ mod tests {
 
         // Switch the route to port 81 of the same Service; must NOT serve port 80's cached body.
         shared.publish(build_snap("cat81")).unwrap();
-        let r3 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r3 = test_get(proxy_addr, "/catalog", "localhost").await;
         assert!(
             r3.ends_with("from-81") && r3.to_ascii_lowercase().contains("x-cache: miss"),
             "{r3}"
         );
-        let r4 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r4 = test_get(proxy_addr, "/catalog", "localhost").await;
         assert!(
             r4.ends_with("from-81") && r4.to_ascii_lowercase().contains("x-cache: hit"),
             "{r4}"
@@ -2806,36 +2927,10 @@ mod tests {
         let seen_uri = Arc::new(std::sync::Mutex::new(String::new()));
         let seen_srv = seen_uri.clone();
         let upstream = spawn_http_mock(move |_, req| {
-            let line = req.lines().next().unwrap_or("").to_owned();
-            *seen_srv.lock().unwrap() = line;
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+            *seen_srv.lock().unwrap() = req.lines().next().unwrap_or("").to_owned();
+            http_resp("200 OK", "", "ok")
         })
         .await;
-
-        let listen_addr: SocketAddr = "127.0.0.1:18256".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        let mut backend = crate::backend::Backend::new(
-            vec![crate::model::Endpoint {
-                address: upstream,
-                weight: 1,
-            }],
-            false,
-            "127.0.0.1".into(),
-            "127.0.0.1".into(),
-        );
-        backend.origins = vec![crate::backend::Origin {
-            host: upstream.ip().to_string(),
-            port: upstream.port(),
-            weight: 1,
-        }];
-        snapshot.backends.insert("api".into(), Arc::new(backend));
 
         let compiler = crate::script::Compiler::for_runtime(4).unwrap();
         let pass_script = compiler
@@ -2847,35 +2942,37 @@ mod tests {
             replacement: "/orders/$1?v=2".into(),
             flag: crate::model::RewriteFlag::Break,
         });
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "rewrite-pass-script".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/with/".into()),
-                action: Action::Proxy {
-                    backend: "api".into(),
-                    uri: None,
-                },
+        let route = Arc::new(crate::model::Route {
+            script: Some(pass_script),
+            ..test_route_raw(
+                "rewrite-pass-script",
+                PathMatch::NginxPrefix("/with/".into()),
+                proxy_action("api"),
                 settings,
-                script: Some(pass_script),
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })],
-            rewrites: vec![],
+            )
         });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        let (proxy_addr, _listener) = start_routes_proxy(
+            addr("127.0.0.1:18256"),
+            vec![(
+                "api",
+                test_backend_with_origins(
+                    &[upstream],
+                    "127.0.0.1",
+                    "127.0.0.1",
+                    crate::backend::Balance::RoundRobin,
+                ),
+            )],
+            vec![route],
+        )
+        .await;
 
-        let resp = raw_http1_exchange(
+        let resp = test_req(
             proxy_addr,
-            "POST /with/42?src=web HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+            "POST",
+            "/with/42?src=web",
+            "localhost",
+            "",
+            "body",
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
@@ -2892,34 +2989,9 @@ mod tests {
         let cap_srv = captured.clone();
         let upstream = spawn_http_mock(move |_, req| {
             cap_srv.lock().unwrap().push(req);
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+            http_resp("200 OK", "", "ok")
         })
         .await;
-
-        let listen_addr: SocketAddr = "127.0.0.1:18257".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        let mut backend = crate::backend::Backend::new(
-            vec![crate::model::Endpoint {
-                address: upstream,
-                weight: 1,
-            }],
-            false,
-            "app".into(),
-            "app".into(),
-        );
-        backend.origins = vec![crate::backend::Origin {
-            host: upstream.ip().to_string(),
-            port: upstream.port(),
-            weight: 1,
-        }];
-        snapshot.backends.insert("app".into(), Arc::new(backend));
 
         let compiler = crate::script::Compiler::for_runtime(4).unwrap();
         let script = compiler
@@ -2935,64 +3007,52 @@ mod tests {
                 false,
             )
             .unwrap();
-        let mut settings = crate::model::Settings {
-            access_log: None,
-            ..Default::default()
-        };
+        let mut settings = no_log_settings();
         settings.request_headers = vec![
             ("Host".into(), "app".into()),
             ("X-Format".into(), "csv".into()),
             ("X-Legacy".into(), "yes".into()),
         ];
-
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "script-headers".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "app".into(),
-                    uri: None,
-                },
+        let route = Arc::new(crate::model::Route {
+            script: Some(script),
+            ..test_route_raw(
+                "script-headers",
+                PathMatch::NginxPrefix("/".into()),
+                proxy_action("app"),
                 settings,
-                script: Some(script),
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })],
-            rewrites: vec![],
+            )
         });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
+        let (proxy_addr, listener) = start_routes_proxy(
+            addr("127.0.0.1:18257"),
+            vec![(
+                "app",
+                test_backend_with_origins(
+                    &[upstream],
+                    "app",
+                    "app",
+                    crate::backend::Balance::RoundRobin,
+                ),
+            )],
+            vec![route],
+        )
+        .await;
 
-        let probe = Request::builder()
-            .uri("/items")
-            .header(header::HOST, "public.local")
-            .body(Payload::Full(Full::new(Bytes::new())))
-            .unwrap();
         assert!(
-            super::super::plain::selected_for_test(&listener, &probe, false),
+            is_plain_fast_path(&listener, "/items", "public.local"),
             "route must stay on HTTP/1.1 fast path"
         );
 
         // Plain HTTP/1.1 fast path
-        let r_fast = raw_http1_exchange(
-            proxy_addr,
-            "GET /items HTTP/1.1\r\nHost: public.local\r\nX-Legacy: client\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r_fast =
+            test_get_headers(proxy_addr, "/items", "public.local", "X-Legacy: client\r\n").await;
         assert!(r_fast.starts_with("HTTP/1.1 200 OK"), "{r_fast}");
 
         // Full path via traceparent
-        let r_full = raw_http1_exchange(
+        let r_full = test_get_headers(
             proxy_addr,
-            "GET /items HTTP/1.1\r\nHost: public.local\r\nX-Legacy: client\r\nTraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nConnection: close\r\n\r\n",
+            "/items",
+            "public.local",
+            &format!("X-Legacy: client\r\n{TEST_TRACEPARENT}"),
         )
         .await;
         assert!(r_full.starts_with("HTTP/1.1 200 OK"), "{r_full}");
@@ -3036,81 +3096,56 @@ mod tests {
             )
             .unwrap();
 
-        let listen_addr: SocketAddr = "127.0.0.1:18258".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
         let settings = crate::model::Settings {
             root: dir.path().to_path_buf(),
             access_log: None,
             ..Default::default()
         };
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![
+        let (proxy_addr, listener) = start_routes_proxy(
+            addr("127.0.0.1:18258"),
+            vec![],
+            vec![
                 Arc::new(crate::model::Route {
-                    id: "static-pass".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/files/".into()),
-                    action: Action::Static,
-                    settings: settings.clone(),
                     script: Some(pass_script),
-                    plugin_config: None,
-                    allowed_backends: Default::default(),
+                    ..test_route_raw(
+                        "static-pass",
+                        PathMatch::NginxPrefix("/files/".into()),
+                        Action::Static,
+                        settings.clone(),
+                    )
                 }),
                 Arc::new(crate::model::Route {
-                    id: "static-rewrite".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/rewrite/".into()),
-                    action: Action::Static,
-                    settings,
                     script: Some(rewrite_script),
-                    plugin_config: None,
-                    allowed_backends: Default::default(),
+                    ..test_route_raw(
+                        "static-rewrite",
+                        PathMatch::NginxPrefix("/rewrite/".into()),
+                        Action::Static,
+                        settings,
+                    )
                 }),
             ],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, listener) = start_test_proxy(shared, listen_addr).await;
+        )
+        .await;
 
-        let probe = Request::builder()
-            .uri("/files/daily%20report.txt")
-            .header(header::HOST, "localhost")
-            .body(Payload::Full(Full::new(Bytes::new())))
-            .unwrap();
-        assert!(super::super::plain::selected_for_test(
-            &listener, &probe, false
+        assert!(is_plain_fast_path(
+            &listener,
+            "/files/daily%20report.txt",
+            "localhost"
         ));
 
         // Plain HTTP/1.1 fast path must serve "daily report.txt", not "daily%20report.txt".
-        let r_fast = raw_http1_exchange(
-            proxy_addr,
-            "GET /files/daily%20report.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r_fast = test_get(proxy_addr, "/files/daily%20report.txt", "localhost").await;
         assert!(
             r_fast.starts_with("HTTP/1.1 200 OK") && r_fast.ends_with("space-file"),
             "fast path returned wrong file: {r_fast}"
         );
 
         // Full path via traceparent agrees.
-        let r_full = raw_http1_exchange(
+        let r_full = test_get_headers(
             proxy_addr,
-            "GET /files/daily%20report.txt HTTP/1.1\r\nHost: localhost\r\nTraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nConnection: close\r\n\r\n",
+            "/files/daily%20report.txt",
+            "localhost",
+            TEST_TRACEPARENT,
         )
         .await;
         assert!(
@@ -3119,11 +3154,7 @@ mod tests {
         );
 
         // Script explicitly rewriting to a path containing spaces serves the decoded target file.
-        let r_rewritten = raw_http1_exchange(
-            proxy_addr,
-            "GET /rewrite/anything HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r_rewritten = test_get(proxy_addr, "/rewrite/anything", "localhost").await;
         assert!(
             r_rewritten.starts_with("HTTP/1.1 200 OK")
                 && r_rewritten.ends_with("rewritten-space-file"),
@@ -3134,24 +3165,8 @@ mod tests {
     #[tokio::test]
     async fn rollout_trips_automatic_rollback_on_canary_503_no_endpoints_and_504_backend_deadline()
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         // Healthy fallback upstream returning 200 "fallback".
-        let fallback_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fallback_addr = fallback_sock.local_addr().unwrap();
-        let fallback_srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = fallback_sock.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 512];
-                    let _ = s.read(&mut buf).await;
-                    let _ = s
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nfallback",
-                        )
-                        .await;
-                });
-            }
-        });
+        let fallback_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "fallback")).await;
 
         // Slow canary upstream that exceeds 80 ms backendRequest deadline.
         let slow_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3163,9 +3178,7 @@ mod tests {
                     let _ = s.read(&mut buf).await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     let _ = s
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncanary",
-                        )
+                        .write_all(http_resp("200 OK", "", "canary").as_bytes())
                         .await;
                 });
             }
@@ -3209,113 +3222,66 @@ mod tests {
             ]),
         );
 
-        let listen_addr: SocketAddr = "127.0.0.1:18259".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "stable".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: fallback_addr,
-                    weight: 1,
-                }],
-                false,
-                "stable".into(),
-                "stable".into(),
-            )),
-        );
-        snapshot.backends.insert(
-            "canary_empty".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![],
-                false,
-                "canary-empty".into(),
-                "canary-empty".into(),
-            )),
-        );
-        snapshot.backends.insert(
-            "canary_slow".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: slow_addr,
-                    weight: 1,
-                }],
-                false,
-                "canary-slow".into(),
-                "canary-slow".into(),
-            )),
-        );
-
         let mut gw_504_policy = crate::gateway::Policy::default();
         gw_504_policy.timeouts.backend_request = Some(Duration::from_millis(80));
         gw_504_policy.backends = vec![(Some("canary_slow".into()), 1)];
 
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![
+        let (proxy_addr, _listener) = start_routes_proxy(
+            addr("127.0.0.1:18259"),
+            vec![
+                ("stable", test_backend(fallback_addr, "stable", "stable")),
+                (
+                    "canary_empty",
+                    Arc::new(crate::backend::Backend::new(
+                        vec![],
+                        false,
+                        "canary-empty".into(),
+                        "canary-empty".into(),
+                    )),
+                ),
+                (
+                    "canary_slow",
+                    test_backend(slow_addr, "canary-slow", "canary-slow"),
+                ),
+            ],
+            vec![
                 Arc::new(crate::model::Route {
-                    id: "rollout-503".into(),
-                    metrics: Default::default(),
-                    tenant: None,
                     rollout: Some(rollout_503.clone()),
-                    matcher: PathMatch::NginxPrefix("/no-ep".into()),
-                    action: Action::Proxy {
-                        backend: "canary_empty".into(),
-                        uri: None,
-                    },
-                    settings: crate::model::Settings {
-                        access_log: None,
-                        ..Default::default()
-                    },
-                    script: None,
-                    plugin_config: None,
                     allowed_backends: BTreeMap::from([
                         ("stable".into(), "stable".into()),
                         ("canary_empty".into(), "canary_empty".into()),
                     ]),
+                    ..test_route_raw(
+                        "rollout-503",
+                        PathMatch::NginxPrefix("/no-ep".into()),
+                        proxy_action("canary_empty"),
+                        no_log_settings(),
+                    )
                 }),
                 Arc::new(crate::model::Route {
-                    id: "rollout-504".into(),
-                    metrics: Default::default(),
-                    tenant: None,
                     rollout: Some(rollout_504.clone()),
-                    matcher: PathMatch::NginxPrefix("/timeout".into()),
-                    action: Action::Unavailable,
-                    settings: crate::model::Settings {
-                        gateway: Some(gw_504_policy),
-                        access_log: None,
-                        ..Default::default()
-                    },
-                    script: None,
-                    plugin_config: None,
                     allowed_backends: BTreeMap::from([
                         ("stable".into(), "stable".into()),
                         ("canary_slow".into(), "canary_slow".into()),
                     ]),
+                    ..test_route_raw(
+                        "rollout-504",
+                        PathMatch::NginxPrefix("/timeout".into()),
+                        Action::Unavailable,
+                        crate::model::Settings {
+                            gateway: Some(gw_504_policy),
+                            access_log: None,
+                            ..Default::default()
+                        },
+                    )
                 }),
             ],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        )
+        .await;
 
         // 503 (no ready endpoints): 2 failures must trip automatic rollback, 3rd hits fallback.
         for _ in 0..2 {
-            let r = raw_http1_exchange(
-                proxy_addr,
-                "GET /no-ep HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let r = test_get(proxy_addr, "/no-ep", "localhost").await;
             assert!(r.starts_with("HTTP/1.1 503"), "expected 503, got: {r}");
         }
         assert!(
@@ -3324,11 +3290,7 @@ mod tests {
             rollout_503.diagnostic()
         );
         assert_eq!(rollout_503.diagnostic()["samples"], 2);
-        let r_after_503 = raw_http1_exchange(
-            proxy_addr,
-            "GET /no-ep HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r_after_503 = test_get(proxy_addr, "/no-ep", "localhost").await;
         assert!(
             r_after_503.starts_with("HTTP/1.1 200 OK") && r_after_503.ends_with("fallback"),
             "expected fallback 200 after rollback, got: {r_after_503}"
@@ -3336,11 +3298,7 @@ mod tests {
 
         // 504 (backendRequest deadline exceeded): 2 failures must trip rollback, 3rd hits fallback.
         for _ in 0..2 {
-            let r = raw_http1_exchange(
-                proxy_addr,
-                "GET /timeout HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let r = test_get(proxy_addr, "/timeout", "localhost").await;
             assert!(r.starts_with("HTTP/1.1 504"), "expected 504, got: {r}");
         }
         assert!(
@@ -3349,30 +3307,23 @@ mod tests {
             rollout_504.diagnostic()
         );
         assert_eq!(rollout_504.diagnostic()["samples"], 2);
-        let r_after_504 = raw_http1_exchange(
-            proxy_addr,
-            "GET /timeout HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r_after_504 = test_get(proxy_addr, "/timeout", "localhost").await;
         assert!(
             r_after_504.starts_with("HTTP/1.1 200 OK") && r_after_504.ends_with("fallback"),
             "expected fallback 200 after 504 rollback, got: {r_after_504}"
         );
 
-        fallback_srv.abort();
         slow_srv.abort();
     }
 
     #[tokio::test]
     async fn health_checked_upstream_shares_inflight_budget_between_proxy_and_script() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = upstream.local_addr().unwrap();
         let arrived = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
         let arrived_srv = arrived.clone();
         let release_srv = release.clone();
         let in_flight_srv = in_flight.clone();
@@ -3388,11 +3339,7 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     if req.starts_with("GET /health ") {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                            )
-                            .await;
+                        let _ = s.write_all(http_resp("200 OK", "", "ok").as_bytes()).await;
                         return;
                     }
                     let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3402,24 +3349,19 @@ mod tests {
                         release.notified().await;
                     }
                     in_flight.fetch_sub(1, Ordering::AcqRel);
-                    let _ = s
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
+                    let _ = s.write_all(http_resp("200 OK", "", "ok").as_bytes()).await;
                 });
             }
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let script_path = dir.path().join("select.rgl");
         std::fs::write(
-            &script_path,
+            dir.path().join("select.rgl"),
             "function on_request() return route.proxy(\"app\") end\n",
         )
         .unwrap();
         let conf_path = dir.path().join("rgnix.conf");
-        let listen_addr: SocketAddr = "127.0.0.1:18260".parse().unwrap();
+        let listen_addr = addr("127.0.0.1:18260");
         std::fs::write(
             &conf_path,
             format!(
@@ -3434,12 +3376,8 @@ http {{
     server {{
         listen {listen_addr};
         access_log off;
-        location /normal {{
-            proxy_pass http://app;
-        }}
-        location /script {{
-            rgnix_script select.rgl;
-        }}
+        location /normal {{ proxy_pass http://app; }}
+        location /script {{ rgnix_script select.rgl; }}
     }}
 }}
 "#
@@ -3467,27 +3405,16 @@ http {{
         let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
 
         // Hold the sole inflight slot with a slow /normal request.
-        let slow_task = tokio::spawn(raw_http1_exchange(
-            proxy_addr,
-            "GET /normal/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        ));
+        let slow_task = tokio::spawn(test_get(proxy_addr, "/normal/slow", "localhost"));
         arrived.notified().await;
 
-        let normal_blocked = raw_http1_exchange(
-            proxy_addr,
-            "GET /normal/second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let normal_blocked = test_get(proxy_addr, "/normal/second", "localhost").await;
         assert!(
             normal_blocked.starts_with("HTTP/1.1 503"),
             "expected normal proxy 503 while slot held, got: {normal_blocked}"
         );
 
-        let script_blocked = raw_http1_exchange(
-            proxy_addr,
-            "GET /script/second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let script_blocked = test_get(proxy_addr, "/script/second", "localhost").await;
         assert!(
             script_blocked.starts_with("HTTP/1.1 503"),
             "expected script proxy 503 while slot held, got: {script_blocked}"
@@ -3498,11 +3425,7 @@ http {{
         assert!(slow_resp.starts_with("HTTP/1.1 200 OK"));
         assert_eq!(max_seen.load(Ordering::Acquire), 1);
 
-        let script_after = raw_http1_exchange(
-            proxy_addr,
-            "GET /script/after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let script_after = test_get(proxy_addr, "/script/after", "localhost").await;
         assert!(
             script_after.starts_with("HTTP/1.1 200 OK"),
             "expected script proxy 200 after slot freed, got: {script_after}"
@@ -3512,66 +3435,19 @@ http {{
 
     #[tokio::test]
     async fn gateway_request_header_modifier_isolates_vary_cache_variants() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let lang = text
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("accept-language")
-                                .then(|| v.trim().to_owned())
-                        })
-                        .unwrap_or_else(|| "none".into());
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nVary: Accept-Language\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        lang.len(),
-                        lang
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
+        let up_addr = spawn_http_mock(|_, text| {
+            let lang = raw_header(&text, "accept-language").unwrap_or_else(|| "none".into());
+            http_resp(
+                "200 OK",
+                "Vary: Accept-Language\r\nCache-Control: max-age=60\r\n",
+                &lang,
+            )
+        })
+        .await;
 
         let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "gw_vary".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18261".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "svc".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "svc.default.svc".into(),
-                "svc.default.svc:80".into(),
-            )),
-        );
-
-        let make_route = |id: &str, lang: &str| {
+        let zone_cfg = test_cache_zone("gw_vary", &cache_dir);
+        let make_rule = |id: &str, lang: &str, rule_idx: usize| {
             let mut gw_policy = crate::gateway::Policy {
                 backends: vec![(Some("svc".into()), 1)],
                 ..Default::default()
@@ -3583,159 +3459,61 @@ http {{
                     name: "Accept-Language".into(),
                     value: lang.into(),
                 });
-            let mut cache_policy = crate::cache::Policy {
-                configured: true,
-                cache: Some("gw_vary".into()),
-                zone: Some(zone_cfg.clone()),
-                ..Default::default()
-            };
-            cache_policy.valid.insert(200, Duration::from_secs(60));
-            Arc::new(crate::model::Route {
-                id: id.into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::IngressPrefix("/doc".into()),
-                action: Action::Unavailable,
-                settings: crate::model::Settings {
-                    gateway: Some(gw_policy),
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("svc".into(), "svc".into())]),
-            })
-        };
-        let route_en = make_route("gw-en", "en");
-        let route_fr = make_route("gw-fr", "fr");
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![
-                crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/doc".into(),
-                        }),
-                        headers: vec![crate::gateway::spec::NamedMatch {
-                            type_: "Exact".into(),
-                            name: "X-Site".into(),
-                            value: "en".into(),
-                        }],
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "r".into(),
-                        0,
-                        0,
-                    ),
-                    route_id: route_en.id.clone(),
-                    route: route_en.clone(),
-                },
-                crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/doc".into(),
-                        }),
-                        headers: vec![crate::gateway::spec::NamedMatch {
-                            type_: "Exact".into(),
-                            name: "X-Site".into(),
-                            value: "fr".into(),
-                        }],
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "r".into(),
-                        1,
-                        0,
-                    ),
-                    route_id: route_fr.id.clone(),
-                    route: route_fr.clone(),
-                },
-            ],
-        }];
-        snapshot.gateway = Some(routing);
-        for route in [route_en, route_fr] {
-            snapshot.hosts.push(crate::model::VirtualHost {
-                listener: listen_addr,
-                names: vec![String::new()],
-                default: true,
-                ingress: false,
-                routes: vec![route],
-                rewrites: vec![],
+            let mut settings = test_cache_settings(zone_cfg.clone(), |p| {
+                p.valid.insert(200, Duration::from_secs(60));
             });
-        }
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+            settings.gateway = Some(gw_policy);
+            let route = gw_route(id, "/doc", Some("svc"), settings);
+            let entry = gw_entry(
+                "",
+                gw_header_match("/doc", "X-Site", lang),
+                rule_idx,
+                route.clone(),
+            );
+            (route, entry)
+        };
 
-        let en1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /doc HTTP/1.1\r\nHost: localhost\r\nX-Site: en\r\nConnection: close\r\n\r\n",
+        let (route_en, entry_en) = make_rule("gw-en", "en", 0);
+        let (route_fr, entry_fr) = make_rule("gw-fr", "fr", 1);
+        let (proxy_addr, _listener) = start_gw_proxy(
+            addr("127.0.0.1:18261"),
+            false,
+            vec![("svc", gw_svc_backend(up_addr, "svc"))],
+            vec![route_en, route_fr],
+            vec![entry_en, entry_fr],
         )
         .await;
+
+        let en1 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: en\r\n").await;
         assert!(
             en1.contains("x-cache: MISS") && en1.ends_with("\r\n\r\nen"),
             "{en1}"
         );
 
-        let fr1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /doc HTTP/1.1\r\nHost: localhost\r\nX-Site: fr\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let fr1 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: fr\r\n").await;
         assert!(
             fr1.contains("x-cache: MISS") && fr1.ends_with("\r\n\r\nfr"),
             "fr request wrongly hit en variant: {fr1}"
         );
 
-        let en2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /doc HTTP/1.1\r\nHost: localhost\r\nX-Site: en\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let en2 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: en\r\n").await;
         assert!(
             en2.contains("x-cache: HIT") && en2.ends_with("\r\n\r\nen"),
             "{en2}"
         );
 
-        let fr2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /doc HTTP/1.1\r\nHost: localhost\r\nX-Site: fr\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let fr2 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: fr\r\n").await;
         assert!(
             fr2.contains("x-cache: HIT") && fr2.ends_with("\r\n\r\nfr"),
             "{fr2}"
         );
-        srv.abort();
     }
 
     #[tokio::test]
     async fn slow_cache_fill_does_not_regress_newer_cached_version() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = upstream.local_addr().unwrap();
-        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count = Arc::new(AtomicUsize::new(0));
         let headers_sent = Arc::new(tokio::sync::Notify::new());
         let release_slow = Arc::new(tokio::sync::Notify::new());
         let req_count_srv = req_count.clone();
@@ -3761,7 +3539,8 @@ http {{
                     } else {
                         let _ = s
                             .write_all(
-                                b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 8\r\nConnection: close\r\n\r\nversion2",
+                                http_resp("200 OK", "Cache-Control: max-age=60\r\n", "version2")
+                                    .as_bytes(),
                             )
                             .await;
                     }
@@ -3769,96 +3548,24 @@ http {{
             }
         });
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "race_zone".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18262".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
-        );
-        let mut cache_policy = crate::cache::Policy {
-            configured: true,
-            cache: Some("race_zone".into()),
-            zone: Some(zone_cfg),
-            ..Default::default()
-        };
-        cache_policy.valid.insert(200, Duration::from_secs(60));
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "cache-race".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18262"),
+            up_addr,
+            "race_zone",
+            "/",
+            |p| {
+                p.valid.insert(200, Duration::from_secs(60));
+            },
+        )
+        .await;
 
-        let slow_get = tokio::spawn(raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        ));
+        let slow_get = tokio::spawn(test_get(proxy_addr, "/item", "localhost"));
         headers_sent.notified().await;
 
-        let fast_get = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let fast_get = test_get(proxy_addr, "/item", "localhost").await;
         assert!(fast_get.ends_with("version2"), "{fast_get}");
 
-        let hit_before = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let hit_before = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             hit_before.contains("x-cache: HIT") && hit_before.ends_with("version2"),
             "{hit_before}"
@@ -3869,11 +3576,7 @@ http {{
         assert!(slow_resp.ends_with("version1"), "{slow_resp}");
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let hit_after = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let hit_after = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             hit_after.contains("x-cache: HIT") && hit_after.ends_with("version2"),
             "slow GET regressed cached entry to version1: {hit_after}"
@@ -3883,460 +3586,173 @@ http {{
 
     #[tokio::test]
     async fn successful_put_invalidates_cached_get_on_fast_and_full_paths() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let version = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let version_srv = version.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let version = version_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if text.starts_with("PUT /item ") {
-                        if text.contains("x-fail: 1") {
-                            let _ = s
-                                .write_all(
-                                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                )
-                                .await;
-                        } else {
-                            version.store(2, Ordering::Release);
-                            let _ = s
-                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                                .await;
-                        }
-                    } else {
-                        let body = format!("version{}", version.load(Ordering::Acquire));
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
+        let version = Arc::new(AtomicUsize::new(1));
+        let up_addr = spawn_http_mock(move |_, text| {
+            if text.starts_with("PUT /item ") {
+                if text.contains("x-fail: 1") {
+                    http_resp("500 Internal Server Error", "", "")
+                } else {
+                    version.store(2, Ordering::Release);
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".into()
+                }
+            } else {
+                let body = format!("version{}", version.load(Ordering::Acquire));
+                http_resp("200 OK", "Cache-Control: max-age=60\r\n", &body)
             }
-        });
+        })
+        .await;
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "put_inval".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18263".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
-        );
-        let mut cache_policy = crate::cache::Policy {
-            configured: true,
-            cache: Some("put_inval".into()),
-            zone: Some(zone_cfg),
-            ..Default::default()
-        };
-        cache_policy.valid.insert(200, Duration::from_secs(60));
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "put-cache".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        // Warm both zone and HTTP/1.1 fast-path worker cache with version1.
-        let g1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18263"),
+            up_addr,
+            "put_inval",
+            "/",
+            |p| {
+                p.valid.insert(200, Duration::from_secs(60));
+            },
         )
         .await;
+
+        // Warm both zone and HTTP/1.1 fast-path worker cache with version1.
+        let g1 = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             g1.contains("x-cache: MISS") && g1.ends_with("version1"),
             "{g1}"
         );
-        let g2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let g2 = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             g2.contains("x-cache: HIT") && g2.ends_with("version1"),
             "{g2}"
         );
 
         // Error response (500) to PUT must NOT invalidate cache.
-        let put_err = raw_http1_exchange(
+        let put_err = test_req(
             proxy_addr,
-            "PUT /item HTTP/1.1\r\nHost: localhost\r\nx-fail: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+            "PUT",
+            "/item",
+            "localhost",
+            "x-fail: 1\r\n",
+            "body",
         )
         .await;
         assert!(put_err.starts_with("HTTP/1.1 500"), "{put_err}");
-        let g_still = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let g_still = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             g_still.contains("x-cache: HIT") && g_still.ends_with("version1"),
             "{g_still}"
         );
 
         // Successful PUT (204) must invalidate both zone and worker hot cache.
-        let put_ok = raw_http1_exchange(
-            proxy_addr,
-            "PUT /item HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\nConnection: close\r\n\r\nversion2",
-        )
-        .await;
+        let put_ok = test_req(proxy_addr, "PUT", "/item", "localhost", "", "version2").await;
         assert!(put_ok.starts_with("HTTP/1.1 204"), "{put_ok}");
 
-        let g3 = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let g3 = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             g3.contains("x-cache: MISS") && g3.ends_with("version2"),
             "GET after PUT 204 returned stale cache: {g3}"
         );
-        let g4 = raw_http1_exchange(
-            proxy_addr,
-            "GET /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let g4 = test_get(proxy_addr, "/item", "localhost").await;
         assert!(
             g4.contains("x-cache: HIT") && g4.ends_with("version2"),
             "{g4}"
         );
-        srv.abort();
     }
 
     #[tokio::test]
     async fn origin_response_expired_by_date_header_is_not_cached_as_fresh() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let seq_srv = seq.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let n = seq_srv.fetch_add(1, Ordering::AcqRel);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 512];
-                    let _ = s.read(&mut buf).await;
-                    let req = String::from_utf8_lossy(&buf);
-                    if req.starts_with("GET /aged ") {
-                        let date = httpdate::fmt_http_date(
-                            std::time::SystemTime::now() - Duration::from_secs(20),
-                        );
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nDate: {date}\r\nCache-Control: max-age=60\r\nContent-Length: 4\r\nConnection: close\r\n\r\naged"
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    } else {
-                        let date = httpdate::fmt_http_date(
-                            std::time::SystemTime::now() - Duration::from_secs(150),
-                        );
-                        let body = if n == 0 { "version1" } else { "version2" };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nDate: {date}\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
+        let up_addr = spawn_http_mock(|n, req| {
+            if req.starts_with("GET /aged ") {
+                let date =
+                    httpdate::fmt_http_date(std::time::SystemTime::now() - Duration::from_secs(20));
+                http_resp(
+                    "200 OK",
+                    &format!("Date: {date}\r\nCache-Control: max-age=60\r\n"),
+                    "aged",
+                )
+            } else {
+                let date = httpdate::fmt_http_date(
+                    std::time::SystemTime::now() - Duration::from_secs(150),
+                );
+                let body = if n == 0 { "version1" } else { "version2" };
+                http_resp(
+                    "200 OK",
+                    &format!("Date: {date}\r\nCache-Control: max-age=60\r\n"),
+                    body,
+                )
             }
-        });
+        })
+        .await;
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "date_age".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18264".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
-        );
-        let mut cache_policy = crate::cache::Policy {
-            configured: true,
-            cache: Some("date_age".into()),
-            zone: Some(zone_cfg),
-            ..Default::default()
-        };
-        cache_policy.valid.insert(200, Duration::from_secs(60));
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "date-age".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let r1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /expired HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18264"),
+            up_addr,
+            "date_age",
+            "/",
+            |p| {
+                p.valid.insert(200, Duration::from_secs(60));
+            },
         )
         .await;
+
+        let r1 = test_get(proxy_addr, "/expired", "localhost").await;
         assert!(r1.ends_with("version1"), "{r1}");
 
         // Must NOT have been cached as fresh; second request hits origin for version2.
-        let r2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /expired HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r2 = test_get(proxy_addr, "/expired", "localhost").await;
         assert!(
             r2.contains("x-cache: MISS") && r2.ends_with("version2"),
             "already-expired origin response was cached as fresh: {r2}"
         );
 
         // Partially aged response (Date 20s ago, max-age=60) reports apparent Age >= 20 on fast-path HIT.
-        let a1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /aged HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let a1 = test_get(proxy_addr, "/aged", "localhost").await;
         assert!(a1.contains("x-cache: MISS"), "{a1}");
-        let a2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /aged HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        let age: u64 = a2
-            .lines()
-            .find_map(|l| l.strip_prefix("age: "))
-            .and_then(|v| v.trim().parse().ok())
+        let a2 = test_get(proxy_addr, "/aged", "localhost").await;
+        let age: u64 = raw_header(&a2, "age")
+            .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         assert!(
             a2.contains("x-cache: HIT") && age >= 19,
             "expected HIT with apparent Age >= 19, got age={age}: {a2}"
         );
-        srv.abort();
     }
 
     #[tokio::test]
     async fn must_revalidate_forbids_serving_stale_on_upstream_503() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
         let fail_srv = fail.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let fail = fail_srv.load(Ordering::Acquire);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 512];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if fail {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown",
-                            )
-                            .await;
-                    } else if req.starts_with("GET /strict ") {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nCache-Control: max-age=1, must-revalidate\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstrict",
-                            )
-                            .await;
-                    } else {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nCache-Control: max-age=1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nloose",
-                            )
-                            .await;
-                    }
-                });
+        let up_addr = spawn_http_mock(move |_, req| {
+            if fail_srv.load(Ordering::Acquire) {
+                http_resp("503 Service Unavailable", "", "down")
+            } else if req.starts_with("GET /strict ") {
+                http_resp(
+                    "200 OK",
+                    "Cache-Control: max-age=1, must-revalidate\r\n",
+                    "strict",
+                )
+            } else {
+                http_resp("200 OK", "Cache-Control: max-age=1\r\n", "loose")
             }
-        });
+        })
+        .await;
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "stale_mr".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18265".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
-        );
-        let cache_policy = crate::cache::Policy {
-            configured: true,
-            cache: Some("stale_mr".into()),
-            zone: Some(zone_cfg),
-            stale: vec!["http_503".into()],
-            ..Default::default()
-        };
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "stale-mr".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let s1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /strict HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18265"),
+            up_addr,
+            "stale_mr",
+            "/",
+            |p| {
+                p.stale = vec!["http_503".into()];
+            },
         )
         .await;
+
+        let s1 = test_get(proxy_addr, "/strict", "localhost").await;
         assert!(
             s1.starts_with("HTTP/1.1 200 OK") && s1.ends_with("strict"),
             "{s1}"
         );
-        let l1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /loose HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let l1 = test_get(proxy_addr, "/loose", "localhost").await;
         assert!(
             l1.starts_with("HTTP/1.1 200 OK") && l1.ends_with("loose"),
             "{l1}"
@@ -4346,113 +3762,48 @@ http {{
         fail.store(true, Ordering::Release);
 
         // must-revalidate entry must NOT be served stale as 200 STALE when origin returns 503.
-        let s2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /strict HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let s2 = test_get(proxy_addr, "/strict", "localhost").await;
         assert!(
             s2.starts_with("HTTP/1.1 503"),
             "must-revalidate response wrongly served stale: {s2}"
         );
 
         // Control: entry without must-revalidate still serves 200 STALE under proxy_cache_use_stale http_503.
-        let l2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /loose HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let l2 = test_get(proxy_addr, "/loose", "localhost").await;
         assert!(
             l2.starts_with("HTTP/1.1 200 OK")
                 && l2.contains("x-cache: STALE")
                 && l2.ends_with("loose"),
             "control without must-revalidate should serve STALE: {l2}"
         );
-        srv.abort();
     }
 
     #[tokio::test]
     async fn rewrite_path_capture_into_query_percent_encodes_spaces_ampersand_and_plus() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let up_addr =
+            spawn_http_mock(|_, req| http_resp("200 OK", "", raw_request_path(&req))).await;
 
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let line = String::from_utf8_lossy(&buf[..n])
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_owned();
-                    let uri = line.split_whitespace().nth(1).unwrap_or("").to_owned();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        uri.len(),
-                        uri
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let listen_addr: SocketAddr = "127.0.0.1:18266".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
+        let route = test_route(
+            "rewrite-query",
+            PathMatch::NginxPrefix("/items/".into()),
+            proxy_action("up"),
+            crate::model::Settings {
+                access_log: None,
+                rewrites: vec![crate::model::RewriteRule {
+                    regex: crate::regex_util::BoundedRegex::compile(r"^/items/([^/]+)$", false)
+                        .unwrap(),
+                    replacement: "/lookup?name=$1".into(),
+                    flag: crate::model::RewriteFlag::Break,
                 }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
+                ..Default::default()
+            },
         );
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "rewrite-query".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/items/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    access_log: None,
-                    rewrites: vec![crate::model::RewriteRule {
-                        regex: crate::regex_util::BoundedRegex::compile(r"^/items/([^/]+)$", false)
-                            .unwrap(),
-                        replacement: "/lookup?name=$1".into(),
-                        flag: crate::model::RewriteFlag::Break,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        let (proxy_addr, _listener) = start_routes_proxy(
+            addr("127.0.0.1:18266"),
+            vec![("up", test_backend(up_addr, "up", "up"))],
+            vec![route],
+        )
+        .await;
 
         for (input, expected) in [
             ("/items/North%20Lake", "/lookup?name=North%20Lake"),
@@ -4460,145 +3811,57 @@ http {{
             ("/items/A%2BB", "/lookup?name=A%2BB"),
             ("/items/plain", "/lookup?name=plain"),
         ] {
-            let resp = raw_http1_exchange(
-                proxy_addr,
-                &format!("GET {input} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-            )
-            .await;
+            let resp = test_get(proxy_addr, input, "localhost").await;
             assert!(
                 resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with(expected),
                 "input {input} expected {expected}, got: {resp}"
             );
         }
-        srv.abort();
     }
 
     #[tokio::test]
     async fn custom_cache_key_with_request_header_invalidates_all_variants_on_put() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let version = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let version_srv = version.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let version = version_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if text.starts_with("PUT /catalog ") {
-                        version.store(2, Ordering::Release);
-                        let _ = s
-                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                            .await;
-                    } else {
-                        let lang = text
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("accept-language")
-                                    .then(|| v.trim().to_owned())
-                            })
-                            .unwrap_or_else(|| "none".into());
-                        let body = format!("{lang}-v{}", version.load(Ordering::Acquire));
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
+        let version = Arc::new(AtomicUsize::new(1));
+        let up_addr = spawn_http_mock(move |_, text| {
+            if text.starts_with("PUT /catalog ") {
+                version.store(2, Ordering::Release);
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".into()
+            } else {
+                let lang = raw_header(&text, "accept-language").unwrap_or_else(|| "none".into());
+                let body = format!("{lang}-v{}", version.load(Ordering::Acquire));
+                http_resp("200 OK", "Cache-Control: max-age=60\r\n", &body)
             }
-        });
+        })
+        .await;
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "custom_key".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18267".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
-        );
-        let mut cache_policy = crate::cache::Policy {
-            configured: true,
-            cache: Some("custom_key".into()),
-            zone: Some(zone_cfg),
-            key: "$scheme$proxy_host$request_uri$http_accept_language".into(),
-            ..Default::default()
-        };
-        cache_policy.valid.insert(200, Duration::from_secs(60));
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "custom-cache-key".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18267"),
+            up_addr,
+            "custom_key",
+            "/",
+            |p| {
+                p.key = "$scheme$proxy_host$request_uri$http_accept_language".into();
+                p.valid.insert(200, Duration::from_secs(60));
+            },
+        )
+        .await;
 
-        let en1 = raw_http1_exchange(
+        let en1 = test_get_headers(
             proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nAccept-Language: en\r\nConnection: close\r\n\r\n",
+            "/catalog",
+            "localhost",
+            "Accept-Language: en\r\n",
         )
         .await;
         assert!(
             en1.contains("x-cache: MISS") && en1.ends_with("en-v1"),
             "{en1}"
         );
-        let fr1 = raw_http1_exchange(
+        let fr1 = test_get_headers(
             proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nAccept-Language: fr\r\nConnection: close\r\n\r\n",
+            "/catalog",
+            "localhost",
+            "Accept-Language: fr\r\n",
         )
         .await;
         assert!(
@@ -4607,9 +3870,11 @@ http {{
         );
 
         // Confirm both variants are cached.
-        let en_hit = raw_http1_exchange(
+        let en_hit = test_get_headers(
             proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nAccept-Language: en\r\nConnection: close\r\n\r\n",
+            "/catalog",
+            "localhost",
+            "Accept-Language: en\r\n",
         )
         .await;
         assert!(
@@ -4618,16 +3883,22 @@ http {{
         );
 
         // PUT with Accept-Language: fr must invalidate BOTH fr and en cached variants.
-        let put = raw_http1_exchange(
+        let put = test_req(
             proxy_addr,
-            "PUT /catalog HTTP/1.1\r\nHost: localhost\r\nAccept-Language: fr\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv2",
+            "PUT",
+            "/catalog",
+            "localhost",
+            "Accept-Language: fr\r\n",
+            "v2",
         )
         .await;
         assert!(put.starts_with("HTTP/1.1 204"), "{put}");
 
-        let fr2 = raw_http1_exchange(
+        let fr2 = test_get_headers(
             proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nAccept-Language: fr\r\nConnection: close\r\n\r\n",
+            "/catalog",
+            "localhost",
+            "Accept-Language: fr\r\n",
         )
         .await;
         assert!(
@@ -4635,126 +3906,48 @@ http {{
             "{fr2}"
         );
 
-        let en2 = raw_http1_exchange(
+        let en2 = test_get_headers(
             proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: localhost\r\nAccept-Language: en\r\nConnection: close\r\n\r\n",
+            "/catalog",
+            "localhost",
+            "Accept-Language: en\r\n",
         )
         .await;
         assert!(
             en2.contains("x-cache: MISS") && en2.ends_with("en-v2"),
             "en variant remained stale after fr PUT: {en2}"
         );
-        srv.abort();
     }
 
     #[tokio::test]
     async fn s_maxage_forbids_serving_stale_on_upstream_503() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
         let fail_srv = fail.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let fail = fail_srv.load(Ordering::Acquire);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 512];
-                    let _ = s.read(&mut buf).await;
-                    if fail {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown",
-                            )
-                            .await;
-                    } else {
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nCache-Control: max-age=600, s-maxage=1\r\nContent-Length: 6\r\nConnection: close\r\n\r\nshared",
-                            )
-                            .await;
-                    }
-                });
+        let up_addr = spawn_http_mock(move |_, _| {
+            if fail_srv.load(Ordering::Acquire) {
+                http_resp("503 Service Unavailable", "", "down")
+            } else {
+                http_resp(
+                    "200 OK",
+                    "Cache-Control: max-age=600, s-maxage=1\r\n",
+                    "shared",
+                )
             }
-        });
+        })
+        .await;
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "smaxage_stale".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(600),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18268".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "up".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "up".into(),
-                "up".into(),
-            )),
-        );
-        let cache_policy = crate::cache::Policy {
-            configured: true,
-            cache: Some("smaxage_stale".into()),
-            zone: Some(zone_cfg),
-            stale: vec!["http_503".into()],
-            ..Default::default()
-        };
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![Arc::new(crate::model::Route {
-                id: "smaxage-stale".into(),
-                metrics: Default::default(),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Proxy {
-                    backend: "up".into(),
-                    uri: None,
-                },
-                settings: crate::model::Settings {
-                    proxy: cache_policy,
-                    access_log: None,
-                    response_headers: vec![crate::model::AddedHeader {
-                        name: "X-Cache".into(),
-                        value: "$upstream_cache_status".into(),
-                        always: true,
-                    }],
-                    ..Default::default()
-                },
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("up".into(), "up".into())]),
-            })],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let r1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /shared HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18268"),
+            up_addr,
+            "smaxage_stale",
+            "/",
+            |p| {
+                p.stale = vec!["http_503".into()];
+            },
         )
         .await;
+
+        let r1 = test_get(proxy_addr, "/shared", "localhost").await;
         assert!(
             r1.starts_with("HTTP/1.1 200 OK") && r1.ends_with("shared"),
             "{r1}"
@@ -4763,116 +3956,62 @@ http {{
         tokio::time::sleep(Duration::from_millis(1200)).await;
         fail.store(true, Ordering::Release);
 
-        let r2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /shared HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let r2 = test_get(proxy_addr, "/shared", "localhost").await;
         assert!(
             r2.starts_with("HTTP/1.1 503"),
             "expired s-maxage entry wrongly served stale 200: {r2}"
         );
-        srv.abort();
     }
 
     #[tokio::test]
     async fn h2c_upgrade_initial_request_uses_rewritten_decoded_limits_and_gateway_deadline() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         // --- Part A: rewrite + percent-encoded path route body limit ---
-        let listen_addr: SocketAddr = "127.0.0.1:18269".parse().unwrap();
-        let lcfg = crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: true,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        };
+        let listen_addr = addr("127.0.0.1:18269");
+        let lcfg = test_listener_h2(listen_addr, true);
         let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![lcfg.clone()]);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            rewrites: vec![crate::model::RewriteRule {
-                regex: crate::regex_util::BoundedRegex::compile(r"^/submit$", false).unwrap(),
-                replacement: "/upload".into(),
-                flag: crate::model::RewriteFlag::Last,
-            }],
-            routes: vec![
-                Arc::new(crate::model::Route {
-                    id: "default-small".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/".into()),
-                    action: Action::Return {
+        let mut vhost = default_vhost(
+            listen_addr,
+            vec![
+                test_route(
+                    "default-small",
+                    PathMatch::NginxPrefix("/".into()),
+                    Action::Return {
                         status: 200,
                         text: "default".into(),
                     },
-                    settings: crate::model::Settings {
+                    crate::model::Settings {
                         max_body: 4,
                         access_log: None,
                         ..Default::default()
                     },
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: BTreeMap::new(),
-                }),
-                Arc::new(crate::model::Route {
-                    id: "upload-large".into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/upload".into()),
-                    action: Action::Return {
+                ),
+                test_route(
+                    "upload-large",
+                    PathMatch::NginxPrefix("/upload".into()),
+                    Action::Return {
                         status: 200,
                         text: "uploaded".into(),
                     },
-                    settings: crate::model::Settings {
+                    crate::model::Settings {
                         max_body: 512 * 1024,
                         access_log: None,
                         ..Default::default()
                     },
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: BTreeMap::new(),
-                }),
+                ),
             ],
+        );
+        vhost.rewrites.push(crate::model::RewriteRule {
+            regex: crate::regex_util::BoundedRegex::compile(r"^/submit$", false).unwrap(),
+            replacement: "/upload".into(),
+            flag: crate::model::RewriteFlag::Last,
         });
+        snapshot.hosts.push(vhost);
         snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let listener = super::super::Listener::for_test(shared, lcfg.clone());
+        let listener =
+            super::super::Listener::for_test(crate::runtime::Shared::for_test(snapshot), lcfg);
 
         let send_h2c = |listener: Arc<super::super::Listener>, raw_req: Vec<u8>| async move {
-            let conn = Arc::new(super::super::io::Connection::default());
-            let (_tx, rx) = tokio::sync::watch::channel(false);
-            let (mut client_io, server_io) = tokio::io::duplex(4096);
-            let server = tokio::spawn(async move {
-                let service =
-                    hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let listener = listener.clone();
-                        let conn = conn.clone();
-                        let rx = rx.clone();
-                        async move {
-                            Ok::<_, std::convert::Infallible>(
-                                super::super::h2c::upgrade(
-                                    listener,
-                                    req,
-                                    "127.0.0.1:50000".parse().unwrap(),
-                                    conn,
-                                    rx,
-                                )
-                                .await,
-                            )
-                        }
-                    });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(server_io), service)
-                    .with_upgrades()
-                    .await;
-            });
+            let (mut client_io, server) = spawn_h2c_duplex(listener);
             client_io.write_all(&raw_req).await.unwrap();
             let mut buf = vec![0u8; 1024];
             let n = client_io.read(&mut buf).await.unwrap();
@@ -4901,134 +4040,43 @@ http {{
         );
 
         // --- Part B: Gateway total request deadline covers h2c initial body collection ---
-        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = upstream_hits.clone();
-        let up_srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                hits_srv.fetch_add(1, Ordering::AcqRel);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = s.read(&mut buf).await;
-                    let _ = s
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                });
-            }
-        });
+        let up_addr = spawn_http_mock(move |_, _| {
+            hits_srv.fetch_add(1, Ordering::AcqRel);
+            http_resp("200 OK", "", "ok")
+        })
+        .await;
 
-        let gw_addr: SocketAddr = "127.0.0.1:18270".parse().unwrap();
-        let gw_lcfg = crate::model::Listener {
-            address: gw_addr,
-            tls: false,
-            http2: true,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        };
-        let mut gw_snap = crate::model::RuntimeSnapshot::empty(vec![gw_lcfg.clone()]);
-        gw_snap.backends.insert(
-            "svc".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "svc".into(),
-                "svc".into(),
-            )),
-        );
+        let gw_addr = addr("127.0.0.1:18270");
         let mut gw_policy = crate::gateway::Policy {
             backends: vec![(Some("svc".into()), 1)],
             ..Default::default()
         };
         gw_policy.timeouts.request = Some(Duration::from_millis(100));
-        let gw_route = Arc::new(crate::model::Route {
-            id: "gw-deadline".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/gw".into()),
-            action: Action::Unavailable,
-            settings: crate::model::Settings {
+        let gw_route = gw_route(
+            "gw-deadline",
+            "/gw",
+            Some("svc"),
+            crate::model::Settings {
                 gateway: Some(gw_policy),
                 access_log: None,
                 ..Default::default()
             },
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("svc".into(), "svc".into())]),
-        });
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: gw_addr,
-            hostname: String::new(),
-            entries: vec![crate::gateway::routes::Entry {
-                hostname: String::new(),
-                matcher: crate::gateway::spec::Match {
-                    path: Some(crate::gateway::spec::Path {
-                        type_: "PathPrefix".into(),
-                        value: "/gw".into(),
-                    }),
-                    method: Some(serde_json::json!("POST")),
-                    ..Default::default()
-                },
-                grpc: false,
-                order: (
-                    "2026-01-01T00:00:00Z".into(),
-                    "default".into(),
-                    "gw".into(),
-                    0,
-                    0,
-                ),
-                route_id: gw_route.id.clone(),
-                route: gw_route.clone(),
-            }],
-        }];
-        gw_snap.gateway = Some(routing);
-        gw_snap.hosts.push(crate::model::VirtualHost {
-            listener: gw_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![gw_route],
-            rewrites: vec![],
-        });
-        gw_snap.reindex();
-        let gw_shared = crate::runtime::Shared::for_test(gw_snap);
-        let gw_listener = super::super::Listener::for_test(gw_shared, gw_lcfg);
+        );
+        let gw_snap = gw_snapshot(
+            gw_addr,
+            true,
+            vec![("svc", test_backend(up_addr, "svc", "svc"))],
+            vec![gw_route.clone()],
+            vec![gw_entry("", gw_method_match("/gw", "POST"), 0, gw_route)],
+        );
+        let gw_listener = super::super::Listener::for_test(
+            crate::runtime::Shared::for_test(gw_snap),
+            test_listener_h2(gw_addr, true),
+        );
 
-        let conn = Arc::new(super::super::io::Connection::default());
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let (mut client_io, server_io) = tokio::io::duplex(4096);
-        let server = tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                let listener = gw_listener.clone();
-                let conn = conn.clone();
-                let rx = rx.clone();
-                async move {
-                    Ok::<_, std::convert::Infallible>(
-                        super::super::h2c::upgrade(
-                            listener,
-                            req,
-                            "127.0.0.1:50000".parse().unwrap(),
-                            conn,
-                            rx,
-                        )
-                        .await,
-                    )
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(hyper_util::rt::TokioIo::new(server_io), service)
-                .with_upgrades()
-                .await;
-        });
-
+        let (mut client_io, server) = spawn_h2c_duplex(gw_listener);
         // Send headers only, then stall longer than the 100ms Gateway request deadline.
         client_io
             .write_all(
@@ -5053,883 +4101,241 @@ http {{
         );
         drop(client_io);
         let _ = server.await;
-        up_srv.abort();
     }
 
     #[tokio::test]
     async fn gateway_url_rewrite_isolates_default_cache_keys_and_hostname_rewrites() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let req_path = text
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let req_host = text
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("host").then(|| v.trim().to_owned())
-                        })
-                        .unwrap_or_default();
-                    let body = format!("{req_host}{req_path}");
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
+        let up_addr = spawn_http_mock(|_, text| {
+            let body = format!(
+                "{}{}",
+                raw_header(&text, "host").unwrap_or_default(),
+                raw_request_path(&text)
+            );
+            http_resp("200 OK", "Cache-Control: max-age=60\r\n", &body)
+        })
+        .await;
 
         let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "gw-rewrite-cache".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18275".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "catalog".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "catalog.default.svc".into(),
-                "catalog.default.svc:80".into(),
-            )),
-        );
-
+        let zone_cfg = test_cache_zone("gw-rewrite-cache", &cache_dir);
         let make_rule =
             |id: &str, tier: &str, rule_idx: usize, rewrite: crate::gateway::spec::Rewrite| {
-                let mut settings = crate::model::Settings::default();
-                settings.proxy.cache = Some("gw-rewrite-cache".into());
-                settings.proxy.zone = Some(zone_cfg.clone());
-                settings.response_headers.push(crate::model::AddedHeader {
-                    name: "X-Cache".into(),
-                    value: "$upstream_cache_status".into(),
-                    always: true,
-                });
+                let mut settings = test_cache_settings(zone_cfg.clone(), |_| {});
                 settings.gateway = Some(crate::gateway::Policy {
                     backends: vec![(Some("catalog".into()), 1)],
                     rewrite: Some(rewrite),
                     ..Default::default()
                 });
-                let route = Arc::new(crate::model::Route {
-                    id: id.into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::IngressPrefix("/catalog".into()),
-                    action: Action::Unavailable,
-                    settings,
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: BTreeMap::from([("catalog".into(), "catalog".into())]),
-                });
-                let entry = crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/catalog".into(),
-                        }),
-                        headers: vec![crate::gateway::spec::NamedMatch {
-                            type_: "Exact".into(),
-                            name: "x-tier".into(),
-                            value: tier.into(),
-                        }],
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "catalog".into(),
-                        rule_idx,
-                        0,
-                    ),
-                    route_id: route.id.clone(),
-                    route: route.clone(),
-                };
+                let route = gw_route(id, "/catalog", Some("catalog"), settings);
+                let entry = gw_entry(
+                    "",
+                    gw_header_match("/catalog", "x-tier", tier),
+                    rule_idx,
+                    route.clone(),
+                );
                 (route, entry)
             };
 
-        let (r_retail, e_retail) = make_rule(
-            "gw-retail",
-            "retail",
-            0,
-            crate::gateway::spec::Rewrite {
-                hostname: None,
-                path: Some(crate::gateway::spec::PathModifier {
-                    type_: "ReplaceFullPath".into(),
-                    replace_full_path: Some("/retail".into()),
-                    replace_prefix_match: None,
-                }),
-            },
-        );
-        let (r_wholesale, e_wholesale) = make_rule(
-            "gw-wholesale",
-            "wholesale",
-            1,
-            crate::gateway::spec::Rewrite {
-                hostname: None,
-                path: Some(crate::gateway::spec::PathModifier {
-                    type_: "ReplaceFullPath".into(),
-                    replace_full_path: Some("/wholesale".into()),
-                    replace_prefix_match: None,
-                }),
-            },
-        );
-        let (r_host_a, e_host_a) = make_rule(
-            "gw-host-a",
-            "host-a",
-            2,
-            crate::gateway::spec::Rewrite {
-                hostname: Some("a.internal".into()),
-                path: None,
-            },
-        );
-        let (r_host_b, e_host_b) = make_rule(
-            "gw-host-b",
-            "host-b",
-            3,
-            crate::gateway::spec::Rewrite {
-                hostname: Some("b.internal".into()),
-                path: None,
-            },
-        );
-
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![e_retail, e_wholesale, e_host_a, e_host_b],
-        }];
-        snapshot.gateway = Some(routing);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![r_retail, r_wholesale, r_host_a, r_host_b],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        let rules = [
+            make_rule(
+                "gw-retail",
+                "retail",
+                0,
+                gw_rewrite(None, Some(gw_replace_full_path("/retail"))),
+            ),
+            make_rule(
+                "gw-wholesale",
+                "wholesale",
+                1,
+                gw_rewrite(None, Some(gw_replace_full_path("/wholesale"))),
+            ),
+            make_rule(
+                "gw-host-a",
+                "host-a",
+                2,
+                gw_rewrite(Some("a.internal"), None),
+            ),
+            make_rule(
+                "gw-host-b",
+                "host-b",
+                3,
+                gw_rewrite(Some("b.internal"), None),
+            ),
+        ];
+        let (routes, entries): (Vec<_>, Vec<_>) = rules.into_iter().unzip();
+        let (proxy_addr, _listener) = start_gw_proxy(
+            addr("127.0.0.1:18275"),
+            false,
+            vec![("catalog", gw_svc_backend(up_addr, "catalog"))],
+            routes,
+            entries,
+        )
+        .await;
 
         let req = |tier: &str| {
-            format!(
-                "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nX-Tier: {tier}\r\nConnection: close\r\n\r\n"
-            )
+            let hdr = format!("X-Tier: {tier}\r\n");
+            async move { test_get_headers(proxy_addr, "/catalog", "shop.test", &hdr).await }
         };
 
-        let r1 = raw_http1_exchange(proxy_addr, &req("retail")).await;
+        let r1 = req("retail").await;
         assert!(
             r1.contains("x-cache: MISS") && r1.ends_with("shop.test/retail"),
             "{r1}"
         );
-        let r2 = raw_http1_exchange(proxy_addr, &req("retail")).await;
+        let r2 = req("retail").await;
         assert!(
             r2.contains("x-cache: HIT") && r2.ends_with("shop.test/retail"),
             "{r2}"
         );
 
         // Wholesale rule rewrites the same /catalog to /wholesale and must not hit /retail cache.
-        let w1 = raw_http1_exchange(proxy_addr, &req("wholesale")).await;
+        let w1 = req("wholesale").await;
         assert!(
             w1.contains("x-cache: MISS") && w1.ends_with("shop.test/wholesale"),
             "wholesale must not receive cached retail response: {w1}"
         );
-        let w2 = raw_http1_exchange(proxy_addr, &req("wholesale")).await;
+        let w2 = req("wholesale").await;
         assert!(
             w2.contains("x-cache: HIT") && w2.ends_with("shop.test/wholesale"),
             "{w2}"
         );
 
         // Hostname-only rewrites on the same /catalog and Service must also be isolated.
-        let ha = raw_http1_exchange(proxy_addr, &req("host-a")).await;
+        let ha = req("host-a").await;
         assert!(
             ha.contains("x-cache: MISS") && ha.ends_with("a.internal/catalog"),
             "{ha}"
         );
-        let hb = raw_http1_exchange(proxy_addr, &req("host-b")).await;
+        let hb = req("host-b").await;
         assert!(
             hb.contains("x-cache: MISS") && hb.ends_with("b.internal/catalog"),
             "host-b must not receive cached host-a response: {hb}"
         );
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn gateway_split_read_write_routes_invalidate_get_cache_on_put() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let version = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let version_srv = version.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let version = version_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if text.starts_with("PUT /catalog ") {
-                        version.store(2, Ordering::Release);
-                        let _ = s
-                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                            .await;
-                    } else {
-                        let body = format!("version{}", version.load(Ordering::Acquire));
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
-            }
-        });
-
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "gw-split-rw".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18276".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "catalog".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "catalog.default.svc".into(),
-                "catalog.default.svc:80".into(),
-            )),
-        );
-
-        let mut get_settings = crate::model::Settings::default();
-        get_settings.proxy.cache = Some("gw-split-rw".into());
-        get_settings.proxy.zone = Some(zone_cfg);
-        get_settings
-            .response_headers
-            .push(crate::model::AddedHeader {
-                name: "X-Cache".into(),
-                value: "$upstream_cache_status".into(),
-                always: true,
-            });
-        get_settings.gateway = Some(crate::gateway::Policy {
-            backends: vec![(Some("catalog".into()), 1)],
-            ..Default::default()
-        });
-        let get_route = Arc::new(crate::model::Route {
-            id: "gw-get".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/catalog".into()),
-            action: Action::Unavailable,
-            settings: get_settings,
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("catalog".into(), "catalog".into())]),
-        });
-
-        // Separate PUT route with default settings (no cache zone configured).
-        let put_settings = crate::model::Settings {
-            gateway: Some(crate::gateway::Policy {
-                backends: vec![(Some("catalog".into()), 1)],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let put_route = Arc::new(crate::model::Route {
-            id: "gw-put".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/catalog".into()),
-            action: Action::Unavailable,
-            settings: put_settings,
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("catalog".into(), "catalog".into())]),
-        });
-
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![
-                crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/catalog".into(),
-                        }),
-                        method: Some(serde_json::json!("GET")),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "get-route".into(),
-                        0,
-                        0,
-                    ),
-                    route_id: get_route.id.clone(),
-                    route: get_route.clone(),
-                },
-                crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/catalog".into(),
-                        }),
-                        method: Some(serde_json::json!("PUT")),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "put-route".into(),
-                        0,
-                        0,
-                    ),
-                    route_id: put_route.id.clone(),
-                    route: put_route.clone(),
-                },
-            ],
-        }];
-        snapshot.gateway = Some(routing);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![get_route, put_route],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let g1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
+        let up_addr = spawn_versioned_catalog_mock().await;
+        assert_split_catalog_put_invalidates_get(
+            addr("127.0.0.1:18276"),
+            "gw-split-rw",
+            "catalog",
+            "catalog",
+            vec![("catalog", gw_svc_backend(up_addr, "catalog"))],
+            "PUT on uncached route must invalidate GET route cache",
         )
         .await;
-        assert!(
-            g1.contains("x-cache: MISS") && g1.ends_with("version1"),
-            "{g1}"
-        );
-        let g2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(
-            g2.contains("x-cache: HIT") && g2.ends_with("version1"),
-            "{g2}"
-        );
-
-        let put = raw_http1_exchange(
-            proxy_addr,
-            "PUT /catalog HTTP/1.1\r\nHost: shop.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv2",
-        )
-        .await;
-        assert!(put.starts_with("HTTP/1.1 204"), "{put}");
-
-        let g3 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(
-            g3.contains("x-cache: MISS") && g3.ends_with("version2"),
-            "PUT on uncached route must invalidate GET route cache: {g3}"
-        );
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn gateway_split_services_for_same_resource_invalidate_get_cache_on_put() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let version = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let version_srv = version.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let version = version_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if text.starts_with("PUT /catalog ") {
-                        version.store(2, Ordering::Release);
-                        let _ = s
-                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                            .await;
-                    } else {
-                        let body = format!("version{}", version.load(Ordering::Acquire));
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
-            }
-        });
-
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "gw-split-svc".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18277".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
+        let up_addr = spawn_versioned_catalog_mock().await;
         // Two distinct Service backends pointing at the same upstream address/port.
-        snapshot.backends.insert(
-            "catalog-read".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "catalog-read.default.svc".into(),
-                "catalog-read.default.svc:80".into(),
-            )),
-        );
-        snapshot.backends.insert(
-            "catalog-write".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "catalog-write.default.svc".into(),
-                "catalog-write.default.svc:80".into(),
-            )),
-        );
-
-        let mut get_settings = crate::model::Settings::default();
-        get_settings.proxy.cache = Some("gw-split-svc".into());
-        get_settings.proxy.zone = Some(zone_cfg);
-        get_settings
-            .response_headers
-            .push(crate::model::AddedHeader {
-                name: "X-Cache".into(),
-                value: "$upstream_cache_status".into(),
-                always: true,
-            });
-        get_settings.gateway = Some(crate::gateway::Policy {
-            backends: vec![(Some("catalog-read".into()), 1)],
-            ..Default::default()
-        });
-        let get_route = Arc::new(crate::model::Route {
-            id: "gw-read-svc".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/catalog".into()),
-            action: Action::Unavailable,
-            settings: get_settings,
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("catalog-read".into(), "catalog-read".into())]),
-        });
-
-        let put_settings = crate::model::Settings {
-            gateway: Some(crate::gateway::Policy {
-                backends: vec![(Some("catalog-write".into()), 1)],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let put_route = Arc::new(crate::model::Route {
-            id: "gw-write-svc".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/catalog".into()),
-            action: Action::Unavailable,
-            settings: put_settings,
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("catalog-write".into(), "catalog-write".into())]),
-        });
-
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![
-                crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/catalog".into(),
-                        }),
-                        method: Some(serde_json::json!("GET")),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "read".into(),
-                        0,
-                        0,
-                    ),
-                    route_id: get_route.id.clone(),
-                    route: get_route.clone(),
-                },
-                crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: "/catalog".into(),
-                        }),
-                        method: Some(serde_json::json!("PUT")),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "write".into(),
-                        0,
-                        0,
-                    ),
-                    route_id: put_route.id.clone(),
-                    route: put_route.clone(),
-                },
+        assert_split_catalog_put_invalidates_get(
+            addr("127.0.0.1:18277"),
+            "gw-split-svc",
+            "catalog-read",
+            "catalog-write",
+            vec![
+                ("catalog-read", gw_svc_backend(up_addr, "catalog-read")),
+                ("catalog-write", gw_svc_backend(up_addr, "catalog-write")),
             ],
-        }];
-        snapshot.gateway = Some(routing);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![get_route, put_route],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let g1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
+            "PUT via different Service must invalidate cached GET for same client resource",
         )
         .await;
-        assert!(
-            g1.contains("x-cache: MISS") && g1.ends_with("version1"),
-            "{g1}"
-        );
-        let g2 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(
-            g2.contains("x-cache: HIT") && g2.ends_with("version1"),
-            "{g2}"
-        );
-
-        let put = raw_http1_exchange(
-            proxy_addr,
-            "PUT /catalog HTTP/1.1\r\nHost: shop.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv2",
-        )
-        .await;
-        assert!(put.starts_with("HTTP/1.1 204"), "{put}");
-
-        let g3 = raw_http1_exchange(
-            proxy_addr,
-            "GET /catalog HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(
-            g3.contains("x-cache: MISS") && g3.ends_with("version2"),
-            "PUT via different Service must invalidate cached GET for same client resource: {g3}"
-        );
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn gateway_url_rewrite_and_redirect_do_not_double_encode_percent_escapes() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let req_path = text
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let (status, body) = match req_path {
-                        "/reports/Q1%20summary"
-                        | "/reports/Q1%20dir/sub%20file"
-                        | "/reports/Q1%20dir/lit%2520file" => ("200 OK", req_path),
-                        _ => ("404 Not Found", req_path),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let listen_addr: SocketAddr = "127.0.0.1:18278".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "reports".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "reports.default.svc".into(),
-                "reports.default.svc:80".into(),
-            )),
-        );
-
-        let make_gw_route =
-            |id: &str, prefix: &str, rule_idx: usize, policy: crate::gateway::Policy| {
-                let route = Arc::new(crate::model::Route {
-                    id: id.into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::IngressPrefix(prefix.into()),
-                    action: Action::Unavailable,
-                    settings: crate::model::Settings {
-                        gateway: Some(policy),
-                        ..Default::default()
-                    },
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: BTreeMap::from([("reports".into(), "reports".into())]),
-                });
-                let entry = crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: prefix.into(),
-                        }),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "reports".into(),
-                        rule_idx,
-                        0,
-                    ),
-                    route_id: route.id.clone(),
-                    route: route.clone(),
-                };
-                (route, entry)
+        let up_addr = spawn_http_mock(|_, text| {
+            let req_path = raw_request_path(&text);
+            let status = match req_path {
+                "/reports/Q1%20summary"
+                | "/reports/Q1%20dir/sub%20file"
+                | "/reports/Q1%20dir/lit%2520file" => "200 OK",
+                _ => "404 Not Found",
             };
+            http_resp(status, "", req_path)
+        })
+        .await;
 
-        let (r_full, e_full) = make_gw_route(
-            "gw-rw-full",
-            "/full",
-            0,
-            crate::gateway::Policy {
-                backends: vec![(Some("reports".into()), 1)],
-                rewrite: Some(crate::gateway::spec::Rewrite {
-                    hostname: None,
-                    path: Some(crate::gateway::spec::PathModifier {
-                        type_: "ReplaceFullPath".into(),
-                        replace_full_path: Some("/reports/Q1%20summary".into()),
-                        replace_prefix_match: None,
-                    }),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-        let (r_prefix, e_prefix) = make_gw_route(
-            "gw-rw-prefix",
-            "/old",
-            1,
-            crate::gateway::Policy {
-                backends: vec![(Some("reports".into()), 1)],
-                rewrite: Some(crate::gateway::spec::Rewrite {
-                    hostname: None,
-                    path: Some(crate::gateway::spec::PathModifier {
-                        type_: "ReplacePrefixMatch".into(),
-                        replace_full_path: None,
-                        replace_prefix_match: Some("/reports/Q1%20dir".into()),
-                    }),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-        let (r_redir_full, e_redir_full) = make_gw_route(
-            "gw-redir-full",
-            "/redir-full",
-            2,
-            crate::gateway::Policy {
-                redirect: Some(crate::gateway::spec::Redirect {
-                    scheme: None,
-                    hostname: None,
-                    port: None,
-                    path: Some(crate::gateway::spec::PathModifier {
-                        type_: "ReplaceFullPath".into(),
-                        replace_full_path: Some("/reports/Q1%20summary".into()),
-                        replace_prefix_match: None,
-                    }),
-                    status_code: Some(302),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-        let (r_redir_prefix, e_redir_prefix) = make_gw_route(
-            "gw-redir-prefix",
-            "/redir-prefix",
-            3,
-            crate::gateway::Policy {
-                redirect: Some(crate::gateway::spec::Redirect {
-                    scheme: None,
-                    hostname: None,
-                    port: None,
-                    path: Some(crate::gateway::spec::PathModifier {
-                        type_: "ReplacePrefixMatch".into(),
-                        replace_full_path: None,
-                        replace_prefix_match: Some("/reports/Q1%20dir".into()),
-                    }),
-                    status_code: Some(302),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![e_full, e_prefix, e_redir_full, e_redir_prefix],
-        }];
-        snapshot.gateway = Some(routing);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![r_full, r_prefix, r_redir_full, r_redir_prefix],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let resp_full = raw_http1_exchange(
-            proxy_addr,
-            "GET /full HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
+        let rules = [
+            gw_rule(
+                "gw-rw-full",
+                "/full",
+                Some("reports"),
+                0,
+                crate::gateway::Policy {
+                    backends: vec![(Some("reports".into()), 1)],
+                    rewrite: Some(gw_rewrite(
+                        None,
+                        Some(gw_replace_full_path("/reports/Q1%20summary")),
+                    )),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+            gw_rule(
+                "gw-rw-prefix",
+                "/old",
+                Some("reports"),
+                1,
+                crate::gateway::Policy {
+                    backends: vec![(Some("reports".into()), 1)],
+                    rewrite: Some(gw_rewrite(
+                        None,
+                        Some(gw_replace_prefix("/reports/Q1%20dir")),
+                    )),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+            gw_rule(
+                "gw-redir-full",
+                "/redir-full",
+                Some("reports"),
+                2,
+                crate::gateway::Policy {
+                    redirect: Some(gw_redirect_302(
+                        None,
+                        Some(gw_replace_full_path("/reports/Q1%20summary")),
+                    )),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+            gw_rule(
+                "gw-redir-prefix",
+                "/redir-prefix",
+                Some("reports"),
+                3,
+                crate::gateway::Policy {
+                    redirect: Some(gw_redirect_302(
+                        None,
+                        Some(gw_replace_prefix("/reports/Q1%20dir")),
+                    )),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let (routes, entries): (Vec<_>, Vec<_>) = rules.into_iter().unzip();
+        let (proxy_addr, _listener) = start_gw_proxy(
+            addr("127.0.0.1:18278"),
+            false,
+            vec![("reports", gw_svc_backend(up_addr, "reports"))],
+            routes,
+            entries,
         )
         .await;
+
+        let resp_full = test_get(proxy_addr, "/full", "shop.test").await;
         assert!(
             resp_full.starts_with("HTTP/1.1 200 OK")
                 && resp_full.ends_with("/reports/Q1%20summary"),
             "ReplaceFullPath double-encoded percent escape: {resp_full}"
         );
 
-        let resp_prefix = raw_http1_exchange(
-            proxy_addr,
-            "GET /old/sub%20file HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp_prefix = test_get(proxy_addr, "/old/sub%20file", "shop.test").await;
         assert!(
             resp_prefix.starts_with("HTTP/1.1 200 OK")
                 && resp_prefix.ends_with("/reports/Q1%20dir/sub%20file"),
@@ -5937,41 +4343,27 @@ http {{
         );
 
         // Literal %20 in client path (/old/lit%2520file -> decoded /old/lit%20file) must still encode once to %2520.
-        let resp_lit = raw_http1_exchange(
-            proxy_addr,
-            "GET /old/lit%2520file HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp_lit = test_get(proxy_addr, "/old/lit%2520file", "shop.test").await;
         assert!(
             resp_lit.starts_with("HTTP/1.1 200 OK")
                 && resp_lit.ends_with("/reports/Q1%20dir/lit%2520file"),
             "ReplacePrefixMatch failed to preserve single encoding of literal percent in suffix: {resp_lit}"
         );
 
-        let redir_full = raw_http1_exchange(
-            proxy_addr,
-            "GET /redir-full HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let redir_full = test_get(proxy_addr, "/redir-full", "shop.test").await;
         assert!(
             redir_full.starts_with("HTTP/1.1 302")
                 && redir_full.contains("location: http://shop.test/reports/Q1%20summary\r\n"),
             "RequestRedirect ReplaceFullPath double-encoded Location: {redir_full}"
         );
 
-        let redir_prefix = raw_http1_exchange(
-            proxy_addr,
-            "GET /redir-prefix/sub%20file HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let redir_prefix = test_get(proxy_addr, "/redir-prefix/sub%20file", "shop.test").await;
         assert!(
             redir_prefix.starts_with("HTTP/1.1 302")
                 && redir_prefix
                     .contains("location: http://shop.test/reports/Q1%20dir/sub%20file\r\n"),
             "RequestRedirect ReplacePrefixMatch double-encoded Location: {redir_prefix}"
         );
-
-        srv.abort();
     }
 
     #[tokio::test]
@@ -5980,59 +4372,31 @@ http {{
         let file_path = dir.path().join("asset.bin");
         std::fs::write(&file_path, b"AAAABBBB").unwrap();
 
-        let listen_addr: SocketAddr = "127.0.0.1:18279".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        let route = Arc::new(crate::model::Route {
-            id: "static-if-match".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::NginxPrefix("/".into()),
-            action: Action::Static,
-            settings: crate::model::Settings {
+        let route = test_route(
+            "static-if-match",
+            PathMatch::NginxPrefix("/".into()),
+            Action::Static,
+            crate::model::Settings {
                 root: dir.path().to_path_buf(),
                 access_log: None,
                 ..Default::default()
             },
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::new(),
-        });
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![route],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        );
+        let (proxy_addr, _listener) =
+            start_routes_proxy(addr("127.0.0.1:18279"), vec![], vec![route]).await;
 
-        let first = raw_http1_exchange(
+        let first = test_get_headers(
             proxy_addr,
-            "GET /asset.bin HTTP/1.1\r\nHost: static.test\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n",
+            "/asset.bin",
+            "static.test",
+            "Range: bytes=0-3\r\n",
         )
         .await;
         assert!(
             first.starts_with("HTTP/1.1 206") && first.ends_with("AAAA"),
             "{first}"
         );
-        let etag_v1 = first
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("etag").then(|| v.trim().to_owned())
-            })
-            .expect("missing ETag");
+        let etag_v1 = raw_header(&first, "etag").expect("missing ETag");
 
         // Atomically replace with CCCCDDDD.
         let tmp = dir.path().join("asset.tmp");
@@ -6040,11 +4404,11 @@ http {{
         std::fs::rename(&tmp, &file_path).unwrap();
 
         // Range request with stale If-Match must return 412 (never 206 DDDD).
-        let stale_range = raw_http1_exchange(
+        let stale_range = test_get_headers(
             proxy_addr,
-            &format!(
-                "GET /asset.bin HTTP/1.1\r\nHost: static.test\r\nIf-Match: {etag_v1}\r\nRange: bytes=4-7\r\nConnection: close\r\n\r\n"
-            ),
+            "/asset.bin",
+            "static.test",
+            &format!("If-Match: {etag_v1}\r\nRange: bytes=4-7\r\n"),
         )
         .await;
         assert!(
@@ -6053,11 +4417,11 @@ http {{
         );
 
         // Plain GET (without Range) with stale If-Match must also bypass fast path and return 412.
-        let stale_plain = raw_http1_exchange(
+        let stale_plain = test_get_headers(
             proxy_addr,
-            &format!(
-                "GET /asset.bin HTTP/1.1\r\nHost: static.test\r\nIf-Match: {etag_v1}\r\nConnection: close\r\n\r\n"
-            ),
+            "/asset.bin",
+            "static.test",
+            &format!("If-Match: {etag_v1}\r\n"),
         )
         .await;
         assert!(
@@ -6068,341 +4432,129 @@ http {{
 
     #[tokio::test]
     async fn gateway_prefix_rewrite_and_host_redirect_preserve_encoded_slashes() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let req_path = text
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let (status, body) = if req_path == "/archive/acct%2F42" {
-                        ("200 OK", req_path)
-                    } else {
-                        ("404 Not Found", req_path)
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let listen_addr: SocketAddr = "127.0.0.1:18280".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "archive".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "archive.default.svc".into(),
-                "archive.default.svc:80".into(),
-            )),
-        );
-
-        let make_route =
-            |id: &str, prefix: &str, rule_idx: usize, policy: crate::gateway::Policy| {
-                let route = Arc::new(crate::model::Route {
-                    id: id.into(),
-                    metrics: Default::default(),
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::IngressPrefix(prefix.into()),
-                    action: Action::Unavailable,
-                    settings: crate::model::Settings {
-                        gateway: Some(policy),
-                        ..Default::default()
-                    },
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: BTreeMap::from([("archive".into(), "archive".into())]),
-                });
-                let entry = crate::gateway::routes::Entry {
-                    hostname: String::new(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: prefix.into(),
-                        }),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "archive".into(),
-                        rule_idx,
-                        0,
-                    ),
-                    route_id: route.id.clone(),
-                    route: route.clone(),
-                };
-                (route, entry)
+        let up_addr = spawn_http_mock(|_, text| {
+            let req_path = raw_request_path(&text);
+            let status = if req_path == "/archive/acct%2F42" {
+                "200 OK"
+            } else {
+                "404 Not Found"
             };
+            http_resp(status, "", req_path)
+        })
+        .await;
 
-        let (r_rw, e_rw) = make_route(
-            "gw-prefix-slash",
-            "/prefix",
-            0,
-            crate::gateway::Policy {
-                backends: vec![(Some("archive".into()), 1)],
-                rewrite: Some(crate::gateway::spec::Rewrite {
-                    hostname: None,
-                    path: Some(crate::gateway::spec::PathModifier {
-                        type_: "ReplacePrefixMatch".into(),
-                        replace_full_path: None,
-                        replace_prefix_match: Some("/archive".into()),
-                    }),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-        let (r_host_redir, e_host_redir) = make_route(
-            "gw-host-redir",
-            "/keep",
-            1,
-            crate::gateway::Policy {
-                redirect: Some(crate::gateway::spec::Redirect {
-                    scheme: None,
-                    hostname: Some("moved.test".into()),
-                    port: None,
-                    path: None,
-                    status_code: Some(302),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-        let (r_prefix_redir, e_prefix_redir) = make_route(
-            "gw-prefix-redir",
-            "/redir-prefix",
-            2,
-            crate::gateway::Policy {
-                redirect: Some(crate::gateway::spec::Redirect {
-                    scheme: None,
-                    hostname: Some("moved.test".into()),
-                    port: None,
-                    path: Some(crate::gateway::spec::PathModifier {
-                        type_: "ReplacePrefixMatch".into(),
-                        replace_full_path: None,
-                        replace_prefix_match: Some("/archive".into()),
-                    }),
-                    status_code: Some(302),
-                }),
-                listener_port: 80,
-                ..Default::default()
-            },
-        );
-
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![e_rw, e_host_redir, e_prefix_redir],
-        }];
-        snapshot.gateway = Some(routing);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![r_rw, r_host_redir, r_prefix_redir],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
-
-        let resp_rw = raw_http1_exchange(
-            proxy_addr,
-            "GET /prefix/acct%2F42 HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
+        let rules = [
+            gw_rule(
+                "gw-prefix-slash",
+                "/prefix",
+                Some("archive"),
+                0,
+                crate::gateway::Policy {
+                    backends: vec![(Some("archive".into()), 1)],
+                    rewrite: Some(gw_rewrite(None, Some(gw_replace_prefix("/archive")))),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+            gw_rule(
+                "gw-host-redir",
+                "/keep",
+                Some("archive"),
+                1,
+                crate::gateway::Policy {
+                    redirect: Some(gw_redirect_302(Some("moved.test"), None)),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+            gw_rule(
+                "gw-prefix-redir",
+                "/redir-prefix",
+                Some("archive"),
+                2,
+                crate::gateway::Policy {
+                    redirect: Some(gw_redirect_302(
+                        Some("moved.test"),
+                        Some(gw_replace_prefix("/archive")),
+                    )),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let (routes, entries): (Vec<_>, Vec<_>) = rules.into_iter().unzip();
+        let (proxy_addr, _listener) = start_gw_proxy(
+            addr("127.0.0.1:18280"),
+            false,
+            vec![("archive", gw_svc_backend(up_addr, "archive"))],
+            routes,
+            entries,
         )
         .await;
+
+        let resp_rw = test_get(proxy_addr, "/prefix/acct%2F42", "shop.test").await;
         assert!(
             resp_rw.starts_with("HTTP/1.1 200 OK") && resp_rw.ends_with("/archive/acct%2F42"),
             "ReplacePrefixMatch decoded %2F in suffix: {resp_rw}"
         );
 
-        let resp_enc_prefix = raw_http1_exchange(
-            proxy_addr,
-            "GET /pre%66ix/acct%2F42 HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp_enc_prefix = test_get(proxy_addr, "/pre%66ix/acct%2F42", "shop.test").await;
         assert!(
             resp_enc_prefix.starts_with("HTTP/1.1 200 OK")
                 && resp_enc_prefix.ends_with("/archive/acct%2F42"),
             "encoded prefix rewrite lost %2F in suffix: {resp_enc_prefix}"
         );
 
-        let resp_host = raw_http1_exchange(
-            proxy_addr,
-            "GET /keep/acct%2F42?x=1 HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp_host = test_get(proxy_addr, "/keep/acct%2F42?x=1", "shop.test").await;
         assert!(
             resp_host.starts_with("HTTP/1.1 302")
                 && resp_host.contains("location: http://moved.test/keep/acct%2F42?x=1\r\n"),
             "host-only redirect decoded %2F: {resp_host}"
         );
 
-        let resp_predir = raw_http1_exchange(
-            proxy_addr,
-            "GET /redir-prefix/acct%2F42 HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let resp_predir = test_get(proxy_addr, "/redir-prefix/acct%2F42", "shop.test").await;
         assert!(
             resp_predir.starts_with("HTTP/1.1 302")
                 && resp_predir.contains("location: http://moved.test/archive/acct%2F42\r\n"),
             "prefix redirect decoded %2F: {resp_predir}"
         );
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn write_location_relative_and_full_url_with_port_invalidate_cached_entry() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let version = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let version = Arc::new(AtomicUsize::new(1));
         let next_location = Arc::new(std::sync::Mutex::new(String::from("item")));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
         let version_srv = version.clone();
         let location_srv = next_location.clone();
-        let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = upstream.accept().await {
-                let version = version_srv.clone();
-                let location = location_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if text.starts_with("POST /catalog/edit ") {
-                        version.fetch_add(1, Ordering::AcqRel);
-                        let loc = location.lock().unwrap().clone();
-                        let resp = format!(
-                            "HTTP/1.1 201 Created\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    } else {
-                        let body = format!("version{}", version.load(Ordering::Acquire));
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
+        let up_addr = spawn_http_mock(move |_, text| {
+            if text.starts_with("POST /catalog/edit ") {
+                version_srv.fetch_add(1, Ordering::AcqRel);
+                let loc = location_srv.lock().unwrap().clone();
+                http_resp("201 Created", &format!("Location: {loc}\r\n"), "")
+            } else {
+                let body = format!("version{}", version_srv.load(Ordering::Acquire));
+                http_resp("200 OK", "Cache-Control: max-age=60\r\n", &body)
             }
-        });
+        })
+        .await;
 
-        let cache_dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "loc-inval".into(),
-            path: cache_dir.path().to_path_buf(),
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-            levels: vec![1, 2],
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18281".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "catalog".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "catalog".into(),
-                "catalog".into(),
-            )),
-        );
-        let mut settings = crate::model::Settings::default();
-        settings.proxy.cache = Some("loc-inval".into());
-        settings.proxy.zone = Some(zone_cfg);
-        settings.response_headers.push(crate::model::AddedHeader {
-            name: "X-Cache".into(),
-            value: "$upstream_cache_status".into(),
-            always: true,
-        });
-        let route = Arc::new(crate::model::Route {
-            id: "catalog".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::NginxPrefix("/catalog".into()),
-            action: Action::Proxy {
-                backend: "catalog".into(),
-                uri: None,
-            },
-            settings,
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("catalog".into(), "catalog".into())]),
-        });
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![route],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        let (_cache_dir, proxy_addr, _listener) = start_single_backend_cache_proxy(
+            addr("127.0.0.1:18281"),
+            up_addr,
+            "loc-inval",
+            "/catalog",
+            |_| {},
+        )
+        .await;
         let host_with_port = format!("127.0.0.1:{}", proxy_addr.port());
 
         // Warm /catalog/item -> version1.
-        let g1 = raw_http1_exchange(
-            proxy_addr,
-            &format!(
-                "GET /catalog/item HTTP/1.1\r\nHost: {host_with_port}\r\nConnection: close\r\n\r\n"
-            ),
-        )
-        .await;
+        let g1 = test_get(proxy_addr, "/catalog/item", &host_with_port).await;
         assert!(
             g1.contains("x-cache: MISS") && g1.ends_with("version1"),
             "{g1}"
         );
-        let g2 = raw_http1_exchange(
-            proxy_addr,
-            &format!(
-                "GET /catalog/item HTTP/1.1\r\nHost: {host_with_port}\r\nConnection: close\r\n\r\n"
-            ),
-        )
-        .await;
+        let g2 = test_get(proxy_addr, "/catalog/item", &host_with_port).await;
         assert!(
             g2.contains("x-cache: HIT") && g2.ends_with("version1"),
             "{g2}"
@@ -6410,19 +4562,9 @@ http {{
 
         // 1. Relative Location "item" from POST /catalog/edit resolves to /catalog/item -> invalidates.
         *next_location.lock().unwrap() = "item".into();
-        let p1 = raw_http1_exchange(
-            proxy_addr,
-            &format!("POST /catalog/edit HTTP/1.1\r\nHost: {host_with_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        )
-        .await;
+        let p1 = test_req(proxy_addr, "POST", "/catalog/edit", &host_with_port, "", "").await;
         assert!(p1.starts_with("HTTP/1.1 201"), "{p1}");
-        let g3 = raw_http1_exchange(
-            proxy_addr,
-            &format!(
-                "GET /catalog/item HTTP/1.1\r\nHost: {host_with_port}\r\nConnection: close\r\n\r\n"
-            ),
-        )
-        .await;
+        let g3 = test_get(proxy_addr, "/catalog/item", &host_with_port).await;
         assert!(
             g3.contains("x-cache: MISS") && g3.ends_with("version2"),
             "relative Location must invalidate resolved sibling URI: {g3}"
@@ -6430,19 +4572,9 @@ http {{
 
         // 2. Full same-origin URL with explicit listening port -> invalidates.
         *next_location.lock().unwrap() = format!("http://{host_with_port}/catalog/item");
-        let p2 = raw_http1_exchange(
-            proxy_addr,
-            &format!("POST /catalog/edit HTTP/1.1\r\nHost: {host_with_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        )
-        .await;
+        let p2 = test_req(proxy_addr, "POST", "/catalog/edit", &host_with_port, "", "").await;
         assert!(p2.starts_with("HTTP/1.1 201"), "{p2}");
-        let g4 = raw_http1_exchange(
-            proxy_addr,
-            &format!(
-                "GET /catalog/item HTTP/1.1\r\nHost: {host_with_port}\r\nConnection: close\r\n\r\n"
-            ),
-        )
-        .await;
+        let g4 = test_get(proxy_addr, "/catalog/item", &host_with_port).await;
         assert!(
             g4.contains("x-cache: MISS") && g4.ends_with("version3"),
             "full same-origin Location with port must invalidate cache: {g4}"
@@ -6454,199 +4586,85 @@ http {{
             "http://127.0.0.1:9999/catalog/item".to_owned(),
         ] {
             *next_location.lock().unwrap() = foreign;
-            let p_foreign = raw_http1_exchange(
-                proxy_addr,
-                &format!("POST /catalog/edit HTTP/1.1\r\nHost: {host_with_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-            )
-            .await;
+            let p_foreign =
+                test_req(proxy_addr, "POST", "/catalog/edit", &host_with_port, "", "").await;
             assert!(p_foreign.starts_with("HTTP/1.1 201"), "{p_foreign}");
-            let g_cached = raw_http1_exchange(
-                proxy_addr,
-                &format!("GET /catalog/item HTTP/1.1\r\nHost: {host_with_port}\r\nConnection: close\r\n\r\n"),
-            )
-            .await;
+            let g_cached = test_get(proxy_addr, "/catalog/item", &host_with_port).await;
             assert!(
                 g_cached.contains("x-cache: HIT") && g_cached.ends_with("version3"),
                 "foreign-origin Location must not invalidate cache: {g_cached}"
             );
         }
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn http2_gateway_vary_host_isolates_sites_and_preserves_explicit_port_upstream() {
-        use http_body_util::BodyExt;
-        use std::sync::atomic::AtomicUsize;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = upstream.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = hits.clone();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = upstream.accept().await else {
-                    break;
-                };
-                let hits = hits_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let host = req
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("host").then(|| v.trim().to_owned())
-                        })
-                        .unwrap_or_default();
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    let (status, body) = if path == "/report" {
-                        if host == "reports.example:8080" {
-                            ("200 OK", format!("report-ok:{host}"))
-                        } else {
-                            ("404 Not Found", format!("wrong-host:{host}"))
-                        }
-                    } else {
-                        ("200 OK", format!("site:{host}"))
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nVary: Host\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                    let _ = s.shutdown().await;
-                });
-            }
-        });
+        let up_addr = spawn_http_mock(move |_, req| {
+            let host = raw_header(&req, "host").unwrap_or_default();
+            let path = raw_request_path(&req);
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if path == "/report" {
+                if host == "reports.example:8080" {
+                    ("200 OK", format!("report-ok:{host}"))
+                } else {
+                    ("404 Not Found", format!("wrong-host:{host}"))
+                }
+            } else {
+                ("200 OK", format!("site:{host}"))
+            };
+            http_resp(status, "Vary: Host\r\nCache-Control: max-age=60\r\n", &body)
+        })
+        .await;
 
         let dir = tempfile::tempdir().unwrap();
-        let zone_cfg = crate::cache::ZoneConfig {
-            name: "h2-vary-host".into(),
-            path: dir.path().to_path_buf(),
-            levels: vec![1, 2],
-            keys_size: 1024 * 1024,
-            max_size: 4 * 1024 * 1024,
-            inactive: Duration::from_secs(60),
-        };
-        let listen_addr: SocketAddr = "127.0.0.1:18282".parse().unwrap();
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: true,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
-        snapshot.backends.insert(
-            "gw:catalog".into(),
-            Arc::new(crate::backend::Backend::new(
-                vec![crate::model::Endpoint {
-                    address: up_addr,
-                    weight: 1,
-                }],
-                false,
-                "catalog.default.svc".into(),
-                "catalog.default.svc:80".into(),
-            )),
-        );
-
         let gw_policy = crate::gateway::Policy {
             backends: vec![(Some("gw:catalog".into()), 1)],
             listener_port: 80,
             ..Default::default()
         };
-        let mut cached_settings = crate::model::Settings {
-            gateway: Some(gw_policy.clone()),
-            ..Default::default()
-        };
-        cached_settings.proxy.cache = Some("h2-vary-host".into());
-        cached_settings.proxy.zone = Some(zone_cfg);
-        cached_settings
-            .response_headers
-            .push(crate::model::AddedHeader {
-                name: "X-Cache".into(),
-                value: "$upstream_cache_status".into(),
-                always: true,
-            });
-        let cached_route = Arc::new(crate::model::Route {
-            id: "gw-catalog".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/catalog".into()),
-            action: Action::Unavailable,
-            settings: cached_settings,
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("gw:catalog".into(), "gw:catalog".into())]),
-        });
-        let report_route = Arc::new(crate::model::Route {
-            id: "gw-report".into(),
-            metrics: Default::default(),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::IngressPrefix("/report".into()),
-            action: Action::Unavailable,
-            settings: crate::model::Settings {
+        let mut cached_settings =
+            test_cache_settings(test_cache_zone("h2-vary-host", &dir), |_| {});
+        cached_settings.gateway = Some(gw_policy.clone());
+        let cached_route = gw_route(
+            "gw-catalog",
+            "/catalog",
+            Some("gw:catalog"),
+            cached_settings,
+        );
+        let report_route = gw_route(
+            "gw-report",
+            "/report",
+            Some("gw:catalog"),
+            crate::model::Settings {
                 gateway: Some(gw_policy),
                 ..Default::default()
             },
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("gw:catalog".into(), "gw:catalog".into())]),
-        });
-        let make_entry =
-            |host: &str, prefix: &str, rule_idx: usize, route: Arc<crate::model::Route>| {
-                crate::gateway::routes::Entry {
-                    hostname: host.into(),
-                    matcher: crate::gateway::spec::Match {
-                        path: Some(crate::gateway::spec::Path {
-                            type_: "PathPrefix".into(),
-                            value: prefix.into(),
-                        }),
-                        ..Default::default()
-                    },
-                    grpc: false,
-                    order: (
-                        "2026-01-01T00:00:00Z".into(),
-                        "default".into(),
-                        "catalog".into(),
-                        rule_idx,
-                        0,
-                    ),
-                    route_id: route.id.clone(),
-                    route,
-                }
-            };
-        let mut routing = crate::gateway::routes::Routing::default();
-        routing.listeners = vec![crate::gateway::routes::ListenerRoutes {
-            address: listen_addr,
-            hostname: String::new(),
-            entries: vec![
-                make_entry("en.catalog.test", "/catalog", 0, cached_route.clone()),
-                make_entry("fr.catalog.test", "/catalog", 1, cached_route.clone()),
-                make_entry("reports.example", "/report", 2, report_route.clone()),
+        );
+
+        let (proxy_addr, _listener) = start_gw_proxy(
+            addr("127.0.0.1:18282"),
+            true,
+            vec![("gw:catalog", gw_svc_backend(up_addr, "catalog"))],
+            vec![cached_route.clone(), report_route.clone()],
+            vec![
+                gw_entry(
+                    "en.catalog.test",
+                    gw_path_match("/catalog"),
+                    0,
+                    cached_route.clone(),
+                ),
+                gw_entry(
+                    "fr.catalog.test",
+                    gw_path_match("/catalog"),
+                    1,
+                    cached_route,
+                ),
+                gw_entry("reports.example", gw_path_match("/report"), 2, report_route),
             ],
-        }];
-        snapshot.gateway = Some(routing);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec![String::new()],
-            default: true,
-            ingress: false,
-            routes: vec![cached_route, report_route],
-            rewrites: vec![],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+        )
+        .await;
 
         let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let (mut sender, conn) =
@@ -6714,17 +4732,12 @@ http {{
             (200, String::new(), "report-ok:reports.example:8080".into()),
             "HTTP/2 upstream Host must preserve explicit port from :authority"
         );
-        let h1 = raw_http1_exchange(
-            proxy_addr,
-            "GET /report HTTP/1.1\r\nHost: reports.example:8080\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let h1 = test_get(proxy_addr, "/report", "reports.example:8080").await;
         assert!(
             h1.starts_with("HTTP/1.1 200") && h1.ends_with("report-ok:reports.example:8080"),
             "{h1}"
         );
 
         conn_task.abort();
-        srv.abort();
     }
 }

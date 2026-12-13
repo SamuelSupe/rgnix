@@ -22,6 +22,26 @@ pub enum Balance {
     Hash(Key),
     Sticky(String),
 }
+impl Balance {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "round_robin" => Ok(Self::RoundRobin),
+            "least_conn" => Ok(Self::LeastConnections),
+            _ if let Some(cookie) = value.strip_prefix("sticky ") => {
+                http::header::HeaderName::from_bytes(cookie.as_bytes())?;
+                ensure!(cookie.len() <= 64, "affinity cookie name exceeds 64 bytes");
+                Ok(Self::Sticky(cookie.into()))
+            }
+            _ => Ok(Self::Hash(Key::parse(
+                value.strip_prefix("hash ").ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "balance expects round_robin, least_conn, sticky COOKIE or hash KEY"
+                    )
+                })?,
+            )?)),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HealthCheck {
     pub path: String,
@@ -150,6 +170,7 @@ pub struct Backend {
     counters: Arc<BackendCounters>,
     endpoint_count: AtomicUsize,
     pool: Mutex<Pool>,
+    fast_selection: arc_swap::ArcSwapOption<Selection>,
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
     http_probe_client: OnceLock<reqwest::Client>,
 }
@@ -312,6 +333,7 @@ impl Backend {
             counters: Arc::new(BackendCounters::default()),
             endpoint_count: AtomicUsize::new(pool.endpoints.len()),
             pool: Mutex::new(pool),
+            fast_selection: arc_swap::ArcSwapOption::empty(),
             fixed_endpoint: OnceLock::new(),
             http_probe_client: OnceLock::new(),
         }
@@ -630,6 +652,7 @@ impl Backend {
             self.endpoint_count
                 .store(pool.endpoints.len(), Ordering::Relaxed);
             pool.selection = None;
+            self.fast_selection.store(None);
             pool.swrr_primary.clear();
             pool.swrr_subsets.clear();
         }

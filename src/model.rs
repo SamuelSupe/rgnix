@@ -14,6 +14,22 @@ pub struct Listener {
     pub tls_policy: crate::tls_policy::TlsPolicy,
 }
 
+impl Listener {
+    /// Returns true when two listeners share the exact same socket binding and
+    /// transport framing options (ignoring hot-reloadable `tls_policy`).
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.tls == other.tls
+            && self.http2 == other.http2
+            && self.proxy_protocol == other.proxy_protocol
+            && self.proxy_trusted == other.proxy_trusted
+    }
+
+    pub fn same_bindings(a: &[Self], b: &[Self]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_binding(y))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Endpoint {
     pub address: SocketAddr,

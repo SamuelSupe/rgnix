@@ -475,11 +475,10 @@ impl Drop for Reservation<'_> {
 }
 
 enum ShardLock<'a> {
-    One(usize, MutexGuard<'a, Table>),
+    One(MutexGuard<'a, Table>),
     Two {
         low_idx: usize,
         low: MutexGuard<'a, Table>,
-        high_idx: usize,
         high: MutexGuard<'a, Table>,
     },
 }
@@ -493,12 +492,11 @@ impl<'a> ShardLock<'a> {
                 Self::Two {
                     low_idx: lo,
                     low: g_lo,
-                    high_idx: hi,
                     high: g_hi,
                 }
             }
             (Some(i), _) | (None, Some(i)) => {
-                Self::One(i, shards[i].0.lock().unwrap_or_else(|e| e.into_inner()))
+                Self::One(shards[i].0.lock().unwrap_or_else(|e| e.into_inner()))
             }
             (None, None) => unreachable!(),
         }
@@ -507,10 +505,8 @@ impl<'a> ShardLock<'a> {
     fn contains(&self, key: BucketKey) -> bool {
         let idx = shard_idx(key);
         match self {
-            Self::One(_, g) => g.buckets.contains_key(&key),
-            Self::Two {
-                low_idx, low, high, ..
-            } => {
+            Self::One(g) => g.buckets.contains_key(&key),
+            Self::Two { low_idx, low, high } => {
                 if idx == *low_idx {
                     low.buckets.contains_key(&key)
                 } else {
@@ -523,10 +519,8 @@ impl<'a> ShardLock<'a> {
     fn table_mut(&mut self, key: BucketKey) -> &mut Table {
         let idx = shard_idx(key);
         match self {
-            Self::One(_, g) => g,
-            Self::Two {
-                low_idx, low, high, ..
-            } => {
+            Self::One(g) => g,
+            Self::Two { low_idx, low, high } => {
                 if idx == *low_idx {
                     low
                 } else {
@@ -537,17 +531,8 @@ impl<'a> ShardLock<'a> {
     }
     fn evict_locked(&mut self, now: Instant) -> usize {
         match self {
-            Self::One(_, g) => g.evict_expired(now),
+            Self::One(g) => g.evict_expired(now),
             Self::Two { low, high, .. } => low.evict_expired(now) + high.evict_expired(now),
-        }
-    }
-    #[inline]
-    fn is_locked(&self, idx: usize) -> bool {
-        match self {
-            Self::One(i, _) => *i == idx,
-            Self::Two {
-                low_idx, high_idx, ..
-            } => idx == *low_idx || idx == *high_idx,
         }
     }
 }
@@ -605,17 +590,17 @@ impl Limiter {
         let now = Instant::now();
         let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
         let need_rate = rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
-        let needed = usize::from(need_conc) + usize::from(need_rate);
+        let mut needed = usize::from(need_conc) + usize::from(need_rate);
         if needed > 0 && !self.try_reserve_slots(needed, capacity) {
             let freed = guards.evict_locked(now);
             if freed > 0 {
                 self.total.fetch_sub(freed, Ordering::AcqRel);
             }
             if !self.try_reserve_slots(needed, capacity) {
+                // Drop held shard locks before sweeping other shards one-by-one to prevent
+                // AB-BA deadlocks under concurrent capacity saturation.
+                drop(guards);
                 for idx in 0..SHARDS {
-                    if guards.is_locked(idx) {
-                        continue;
-                    }
                     let removed = self.shards[idx]
                         .0
                         .lock()
@@ -623,12 +608,17 @@ impl Limiter {
                         .evict_expired(now);
                     if removed > 0 {
                         self.total.fetch_sub(removed, Ordering::AcqRel);
-                        if self.try_reserve_slots(needed, capacity) {
+                        if self.total.load(Ordering::Acquire) + needed <= capacity {
                             break;
                         }
                     }
                 }
-                if !self.try_reserve_slots(needed, capacity) {
+                guards = ShardLock::lock(&self.shards, conc_id, rate_id);
+                let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
+                let need_rate =
+                    rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
+                needed = usize::from(need_conc) + usize::from(need_rate);
+                if needed > 0 && !self.try_reserve_slots(needed, capacity) {
                     return Err(503);
                 }
             }

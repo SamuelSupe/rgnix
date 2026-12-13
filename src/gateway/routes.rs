@@ -639,6 +639,7 @@ impl Match {
                 .path
                 .strip_prefix('/')
                 .and_then(|p| p.split_once('/'))
+                .filter(|(svc, meth)| !svc.is_empty() && !meth.is_empty() && !meth.contains('/'))
             else {
                 return false;
             };

@@ -22,9 +22,13 @@ impl RequestHeaders {
     }
 
     pub(crate) fn from_gateway(headers: &http::HeaderMap) -> Self {
+        // Avoid eager BTreeMap/String allocations for standard UTF-8 headers; only
+        // materialize lossy fallbacks for rare non-UTF-8 first values.
         let mut values = BTreeMap::new();
         for name in headers.keys() {
-            if let Some(v) = headers.get(name) {
+            if let Some(v) = headers.get(name)
+                && v.to_str().is_err()
+            {
                 values.insert(
                     name.as_str().into(),
                     String::from_utf8_lossy(v.as_bytes()).into_owned(),
@@ -80,16 +84,17 @@ impl RequestHeaders {
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        if self.first_value || self.source.is_none() {
-            return self.values.get(name).map(String::as_str);
+        if let Some(val) = self.values.get(name) {
+            return Some(val.as_str());
         }
         match &self.source {
+            Some(headers) if self.first_value => headers.get(name).and_then(|v| v.to_str().ok()),
             Some(headers) => headers
                 .get_all(name)
                 .iter()
                 .filter_map(|v| v.to_str().ok())
                 .next_back(),
-            None => self.values.get(name).map(String::as_str),
+            None => None,
         }
     }
 
@@ -161,7 +166,7 @@ impl RequestHeaders {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        let use_values = self.first_value || self.source.is_none();
+        let use_values = self.source.is_none();
         self.values
             .iter()
             .take(if use_values { usize::MAX } else { 0 })
@@ -202,21 +207,33 @@ impl RequestHeaders {
 
     fn materialize(&mut self) {
         if self.source.is_some() {
-            if !self.first_value {
-                self.values = self.to_map();
-            }
+            self.values = self.to_map();
             self.source = None;
             self.first_value = false;
         }
     }
 
     pub fn insert(&mut self, name: String, value: String) {
-        self.materialize();
+        if let Some(headers) = &mut self.source {
+            if let (Ok(hname), Ok(hval)) = (
+                http::header::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(&value),
+            ) {
+                headers.insert(hname, hval);
+                self.values.remove(&name);
+                return;
+            }
+            self.materialize();
+        }
         self.values.insert(name, value);
     }
 
     pub fn remove(&mut self, name: &str) {
-        self.materialize();
+        if let Some(headers) = &mut self.source {
+            headers.remove(name);
+            self.values.remove(name);
+            return;
+        }
         self.values.remove(name);
     }
 }

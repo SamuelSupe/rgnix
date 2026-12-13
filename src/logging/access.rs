@@ -35,34 +35,37 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    pub const ALLOWED_FIELDS: [&'static str; 22] = [
+        "timestamp",
+        "client",
+        "method",
+        "uri",
+        "protocol",
+        "status",
+        "bytes",
+        "referer",
+        "user_agent",
+        "route",
+        "backend",
+        "upstream",
+        "config",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "upstream_span_id",
+        "trace_sampled",
+        "grpc_status",
+        "ssl_protocol",
+        "ssl_cipher",
+        "ssl_curve",
+    ];
     pub fn validate_fields(&self) -> Result<()> {
         ensure!(
-            self.fields.len() <= 20
-                && self.fields.iter().all(|f| [
-                    "timestamp",
-                    "client",
-                    "method",
-                    "uri",
-                    "protocol",
-                    "status",
-                    "bytes",
-                    "referer",
-                    "user_agent",
-                    "route",
-                    "backend",
-                    "upstream",
-                    "config",
-                    "trace_id",
-                    "span_id",
-                    "parent_span_id",
-                    "upstream_span_id",
-                    "trace_sampled",
-                    "grpc_status",
-                    "ssl_protocol",
-                    "ssl_cipher",
-                    "ssl_curve"
-                ]
-                .contains(&f.as_str())),
+            self.fields.len() <= Self::ALLOWED_FIELDS.len()
+                && self
+                    .fields
+                    .iter()
+                    .all(|f| Self::ALLOWED_FIELDS.contains(&f.as_str())),
             "unsupported access log field"
         );
         ensure!(

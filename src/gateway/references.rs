@@ -19,6 +19,32 @@ pub(crate) fn find<'a>(
 pub(super) fn text<'a>(value: &'a Value, name: &str, fallback: &'a str) -> &'a str {
     value.get(name).and_then(Value::as_str).unwrap_or(fallback)
 }
+
+fn matches_route_kind(reference: &Value, kind: &str) -> bool {
+    text(reference, "group", GROUP) == GROUP && text(reference, "kind", "") == kind
+}
+
+pub(super) fn listener_route_kinds(listener: &Value) -> (Vec<&'static str>, bool) {
+    const KINDS: [&str; 2] = ["HTTPRoute", "GRPCRoute"];
+    if !matches!(text(listener, "protocol", ""), "HTTP" | "HTTPS") {
+        return (Vec::new(), false);
+    }
+    let Some(requested) = listener["allowedRoutes"]["kinds"]
+        .as_array()
+        .filter(|kinds| !kinds.is_empty())
+    else {
+        return (KINDS.to_vec(), false);
+    };
+    let kinds = KINDS
+        .into_iter()
+        .filter(|kind| requested.iter().any(|r| matches_route_kind(r, kind)))
+        .collect();
+    let invalid = requested
+        .iter()
+        .any(|reference| !KINDS.iter().any(|kind| matches_route_kind(reference, kind)));
+    (kinds, invalid)
+}
+
 pub(crate) fn permitted(
     resources: &Resources,
     from_ns: &str,
@@ -61,9 +87,10 @@ pub(crate) fn allows(
 ) -> bool {
     let allowed = &listener["allowedRoutes"];
     if let Some(kinds) = allowed["kinds"].as_array()
+        && !kinds.is_empty()
         && !kinds
             .iter()
-            .any(|k| text(k, "group", GROUP) == GROUP && text(k, "kind", "") == kind)
+            .any(|reference| matches_route_kind(reference, kind))
     {
         return false;
     }
@@ -161,7 +188,7 @@ pub(super) fn certificate(
             "only TLS termination is supported"
         );
         ensure!(
-            listener["tls"].get("options").is_none(),
+            listener["tls"].get("options").is_none_or(Value::is_null),
             "TLS options are unsupported"
         );
         let refs = listener["tls"]["certificateRefs"]

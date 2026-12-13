@@ -1315,3 +1315,390 @@ fn bench_p21_rollout_and_rls_hotpath() {
         uncached_rls_dt.as_secs_f64() / cached_rls_dt.as_secs_f64().max(1e-9)
     );
 }
+
+/// P22: Wasm v2 `host_regex_match` thread-local `Arc<BoundedRegex>` cache vs per-call compile.
+#[ignore]
+#[test]
+fn bench_p22_v2_regex_cached_vs_recompile() {
+    let pat = r"^/api/v([0-9]+)/(orders|invoices|payments)/[a-f0-9-]{8,36}$";
+    let text = "/api/v2/orders/deadbeef-1234-5678";
+    let n = 10_000usize;
+
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let re = crate::regex_util::BoundedRegex::compile(pat, false).unwrap();
+        black_box(re.is_match(text));
+    }
+    let before_dt = t0.elapsed();
+
+    let _ = crate::regex_util::cached_arc(pat, false).unwrap();
+    let t1 = Instant::now();
+    for _ in 0..n {
+        let re = crate::regex_util::cached_arc(pat, false).unwrap();
+        black_box(re.is_match(text));
+    }
+    let after_dt = t1.elapsed();
+    println!(
+        "BENCH P22 v2_regex_match ({n} calls): compile={:.3} ms vs cached_arc={:.3} ms ({:.1}x speedup)",
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P23: `serve_full` RGL `FastRequestPlan` native eval vs fresh Wasmtime instantiate.
+#[ignore]
+#[test]
+fn bench_p23_serve_full_rgl_fast_plan_vs_wasm_instantiate() {
+    let src = r#"
+function on_request()
+  if req.header("x-canary") == "1" then
+    req.set_header("x-routed", "canary")
+    return route.proxy("canary")
+  end
+  return route.pass()
+end
+"#;
+    let compiler = crate::script::Compiler::new().unwrap();
+    let compiled = compiler.from_bytes(src.as_bytes(), false).unwrap();
+    let fast_plan = compiled.fast_request.as_ref().unwrap();
+    let mut hm = http::HeaderMap::new();
+    hm.insert("x-canary", http::HeaderValue::from_static("1"));
+    let req = Arc::new(RequestData {
+        method: "GET".into(),
+        host: "app.test".into(),
+        path: "/api/v1/items".into(),
+        headers: crate::script::RequestHeaders::from_http(&hm),
+        ..Default::default()
+    });
+    let n = 2_000usize;
+
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let (exec, out) = compiled.request_with_config(req.clone(), None).unwrap();
+        black_box(out);
+        drop(exec);
+    }
+    let before_dt = t0.elapsed();
+
+    let t1 = Instant::now();
+    for _ in 0..n {
+        let out = fast_plan.eval_request_data(&req).unwrap();
+        black_box(out);
+    }
+    let after_dt = t1.elapsed();
+    println!(
+        "BENCH P23 serve_full_rgl ({n} calls): wasm_instantiate={:.3} ms vs fast_plan={:.3} ms ({:.1}x speedup)",
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P24: Lock-free O(1) equal-weight RoundRobin on E=500 endpoints across 8 threads.
+#[ignore]
+#[test]
+fn bench_p24_backend_equal_rr_lockfree_500_endpoints() {
+    let e = 500usize;
+    let eps: Vec<Endpoint> = (0..e)
+        .map(|i| Endpoint {
+            address: SocketAddr::from(([10, 0, (i / 250) as u8, (i % 250) as u8], 8080)),
+            weight: 1,
+        })
+        .collect();
+    let backend = Arc::new(Backend::new(eps.clone(), false, "svc".into(), "svc".into()));
+    let _ = backend.select(""); // warm fast_selection
+
+    // Simulate legacy O(E) SWRR under single Mutex across 8 threads.
+    let threads = 8usize;
+    let per_thread = 25_000usize;
+    let legacy_state = Arc::new(std::sync::Mutex::new(vec![0i128; e]));
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let st = legacy_state.clone();
+            s.spawn(move || {
+                for _ in 0..per_thread {
+                    let mut cur = st.lock().unwrap();
+                    let mut best = 0usize;
+                    let mut best_w = i128::MIN;
+                    for (idx, w) in cur.iter_mut().enumerate() {
+                        *w += 1;
+                        if *w > best_w {
+                            best_w = *w;
+                            best = idx;
+                        }
+                    }
+                    cur[best] -= e as i128;
+                    black_box(best);
+                }
+            });
+        }
+    });
+    let before_dt = t0.elapsed();
+
+    let t1 = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let b = backend.clone();
+            s.spawn(move || {
+                for _ in 0..per_thread {
+                    let lease = b.select("").unwrap();
+                    black_box(lease.address);
+                    drop(lease);
+                }
+            });
+        }
+    });
+    let after_dt = t1.elapsed();
+    println!(
+        "BENCH P24 backend_rr_500ep_8t ({} ops): legacy_mutex_swrr={:.3} ms vs lockfree_o1={:.3} ms ({:.1}x speedup)",
+        threads * per_thread,
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P25: mTLS keep-alive `Policy::authorize` cached vs uncached OpenSSL X.509 verify.
+#[ignore]
+#[test]
+fn bench_p25_mtls_keepalive_verify_cached_vs_x509() {
+    use openssl::{
+        asn1::Asn1Time,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        stack::Stack,
+        x509::{X509Builder, X509NameBuilder, X509StoreContext, extension::BasicConstraints},
+    };
+    let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut ca_name = X509NameBuilder::new().unwrap();
+    ca_name.append_entry_by_text("CN", "Bench CA").unwrap();
+    let ca_name = ca_name.build();
+    let mut ca_b = X509Builder::new().unwrap();
+    ca_b.set_version(2).unwrap();
+    ca_b.set_subject_name(&ca_name).unwrap();
+    ca_b.set_issuer_name(&ca_name).unwrap();
+    ca_b.set_pubkey(&ca_key).unwrap();
+    ca_b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    ca_b.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+        .unwrap();
+    ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
+    let ca = ca_b.build();
+
+    let leaf_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut leaf_name = X509NameBuilder::new().unwrap();
+    leaf_name.append_entry_by_text("CN", "client").unwrap();
+    let leaf_name = leaf_name.build();
+    let mut leaf_b = X509Builder::new().unwrap();
+    leaf_b.set_version(2).unwrap();
+    leaf_b.set_subject_name(&leaf_name).unwrap();
+    leaf_b.set_issuer_name(&ca_name).unwrap();
+    leaf_b.set_pubkey(&leaf_key).unwrap();
+    leaf_b
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    leaf_b
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    leaf_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
+    let leaf = leaf_b.build();
+
+    let mut policy = crate::security::mtls::Policy {
+        mode: crate::security::mtls::Mode::Required,
+        ..Default::default()
+    };
+    policy
+        .set_ca(String::from_utf8(ca.to_pem().unwrap()).unwrap())
+        .unwrap();
+    let peer = crate::security::mtls::Peer::new(leaf, Stack::new().unwrap());
+    let store = policy.store.as_ref().unwrap();
+    let n = 5_000usize;
+
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let mut ctx = X509StoreContext::new().unwrap();
+        let ok = ctx
+            .init(store, &peer.leaf, &peer.chain, |c| c.verify_cert())
+            .unwrap();
+        assert!(ok);
+        black_box(ok);
+    }
+    let before_dt = t0.elapsed();
+
+    assert!(policy.authorize(Some(&peer)));
+    let t1 = Instant::now();
+    for _ in 0..n {
+        black_box(policy.authorize(Some(&peer)));
+    }
+    let after_dt = t1.elapsed();
+    println!(
+        "BENCH P25 mtls_keepalive_authorize ({n} reqs): x509_verify={:.3} ms vs cached={:.3} ms ({:.1}x speedup)",
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P28: Gateway `GatewayRegex` routing `RegexSet` vs linear `BoundedRegex::is_match` scan.
+#[ignore]
+#[test]
+fn bench_p28_gateway_regex_set_vs_linear() {
+    use crate::gateway::{
+        routes::{Entry, ListenerRoutes, Routing},
+        spec::Match,
+    };
+    let listen: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let n_routes = 256usize;
+    let mut entries = Vec::with_capacity(n_routes);
+    let mut regexes = Vec::with_capacity(n_routes);
+    for i in 0..n_routes {
+        let pat = format!(r"^/svc-{i}/v[0-9]+/items/[a-z0-9]+$");
+        let re = crate::regex_util::BoundedRegex::compile(&pat, false).unwrap();
+        regexes.push(re.clone());
+        let route = Arc::new(Route {
+            id: format!("r-{i}"),
+            metrics: std::sync::OnceLock::new(),
+            tenant: None,
+            rollout: None,
+            matcher: PathMatch::GatewayRegex(re),
+            action: Action::Return {
+                status: 200,
+                text: "ok".into(),
+            },
+            settings: Default::default(),
+            script: None,
+            plugin_config: None,
+            allowed_backends: BTreeMap::new(),
+        });
+        entries.push(Entry {
+            hostname: "api.test".into(),
+            matcher: Match::default(),
+            grpc: false,
+            order: (
+                format!("0:{:020}.000000000", 1_700_000_000 + i),
+                "app".into(),
+                format!("r-{i}"),
+                0,
+                0,
+            ),
+            route_id: format!("r-{i}"),
+            route,
+        });
+    }
+    let mut routing = Routing::default();
+    routing.listeners = vec![ListenerRoutes {
+        address: listen,
+        hostname: "api.test".into(),
+        entries,
+    }];
+    routing.reindex();
+
+    let req = RequestData {
+        method: "GET".into(),
+        host: "api.test".into(),
+        path: "/svc-255/v2/items/abc123".into(),
+        ..Default::default()
+    };
+    let iters = 5_000usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let hit = regexes.iter().position(|re| re.is_match(&req.path));
+        black_box(hit);
+    }
+    let before_dt = t0.elapsed();
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let hit = routing.route(listen, &req);
+        black_box(hit);
+    }
+    let after_dt = t1.elapsed();
+    println!(
+        "BENCH P28 gateway_regex_routing ({n_routes} routes, {iters} lookups): linear={:.3} ms vs regex_set={:.3} ms ({:.1}x speedup)",
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}
+
+/// P30: `Jwt::verify` sharded verified-token cache vs full RS256 asymmetric verify.
+#[ignore]
+#[test]
+fn bench_p30_jwt_verify_cached_vs_rs256() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    let pem = rsa.private_key_to_pem().unwrap();
+    let n_b64 = openssl::base64::encode_block(&rsa.n().to_vec())
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_owned();
+    let e_b64 = openssl::base64::encode_block(&rsa.e().to_vec())
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_owned();
+    let jwks = serde_json::json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "k1",
+            "use": "sig",
+            "alg": "RS256",
+            "n": n_b64,
+            "e": e_b64
+        }]
+    })
+    .to_string();
+    let spec = crate::security::jwt::Spec {
+        source: "file:///jwks.json".into(),
+        issuer: "https://issuer.test".into(),
+        audience: "api".into(),
+        algorithm: "RS256".into(),
+    };
+    let jwt = crate::security::jwt::Jwt::from_bytes(spec, jwks.as_bytes()).unwrap();
+    let mut hdr = Header::new(Algorithm::RS256);
+    hdr.kid = Some("k1".into());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = serde_json::json!({
+        "iss": "https://issuer.test",
+        "aud": "api",
+        "sub": "user-42",
+        "exp": now + 3600
+    });
+    let token = encode(&hdr, &claims, &EncodingKey::from_rsa_pem(&pem).unwrap()).unwrap();
+    let n = 2_000usize;
+
+    // Uncached baseline: fresh Jwt instance (cold cache) per verify, or direct decode.
+    let dec_key = jsonwebtoken::DecodingKey::from_rsa_components(&n_b64, &e_b64).unwrap();
+    let mut val = jsonwebtoken::Validation::new(Algorithm::RS256);
+    val.set_issuer(&["https://issuer.test"]);
+    val.set_audience(&["api"]);
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let d = jsonwebtoken::decode::<BTreeMap<String, serde_json::Value>>(&token, &dec_key, &val)
+            .unwrap();
+        black_box(d);
+    }
+    let before_dt = t0.elapsed();
+
+    let _ = jwt.verify(&token).unwrap();
+    let t1 = Instant::now();
+    for _ in 0..n {
+        black_box(jwt.verify(&token).unwrap());
+    }
+    let after_dt = t1.elapsed();
+    println!(
+        "BENCH P30 jwt_verify_rs256 ({n} reqs): uncached_rs256={:.3} ms vs cached={:.3} ms ({:.1}x speedup)",
+        before_dt.as_secs_f64() * 1e3,
+        after_dt.as_secs_f64() * 1e3,
+        before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
+    );
+}

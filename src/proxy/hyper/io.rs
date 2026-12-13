@@ -504,12 +504,34 @@ impl Deadline {
     }
 
     #[inline]
+    fn arm_timer(&mut self, schedule: Instant) {
+        self.scheduled_at = Some(schedule);
+        self.waker_armed = false;
+        if let Some(timer) = &mut self.timer {
+            timer.as_mut().reset(schedule);
+        } else {
+            self.timer = Some(Box::pin(tokio::time::sleep_until(schedule)));
+        }
+    }
+
+    #[inline]
+    fn record_waker(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
+        self.waker_armed = true;
+        match &mut self.waker {
+            Some(w) => w.clone_from(cx.waker()),
+            None => self.waker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+
+    #[inline]
     pub(super) fn check(
         &mut self,
         cx: &mut Context<'_>,
         duration: Duration,
     ) -> Poll<io::Result<()>> {
-        if duration >= Duration::from_secs(1) {
+        let coarse = duration >= Duration::from_secs(1);
+        if coarse {
             let now_ms = coarse_offset_ms();
             if !self.active || self.duration != duration {
                 self.duration = duration;
@@ -530,97 +552,49 @@ impl Deadline {
             }
             if !reuse {
                 let sched_ms = until_ms.saturating_add(100);
-                let schedule =
-                    Instant::from_std(coarse_clock().0 + Duration::from_millis(sched_ms));
                 self.coarse_sched_ms = sched_ms;
-                self.scheduled_at = Some(schedule);
-                self.waker_armed = false;
-                if let Some(timer) = &mut self.timer {
-                    timer.as_mut().reset(schedule);
-                } else {
-                    self.timer = Some(Box::pin(tokio::time::sleep_until(schedule)));
-                }
+                self.arm_timer(Instant::from_std(
+                    coarse_clock().0 + Duration::from_millis(sched_ms),
+                ));
             }
-            if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
-                self.waker_armed = false;
-                let now_ms = coarse_offset_ms();
-                if self.coarse_until_ms > now_ms {
-                    let sched_ms = self.coarse_until_ms.saturating_add(100);
-                    let schedule =
-                        Instant::from_std(coarse_clock().0 + Duration::from_millis(sched_ms));
-                    self.coarse_sched_ms = sched_ms;
-                    self.scheduled_at = Some(schedule);
-                    self.timer.as_mut().unwrap().as_mut().reset(schedule);
-                    if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
-                        self.coarse_sched_ms = 0;
-                        self.scheduled_at = None;
-                        return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-                    }
-                    self.waker_armed = true;
-                    match &mut self.waker {
-                        Some(w) => w.clone_from(cx.waker()),
-                        None => self.waker = Some(cx.waker().clone()),
-                    }
-                    return Poll::Pending;
-                }
+        } else {
+            if !self.active || self.duration != duration || self.deadline_at.is_none() {
+                self.duration = duration;
+                self.deadline_at = Some(Instant::now() + duration);
+                self.active = true;
+            }
+            let until = self.deadline_at.unwrap();
+            if !(self.timer.is_some() && self.scheduled_at.is_some_and(|prev| prev == until)) {
                 self.coarse_sched_ms = 0;
-                self.scheduled_at = None;
-                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-            }
-            self.waker_armed = true;
-            match &mut self.waker {
-                Some(w) => w.clone_from(cx.waker()),
-                None => self.waker = Some(cx.waker().clone()),
-            }
-            return Poll::Pending;
-        }
-
-        if !self.active || self.duration != duration || self.deadline_at.is_none() {
-            self.duration = duration;
-            self.deadline_at = Some(Instant::now() + duration);
-            self.active = true;
-        }
-        let until = self.deadline_at.unwrap();
-        let reuse = self.timer.is_some() && self.scheduled_at.is_some_and(|prev| prev == until);
-        if !reuse {
-            self.scheduled_at = Some(until);
-            self.coarse_sched_ms = 0;
-            self.waker_armed = false;
-            if let Some(timer) = &mut self.timer {
-                timer.as_mut().reset(until);
-            } else {
-                self.timer = Some(Box::pin(tokio::time::sleep_until(until)));
+                self.arm_timer(until);
             }
         }
         if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
             self.waker_armed = false;
-            let now = Instant::now();
-            if let Some(target) = self.deadline_at
-                && target > now
-            {
-                self.scheduled_at = Some(target);
-                self.timer.as_mut().unwrap().as_mut().reset(target);
+            let rescheduled = if coarse {
+                let now_ms = coarse_offset_ms();
+                (self.coarse_until_ms > now_ms).then(|| {
+                    let sched_ms = self.coarse_until_ms.saturating_add(100);
+                    self.coarse_sched_ms = sched_ms;
+                    Instant::from_std(coarse_clock().0 + Duration::from_millis(sched_ms))
+                })
+            } else {
+                self.deadline_at.filter(|&target| target > Instant::now())
+            };
+            if let Some(schedule) = rescheduled {
+                self.arm_timer(schedule);
                 if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
+                    self.coarse_sched_ms = 0;
                     self.scheduled_at = None;
                     return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
                 }
-                self.waker_armed = true;
-                match &mut self.waker {
-                    Some(w) => w.clone_from(cx.waker()),
-                    None => self.waker = Some(cx.waker().clone()),
-                }
-                return Poll::Pending;
+                return self.record_waker(cx);
             }
+            self.coarse_sched_ms = 0;
             self.scheduled_at = None;
-            Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
-        } else {
-            self.waker_armed = true;
-            match &mut self.waker {
-                Some(w) => w.clone_from(cx.waker()),
-                None => self.waker = Some(cx.waker().clone()),
-            }
-            Poll::Pending
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
+        self.record_waker(cx)
     }
 }
 

@@ -21,222 +21,55 @@ pub struct Builtin {
     pub result: Type,
 }
 use Type::*;
-pub const BUILTINS: &[Builtin] = &[
-    Builtin {
-        name: "literal",
-        args: &[Int, Int],
-        result: String,
-    },
-    Builtin {
-        name: "constant",
-        args: &[Int, Int],
-        result: String,
-    },
-    Builtin {
-        name: "req.method",
-        args: &[],
-        result: String,
-    },
-    Builtin {
-        name: "req.path",
-        args: &[],
-        result: String,
-    },
-    Builtin {
-        name: "req.query",
-        args: &[],
-        result: String,
-    },
-    Builtin {
-        name: "req.host",
-        args: &[],
-        result: String,
-    },
-    Builtin {
-        name: "req.remote_addr",
-        args: &[],
-        result: String,
-    },
-    Builtin {
-        name: "req.header",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "req.set_path",
-        args: &[String],
-        result: Void,
-    },
-    Builtin {
-        name: "req.set_query",
-        args: &[String],
-        result: Void,
-    },
-    Builtin {
-        name: "req.set_header",
-        args: &[String, String],
-        result: Void,
-    },
-    Builtin {
-        name: "req.remove_header",
-        args: &[String],
-        result: Void,
-    },
-    Builtin {
-        name: "resp.status",
-        args: &[],
-        result: Int,
-    },
-    Builtin {
-        name: "resp.header",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "resp.set_header",
-        args: &[String, String],
-        result: Void,
-    },
-    Builtin {
-        name: "resp.remove_header",
-        args: &[String],
-        result: Void,
-    },
-    Builtin {
-        name: "route.pass",
-        args: &[],
-        result: Action,
-    },
-    Builtin {
-        name: "route.proxy",
-        args: &[String],
-        result: Action,
-    },
-    Builtin {
-        name: "resp.reply",
-        args: &[Int, String],
-        result: Action,
-    },
-    Builtin {
-        name: "str.concat",
-        args: &[String, String],
-        result: String,
-    },
-    Builtin {
-        name: "str.eq",
-        args: &[String, String],
-        result: Bool,
-    },
-    Builtin {
-        name: "str.starts_with",
-        args: &[String, String],
-        result: Bool,
-    },
-    Builtin {
-        name: "str.contains",
-        args: &[String, String],
-        result: Bool,
-    },
-    Builtin {
-        name: "str.len",
-        args: &[String],
-        result: Int,
-    },
-    Builtin {
-        name: "str.lower",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "req.body",
-        args: &[],
-        result: String,
-    },
-    Builtin {
-        name: "req.body_len",
-        args: &[],
-        result: Int,
-    },
-    Builtin {
-        name: "req.body_complete",
-        args: &[],
-        result: Bool,
-    },
-    Builtin {
-        name: "req.body_truncated",
-        args: &[],
-        result: Bool,
-    },
-    Builtin {
-        name: "req.body_contains",
-        args: &[String],
-        result: Bool,
-    },
-    Builtin {
-        name: "req.json_string",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "req.json_int",
-        args: &[String, Int],
-        result: Int,
-    },
-    Builtin {
-        name: "req.json_bool",
-        args: &[String, Bool],
-        result: Bool,
-    },
-    Builtin {
-        name: "req.claim",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "req.arg",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "req.cookie",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "str.hash",
-        args: &[String],
-        result: Int,
-    },
-    Builtin {
-        name: "str.ends_with",
-        args: &[String, String],
-        result: Bool,
-    },
-    Builtin {
-        name: "str.trim",
-        args: &[String],
-        result: String,
-    },
-    Builtin {
-        name: "str.int_to_str",
-        args: &[Int],
-        result: String,
-    },
-    Builtin {
-        name: "str.regex_match",
-        args: &[String, String],
-        result: Bool,
-    },
-    Builtin {
-        name: "str.regex_replace",
-        args: &[String, String, String],
-        result: String,
-    },
-    Builtin {
-        name: "str.read",
-        args: &[String, Int, Int],
-        result: Int,
-    },
+macro_rules! builtins {
+    ($(($name:expr, [$($arg:expr),*], $res:expr)),* $(,)?) => {
+        &[$(Builtin { name: $name, args: &[$($arg),*], result: $res }),*]
+    };
+}
+pub const BUILTINS: &[Builtin] = builtins![
+    ("literal", [Int, Int], String),
+    ("constant", [Int, Int], String),
+    ("req.method", [], String),
+    ("req.path", [], String),
+    ("req.query", [], String),
+    ("req.host", [], String),
+    ("req.remote_addr", [], String),
+    ("req.header", [String], String),
+    ("req.set_path", [String], Void),
+    ("req.set_query", [String], Void),
+    ("req.set_header", [String, String], Void),
+    ("req.remove_header", [String], Void),
+    ("resp.status", [], Int),
+    ("resp.header", [String], String),
+    ("resp.set_header", [String, String], Void),
+    ("resp.remove_header", [String], Void),
+    ("route.pass", [], Action),
+    ("route.proxy", [String], Action),
+    ("resp.reply", [Int, String], Action),
+    ("str.concat", [String, String], String),
+    ("str.eq", [String, String], Bool),
+    ("str.starts_with", [String, String], Bool),
+    ("str.contains", [String, String], Bool),
+    ("str.len", [String], Int),
+    ("str.lower", [String], String),
+    ("req.body", [], String),
+    ("req.body_len", [], Int),
+    ("req.body_complete", [], Bool),
+    ("req.body_truncated", [], Bool),
+    ("req.body_contains", [String], Bool),
+    ("req.json_string", [String], String),
+    ("req.json_int", [String, Int], Int),
+    ("req.json_bool", [String, Bool], Bool),
+    ("req.claim", [String], String),
+    ("req.arg", [String], String),
+    ("req.cookie", [String], String),
+    ("str.hash", [String], Int),
+    ("str.ends_with", [String, String], Bool),
+    ("str.trim", [String], String),
+    ("str.int_to_str", [Int], String),
+    ("str.regex_match", [String, String], Bool),
+    ("str.regex_replace", [String, String, String], String),
+    ("str.read", [String, Int, Int], Int),
 ];
 
 pub fn compile(source: &str) -> Result<Vec<u8>> {

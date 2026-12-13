@@ -551,20 +551,25 @@ impl State {
         stage: usize,
         window_epoch: u64,
     ) -> bool {
-        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if stage != progress.stage || window_epoch != self.window_epoch.load(Ordering::Acquire) {
-            return false;
-        }
+        // P31: Lock-free early exit for stable/fallback traffic, rolled-back states,
+        // and stale windows (avoids self.progress.lock() on ~90-99% of completions).
         let Some(rule) = &self.policy.rollback else {
             return false;
         };
-        if self.backends[&rule.fallback] == backend
+        if self.rolled_back_flag.load(Ordering::Acquire)
+            || self.backends[&rule.fallback] == backend
+            || stage != self.current_stage.load(Ordering::Acquire)
+            || window_epoch != self.window_epoch.load(Ordering::Acquire)
             || !self
                 .policy
                 .backends
                 .iter()
                 .any(|target| self.backends[&target.service] == backend)
         {
+            return false;
+        }
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if stage != progress.stage || window_epoch != self.window_epoch.load(Ordering::Acquire) {
             return false;
         }
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());

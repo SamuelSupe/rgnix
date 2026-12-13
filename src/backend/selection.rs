@@ -2,15 +2,17 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-const HASH_CACHE_CAP: usize = 4096;
+const HASH_CACHE_SHARDS: usize = 16;
+const HASH_CACHE_SHARD_CAP: usize = 512;
 const SWRR_SUBSET_CACHE_CAP: usize = 64;
 
 #[derive(Debug)]
 pub(super) struct Selection {
     endpoints: Vec<(Endpoint, Arc<State>)>,
-    // Bounded exact-assignment cache per Selection generation; cleared automatically
+    equal_weights: bool,
+    // Sharded exact-assignment cache per Selection generation; cleared automatically
     // whenever `health_revision` or endpoint membership rebuilds `Selection`.
-    hash_cache: Mutex<HashMap<String, usize>>,
+    hash_cache: [Mutex<HashMap<String, usize>>; HASH_CACHE_SHARDS],
     revision: u64,
     expires: Option<Instant>,
 }
@@ -24,13 +26,27 @@ impl Selection {
                 ready.push(entry.clone());
             }
         }
+        let equal_weights = ready.first().is_some_and(|(first, _)| {
+            first.weight > 0 && ready.iter().all(|(e, _)| e.weight == first.weight)
+        });
         Self {
             endpoints: ready,
-            hash_cache: Mutex::new(HashMap::new()),
+            equal_weights,
+            hash_cache: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             revision,
             expires,
         }
     }
+}
+
+#[inline]
+fn hash_cache_shard(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    ((h >> 32) as usize) & (HASH_CACHE_SHARDS - 1)
 }
 
 fn swrr_choose_vec<'a>(
@@ -216,6 +232,30 @@ impl Backend {
             }
             return self.lease_fixed(fixed, worker_slot);
         }
+        // P24: Lock-free O(1) equal-weight RoundRobin & lock-free Hash/Sticky selection.
+        if matches!(
+            self.options.balance,
+            Balance::RoundRobin | Balance::Hash(_) | Balance::Sticky(_)
+        ) {
+            let revision = self.counters.health_revision.load(Ordering::Acquire);
+            let guard = self.fast_selection.load();
+            if let Some(selection) = guard.as_ref()
+                && selection.revision == revision
+                && !selection
+                    .expires
+                    .is_some_and(|until| until <= Instant::now())
+            {
+                if matches!(self.options.balance, Balance::RoundRobin) {
+                    if selection.equal_weights && !selection.endpoints.is_empty() {
+                        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) as usize
+                            % selection.endpoints.len();
+                        return self.lease_slot(&selection.endpoints[idx], worker_slot);
+                    }
+                } else {
+                    return self.select_from_slot(selection, key, worker_slot);
+                }
+            }
+        }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if self.options.max_inflight > 0 && self.counters.active.load() >= self.options.max_inflight
         {
@@ -236,7 +276,9 @@ impl Backend {
         }) {
             // Read the revision before scanning. A concurrent health change must
             // invalidate this snapshot, even if the scan has already visited its endpoint.
-            pool.selection = Some(Arc::new(Selection::new(self, &pool.endpoints, revision)));
+            let built = Arc::new(Selection::new(self, &pool.endpoints, revision));
+            pool.selection = Some(built.clone());
+            self.fast_selection.store(Some(built));
             pool.swrr_primary.clear();
             if pool.swrr_revision != revision {
                 pool.swrr_subsets.clear();
@@ -245,14 +287,20 @@ impl Backend {
         }
         let selection = pool.selection.as_ref().unwrap().clone();
         if matches!(self.options.balance, Balance::RoundRobin) {
+            if selection.equal_weights && !selection.endpoints.is_empty() {
+                drop(pool);
+                let idx = self.cursor.fetch_add(1, Ordering::Relaxed) as usize
+                    % selection.endpoints.len();
+                return self.lease_slot(&selection.endpoints[idx], worker_slot);
+            }
             let chosen = swrr_choose_vec(&mut pool.swrr_primary, &selection.endpoints)?;
             self.lease_slot(chosen, worker_slot)
         } else if matches!(self.options.balance, Balance::Hash(_) | Balance::Sticky(_)) {
             drop(pool);
-            self.select_from(&selection, key)
+            self.select_from_slot(&selection, key, worker_slot)
         } else {
             // Least-connections selection and reservation stay under the same lock.
-            self.select_from(&selection, key)
+            self.select_from_slot(&selection, key, worker_slot)
         }
     }
 
@@ -269,19 +317,28 @@ impl Backend {
             Balance::RoundRobin => unreachable!("RoundRobin uses pool SWRR state"),
             Balance::LeastConnections => {
                 // Rotate ties to avoid concentrating fresh requests on one endpoint.
+                // Read each endpoint's sharded active counter once instead of per comparison.
                 let offset = self.cursor.fetch_add(1, Ordering::Relaxed) as usize % eligible.len();
-                (0..eligible.len())
-                    .map(|i| &eligible[(i + offset) % eligible.len()])
-                    .min_by(|(a, sa), (b, sb)| {
-                        (sa.active.load() as u64 * u64::from(b.weight))
-                            .cmp(&(sb.active.load() as u64 * u64::from(a.weight)))
-                    })
+                let mut best_entry = &eligible[offset];
+                let mut best_load = best_entry.1.active.load() as u64;
+                let mut best_weight = u64::from(best_entry.0.weight);
+                for i in 1..eligible.len() {
+                    let entry = &eligible[(i + offset) % eligible.len()];
+                    let load = entry.1.active.load() as u64;
+                    let weight = u64::from(entry.0.weight);
+                    if load * best_weight < best_load * weight {
+                        best_entry = entry;
+                        best_load = load;
+                        best_weight = weight;
+                    }
+                }
+                Some(best_entry)
             }
             Balance::Hash(_) | Balance::Sticky(_) => {
+                let shard = hash_cache_shard(key);
                 if eligible.len() > 1
                     && key.len() <= 256
-                    && let Some(&idx) = selection
-                        .hash_cache
+                    && let Some(&idx) = selection.hash_cache[shard]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(key)
@@ -298,11 +355,10 @@ impl Backend {
                     .min_by(|(_, a), (_, b)| a.total_cmp(b))
                     .map(|(idx, _)| idx)?;
                 if eligible.len() > 1 && key.len() <= 256 {
-                    let mut cache = selection
-                        .hash_cache
+                    let mut cache = selection.hash_cache[shard]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if cache.len() >= HASH_CACHE_CAP {
+                    if cache.len() >= HASH_CACHE_SHARD_CAP {
                         cache.clear();
                     }
                     cache.insert(key.to_owned(), chosen_idx);
@@ -312,9 +368,19 @@ impl Backend {
         }
     }
 
-    pub(super) fn select_from(self: &Arc<Self>, selection: &Selection, key: &str) -> Option<Lease> {
+    pub(super) fn select_from_slot(
+        self: &Arc<Self>,
+        selection: &Selection,
+        key: &str,
+        worker_slot: Option<usize>,
+    ) -> Option<Lease> {
         let chosen = self.choose(selection, key)?;
-        self.lease(chosen)
+        self.lease_slot(chosen, worker_slot)
+    }
+
+    #[cfg(test)]
+    pub(super) fn select_from(self: &Arc<Self>, selection: &Selection, key: &str) -> Option<Lease> {
+        self.select_from_slot(selection, key, None)
     }
 
     fn ready(

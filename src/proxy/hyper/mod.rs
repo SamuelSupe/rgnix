@@ -1,3 +1,40 @@
+macro_rules! delegate_async_write {
+    ($ty:ident, $field:ident) => {
+        impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for $ty<T> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.$field).poll_write(cx, buf)
+            }
+            fn poll_write_vectored(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[std::io::IoSlice<'_>],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.$field).poll_write_vectored(cx, buf)
+            }
+            fn is_write_vectored(&self) -> bool {
+                self.$field.is_write_vectored()
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.$field).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.$field).poll_shutdown(cx)
+            }
+        }
+    };
+}
+pub(super) use delegate_async_write;
+
 pub(crate) mod admission;
 pub(crate) mod body;
 pub(crate) mod buffering;
@@ -284,10 +321,11 @@ impl BackgroundService for Listener {
                                 state.admission = Some(lease);
                                 let mut stream = stream;
                                 if listener.config.proxy_protocol {
-                                    let trusted = listener.config.proxy_trusted.iter().any(|n| n.contains(&peer.ip()));
+                                    let peer_ip = crate::identity::canonical_ip(peer.ip());
+                                    let trusted = listener.config.proxy_trusted.iter().any(|n| n.contains(&peer_ip));
                                     if !trusted { return; }
                                     match tokio::time::timeout(Duration::from_secs(2), crate::proxy_protocol::read(&mut stream)).await {
-                                        Ok(Ok(address)) => state.proxy_address = address,
+                                        Ok(Ok(address)) => state.proxy_address = address.map(|a| SocketAddr::new(crate::identity::canonical_ip(a.ip()), a.port())),
                                         _ => return,
                                     }
                                 }
