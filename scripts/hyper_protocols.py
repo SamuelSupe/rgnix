@@ -18,7 +18,7 @@ import contextlib
 import threading
 import time
 
-from integration import check, free_port, request, wait_for, RESULTS
+from integration import check, free_ports, request, wait_for, RESULTS
 from product_features import certificates, start_backend
 from h2.config import H2Configuration
 from h2.connection import H2Connection
@@ -455,7 +455,7 @@ def main():
         (root / "web/large.bin").write_bytes(data)
         (root / "body.rgl").write_text('function on_request() if req.body() == "route" then return resp.reply(201, "prefix") end return route.pass() end')
         (root / "ws.rgl").write_text('function on_request() if req.header("x-deny") == "1" then return resp.reply(403, "denied") end return route.pass() end')
-        port, tls, mtls, shared_tls, admin = [free_port() for _ in range(5)]
+        port, tls, mtls, shared_tls, admin = free_ports(5)
         config = root / "nginx.conf"
         h3 = "http3 on;" if args.http3 else ""
         config.write_text(f'''http {{ error_log stderr warn; access_log off; client_header_timeout 500ms; client_body_timeout 150ms; send_timeout 150ms; keepalive_timeout 3s;

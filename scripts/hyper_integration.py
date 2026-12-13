@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 
-from integration import Upstream, certificate, check, free_port, metric_value, request, wait_for, RESULTS
+from integration import Upstream, certificate, check, free_port, free_ports, metric_value, request, wait_for, RESULTS
 from product_features import wire_fields
 
 
@@ -172,7 +172,7 @@ def exercise_plain_upstream(binary, directory, threads):
     context.load_cert_chain(directory/"cert.pem",directory/"key.pem")
     secure.socket=context.wrap_socket(secure.socket,server_side=True)
     threading.Thread(target=secure.serve_forever,daemon=True).start()
-    port, admin = free_port(), free_port()
+    port, admin = free_ports(2)
     config = directory / "plain.conf"
     config.write_text(f'''events {{}} http {{ access_log off; keepalive_timeout 5s;
 upstream app {{ server 127.0.0.1:{origin.server_port}; rgnix_max_inflight 2; }}
@@ -246,7 +246,7 @@ class H2Origin(socketserver.BaseRequestHandler):
 
 
 def exercise_native_limits(binary, directory):
-    port, second, admin = [free_port() for _ in range(3)]
+    port, second, admin = free_ports(3)
     config = directory / "admission.conf"
     config.write_text(f"http {{ access_log off; client_header_timeout 30s; server {{ listen 127.0.0.1:{port}; return 200 first; }} server {{ listen 127.0.0.1:{second}; return 200 second; }} }}")
     log = (directory / "admission.log").open("w")
@@ -361,7 +361,7 @@ def main():
     streaming_option = "proxy_request_buffering off;"
     with tempfile.TemporaryDirectory(prefix="rgnix-hyper-product-") as temp:
         directory = Path(temp)
-        port, admin, auxiliary = free_port(), free_port(), free_port()
+        port, admin, auxiliary = free_ports(3)
         auxiliary_config = 0 if args.ephemeral_listener else auxiliary
         access = directory / "access.jsonl"
         config = directory / "nginx.conf"

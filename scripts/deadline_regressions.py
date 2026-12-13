@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from integration import check, free_port, metric_value, request, wait_for, RESULTS
+from integration import check, free_ports, metric_value, request, wait_for, RESULTS
 from product_features import certificates
 from h2.config import H2Configuration
 from h2.connection import H2Connection
@@ -379,7 +379,7 @@ def main():
             for mode, limits in [("request", ["--request-ms", "150"]), ("backend", ["--backend-ms", "150"]),
                                  ("earlier-backend", ["--request-ms", "1000", "--backend-ms", "150"]),
                                  ("disabled", ["--request-ms", "0", "--backend-ms", "0"])]:
-                port, tls, admin = free_port(), free_port(), free_port()
+                port, tls, admin = free_ports(3)
                 config = root / "nginx.conf"
                 secure = f"server {{ listen 127.0.0.1:{tls} ssl; http2 on; {'http3 on;' if args.http3 else ''} server_name example.test; ssl_certificate {root}/server.crt; ssl_certificate_key {root}/server.key; location / {{ rgnix_connect on; proxy_pass http://app; }} }}"
                 config.write_text(f"http {{ access_log off; send_timeout 2s; upstream app {{ server 127.0.0.1:{source.server_port}; }} server {{ listen 127.0.0.1:{port}; http2 on; server_name example.test; location / {{ proxy_pass http://app; }} }} {secure} }}")

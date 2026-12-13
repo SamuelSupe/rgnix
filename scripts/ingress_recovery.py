@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit, parse_qs
-from integration import Upstream, certificate, free_port, request, wait_for, metric_value
+from integration import Upstream, certificate, free_ports, request, wait_for, metric_value
 
 
 def main():
@@ -269,10 +269,10 @@ def main():
         admission_directory = directory / "admission"
         admission_directory.mkdir()
         certificate(admission_directory, 1, ("admission.test",))
-        admission_port = free_port()
+        admission_port, *first_ports = free_ports(4)
 
         def start(name, ready=200):
-            port, tls, admin = free_port(), free_port(), free_port()
+            port, tls, admin = first_ports if name == "first" else free_ports(3)
             log = (directory / f"{name}.log").open("w")
             logs.append(log)
             audit = ["--admin-audit-file", str(directory / "publication-audit.jsonl")] if name == "first" else []

@@ -14,12 +14,12 @@ import sys
 import tempfile
 import time
 
-from integration import RESULTS, check, free_port, request, wait_for
+from integration import RESULTS, check, free_ports, request, wait_for
 
 
 class Server:
     def __init__(self, binary, directory, policy="off", shared=False, access=None, error=None):
-        self.port, self.admin = free_port(), free_port()
+        self.port, self.admin = free_ports(2)
         self.directory = directory
         self.access = access or directory / "access.log"
         self.error = error or (self.access if shared else directory / "error.log")

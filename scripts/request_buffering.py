@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from integration import check, free_port, request, wait_for, RESULTS, certificate, metric_value
+from integration import check, free_ports, request, wait_for, RESULTS, certificate, metric_value
 from hyper_protocols import H2Echo
 
 
@@ -210,7 +210,7 @@ def main():
         threading.Thread(target=h2.serve_forever, daemon=True).start()
         servers.append(h2)
         bad, bad2, good = [s.server_address[1] for s in servers[:3]]
-        port, admin, tls, cleartext_h2_port, dead = [free_port() for _ in range(5)]
+        port, admin, tls, cleartext_h2_port, dead = free_ports(5)
         cases = {
             "default": ([dead, good], "", "GET"),
             "fault": ([bad, good], "", "GET"),

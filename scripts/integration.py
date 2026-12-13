@@ -2,6 +2,7 @@
 """Behavioral acceptance against real sockets; uses only the Python standard library."""
 import base64
 import concurrent.futures
+from contextlib import ExitStack
 import hashlib
 import http.client
 import http.server
@@ -153,14 +154,21 @@ def request(port, path="/", method="GET", headers=None, body=None, tls=False):
     return result
 
 
+def free_ports(count):
+    # Keep all sockets bound until the group is complete so the OS cannot reuse a port.
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    return free_ports(1)[0]
 
 
 def exercise_limits(binary, directory, upstream):
-    port, admin, unavailable = free_port(), free_port(), free_port()
+    port, admin, unavailable = free_ports(3)
     script = directory / "budget.rgl"
     script.write_text('function on_request() return route.pass() end function on_response() resp.set_header("x-hook", "ran") end')
     request_only = directory / "request-only.rgl"
@@ -294,7 +302,7 @@ location / {{ proxy_pass http://app; }}
 
 
 def exercise_fast_shutdown(binary, directory):
-    ports = [free_port() for _ in range(3)]
+    ports = free_ports(3)
     config = directory / "fast-shutdown.conf"
     config.write_text(f"http {{ access_log off; server {{ listen 127.0.0.1:{ports[0]}; listen 127.0.0.1:{ports[1]}; location / {{ return 200 ok; }} }} }}")
     with (directory / "fast-shutdown.log").open("w") as log:
@@ -446,7 +454,7 @@ def exercise_engines(binary, directory):
     environment = {key: value for key, value in os.environ.items()
                    if key not in ("RGNIX_ENGINE", "RGNIX_EXPERIMENTAL_HYPER")}
     config = directory / "engine.conf"
-    port, admin = free_port(), free_port()
+    port, admin = free_ports(2)
     config.write_text(f"events {{}} http {{ server {{ listen 127.0.0.1:{port}; return 200 engine; }} }}")
     for options in [[], ["--engine", "hyper"]]:
         result = subprocess.run([binary, "check", "-c", str(config), *options], env=environment, capture_output=True, text=True)
@@ -514,7 +522,7 @@ def main():
         ipv6_server = IPv6Server(("::1", 0), Upstream)
         ipv6_server.daemon_threads = True
         threading.Thread(target=ipv6_server.serve_forever, daemon=True).start()
-        port, tls_port, admin = free_port(), free_port(), free_port()
+        port, tls_port, admin = free_ports(3)
         plugin = directory / "routes.rgl"
         plugin.write_text('''function on_request()
     if req.header("x-deny") == "yes" then return resp.reply(403, "denied") end
@@ -898,7 +906,7 @@ function on_response() resp.set_header("x-partial", "must-not-escape") while tru
                 ipv6_server.shutdown()
         invalid_config = directory / "invalid-kubeconfig"
         invalid_config.write_text("this is not a kubeconfig")
-        admin, http_port, https_port = free_port(), free_port(), free_port()
+        admin, http_port, https_port = free_ports(3)
         with log_path.open("w") as log:
             failed_controller = subprocess.Popen([binary, "ingress", "--publish-service", "qa/rgnix",
                                                   "--http-listen", f"127.0.0.1:{http_port}",

@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from integration import Upstream, check, free_port, request, wait_for, metric_value, RESULTS
+from integration import Upstream, check, free_ports, request, wait_for, metric_value, RESULTS
 
 
 def command(*args, **kwargs):
@@ -103,7 +103,7 @@ def main():
         root = Path(temp)
         try:
             certificates(root)
-            port, admin, tls, mtls, proxy_port = [free_port() for _ in range(5)]
+            port, admin, tls, mtls, proxy_port = free_ports(5)
             token = "admin-review-token-" + "a" * 40
             (root / "admin.token").write_text(token)
             (root / "web").mkdir()
@@ -152,7 +152,7 @@ location /assets/ {{ alias {root}/web/; }}
 server {{ listen 127.0.0.1:{mtls} ssl; server_name example.test; ssl_certificate {root}/server.crt; ssl_certificate_key {root}/server.key; ssl_client_certificate {root}/ca.crt; ssl_verify_client on; return 200 "mutual"; }}
 server {{ listen 127.0.0.1:{proxy_port} proxy_protocol; set_real_ip_from 127.0.0.0/8; real_ip_header proxy_protocol; return 200 "$remote_addr|$realip_remote_addr"; }}
 }}''')
-            command(binary, "check", "-c", str(config))
+            subprocess.run([binary, "check", "-c", str(config)], check=True, stdout=subprocess.DEVNULL)
             output = open(root / "stderr", "a+")
             process = subprocess.Popen([binary, "serve", "-c", str(config), "--admin", f"127.0.0.1:{admin}", "--admin-token-file", str(root / "admin.token")], stdout=output, stderr=output)
             wait_for(lambda: request(admin, "/readyz")[0], 200)
@@ -302,7 +302,7 @@ server {{ listen 127.0.0.1:{proxy_port} proxy_protocol; set_real_ip_from 127.0.0
 def keepalive_pool_cases(binary, root, first, second):
     results = {}
     for capacity in (1, 8):
-        port, admin = free_port(), free_port()
+        port, admin = free_ports(2)
         config = root / f"keepalive-{capacity}.conf"
         config.write_text(f"""http {{ access_log off;
 upstream pool {{ server 127.0.0.1:{first.server_port}; server 127.0.0.1:{second.server_port}; }}
@@ -339,7 +339,7 @@ server {{ listen 127.0.0.1:{port}; location / {{ proxy_pass http://pool; }} }}
 def security_transport_cases(binary, root):
     server = start_backend(root)
     server.jwks = (root / "jwks.json").read_bytes()
-    port, admin, proxy_tls = free_port(), free_port(), free_port()
+    port, admin, proxy_tls = free_ports(3)
     config = root / "security-transport.conf"
     config.write_text(f'''http {{ server {{ listen 127.0.0.1:{port};
 location / {{ return 200 "before"; }}
@@ -423,7 +423,7 @@ def grpc_cases(binary, root, _):
     threading.Thread(target=collector.serve_forever,daemon=True).start()
     upstream = server.add_insecure_port("127.0.0.1:0")
     server.start()
-    port, admin = free_port(), free_port()
+    port, admin = free_ports(2)
     config = root / "grpc.conf"
     config.write_text(f'''http {{ server {{ listen 127.0.0.1:{port} ssl; http2 on; ssl_certificate {root}/server.crt; ssl_certificate_key {root}/server.key;
     location / {{ proxy_http_version 2; proxy_read_timeout 250ms; proxy_pass http://127.0.0.1:{upstream};
@@ -524,7 +524,7 @@ def observability_cases(binary, root, upstream):
     collector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Collector)
     collector.records = []
     threading.Thread(target=collector.serve_forever, daemon=True).start()
-    port, admin = free_port(), free_port()
+    port, admin = free_ports(2)
     config = root / "trace.conf"
     access = root / "trace.access"
     upstream.auth_traces = []
@@ -611,7 +611,7 @@ location /status {{ proxy_pass http://127.0.0.1:{upstream.server_port}/authorize
             spans = [s for s in records("/v1/traces") if s.get(1) == [bytes.fromhex(ident)]]
             check("HTTP 401 marks the client span as error and leaves server status unset", all(wire_fields(s[15][0]).get(3, [0]) == ([2] if s[6] == [3] else [0]) for s in spans))
 
-            edge, edge_admin = free_port(), free_port()
+            edge, edge_admin = free_ports(2)
             edge_config = root / "trace-edge.conf"
             edge_log = root / "trace-edge.access"
             edge_config.write_text(f"http {{ access_log {edge_log} json; server {{ listen 127.0.0.1:{edge}; location / {{ proxy_pass http://127.0.0.1:{port}; }} }} }}")
@@ -690,7 +690,7 @@ def platform_cases(binary, root):
     context.verify_mode = ssl.CERT_REQUIRED
     mtls.socket = context.wrap_socket(mtls.socket, server_side=True)
     threading.Thread(target=mtls.serve_forever, daemon=True).start()
-    port, admin = free_port(), free_port()
+    port, admin = free_ports(2)
     conf, access, audit = root/"platform.conf", root/"platform-access.jsonl", root/"audit.jsonl"
     write_token, read_token = "w"*48, "r"*48
     (root/"writer").write_text(write_token)
@@ -772,7 +772,7 @@ location /jwt {{ rgnix_jwt jwks={root}/jwks.json issuer=qa audience=api; return 
 
 
 def governance_cases(binary, root, upstream):
-    port, tls_port, admin = free_port(), free_port(), free_port()
+    port, tls_port, admin = free_ports(3)
     conf, candidate, users, writer, audit = [root/name for name in ("governance.conf","candidate.conf","users.json","governance-writer","governance-audit.jsonl")]
     alice, bob, legacy, replacement = "alice-"+"a"*48, "bob-"+"b"*48, "old-"+"c"*48, "new-"+"d"*48
     def identity(name,token,role="reader",namespaces=None):

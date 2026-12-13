@@ -17,7 +17,7 @@ import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from integration import free_port, request, wait_for
+from integration import free_port, free_ports, request, wait_for
 
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 repo_root = pathlib.Path(__file__).resolve().parent.parent
@@ -70,8 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
 
     # 2. Live regex locations (^~, ~, ~*) + rewrite (permanent, break, last, loop guard) + Rust Wasm SDK plugin
-    proxy_port = free_port()
-    admin_port = free_port()
+    proxy_port, admin_port = free_ports(2)
     rust_wasm = repo_root / "sdk/rust/examples/canary-router/target/wasm32-unknown-unknown/release/rgnix_canary_router.wasm"
     wasm_block = ""
     if rust_wasm.exists():
