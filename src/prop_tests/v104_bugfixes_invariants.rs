@@ -27,7 +27,7 @@ use crate::{
         validate_rewrite_uri,
     },
     security::External,
-    tls_policy::{KxGroup, PqcMode, TlsPolicy},
+    tls_policy::{CryptoCapabilities, KxGroup, PqcMode, TlsPolicy},
     traffic::{Concurrency, ExternalRateLimit, FailureMode, Key, Limiter, Policy, Rate},
     xdp,
 };
@@ -329,7 +329,6 @@ async fn prop_a02_gateway_and_ingress_default_cache_key_isolates_hosts() {
 
 #[test]
 fn prop_a03_pqc_tls_policy_hot_reload_publishes_without_restart() {
-    let mut rng = Rng::from_env(0xa003);
     let addr: SocketAddr = "127.0.0.1:18443".parse().unwrap();
     let base_listener = ListenerConfig {
         address: addr,
@@ -340,22 +339,22 @@ fn prop_a03_pqc_tls_policy_hot_reload_publishes_without_restart() {
         tls_policy: TlsPolicy::default(),
     };
     let shared = Shared::for_test(RuntimeSnapshot::empty(vec![base_listener.clone()]));
-    let modes = [PqcMode::Preferred, PqcMode::Required, PqcMode::Disabled];
-    let group_sets = [
-        None,
-        Some(vec![KxGroup::X25519MLKEM768, KxGroup::X25519]),
-        Some(vec![KxGroup::X25519, KxGroup::SecP256r1]),
-    ];
-
-    for _ in 0..cases(32) {
-        let mode = *rng.pick(&modes);
-        let groups = rng.pick(&group_sets).clone();
-        let policy = TlsPolicy { pqc: mode, groups };
-        if policy.validate(false).is_err() {
-            continue;
-        }
+    let caps = CryptoCapabilities::detect();
+    let classical = Some(vec![KxGroup::X25519, KxGroup::SecP256r1]);
+    for (pqc, groups) in [
+        (PqcMode::Disabled, None),
+        (
+            PqcMode::Preferred,
+            Some(vec![KxGroup::X25519MLKEM768, KxGroup::X25519]),
+        ),
+        (PqcMode::Required, None),
+        (PqcMode::Preferred, classical.clone()),
+        (PqcMode::Disabled, classical),
+        (PqcMode::Preferred, None),
+    ] {
+        let policy = TlsPolicy { pqc, groups };
         let mut next = base_listener.clone();
-        next.tls_policy = policy;
+        next.tls_policy = policy.clone();
         let next_snap = RuntimeSnapshot::empty(vec![next]);
         let before = shared.snapshot.load_full();
         let diff = diagnostics::preflight::diff(&before, &next_snap);
@@ -364,9 +363,21 @@ fn prop_a03_pqc_tls_policy_hot_reload_publishes_without_restart() {
             json!(false),
             "Bug A3: preflight falsely flagged restart_required for tls_policy change"
         );
-        shared
-            .publish(next_snap)
-            .expect("Bug A3: Shared::publish must hot-reload tls_policy without restart");
+        // Strict mode needs every configured group. Preferred mode can fall back
+        // to classical groups on older OpenSSL builds.
+        let result = shared.publish(next_snap);
+        if pqc == PqcMode::Required
+            && policy
+                .effective_groups()
+                .iter()
+                .any(|&g| !caps.supports_openssl_group(g))
+        {
+            assert!(result.is_err());
+            assert!(Arc::ptr_eq(&before, &shared.snapshot.load_full()));
+        } else {
+            result.expect("supported TLS policy must reload without restarting");
+            assert_eq!(shared.snapshot.load().listeners[0].tls_policy, policy);
+        }
     }
 
     // Changing actual binding (http2/port/tls) must still require restart.
