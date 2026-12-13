@@ -21,7 +21,7 @@ curl --fail -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/v1/fleet
 | rejected | 某个配置/依赖被拒绝，可能仍在服务上一有效插件 |
 | reconciling | 最新输入尚未完成处理 |
 | unready | Pod 或本地数据面未就绪 |
-| stale | 心跳超过 20 秒或时钟异常 |
+| stale | Lease 心跳落后超过 20 秒或领先超过 5 秒 |
 | missing | 已发现 Pod，但没有有效的同 UID 报告 |
 
 状态按健康优先级分类；例如一个尚未就绪的 Pod 首先显示 unready。每约 5 秒上报和读取，单轮 API 访问最多 8 秒。观测超过 20 秒也不会返回 `converged: true`。每组最多检查 256 个匹配 selector 的 Pod（包括 API 返回的终止记录）、1024 个存留 Lease；达到上限或 API 分页未取全时报告失败，不以部分列表声称收敛。API/RBAC 故障只使发布门禁失败，不中断已有业务流量。

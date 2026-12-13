@@ -11,7 +11,7 @@ The writer preserves other controllers' parent and ancestor entries. It keeps `l
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.3 -n edge --create-namespace \
+  --version 1.0.4 -n edge --create-namespace \
   --set mode=gateway --set gateway.className=edge
 kubectl -n edge rollout status deployment/edge
 ```
@@ -51,6 +51,8 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 | Status | GatewayClass Accepted; Gateway/listener Accepted, Programmed, ResolvedRefs; route parent Accepted and ResolvedRefs; observedGeneration and stable transition timestamps |
 | RGL | `rgnix.io/script: configmap/main.rgl`, request-body inspection annotations, max-body annotation; aliases `service:port` and `namespace/service:port` for that rule's authorized backends |
 | Governance | Namespace watch restrictions, administrator quota/domain policies, request/plugin permits, body/time limits and existing global budgets |
+
+A Gateway needs at least one accepted listener. Each listener reports the permitted subset of `HTTPRoute` and `GRPCRoute` in `supportedKinds`. Unsupported kinds produce `ResolvedRefs=False` with reason `InvalidRouteKinds`. An HTTPS certificate must cover the listener hostname when one is specified. Check `Programmed` before sending traffic. An unprogrammed listener can still report attached routes and their reference status.
 
 Gateway wildcards can cover multiple DNS labels. An exact hostname listener with no matching route does not fall back to a broader listener. The upstream Host is preserved unless URLRewrite changes it. Request header operations run before plugin header edits; trace propagation remains owned by the existing tracing layer. Framing, hop-by-hop and Host header modifier operations are rejected; use URLRewrite for hostname changes.
 

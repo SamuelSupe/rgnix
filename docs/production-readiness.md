@@ -1,6 +1,6 @@
 # 生产验收与发布门禁
 
-[v1.0.3 发布说明](releases/v1.0.3.md)列出本次修复与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.0.3+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v1.0.4 发布说明](releases/v1.0.4.md)列出本次修复与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.0.4+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
 [v0.6.0 验证记录](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度状态写入隔离与 HTTP/3 证书选择。旧版测试结果按各自的构建、硬件和负载条件解读，详见[历史性能记录（英文）](performance.md)。
 

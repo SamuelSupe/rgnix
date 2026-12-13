@@ -12,7 +12,7 @@ kill -HUP PID
 kill -TERM PID
 ```
 
-SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；监听地址、TLS、HTTP/2 和 HTTP/3 监听设置变化拒绝热更新。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
+SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；保持监听地址、TLS 开关、HTTP/2、HTTP/3 和 PROXY protocol 监听设置不变时，可以热更新 TLS 密钥交换策略。变更监听设置需要重启。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
 
 相对 root、include、证书、脚本和日志路径均基于主配置文件目录。挂载示例目录只读时无需其他数据卷；日志默认写 stdout/stderr。使用文件日志时预先创建可写目录；显式错误日志在加载配置时检查可打开，访问日志按需打开，两者通过有界后台队列写入。`rgnix_log_rotation` 提供大小/UTC 时间轮转、保留份数及 gzip；SIGUSR1 重开文件，可配合外部 logrotate。独立模式成功的 SIGHUP 也应用轮转策略并重开文件，失败保留旧配置。见[本地日志与轮转](log-rotation.md)。
 
@@ -27,18 +27,18 @@ Helm 默认关闭 `shutdown.enabled`。开启后，`preStop` 在专用 `emptyDir
 `Dockerfile` 使用 Rust 1.100.1 / Debian 13（Trixie，OpenSSL 3.5 LTS） 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:1.0.3 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:1.0.4 .
 ```
 
 双架构 OCI 镜像构建（需要 buildx 以及本机或远端相应架构 builder）：
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:1.0.3 \
-  --output type=oci,dest=rgnix-1.0.3.oci.tar .
+  -t YOUR_REGISTRY/rgnix:1.0.4 \
+  --output type=oci,dest=rgnix-1.0.4.oci.tar .
 ```
 
-本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:1.0.3` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
+本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:1.0.4` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
 
 开启 `reportReplicas: true` 后，可以用 [副本发布状态与 CLI 等待门禁](publication.md)确认各副本已经采用目标配置。
 
@@ -50,7 +50,7 @@ Gateway API 使用独立的 `rgnix gateway` / Helm `mode=gateway`，其 CRD、�
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.3 --namespace rgnix-system --create-namespace \
+  --version 1.0.4 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```

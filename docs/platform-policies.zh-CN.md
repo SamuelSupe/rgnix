@@ -20,7 +20,7 @@ rgnix_log_redact token access_token api_key password secret;
 rgnix_log_fields timestamp method uri status bytes route backend trace_id;
 ```
 
-`rgnix_log_redact` 替换默认敏感参数列表；`rgnix_log_fields` 只影响 JSON 字段集合。字段选择不是自动发现任意敏感信息。OTLP 日志继续不输出 query、请求体和凭证头；关闭客户端地址也对 OTLP 生效。
+`rgnix_log_redact` 替换默认敏感参数列表；`rgnix_log_fields` 只影响 JSON 字段集合，可同时选用全部 22 个支持的字段。字段选择不是自动发现任意敏感信息。OTLP 日志继续不输出 query、请求体和凭证头；关闭客户端地址也对 OTLP 生效。
 
 ## 管理员命名空间配额
 

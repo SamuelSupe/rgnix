@@ -75,7 +75,7 @@ HTTP/1.1 请求同时带 Transfer-Encoding 和 Content-Length 时，执行明确
 | `alias PATH` | L，1 个固定路径 | 用目录或精确文件替换匹配前缀，保持目录能力边界 |
 | `try_files CANDIDATE... FALLBACK` | H/S/L，2–8 参数 | `$uri`、`$uri/`、固定绝对路径候选；末项固定路径或 `=400..599`；不做内部 location 重匹配 |
 | `gzip on\|off` / `brotli on\|off` | H/S/L | 默认 off；流式压缩，遵守 Accept-Encoding 质量值；完整限制见入口策略文档 |
-| `gzip_comp_level N` / `brotli_comp_level N` | H/S/L，1 参数 | 1..9；显式 level 启用算法；on 默认分别 1/4，与 NGINX 的独立启用语义不同 |
+| `gzip_comp_level N` / `brotli_comp_level N` | H/S/L，1 参数 | 1..9。等级与开关独立，单独设置等级不会启用压缩。开启后默认等级分别为 1 和 4 |
 | `gzip_min_length SIZE` / `gzip_types MIME...` | H/S/L | 默认 1024 字节；类型整组覆盖且包含 text/html；共同应用于 gzip/Brotli |
 | `index NAME...` | H/S/L，非空文件名列表 | `index.html`，整组替换；不支持带 `/` 的索引 URI、内部重定向或 autoindex 文件列表 |
 | `types { MIME EXT...; }` | H/S/L | 默认 html/css/js；内层整表替换；允许空表。建议 include 显式 MIME 表 |

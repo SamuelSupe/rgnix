@@ -120,13 +120,17 @@ location /app/ {
     alias /srv/frontend/;
     try_files $uri $uri/ /index.html;
     gzip on;
+    gzip_comp_level 3;
     brotli on;
+    brotli_comp_level 4;
 }
 ```
 
 alias 只在 location，固定路径替换匹配前缀，支持目录和精确文件；仍使用目录能力限制，不能通过符号链接逃逸。root 会取消继承的 alias。`try_files` 支持 2..8 个 `$uri`、`$uri/` 或固定绝对路径候选，最后一项为固定路径或 `=400..599`。fallback 在当前 root/alias 内读取，不重新匹配 location，不支持命名路由、query、任意变量或内部重定向循环。这是用于静态资源和 SPA 的 NGINX 子集。
 
-gzip/brotli 支持 H/S/L，默认 off。`gzip_comp_level` / `brotli_comp_level` 1..9，on 默认分别 1/4；当前实现设置 level 会启用相应算法。`gzip_min_length` 默认 1024，`gzip_types` 对两种算法共同生效，始终包含 text/html；默认另含 text/plain、text/css、application/javascript、application/json、image/svg+xml。
+gzip 和 Brotli 可在 http、server、location 中配置，默认关闭。从 v1.0.4 起，`gzip_comp_level` 和 `brotli_comp_level` 只设置等级（1–9），与开关的书写顺序无关。启用时若未指定或继承等级，分别使用 1 和 4。旧配置如果只写了等级，需要增加对应的 `gzip on;` 或 `brotli on;`。
+
+`gzip_min_length` 默认 1024，`gzip_types` 对两种算法共同生效，始终包含 text/html；默认另含 text/plain、text/css、application/javascript、application/json、image/svg+xml。
 
 只变换 200、允许 MIME、未压缩、满足最小已知长度的响应。HEAD、Range/206、请求或响应的 no-transform、gRPC、SSE 不压缩；即使显式把 gRPC/SSE 加入 MIME 表也不会变换。协商遵守质量权重、q=0 和通配排除。未知长度允许流式压缩；调整 Content-Length/ETag/Vary，保持背压。压缩自身不增加整响应聚合；Hyper 代理的可配置响应缓冲与压缩前磁盘缓存见[缓存与缓冲](proxy-cache.md)。
 

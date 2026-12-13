@@ -15,4 +15,6 @@ rgnix 1.0 的官方 Linux 二进制和容器使用 Debian 13 与动态链接的 
 - 组列表使用冒号分隔。`auto` 采用当前模式的默认组。例如，`ssl_ecdh_curve X25519MLKEM768:X25519;` 为混合组保留经典 X25519 回退。
 - 使用 `rgnix check --require-pqc -c FILE` 验证本机能力。`serve`、`ingress` 和 `gateway` 也支持 `--require-pqc`（Helm 可设置 `tls.requirePqc=true`），可通过 `RGNIX_REQUIRE_PQC` 设置。要限制实际连接，为相应监听器或回源设置 `required`。
 
+从 v1.0.4 起，在监听设置不变时，可以单独热更新 `ssl_pqc` 和 `ssl_ecdh_curve`。独立部署先用 `rgnix check -c FILE` 检查，再发送 SIGHUP。用新连接确认协商结果，已有连接不会重新握手。切换监听地址或 TLS 开关仍需重启。
+
 用 `rgnix_tls_pqc_capable` 确认 OpenSSL 和 rustls 的运行时能力。用 `rgnix_tls_handshakes_total` 的 `kx_group` 标签或访问日志变量 `$ssl_curve` 核对实际协商结果。升级裸机安装前核对 [Linux 运行依赖](install-binary.md)。

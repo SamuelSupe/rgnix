@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.4 — 2026-12-13 · Patch Release
+
+Read the [v1.0.4 upgrade notes](docs/releases/v1.0.4.md) before upgrading. Setting a compression level alone no longer enables gzip or Brotli.
+
+- Fix lock contention that could stall the local rate limiter at capacity. Preserve header-based keys and request header edits when using the external rate limit service.
+- Separate default cache keys by forwarded Host when it differs from the proxy target. Invalidate cached reads after a successful write through another route to the same upstream resource. Evaluate `Vary` after removing hop-by-hop headers and applying request edits.
+- Reload TLS key exchange policies on unchanged listeners. Keep h2c stream 1 accounting on the active connection and preserve repeated headers for external authorization.
+- Keep accepted Gateway listeners when a duplicate is invalid. Report supported route kinds, attachment counts and CA reference errors more precisely. Use subsecond resource ordering and allow five seconds of forward clock skew for peer heartbeats.
+- Keep compression switches independent of level selection and allow all 22 supported JSON access log fields together. Reduce repeated work in backend selection, script execution and regex routing.
+
 ## 1.0.3 — 2026-12-12 · Patch Release
 
 This patch fixes request handling, cache consistency and controller reconciliation. See the [v1.0.3 release notes](docs/releases/v1.0.3.md) for upgrade guidance and verification.
