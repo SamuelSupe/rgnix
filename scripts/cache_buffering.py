@@ -20,6 +20,12 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from integration import certificate, free_ports
+
+# HTTP Date has second precision. A response crossing a second boundary can
+# already have an apparent age of one second when the cache stores it.
+SHORT_TTL = 2
+
 
 class Origin(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -93,9 +99,9 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if path in ["/private", "/no-store", "/no-cache"]:
             self.send_header("Cache-Control", path[1:])
         if path in ["/expiry", "/stale", "/stale-error"]:
-            self.send_header("Cache-Control", "max-age=1")
+            self.send_header("Cache-Control", f"max-age={SHORT_TTL}")
         if path in ["/lock-refresh", "/lock-refresh-stale"]:
-            self.send_header("Cache-Control", "max-age=1" if count == 1 else "max-age=60")
+            self.send_header("Cache-Control", f"max-age={SHORT_TTL}" if count == 1 else "max-age=60")
         if path == "/no-cache-header":
             self.send_header("X-No-Cache", "1")
         if path in ["/accel-zero", "/empty-accel"]:
@@ -110,12 +116,6 @@ class Origin(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.do_GET()
-
-
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def fetch(address, path, headers=None, method="GET", body=None, tls=False):
@@ -232,12 +232,11 @@ def run(binary, nginx, output, http3=False):
 
     with tempfile.TemporaryDirectory(prefix="rgnix-cache-qa-") as temporary:
         root = Path(temporary)
-        address, admin = port(), port()
-        h2_address = port() if nginx else address
-        tls_address = port()
+        address, admin, tls_address, h2_address = free_ports(4)
+        if not nginx:
+            h2_address = address
         tls_server = ""
         if http3:
-            from integration import certificate
             certificate(root, 1, names=("cache.test", "localhost"))
             tls_server = f"""server {{
                 listen 127.0.0.1:{tls_address} ssl; server_name cache.test;
@@ -454,9 +453,17 @@ http {{
             with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
                 responses = list(pool.map(lambda _: fetch(address, "/lock"), range(12)))
             check("cache lock coalesces concurrent misses across workers", Origin.counts["/lock"] == 1 and len({r[2] for r in responses}) == 1)
+
+            def prime_and_expire(path):
+                initial = fetch(address, path)
+                cached = fetch(address, path)
+                assert initial[0] == 200 and cached[1]["x-cache"] == "HIT" and cached[2] == initial[2], path
+                # NGINX treats the entire expiry second as fresh.
+                time.sleep(SHORT_TTL + (1.1 if nginx else 0.1))
+                return initial
+
             for path in ["/lock-refresh", "/lock-refresh-stale"]:
-                fetch(address, path)
-                time.sleep(2.1)
+                prime_and_expire(path)
                 refresh_started = time.monotonic()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
                     responses = list(pool.map(lambda _: fetch(address, path), range(12)))
@@ -470,20 +477,17 @@ http {{
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 responses = list(pool.map(lambda _: fetch(address, "/lock-timeout"), range(4)))
             check("lock timeout allows bounded waiting and publishes only the lock owner", Origin.counts["/lock-timeout"] > 1 and b"|1|" in fetch(address, "/lock-timeout")[2])
-            initial = fetch(address, "/expiry")
-            time.sleep(2.1)
+            initial = prime_and_expire("/expiry")
             expired = fetch(address, "/expiry")
             check("origin freshness overrides proxy_cache_valid and expired content is replaced", expired[1]["x-cache"] == "EXPIRED" and initial[2] != expired[2])
-            stale = fetch(address, "/stale")
-            time.sleep(2.1)
+            stale = prime_and_expire("/stale")
             Origin.failed.add("/stale")
             errors_before = counter("rgnix_backend_requests_total", "error") if not nginx else 0
             check("configured upstream status failure serves a complete stale representation", fetch(address, "/stale")[2] == stale[2])
             if not nginx:
                 time.sleep(0.05)
                 check("stale HTTP success retains the upstream error outcome", counter("rgnix_backend_requests_total", "error") > errors_before)
-            stale_error = fetch(address, "/stale-error")
-            time.sleep(2.1)
+            stale_error = prime_and_expire("/stale-error")
             Origin.failed.add("/stale-error")
             errors_before = counter("rgnix_upstream_errors_total") if not nginx else 0
             check("transport failure can serve configured stale content", fetch(address, "/stale-error")[2] == stale_error[2])

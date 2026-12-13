@@ -36,6 +36,7 @@ def main():
                 "configmaps": ("v1", "ConfigMap"),
                 "endpointslices": ("discovery.k8s.io/v1", "EndpointSlice")}
     objects = {kind: {} for kind in versions}
+    changes = {kind: [] for kind in versions}
     listeners = []
     lock = threading.RLock()
     stopped = threading.Event()
@@ -73,9 +74,11 @@ def main():
                 objects[kind].pop((namespace, name), None)
             else:
                 objects[kind][(namespace, name)] = value
+            change = {"type": event, "object": copy.deepcopy(value)}
+            changes[kind].append((revision, change))
             for observed, pending in listeners:
                 if observed == kind:
-                    pending.put({"type": event, "object": copy.deepcopy(value)})
+                    pending.put(change)
             return value
 
     script = 'function on_request() return route.pass() end function on_response() resp.set_header("x-version", "old") end'
@@ -129,6 +132,11 @@ def main():
             if query.get("watch") == ["true"]:
                 pending = queue.Queue()
                 with lock:
+                    # A watch resumes at the LIST revision, including changes before registration.
+                    since = int(query.get("resourceVersion", [revision])[0])
+                    for version, change in changes[kind]:
+                        if version > since:
+                            pending.put(change)
                     listeners.append((kind, pending))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
