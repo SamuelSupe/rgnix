@@ -14,9 +14,29 @@ pub struct RequestHeaders {
 
 impl RequestHeaders {
     pub fn from_http(headers: &http::HeaderMap) -> Self {
+        // Populate lossy fallbacks ONLY when a header is present but has NO valid UTF-8
+        // value (only `obs-text` bytes) so security scripts never see `nil` for a present
+        // header while preserving last-valid-UTF-8 semantics when valid values exist.
+        let mut values = BTreeMap::new();
+        for name in headers.keys() {
+            let mut last_raw = None;
+            let mut has_utf8 = false;
+            for v in headers.get_all(name) {
+                last_raw = Some(v);
+                if v.to_str().is_ok() {
+                    has_utf8 = true;
+                }
+            }
+            if !has_utf8 && let Some(v) = last_raw {
+                values.insert(
+                    name.as_str().into(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                );
+            }
+        }
         Self {
             source: Some(headers.clone()),
-            values: BTreeMap::new(),
+            values,
             first_value: false,
         }
     }
@@ -44,14 +64,27 @@ impl RequestHeaders {
 
     pub(crate) fn from_selected(headers: &http::HeaderMap, names: &[http::HeaderName]) -> Self {
         let mut selected = http::HeaderMap::new();
+        let mut values = BTreeMap::new();
         for name in names {
+            let mut last_raw = None;
+            let mut has_utf8 = false;
             for value in headers.get_all(name) {
                 selected.append(name.clone(), value.clone());
+                last_raw = Some(value);
+                if value.to_str().is_ok() {
+                    has_utf8 = true;
+                }
+            }
+            if !has_utf8 && let Some(v) = last_raw {
+                values.insert(
+                    name.as_str().into(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                );
             }
         }
         Self {
             source: Some(selected),
-            values: BTreeMap::new(),
+            values,
             first_value: false,
         }
     }
@@ -74,8 +107,43 @@ impl RequestHeaders {
     }
 
     #[inline]
+    pub fn is_first_value(&self) -> bool {
+        self.first_value
+    }
+
+    #[inline]
+    pub fn count_raw_all(&self, name: &str) -> usize {
+        match &self.source {
+            Some(headers) => headers.get_all(name).iter().count(),
+            None => usize::from(self.values.contains_key(name)),
+        }
+    }
+
+    #[inline]
+    pub fn has_non_utf8(&self, name: &str) -> bool {
+        match &self.source {
+            Some(headers) => headers.get_all(name).iter().any(|v| v.to_str().is_err()),
+            None => false,
+        }
+    }
+
+    #[inline]
     pub fn cookie(&self, name: &str) -> Option<&str> {
-        self.iter_all("cookie").find_map(|h| {
+        let needle = name.as_bytes();
+        if let Some(headers) = &self.source {
+            return headers.get_all("cookie").iter().find_map(|h| {
+                h.as_bytes().split(|&b| b == b';').find_map(|part| {
+                    let trimmed = part.trim_ascii();
+                    let eq = trimmed.iter().position(|&b| b == b'=')?;
+                    if &trimmed[..eq] == needle {
+                        std::str::from_utf8(&trimmed[eq + 1..]).ok()
+                    } else {
+                        None
+                    }
+                })
+            });
+        }
+        self.values.get("cookie").and_then(|h| {
             h.split(';')
                 .filter_map(|p| p.trim().split_once('='))
                 .find(|(k, _)| *k == name)
@@ -130,6 +198,20 @@ impl RequestHeaders {
                 .filter(|v| v.to_str().is_ok())
                 .count(),
             None => usize::from(self.values.contains_key(name)),
+        }
+    }
+
+    #[inline]
+    pub fn nth_raw_bytes(&self, name: &str, idx: usize) -> Option<&[u8]> {
+        match &self.source {
+            Some(headers) => headers
+                .get_all(name)
+                .iter()
+                .nth(idx)
+                .map(http::HeaderValue::as_bytes),
+            None => (idx == 0)
+                .then(|| self.values.get(name).map(String::as_bytes))
+                .flatten(),
         }
     }
 

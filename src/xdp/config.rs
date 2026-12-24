@@ -167,6 +167,11 @@ impl Config {
                 .with_context(|| path.display().to_string())?,
             None => Self::default(),
         };
+        value.validate()?;
+        Ok(value)
+    }
+    pub fn validate(&self) -> Result<()> {
+        let value = self;
         ensure!(value.version == 1, "unsupported XDP configuration version");
         ensure!(
             value.revision.len() <= 128 && !value.revision.chars().any(char::is_control),
@@ -240,7 +245,7 @@ impl Config {
                 "policy_sha256 must be 64 hex digits"
             );
         }
-        Ok(value)
+        Ok(())
     }
     pub fn source(&self, source: &Path, config_path: Option<&Path>) -> PathBuf {
         match &self.policy {

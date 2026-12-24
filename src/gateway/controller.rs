@@ -464,7 +464,27 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                 .set(resources.len() as i64);
         }
         let started = std::time::Instant::now();
-        if shared.fleet.enabled {
+        // Record desired digest both when --report-replicas is enabled and whenever
+        // staged rollouts are active (auto-activating fleet reporting) or present.
+        if shared.fleet.enabled
+            || !shared.rollouts.active().is_empty()
+            || resources
+                .lists
+                .get(super::route_policy::POLICY_KIND)
+                .is_some_and(|list| !list.is_empty())
+            || resources
+                .lists
+                .get("HTTPRoute")
+                .into_iter()
+                .flatten()
+                .chain(resources.lists.get("GRPCRoute").into_iter().flatten())
+                .any(|o| {
+                    o.metadata
+                        .annotations
+                        .as_ref()
+                        .is_some_and(|a| a.contains_key("rgnix.io/traffic-policy"))
+                })
+        {
             shared.fleet.begin(crate::fleet::source_digest(
                 &resources,
                 &shared.controls.active.load().digest,

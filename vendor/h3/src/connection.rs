@@ -439,13 +439,16 @@ where
                 //# Only one control stream per peer is permitted;
                 //# receipt of a second stream claiming to be a control stream MUST be
                 //# treated as a connection error of type H3_STREAM_CREATION_ERROR.
-                AcceptedRecvStream::Control(s) => {
+                AcceptedRecvStream::Control(mut s) => {
                     if self.control_recv.is_some() {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
                             "got two control streams".to_string(),
                         )));
                     }
+                    // Control stream frames (SETTINGS/GOAWAY/etc.) are strictly small;
+                    // cap frame decoding to 16 KiB to prevent control-stream OOM floods.
+                    s.set_max_frame_size(16 * 1024);
                     self.control_recv = Some(s);
                 }
                 enc @ AcceptedRecvStream::Encoder(_) => {
@@ -493,6 +496,14 @@ where
                     //# to be a connection error of any kind.
 
                     stream.stop_sending(Code::H3_STREAM_CREATION_ERROR.value());
+                }
+                AcceptedRecvStream::Push(_) => {
+                    // RFC 9114 §6.2.2: clients MUST NOT initiate push streams; unsolicited push
+                    // streams are a connection error of type H3_STREAM_CREATION_ERROR.
+                    return Err(self.handle_connection_error(InternalConnectionError::new(
+                        Code::H3_STREAM_CREATION_ERROR,
+                        "unexpected push stream".to_string(),
+                    )));
                 }
                 _ => (),
             };
@@ -855,7 +866,8 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
-        if !self.stream.has_data() {
+        let mut empty_data_frames = 0usize;
+        while !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
                     return Poll::Ready(Err(
@@ -868,7 +880,20 @@ where
                     // Received trailers, no more data expected
                     return Poll::Ready(Ok(None));
                 }
-                Ok(Some(Frame::Data { .. })) => (),
+                Ok(Some(Frame::Data(PayloadLen(0)))) => {
+                    // RFC 9114 §7.2.1 permits 0-length DATA frames; keep polling rather than
+                    // signalling premature EOF, with a strict cap against empty-frame floods.
+                    empty_data_frames += 1;
+                    if empty_data_frames > 100 {
+                        return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                            InternalConnectionError::new(
+                                Code::H3_EXCESSIVE_LOAD,
+                                "too many consecutive empty DATA frames".to_string(),
+                            ),
+                        )));
+                    }
+                }
+                Ok(Some(Frame::Data { .. })) => break,
                 Ok(Some(other_frame)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
                     //# Receipt of an invalid sequence of frames MUST be treated as a
@@ -1014,14 +1039,14 @@ where
 
         Poll::Ready(Ok(Some(
             Header::try_from(fields)
+                .and_then(Header::into_trailer_fields)
                 .map_err(|_e| {
                     self.stop_sending(Code::H3_MESSAGE_ERROR);
                     StreamError::StreamError {
                         code: Code::H3_MESSAGE_ERROR,
-                        reason: "malformed request".to_string(),
+                        reason: "malformed trailers".to_string(),
                     }
-                })?
-                .into_fields(),
+                })?,
         )))
     }
 

@@ -39,7 +39,7 @@ pub(super) enum Decision {
     Forward(Option<Session>),
 }
 
-pub(super) fn has_bypass_request_headers(headers: &HeaderMap) -> bool {
+pub(crate) fn has_bypass_request_headers(headers: &HeaderMap) -> bool {
     [
         header::AUTHORIZATION,
         header::COOKIE,
@@ -52,20 +52,72 @@ pub(super) fn has_bypass_request_headers(headers: &HeaderMap) -> bool {
     ]
     .iter()
     .any(|name| headers.contains_key(name))
-        || headers
-            .get_all(header::CACHE_CONTROL)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|v| {
-                let directive = v.split('=').next().unwrap_or("").trim();
-                directive.eq_ignore_ascii_case("no-cache")
-                    || directive.eq_ignore_ascii_case("no-store")
+        || headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
+            // Fail closed on non-UTF-8 Cache-Control values and parse directives on raw bytes.
+            if v.to_str().is_err() {
+                return true;
+            }
+            v.as_bytes().split(|&b| b == b',').any(|part| {
+                let mut iter = part.splitn(2, |&b| b == b'=');
+                let directive = iter.next().unwrap_or(b"").trim_ascii();
+                if directive.eq_ignore_ascii_case(b"no-cache")
+                    || directive.eq_ignore_ascii_case(b"no-store")
+                    || directive.eq_ignore_ascii_case(b"min-fresh")
+                {
+                    return true;
+                }
+                if directive.eq_ignore_ascii_case(b"max-age")
+                    && let Some(val) = iter.next()
+                {
+                    let val = val.trim_ascii();
+                    let val = val
+                        .strip_prefix(b"\"")
+                        .and_then(|s| s.strip_suffix(b"\""))
+                        .unwrap_or(val);
+                    if val == b"0" {
+                        return true;
+                    }
+                }
+                false
             })
-        || headers
-            .get_all(header::PRAGMA)
-            .iter()
-            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"no-cache"))
+        })
+        || headers.get_all(header::PRAGMA).iter().any(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"no-cache"))
+        })
+}
+
+fn tenant_scope(ctx: &Context) -> Option<&str> {
+    ctx.route.as_ref().and_then(|r| {
+        r.tenant
+            .as_ref()
+            .map(|t| t.name.as_str())
+            .or(r.namespace.as_deref())
+    })
+}
+
+fn scope_cache_key(ctx: &Context, raw: String) -> String {
+    if raw.is_empty() {
+        return raw;
+    }
+    match tenant_scope(ctx) {
+        Some(ns) => format!("tenant\0{ns}\0{raw}"),
+        None => raw,
+    }
+}
+
+fn canonical_uri(raw: &str) -> std::borrow::Cow<'_, str> {
+    let (path, query) = raw.split_once('?').unwrap_or((raw, ""));
+    let Ok(norm) = crate::proxy::normalized_path(path) else {
+        return std::borrow::Cow::Borrowed(raw);
+    };
+    let encoded = crate::proxy::encode_path(&norm);
+    if query.is_empty() && !raw.contains('?') {
+        std::borrow::Cow::Owned(encoded)
+    } else {
+        std::borrow::Cow::Owned(format!("{encoded}?{query}"))
+    }
 }
 
 fn expand_default_key(ctx: &Context, target: &Target<'_>) -> String {
@@ -75,37 +127,64 @@ fn expand_default_key(ctx: &Context, target: &Target<'_>) -> String {
         ctx.scheme.as_str()
     };
     let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
-    let effective_host = target.rewritten_host.or(target.outbound_host);
+    let effective_host = target.outbound_host.or(target.rewritten_host);
     if let Some(host) =
         effective_host.filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(target.proxy_host))
     {
         format!(
-            "{scheme}{}\0{}{}",
+            "{scheme}\0{}\0{}{}",
             target.proxy_host,
             host.to_ascii_lowercase(),
             outbound_uri
         )
     } else {
-        format!("{scheme}{}{}", target.proxy_host, outbound_uri)
+        format!("{scheme}\0{}{}", target.proxy_host, outbound_uri)
     }
 }
 
 fn expand_cache_key(policy: &Policy, ctx: &mut Context, target: &Target<'_>) -> String {
-    if policy.key == "$scheme$proxy_host$request_uri" {
-        return expand_default_key(ctx, target);
-    }
-    let injected_path = if ctx.edits.path.is_none() {
-        target.rewrite_path.map(|path| {
-            ctx.edits.path = Some(path.to_owned());
-        })
+    let raw = if policy.key == "$scheme$proxy_host$request_uri" {
+        expand_default_key(ctx, target)
     } else {
-        None
+        // Fail closed (bypass cache) if a custom key references a non-UTF-8 $http_* header.
+        if policy.key.contains("$http_") {
+            let bytes = policy.key.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'$' {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if let Some(header) = policy.key[start..end].strip_prefix("http_") {
+                        let name = header.replace('_', "-").to_ascii_lowercase();
+                        if ctx.request.headers.has_non_utf8(&name) {
+                            return String::new();
+                        }
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let injected_path = if ctx.edits.path.is_none() {
+            target.rewrite_path.map(|path| {
+                ctx.edits.path = Some(path.to_owned());
+            })
+        } else {
+            None
+        };
+        let key = expand(&policy.key, ctx, false, target.proxy_host);
+        if injected_path.is_some() {
+            ctx.edits.path = None;
+        }
+        key
     };
-    let key = expand(&policy.key, ctx, false, target.proxy_host);
-    if injected_path.is_some() {
-        ctx.edits.path = None;
-    }
-    key
+    scope_cache_key(ctx, raw)
 }
 
 fn expand_for_get(policy: &Policy, ctx: &mut Context, target: &Target<'_>) -> String {
@@ -119,38 +198,52 @@ fn expand_for_get(policy: &Policy, ctx: &mut Context, target: &Target<'_>) -> St
     }
 }
 
-fn resource_key(scheme: &str, host: &str, proxy_host: &str, uri: &str) -> String {
+fn resource_key(
+    tenant: Option<&str>,
+    scheme: &str,
+    host: &str,
+    proxy_host: &str,
+    uri: &str,
+) -> String {
     let scheme = if scheme.is_empty() { "http" } else { scheme };
+    let uri = canonical_uri(uri);
+    let ns = tenant.unwrap_or("");
     cache::digest(&format!(
-        "{}\0{}\0{}\0{uri}",
+        "t\0{ns}\0{}\0{}\0{}\0{uri}",
         scheme.to_ascii_lowercase(),
         host.to_ascii_lowercase(),
         proxy_host.to_ascii_lowercase()
     ))
 }
 
-fn client_resource_key(scheme: &str, host: &str, uri: &str) -> String {
+fn client_resource_key(tenant: Option<&str>, scheme: &str, host: &str, uri: &str) -> String {
     let scheme = if scheme.is_empty() { "http" } else { scheme };
+    let uri = canonical_uri(uri);
+    let ns = tenant.unwrap_or("");
     cache::digest(&format!(
-        "client\0{}\0{}\0{uri}",
+        "client\0{ns}\0{}\0{}\0{uri}",
         scheme.to_ascii_lowercase(),
         host.to_ascii_lowercase()
     ))
 }
 
 fn forbids_stale(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|v| {
-            let directive = v.trim().split('=').next().unwrap_or("").trim();
-            directive.eq_ignore_ascii_case("must-revalidate")
-                || directive.eq_ignore_ascii_case("proxy-revalidate")
-                || directive.eq_ignore_ascii_case("s-maxage")
-                || directive.eq_ignore_ascii_case("no-cache")
+    headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
+        if v.to_str().is_err() {
+            return true;
+        }
+        v.as_bytes().split(|&b| b == b',').any(|part| {
+            let directive = part
+                .splitn(2, |&b| b == b'=')
+                .next()
+                .unwrap_or(b"")
+                .trim_ascii();
+            directive.eq_ignore_ascii_case(b"must-revalidate")
+                || directive.eq_ignore_ascii_case(b"proxy-revalidate")
+                || directive.eq_ignore_ascii_case(b"s-maxage")
+                || directive.eq_ignore_ascii_case(b"no-cache")
         })
+    })
 }
 
 fn resolve_same_origin_uri(
@@ -215,12 +308,19 @@ pub(super) async fn begin(
     let make_session_meta = |ctx: &Context| {
         let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
         let outbound_host = target
-            .rewritten_host
-            .or(target.outbound_host)
+            .outbound_host
+            .or(target.rewritten_host)
             .unwrap_or(&ctx.request.host);
+        let ns = tenant_scope(ctx);
         (
-            resource_key(&ctx.scheme, outbound_host, target.proxy_host, outbound_uri),
-            client_resource_key(&ctx.scheme, &ctx.request.host, &ctx.original_uri),
+            resource_key(
+                ns,
+                &ctx.scheme,
+                outbound_host,
+                target.proxy_host,
+                outbound_uri,
+            ),
+            client_resource_key(ns, &ctx.scheme, &ctx.request.host, &ctx.original_uri),
             target
                 .request_authority
                 .filter(|a| !a.is_empty())
@@ -246,7 +346,7 @@ pub(super) async fn begin(
         let raw_key = if zone.is_some() {
             expand_for_get(policy, ctx, target)
         } else {
-            expand_default_key(ctx, target)
+            scope_cache_key(ctx, expand_default_key(ctx, target))
         };
         let key = if !raw_key.is_empty() && raw_key.len() <= 8192 {
             cache::digest(&raw_key)
@@ -403,12 +503,27 @@ pub(crate) fn conditions(
                 if end > start {
                     let name = &value[start..end];
                     if let Some(header) = name.strip_prefix("upstream_http_") {
-                        if let Some(val) = response
-                            .and_then(|h| h.get(header.replace('_', "-")))
-                            .and_then(|v| v.to_str().ok())
-                        {
-                            expanded.push_str(val);
+                        let header_name = header.replace('_', "-");
+                        if let Some(h) = response {
+                            let mut first = true;
+                            for val in h.get_all(&header_name) {
+                                let Ok(s) = val.to_str() else {
+                                    // Fail closed on non-UTF-8 upstream headers in cache conditions.
+                                    return true;
+                                };
+                                if !first {
+                                    expanded.push_str(", ");
+                                }
+                                first = false;
+                                expanded.push_str(s);
+                            }
                         }
+                    } else if let Some(header) = name.strip_prefix("http_") {
+                        let header_name = header.replace('_', "-").to_ascii_lowercase();
+                        if ctx.request.headers.has_non_utf8(&header_name) {
+                            return true;
+                        }
+                        expanded.push_str(&expand(&value[i..end], ctx, false, host));
                     } else {
                         expanded.push_str(&expand(&value[i..end], ctx, false, host));
                     }
@@ -441,7 +556,7 @@ impl Session {
         }
         self.expired = false;
         let hit = self.zone.as_ref()?.lookup(&self.key, &self.headers).await?;
-        if !hit.fresh && forbids_stale(&hit.headers) {
+        if !hit.fresh && (hit.metadata.forbids_stale || forbids_stale(&hit.headers)) {
             return None;
         }
         Some(hit)
@@ -453,6 +568,7 @@ impl Session {
         host: &str,
         status: u16,
         headers: &HeaderMap,
+        policy_headers: Option<&HeaderMap>,
     ) -> Option<cache::Writer> {
         if self.invalidate {
             if (200..400).contains(&status) {
@@ -500,26 +616,31 @@ impl Session {
                                 &self.outbound_uri,
                             ));
                         }
+                        let tenant = tenant_scope(ctx);
                         for uri in uris {
                             zone.invalidate_resource(&resource_key(
+                                tenant,
                                 &ctx.scheme,
                                 &self.outbound_host,
                                 host,
                                 &uri,
                             ));
                             zone.invalidate_resource(&client_resource_key(
+                                tenant,
                                 &ctx.scheme,
                                 &ctx.request.host,
                                 &uri,
                             ));
                             if self.outbound_host != ctx.request.host {
                                 zone.invalidate_resource(&resource_key(
+                                    tenant,
                                     &ctx.scheme,
                                     &ctx.request.host,
                                     host,
                                     &uri,
                                 ));
                                 zone.invalidate_resource(&client_resource_key(
+                                    tenant,
                                     &ctx.scheme,
                                     &self.outbound_host,
                                     &uri,
@@ -535,7 +656,7 @@ impl Session {
                                     outbound_host: Some(&self.outbound_host),
                                     rewrite_path: None,
                                 };
-                                let raw = expand_default_key(ctx, &target);
+                                let raw = scope_cache_key(ctx, expand_default_key(ctx, &target));
                                 if raw.len() <= 8192 {
                                     zone.invalidate(&cache::digest(&raw));
                                 }
@@ -547,13 +668,14 @@ impl Session {
             return None;
         }
         let zone = self.zone.as_ref()?;
-        if !super::buffering::buffering_enabled(headers, policy.buffering) {
+        let effective = policy_headers.unwrap_or(headers);
+        if !super::buffering::buffering_enabled(effective, policy.buffering) {
             return None;
         }
-        if !self.store || conditions(&policy.no_cache, ctx, host, Some(headers)) {
+        if !self.store || conditions(&policy.no_cache, ctx, host, Some(effective)) {
             return None;
         }
-        let content_type = headers
+        let content_type = effective
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
@@ -565,14 +687,21 @@ impl Session {
         {
             return None;
         }
-        let mut metadata = cache::metadata(policy, self.key, &self.headers, status, headers)?;
+        let mut metadata = cache::metadata_with_policy_headers(
+            policy,
+            self.key,
+            &self.headers,
+            status,
+            headers,
+            effective,
+        )?;
         metadata.resource = Some(self.resource);
         metadata.client_resource = Some(self.client_resource);
         let expected = headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok());
-        if expected.is_some_and(|size| size > zone.config.max_size.saturating_sub(64 * 1024 + 8)) {
+        if expected.is_some_and(|size| size > zone.max_size().saturating_sub(64 * 1024 + 8)) {
             return None;
         }
         match zone
@@ -601,8 +730,12 @@ pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Res
         #[cfg(target_os = "linux")]
         {
             ctx.cache_reader = Some(hit.lease);
+            let std_file = match hit.file.try_into_std() {
+                Ok(file) => file,
+                Err(file) => file.into_std().await,
+            };
             Payload::SendFile(hyper::ext::SendFile {
-                file: Arc::new(hit.file.into_std().await),
+                file: Arc::new(std_file),
                 offset: 0,
                 length,
             })

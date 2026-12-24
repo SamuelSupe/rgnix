@@ -1,6 +1,6 @@
 # Gateway API
 
-This guide covers **rgnix 1.0** with the **Gateway API v1.6.1 standard CRDs**. The optional native `HTTPRoute` retry field requires a CRD schema that includes `spec.rules[].retry`. The v1.6.1 standard schema omits this field. See the [Gateway API support matrix](gateway-conformance.md) for implementation limits and the status of upstream conformance testing.
+This guide covers **rgnix 1.1** with the **Gateway API v1.6.1 standard CRDs**. The optional native `HTTPRoute` retry field requires a CRD schema that includes `spec.rules[].retry`. The v1.6.1 standard schema omits this field. See the [Gateway API support matrix](gateway-conformance.md) for implementation limits and the status of upstream conformance testing.
 
 ## Deployment model
 
@@ -11,7 +11,7 @@ The writer preserves other controllers' parent and ancestor entries. It keeps `l
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.4 -n edge --create-namespace \
+  --version 1.1.0 -n edge --create-namespace \
   --set mode=gateway --set gateway.className=edge
 kubectl -n edge rollout status deployment/edge
 ```

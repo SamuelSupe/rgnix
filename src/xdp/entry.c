@@ -3,9 +3,27 @@ static __always_inline u16 csum_fold32(u32 sum) {
     sum = (sum & 0xffffU) + (sum >> 16);
     return (u16)~sum;
 }
+static __noinline int syncookie_reject(struct packet *p, const struct settings *cfg) {
+    u32 sc_key = 0;
+    struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);
+    if (sc) __sync_fetch_and_add(&sc->invalid_count, 1);
+    count(12);
+    p->reason = 5;
+    if (cfg->observe) {
+        count(4);
+        count(0);
+        record_rule(6, 2, p);
+        return 2;
+    }
+    sample_drop(p, cfg, 6);
+    count(1);
+    record_rule(6, 1, p);
+    return 1;
+}
 static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const struct settings *cfg) {
     if (!cfg->syncookie_enabled || p->protocol != 6 || !p->ports || p->fragmented || p->encapsulated) return 0;
-    u8 is_syn = (p->tcp_flags & 0x12) == 0x02;
+    // Reject SYN+FIN / SYN+RST from generating SYN-ACK reflections.
+    u8 is_syn = (p->tcp_flags & 0x17) == 0x02;
     u8 is_ack = (p->tcp_flags & 0x12) == 0x10;
     if (!is_syn && !is_ack) return 0;
     struct bpf_sock_tuple tuple = {};
@@ -33,7 +51,10 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
     if (state != 10) return 0;
     u64 l3_off = p->l3_off;
     u64 l4_off = p->l4_off;
-    if (l3_off > 63 || l4_off > 127) return 0;
+    // Fail closed when IPv4 options or IPv6 extension headers prevent kernel
+    // syncookie generation/verification on a LISTEN socket. Return -1 so the
+    // caller invokes syncookie_reject after releasing try_syncookie's stack frame.
+    if (l3_off > 63 || l4_off > 127) return -1;
     asm volatile("" : "+r"(l3_off), "+r"(l4_off));
     l3_off &= 63ULL;
     l4_off &= 127ULL;
@@ -41,37 +62,30 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
     u8 *end = (void *)(unsigned long)ctx->data_end;
     u8 *l3 = data + l3_off;
     u8 *l4 = data + l4_off;
+    if (p->version == 4) {
+        if (l3 + 20 > end || l4 + 20 > end) return -1;
+        if ((l3[0] & 0x0f) != 5) return -1;
+    } else {
+        if (l3 + 40 > end || l4 + 20 > end) return -1;
+        if (l4_off != l3_off + 40) return -1;
+    }
     if (is_ack) {
         long rc = -1;
         if (p->version == 4) {
-            if (l3 + 20 > end || (l3[0] & 0x0f) != 5 || l4 + 20 > end) return 0;
             rc = tcp_raw_check_syncookie_ipv4(l3, l4);
         } else {
-            if (l3 + 40 > end || l4_off != l3_off + 40 || l4 + 20 > end) return 0;
             rc = tcp_raw_check_syncookie_ipv6(l3, l4);
         }
-        u32 sc_key = 0;
-        struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);
         if (rc == 0) {
+            u32 sc_key = 0;
+            struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);
             if (sc) __sync_fetch_and_add(&sc->valid_count, 1);
             count(11);
             count(0);
             record_rule(6, 0, p);
             return 2;
         }
-        if (sc) __sync_fetch_and_add(&sc->invalid_count, 1);
-        count(12);
-        p->reason = 5;
-        if (cfg->observe) {
-            count(4);
-            count(0);
-            record_rule(6, 2, p);
-            return 2;
-        }
-        sample_drop(p, cfg, 6);
-        count(1);
-        record_rule(6, 1, p);
-        return 1;
+        return -1;
     }
     if (is_syn) {
         u32 sc_key = 0;
@@ -240,15 +254,13 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
     if (!owner || owner->magic != 0x52474e4958584433ULL || owner->abi_version != 3 || !cfg) return 2;
 #endif
     struct packet packet = {};
-    u8 *data = (void *)(unsigned long)ctx->data;
-    u8 *end = (void *)(unsigned long)ctx->data_end;
-    int parsed = parse_frame(data, end, &packet, cfg->encap_mode, cfg->vxlan_port ? cfg->vxlan_port : 4789);
+    int parsed = parse_frame(ctx, &packet, cfg->encap_mode, cfg->vxlan_port ? cfg->vxlan_port : 4789);
 #ifdef DISPATCHER
     int destination = dispatcher_destination(&packet);
 #else
     int destination = 1;
 #endif
-    if (!destination || !in_scope(&packet, cfg)) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
+    if (!destination || !in_destination_scope(&packet, cfg)) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
     if (parsed > 0 && cfg->dynamic_bans_enabled && in_dynamic_ban(&packet)) {
         count(13);
         packet.reason = 8;
@@ -264,11 +276,32 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         return 1;
     }
     int verdict;
-    if (!parsed) { count(2); packet.reason = 1; verdict = 2 * 4 + cfg->malformed; }
-    else if (parsed < 0) { packet.reason = 2; verdict = 3 * 4 + cfg->unsupported; }
-    else if (packet.fragmented && cfg->fragments != 0) { packet.reason = 3; verdict = 4 * 4 + cfg->fragments; }
-    else if (KEYED_RATES && !token_rate(&packet, cfg, cfg->ceiling_id, (1ULL << 24) | (1ULL << 32), ((u64)cfg->ceiling_rate << 32) | (u64)cfg->ceiling_burst)) verdict = 5 * 4 + 1;
-    else verdict = policy(&packet, cfg);
+    if (parsed <= 0) {
+        if (cfg->port_count
+            || (cfg->destinations && !packet.version)
+            || (cfg->protocol_count
+                && (!packet.version
+                    || (packet.protocol
+                        && !is_ipv6_ext_hdr(packet.protocol)
+                        && !is_encap_outer_proto(&packet, cfg)
+                        && !in_protocol_scope(&packet, cfg))))) {
+            count(5); count(0); record_rule(1, 0, &packet); return 2;
+        }
+        if (!parsed) { count(2); packet.reason = 1; verdict = 2 * 4 + cfg->malformed; }
+        else { packet.reason = 2; verdict = 3 * 4 + cfg->unsupported; }
+    } else if (packet.fragmented && cfg->fragments != 0) {
+        if (cfg->protocol_count && !is_ipv6_ext_hdr(packet.protocol) && !is_encap_outer_proto(&packet, cfg) && !in_protocol_scope(&packet, cfg)) {
+            count(5); count(0); record_rule(1, 0, &packet); return 2;
+        }
+        packet.reason = 3;
+        verdict = 4 * 4 + cfg->fragments;
+    } else if (!in_scope(&packet, cfg)) {
+        count(5); count(0); record_rule(1, 0, &packet); return 2;
+    } else if (cfg->ceiling_rate && !token_rate(&packet, cfg, cfg->ceiling_id, (1ULL << 24) | (1ULL << 32), ((u64)cfg->ceiling_rate << 32) | (u64)cfg->ceiling_burst)) {
+        verdict = 5 * 4 + 1;
+    } else {
+        verdict = policy(&packet, cfg);
+    }
     u32 rule = verdict >> 2;
     if ((verdict & 3) == 1) {
         record_rule(rule, cfg->observe ? 2 : 1, &packet);
@@ -276,9 +309,18 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         if (cfg->observe) { count(4); count(0); return 2; }
         count(1); return 1;
     }
-    if (parsed > 0 && !packet.fragmented) {
-        int sc = try_syncookie(ctx, &packet, cfg);
-        if (sc > 0) return sc;
+    if (parsed > 0) {
+        if (packet.fragmented) {
+            // Fragmented TCP packets cannot be validated by SYN-cookie helpers;
+            // fail closed when syncookie offload is enabled unless fragments are explicitly passed.
+            if (cfg->syncookie_enabled && packet.protocol == 6 && cfg->fragments != 2) {
+                return syncookie_reject(&packet, cfg);
+            }
+        } else {
+            int sc = try_syncookie(ctx, &packet, cfg);
+            if (sc < 0) return syncookie_reject(&packet, cfg);
+            if (sc > 0) return sc;
+        }
     }
     record_rule(rule, 0, &packet); count(0); return 2;
 }

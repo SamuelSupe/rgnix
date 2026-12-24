@@ -17,7 +17,12 @@ pub struct Forwarding {
 impl Forwarding {
     pub fn policy(&self) -> Result<IdentityPolicy> {
         let policy = IdentityPolicy {
-            trusted: self.trusted_proxy.clone(),
+            trusted: self
+                .trusted_proxy
+                .iter()
+                .copied()
+                .map(canonical_net)
+                .collect(),
             header: self.real_ip_header.to_ascii_lowercase(),
             recursive: self.real_ip_recursive,
             access: vec![],
@@ -63,16 +68,32 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+pub fn canonical_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4) = v6.network().to_ipv4_mapped()
+                && let Ok(v4_net) = ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96)
+            {
+                return IpNet::V4(v4_net);
+            }
+            IpNet::V6(v6)
+        }
+        other => other,
+    }
+}
+
 impl IdentityPolicy {
     pub fn trusts(&self, ip: IpAddr) -> bool {
         let ip = canonical_ip(ip);
-        self.trusted.iter().any(|net| net.contains(&ip))
+        self.trusted
+            .iter()
+            .any(|net| canonical_net(*net).contains(&ip))
     }
     pub fn allows(&self, ip: IpAddr) -> bool {
         let ip = canonical_ip(ip);
         self.access
             .iter()
-            .find(|r| r.network.is_none_or(|net| net.contains(&ip)))
+            .find(|r| r.network.is_none_or(|net| canonical_net(net).contains(&ip)))
             .is_none_or(|r| r.allow)
     }
     pub fn validate(&self) -> Result<()> {
@@ -84,75 +105,106 @@ impl IdentityPolicy {
         Ok(())
     }
 
-    /// Only a trusted socket peer may assert another identity. A malformed chain
-    /// is discarded as a whole, so it cannot bypass a trusted-hop boundary.
+    /// Resolve the effective client IP walking trusted-proxy hops right-to-left.
+    /// Untrusted leftmost entries supplied by external clients are never parsed,
+    /// preventing attackers from forcing fallback to a trusted internal `peer` IP.
+    /// Returns `Err(...)` only if a hop at the trusted boundary itself is malformed.
+    pub fn resolve_checked(
+        &self,
+        peer: IpAddr,
+        headers: &http::HeaderMap,
+        proxy: Option<IpAddr>,
+    ) -> std::result::Result<IpAddr, &'static str> {
+        let peer = canonical_ip(peer);
+        if !self.trusts(peer) {
+            return Ok(peer);
+        }
+        if self.header == "proxy_protocol" {
+            return Ok(proxy.map(canonical_ip).unwrap_or(peer));
+        }
+        // When an L4 PROXY-protocol forwarder passed the verified client address, advance
+        // the effective peer to `proxy_ip` before evaluating L7 forwarding headers so an
+        // external client cannot spoof X-Forwarded-For / X-Real-IP through an L4 LB.
+        let peer = match proxy.map(canonical_ip) {
+            Some(proxy_ip) => {
+                if !self.trusts(proxy_ip) {
+                    return Ok(proxy_ip);
+                }
+                proxy_ip
+            }
+            None => peer,
+        };
+        let values: Vec<&http::HeaderValue> = headers.get_all(&self.header).iter().collect();
+        if values.is_empty() {
+            return Ok(peer);
+        }
+        let mut selected = peer;
+        let mut inspected_hops = 0usize;
+        let mut inspected_bytes = 0usize;
+        for value in values.into_iter().rev() {
+            let raw = value.as_bytes();
+            let elements: Vec<&[u8]> = if self.header == "forwarded" {
+                split_quoted(raw, b',').map_err(|()| "malformed Forwarded header")?
+            } else {
+                raw.split(|&b| b == b',').collect()
+            };
+            for hop in elements.into_iter().rev() {
+                inspected_bytes = inspected_bytes.saturating_add(hop.len());
+                inspected_hops += 1;
+                if inspected_bytes > 8192 || inspected_hops > 64 {
+                    return Err("forwarding header exceeds limits");
+                }
+                let hop_str =
+                    std::str::from_utf8(hop).map_err(|_| "non-UTF-8 forwarding header")?;
+                let extracted = if self.header == "forwarded" {
+                    parse_forwarded_for(hop_str)
+                        .map_err(|()| "malformed Forwarded for parameter")?
+                } else {
+                    hop_str.trim().to_owned()
+                };
+                let stripped = extracted
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(&extracted);
+                let address =
+                    parse_address(stripped).ok_or("invalid client address in forwarding header")?;
+                selected = address;
+                if !self.recursive || !self.trusts(selected) {
+                    return Ok(selected);
+                }
+            }
+        }
+        Ok(selected)
+    }
+
     pub fn resolve(
         &self,
         peer: IpAddr,
         headers: &http::HeaderMap,
         proxy: Option<IpAddr>,
     ) -> IpAddr {
-        let peer = canonical_ip(peer);
-        if !self.trusts(peer) {
-            return peer;
-        }
-        if self.header == "proxy_protocol" {
-            return proxy.map(canonical_ip).unwrap_or(peer);
-        }
-        let mut chain = Vec::new();
-        let mut bytes = 0;
-        for value in headers.get_all(&self.header) {
-            bytes += value.len();
-            if bytes > 8192 {
-                return peer;
-            }
-            let Ok(value) = value.to_str() else {
-                return peer;
-            };
-            for hop in value.split(',') {
-                let value = if self.header == "forwarded" {
-                    let mut fields = hop
-                        .split(';')
-                        .filter_map(|p| p.trim().split_once('='))
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("for"));
-                    let Some((_, value)) = fields.next() else {
-                        return peer;
-                    };
-                    if fields.next().is_some() {
-                        return peer;
-                    }
-                    value.trim()
-                } else {
-                    hop.trim()
-                };
-                let value = value
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(value);
-                let Some(address) = parse_address(value) else {
-                    return peer;
-                };
-                chain.push(address);
-                if chain.len() > 64 {
-                    return peer;
-                }
-            }
-        }
-        if !self.recursive {
-            return chain.last().copied().unwrap_or(peer);
-        }
-        let mut selected = peer;
-        for ip in chain.into_iter().rev() {
-            if !self.trusts(selected) {
-                break;
-            }
-            selected = ip;
-        }
-        selected
+        self.resolve_checked(peer, headers, proxy)
+            .unwrap_or_else(|_| canonical_ip(peer))
     }
 
     pub fn scheme<'a>(&self, peer: IpAddr, headers: &'a http::HeaderMap, tls: bool) -> &'a str {
-        if self.trusts(peer) {
+        self.scheme_with_proxy(peer, headers, tls, None)
+    }
+
+    pub fn scheme_with_proxy<'a>(
+        &self,
+        peer: IpAddr,
+        headers: &'a http::HeaderMap,
+        tls: bool,
+        proxy: Option<IpAddr>,
+    ) -> &'a str {
+        // An L4 PROXY-protocol forwarder does not sanitize client X-Forwarded-Proto headers;
+        // never trust X-Forwarded-Proto when using proxy_protocol or when the PROXY-protocol
+        // client IP itself is not a trusted L7 proxy.
+        let trust_l7_proto = self.header != "proxy_protocol"
+            && self.trusts(peer)
+            && proxy.is_none_or(|p| self.trusts(p));
+        if trust_l7_proto {
             let mut values = headers.get_all("x-forwarded-proto").iter();
             if let Some(value) = values.next().and_then(|v| v.to_str().ok())
                 && values.next().is_none()
@@ -163,6 +215,70 @@ impl IdentityPolicy {
         }
         if tls { "https" } else { "http" }
     }
+}
+
+fn split_quoted(input: &[u8], delim: u8) -> std::result::Result<Vec<&[u8]>, ()> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in input.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == delim {
+            parts.push(&input[start..i]);
+            start = i + 1;
+        }
+    }
+    if in_quotes || escaped {
+        return Err(());
+    }
+    parts.push(&input[start..]);
+    Ok(parts)
+}
+
+fn parse_forwarded_for(hop: &str) -> std::result::Result<String, ()> {
+    let mut found: Option<String> = None;
+    for param in split_quoted(hop.as_bytes(), b';')? {
+        let param = std::str::from_utf8(param).map_err(|_| ())?.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = param.split_once('=') else {
+            return Err(());
+        };
+        if k.trim().eq_ignore_ascii_case("for") {
+            if found.is_some() {
+                return Err(());
+            }
+            let v = v.trim();
+            if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                let mut unescaped = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        unescaped.push(chars.next().ok_or(())?);
+                    } else {
+                        unescaped.push(c);
+                    }
+                }
+                found = Some(unescaped);
+            } else {
+                found = Some(v.to_owned());
+            }
+        }
+    }
+    found.ok_or(())
 }
 
 fn parse_address(value: &str) -> Option<IpAddr> {
@@ -176,7 +292,8 @@ fn parse_address(value: &str) -> Option<IpAddr> {
 
 pub fn network(value: &str) -> Result<IpNet> {
     value
-        .parse()
+        .parse::<IpNet>()
+        .map(canonical_net)
         .or_else(|_| value.parse::<IpAddr>().map(canonical_ip).map(IpNet::from))
         .map_err(Into::into)
 }

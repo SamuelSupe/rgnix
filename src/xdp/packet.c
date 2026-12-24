@@ -51,6 +51,7 @@ static s64 (*tcp_raw_gen_syncookie_ipv4)(void *, void *, u32) = (void *)204;
 static s64 (*tcp_raw_gen_syncookie_ipv6)(void *, void *, u32) = (void *)205;
 static long (*tcp_raw_check_syncookie_ipv4)(void *, void *) = (void *)206;
 static long (*tcp_raw_check_syncookie_ipv6)(void *, void *) = (void *)207;
+static long (*bpf_loop)(u32, void *, void *, u64) = (void *)181;
 char SEC("license") rgnix_license[] = "GPL";
 struct packet {
     u8 src[16], dst[16];
@@ -84,7 +85,64 @@ static __always_inline u16 be16(const u8 *p) { return ((u16)p[0] << 8) | p[1]; }
 static __always_inline u32 be32(const u8 *p) {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
 }
-static __noinline int parse_ip(u8 *data, u8 *end, struct packet *p, u64 off, u32 type) {
+struct ipv6_ext_ctx {
+    struct xdp_md *xdp;
+    struct packet *p;
+    u32 off;
+    u32 adv;
+    u32 avail;
+    u8 seen_frag;
+    s8 rc;
+};
+static long parse_ipv6_ext_step(u32 index, void *arg) {
+    (void)index;
+    struct ipv6_ext_ctx *st = (struct ipv6_ext_ctx *)arg;
+    struct packet *p = st->p;
+    u8 proto = p->protocol;
+    if (proto != 44 && proto != 51 && proto != 0 && proto != 43 && proto != 60) {
+        return 1;
+    }
+    struct xdp_md *ctx = st->xdp;
+    u8 *data = (void *)(unsigned long)ctx->data;
+    u8 *end = (void *)(unsigned long)ctx->data_end;
+    u64 pos = (u64)st->off + (u64)st->adv;
+    if (pos > 0x3fffULL) { st->rc = -1; return 1; }
+    asm volatile("" : "+r"(pos));
+    pos &= 0x3fffULL;
+    u8 *cursor = data + pos;
+    u32 avail = st->avail;
+    u32 size;
+    if (proto == 44) {
+        if (st->seen_frag) { st->rc = -1; return 1; }
+        if (avail < 8 || cursor + 8 > end) { st->rc = 0; return 1; }
+        u16 frag_off_flags = be16(cursor + 2);
+        p->protocol = cursor[0];
+        // Real fragments (offset != 0 or M == 1) stop walking immediately;
+        // RFC 6946 atomic fragments (offset == 0 and M == 0) continue at most
+        // once so they cannot bypass decapsulation or L4 policy parsing.
+        if ((frag_off_flags & 0xfff9U) != 0) {
+            p->fragmented = 1;
+            st->adv += 8;
+            st->avail = avail - 8;
+            st->rc = 2;
+            return 1;
+        }
+        st->seen_frag = 1;
+        size = 8;
+    } else {
+        if (avail < 2 || cursor + 2 > end) { st->rc = 0; return 1; }
+        u32 hdrlen = cursor[1];
+        size = proto == 51 ? (hdrlen + 2) * 4 : (hdrlen + 1) * 8;
+        p->protocol = cursor[0];
+    }
+    if (size > avail || cursor + size > end) { st->rc = 0; return 1; }
+    st->adv += size;
+    st->avail = avail - size;
+    return 0;
+}
+static __noinline int parse_ip(struct xdp_md *ctx, struct packet *p, u64 off, u32 type) {
+    u8 *data = (void *)(unsigned long)ctx->data;
+    u8 *end = (void *)(unsigned long)ctx->data_end;
     asm volatile("" : "+r"(off));
     off &= 0x3ffULL;
     u8 *cursor = data + off;
@@ -116,37 +174,28 @@ static __noinline int parse_ip(u8 *data, u8 *end, struct packet *p, u64 off, u32
         p->protocol = cursor[6];
         __builtin_memcpy(p->src, cursor + 8, 16);
         __builtin_memcpy(p->dst, cursor + 24, 16);
-        cursor += 40;
-        u32 adv = 40;
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-            asm volatile("" : "+r"(end));
-            if (p->protocol == 44) {
-                if (avail < 8 || cursor + 8 > end) return 0;
-                p->fragmented = 1;
-                p->protocol = cursor[0];
-                p->l4_off = (u32)(off + adv);
-                p->l4_avail = avail;
-                return 1;
-            }
-            if (p->protocol != 0 && p->protocol != 43 && p->protocol != 60 && p->protocol != 51) break;
-            if (avail < 2 || cursor + 2 > end) return 0;
-            u32 size = p->protocol == 51 ? ((u32)cursor[1] + 2) * 4 : ((u32)cursor[1] + 1) * 8;
-            p->protocol = cursor[0];
-            if (size > avail || cursor + size > end) return 0;
-            cursor += size;
-            avail -= size;
-            adv += size;
-        }
-        if (p->protocol == 0 || p->protocol == 43 || p->protocol == 60 || p->protocol == 51 || p->protocol == 44) return -1;
-        p->l4_off = (u32)(off + adv);
-        p->l4_avail = avail;
+        struct ipv6_ext_ctx st = {
+            .xdp = ctx,
+            .p = p,
+            .off = (u32)off,
+            .adv = 40,
+            .avail = avail,
+            .seen_frag = 0,
+            .rc = 1,
+        };
+        bpf_loop(8, parse_ipv6_ext_step, &st, 0);
+        if (st.rc <= 0) return st.rc;
+        if (st.rc == 1 && (p->protocol == 0 || p->protocol == 43 || p->protocol == 60 || p->protocol == 51 || p->protocol == 44)) return -1;
+        p->l4_off = (u32)(off + st.adv);
+        p->l4_avail = st.avail;
         return 1;
     }
     p->l4_off = (u32)off;
     return 2;
 }
-static __noinline int parse_frame(u8 *data, u8 *end, struct packet *p, u32 encap_mode, u16 vxlan_port) {
+static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 encap_mode, u16 vxlan_port) {
+    u8 *data = (void *)(unsigned long)ctx->data;
+    u8 *end = (void *)(unsigned long)ctx->data_end;
     p->length = (u32)(end - data);
     if (data + 14 > end) return 0;
     u16 type = be16(data + 12);
@@ -163,46 +212,74 @@ static __noinline int parse_frame(u8 *data, u8 *end, struct packet *p, u32 encap
     }
     if (type == 0x8100 || type == 0x88a8) return -1;
     p->l3_off = (u32)off;
-    int rc = parse_ip(data, end, p, off, type);
+    int rc = parse_ip(ctx, p, off, type);
     if (rc <= 0) return rc;
     if (rc == 2 || p->fragmented) return 1;
+    data = (void *)(unsigned long)ctx->data;
+    end = (void *)(unsigned long)ctx->data_end;
     if (encap_mode) {
         u64 l4_off = p->l4_off;
-        if (l4_off <= 512) {
-            asm volatile("" : "+r"(l4_off));
-            l4_off &= 0x3ffULL;
-            u8 *cursor = data + l4_off;
-            u32 inner_type = 0;
-            u64 next_off = 0;
-            if (encap_mode == 1 && (p->protocol == 4 || p->protocol == 41)) {
-                inner_type = p->protocol == 4 ? 0x0800 : 0x86dd;
-                next_off = l4_off;
-            } else if (encap_mode == 2 && p->protocol == 47) {
-                if (p->l4_avail < 4 || cursor + 4 > end) return 0;
-                u16 flags = be16(cursor);
-                if ((flags & 0x4000) || (flags & 0x0007)) return -1;
-                u32 gre_len = 4 + ((flags & 0x8000) ? 4 : 0) + ((flags & 0x2000) ? 4 : 0) + ((flags & 0x1000) ? 4 : 0);
-                if (gre_len > p->l4_avail || cursor + gre_len > end) return 0;
-                u16 itype = be16(cursor + 2);
-                if (itype == 0x0800 || itype == 0x86dd) {
-                    inner_type = itype;
-                    next_off = l4_off + gre_len;
-                }
-            } else if (encap_mode == 3 && p->protocol == 17) {
-                if (p->l4_avail >= 30 && cursor + 30 <= end && be16(cursor + 2) == vxlan_port) {
-                    u16 itype = be16(cursor + 28);
-                    if (itype == 0x0800 || itype == 0x86dd) {
-                        inner_type = itype;
-                        next_off = l4_off + 30;
+        if (l4_off > 512) return -1;
+        asm volatile("" : "+r"(l4_off));
+        l4_off &= 0x3ffULL;
+        u8 *cursor = data + l4_off;
+        u32 inner_type = 0;
+        u64 next_off = 0;
+        if (encap_mode == 1 && (p->protocol == 4 || p->protocol == 41)) {
+            inner_type = p->protocol == 4 ? 0x0800 : 0x86dd;
+            next_off = l4_off;
+        } else if (encap_mode == 2 && p->protocol == 47) {
+            if (p->l4_avail < 4 || cursor + 4 > end) return 0;
+            u16 flags = be16(cursor);
+            if ((flags & 0x4000) || (flags & 0x0007)) return -1;
+            u32 gre_len = 4 + ((((u32)flags >> 15) & 1U) + (((u32)flags >> 13) & 1U) + (((u32)flags >> 12) & 1U)) * 4;
+            if (gre_len > p->l4_avail || cursor + gre_len > end) return 0;
+            u16 itype = be16(cursor + 2);
+            if (itype == 0x0800 || itype == 0x86dd) {
+                inner_type = itype;
+                next_off = l4_off + gre_len;
+            } else {
+                return -1;
+            }
+        } else if (encap_mode == 3 && p->protocol == 17) {
+            if (p->l4_avail < 8 || cursor + 8 > end) return 0;
+            u32 udp_len = be16(cursor + 4);
+            if (udp_len < 8 || udp_len > p->l4_avail) return 0;
+            if (be16(cursor + 2) == vxlan_port) {
+                if (udp_len < 30 || cursor + 30 > end) return 0;
+                // RFC 7348 requires VXLAN I flag (bit 3 of byte 0) to be set.
+                if ((cursor[8] & 0x08) == 0) return 0;
+                u16 itype = be16(cursor + 28);
+                u64 inner_off = 30;
+                if (itype == 0x8100 || itype == 0x88a8) {
+                    if (udp_len < 34 || cursor + 34 > end) return 0;
+                    itype = be16(cursor + 32);
+                    inner_off = 34;
+                    if (itype == 0x8100 || itype == 0x88a8) {
+                        if (udp_len < 38 || cursor + 38 > end) return 0;
+                        itype = be16(cursor + 36);
+                        inner_off = 38;
                     }
                 }
+                if (itype == 0x8100 || itype == 0x88a8) return -1;
+                if (itype == 0x0800 || itype == 0x86dd) {
+                    inner_type = itype;
+                    next_off = l4_off + inner_off;
+                } else {
+                    return -1;
+                }
             }
-            if (inner_type) {
-                p->encapsulated = 1;
-                rc = parse_ip(data, end, p, next_off, inner_type);
-                if (rc <= 0) return rc;
-                if (p->fragmented) return 1;
-            }
+        }
+        if (inner_type) {
+            p->encapsulated = 1;
+            asm volatile("" : "+r"(next_off));
+            next_off &= 0x3ffULL;
+            p->l3_off = (u32)next_off;
+            rc = parse_ip(ctx, p, next_off, inner_type);
+            if (rc <= 0) return rc;
+            if (p->fragmented) return 1;
+            data = (void *)(unsigned long)ctx->data;
+            end = (void *)(unsigned long)ctx->data_end;
         }
     }
     u64 l4_off = p->l4_off;
@@ -240,7 +317,5 @@ static __noinline int parse_frame(u8 *data, u8 *end, struct packet *p, u32 encap
     return 1;
 }
 static __always_inline int parse(struct xdp_md *ctx, struct packet *p) {
-    u8 *data = (void *)(unsigned long)ctx->data;
-    u8 *end = (void *)(unsigned long)ctx->data_end;
-    return parse_frame(data, end, p, 0, 4789);
+    return parse_frame(ctx, p, 0, 4789);
 }

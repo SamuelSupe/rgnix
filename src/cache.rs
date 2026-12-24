@@ -2,8 +2,11 @@ use serde::Serialize;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 pub(crate) mod storage;
+#[cfg(test)]
+pub(crate) use storage::metadata;
 pub(crate) use storage::{
-    FillToken, Hit, MemoryHit, ReaderLease, Writer, Zone, digest, initial_age, metadata, now,
+    FillToken, Hit, MemoryHit, ReaderLease, Writer, Zone, digest, initial_age,
+    metadata_with_policy_headers, now,
 };
 
 /// A process-owned disk cache zone. Its files are private to rgnix, not NGINX's cache format.

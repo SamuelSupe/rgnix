@@ -65,6 +65,10 @@ pub(crate) fn translate_hook(
                 let defaults = if let Some(config) = dispatcher {
                     ensure!(builder.metadata.sets.is_empty() && config.sets.is_empty(), "dispatcher artifacts use immutable literal CIDRs; dynamic sets require the managed agent");
                     ensure!(config.event_sample_every == 0, "dispatcher artifacts have no managed OTLP consumer");
+                    ensure!(
+                        !matches!(config.rate_mode, RateMode::PerCpu),
+                        "dispatcher artifacts require rate_mode: exact because CPU rate_divisor is unknown at compile time"
+                    );
                     let destinations = config.scope.destinations.iter().map(|cidr| builder.call("pkt.dst_in", &[Expr::Str(cidr.to_string())]).map(|v| v.0)).collect::<Result<Vec<_>>>()?;
                     let destinations = if destinations.is_empty() { "1".into() } else { destinations.join(" || ") };
                     let ports = config.scope.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");

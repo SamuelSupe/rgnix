@@ -1,5 +1,6 @@
 pub mod bundle;
 mod cache;
+pub(crate) use cache::validate_condition as validate_cache_condition;
 mod policy;
 mod request;
 mod security;
@@ -544,6 +545,7 @@ fn build_route(
     Ok(Arc::new(Route {
         metrics: Default::default(),
         id,
+        namespace: None,
         tenant: None,
         rollout: None,
         matcher,
@@ -731,10 +733,7 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             }
             "proxy_ssl_name" => {
                 one(n)?;
-                ensure!(
-                    !n.args[0].contains('$') && n.args[0].len() <= 253,
-                    "proxy_ssl_name requires a literal host"
-                );
+                crate::upstream::validate_server_name(&n.args[0])?;
                 s.settings.upstream.server_name = Some(n.args[0].clone());
             }
             "proxy_ssl_trusted_certificate" => {

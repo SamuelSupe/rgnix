@@ -556,7 +556,7 @@ impl Body for InlineBody {
         if matches!(frame, Poll::Ready(Some(Err(_)))) {
             self.exchange = None;
         }
-        if frame.is_ready() && self.body.is_end_stream() {
+        if matches!(frame, Poll::Ready(None)) || (frame.is_ready() && self.body.is_end_stream()) {
             self.finish(Some(cx));
         }
         frame

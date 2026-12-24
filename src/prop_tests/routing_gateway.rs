@@ -26,6 +26,7 @@ fn dummy_route(id: &str, matcher: PathMatch) -> Arc<Route> {
         script: None,
         plugin_config: None,
         allowed_backends: BTreeMap::new(),
+        namespace: None,
         tenant: None,
         rollout: None,
         metrics: Default::default(),
@@ -106,7 +107,7 @@ fn linear_vhost_route(
                         }
                     }
                 }
-                PathMatch::IngressPrefix(p) => {
+                PathMatch::IngressPrefix(p) | PathMatch::GatewayPrefix(p) => {
                     let norm = p.trim_end_matches('/');
                     let matched = norm.is_empty()
                         || path == norm

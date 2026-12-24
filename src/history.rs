@@ -214,11 +214,16 @@ impl History {
             .clone()
             .context("snapshot has no source bundle")?;
         let mut revisions = self.journal.revisions.clone();
-        if revisions
-            .last()
-            .is_some_and(|r| r.version == snapshot.version)
-        {
-            return Ok(());
+        if let Some(last) = revisions.last() {
+            if last.version == snapshot.version {
+                return Ok(());
+            }
+            ensure!(
+                snapshot.version > last.version,
+                "refusing to record non-monotonic history revision {} behind {}",
+                snapshot.version,
+                last.version
+            );
         }
         revisions.push(Revision {
             version: snapshot.version,

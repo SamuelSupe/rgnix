@@ -111,6 +111,7 @@ struct HistCore {
     first_bound_ns: u64,
     buckets: Box<[AtomicU64]>,
     sum_ns: AtomicU64,
+    sum_hi: AtomicU64,
     excess_sum: Mutex<f64>,
 }
 
@@ -130,7 +131,16 @@ impl HistCore {
             first_bound_ns,
             buckets,
             sum_ns: AtomicU64::new(0),
+            sum_hi: AtomicU64::new(0),
             excess_sum: Mutex::new(0.0),
+        }
+    }
+
+    #[inline]
+    fn add_sum_ns(&self, ns: u64) {
+        let prev = self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        if prev.wrapping_add(ns) < prev {
+            self.sum_hi.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -140,7 +150,7 @@ impl HistCore {
         if ns <= u128::from(self.first_bound_ns) && self.first_bound_ns > 0 {
             self.buckets[0].fetch_add(1, Ordering::Relaxed);
             if ns != 0 {
-                self.sum_ns.fetch_add(ns as u64, Ordering::Relaxed);
+                self.add_sum_ns(ns as u64);
             }
             return;
         }
@@ -149,6 +159,9 @@ impl HistCore {
 
     #[inline]
     fn observe(&self, value: f64) {
+        if value.is_nan() {
+            return;
+        }
         let idx = if !self.bounds.is_empty() && value <= self.bounds[0] {
             0
         } else {
@@ -158,9 +171,9 @@ impl HistCore {
         if value > 0.0 && value < 1_000_000.0 {
             let ns = (value * 1_000_000_000.0).round() as u64;
             if ns != 0 {
-                self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+                self.add_sum_ns(ns);
             }
-        } else if value != 0.0 {
+        } else if value != 0.0 && value.is_finite() {
             *self.excess_sum.lock().unwrap_or_else(|e| e.into_inner()) += value;
         }
     }
@@ -174,7 +187,7 @@ impl HistCore {
 fn build_proto_histogram(
     bounds: &[f64],
     counts: &[u64],
-    sum_ns: u64,
+    sum_ns: u128,
     excess: f64,
 ) -> proto::Histogram {
     let mut hist = proto::Histogram::default();
@@ -199,13 +212,15 @@ fn merge_hist_cores<'a>(
     cores: impl Iterator<Item = &'a HistCore>,
 ) -> proto::Histogram {
     let mut combined = vec![0u64; bounds.len() + 1];
-    let mut sum_ns = 0u64;
+    let mut sum_ns = 0u128;
     let mut excess = 0.0f64;
     for core in cores {
         for (dst, src) in combined.iter_mut().zip(core.buckets.iter()) {
             *dst = dst.wrapping_add(src.load(Ordering::Relaxed));
         }
-        sum_ns = sum_ns.wrapping_add(core.sum_ns.load(Ordering::Relaxed));
+        let lo = u128::from(core.sum_ns.load(Ordering::Relaxed));
+        let hi = u128::from(core.sum_hi.load(Ordering::Relaxed));
+        sum_ns = sum_ns.saturating_add((hi << 64) | lo);
         excess += *core.excess_sum.lock().unwrap_or_else(|e| e.into_inner());
     }
     build_proto_histogram(bounds, &combined, sum_ns, excess)

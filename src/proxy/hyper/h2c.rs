@@ -35,15 +35,49 @@ pub(crate) fn upgrade(
         let attempt = prepare(&request);
         let settings = match attempt {
             Ok(settings) if !listener.config.tls && listener.config.http2 => settings,
+            Err(err) if err.to_string().contains("501:") => {
+                return failure_status(state, 501, "unsupported transfer-encoding");
+            }
             _ => return failure(state, "invalid h2c upgrade"),
         };
         let downstream = hyper::upgrade::on(&mut request);
-        super::request::strip_hop_headers(request.headers_mut());
-        request.headers_mut().remove(header::CONNECTION);
+        let marker = format!("{:032x}", rand::random::<u128>());
+        let initial = {
+            // Strip hop-by-hop headers on the synthetic HTTP/2 frame without erasing
+            // identity/auth headers before `serve_upgrade` evaluates route policy.
+            let mut synthetic = Request::new(());
+            *synthetic.method_mut() = request.method().clone();
+            *synthetic.uri_mut() = request.uri().clone();
+            *synthetic.headers_mut() = request.headers().clone();
+            let request = &mut synthetic;
+            super::request::strip_hop_headers(request.headers_mut());
+            request.headers_mut().remove(header::CONNECTION);
+            request.headers_mut().remove(header::UPGRADE);
+            request.headers_mut().remove("http2-settings");
+            encode(request, &settings, &marker)
+        };
         request.headers_mut().remove(header::UPGRADE);
         request.headers_mut().remove("http2-settings");
-        let marker = format!("{:032x}", rand::random::<u128>());
-        let initial = encode(&request, &settings, &marker);
+        let remaining_conn: Vec<String> = request
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|t| {
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("upgrade")
+                    && !t.eq_ignore_ascii_case("http2-settings")
+            })
+            .map(str::to_owned)
+            .collect();
+        request.headers_mut().remove(header::CONNECTION);
+        if !remaining_conn.is_empty()
+            && let Ok(val) = HeaderValue::from_str(&remaining_conn.join(", "))
+        {
+            request.headers_mut().insert(header::CONNECTION, val);
+        }
         // HTTP/1 must consume its initial body before the socket changes framing.
         // Bound this exceptional negotiation buffer independently of unlimited routes.
         let permit = match listener.shared.requests.clone().try_acquire_owned() {
@@ -132,22 +166,25 @@ pub(crate) fn upgrade(
         parts.version = http::Version::HTTP_2;
         parts.extensions.insert(InitialBodyReceived);
         // Preserve trailers as well as bytes when replaying the bounded body.
+        // Keep bodiless GET/HEAD requests end-of-stream so chunked TE is never injected.
         let trailers = collected.trailers().cloned();
         let bytes = collected.to_bytes();
-        let frames = std::iter::once(Ok::<_, super::body::BoxError>(hyper::body::Frame::data(
-            bytes,
-        )))
-        .chain(
-            trailers
-                .into_iter()
-                .map(|h| Ok(hyper::body::Frame::trailers(h))),
-        );
-        let request = Request::from_parts(
-            parts,
+        let payload = if bytes.is_empty() && trailers.is_none() {
+            Payload::Full(http_body_util::Full::new(Bytes::new()))
+        } else {
+            let frames = std::iter::once(Ok::<_, super::body::BoxError>(hyper::body::Frame::data(
+                bytes,
+            )))
+            .chain(
+                trailers
+                    .into_iter()
+                    .map(|h| Ok(hyper::body::Frame::trailers(h))),
+            );
             Payload::Stream(Box::pin(http_body_util::StreamBody::new(
                 futures::stream::iter(frames),
-            ))),
-        );
+            )))
+        };
+        let request = Request::from_parts(parts, payload);
         // Isolate HTTP/2 stream-state mutation until the upgrade succeeds so a non-2xx
         // rejection leaves the HTTP/1.1 connection non-multiplexed with intact send_timeout.
         let mut detached = Connection::default();
@@ -167,7 +204,7 @@ pub(crate) fn upgrade(
         .await
         .unwrap();
         if !response.status().is_success() {
-            response.body_mut().rebind_connection(state.clone());
+            response.body_mut().rebind_failed_upgrade(state.clone());
             let draining = listener.shared.telemetry.draining.get() != 0;
             let no_keepalive = route
                 .as_ref()
@@ -183,7 +220,6 @@ pub(crate) fn upgrade(
             }
             return response;
         }
-        state.multiplexed.store(true, Ordering::Relaxed);
         let (mut parts, mut body) = response.into_parts();
         body.rebind_connection(state.clone());
         super::request::strip_hop_headers(&mut parts.headers);
@@ -191,7 +227,9 @@ pub(crate) fn upgrade(
         let task_state = state.clone();
         let task = tokio::spawn(async move {
             let result = async {
-            let mut stream = hyper_util::rt::TokioIo::new(downstream.await?);
+            let upgraded = tokio::time::timeout(Duration::from_secs(10), downstream).await??;
+            task_state.multiplexed.store(true, Ordering::Relaxed);
+            let mut stream = hyper_util::rt::TokioIo::new(upgraded);
             let mut preface = [0; 24];
             tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut preface)).await??;
             if &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return Err("invalid HTTP/2 preface".into()); }
@@ -209,7 +247,12 @@ pub(crate) fn upgrade(
                 }
             });
             let mut builder = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
-            builder.timer(hyper_util::rt::TokioTimer::new()).enable_connect_protocol();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_timeout(Duration::from_secs(15))
+                .max_header_list_size(65536)
+                .enable_connect_protocol();
             let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
             tokio::pin!(connection);
             tokio::select! {
@@ -277,7 +320,17 @@ fn prepare(request: &Request<Incoming>) -> anyhow::Result<Vec<u8>> {
         request.version() == http::Version::HTTP_11,
         "h2c requires HTTP/1.1"
     );
+    anyhow::ensure!(
+        request.method() != http::Method::CONNECT,
+        "CONNECT cannot upgrade via h2c"
+    );
     crate::proxy::validate_connection_header(request.headers())?;
+    if let Err(err) = crate::proxy::validate_request_transfer_encoding(request.headers()) {
+        if let crate::error::ErrorType::HTTPStatus(501) = err.etype() {
+            anyhow::bail!("501: {err}");
+        }
+        anyhow::bail!("{err}");
+    }
     let nominated: Vec<_> = request
         .headers()
         .get_all(header::CONNECTION)
@@ -312,10 +365,27 @@ fn prepare(request: &Request<Incoming>) -> anyhow::Result<Vec<u8>> {
     }
     let decoded = openssl::base64::decode_block(&encoded)?;
     anyhow::ensure!(decoded.len() % 6 == 0, "invalid settings frame");
+    // Pre-validate RFC 9113 §6.5.2 HTTP/2 SETTINGS bounds before committing 101.
+    for chunk in decoded.as_chunks::<6>().0 {
+        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+        match id {
+            0x2 => anyhow::ensure!(val <= 1, "invalid HTTP2-Settings ENABLE_PUSH"),
+            0x4 => anyhow::ensure!(
+                val <= 0x7fff_ffff,
+                "invalid HTTP2-Settings INITIAL_WINDOW_SIZE"
+            ),
+            0x5 => anyhow::ensure!(
+                (16384..=16_777_215).contains(&val),
+                "invalid HTTP2-Settings MAX_FRAME_SIZE"
+            ),
+            _ => {}
+        }
+    }
     Ok(decoded)
 }
 
-fn encode(request: &Request<Incoming>, settings: &[u8], marker: &str) -> Vec<u8> {
+fn encode<B>(request: &Request<B>, settings: &[u8], marker: &str) -> Vec<u8> {
     let mut header = Vec::new();
     for (name, value) in [
         (":method", request.method().as_str()),

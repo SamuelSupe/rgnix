@@ -1,6 +1,6 @@
 FROM rust:1.100.1-trixie AS build
 ARG TARGETARCH
-ARG CARGO_FEATURES="http3,jemalloc"
+ARG CARGO_FEATURES="http3,jemalloc,io-uring"
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

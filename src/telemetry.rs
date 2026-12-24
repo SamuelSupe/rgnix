@@ -1,5 +1,6 @@
 mod controller;
 mod data_plane;
+pub(crate) use data_plane::IoUringMetrics;
 mod request;
 mod runtime;
 pub mod sharded;
@@ -68,8 +69,6 @@ pub struct Telemetry {
     tenant_rejected: IntCounterVec,
     label_overflow: IntCounterVec,
     pub files: Arc<crate::logging::FileLogs>,
-    pub certificate_expiry: IntGaugeVec,
-    pub certificate_valid: IntGaugeVec,
     pub control_reloads: IntCounter,
     pub control_reload_errors: IntCounter,
     pub tls_handshakes: IntCounterVec,
@@ -184,16 +183,6 @@ impl Telemetry {
                 "rgnix_metric_label_overflow_total",
                 "Metric observations assigned to the overflow label",
                 &["kind"]
-            ),
-            certificate_expiry: igv!(
-                "rgnix_certificate_expiry_timestamp_seconds",
-                "Certificate expiration time",
-                &["listener", "host"]
-            ),
-            certificate_valid: igv!(
-                "rgnix_certificate_valid",
-                "Certificate time and hostname validity",
-                &["listener", "host"]
             ),
             control_reloads: ic!(
                 "rgnix_control_reloads_total",

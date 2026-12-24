@@ -1,7 +1,7 @@
 use super::{
     Decision, HeaderOp, Host, MAX_HOST_BYTES_V2, ReplySpec, effective_cookie_find,
-    effective_header_count, effective_header_nth, effective_resp_header_count,
-    effective_resp_header_nth, validate_header_edit, validate_rewrite_uri,
+    effective_header_count, effective_header_nth_bytes, effective_resp_header_count,
+    effective_resp_header_nth_bytes, validate_header_edit_for, validate_rewrite_uri,
 };
 use anyhow::{Context, Result, ensure};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
@@ -202,15 +202,41 @@ impl StackOrVec {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum CopyOrTooSmall {
+    Fits(StackOrVec),
+    TooSmall(usize),
+}
+
+impl CopyOrTooSmall {
+    #[inline]
+    fn from_slice(s: &[u8], cap: usize) -> Self {
+        if s.len() > cap {
+            Self::TooSmall(s.len())
+        } else {
+            Self::Fits(StackOrVec::from_slice(s))
+        }
+    }
+}
+
 #[inline]
-fn write_optional_bytes(
+fn write_optional_capped(
     caller: &mut Caller<'_, Host>,
     out_ptr: i32,
     out_cap: i32,
-    found: Option<StackOrVec>,
+    found: Option<CopyOrTooSmall>,
 ) -> Result<i64> {
+    ensure!(
+        out_ptr >= 0 && out_cap >= 0,
+        "negative guest output pointer or capacity"
+    );
     match found {
-        Some(v) => write_guest_buf(caller, out_ptr, out_cap, v.as_slice()),
+        Some(CopyOrTooSmall::TooSmall(len)) => {
+            charge_fuel(caller, 0, 0)?;
+            let req = i64::try_from(len).context("output size overflow")?;
+            Ok(-(req + 2))
+        }
+        Some(CopyOrTooSmall::Fits(v)) => write_guest_buf(caller, out_ptr, out_cap, v.as_slice()),
         None => {
             charge_fuel(caller, 0, 0)?;
             Ok(-1)
@@ -224,10 +250,15 @@ fn header_count_impl(
     name_len: i32,
     is_response: bool,
 ) -> Result<i64> {
-    charge_fuel(caller, 0, 0)?;
     if is_response {
         caller.data().response_phase()?;
     }
+    let edits_len = if is_response {
+        caller.data().response_edits.len()
+    } else {
+        caller.data().outcome.edits.headers.len()
+    };
+    charge_fuel(caller, edits_len.saturating_mul(16), 0)?;
     let mem = guest_memory(caller)?;
     let mut name_buf = [0u8; 256];
     let name = read_guest_str_stack(mem, &*caller, name_ptr, name_len, &mut name_buf, true)?;
@@ -255,15 +286,26 @@ fn header_get_impl(
     is_response: bool,
 ) -> Result<i64> {
     ensure!(idx >= 0, "negative header index");
+    ensure!(
+        out_ptr >= 0 && out_cap >= 0,
+        "negative guest output pointer or capacity"
+    );
     if is_response {
         caller.data().response_phase()?;
     }
+    let edits_len = if is_response {
+        caller.data().response_edits.len()
+    } else {
+        caller.data().outcome.edits.headers.len()
+    };
+    charge_fuel(caller, edits_len.saturating_mul(16), 0)?;
     let mem = guest_memory(caller)?;
     let mut name_buf = [0u8; 256];
     let name = read_guest_str_stack(mem, &*caller, name_ptr, name_len, &mut name_buf, true)?;
+    let cap = out_cap as usize;
     let d = caller.data();
     let found = if is_response {
-        effective_resp_header_nth(
+        effective_resp_header_nth_bytes(
             d.response_header_map.as_ref(),
             &d.response_headers,
             &d.response_edits,
@@ -271,15 +313,15 @@ fn header_get_impl(
             idx as usize,
         )
     } else {
-        effective_header_nth(
+        effective_header_nth_bytes(
             &d.request.headers,
             &d.outcome.edits.headers,
             name,
             idx as usize,
         )
     }
-    .map(|v| StackOrVec::from_slice(v.as_bytes()));
-    write_optional_bytes(caller, out_ptr, out_cap, found)
+    .map(|v| CopyOrTooSmall::from_slice(v, cap));
+    write_optional_capped(caller, out_ptr, out_cap, found)
 }
 
 fn header_edit_impl(
@@ -303,7 +345,11 @@ fn header_edit_impl(
     } else {
         Some(read_guest_str(caller, val_ptr, val_len, 8192)?)
     };
-    let (key, value) = validate_header_edit(&name, value)?;
+    let (key, value) = validate_header_edit_for(&name, value, is_response)?;
+    ensure!(
+        !(mode == 1 && key == "host"),
+        "appending duplicate Host header is not allowed"
+    );
     let op_bytes = key.len() + value.as_ref().map_or(0, String::len);
     charge_fuel(caller, op_bytes, 0)?;
     let host = caller.data_mut();
@@ -431,37 +477,92 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
                 MODULE,
                 $name,
                 |mut caller: Caller<'_, Host>, kp: i32, kl: i32, op: i32, oc: i32| -> Result<i64> {
+                    ensure!(
+                        op >= 0 && oc >= 0,
+                        "negative guest output pointer or capacity"
+                    );
                     let mem = guest_memory(&mut caller)?;
                     let mut buf = [0u8; $buf_len];
                     let $key = read_guest_str_stack(mem, &caller, kp, kl, &mut buf, false)?;
+                    let cap = oc as usize;
                     let $d = caller.data();
-                    let found = $body;
-                    write_optional_bytes(&mut caller, op, oc, found)
+                    let found = $body.map(|v: &[u8]| CopyOrTooSmall::from_slice(v, cap));
+                    write_optional_capped(&mut caller, op, oc, found)
                 },
             )?;
         };
     }
-    wrap_lookup!("req_arg_get", 256, |d, name| {
-        let query = d.outcome.edits.query.as_deref().unwrap_or(&d.request.query);
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| StackOrVec::from_slice(v.as_bytes()))
-    });
-    wrap_lookup!("req_cookie_get", 256, |d, name| {
-        effective_cookie_find(&d.request.headers, &d.outcome.edits.headers, name)
-            .map(|v| StackOrVec::from_slice(v.as_bytes()))
-    });
+    linker.func_wrap(
+        MODULE,
+        "req_arg_get",
+        |mut caller: Caller<'_, Host>, kp: i32, kl: i32, op: i32, oc: i32| -> Result<i64> {
+            ensure!(
+                op >= 0 && oc >= 0,
+                "negative guest output pointer or capacity"
+            );
+            let scan_bytes = caller
+                .data()
+                .outcome
+                .edits
+                .query
+                .as_deref()
+                .unwrap_or(&caller.data().request.query)
+                .len();
+            charge_fuel(&mut caller, scan_bytes, 0)?;
+            let mem = guest_memory(&mut caller)?;
+            let mut buf = [0u8; 256];
+            let name = read_guest_str_stack(mem, &caller, kp, kl, &mut buf, false)?;
+            let cap = oc as usize;
+            let d = caller.data();
+            let query = d.outcome.edits.query.as_deref().unwrap_or(&d.request.query);
+            let found = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| CopyOrTooSmall::from_slice(v.as_bytes(), cap));
+            write_optional_capped(&mut caller, op, oc, found)
+        },
+    )?;
+    linker.func_wrap(
+        MODULE,
+        "req_cookie_get",
+        |mut caller: Caller<'_, Host>, kp: i32, kl: i32, op: i32, oc: i32| -> Result<i64> {
+            ensure!(
+                op >= 0 && oc >= 0,
+                "negative guest output pointer or capacity"
+            );
+            let scan_bytes = {
+                let d = caller.data();
+                let header_bytes: usize = d.request.headers.iter_all("cookie").map(str::len).sum();
+                let edit_bytes: usize = d
+                    .outcome
+                    .edits
+                    .headers
+                    .iter()
+                    .map(|op| match op {
+                        HeaderOp::Set(k, v) | HeaderOp::Append(k, v) if k == "cookie" => v.len(),
+                        _ => 16,
+                    })
+                    .sum();
+                header_bytes.saturating_add(edit_bytes)
+            };
+            charge_fuel(&mut caller, scan_bytes, 0)?;
+            let mem = guest_memory(&mut caller)?;
+            let mut buf = [0u8; 256];
+            let name = read_guest_str_stack(mem, &caller, kp, kl, &mut buf, false)?;
+            let cap = oc as usize;
+            let d = caller.data();
+            let found = effective_cookie_find(&d.request.headers, &d.outcome.edits.headers, name)
+                .map(|v| CopyOrTooSmall::from_slice(v.as_bytes(), cap));
+            write_optional_capped(&mut caller, op, oc, found)
+        },
+    )?;
     wrap_lookup!("req_claim_get", 256, |d, name| {
-        d.request
-            .claims
-            .get(name)
-            .map(|v| StackOrVec::from_slice(v.as_bytes()))
+        d.request.claims.get(name).map(String::as_bytes)
     });
     wrap_lookup!("config_lookup", 512, |d, key| {
         d.plugin_config
             .as_ref()
             .and_then(|c| c.lookup(key))
-            .map(|v| StackOrVec::from_slice(v.as_bytes()))
+            .map(str::as_bytes)
     });
 
     linker.func_wrap(
@@ -676,7 +777,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             caller.data().request_phase()?;
             let name = read_guest_str(&mut caller, name_ptr, name_len, 256)?;
             let val = read_guest_str(&mut caller, val_ptr, val_len, 8192)?;
-            let (key, val) = validate_header_edit(&name, Some(val))?;
+            let (key, val) = validate_header_edit_for(&name, Some(val), true)?;
             let val = val.unwrap();
             charge_fuel(&mut caller, key.len() + val.len(), 0)?;
             let host = caller.data_mut();
@@ -760,21 +861,27 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          pat_len: i32|
          -> Result<i32> {
             let mem = guest_memory(&mut caller)?;
-            let text_len_usize = {
+            let work_bytes = {
                 let text_bytes = guest_slice(mem, &caller, text_ptr, text_len, 65536)?;
                 let pat_bytes = guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?;
                 std::str::from_utf8(text_bytes).context("guest string is not valid UTF-8")?;
                 std::str::from_utf8(pat_bytes).context("guest string is not valid UTF-8")?;
-                text_bytes.len()
+                text_bytes
+                    .len()
+                    .saturating_add(pat_bytes.len().saturating_mul(4))
             };
-            charge_fuel(&mut caller, text_len_usize, 500)?;
-            let matched = {
+            charge_fuel(&mut caller, work_bytes, 500)?;
+            let (compiled_fresh, matched) = {
                 let text =
                     std::str::from_utf8(guest_slice(mem, &caller, text_ptr, text_len, 65536)?)?;
                 let pattern =
                     std::str::from_utf8(guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?)?;
-                crate::regex_util::cached_arc(pattern, false)?.is_match(text)
+                let (re, fresh) = crate::regex_util::cached_arc_with_status(pattern, false)?;
+                (fresh, re.is_match(text))
             };
+            if compiled_fresh {
+                charge_fuel(&mut caller, 0, 10_000)?;
+            }
             Ok(i32::from(matched))
         },
     )?;
@@ -790,7 +897,13 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          out32_ptr: i32|
          -> Result<i32> {
             let mem = guest_memory(&mut caller)?;
-            let (msg_len_usize, mac) = {
+            let work_bytes = {
+                let key = guest_slice(mem, &caller, key_ptr, key_len, 8192)?;
+                let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
+                key.len().saturating_add(msg.len())
+            };
+            charge_fuel(&mut caller, work_bytes, 500)?;
+            let mac = {
                 let key = guest_slice(mem, &caller, key_ptr, key_len, 8192)?;
                 let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
                 let pkey = PKey::hmac(key)?;
@@ -799,9 +912,8 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
                 let mut out = [0u8; 32];
                 let written = signer.sign(&mut out)?;
                 ensure!(written == 32, "unexpected HMAC-SHA256 digest size");
-                (msg.len(), out)
+                out
             };
-            charge_fuel(&mut caller, msg_len_usize, 500)?;
             write_guest_fixed(&mut caller, out32_ptr, &mac)?;
             Ok(0)
         },
@@ -812,12 +924,12 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         "host_sha256",
         |mut caller: Caller<'_, Host>, msg_ptr: i32, msg_len: i32, out32_ptr: i32| -> Result<i32> {
             let mem = guest_memory(&mut caller)?;
-            let (msg_len_usize, digest) = {
-                let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
-                let d: [u8; 32] = Sha256::digest(msg).into();
-                (msg.len(), d)
-            };
+            let msg_len_usize = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?.len();
             charge_fuel(&mut caller, msg_len_usize, 200)?;
+            let digest: [u8; 32] = {
+                let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
+                Sha256::digest(msg).into()
+            };
             write_guest_fixed(&mut caller, out32_ptr, &digest)?;
             Ok(0)
         },
@@ -833,15 +945,17 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
          b_len: i32|
          -> Result<i32> {
             let mem = guest_memory(&mut caller)?;
-            let (total_len, eq) = {
+            let total_len = {
                 let a = guest_slice(mem, &caller, a_ptr, a_len, 8192)?;
                 let b = guest_slice(mem, &caller, b_ptr, b_len, 8192)?;
-                (
-                    a.len() + b.len(),
-                    a.len() == b.len() && openssl::memcmp::eq(a, b),
-                )
+                a.len().saturating_add(b.len())
             };
             charge_fuel(&mut caller, total_len, 0)?;
+            let eq = {
+                let a = guest_slice(mem, &caller, a_ptr, a_len, 8192)?;
+                let b = guest_slice(mem, &caller, b_ptr, b_len, 8192)?;
+                a.len() == b.len() && openssl::memcmp::eq(a, b)
+            };
             Ok(i32::from(eq))
         },
     )?;
@@ -851,12 +965,13 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         "host_log",
         |mut caller: Caller<'_, Host>, level: i32, msg_ptr: i32, msg_len: i32| -> Result<i32> {
             charge_fuel(&mut caller, 0, 0)?;
-            let raw = read_guest_bytes(&mut caller, msg_ptr, msg_len, 4096)?;
-            let host = caller.data_mut();
-            if host.logs.len() >= MAX_PLUGIN_LOGS {
+            if caller.data().logs.len() >= MAX_PLUGIN_LOGS {
+                let host = caller.data_mut();
                 host.dropped_logs = host.dropped_logs.saturating_add(1);
                 return Ok(-1);
             }
+            let raw = read_guest_bytes(&mut caller, msg_ptr, msg_len, 4096)?;
+            let host = caller.data_mut();
             let text = String::from_utf8_lossy(&raw);
             let mut end = text.len().min(MAX_PLUGIN_LOG_BYTES);
             while end > 0 && !text.is_char_boundary(end) {

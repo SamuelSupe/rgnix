@@ -253,11 +253,9 @@ impl Http1Transaction for Server {
                             Method::from_bytes(req.method.expect("httparse completed").as_bytes())?;
                         path_range = Server::record_path_range(bytes, uri);
                         version = if req.version.expect("httparse completed") == 1 {
-                            keep_alive = true;
                             is_http_11 = true;
                             Version::HTTP_11
                         } else {
-                            keep_alive = false;
                             is_http_11 = false;
                             Version::HTTP_10
                         };
@@ -304,6 +302,9 @@ impl Http1Transaction for Server {
             let mut is_cl = false;
             let mut is_te = false;
             let mut is_te_chunked = false;
+            let mut chunked_count = 0usize;
+            let mut saw_close = false;
+            let mut saw_keep_alive = false;
             let mut wants_upgrade = subject.0 == Method::CONNECT;
 
             let mut header_case_map = if ctx.preserve_header_case {
@@ -345,17 +346,28 @@ impl Http1Transaction for Server {
 
                 match name {
                     header::TRANSFER_ENCODING => {
-                        // https://tools.ietf.org/html/rfc7230#section-3.3.3
-                        // If Transfer-Encoding header is present, and 'chunked' is
-                        // not the final encoding, and this is a Request, then it is
-                        // malformed. A server should respond with 400 Bad Request.
+                        // RFC 9112 §6.1 / §6.3: reject HTTP/1.0 TE, reject CL+TE smuggling,
+                        // and reject duplicate `chunked` codings.
                         if !is_http_11 {
                             debug!("HTTP/1.0 cannot have Transfer-Encoding header");
                             return Err(Parse::transfer_encoding_unexpected());
                         }
+                        if is_cl {
+                            debug!("request cannot have both Content-Length and Transfer-Encoding");
+                            return Err(Parse::transfer_encoding_unexpected());
+                        }
                         is_te = true;
-                        if is_cl && con_len.take().is_some() {
-                            headers.remove(header::CONTENT_LENGTH);
+                        let Ok(s) = value.to_str() else {
+                            return Err(Parse::transfer_encoding_unexpected());
+                        };
+                        for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                            if tok.eq_ignore_ascii_case("chunked") {
+                                chunked_count += 1;
+                                if chunked_count > 1 {
+                                    debug!("duplicate chunked Transfer-Encoding in request");
+                                    return Err(Parse::transfer_encoding_unexpected());
+                                }
+                            }
                         }
                         if headers::is_chunked_(&value) {
                             is_te_chunked = true;
@@ -367,7 +379,8 @@ impl Http1Transaction for Server {
                     header::CONTENT_LENGTH => {
                         is_cl = true;
                         if is_te {
-                            continue;
+                            debug!("request cannot have both Transfer-Encoding and Content-Length");
+                            return Err(Parse::transfer_encoding_unexpected());
                         }
                         let len = headers::content_length_parse(&value)
                             .ok_or_else(Parse::content_length_invalid)?;
@@ -386,13 +399,13 @@ impl Http1Transaction for Server {
                         con_len = Some(len);
                     }
                     header::CONNECTION => {
-                        // keep_alive was previously set to default for Version
-                        if keep_alive {
-                            // HTTP/1.1
-                            keep_alive = !headers::connection_close(&value);
-                        } else {
-                            // HTTP/1.0
-                            keep_alive = headers::connection_keep_alive(&value);
+                        // RFC 9110 §7.6.1 / RFC 9112 §9.6: `close` takes unconditional precedence
+                        // over `keep-alive` across all Connection header lines.
+                        if headers::connection_close(&value) {
+                            saw_close = true;
+                        }
+                        if headers::connection_keep_alive(&value) {
+                            saw_keep_alive = true;
                         }
                     }
                     header::EXPECT => {
@@ -420,6 +433,8 @@ impl Http1Transaction for Server {
 
                 headers.append(name, value);
             }
+
+            keep_alive = !saw_close && (is_http_11 || saw_keep_alive);
 
             if is_te && !is_te_chunked {
                 debug!("request with transfer-encoding header, but not chunked, bad request");
@@ -795,25 +810,32 @@ impl Server {
                     }
                     match msg.body {
                         Some(BodyLength::Known(known_len)) => {
-                            // The Body claims to know a length, and
-                            // the headers are already set. For performance
-                            // reasons, we are just going to trust that
-                            // the values match.
-                            //
-                            // In debug builds, we'll assert they are the
-                            // same to help developers find bugs.
-                            #[cfg(debug_assertions)]
+                            let Some(len) = headers::content_length_parse(&value) else {
+                                warn!("illegal Content-Length value: {:?}", value);
+                                rewind(dst);
+                                return Err(crate::Error::new_user_header());
+                            };
+                            if (msg.req_method != &Some(Method::HEAD) || known_len != 0)
+                                && len != known_len
                             {
-                                if let Some(len) = headers::content_length_parse(&value) {
-                                    if msg.req_method != &Some(Method::HEAD) || known_len != 0 {
-                                        assert!(
-                                        len == known_len,
-                                        "payload claims content-length of {known_len}, custom content-length header claims {len}",
-                                    );
-                                    }
-                                }
+                                warn!(
+                                    "payload claims content-length of {known_len}, custom content-length header claims {len}"
+                                );
+                                rewind(dst);
+                                return Err(crate::Error::new_user_header());
                             }
 
+                            if let Some(prev) = prev_con_len {
+                                if prev != len {
+                                    warn!(
+                                        "multiple Content-Length values found: [{}, {}]",
+                                        prev, len
+                                    );
+                                    rewind(dst);
+                                    return Err(crate::Error::new_user_header());
+                                }
+                                continue 'headers;
+                            }
                             if !is_name_written {
                                 encoder = Encoder::length(known_len);
                                 header_name_writer.write_header_name_with_colon(
@@ -824,6 +846,7 @@ impl Server {
                                 extend(dst, value.as_bytes());
                                 wrote_len = true;
                                 is_name_written = true;
+                                prev_con_len = Some(len);
                             }
                             continue 'headers;
                         }
@@ -874,6 +897,32 @@ impl Server {
                             // - This is a response to a `HEAD` request.
                             if msg.req_method == &Some(Method::HEAD) {
                                 debug_assert_eq!(encoder, Encoder::length(0));
+                                let Some(len) = headers::content_length_parse(&value) else {
+                                    warn!("illegal Content-Length value on HEAD: {:?}", value);
+                                    rewind(dst);
+                                    return Err(crate::Error::new_user_header());
+                                };
+                                if let Some(prev) = prev_con_len {
+                                    if prev != len {
+                                        warn!(
+                                            "multiple Content-Length values found on HEAD: [{}, {}]",
+                                            prev, len
+                                        );
+                                        rewind(dst);
+                                        return Err(crate::Error::new_user_header());
+                                    }
+                                    continue 'headers;
+                                }
+                                prev_con_len = Some(len);
+                                header_name_writer.write_header_name_with_colon(
+                                    dst,
+                                    "content-length: ",
+                                    header::CONTENT_LENGTH,
+                                );
+                                extend(dst, value.as_bytes());
+                                wrote_len = true;
+                                is_name_written = true;
+                                continue 'headers;
                             } else {
                                 if value.as_bytes() != b"0" {
                                     warn!(
@@ -885,7 +934,6 @@ impl Server {
                             }
                         }
                     }
-                    wrote_len = true;
                 }
                 header::TRANSFER_ENCODING => {
                     if wrote_len && !is_name_written {
@@ -1190,10 +1238,12 @@ impl Http1Transaction for Client {
 
                 let mut headers = ctx.cached_headers.take().unwrap_or_default();
 
-                let mut keep_alive = version == Version::HTTP_11;
+                let mut saw_close = false;
+                let mut saw_keep_alive = false;
                 let mut has_te = false;
                 let mut cl_count = 0u8;
-                let mut cl_val = None;
+                let mut cl_val: Option<u64> = None;
+                let mut cl_invalid = false;
 
                 let mut header_case_map = if ctx.preserve_header_case {
                     Some(HeaderCaseMap::default())
@@ -1227,20 +1277,33 @@ impl Http1Transaction for Client {
                     let value = header_value!(slice.slice(header.value.0..header.value.1));
 
                     if name == header::CONNECTION {
-                        // keep_alive was previously set to default for Version
-                        if keep_alive {
-                            // HTTP/1.1
-                            keep_alive = !headers::connection_close(&value);
-                        } else {
-                            // HTTP/1.0
-                            keep_alive = headers::connection_keep_alive(&value);
+                        if headers::connection_close(&value) {
+                            saw_close = true;
+                        }
+                        if headers::connection_keep_alive(&value) {
+                            saw_keep_alive = true;
                         }
                     } else if name == header::TRANSFER_ENCODING {
                         has_te = true;
                     } else if name == header::CONTENT_LENGTH {
                         cl_count = cl_count.saturating_add(1);
-                        if cl_count == 1 {
-                            cl_val = headers::content_length_parse(&value);
+                        match headers::content_length_parse(&value) {
+                            Some(len) => {
+                                if let Some(prev) = cl_val {
+                                    if prev != len {
+                                        cl_invalid = true;
+                                    }
+                                    // Deduplicate identical Content-Length lines instead of
+                                    // forwarding raw duplicates downstream.
+                                    continue;
+                                } else {
+                                    cl_val = Some(len);
+                                }
+                            }
+                            None => {
+                                // Reject comma-separated or non-digit Content-Length lines.
+                                cl_invalid = true;
+                            }
                         }
                     }
 
@@ -1254,6 +1317,11 @@ impl Http1Transaction for Client {
                     }
 
                     headers.append(name, value);
+                }
+
+                let keep_alive = !saw_close && (version == Version::HTTP_11 || saw_keep_alive);
+                if cl_invalid {
+                    return Err(Parse::content_length_invalid());
                 }
 
                 let mut extensions = http::Extensions::default();
@@ -1416,8 +1484,35 @@ impl Client {
                 trace!("ignoring informational response: {}", inc.subject.as_u16());
                 return Ok(None);
             }
-            204 | 304 => return Ok(Some((DecodedLength::ZERO, false))),
             _ => (),
+        }
+
+        // Validate framing headers BEFORE 204/304/HEAD early returns so malformed/conflicting
+        // Content-Length or CL+TE responses are never forwarded downstream.
+        if has_te && cl_count > 0 {
+            debug!("response cannot have both Transfer-Encoding and Content-Length");
+            return Err(Parse::transfer_encoding_unexpected());
+        }
+        if cl_count > 0 {
+            let Some(len) = cl_val else {
+                debug!("illegal Content-Length header");
+                return Err(Parse::content_length_invalid());
+            };
+            if DecodedLength::checked_new(len).is_err() {
+                debug!("illegal Content-Length header");
+                return Err(Parse::content_length_invalid());
+            }
+        }
+        if has_te
+            && (inc.version == Version::HTTP_10
+                || !headers::transfer_encoding_is_single_chunked(&inc.headers))
+        {
+            debug!("unsupported or malformed upstream Transfer-Encoding header");
+            return Err(Parse::transfer_encoding_unexpected());
+        }
+
+        if matches!(inc.subject.as_u16(), 204 | 304) {
+            return Ok(Some((DecodedLength::ZERO, false)));
         }
         match *method {
             Some(Method::HEAD) => {
@@ -1435,29 +1530,16 @@ impl Client {
         }
 
         if has_te {
-            // https://tools.ietf.org/html/rfc7230#section-3.3.3
-            // If Transfer-Encoding header is present, and 'chunked' is
-            // not the final encoding, and this is a Request, then it is
-            // malformed. A server should respond with 400 Bad Request.
-            if inc.version == Version::HTTP_10 {
-                debug!("HTTP/1.0 cannot have Transfer-Encoding header");
-                Err(Parse::transfer_encoding_unexpected())
-            } else if headers::transfer_encoding_is_chunked(&inc.headers) {
-                Ok(Some((DecodedLength::CHUNKED, false)))
-            } else {
-                trace!("not chunked, read till eof");
-                Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
-            }
-        } else if let (1, Some(len)) = (cl_count, cl_val) {
-            Ok(Some((DecodedLength::checked_new(len)?, false)))
-        } else if cl_count == 0 {
-            trace!("neither Transfer-Encoding nor Content-Length");
-            Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
-        } else if let Some(len) = headers::content_length_parse_all(&inc.headers) {
+            Ok(Some((DecodedLength::CHUNKED, false)))
+        } else if cl_count > 0 {
+            let Some(len) = cl_val else {
+                debug!("illegal Content-Length header");
+                return Err(Parse::content_length_invalid());
+            };
             Ok(Some((DecodedLength::checked_new(len)?, false)))
         } else {
-            debug!("illegal Content-Length header");
-            Err(Parse::content_length_invalid())
+            trace!("neither Transfer-Encoding nor Content-Length");
+            Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
         }
     }
     fn set_length(head: &mut RequestHead, body: Option<BodyLength>) -> Encoder {
@@ -1575,7 +1657,7 @@ impl Client {
         // This is because we need a second mutable borrow to remove
         // content-length header.
         if let Some(encoder) = encoder {
-            if should_remove_con_len && existing_con_len.is_some() {
+            if should_remove_con_len || encoder.is_chunked() {
                 headers.remove(header::CONTENT_LENGTH);
             }
             return encoder;
@@ -2301,32 +2383,29 @@ mod tests {
             DecodedLength::new(10)
         );
 
-        // transfer-encoding and content-length = chunked
-        let msg = parse(
+        // RFC 9112 §6.3 hardening (rgnix): reject both Transfer-Encoding and Content-Length
+        // together to prevent CL.TE / TE.CL request smuggling.
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              content-length: 10\r\n\
              transfer-encoding: chunked\r\n\
              \r\n\
              ",
+            "both content-length and transfer-encoding",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
 
-        let msg = parse(
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              transfer-encoding: chunked\r\n\
              content-length: 10\r\n\
              \r\n\
              ",
+            "both transfer-encoding and content-length",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
 
-        let msg = parse(
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              transfer-encoding: gzip\r\n\
@@ -2334,12 +2413,10 @@ mod tests {
              transfer-encoding: chunked\r\n\
              \r\n\
              ",
+            "mixed transfer-encoding and content-length",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
 
-        let msg = parse(
+        parse_err(
             "\
              POST / HTTP/1.1\r\n\
              connection: keep-alive\r\n\
@@ -2347,10 +2424,8 @@ mod tests {
              transfer-encoding: chunked\r\n\
              \r\n\
              ",
+            "keep-alive with both content-length and transfer-encoding",
         );
-        assert_eq!(msg.decode, DecodedLength::CHUNKED);
-        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
-        assert!(!msg.keep_alive);
 
         // multiple content-lengths of same value are fine
         assert_eq!(
@@ -2606,31 +2681,25 @@ mod tests {
             DecodedLength::CHUNKED
         );
 
-        // transfer-encoding not-chunked is close-delimited
-        assert_eq!(
-            parse(
-                "\
-                 HTTP/1.1 200 OK\r\n\
-                 transfer-encoding: yolo\r\n\
-                 \r\n\
-                 "
-            )
-            .decode,
-            DecodedLength::CLOSE_DELIMITED
+        // RFC 9112 §6.3 hardening (rgnix): reject unknown/non-chunked Transfer-Encoding
+        // on upstream responses rather than falling back to close-delimited framing.
+        parse_err(
+            "\
+             HTTP/1.1 200 OK\r\n\
+             transfer-encoding: yolo\r\n\
+             \r\n\
+             ",
         );
 
-        // transfer-encoding and content-length = chunked
-        assert_eq!(
-            parse(
-                "\
-                 HTTP/1.1 200 OK\r\n\
-                 content-length: 10\r\n\
-                 transfer-encoding: chunked\r\n\
-                 \r\n\
-                 "
-            )
-            .decode,
-            DecodedLength::CHUNKED
+        // RFC 9112 §6.3 hardening (rgnix): reject Transfer-Encoding + Content-Length
+        // together on upstream responses to prevent response smuggling.
+        parse_err(
+            "\
+             HTTP/1.1 200 OK\r\n\
+             content-length: 10\r\n\
+             transfer-encoding: chunked\r\n\
+             \r\n\
+             ",
         );
 
         // HEAD can have content-length, but not body

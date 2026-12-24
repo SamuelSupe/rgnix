@@ -86,6 +86,7 @@ fn mk_route(id: &str, matcher: PathMatch, action: Action) -> Route {
     Route {
         id: id.into(),
         metrics: OnceLock::new(),
+        namespace: None,
         tenant: None,
         rollout: None,
         matcher,
@@ -1170,12 +1171,18 @@ fn prop_a13_ingress_draft_non_preemption_and_quota_atomicity() {
         secrets: vec![],
         maps: vec![],
     };
-    let (snap2, _) = preview_build_for_test(&shared2, &opts, res2).unwrap();
+    let (snap2, diags2) = preview_build_for_test(&shared2, &opts, res2).unwrap();
     let https2 = snap2.listeners.iter().find(|l| l.tls).unwrap();
+    // In multi-tenant mode (tenant_policy active), neither the quota-rejected Ingress nor
+    // any tenant Ingress may override the shared cluster-wide listener TLS/PQC policy.
     assert_eq!(
         https2.tls_policy.pqc,
-        PqcMode::Required,
-        "Bug A13b: quota-rejected mirroring Ingress leaked tls_policy into HTTPS listener"
+        PqcMode::Preferred,
+        "Bug A13b / C1: tenant Ingress must not override cluster-wide HTTPS listener tls_policy"
+    );
+    assert!(
+        diags2.iter().any(|(r, _)| *r == "InvalidTLSPolicy"),
+        "expected InvalidTLSPolicy diagnostic for multi-tenant ssl-pqc override, got {diags2:?}"
     );
 }
 

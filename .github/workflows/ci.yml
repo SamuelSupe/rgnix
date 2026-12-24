@@ -76,7 +76,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.100.1
-      - run: cargo check --locked --features http3,jemalloc -j 2
+      - run: cargo check --locked --features http3,jemalloc,io-uring -j 2
   conformance-inventory:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -95,7 +95,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
-      RGNIX_CARGO_FEATURES: http3,jemalloc
+      RGNIX_CARGO_FEATURES: http3,jemalloc,io-uring
       RGNIX_ENGINE: hyper
       # The large-resource recovery checks retain their deadline on optimized code.
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
@@ -111,14 +111,14 @@ jobs:
         with:
           key: hyper
       - run: bash scripts/check.sh
-      - run: cargo clippy --locked --features http3,jemalloc --all-targets -j 2 -- -D warnings
+      - run: cargo clippy --locked --features http3,jemalloc,io-uring --all-targets -j 2 -- -D warnings
       - name: Extended protocol regression
         run: |
           python3 -m venv .local/protocol-venv
           .local/protocol-venv/bin/pip install -r scripts/requirements-protocols.txt
           .local/protocol-venv/bin/python scripts/cache_buffering.py target/debug/rgnix --http3
           .local/protocol-venv/bin/python scripts/hyper_protocols.py target/debug/rgnix --http3
-          cargo build --locked --features http3,jemalloc --example gateway_deadlines -j 2
+          cargo build --locked --features http3,jemalloc,io-uring --example gateway_deadlines -j 2
           .local/protocol-venv/bin/python scripts/request_buffering.py target/debug/rgnix --http3 --fixture target/debug/examples/gateway_deadlines
           .local/protocol-venv/bin/python scripts/deadline_regressions.py target/debug/examples/gateway_deadlines --http3
       - run: python3 scripts/hyper_integration.py target/debug/rgnix
@@ -151,7 +151,7 @@ jobs:
       - name: Build and test the native release executable in Debian Trixie (OpenSSL 3.5 LTS)
         run: |
           runuser -u rgnix-ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" bash -euo pipefail <<'CHECKS'
-          cargo build --release --locked --features http3,jemalloc -j 2
+          cargo build --release --locked --features http3,jemalloc,io-uring -j 2
           python3 -m venv --system-site-packages .local/protocol-venv
           .local/protocol-venv/bin/pip install -r scripts/requirements-protocols.txt
           RGNIX_PROTOCOL_PYTHON=.local/protocol-venv/bin/python bash scripts/validate_artifact.sh target/release/rgnix

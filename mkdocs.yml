@@ -35,7 +35,7 @@ theme:
     - search.highlight
     - search.suggest
 extra:
-  release: v1.0.4
+  release: v1.1.0
   scope: /rgnix/
 extra_css:
   - assets/manual.css
@@ -115,6 +115,7 @@ nav:
       - Validation archive: archive/README.md
       - Original PQC design: pqc-design.md
   - Releases:
+      - v1.1.0: releases/v1.1.0.md
       - v1.0.4: releases/v1.0.4.md
       - v1.0.3: releases/v1.0.3.md
       - v1.0.2: releases/v1.0.2.md

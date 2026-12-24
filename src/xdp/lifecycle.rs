@@ -23,6 +23,7 @@ pub struct Pins {
     pub path: PathBuf,
     pub owner: Owner,
     legacy_owner_id: Option<u32>,
+    staged_owner: Option<PathBuf>,
     _lock: File,
     keep: bool,
 }
@@ -96,8 +97,37 @@ impl Pins {
             "pin directory must be on bpffs"
         );
         let mut legacy_owner_id = None;
-        if path.join("rgnix_owner").exists() {
-            let data = MapData::from_pin(path.join("rgnix_owner"))?;
+        let mut staged_owner = None;
+        let owner_path = path.join("rgnix_owner");
+        let staged_path = path.join("rgnix_owner.v3");
+        if owner_path.exists() {
+            // Recover from a crash between `link.replace_fd` and committing the
+            // staged v3 owner pin: if the live pinned link already references
+            // `rgnix_owner.v3`, finish promoting it before inspecting `rgnix_owner`.
+            if staged_path.exists() {
+                let mut promoted = false;
+                if path.join("link").exists()
+                    && let Ok(staged_data) = MapData::from_pin(&staged_path)
+                    && let Ok(staged_info) = staged_data.info()
+                    && staged_info.value_size() == std::mem::size_of::<Owner>() as u32
+                    && let Ok(staged_map) =
+                        Array::<_, Owner>::try_from(aya::maps::Map::Array(staged_data))
+                    && staged_map.get(&0, 0).is_ok_and(|v| v == owner)
+                    && let Ok(link_fd) = get(&path.join("link"))
+                    && let Ok((ifindex, prog_id)) = (Attachment { fd: link_fd }).identity()
+                    && ifindex == owner.ifindex
+                    && let Ok(prog_fd) = get(&path.join(format!("program-{prog_id}")))
+                    && let Ok(prog) = program_info(prog_fd.as_raw_fd())
+                    && prog.maps.contains(&staged_info.id())
+                {
+                    promote_owner_pin(&staged_path, &owner_path)?;
+                    promoted = true;
+                }
+                if !promoted {
+                    let _ = std::fs::remove_file(&staged_path);
+                }
+            }
+            let data = MapData::from_pin(&owner_path)?;
             let info = data.info()?;
             if info.value_size() == std::mem::size_of::<OwnerV2>() as u32 && owner.hook_kind == 0 {
                 let map: Array<_, OwnerV2> = Array::try_from(aya::maps::Map::Array(data))?;
@@ -110,9 +140,12 @@ impl Pins {
                     "pinned v2 state owner, interface, namespace or mode mismatch"
                 );
                 legacy_owner_id = Some(info.id());
-                log::info!("upgrading pinned XDP owner map from ABI v2 to ABI v3");
-                std::fs::remove_file(path.join("rgnix_owner"))?;
-                create_owner(&path.join("rgnix_owner"), owner)?;
+                log::info!("staging pinned XDP owner map upgrade from ABI v2 to ABI v3");
+                // Keep the v2 `rgnix_owner` pin intact until the new v3 program has
+                // actually replaced the live link, so load/attach failures never
+                // orphan the running persistent XDP attachment.
+                create_owner(&staged_path, owner)?;
+                staged_owner = Some(staged_path);
             } else {
                 let map: Array<_, Owner> = Array::try_from(aya::maps::Map::Array(data))?;
                 let old = map.get(&0, 0)?;
@@ -126,7 +159,7 @@ impl Pins {
                 std::fs::read_dir(&path)?.next().is_none(),
                 "refusing an unowned nonempty pin directory"
             );
-            create_owner(&path.join("rgnix_owner"), owner)?;
+            create_owner(&owner_path, owner)?;
         }
         let existing = path.join("link").exists();
         ensure!(
@@ -137,6 +170,7 @@ impl Pins {
             path,
             owner,
             legacy_owner_id,
+            staged_owner,
             _lock: lock,
             keep: existing,
         })
@@ -164,6 +198,10 @@ impl Pins {
             }
             link
         };
+        if let Some(staged) = self.staged_owner.take() {
+            promote_owner_pin(&staged, &self.path.join("rgnix_owner"))?;
+            self.legacy_owner_id = None;
+        }
         self.keep = persist;
         if persist {
             self.prune_programs(loaded)?;
@@ -239,6 +277,9 @@ impl Pins {
 }
 impl Drop for Pins {
     fn drop(&mut self) {
+        if let Some(staged) = self.staged_owner.take() {
+            let _ = std::fs::remove_file(staged);
+        }
         if !self.keep {
             if let Ok(entries) = std::fs::read_dir(&self.path) {
                 for entry in entries.flatten() {
@@ -254,6 +295,7 @@ impl Drop for Pins {
             }
             for name in [
                 "rgnix_owner",
+                "rgnix_owner.v3",
                 "rgnix_rates",
                 "rgnix_keys",
                 "rgnix_rates_pcpu",
@@ -265,6 +307,17 @@ impl Drop for Pins {
             let _ = std::fs::remove_dir(&self.path);
         }
     }
+}
+
+fn promote_owner_pin(staged: &Path, dst: &Path) -> Result<()> {
+    if std::fs::rename(staged, dst).is_ok() {
+        return Ok(());
+    }
+    let fd = get(staged)?;
+    let _ = std::fs::remove_file(dst);
+    pin(fd.as_raw_fd(), dst)?;
+    let _ = std::fs::remove_file(staged);
+    Ok(())
 }
 pub fn rate_divisor_for_interface(interface: &str) -> u32 {
     let rx_queues = std::fs::read_dir(format!("/sys/class/net/{interface}/queues"))

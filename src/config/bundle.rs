@@ -103,7 +103,9 @@ impl Bundle {
                 return Ok(existing.clone());
             }
             let name = format!("asset-{}.{}", bundle.assets.len(), ext);
-            let bytes = std::fs::read(original).with_context(|| original.display().to_string())?;
+            let remaining = (16 * 1024 * 1024usize).saturating_sub(*asset_bytes);
+            let bytes = crate::controls::read_bounded(original, remaining)
+                .with_context(|| original.display().to_string())?;
             *asset_bytes = asset_bytes.saturating_add(bytes.len());
             ensure!(
                 *asset_bytes <= 16 * 1024 * 1024,
@@ -159,6 +161,15 @@ impl Bundle {
                             let original = base.join(path);
                             let name = capture_asset(&original, "json", bundle, asset_bytes, seen)?;
                             *arg = format!("jwks={name}");
+                        }
+                    }
+                }
+                if node.name == "rgnix_external_rate_limit" {
+                    for arg in &mut node.args {
+                        if let Some(path) = arg.strip_prefix("ca_file=") {
+                            let original = base.join(path);
+                            let name = capture_asset(&original, "pem", bundle, asset_bytes, seen)?;
+                            *arg = format!("ca_file={name}");
                         }
                     }
                 }

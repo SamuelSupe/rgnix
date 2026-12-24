@@ -38,11 +38,15 @@ pub(crate) fn serve_h1(
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
     }
-    if let Some(selected) = super::plain::select(listener, &request, connection.tls)
-        && let Some(permit_shard) = listener
-            .shared
-            .requests
-            .try_acquire_worker_shard(listener.worker)
+    if let Some(selected) = super::plain::select(
+        listener,
+        &request,
+        connection.tls,
+        connection.sni.as_deref(),
+    ) && let Some(permit_shard) = listener
+        .shared
+        .requests
+        .try_acquire_worker_shard(listener.worker)
     {
         return super::plain::serve_h1(listener, request, peer, connection, selected, permit_shard);
     }
@@ -82,11 +86,15 @@ pub(crate) async fn serve(
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
     }
-    if let Some(selected) = super::plain::select(listener, &request, connection.tls)
-        && let Some(permit_shard) = listener
-            .shared
-            .requests
-            .try_acquire_worker_shard(listener.worker)
+    if let Some(selected) = super::plain::select(
+        listener,
+        &request,
+        connection.tls,
+        connection.sni.as_deref(),
+    ) && let Some(permit_shard) = listener
+        .shared
+        .requests
+        .try_acquire_worker_shard(listener.worker)
     {
         return Ok(super::plain::serve(
             listener,
@@ -283,6 +291,10 @@ fn serve_full<'a>(
         if guard.ctx.request.method == "HEAD" || [204, 304].contains(&guard.ctx.status) {
             *response.body_mut() = Payload::Full(Full::new(Bytes::new()));
         }
+        if guard.ctx.status == 204 {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            response.headers_mut().remove(header::TRANSFER_ENCODING);
+        }
         if matches!(
             guard.version,
             http::Version::HTTP_10 | http::Version::HTTP_11
@@ -373,12 +385,75 @@ async fn forward(
                 error(503, "in-flight request budget exhausted")
             })?,
     );
+    let mut request = request;
     crate::proxy::validate_connection_header(request.headers())?;
+    if matches!(
+        request.version(),
+        http::Version::HTTP_10 | http::Version::HTTP_11
+    ) {
+        crate::proxy::validate_request_transfer_encoding(request.headers())?;
+    } else if request.headers().contains_key(header::CONTENT_LENGTH) {
+        // Validate and deduplicate Content-Length on HTTP/2 and HTTP/3 requests so
+        // conflicting/malformed CL headers cannot be forwarded onto pooled HTTP/1.1 upstreams.
+        let mut parsed_cl: Option<u64> = None;
+        for val in request.headers().get_all(header::CONTENT_LENGTH) {
+            let s = val
+                .to_str()
+                .map_err(|_| error(400, "invalid Content-Length header"))?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(error(400, "invalid Content-Length header"));
+            }
+            let n = s
+                .parse::<u64>()
+                .map_err(|_| error(400, "invalid Content-Length header"))?;
+            if let Some(prev) = parsed_cl {
+                if prev != n {
+                    return Err(error(400, "conflicting Content-Length headers"));
+                }
+            } else {
+                parsed_cl = Some(n);
+            }
+        }
+        if let Some(len) = parsed_cl {
+            request
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, len.into());
+        }
+    }
     ctx.request.host =
         request_host_parts(request.headers(), request.uri(), request.version())?.into_owned();
     ctx.request_authority = crate::proxy::request_authority_str(request.headers(), request.uri())
         .unwrap_or(&ctx.request.host)
         .to_owned();
+    let snapshot_ref = ctx.snapshot.as_ref().unwrap();
+    if connection.tls
+        && let Some(sni) = connection.sni.as_deref()
+        && !crate::proxy::tls_sni_matches_host(
+            snapshot_ref,
+            listener.address,
+            sni,
+            &ctx.request.host,
+            request.version() != http::Version::HTTP_3,
+        )
+    {
+        return Err(error(421, "misdirected request"));
+    }
+    // Enforce host-level mTLS before route resolution so unauthenticated H3/TLS clients
+    // cannot probe redirects or distinguish 404 from 403.
+    if connection.tls
+        && let Some(tls_host) = snapshot_ref.indexed_tls_host(listener.address, &ctx.request.host)
+        && !tls_host.client_auth.authorize(
+            connection
+                .client_certificate
+                .as_ref()
+                .and_then(|c| c.downcast_ref()),
+        )
+    {
+        return Err(error(
+            403,
+            "client certificate required or no longer trusted",
+        ));
+    }
     ctx.request.path = if request.method() == http::Method::CONNECT
         && request.extensions().get::<hyper::ext::Protocol>().is_none()
     {
@@ -502,15 +577,23 @@ async fn route_request(
     let ctx = &mut guard.ctx;
     let route = ctx.route.as_ref().unwrap().clone();
     let settings = &route.settings;
-    let client = settings.identity.resolve(
-        peer.ip(),
-        request.headers(),
-        connection.proxy_address.map(|a| a.ip()),
-    );
+    let client = settings
+        .identity
+        .resolve_checked(
+            peer.ip(),
+            request.headers(),
+            connection.proxy_address.map(|a| a.ip()),
+        )
+        .map_err(|_| error(400, "invalid forwarding header"))?;
     ctx.request.remote_addr = client.to_string();
     ctx.scheme = settings
         .identity
-        .scheme(peer.ip(), request.headers(), connection.tls)
+        .scheme_with_proxy(
+            peer.ip(),
+            request.headers(),
+            connection.tls,
+            connection.proxy_address.map(|a| a.ip()),
+        )
         .into();
     if !settings.identity.allows(client) {
         return Err(error(403, "client address denied"));
@@ -518,15 +601,10 @@ async fn route_request(
     if ctx.scheme != "https"
         && let Some(port) = settings.https_redirect_port
     {
-        return Ok(reply(
-            308,
-            String::new(),
-            Some(crate::proxy::https_redirect(
-                &ctx.request.host,
-                &ctx.original_uri,
-                port,
-            )),
-        ));
+        let location =
+            crate::proxy::https_redirect_checked(&ctx.request.host, &ctx.original_uri, port)
+                .ok_or_else(|| error(400, "Host header required for HTTPS redirect"))?;
+        return Ok(reply(308, String::new(), Some(location)));
     }
     let certificate = connection
         .client_certificate
@@ -619,11 +697,14 @@ async fn dispatch_request(
         .extensions()
         .get::<hyper::ext::Protocol>()
         .map(|p| p.as_str().to_owned());
-    if request.version() == http::Version::HTTP_3
-        && request.method() == http::Method::CONNECT
-        && request.headers().contains_key(header::CONTENT_LENGTH)
+    if request.method() == http::Method::CONNECT
+        && (request.headers().contains_key(header::CONTENT_LENGTH)
+            || request.headers().contains_key(header::TRANSFER_ENCODING))
     {
-        return Err(error(400, "CONNECT must not carry Content-Length"));
+        return Err(error(
+            400,
+            "CONNECT must not carry Content-Length or Transfer-Encoding",
+        ));
     }
     if extended.as_deref().is_some_and(|p| p != "websocket") {
         return Err(error(501, "unsupported CONNECT protocol"));
@@ -668,7 +749,6 @@ async fn dispatch_request(
         .headers()
         .get(header::TE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
-    let mut trailer = request.headers().get(header::TRAILER).cloned();
 
     if websocket && !request.body().is_end_stream() {
         request.body_mut().reject_upgrade_body().await?;
@@ -713,6 +793,44 @@ async fn dispatch_request(
         .get(&name)
         .ok_or_else(|| error(503, "backend unavailable"))?;
     request.headers_mut().remove(header::EXPECT);
+    let mut blocked_trailers: Vec<header::HeaderName> = Vec::new();
+    if let Some(ext) = &settings.security.external {
+        for h in &ext.response_headers {
+            if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
+                blocked_trailers.push(name);
+            }
+        }
+    }
+    for (h, _) in &settings.request_headers {
+        if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
+            blocked_trailers.push(name);
+        }
+    }
+    if let Some(gw) = &settings.gateway {
+        for h in gw
+            .request_headers
+            .set
+            .iter()
+            .chain(&gw.request_headers.add)
+            .map(|h| h.name.as_str())
+            .chain(gw.request_headers.remove.iter().map(String::as_str))
+        {
+            if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
+                blocked_trailers.push(name);
+            }
+        }
+    }
+    for op in &ctx.edits.headers {
+        if let Ok(name) = header::HeaderName::from_bytes(op.name().as_bytes()) {
+            blocked_trailers.push(name);
+        }
+    }
+    let blocked_trailers = Arc::new(blocked_trailers);
+    let mut trailer =
+        crate::proxy::filter_trailer_header_values(request.headers(), &blocked_trailers);
+    request
+        .body_mut()
+        .set_blocked_trailers(blocked_trailers.clone());
     let buffered = settings.proxy_request.buffering
         && !websocket
         && !raw_connect
@@ -743,18 +861,29 @@ async fn dispatch_request(
     })?;
     if let super::upload::Replay::Buffered(stored) = &upload {
         if let Some(trailers) = &stored.trailers {
-            request.headers_mut().remove(header::CONTENT_LENGTH);
             let names = trailers
                 .keys()
+                .filter(|n| !crate::proxy::is_forbidden_trailer(n) && !blocked_trailers.contains(n))
                 .map(|n| n.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             if !names.is_empty() {
+                request.headers_mut().remove(header::CONTENT_LENGTH);
                 trailer = Some(
                     names
                         .parse()
                         .map_err(|_| error(400, "invalid request trailer names"))?,
                 );
+            } else {
+                trailer = None;
+                if stored.length > 0
+                    || request.headers().contains_key(header::CONTENT_LENGTH)
+                    || request.headers().contains_key(header::TRANSFER_ENCODING)
+                {
+                    request
+                        .headers_mut()
+                        .insert(header::CONTENT_LENGTH, stored.length.into());
+                }
             }
         } else if stored.length > 0
             || request.headers().contains_key(header::CONTENT_LENGTH)
@@ -993,7 +1122,8 @@ async fn dispatch_request(
             downstream: downstream_upgrade.unwrap(),
             upstream: super::tunnel::Peer::Tcp(upstream),
         });
-        return Ok(reply(200, String::new(), None));
+        // RFC 9110 §9.3.6: 200 response to CONNECT has no payload and should not carry synthetic Content-Type.
+        return Ok(Response::new(Payload::Full(Full::new(Bytes::new()))));
     }
     if route.script.is_some()
         || settings.gateway.is_some()
@@ -1074,6 +1204,20 @@ async fn dispatch_request(
     if let Some(trailer) = trailer {
         request.headers_mut().insert(header::TRAILER, trailer);
     }
+    // RFC 9112 §6.3: When forwarding a GET/HEAD request with an unknown-length body or
+    // trailers over HTTP/1.1 without Content-Length, explicitly set Transfer-Encoding: chunked
+    // so hyper's H1 client encoder does not silently drop the body/trailers.
+    if transport.protocol == crate::upstream::Protocol::Http1
+        && matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+        && (!request.body().is_end_stream() || request.headers().contains_key(header::TRAILER))
+        && !request.headers().contains_key(header::CONTENT_LENGTH)
+        && !request.headers().contains_key(header::TRANSFER_ENCODING)
+    {
+        request.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+    }
     let handshake = if websocket {
         Some(super::websocket::Handshake::prepare(
             &mut request,
@@ -1104,10 +1248,11 @@ async fn dispatch_request(
     #[cfg(feature = "http3")]
     let deadline = guard.response_deadline().map(super::h3::ResponseDeadline);
     let informational_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Some(sender) = request
-        .extensions_mut()
-        .remove::<hyper::ext::SendInformational>()
-        .or_else(|| connection.informational_async())
+    if guard.version != http::Version::HTTP_10
+        && let Some(sender) = request
+            .extensions_mut()
+            .remove::<hyper::ext::SendInformational>()
+            .or_else(|| connection.informational_async())
     {
         let timeouts = hyper::ext::H2Timeouts {
             read: settings.client_body_timeout,
@@ -1211,6 +1356,14 @@ async fn dispatch_request(
         ctx.cache_origin_failed = response.status().is_server_error();
         return Ok(super::cache::response(stale, ctx, cache_sendfile).await);
     }
+    if response.headers().contains_key(header::TRANSFER_ENCODING)
+        && response.headers().contains_key(header::CONTENT_LENGTH)
+    {
+        return Err(error(
+            502,
+            "upstream response contained both Transfer-Encoding and Content-Length",
+        ));
+    }
     let upstream_websocket = match &handshake {
         Some(handshake) => handshake.accept(&mut response)?,
         None => false,
@@ -1225,15 +1378,10 @@ async fn dispatch_request(
         if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
             return Err(error(502, "unsolicited upstream upgrade"));
         }
-        let trailers = response
-            .headers()
-            .get_all(header::TRAILER)
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let filtered_trailer = crate::proxy::filter_response_trailer_header(response.headers());
         strip_hop_headers(response.headers_mut());
-        for trailer in trailers {
-            response.headers_mut().append(header::TRAILER, trailer);
+        if let Some(trailer) = filtered_trailer {
+            response.headers_mut().insert(header::TRAILER, trailer);
         }
     }
     let response = response.map(Payload::Incoming);
@@ -1242,6 +1390,12 @@ async fn dispatch_request(
     }
     let writer = match cache {
         Some(session) => {
+            let preview = guard.proxy.preview_cache_policy_headers(
+                response.status().as_u16(),
+                response.headers(),
+                &mut guard.ctx,
+            )?;
+            let ctx = &guard.ctx;
             session
                 .writer(
                     &settings.proxy,
@@ -1249,6 +1403,7 @@ async fn dispatch_request(
                     &backend.host_header,
                     response.status().as_u16(),
                     response.headers(),
+                    preview.as_ref(),
                 )
                 .await
         }
@@ -1467,6 +1622,7 @@ mod tests {
         crate::model::Route {
             id: id.into(),
             metrics: Default::default(),
+            namespace: None,
             tenant: None,
             rollout: None,
             matcher,

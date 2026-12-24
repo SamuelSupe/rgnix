@@ -276,6 +276,12 @@ impl RequestBody {
         }
     }
 
+    pub fn set_blocked_trailers(&mut self, blocked: Arc<Vec<http::HeaderName>>) {
+        if let Some(stream) = &mut self.stream {
+            stream.blocked_trailers = Some(blocked);
+        }
+    }
+
     pub fn set_mirror(&mut self, mut mirror: Option<Box<crate::proxy::mirror::MirrorRequest>>) {
         if let Some(stream) = &mut self.stream {
             stream.mirror = mirror;
@@ -314,6 +320,7 @@ impl Body for RequestBody {
 struct Upload {
     observe: bool,
     mirror: Option<Box<crate::proxy::mirror::MirrorRequest>>,
+    blocked_trailers: Option<Arc<Vec<http::HeaderName>>>,
     inner: Payload,
     counts: Arc<Counters>,
     max: u64,
@@ -334,6 +341,7 @@ impl Upload {
             max,
             replay: VecDeque::new(),
             mirror: None,
+            blocked_trailers: None,
             read: Default::default(),
             total: None,
             timeout,
@@ -385,11 +393,28 @@ impl Upload {
     }
 
     pub async fn reject_upgrade_body(&mut self) -> crate::error::Result<()> {
+        // Bound drain on upgrade-with-body requests so a client cannot hold a permit and
+        // connection indefinitely by streaming gigabytes into a rejected WebSocket handshake,
+        // while still observing small `client_max_body_size` (<= 64 KiB) limits as 413.
+        let drain_cap = if self.max > 0 {
+            self.max.min(64 * 1024) as usize
+        } else {
+            0
+        };
+        let mut drained = 0usize;
+        let mut frames = 0usize;
         while let Some(frame) = futures::future::poll_fn(|cx| self.poll_inner(cx)).await {
-            frame.map_err(|_| {
+            let frame = frame.map_err(|_| {
                 self.counts
                     .request_error(false, "incomplete upgrade request body")
             })?;
+            frames += 1;
+            if let Some(data) = frame.data_ref() {
+                drained = drained.saturating_add(data.len());
+            }
+            if drained > drain_cap || frames >= 32 {
+                break;
+            }
         }
         Err(super::super::error(
             400,
@@ -430,7 +455,14 @@ impl Upload {
             self.total = None;
         }
         match frame {
-            Some(Ok(frame)) => {
+            Some(Ok(mut frame)) => {
+                if let Some(trailers) = frame.trailers_mut() {
+                    let blocked = self
+                        .blocked_trailers
+                        .as_deref()
+                        .map_or(&[][..], Vec::as_slice);
+                    crate::proxy::filter_trailer_map(trailers, blocked);
+                }
                 if let Some(data) = frame.data_ref() {
                     let size = self
                         .counts
@@ -468,10 +500,16 @@ impl Body for Upload {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let frame = match self.replay.pop_front() {
+        let mut frame = match self.replay.pop_front() {
             Some(frame) => Some(Ok(frame)),
             None => std::task::ready!(self.poll_inner(cx)),
         };
+        if let Some(Ok(frame)) = &mut frame
+            && let Some(trailers) = frame.trailers_mut()
+            && let Some(blocked) = &self.blocked_trailers
+        {
+            crate::proxy::filter_trailer_map(trailers, blocked);
+        }
         match &frame {
             Some(Ok(frame)) => {
                 let end = frame.is_trailers() || self.is_end_stream();
@@ -654,7 +692,7 @@ impl Body for ResponseBody {
             }
             return Poll::Ready(Some(Err("request deadline exceeded".into())));
         }
-        let frame = match Pin::new(&mut self.inner).poll_frame(cx) {
+        let mut frame = match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => {
                 let timeout = self.timeout;
                 if let Poll::Ready(Err(error)) =
@@ -680,6 +718,11 @@ impl Body for ResponseBody {
                 frame
             }
         };
+        if let Some(Ok(f)) = &mut frame
+            && let Some(trailers) = f.trailers_mut()
+        {
+            crate::proxy::filter_response_trailer_map(trailers);
+        }
         if let Some(guard) = &mut self.guard {
             match &frame {
                 Some(Ok(frame)) => {
@@ -717,6 +760,32 @@ impl Body for ResponseBody {
 }
 impl ResponseBody {
     pub(super) fn rebind_connection(&mut self, connection: Arc<Connection>) {
+        if let Some(ResponseGuard::Full(guard)) = &mut self.guard {
+            if matches!(guard.version, http::Version::HTTP_2 | http::Version::HTTP_3)
+                && let Some(old) = guard.connection.upgrade()
+                && !Arc::ptr_eq(&old, &connection)
+            {
+                old.finish_stream(guard.keepalive);
+                connection.add_stream();
+            }
+            guard.connection = Arc::downgrade(&connection);
+            guard.io_failure = connection.failure.clone();
+        }
+        self.connection = connection;
+    }
+
+    pub(super) fn rebind_failed_upgrade(&mut self, connection: Arc<Connection>) {
+        if let Some(ResponseGuard::Full(guard)) = &mut self.guard {
+            if matches!(guard.version, http::Version::HTTP_2 | http::Version::HTTP_3)
+                && let Some(old) = guard.connection.upgrade()
+                && !Arc::ptr_eq(&old, &connection)
+            {
+                old.finish_stream(guard.keepalive);
+            }
+            guard.version = http::Version::HTTP_11;
+            guard.connection = Arc::downgrade(&connection);
+            guard.io_failure = connection.failure.clone();
+        }
         self.connection = connection;
     }
 }

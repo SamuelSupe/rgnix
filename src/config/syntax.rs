@@ -1,8 +1,15 @@
 use anyhow::{Context, Result, bail};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+
+const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INCLUDED_FILES: usize = 256;
+const MAX_DIRECTIVES: usize = 100_000;
+
+#[derive(Default)]
+struct LoadBudget {
+    files: usize,
+    directives: usize,
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Directive {
@@ -23,32 +30,52 @@ struct Token {
 }
 
 pub fn load(path: &Path) -> Result<Vec<Directive>> {
-    load_inner(path, &mut Vec::new())
+    let mut budget = LoadBudget::default();
+    load_inner(path, &mut Vec::new(), &mut budget)
 }
 
-fn load_inner(path: &Path, stack: &mut Vec<PathBuf>) -> Result<Vec<Directive>> {
+fn load_inner(
+    path: &Path,
+    stack: &mut Vec<PathBuf>,
+    budget: &mut LoadBudget,
+) -> Result<Vec<Directive>> {
     let path = path
         .canonicalize()
         .with_context(|| format!("read {}", path.display()))?;
     if stack.contains(&path) || stack.len() >= 32 {
         bail!("{}: include cycle or depth exceeds 32", path.display());
     }
-    stack.push(path.clone());
-    let bytes = fs::read(&path)?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        bail!("{}: configuration exceeds 4 MiB", path.display());
+    budget.files += 1;
+    if budget.files > MAX_INCLUDED_FILES {
+        bail!(
+            "{}: included file count exceeds {}",
+            path.display(),
+            MAX_INCLUDED_FILES
+        );
     }
+    stack.push(path.clone());
+    let bytes = crate::controls::read_bounded(&path, MAX_CONFIG_FILE_BYTES).with_context(|| {
+        format!(
+            "{}: configuration exceeds 4 MiB or is not a regular file",
+            path.display()
+        )
+    })?;
     let input = String::from_utf8(bytes)?;
     let tokens = tokenize(&input).with_context(|| path.display().to_string())?;
     let mut index = 0;
-    let mut nodes = parse(&tokens, &mut index, &path, 0)?;
+    let mut nodes = parse(&tokens, &mut index, &path, 0, budget)?;
     let prefix = stack[0].parent().unwrap().to_path_buf();
-    expand(&mut nodes, &prefix, stack)?;
+    expand(&mut nodes, &prefix, stack, budget)?;
     stack.pop();
     Ok(nodes)
 }
 
-fn expand(nodes: &mut Vec<Directive>, base: &Path, stack: &mut Vec<PathBuf>) -> Result<()> {
+fn expand(
+    nodes: &mut Vec<Directive>,
+    base: &Path,
+    stack: &mut Vec<PathBuf>,
+    budget: &mut LoadBudget,
+) -> Result<()> {
     let mut out = Vec::new();
     for mut node in nodes.drain(..) {
         if node.name == "include" {
@@ -63,11 +90,11 @@ fn expand(nodes: &mut Vec<Directive>, base: &Path, stack: &mut Vec<PathBuf>) -> 
                 bail!("{}: include not found", node.source);
             }
             for path in paths {
-                out.extend(load_inner(&path, stack)?);
+                out.extend(load_inner(&path, stack, budget)?);
             }
         } else {
             if let Some(children) = &mut node.children {
-                expand(children, base, stack)?;
+                expand(children, base, stack, budget)?;
             }
             out.push(node);
         }
@@ -157,7 +184,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
-fn parse(tokens: &[Token], index: &mut usize, path: &Path, depth: usize) -> Result<Vec<Directive>> {
+fn parse(
+    tokens: &[Token],
+    index: &mut usize,
+    path: &Path,
+    depth: usize,
+    budget: &mut LoadBudget,
+) -> Result<Vec<Directive>> {
     if depth > 32 {
         bail!("{}: block nesting exceeds 32", path.display());
     }
@@ -179,6 +212,14 @@ fn parse(tokens: &[Token], index: &mut usize, path: &Path, depth: usize) -> Resu
         if t.punctuation {
             bail!("{source}: expected directive");
         }
+        budget.directives += 1;
+        if budget.directives > MAX_DIRECTIVES {
+            bail!(
+                "{}: directive count exceeds {}",
+                path.display(),
+                MAX_DIRECTIVES
+            );
+        }
         let mut node = Directive {
             name: t.text.clone(),
             args: vec![],
@@ -195,7 +236,7 @@ fn parse(tokens: &[Token], index: &mut usize, path: &Path, depth: usize) -> Resu
                 match token.text.as_str() {
                     ";" => break,
                     "{" => {
-                        node.children = Some(parse(tokens, index, path, depth + 1)?);
+                        node.children = Some(parse(tokens, index, path, depth + 1, budget)?);
                         break;
                     }
                     _ => bail!("{}: missing semicolon", node.source),

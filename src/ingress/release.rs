@@ -604,6 +604,7 @@ mod tests {
         let route = Arc::new(crate::model::Route {
             metrics: Default::default(),
             id: "app/shop:0".into(),
+            namespace: None,
             tenant: None,
             rollout: Some(state),
             matcher: crate::model::PathMatch::IngressPrefix("/".into()),

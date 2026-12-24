@@ -10,6 +10,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Once, OnceLock};
 
+fn cached_native_roots() -> &'static rustls::RootCertStore {
+    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let loaded = rustls_native_certs::load_native_certs();
+        for cert in loaded.certs {
+            let _ = roots.add(cert);
+        }
+        roots
+    })
+}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -300,6 +312,32 @@ impl TlsPolicy {
             .collect()
     }
 
+    /// Key exchange groups for rustls-backed upstream clients (health probes, mirrors).
+    /// In `Preferred` mode, OpenSSL-only groups (such as `SecP384r1MLKEM1024`) degrade
+    /// gracefully to the remaining rustls-supported groups instead of silently failing
+    /// every probe; `Required` mode and empty intersections still fail closed.
+    pub fn rustls_client_kx_groups(&self) -> Result<Vec<&'static dyn SupportedKxGroup>> {
+        self.validate(false)?;
+        let requested = self.effective_groups();
+        let mut supported = Vec::with_capacity(requested.len());
+        let mut dropped_pqc = false;
+        for g in requested {
+            if let Some(rg) = g.rustls_group() {
+                supported.push(rg);
+            } else if g.is_pqc() {
+                dropped_pqc = true;
+            }
+        }
+        if dropped_pqc && (self.pqc == PqcMode::Required || supported.is_empty()) {
+            bail!("configured PQC TLS key exchange group is unsupported by rustls client");
+        }
+        ensure!(
+            !supported.is_empty(),
+            "none of the configured TLS key exchange groups are supported by rustls client"
+        );
+        Ok(supported)
+    }
+
     pub fn rustls_provider(&self) -> Result<Arc<CryptoProvider>> {
         let kx_groups = self.rustls_kx_groups()?;
         let mut provider = aws_lc_rs::default_provider();
@@ -312,24 +350,25 @@ impl TlsPolicy {
         ca_pem: Option<&str>,
         identity_pem: Option<&(String, String)>,
     ) -> Result<rustls::ClientConfig> {
-        let provider = self.rustls_provider()?;
+        let kx_groups = self.rustls_client_kx_groups()?;
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = kx_groups;
+        let provider = Arc::new(provider);
         let versions: &[&rustls::SupportedProtocolVersion] = if self.requires_tls13() {
             &[&rustls::version::TLS13]
         } else {
             &[&rustls::version::TLS13, &rustls::version::TLS12]
         };
 
-        let mut roots = rustls::RootCertStore::empty();
-        if let Some(pem) = ca_pem {
+        let roots = if let Some(pem) = ca_pem {
+            let mut roots = rustls::RootCertStore::empty();
             for cert in openssl::x509::X509::stack_from_pem(pem.as_bytes())? {
                 roots.add(CertificateDer::from(cert.to_der()?))?;
             }
+            roots
         } else {
-            let loaded = rustls_native_certs::load_native_certs();
-            for cert in loaded.certs {
-                let _ = roots.add(cert);
-            }
-        }
+            cached_native_roots().clone()
+        };
 
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)?

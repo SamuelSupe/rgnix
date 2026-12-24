@@ -21,6 +21,8 @@ pub struct Loaded {
     pub(super) bpf: Ebpf,
     pub candidate: Candidate,
     pub(super) event_ring: aya::maps::RingBuf<aya::maps::MapData>,
+    pub(super) dynamic_ban_active: Option<usize>,
+    pub(super) dynamic_ban_index: Option<super::maps::DynamicBanIndex>,
 }
 pub struct Attachment {
     pub(super) fd: OwnedFd,
@@ -34,8 +36,13 @@ impl Loaded {
         );
         let mut loader = EbpfLoader::new();
         if let Some(path) = pins {
+            let owner_pin = if path.join("rgnix_owner.v3").exists() {
+                path.join("rgnix_owner.v3")
+            } else {
+                path.join("rgnix_owner")
+            };
+            loader.map_pin_path("rgnix_owner", owner_pin);
             for name in [
-                "rgnix_owner",
                 "rgnix_rates",
                 "rgnix_keys",
                 "rgnix_rates_pcpu",
@@ -60,6 +67,8 @@ impl Loaded {
             bpf,
             candidate,
             event_ring,
+            dynamic_ban_active: None,
+            dynamic_ban_index: None,
         };
         loaded.configure()?;
         loaded.stats()?;

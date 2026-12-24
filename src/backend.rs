@@ -717,13 +717,32 @@ impl Backend {
             .server_name
             .as_deref()
             .unwrap_or(&self.hostname);
-        let host = if name.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("[{name}]")
-        } else {
-            name.into()
-        };
         let url = if self.tls {
-            format!("https://{host}:{}{}", address.port(), check.path)
+            let host = match name.parse::<std::net::IpAddr>() {
+                Ok(ip) => {
+                    if ip != address.ip() {
+                        return false;
+                    }
+                    match ip {
+                        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                        std::net::IpAddr::V4(v4) => v4.to_string(),
+                    }
+                }
+                Err(_) => {
+                    if crate::upstream::validate_server_name(name).is_err() {
+                        return false;
+                    }
+                    name.to_owned()
+                }
+            };
+            let formatted = format!("https://{host}:{}{}", address.port(), check.path);
+            let Ok(parsed) = url::Url::parse(&formatted) else {
+                return false;
+            };
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return false;
+            }
+            formatted
         } else {
             format!("http://{address}{}", check.path)
         };
@@ -745,18 +764,14 @@ impl Backend {
         {
             return Some(client.clone());
         }
-        let Ok(client) = self.profile.client_builder() else {
+        let Ok(client) = self.profile.client_builder_for(self.tls) else {
             return None;
         };
         let mut client = client.pool_max_idle_per_host(0);
-        if self.tls {
-            // HTTPS needs the configured name for SNI and verification, while
-            // the resolver override keeps this probe on the selected endpoint.
+        if self.tls && name.parse::<std::net::IpAddr>().is_err() {
+            // HTTPS needs the configured DNS name for SNI and verification, while
+            // the resolver override keeps this probe pinned on the selected endpoint.
             client = client.resolve(name, address);
-        } else {
-            // A plain HTTP probe cannot follow redirects. Loading the native
-            // trust store synchronously per pool can starve the probe executor.
-            client = client.tls_built_in_root_certs(false);
         }
         let client = client.build().ok()?;
         if !self.tls {

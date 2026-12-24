@@ -827,6 +827,7 @@ pub(crate) fn build(
     let tenants = controls.tenant_policy.as_ref();
     let mut counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
     let mut domains = BTreeMap::new();
+    let mut domain_owners = BTreeMap::<String, String>::new();
     let mut live_scripts = BTreeSet::new();
     let mut route_objects: Vec<_> = ["HTTPRoute", "GRPCRoute"]
         .into_iter()
@@ -873,8 +874,80 @@ pub(crate) fn build(
         live_scripts.insert(uid.clone());
         let previous_script = history.scripts.get(&uid).cloned();
         let quota = tenants.and_then(|p| p.quota(&ns));
+        let effective_hosts_for = |target: &RouteSpec| -> Vec<String> {
+            let route_hosts = if target.hostnames.is_empty() {
+                vec![String::new()]
+            } else {
+                target.hostnames.clone()
+            };
+            let mut effective_hosts = BTreeSet::new();
+            for parent in &parents {
+                for (listener_index, _, _) in &active {
+                    let listener = &listeners[*listener_index];
+                    if parent
+                        .section_name
+                        .as_ref()
+                        .is_some_and(|s| s != text(listener, "name", ""))
+                        || parent
+                            .port
+                            .is_some_and(|p| Some(u64::from(p)) != listener["port"].as_u64())
+                        || !allows(resources, listener, &options.namespace, &ns, kind)
+                    {
+                        continue;
+                    }
+                    for h in &route_hosts {
+                        if let Some(host) = routes::intersect(text(listener, "hostname", ""), h) {
+                            effective_hosts.insert(host);
+                        }
+                    }
+                }
+            }
+            effective_hosts.into_iter().collect()
+        };
+        let quota_metrics_for = |target: &RouteSpec| -> (usize, BTreeSet<String>) {
+            let backends: BTreeSet<_> = target
+                .rules
+                .iter()
+                .flat_map(|r| r.all_backends())
+                .map(|b| {
+                    format!(
+                        "{}/{}:{}",
+                        b.namespace.as_deref().unwrap_or(&ns),
+                        b.name,
+                        b.port.unwrap_or(0)
+                    )
+                })
+                .collect();
+            let matches = target
+                .rules
+                .iter()
+                .map(|r| r.matches.len().max(1))
+                .sum::<usize>()
+                * target.hostnames.len().max(1)
+                * active.len().max(1);
+            (matches, backends)
+        };
+        let within_quota = |target: &RouteSpec,
+                            counts: &BTreeMap<String, (usize, usize, BTreeSet<String>)>|
+         -> bool {
+            quota.is_none_or(|q| {
+                let count = counts.get(&ns);
+                let c0 = count.map_or(0, |c| c.0);
+                let c1 = count.map_or(0, |c| c.1);
+                let c2 = count.map(|c| &c.2);
+                let (matches, backends) = quota_metrics_for(target);
+                let added_backends = backends
+                    .iter()
+                    .filter(|b| c2.is_none_or(|set| !set.contains(*b)))
+                    .count();
+                c0 < q.max_ingresses
+                    && c1 + matches <= q.max_routes
+                    && c2.map_or(0, BTreeSet::len) + added_backends <= q.max_backends
+            })
+        };
         let mut stale = false;
         let mut rejected_spec = None;
+        let mut evict_retained_script = false;
         let prepared = (|| -> Result<_> {
             ensure!(
                 options.namespaces.is_empty() || options.namespaces.contains(&ns),
@@ -886,13 +959,65 @@ pub(crate) fn build(
             );
             let spec = parsed?;
             ensure!(
-                spec.rules.len() <= 64 && spec.hostnames.len() <= 16,
+                spec.rules.len() <= 64
+                    && spec.hostnames.len() <= 16
+                    && spec.parent_refs.len() <= 16,
                 "route specification exceeds limits"
+            );
+            ensure!(
+                spec.rules
+                    .iter()
+                    .all(|r| r.matches.len() <= 8 && r.backend_refs.len() <= 16),
+                "route rule matches or backendRefs exceed limits"
             );
             ensure!(
                 spec.hostnames.iter().all(|h| routes::valid_hostname(h)),
                 "invalid route hostname"
             );
+            // Read-only domain validation on live spec (never mutates `domain_owners` yet so
+            // rejected/over-quota routes cannot squat domains).
+            if let Some(policy) = tenants {
+                let hosts_vec = effective_hosts_for(&spec);
+                if !hosts_vec.is_empty() {
+                    crate::tenancy::domains::check_gateway(
+                        &ns,
+                        &hosts_vec,
+                        policy.domains.as_ref(),
+                        &domain_owners,
+                    )?;
+                }
+            }
+            // Validate quota, path matchers, AND rule filters before arming fail-closed
+            // `rejected_spec` so over-quota or malformed routes cannot inject entries or panic.
+            let initial_within_quota = within_quota(&spec, &counts);
+            let initial_rules_valid = spec.rules.iter().all(|rule| {
+                rule.matches
+                    .iter()
+                    .cloned()
+                    .chain(if rule.matches.is_empty() {
+                        Some(Default::default())
+                    } else {
+                        None
+                    })
+                    .all(|m| {
+                        m.path_match(kind == "GRPCRoute").is_ok_and(|path| {
+                            routes::filters(
+                                rule,
+                                80,
+                                matches!(
+                                    path,
+                                    PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
+                                ),
+                            )
+                            .is_ok()
+                        })
+                    })
+            });
+            // Fail closed on any subsequent script/configRef/artifact/auth/policy dependency
+            // error so a broken protected route never exposes a broader unauthenticated route.
+            if initial_within_quota && initial_rules_valid {
+                rejected_spec = Some(spec.clone());
+            }
             let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
             let plugin_config = if let Some(ps) = policy_script {
                 let inline_val = ps.config.clone().unwrap_or_else(|| json!({}));
@@ -942,58 +1067,27 @@ pub(crate) fn build(
                 (options, kind, policy_script),
             )?;
             stale = retained;
-            let ingress_spec = k8s_openapi::api::networking::v1::IngressSpec {
-                rules: Some(if spec.hostnames.is_empty() {
-                    vec![k8s_openapi::api::networking::v1::IngressRule {
-                        host: None,
-                        http: None,
-                    }]
-                } else {
-                    spec.hostnames
-                        .iter()
-                        .map(|h| k8s_openapi::api::networking::v1::IngressRule {
-                            host: Some(h.clone()),
-                            http: None,
-                        })
-                        .collect()
-                }),
-                ..Default::default()
-            };
-            // The administrator's explicit domain grants also govern Gateway routes.
-            if let Some(grants) = tenants.and_then(|p| p.domains.as_ref()) {
-                grants.authorize(&ns, &ingress_spec)?;
-            }
-            let count = counts.entry(ns.clone()).or_default();
-            let backends: BTreeSet<_> = spec
-                .rules
-                .iter()
-                .flat_map(|r| r.all_backends())
-                .map(|b| {
-                    format!(
-                        "{}/{}:{}",
-                        b.namespace.as_deref().unwrap_or(&ns),
-                        b.name,
-                        b.port.unwrap_or(0)
+            // Re-validate tenant domain ownership/grants on the EFFECTIVE spec (including any
+            // retained checkpointed `previous.spec`) so a revoked/reassigned domain cannot be
+            // hijacked via script retention.
+            if retained && let Some(policy) = tenants {
+                let hosts_vec = effective_hosts_for(&spec);
+                if !hosts_vec.is_empty()
+                    && let Err(err) = crate::tenancy::domains::check_gateway(
+                        &ns,
+                        &hosts_vec,
+                        policy.domains.as_ref(),
+                        &domain_owners,
                     )
-                })
-                .collect();
-            let matches = spec
-                .rules
-                .iter()
-                .map(|r| r.matches.len().max(1))
-                .sum::<usize>()
-                * spec.hostnames.len().max(1)
-                * active.len().max(1);
-            let added_backends = backends.iter().filter(|b| !count.2.contains(*b)).count();
+                {
+                    evict_retained_script = true;
+                    return Err(err);
+                }
+            }
             ensure!(
-                quota.is_none_or(|q| count.0 < q.max_ingresses
-                    && count.1 + matches <= q.max_routes
-                    && count.2.len() + added_backends <= q.max_backends),
+                within_quota(&spec, &counts),
                 "namespace configuration quota exceeded"
             );
-            count.0 += 1;
-            count.1 += matches;
-            count.2.extend(backends);
             let mut accepted_object = (**object).clone();
             if retained && let Some(previous) = history.scripts.get(&uid) {
                 accepted_object.metadata.annotations = Some(previous.annotations.clone());
@@ -1031,7 +1125,14 @@ pub(crate) fn build(
                     })
                 {
                     let path = matcher.path_match(kind == "GRPCRoute")?;
-                    routes::filters(rule, 80, matches!(path, PathMatch::IngressPrefix(_)))?;
+                    routes::filters(
+                        rule,
+                        80,
+                        matches!(
+                            path,
+                            PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
+                        ),
+                    )?;
                 }
             }
             // An unavailable auth dependency must not expose a broader unauthenticated route.
@@ -1057,6 +1158,11 @@ pub(crate) fn build(
                 (&dependencies, &backend_index),
                 options,
             )?;
+            if tenants.is_some()
+                && let Some(ext) = &settings.traffic.external_rate
+            {
+                ext.validate_kubernetes_namespace(&ns)?;
+            }
             crate::ingress::policy::bind_controller_storage(
                 &mut settings,
                 options.cache_zone.as_ref(),
@@ -1099,9 +1205,12 @@ pub(crate) fn build(
         })();
         if prepared.is_err() {
             let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
-            let previous_script = previous_script.filter(|previous| {
-                previous.source_still_valid(resources, &ns, object, policy_script)
-            });
+            let previous_script = (!evict_retained_script)
+                .then_some(previous_script)
+                .flatten()
+                .filter(|previous| {
+                    previous.source_still_valid(resources, &ns, object, policy_script)
+                });
             if let Some(previous) = previous_script {
                 history.scripts.insert(uid.clone(), previous);
             } else {
@@ -1109,25 +1218,66 @@ pub(crate) fn build(
             }
         }
         let rejected = if prepared.is_err() {
-            rejected_spec.map(|spec| {
-                (
-                    spec,
-                    None,
+            rejected_spec
+                .filter(|spec| {
+                    within_quota(spec, &counts)
+                        && tenants.is_none_or(|policy| {
+                            let hosts_vec = effective_hosts_for(spec);
+                            hosts_vec.is_empty()
+                                || crate::tenancy::domains::check_gateway(
+                                    &ns,
+                                    &hosts_vec,
+                                    policy.domains.as_ref(),
+                                    &domain_owners,
+                                )
+                                .is_ok()
+                        })
+                })
+                .map(|spec| {
                     (
-                        Settings::default(),
-                        crate::backend::Options::default(),
-                        false,
+                        spec,
                         None,
-                    ),
-                    None,
-                )
-            })
+                        (
+                            Settings::default(),
+                            crate::backend::Options::default(),
+                            false,
+                            None,
+                        ),
+                        None,
+                    )
+                })
         } else {
             None
         };
         let failed_policy = rejected.is_some();
         let plan = prepared.as_ref().ok().or(rejected.as_ref());
+        // Charge namespace quotas and commit domain ownership ONLY when a route is actually
+        // programmed (either active or fail-closed `rejected`), preventing zero-quota domain
+        // squatting and unbounded fail-closed entry injection.
+        if let Some((spec, _, _, _)) = plan {
+            let (matches, backends) = quota_metrics_for(spec);
+            let count = counts.entry(ns.clone()).or_default();
+            count.0 += 1;
+            count.1 += matches;
+            count.2.extend(backends);
+            if let Some(policy) = tenants
+                && policy.domains.is_none()
+            {
+                let hosts_vec = effective_hosts_for(spec);
+                if !hosts_vec.is_empty()
+                    && let Ok(names) = crate::tenancy::domains::check_gateway(
+                        &ns,
+                        &hosts_vec,
+                        None,
+                        &domain_owners,
+                    )
+                {
+                    crate::tenancy::domains::commit_gateway(&ns, names, &mut domain_owners);
+                }
+            }
+        }
         let mut parent_statuses = vec![];
+        let mut programmed_listeners: BTreeSet<usize> = BTreeSet::new();
         for parent in parents {
             let mut accepted = false;
             let mut resolved = true;
@@ -1197,6 +1347,11 @@ pub(crate) fn build(
                             .entry(*listener_index)
                             .or_insert_with(BTreeSet::new)
                             .insert((kind, ns.clone(), object.name_any()));
+                    }
+                    // Duplicate or overlapping parentRefs targeting the same Gateway listener
+                    // still receive accurate parent status, but must only program the listener once.
+                    if !programmed_listeners.insert(*listener_index) {
+                        continue;
                     }
                     for (rule_index, rule) in spec.rules.iter().enumerate() {
                         let mut weights = vec![];
@@ -1387,15 +1542,19 @@ pub(crate) fn build(
                             .enumerate()
                         {
                             let path = matcher.path_match(kind == "GRPCRoute").unwrap();
-                            let mut policy = routes::filters(
-                                rule,
-                                listener["port"].as_u64().unwrap() as u16,
-                                matches!(path, PathMatch::IngressPrefix(_)),
-                            )
-                            .unwrap();
-                            if failed_policy {
-                                policy = Default::default();
-                            }
+                            let mut policy = if failed_policy {
+                                Default::default()
+                            } else {
+                                routes::filters(
+                                    rule,
+                                    listener["port"].as_u64().unwrap() as u16,
+                                    matches!(
+                                        path,
+                                        PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
+                                    ),
+                                )
+                                .unwrap_or_default()
+                            };
                             policy.backends = weights.clone();
                             if let Some(mirror) = &mut policy.mirror {
                                 mirror.backend = mirror_backend.clone();
@@ -1424,6 +1583,7 @@ pub(crate) fn build(
                             let route = Arc::new(Route {
                                 metrics: Default::default(),
                                 id: id.clone(),
+                                namespace: Some(ns.clone()),
                                 tenant: quota.map(|q| shared.tenants.tenant(&ns, q)),
                                 rollout: rollout.clone(),
                                 matcher: path,
@@ -2005,7 +2165,9 @@ mod tests {
         assert!(cp.source.is_empty() && cp.source_b64.is_empty());
         assert_eq!(cp.config_json.as_deref(), Some("{\"canaryPercent\":10}"));
 
-        // Unauthorized registry URL must fail closed even when artifact bytes exist on disk.
+        // Unauthorized registry URL must fail closed (Action::Unavailable / 503)
+        // even when artifact bytes exist on disk so a broken protected route cannot
+        // fall through to a broader unauthenticated route.
         let denied_opts = test_opts(crate::script::artifact::ArtifactPolicy::default());
         let (built_denied, _) = build(
             &res,
@@ -2016,10 +2178,18 @@ mod tests {
                 ..Default::default()
             },
         );
+        let denied_entries = &built_denied.snapshot.gateway.as_ref().unwrap().listeners[0].entries;
         assert!(
-            built_denied.snapshot.gateway.as_ref().unwrap().listeners[0]
-                .entries
-                .is_empty()
+            !denied_entries.is_empty()
+                && denied_entries.iter().all(|e| {
+                    matches!(e.route.action, Action::Unavailable)
+                        && e.route
+                            .settings
+                            .gateway
+                            .as_ref()
+                            .is_some_and(|g| g.backends.is_empty())
+                        && e.route.script.is_none()
+                })
         );
     }
 

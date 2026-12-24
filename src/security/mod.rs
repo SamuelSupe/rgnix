@@ -77,7 +77,10 @@ impl External {
                 .header("X-Original-URI", uri)
                 .header("X-Original-Host", &request.host)
                 .header("X-Real-IP", &request.remote_addr);
-            if request.headers.count_all("authorization") > 1 {
+            if request.headers.count_raw_all("authorization") > 1
+                || request.headers.has_non_utf8("authorization")
+                || request.headers.has_non_utf8("cookie")
+            {
                 return Err(400);
             }
             if let Some(value) = request.headers.get("authorization") {

@@ -153,6 +153,90 @@ impl ExternalRateLimit {
         Ok(out)
     }
 
+    /// Rejects raw IP addresses and localhost/cloud-metadata hostnames when
+    /// `ExternalRateLimit` is supplied by untrusted Kubernetes tenants (Ingress
+    /// annotations or RoutePolicy CRDs), preventing SSRF against loopback,
+    /// link-local IMDS, or arbitrary internal pod/node IPs.
+    pub fn validate_kubernetes(&self) -> Result<()> {
+        for raw in self
+            .endpoint
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed_url = url::Url::parse(raw).map_err(|e| {
+                anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
+            })?;
+            match parsed_url.host() {
+                Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
+                    bail!(
+                        "external rate-limit endpoint in Kubernetes must use a DNS Service hostname, not a literal IP address"
+                    );
+                }
+                Some(url::Host::Domain(domain)) => {
+                    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                    let labels: Vec<&str> = lower.split('.').collect();
+                    // Reject single-label hostnames (expanded via controller pod's own search
+                    // domain) and Kubernetes pod DNS records (`<ip-dashed>.<ns>.pod[.cluster.local]`).
+                    ensure!(
+                        labels.len() >= 2 && !labels.contains(&"pod"),
+                        "external rate-limit endpoint hostname `{domain}` must be a qualified Service DNS name in Kubernetes"
+                    );
+                    let is_kube_system_svc = labels
+                        .iter()
+                        .position(|&l| l == "svc")
+                        .is_some_and(|pos| pos == 2 && labels[1] == "kube-system")
+                        || (labels.len() == 2 && labels[1] == "kube-system");
+                    let is_k8s_apiserver = lower == "kubernetes.default"
+                        || lower == "kubernetes.default.svc"
+                        || lower.starts_with("kubernetes.default.svc.");
+                    ensure!(
+                        lower != "localhost"
+                            && !lower.ends_with(".localhost")
+                            && lower != "metadata"
+                            && lower != "metadata.goog"
+                            && lower != "metadata.google.internal"
+                            && lower != "instance-data"
+                            && !is_kube_system_svc
+                            && !is_k8s_apiserver,
+                        "external rate-limit endpoint hostname `{domain}` is forbidden in Kubernetes"
+                    );
+                }
+                None => bail!("external rate-limit endpoint missing host"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforces strict same-namespace Kubernetes Service DNS isolation so a tenant in
+    /// namespace `ns` cannot target another namespace's Service or an arbitrary external
+    /// domain (which could resolve to internal ClusterIPs/pods) in multi-tenant mode.
+    pub fn validate_kubernetes_namespace(&self, ns: &str) -> Result<()> {
+        self.validate_kubernetes()?;
+        for raw in self
+            .endpoint
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed_url = url::Url::parse(raw).map_err(|e| {
+                anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
+            })?;
+            let Some(url::Host::Domain(domain)) = parsed_url.host() else {
+                bail!("external rate-limit endpoint must use a DNS Service hostname");
+            };
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let labels: Vec<&str> = lower.split('.').collect();
+            let same_ns_svc = (labels.len() == 2 && labels[1] == ns)
+                || (labels.len() >= 3 && labels[1] == ns && labels[2] == "svc");
+            ensure!(
+                same_ns_svc,
+                "external rate-limit endpoint `{domain}` must target a Kubernetes Service in namespace `{ns}`"
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         let uris = self.endpoints()?;
         let is_https = uris
@@ -321,7 +405,12 @@ fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> Bucke
         route.hash(h);
         0u8.hash(h);
         kind.hash(h);
-        if let Some(r) = &policy.rate {
+        // Key concurrency buckets (kind=1) strictly by concurrency policy and rate
+        // buckets (kind=2) strictly by rate policy so RLS FailureMode::Local fallback
+        // never splits concurrency tracking across two buckets.
+        if kind == 2
+            && let Some(r) = &policy.rate
+        {
             1u8.hash(h);
             r.per_second.hash(h);
             r.burst.hash(h);
@@ -329,7 +418,9 @@ fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> Bucke
         } else {
             0u8.hash(h);
         }
-        if let Some(c) = &policy.concurrency {
+        if kind == 1
+            && let Some(c) = &policy.concurrency
+        {
             1u8.hash(h);
             c.limit.hash(h);
             hash_selector(&c.key, h);
@@ -423,6 +514,7 @@ struct Bucket {
     tokens: f64,
     active: u32,
     touched: Instant,
+    idle_touched: Instant,
     seq: u64,
 }
 pub struct Permit {
@@ -446,6 +538,7 @@ impl Drop for Permit {
         if became_idle {
             let seq = table.touch_idle(self.key, None, now);
             if let Some(bucket) = table.buckets.get_mut(&self.key) {
+                bucket.idle_touched = now;
                 bucket.seq = seq;
             }
         }
@@ -595,6 +688,11 @@ impl Limiter {
             let freed = guards.evict_locked(now);
             if freed > 0 {
                 self.total.fetch_sub(freed, Ordering::AcqRel);
+                // Recompute needed slots because evict_locked may have evicted conc_id/rate_id.
+                let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
+                let need_rate =
+                    rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
+                needed = usize::from(need_conc) + usize::from(need_rate);
             }
             if !self.try_reserve_slots(needed, capacity) {
                 // Drop held shard locks before sweeping other shards one-by-one to prevent
@@ -644,7 +742,7 @@ impl Limiter {
             }
             let old = if existed {
                 let b = &table.buckets[&id];
-                (b.active == 0).then_some((b.touched, b.seq))
+                (b.active == 0).then_some((b.idle_touched, b.seq))
             } else {
                 None
             };
@@ -652,25 +750,29 @@ impl Limiter {
                 tokens: r.burst as f64,
                 active: 0,
                 touched: now,
+                idle_touched: now,
                 seq: 0,
             });
             bucket.tokens = (bucket.tokens
                 + now.duration_since(bucket.touched).as_secs_f64() * r.per_second as f64)
                 .min(r.burst as f64);
             let should_retrack = bucket.active == 0
-                && (!existed || now.duration_since(bucket.touched) >= Duration::from_secs(1));
+                && (!existed || now.duration_since(bucket.idle_touched) >= Duration::from_secs(1));
             let active_zero = bucket.active == 0;
             if bucket.tokens < 1.0 {
                 if !existed {
                     let seq = table.touch_idle(id, None, now);
                     let b = table.buckets.get_mut(&id).unwrap();
                     b.touched = now;
+                    b.idle_touched = now;
                     b.seq = seq;
                 } else {
                     table.buckets.get_mut(&id).unwrap().touched = now;
                     if should_retrack {
                         let seq = table.touch_idle(id, old, now);
-                        table.buckets.get_mut(&id).unwrap().seq = seq;
+                        let b = table.buckets.get_mut(&id).unwrap();
+                        b.idle_touched = now;
+                        b.seq = seq;
                     }
                 }
                 return Err(429);
@@ -679,7 +781,9 @@ impl Limiter {
             bucket.touched = now;
             if active_zero && should_retrack {
                 let seq = table.touch_idle(id, old, now);
-                table.buckets.get_mut(&id).unwrap().seq = seq;
+                let b = table.buckets.get_mut(&id).unwrap();
+                b.idle_touched = now;
+                b.seq = seq;
             }
         }
         Ok(conc_id.map(|key| {
@@ -690,7 +794,7 @@ impl Limiter {
             let old = table
                 .buckets
                 .get(&key)
-                .and_then(|b| (b.active == 0).then_some((b.touched, b.seq)));
+                .and_then(|b| (b.active == 0).then_some((b.idle_touched, b.seq)));
             if let Some((t, s)) = old {
                 table.idle.remove(&(t, s, key));
             }
@@ -698,6 +802,7 @@ impl Limiter {
                 tokens: 0.0,
                 active: 0,
                 touched: now,
+                idle_touched: now,
                 seq: 0,
             });
             bucket.active += 1;

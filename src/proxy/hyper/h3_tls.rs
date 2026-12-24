@@ -315,7 +315,8 @@ pub(super) fn config(
         .iter()
         .filter(|h| h.client_auth.mode != Mode::Off)
         .collect();
-    let builder = if !authenticated.is_empty() {
+    let has_mtls = !authenticated.is_empty();
+    let builder = if has_mtls {
         let mut roots = rustls::RootCertStore::empty();
         for host in authenticated {
             if let Some(pem) = &host.client_auth.ca_pem {
@@ -325,8 +326,8 @@ pub(super) fn config(
             }
         }
         // QUIC selects its TLS configuration before SNI is decoded. Request a
-        // certificate against the listener's CA union; routing revalidates the
-        // peer against that host's current CA and required/optional policy.
+        // certificate against the listener's CA union; connection setup and routing
+        // revalidate the peer against that host's current CA and required/optional policy.
         let verifier =
             rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
         builder.with_client_cert_verifier(verifier.allow_unauthenticated().build()?)
@@ -335,7 +336,8 @@ pub(super) fn config(
     };
     let mut tls = builder.with_cert_resolver(Arc::new(Certificates { certificates, keys }));
     // TLS state is reused only while certificate, SNI and client-CA policy match.
-    // Credential changes invalidate previous tickets. Never allow replayable 0-RTT.
+    // Credential changes invalidate previous tickets, and connection/request paths
+    // revalidate peer identity against the active host policy. Never allow 0-RTT.
     tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
     tls.send_tls13_tickets = 2;
     tls.max_early_data_size = 0;

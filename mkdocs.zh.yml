@@ -61,6 +61,7 @@ nav:
       - 历史验证索引: archive/README.md
       - PQC 初始设计: pqc-design.md
   - 版本发布:
+      - v1.1.0: releases/v1.1.0.md
       - v1.0.4: releases/v1.0.4.md
       - v1.0.3: releases/v1.0.3.md
       - v1.0.2: releases/v1.0.2.md

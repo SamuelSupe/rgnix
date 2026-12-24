@@ -389,14 +389,15 @@ pub(crate) fn select(
         .map(|age| age.as_secs())
         .filter(|&seconds| seconds < 253_402_300_800);
     let modified_since = |name: &str| -> Option<bool> {
-        if headers.count_all(name) != 1 {
+        if headers.count_raw_all(name) != 1 || headers.has_non_utf8(name) {
             return None;
         }
         let date = httpdate::parse_http_date(headers.get(name)?).ok()?;
         Some(modified_secs? > date.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs())
     };
     // RFC 9110 §13.2.2 Step 1 & 2: evaluate If-Match (strong comparison), else If-Unmodified-Since.
-    let precondition_failed = if headers.contains_key("if-match") {
+    // Check raw presence so obs-text/non-UTF-8 ETags fail closed (412) instead of bypassing If-Match.
+    let precondition_failed = if headers.count_raw_all("if-match") > 0 {
         !headers
             .iter_all("if-match")
             .flat_map(|tag| tag.split(','))
@@ -410,7 +411,7 @@ pub(crate) fn select(
     } else {
         modified_since("if-unmodified-since") == Some(true)
     };
-    let not_modified = if headers.contains_key("if-none-match") {
+    let not_modified = if headers.count_raw_all("if-none-match") > 0 {
         let current = file.etag.strip_prefix("W/").unwrap_or(&file.etag);
         headers
             .iter_all("if-none-match")
@@ -437,14 +438,17 @@ pub(crate) fn select(
     // cannot reliably guarantee that a file was not replaced twice within the
     // same second, so HTTP-date validators are implicitly weak and must fall
     // back to a full 200 response instead of risking cross-version range splicing.
-    let if_range = headers.get("if-range").is_none_or(|s| {
-        let trimmed = s.trim();
-        !trimmed.starts_with("W/") && !file.etag.starts_with("W/") && trimmed == file.etag
-    });
+    // Any non-UTF-8 If-Range validator also fails closed to a full 200 response.
+    let if_range = !headers.has_non_utf8("if-range")
+        && headers.get("if-range").is_none_or(|s| {
+            let trimmed = s.trim();
+            !trimmed.starts_with("W/") && !file.etag.starts_with("W/") && trimmed == file.etag
+        });
     if status == 200
         && if_range
-        && headers.count_all("if-range") <= 1
-        && headers.count_all("range") == 1
+        && headers.count_raw_all("if-range") <= 1
+        && headers.count_raw_all("range") == 1
+        && !headers.has_non_utf8("range")
         && let Some(range) = headers.get("range")
     {
         match self::range(range, file.length) {

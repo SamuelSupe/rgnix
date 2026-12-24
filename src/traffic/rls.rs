@@ -427,10 +427,11 @@ impl Client {
             tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
                 .await
                 .with_context(|| format!("DNS lookup failed for RLS endpoint {cache_key}"))?
+                .filter(|addr| !is_forbidden_dns_ip(addr.ip()))
                 .collect();
         ensure!(
             !resolved.is_empty(),
-            "DNS lookup returned no addresses for RLS endpoint {cache_key}"
+            "DNS lookup returned no permitted addresses for RLS endpoint {cache_key}"
         );
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % resolved.len();
         let chosen = resolved[idx];
@@ -452,7 +453,41 @@ impl Client {
         );
         Ok(chosen)
     }
+}
 
+pub(crate) fn is_forbidden_dns_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_dns_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            // Well-known NAT64 (64:ff9b::/96) and Local-Use NAT64 (64:ff9b:1::/48)
+            // can translate arbitrary embedded IPv4 addresses (e.g. 169.254.169.254).
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+            // Deprecated IPv4-compatible IPv6 (::/96, e.g. ::169.254.169.254).
+            let is_v4_compat = segs[..6] == [0; 6] && (segs[6] != 0 || segs[7] > 1);
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || is_link_local
+                || is_aws_imds_v6
+                || is_nat64
+                || is_v4_compat
+        }
+    }
+}
+
+impl Client {
     pub async fn check(
         &self,
         policy: &ExternalRateLimit,

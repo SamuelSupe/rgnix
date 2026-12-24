@@ -362,13 +362,16 @@ impl Window {
     }
 }
 impl Rollouts {
-    pub fn active(&self) -> Vec<Arc<State>> {
+    pub fn retain_live(&self) {
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+            .retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    pub fn active(&self) -> Vec<Arc<State>> {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.retain(|_, v| Arc::strong_count(v) > 1);
+        states.values().cloned().collect()
     }
     pub fn get(
         &self,
@@ -408,7 +411,7 @@ impl Rollouts {
                 let default_entries: Vec<(String, u32)> = policy
                     .backends
                     .iter()
-                    .map(|t| (backends[&t.service].clone(), t.weight))
+                    .filter_map(|t| backends.get(&t.service).map(|b| (b.clone(), t.weight)))
                     .collect();
                 let default_table = StageTable::new(default_entries, policy.cohort_hash);
                 let step_tables = policy
@@ -418,7 +421,11 @@ impl Rollouts {
                         let entries: Vec<(String, u32)> = policy
                             .backends
                             .iter()
-                            .map(|t| (backends[&t.service].clone(), step.weights[&t.service]))
+                            .filter_map(|t| {
+                                let backend = backends.get(&t.service)?;
+                                let weight = *step.weights.get(&t.service)?;
+                                Some((backend.clone(), weight))
+                            })
                             .collect();
                         StageTable::new(entries, policy.cohort_hash)
                     })
@@ -557,14 +564,12 @@ impl State {
             return false;
         };
         if self.rolled_back_flag.load(Ordering::Acquire)
-            || self.backends[&rule.fallback] == backend
+            || self.backends.get(&rule.fallback).map(String::as_str) == Some(backend)
             || stage != self.current_stage.load(Ordering::Acquire)
             || window_epoch != self.window_epoch.load(Ordering::Acquire)
-            || !self
-                .policy
-                .backends
-                .iter()
-                .any(|target| self.backends[&target.service] == backend)
+            || !self.policy.backends.iter().any(|target| {
+                self.backends.get(&target.service).map(String::as_str) == Some(backend)
+            })
         {
             return false;
         }

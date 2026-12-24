@@ -66,6 +66,9 @@ impl Policy {
             .as_deref()
             .unwrap_or(if tls { "https" } else { "http" });
         let host = redirect.hostname.as_deref().unwrap_or(&request.host);
+        if host.trim().is_empty() {
+            return None;
+        }
         let port = redirect.port.unwrap_or_else(|| {
             if redirect.scheme.is_some() {
                 if scheme == "https" { 443 } else { 80 }
@@ -581,13 +584,13 @@ impl Match {
                     }
                 }
             }
-            return Ok(PathMatch::IngressPrefix("/".into()));
+            return Ok(PathMatch::GatewayPrefix("/".into()));
         }
         if let Some(method) = &self.method {
             http::Method::from_bytes(method.as_str().context("invalid HTTP method")?.as_bytes())?;
         }
         let Some(path) = &self.path else {
-            return Ok(PathMatch::IngressPrefix("/".into()));
+            return Ok(PathMatch::GatewayPrefix("/".into()));
         };
         match path.type_.as_str() {
             "Exact" => {
@@ -603,10 +606,11 @@ impl Match {
                 ensure!(
                     path.value.starts_with('/')
                         && !path.value.contains(['?', '#'])
+                        && !path.value.contains("//")
                         && path.value.len() <= 1024,
                     "invalid path match"
                 );
-                Ok(PathMatch::IngressPrefix(path.value.clone()))
+                Ok(PathMatch::GatewayPrefix(path.value.clone()))
             }
             "RegularExpression" => {
                 let re = crate::regex_util::BoundedRegex::compile(&path.value, false)?;
@@ -673,28 +677,40 @@ impl Match {
         {
             return false;
         }
-        if self
-            .headers
-            .iter()
-            .zip(&predicate.headers)
-            .any(|(h, (name, re))| match request.headers.get(name) {
-                Some(actual) => match re {
-                    Some(regex) => !regex.is_match(actual),
-                    None => actual != h.value.as_str(),
-                },
-                None => true,
-            })
-        {
-            return false;
+        if !self.headers.is_empty() {
+            // Gateway API v1.6.1: if multiple header matches specify the same header
+            // name (case-insensitively), only the first one applies.
+            let mut seen_headers = BTreeSet::new();
+            for (h, (name, re)) in self.headers.iter().zip(&predicate.headers) {
+                if !seen_headers.insert(name.as_str()) {
+                    continue;
+                }
+                match request.headers.get(name) {
+                    Some(actual) => {
+                        let matched = match re {
+                            Some(regex) => regex.is_match(actual),
+                            None => actual == h.value.as_str(),
+                        };
+                        if !matched {
+                            return false;
+                        }
+                    }
+                    None => return false,
+                }
+            }
         }
         if self.query_params.is_empty() {
             return true;
         }
         let query = input.query();
+        let mut seen_queries = BTreeSet::new();
         self.query_params
             .iter()
             .zip(&predicate.queries)
             .all(|(q, re)| {
+                if !seen_queries.insert(q.name.as_str()) {
+                    return true;
+                }
                 query
                     .iter()
                     .find(|(name, _)| name == &q.name)
@@ -708,7 +724,7 @@ impl Match {
 impl Entry {
     fn priority(&self) -> (u8, usize, usize, usize, usize) {
         let (length, _) = self.route.matcher.rank();
-        let tier = self.route.matcher.gateway_tier();
+        let mut tier = self.route.matcher.gateway_tier();
         // Per Gateway API spec, RegularExpression path matches do not rank by regex length.
         let path_len = if self.route.matcher.is_regex() {
             0
@@ -716,19 +732,47 @@ impl Entry {
             length
         };
         let method = if self.grpc {
-            self.matcher.method.as_ref().map_or(0, |m| {
+            let is_regex = self
+                .matcher
+                .method
+                .as_ref()
+                .and_then(|m| m.get("type"))
+                .and_then(|v| v.as_str())
+                == Some("RegularExpression");
+            let count = self.matcher.method.as_ref().map_or(0, |m| {
                 usize::from(m.get("service").is_some()) + usize::from(m.get("method").is_some())
-            })
+            });
+            // Gateway API v1.6.1 GRPCRoute: Exact method matches strictly outrank
+            // RegularExpression method matches.
+            if is_regex && count > 0 {
+                tier = 1;
+            }
+            count
         } else {
             usize::from(self.matcher.method.is_some())
         };
-        (
-            tier,
-            path_len,
-            method,
-            self.matcher.headers.len(),
-            self.matcher.query_params.len(),
-        )
+        // Count distinct header/query names so duplicate entries cannot pad priority.
+        let distinct_headers = if self.matcher.headers.len() <= 1 {
+            self.matcher.headers.len()
+        } else {
+            self.matcher
+                .headers
+                .iter()
+                .map(|h| h.name.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        let distinct_queries = if self.matcher.query_params.len() <= 1 {
+            self.matcher.query_params.len()
+        } else {
+            self.matcher
+                .query_params
+                .iter()
+                .map(|q| q.name.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        (tier, path_len, method, distinct_headers, distinct_queries)
     }
 }
 impl Routing {

@@ -39,9 +39,14 @@ impl std::fmt::Display for Error {
     }
 }
 
+const MAX_QPACK_STRING_LEN: usize = 128 * 1024;
+
 pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
     let (flags, len) = prefix_int::decode(size - 1, buf)?;
     let len: usize = len.try_into()?;
+    if len > MAX_QPACK_STRING_LEN {
+        return Err(Error::UnexpectedEnd);
+    }
     if buf.remaining() < len {
         return Err(Error::UnexpectedEnd);
     }
@@ -52,6 +57,9 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
     } else {
         let mut decoded = Vec::new();
         for byte in payload.into_iter().collect::<Vec<u8>>().hpack_decode() {
+            if decoded.len() >= MAX_QPACK_STRING_LEN {
+                return Err(Error::UnexpectedEnd);
+            }
             decoded.push(byte?);
         }
         decoded

@@ -189,6 +189,7 @@ async fn ce16_plain_script_proxy_override_on_return_route_does_not_panic_and_acc
     let route = Arc::new(Route {
         id: "return-with-script".into(),
         metrics: Default::default(),
+        namespace: None,
         tenant: None,
         rollout: None,
         matcher: PathMatch::NginxPrefix("/".into()),
@@ -375,6 +376,7 @@ async fn ce18_plain_cache_enforces_inactive_ttl_and_proxy_set_header_vary_isolat
     let route = Route {
         id: "cache-with-header".into(),
         metrics: Default::default(),
+        namespace: None,
         tenant: None,
         rollout: None,
         matcher: PathMatch::NginxPrefix("/".into()),
@@ -752,8 +754,10 @@ fn prop_v08_oci_redirect_ssrf_ip_space_and_origin_auth_stripping() {
                 || v4.is_unspecified()
                 || v4.is_documentation()
                 || o0 == 0
+                || o0 >= 240
                 || (o0 == 100 && (64..=127).contains(&o1))
                 || (o0 == 192 && o1 == 0 && o2 == 0)
+                || (o0 == 192 && o1 == 88 && o2 == 99)
                 || (o0 == 198 && (o1 == 18 || o1 == 19));
             let actual_v4 = is_forbidden_redirect_ip(IpAddr::V4(v4));
             if actual_v4 != expected_forbidden {

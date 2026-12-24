@@ -31,6 +31,7 @@ fn dummy_route(id: &str, matcher: PathMatch) -> Arc<Route> {
     Arc::new(Route {
         id: id.into(),
         metrics: Default::default(),
+        namespace: None,
         tenant: None,
         rollout: None,
         matcher,
@@ -1563,6 +1564,7 @@ fn bench_p28_gateway_regex_set_vs_linear() {
         let route = Arc::new(Route {
             id: format!("r-{i}"),
             metrics: std::sync::OnceLock::new(),
+            namespace: None,
             tenant: None,
             rollout: None,
             matcher: PathMatch::GatewayRegex(re),

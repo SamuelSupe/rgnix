@@ -15,12 +15,33 @@ impl Handshake {
         protocol: &Protocol,
     ) -> crate::error::Result<Self> {
         let mut websocket_key = None;
+        if !extended {
+            // RFC 6455 §4.1: HTTP/1.1 WebSocket requests MUST supply a single valid
+            // base64-encoded 16-byte Sec-WebSocket-Key (verified against upstream 101).
+            let mut keys = request.headers().get_all("sec-websocket-key").iter();
+            let raw_key = keys
+                .next()
+                .ok_or_else(|| error(400, "WebSocket key missing"))?;
+            if keys.next().is_some() {
+                return Err(error(400, "duplicate WebSocket key"));
+            }
+            let key_str = raw_key
+                .to_str()
+                .map_err(|_| error(400, "invalid WebSocket key"))?
+                .trim();
+            let decoded = openssl::base64::decode_block(key_str)
+                .map_err(|_| error(400, "invalid WebSocket key"))?;
+            if decoded.len() != 16 {
+                return Err(error(400, "invalid WebSocket key length"));
+            }
+            websocket_key = Some(raw_key.clone());
+        }
         if *protocol == Protocol::Http2 {
             *request.method_mut() = http::Method::CONNECT;
             request
                 .extensions_mut()
                 .insert(hyper::ext::Protocol::from_static("websocket"));
-            websocket_key = request.headers_mut().remove("sec-websocket-key");
+            request.headers_mut().remove("sec-websocket-key");
         } else {
             if extended {
                 *request.method_mut() = http::Method::GET;
@@ -62,14 +83,25 @@ impl Handshake {
                 {
                     return Err(error(502, "invalid upstream upgrade"));
                 }
-                if self.extended
-                    && response.headers().get("sec-websocket-accept")
-                        != self
-                            .key
-                            .as_ref()
-                            .map(websocket_accept)
-                            .transpose()?
-                            .as_ref()
+                let has_conn_upgrade =
+                    response
+                        .headers()
+                        .get_all(header::CONNECTION)
+                        .iter()
+                        .any(|v| {
+                            v.as_bytes()
+                                .split(|&b| b == b',')
+                                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+                        });
+                if !has_conn_upgrade {
+                    return Err(error(502, "invalid upstream upgrade connection header"));
+                }
+                let expected_accept = self.key.as_ref().map(websocket_accept).transpose()?;
+                let mut accepts = response.headers().get_all("sec-websocket-accept").iter();
+                let got_accept = accepts.next();
+                if accepts.next().is_some()
+                    || expected_accept.is_none()
+                    || got_accept != expected_accept.as_ref()
                 {
                     return Err(error(502, "invalid upstream WebSocket accept"));
                 }
@@ -80,6 +112,8 @@ impl Handshake {
                 response.headers_mut().remove("sec-websocket-accept");
             } else if self.upstream_h2 {
                 *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+                strip_hop_headers(response.headers_mut());
+                response.headers_mut().remove(header::CONTENT_LENGTH);
                 response.headers_mut().insert(
                     header::CONNECTION,
                     http::HeaderValue::from_static("upgrade"),
@@ -94,6 +128,17 @@ impl Handshake {
                 response
                     .headers_mut()
                     .insert("sec-websocket-accept", websocket_accept(key)?);
+            } else {
+                // RFC 9110 §7.8: strip non-WebSocket hop-by-hop and framing headers on 101.
+                strip_hop_headers(response.headers_mut());
+                response.headers_mut().remove(header::CONTENT_LENGTH);
+                response.headers_mut().insert(
+                    header::CONNECTION,
+                    http::HeaderValue::from_static("upgrade"),
+                );
+                response
+                    .headers_mut()
+                    .insert(header::UPGRADE, http::HeaderValue::from_static("websocket"));
             }
         }
         Ok(upstream_websocket)

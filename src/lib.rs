@@ -17,6 +17,7 @@ mod headers;
 pub mod history;
 pub mod identity;
 pub mod ingress;
+pub mod io_uring;
 pub mod logging;
 mod maintenance;
 pub mod migration;

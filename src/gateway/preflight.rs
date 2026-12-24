@@ -58,9 +58,13 @@ fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
     if group == super::GROUP
         && matches!(kind, "HTTPRoute" | "GRPCRoute")
         && !name.is_empty()
-        && target.get("namespace").is_none()
-        && target.get("sectionName").is_none()
-        && target.get("port").is_none()
+        && target
+            .get("namespace")
+            .is_none_or(serde_json::Value::is_null)
+        && target
+            .get("sectionName")
+            .is_none_or(serde_json::Value::is_null)
+        && target.get("port").is_none_or(serde_json::Value::is_null)
     {
         Some((kind.to_owned(), name.to_owned()))
     } else {

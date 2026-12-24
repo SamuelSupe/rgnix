@@ -263,7 +263,33 @@ where
                 match ready!(self.conn.poll_accept(cx)) {
                     Some(Ok((req, mut respond))) => {
                         trace!("incoming request");
-                        let content_length = headers::content_length_parse_all(req.headers());
+                        // Strictly validate and deduplicate Content-Length on HTTP/2 requests so
+                        // conflicting or malformed CL headers cannot smuggle onto HTTP/1.1 upstreams.
+                        let mut content_length: Option<u64> = None;
+                        let mut cl_valid = true;
+                        for val in req.headers().get_all(http::header::CONTENT_LENGTH) {
+                            match headers::content_length_parse(val) {
+                                Some(len) => {
+                                    if let Some(prev) = content_length {
+                                        if prev != len {
+                                            cl_valid = false;
+                                            break;
+                                        }
+                                    } else {
+                                        content_length = Some(len);
+                                    }
+                                }
+                                None => {
+                                    cl_valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !cl_valid {
+                            warn!("h2 request with malformed or conflicting content-length");
+                            respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                            continue;
+                        }
                         let ping = self
                             .ping
                             .as_ref()
@@ -275,6 +301,11 @@ where
 
                         let is_connect = req.method() == Method::CONNECT;
                         let (mut parts, stream) = req.into_parts();
+                        if let Some(len) = content_length {
+                            parts
+                                .headers
+                                .insert(http::header::CONTENT_LENGTH, len.into());
+                        }
                         let (mut req, connect_parts) = if !is_connect {
                             (
                                 Request::from_parts(
@@ -284,10 +315,10 @@ where
                                 None,
                             )
                         } else {
-                            if content_length.map_or(false, |len| len != 0) {
-                                warn!("h2 connect request with non-zero body not supported");
-                                respond.send_reset(h2::Reason::INTERNAL_ERROR);
-                                return Poll::Ready(Ok(()));
+                            if parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+                                warn!("h2 connect request with content-length not supported");
+                                respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+                                continue;
                             }
                             let (pending, upgrade) = crate::upgrade::pending();
                             debug_assert!(parts.extensions.get::<OnUpgrade>().is_none());

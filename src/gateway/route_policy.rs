@@ -556,6 +556,7 @@ fn apply_spec_fields(
                 ca_pem: None,
             };
             parsed.validate()?;
+            parsed.validate_kubernetes()?;
             if ext.ca_secret.is_some() {
                 ensure!(
                     parsed
@@ -686,7 +687,11 @@ fn apply_spec_fields(
             settings.proxy.buffering = buffering;
         }
         if let Some(key) = &cache.key {
-            ensure!(!key.is_empty() && key.len() <= 2048, "invalid cache key");
+            ensure!(
+                !key.is_empty() && key.len() <= 2048 && !key.chars().any(char::is_control),
+                "invalid cache key"
+            );
+            crate::config::validate_variables(key)?;
             settings.proxy.key = key.clone();
         }
         if !cache.valid.is_empty() {
@@ -706,6 +711,24 @@ fn apply_spec_fields(
                     settings.proxy.valid.insert(code, dur);
                 }
             }
+        }
+        ensure!(
+            cache.bypass.len() <= 16 && cache.no_cache.len() <= 16,
+            "cache bypass and noCache support at most 16 entries each"
+        );
+        for v in &cache.bypass {
+            ensure!(
+                !v.is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control),
+                "invalid cache bypass condition"
+            );
+            crate::config::validate_cache_condition(v, false)?;
+        }
+        for v in &cache.no_cache {
+            ensure!(
+                !v.is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control),
+                "invalid cache noCache condition"
+            );
+            crate::config::validate_cache_condition(v, true)?;
         }
         settings.proxy.bypass = cache.bypass.clone();
         settings.proxy.no_cache = cache.no_cache.clone();
@@ -760,10 +783,7 @@ fn apply_spec_fields(
             settings.upstream.protocol = crate::upstream::Protocol::parse(proto)?;
         }
         if let Some(sni) = &up.server_name {
-            ensure!(
-                !sni.is_empty() && sni.len() <= 253 && !sni.contains(['/', ':', '$', ' ']),
-                "invalid upstream serverName"
-            );
+            crate::upstream::validate_server_name(sni)?;
             settings.upstream.server_name = Some(sni.clone());
         }
         if let Some(ca) = &up.ca_secret {
@@ -783,6 +803,10 @@ fn apply_spec_fields(
                 crate::tls_policy::TlsPolicy::parse_groups_list(groups)?;
         }
         settings.upstream.tls_policy.validate(false)?;
+        settings
+            .upstream
+            .tls_policy
+            .openssl_groups(true, crate::tls_policy::CryptoCapabilities::detect())?;
         upstream.validate()?;
     }
 
@@ -881,9 +905,13 @@ pub(crate) fn effective_traffic_policy<'a>(
                     .into_iter()
                     .flatten()
                     .any(|target| {
-                        let same_ns_route = target.get("namespace").is_none()
-                            && target.get("sectionName").is_none()
-                            && target.get("port").is_none();
+                        let same_ns_route = target
+                            .get("namespace")
+                            .is_none_or(serde_json::Value::is_null)
+                            && target
+                                .get("sectionName")
+                                .is_none_or(serde_json::Value::is_null)
+                            && target.get("port").is_none_or(serde_json::Value::is_null);
                         same_ns_route
                             && text(target, "group", GROUP) == GROUP
                             && text(target, "kind", "") == kind
@@ -941,9 +969,13 @@ impl Policies {
                 let group = text(target, "group", GROUP);
                 let kind = text(target, "kind", "");
                 let name = text(target, "name", "");
-                let same_ns_route = target.get("namespace").is_none()
-                    && target.get("sectionName").is_none()
-                    && target.get("port").is_none();
+                let same_ns_route = target
+                    .get("namespace")
+                    .is_none_or(serde_json::Value::is_null)
+                    && target
+                        .get("sectionName")
+                        .is_none_or(serde_json::Value::is_null)
+                    && target.get("port").is_none_or(serde_json::Value::is_null);
                 if same_ns_route
                     && group == GROUP
                     && matches!(kind, "HTTPRoute" | "GRPCRoute")

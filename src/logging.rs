@@ -62,13 +62,19 @@ impl Log for SwitchLogger {
             && let Some(files) = self.files.load_full()
         {
             if record.level() <= output.level {
-                let line = format!(
+                let raw = format!(
                     "{} [{}] {}: {}",
                     k8s_openapi::chrono::Utc::now().to_rfc3339(),
                     record.level(),
                     record.target(),
                     record.args()
                 );
+                // Prevent CR/LF log forging in error log files.
+                let line = if raw.contains(['\r', '\n']) {
+                    raw.replace('\r', "\\r").replace('\n', "\\n")
+                } else {
+                    raw
+                };
                 files.write(output.path.clone(), line, files::Kind::Error);
             }
         } else {

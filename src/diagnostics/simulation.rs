@@ -142,7 +142,14 @@ pub async fn simulate(
             && route.settings.identity.allows(client)
             && let Some(port) = route.settings.https_redirect_port
         {
-            results.push(json!({"admitted":true,"status":308,"outbound":{"kind":"redirect","location":crate::proxy::https_redirect(&input.host,&input.path,port)}}));
+            match crate::proxy::https_redirect_checked(&input.host, &input.path, port) {
+                Some(location) => {
+                    results.push(json!({"admitted":true,"status":308,"outbound":{"kind":"redirect","location":location}}));
+                }
+                None => {
+                    results.push(json!({"admitted":false,"status":400}));
+                }
+            }
             continue;
         }
         let mut held = Vec::new();

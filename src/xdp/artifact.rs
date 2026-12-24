@@ -36,6 +36,10 @@ pub fn metadata(object: &[u8]) -> Result<Metadata> {
     for name in value.rules.iter().map(|r| &r.name).chain(value.sets.iter()) {
         config::valid_name(name)?;
     }
+    if let Some(cfg) = &value.dispatcher_config {
+        cfg.validate()
+            .context("invalid embedded XDP dispatcher_config")?;
+    }
     Ok(value)
 }
 pub struct Inputs {

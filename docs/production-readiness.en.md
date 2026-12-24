@@ -1,6 +1,6 @@
 # Production readiness and release gates
 
-The [v1.0.4 release notes](releases/v1.0.4.md) list fixes and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.0.4+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
+The [v1.1.0 release notes](releases/v1.1.0.md) list new capabilities, security hardening and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.1.0+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
 
 The [v0.6.0 validation record](validation-release-0.6.0.md) covers configuration publication retries, Gateway address retention, isolation of Ingress canary status writes and HTTP/3 certificate selection. Interpret older results in the context of their builds, hardware and workloads. See [Performance history](performance.md).
 
@@ -21,7 +21,7 @@ cargo build --release --locked -j 2
 A separate real-socket suite tests total response delivery deadlines. It covers blocked final TCP/TLS flushes, insufficient QUIC send capacity, the earlier of the request and backendRequest deadlines, and explicit disabling. It verifies complete 504 responses and sibling stream isolation across HTTP/1, HTTP/2 and HTTP/3, error delivery budgets, HTTP/3 informational headers and cancellation of CONNECT/WebSocket sends. Expired tunnel data must stay unsent after flow control recovers. The fixture attaches Gateway policies to file-based routes through the public API and runs the production data plane. Kubernetes watches need separate validation.
 
 ```sh
-cargo build --locked --features http3,jemalloc --example gateway_deadlines -j 2
+cargo build --locked --features http3,jemalloc,io-uring --example gateway_deadlines -j 2
 python3 -m venv .local/protocol-venv
 .local/protocol-venv/bin/pip install -r scripts/requirements-protocols.txt
 .local/protocol-venv/bin/python scripts/deadline_regressions.py target/debug/examples/gateway_deadlines --http3

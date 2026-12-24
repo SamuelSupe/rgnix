@@ -10,12 +10,24 @@ use openssl::{
     },
 };
 use serde::Serialize;
-use std::sync::{
-    Arc,
-    atomic::{AtomicI64, AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub enum Mode {
@@ -32,6 +44,8 @@ pub struct Policy {
     pub store: Option<Arc<X509Store>>,
     #[serde(skip)]
     pub(crate) store_id: u64,
+    #[serde(skip)]
+    pub(crate) ca_certs: Option<Arc<Vec<X509>>>,
 }
 impl std::fmt::Debug for Policy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,26 +57,18 @@ impl std::fmt::Debug for Policy {
 pub struct Peer {
     pub leaf: X509,
     pub chain: Stack<X509>,
-    verified_store_id: AtomicU64,
-    verified_until_unix: AtomicI64,
+    verified: std::sync::Mutex<(u64, u64)>,
 }
 impl Peer {
     pub fn new(leaf: X509, chain: Stack<X509>) -> Self {
         Self {
             leaf,
             chain,
-            verified_store_id: AtomicU64::new(0),
-            verified_until_unix: AtomicI64::new(0),
+            verified: std::sync::Mutex::new((0, 0)),
         }
     }
 }
-#[inline]
-fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-fn min_remaining_secs(peer: &Peer) -> i64 {
+fn min_remaining_secs(peer: &Peer, ca_certs: Option<&[X509]>) -> i64 {
     let Ok(now) = Asn1Time::days_from_now(0) else {
         return 0;
     };
@@ -78,6 +84,11 @@ fn min_remaining_secs(peer: &Peer) -> i64 {
     check(&peer.leaf);
     for cert in &peer.chain {
         check(cert);
+    }
+    if let Some(cas) = ca_certs {
+        for ca in cas {
+            check(ca);
+        }
     }
     min_secs.clamp(0, 60)
 }
@@ -105,9 +116,10 @@ fn set_verify_store_shared(ssl: &mut SslRef, store: &X509StoreRef) -> Result<()>
 }
 impl Policy {
     pub fn set_ca(&mut self, pem: String) -> Result<()> {
-        let store = store(&pem)?;
+        let (store, certs) = build_store(&pem)?;
         self.ca_pem = Some(pem);
         self.store = Some(Arc::new(store));
+        self.ca_certs = Some(Arc::new(certs));
         self.store_id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -125,7 +137,7 @@ impl Policy {
                 .ca_pem
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("client TLS CA missing"))?;
-            ssl.set_verify_cert_store(store(pem)?)?;
+            ssl.set_verify_cert_store(build_store(pem)?.0)?;
         }
         ssl.set_verify(if self.mode == Mode::Required {
             SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
@@ -144,14 +156,16 @@ impl Policy {
         let Some(store) = &self.store else {
             return false;
         };
-        // P25: Lock-free per-connection verification cache keyed by monotonic store_id
-        // and bounded by cert chain not_after (re-verifies at most every 60s or on rotation).
-        let now = now_unix_secs();
-        if self.store_id != 0
-            && peer.verified_store_id.load(Ordering::Acquire) == self.store_id
-            && now < peer.verified_until_unix.load(Ordering::Relaxed)
-        {
-            return true;
+        // Per-connection verification cache keyed by monotonic store_id and bounded by both
+        // peer chain and CA trust-anchor not_after; paired under a tiny Mutex to prevent torn
+        // (store_id, verified_until_ns) reads across multiplexed H2/H3 streams.
+        let now_ns = monotonic_ns();
+        if self.store_id != 0 {
+            let (cached_store, cached_until) =
+                *peer.verified.lock().unwrap_or_else(|e| e.into_inner());
+            if cached_store == self.store_id && now_ns < cached_until {
+                return true;
+            }
         }
         let Ok(mut context) = X509StoreContext::new() else {
             return false;
@@ -160,18 +174,17 @@ impl Policy {
             .init(store, &peer.leaf, &peer.chain, |c| c.verify_cert())
             .unwrap_or(false);
         if ok && self.store_id != 0 {
-            let ttl = min_remaining_secs(peer);
+            let ttl = min_remaining_secs(peer, self.ca_certs.as_deref().map(Vec::as_slice));
             if ttl > 1 {
-                peer.verified_until_unix
-                    .store(now.saturating_add(ttl - 1), Ordering::Relaxed);
-                peer.verified_store_id
-                    .store(self.store_id, Ordering::Release);
+                let delta_ns = ((ttl - 1) as u64).saturating_mul(1_000_000_000);
+                let mut cache = peer.verified.lock().unwrap_or_else(|e| e.into_inner());
+                *cache = (self.store_id, now_ns.saturating_add(delta_ns));
             }
         }
         ok
     }
 }
-fn store(pem: &str) -> Result<X509Store> {
+fn build_store(pem: &str) -> Result<(X509Store, Vec<X509>)> {
     ensure!(pem.len() <= 1024 * 1024, "client CA exceeds 1 MiB");
     let certs = X509::stack_from_pem(pem.as_bytes())?;
     ensure!(
@@ -181,10 +194,10 @@ fn store(pem: &str) -> Result<X509Store> {
     let mut builder = X509StoreBuilder::new()?;
     builder.set_flags(X509VerifyFlags::TRUSTED_FIRST)?;
     builder.set_purpose(openssl::x509::X509PurposeId::SSL_CLIENT)?;
-    for cert in certs {
-        builder.add_cert(cert)?;
+    for cert in &certs {
+        builder.add_cert(cert.clone())?;
     }
-    Ok(builder.build())
+    Ok((builder.build(), certs))
 }
 pub fn peer(ssl: &SslRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let leaf = ssl.peer_certificate()?;

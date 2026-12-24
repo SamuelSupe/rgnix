@@ -96,7 +96,10 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 let mut finished = finished.clone();
                 let stopped = stopped.clone();
                 let rcu = shared.rcu.clone();
+                let io_uring = shared.io_uring.clone();
+                let io_uring_metrics = shared.telemetry.data_plane.io_uring_metrics();
                 let worker_shared = Arc::downgrade(&shared);
+                let use_io_uring = threads == 1 && io_uring.active && name.starts_with("hyper-");
                 let worker =
                     std::thread::Builder::new()
                         .name(name)
@@ -128,7 +131,23 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 .enable_all()
                                 .max_blocking_threads((16 / threads).clamp(1, 2))
                                 .build()?;
-                            runtime.block_on(async {
+                            let uring = runtime.block_on(async {
+                                let uring = if use_io_uring {
+                                    match crate::io_uring::WorkerGuard::install(
+                                        &io_uring,
+                                        io_uring_metrics.clone(),
+                                    ) {
+                                        Ok(guard) => Some(guard),
+                                        Err(error) => {
+                                            log::warn!(
+                                                "worker io_uring init failed; falling back to blocking file I/O: {error:#}"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 let heartbeat = tokio::spawn(heartbeat.run());
                                 let rcu_poll = rcu.clone();
                                 let rcu_reg = _rcu_worker;
@@ -151,6 +170,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 if let Some(shared) = worker_shared.upgrade() {
                                     shared.clear_worker_snapshot();
                                 }
+                                uring
                             });
                             stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
                             // A shared H2 client can be driven by a reactor whose
@@ -158,6 +178,9 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                             // Keep all reactors alive until every service drains.
                             runtime.block_on(async {
                                 let _ = finished.changed().await;
+                                if let Some(uring) = uring {
+                                    uring.shutdown().await;
+                                }
                             });
                             runtime.shutdown_timeout(Duration::from_secs(1));
                             Ok(())
@@ -165,37 +188,57 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 workers.push(worker);
             }
             let mut unexpected = false;
-            let signal = async {
-                #[cfg(unix)]
-                tokio::select! {
-                    _ = interrupt.recv() => {},
-                    _ = terminate.recv() => {},
-                    _ = quit.recv() => {},
-                }
-                #[cfg(not(unix))]
-                tokio::signal::ctrl_c().await?;
-                Ok::<_, std::io::Error>(())
-            };
-            tokio::pin!(signal);
-            loop {
-                tokio::select! {
-                    result = &mut signal => { result?; break; }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        if stopped.load(std::sync::atomic::Ordering::Acquire) != 0
-                            || workers.iter().any(|worker| worker.is_finished()) {
-                            unexpected = true;
-                            break;
+            {
+                let signal = async {
+                    #[cfg(unix)]
+                    tokio::select! {
+                        _ = interrupt.recv() => {},
+                        _ = terminate.recv() => {},
+                        _ = quit.recv() => {},
+                    }
+                    #[cfg(not(unix))]
+                    tokio::signal::ctrl_c().await?;
+                    Ok::<_, std::io::Error>(())
+                };
+                tokio::pin!(signal);
+                loop {
+                    tokio::select! {
+                        result = &mut signal => { result?; break; }
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if stopped.load(std::sync::atomic::Ordering::Acquire) != 0
+                                || workers.iter().any(|worker| worker.is_finished()) {
+                                unexpected = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
             shared.telemetry.draining.set(1);
-            let grace =
-                tokio::time::Instant::now() + Duration::from_secs(limits.shutdown_grace_seconds);
-            while shared.requests.available_permits() < limits.max_inflight
-                && tokio::time::Instant::now() < grace
-            {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            if !unexpected && limits.shutdown_grace_seconds > 0 {
+                let grace = tokio::time::Instant::now()
+                    + Duration::from_secs(limits.shutdown_grace_seconds);
+                // Drain in-flight requests up to `shutdown_grace_seconds` (interruptible by a
+                // second signal); exit immediately once no requests remain in flight.
+                let second_signal = async {
+                    #[cfg(unix)]
+                    tokio::select! {
+                        _ = interrupt.recv() => {},
+                        _ = terminate.recv() => {},
+                        _ = quit.recv() => {},
+                    }
+                    #[cfg(not(unix))]
+                    let _ = tokio::signal::ctrl_c().await;
+                };
+                tokio::pin!(second_signal);
+                while shared.requests.available_permits() < limits.max_inflight
+                    && tokio::time::Instant::now() < grace
+                {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {},
+                        _ = &mut second_signal => break,
+                    }
+                }
             }
             let _ = shutdown.send(true);
             let deadline =

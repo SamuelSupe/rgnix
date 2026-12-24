@@ -1,4 +1,4 @@
-mod artifact;
+pub(crate) mod artifact;
 pub(crate) mod compiler;
 pub(crate) mod config;
 #[cfg(target_os = "linux")]
@@ -14,7 +14,7 @@ mod lifecycle;
 #[cfg(target_os = "linux")]
 mod management;
 #[cfg(target_os = "linux")]
-mod maps;
+pub(crate) mod maps;
 #[cfg(target_os = "linux")]
 mod service;
 

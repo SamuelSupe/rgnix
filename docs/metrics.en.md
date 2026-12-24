@@ -187,3 +187,21 @@ scrape work with the number of listeners and runtime threads. No hardware HITM o
 For ordinary Hyper H1 requests, rgnix records when final headers arrive. This timestamp determines
 response header duration and idle expiry for completed connections. Header latency excludes subsequent pool return work.
 Streaming responses start the idle timer when the body actually completes. All precise timeout rules stay the same.
+
+## Linux `io_uring` metrics { #linux-io-uring-metrics }
+
+All builds register these metrics. When built without the `io-uring` feature, on non-Linux platforms, or after a runtime probe fallback, the enabled gauges read `0` with a `reason` label explaining why. See [Hyper HTTP data plane — Linux `io_uring` async I/O](hyper-experimental.md#linux-io-uring) for configuration options.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `rgnix_io_uring_enabled{reason}` | Gauge | Whether `io_uring` async file I/O is active on data-plane workers (`1` = enabled, `0` = fallback/off) |
+| `rgnix_io_uring_net_enabled{reason}` | Gauge | Whether experimental `io_uring` network I/O is active (`1` = enabled, `0` = fallback/off) |
+| `rgnix_io_uring_submissions_total` | Counter | Total `io_uring` submission queue entries (SQEs) submitted |
+| `rgnix_io_uring_completions_total` | Counter | Total `io_uring` completion queue entries (CQEs) reaped |
+| `rgnix_io_uring_cancelled_ops_total` | Counter | Total in-flight `io_uring` operations cancelled on `Future` drop |
+| `rgnix_io_uring_errors_total` | Counter | Total `io_uring` operations completing with an OS error |
+| `rgnix_io_uring_accepts_total` | Counter | Total TCP connections accepted via `io_uring` multishot `accept` |
+| `rgnix_io_uring_recv_bytes_total` | Counter | Total bytes received via `io_uring` network `recv`/`recv_multi` |
+| `rgnix_io_uring_send_bytes_total` | Counter | Total bytes transmitted via `io_uring` network `send`/`send_zc` |
+| `rgnix_io_uring_send_zc_total` | Counter | Total zero-copy `send_zc` operations submitted on `io_uring` sockets |
+| `rgnix_io_uring_buf_ring_enobufs_total` | Counter | Total times the `io_uring` provided buffer ring was temporarily exhausted (`ENOBUFS`) |

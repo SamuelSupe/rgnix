@@ -33,6 +33,17 @@ fn oracle_covers(pattern: &str, host: &str) -> bool {
             }))
 }
 
+fn oracle_covers_multilabel(pattern: &str, host: &str) -> bool {
+    pattern == host
+        || pattern.strip_prefix("*.").is_some_and(|suffix| {
+            let target = host.strip_prefix("*.").unwrap_or(host);
+            target
+                .strip_suffix(suffix)
+                .and_then(|p| p.strip_suffix('.'))
+                .is_some_and(|p| !p.is_empty())
+        })
+}
+
 fn oracle_domains_validate(domains: &Domains) -> bool {
     if domains.0.len() > 4096 {
         return false;
@@ -55,7 +66,9 @@ fn oracle_domains_validate(domains: &Domains) -> bool {
             return false;
         }
         for (other, owners) in &items[i + 1..] {
-            if (oracle_covers(host, other) || oracle_covers(other, host)) && namespaces != owners {
+            if (oracle_covers_multilabel(host, other) || oracle_covers_multilabel(other, host))
+                && namespaces != owners
+            {
                 return false;
             }
         }

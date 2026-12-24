@@ -49,6 +49,9 @@ pub struct Options {
     pub admission_tls_cert: Option<PathBuf>,
     #[arg(long)]
     pub admission_tls_key: Option<PathBuf>,
+    /// Optional PEM CA bundle requiring client certificate (mTLS) authentication on the admission listener.
+    #[arg(long)]
+    pub admission_client_ca: Option<PathBuf>,
     /// Kubernetes service-account identity permitted to update controller rollout metadata.
     #[arg(long)]
     pub admission_controller_user: Option<String>,

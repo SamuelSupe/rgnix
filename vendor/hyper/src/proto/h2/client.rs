@@ -662,11 +662,44 @@ where
         let send_stream = this.send_stream.take().expect("Future polled twice");
 
         match result {
-            Ok(res) => {
+            Ok(mut res) => {
                 // record that we got the response headers
                 ping.record_non_data();
 
-                let content_length = headers::content_length_parse_all(res.headers());
+                // Strictly validate and deduplicate Content-Length on HTTP/2 upstream responses.
+                let mut content_length: Option<u64> = None;
+                let mut cl_valid = true;
+                for val in res.headers().get_all(http::header::CONTENT_LENGTH) {
+                    match headers::content_length_parse(val) {
+                        Some(len) => {
+                            if let Some(prev) = content_length {
+                                if prev != len {
+                                    cl_valid = false;
+                                    break;
+                                }
+                            } else {
+                                content_length = Some(len);
+                            }
+                        }
+                        None => {
+                            cl_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !cl_valid {
+                    if let Some(mut send_stream) = send_stream {
+                        send_stream.send_reset(h2::Reason::PROTOCOL_ERROR);
+                    }
+                    return Poll::Ready(Err((
+                        crate::Error::new_h2(h2::Reason::PROTOCOL_ERROR.into()),
+                        None::<Request<B>>,
+                    )));
+                }
+                if let Some(len) = content_length {
+                    res.headers_mut()
+                        .insert(http::header::CONTENT_LENGTH, len.into());
+                }
                 if let (Some(mut send_stream), StatusCode::OK) = (send_stream, res.status()) {
                     if content_length.map_or(false, |len| len != 0) {
                         warn!("h2 connect response with non-zero body not supported");

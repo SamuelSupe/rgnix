@@ -18,6 +18,9 @@ pub mod rollout_backend_traffic;
 pub mod routing_gateway;
 pub mod v08_invariants;
 pub mod v104_bugfixes_invariants;
+pub mod v105_audit_invariants;
+pub mod v106_round2_invariants;
+pub mod v107_round3_invariants;
 
 /// Deterministic SplitMix64 PRNG with zero external dependencies.
 #[derive(Clone, Debug)]

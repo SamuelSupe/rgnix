@@ -8,7 +8,7 @@
 
 use super::{
     syntax::{self, Expr, Stmt},
-    validate_header_edit, validate_rewrite_uri,
+    validate_header_edit, validate_header_edit_for, validate_rewrite_uri,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -144,10 +144,19 @@ impl std::fmt::Display for FastEvalError {
     }
 }
 
+const MAX_FAST_NODES: usize = 128;
+const MAX_FAST_HEADER_OPS: usize = 32;
+const MAX_FAST_LITERAL_BYTES: usize = 16 * 1024;
+const MAX_FAST_EVAL_BYTES: usize = super::HOST_LIMIT;
+const MAX_FAST_EVAL_OPS: usize = 256;
+
 #[derive(Default)]
 struct LowerCtx {
     locals: HashMap<String, usize>,
     next_slot: usize,
+    nodes: usize,
+    header_ops: usize,
+    literal_bytes: usize,
     uses_host: bool,
     uses_path: bool,
     uses_query: bool,
@@ -155,6 +164,18 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
+    fn bump_node(&mut self) -> Option<()> {
+        self.nodes += 1;
+        (self.nodes <= MAX_FAST_NODES).then_some(())
+    }
+    fn bump_literal(&mut self, len: usize) -> Option<()> {
+        self.literal_bytes = self.literal_bytes.saturating_add(len);
+        (self.literal_bytes <= MAX_FAST_LITERAL_BYTES).then_some(())
+    }
+    fn bump_header_op(&mut self) -> Option<()> {
+        self.header_ops += 1;
+        (self.header_ops <= MAX_FAST_HEADER_OPS).then_some(())
+    }
     fn resolve_local(&self, name: &str) -> Option<usize> {
         self.locals.get(name).copied()
     }
@@ -170,10 +191,14 @@ impl LowerCtx {
 }
 
 fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Option<FastExpr> {
+    ctx.bump_node()?;
     match expr {
         Expr::Int(n) => Some(FastExpr::Int(*n)),
         Expr::Bool(b) => Some(FastExpr::Bool(*b)),
-        Expr::Str(s) => Some(FastExpr::Str(s.clone())),
+        Expr::Str(s) => {
+            ctx.bump_literal(s.len())?;
+            Some(FastExpr::Str(s.clone()))
+        }
         Expr::Nil => Some(FastExpr::Nil),
         Expr::Var(name) => ctx.resolve_local(name).map(FastExpr::Local),
         Expr::Unary(op, inner) if op == "not" || op == "!" => {
@@ -253,6 +278,7 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
     let outer_locals = ctx.locals.clone();
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
+        ctx.bump_node()?;
         match stmt {
             Stmt::Local(name, expr) => {
                 let val = lower_expr(expr, ctx)?;
@@ -274,9 +300,12 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
             }
             Stmt::Call(Expr::Call(name, args)) => match (name.as_str(), args.as_slice()) {
                 ("req.set_header", [Expr::Str(k), val_expr]) => {
+                    ctx.bump_header_op()?;
                     let hn = HeaderName::from_bytes(k.as_bytes()).ok()?;
                     let spec = if let Expr::Str(v) = val_expr {
-                        let (_, cleaned) = validate_header_edit(k, Some(v.clone())).ok()?;
+                        ctx.bump_literal(v.len())?;
+                        let (_, cleaned) =
+                            validate_header_edit_for(k, Some(v.clone()), false).ok()?;
                         let hv = HeaderValue::from_str(&cleaned?).ok()?;
                         HeaderValSpec::Const(hv)
                     } else {
@@ -289,6 +318,7 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
                     });
                 }
                 ("req.remove_header", [Expr::Str(k)]) => {
+                    ctx.bump_header_op()?;
                     let (cleaned_k, _) = validate_header_edit(k, None).ok()?;
                     let hn = HeaderName::from_bytes(cleaned_k.as_bytes()).ok()?;
                     out.push(FastStmt::RemoveHeader(hn));
@@ -528,11 +558,14 @@ impl FastRequestPlan {
         let mut query_buf: Option<String> = None;
         let mut header_ops = Vec::new();
         let mut headers = req.headers.http_headers().into_owned();
+        let mut budget = EvalBudget::default();
         let view = EvalContext {
             method: &req.method,
             raw_path: &req.path,
             raw_query: &req.query,
             host: &req.host,
+            first_value: req.headers.is_first_value(),
+            gateway_fallback: req.headers.is_first_value().then_some(&req.headers),
         };
         let decision_ref = eval_block(
             &self.body,
@@ -542,6 +575,7 @@ impl FastRequestPlan {
             &mut path_buf,
             &mut query_buf,
             &mut locals[..self.locals_count],
+            &mut budget,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let decision = match decision_ref.unwrap_or(FastDecisionRef::Pass) {
@@ -592,11 +626,14 @@ impl FastRequestPlan {
         let mut path_buf: Option<String> = None;
         let mut query_buf: Option<String> = None;
         let mut header_ops = Vec::new();
+        let mut budget = EvalBudget::default();
         let view = EvalContext {
             method,
             raw_path: norm_path,
             raw_query: raw_query.unwrap_or(""),
             host,
+            first_value: false,
+            gateway_fallback: None,
         };
         let decision = eval_block(
             &self.body,
@@ -606,6 +643,7 @@ impl FastRequestPlan {
             &mut path_buf,
             &mut query_buf,
             &mut locals[..self.locals_count],
+            &mut budget,
         )?;
         let rewritten = if path_buf.is_some() || query_buf.is_some() {
             let encoded = match path_buf.as_deref() {
@@ -637,39 +675,81 @@ impl FastRequestPlan {
     }
 }
 
+#[derive(Default)]
+struct EvalBudget {
+    ops: usize,
+    bytes: usize,
+}
+impl EvalBudget {
+    #[inline]
+    fn charge(&mut self, ops: usize, bytes: usize) -> Result<(), FastEvalError> {
+        self.ops = self.ops.saturating_add(ops);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.ops > MAX_FAST_EVAL_OPS || self.bytes > MAX_FAST_EVAL_BYTES {
+            return Err(FastEvalError::StringTooLong);
+        }
+        Ok(())
+    }
+}
+
 struct EvalContext<'a> {
     method: &'a str,
     raw_path: &'a str,
     raw_query: &'a str,
     host: &'a str,
+    first_value: bool,
+    gateway_fallback: Option<&'a crate::script::RequestHeaders>,
 }
 
 #[inline]
-fn header_last<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
-    headers
-        .get_all(name)
-        .iter()
-        .rev()
-        .find_map(|v| v.to_str().ok())
+fn header_lookup<'a>(
+    ctx: &EvalContext<'a>,
+    headers: &'a HeaderMap,
+    header_ops: &[FastHeaderOp],
+    name: &HeaderName,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let val_to_cow = |v: &'a http::HeaderValue| match v.to_str() {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(v.as_bytes()),
+    };
+    if ctx.first_value {
+        let mutated = header_ops.iter().any(|op| match op {
+            FastHeaderOp::Set(n, _) | FastHeaderOp::Remove(n) => n == name,
+        });
+        if !mutated && let Some(gw) = ctx.gateway_fallback {
+            return gw.get(name.as_str()).map(std::borrow::Cow::Borrowed);
+        }
+        headers.get(name).map(val_to_cow)
+    } else {
+        let all = headers.get_all(name);
+        all.iter()
+            .rev()
+            .find_map(|v| v.to_str().ok().map(std::borrow::Cow::Borrowed))
+            .or_else(|| all.iter().next_back().map(val_to_cow))
+    }
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_eq(
     a: &FastExpr,
     b: &FastExpr,
     ctx: &EvalContext<'_>,
     headers: &HeaderMap,
+    header_ops: &[FastHeaderOp],
     path_buf: &Option<String>,
     query_buf: &Option<String>,
     locals: &[FastValue],
+    budget: &mut EvalBudget,
 ) -> Result<bool, FastEvalError> {
+    budget.charge(1, 0)?;
     // Fast zero-allocation specialization when comparing a header directly against a literal string.
     match (a, b) {
         (FastExpr::Header(hn), FastExpr::Str(lit)) | (FastExpr::Str(lit), FastExpr::Header(hn)) => {
-            return Ok(header_last(headers, hn) == Some(lit.as_str()));
+            return Ok(header_lookup(ctx, headers, header_ops, hn).as_deref() == Some(lit.as_str()));
         }
         (FastExpr::Header(hn), FastExpr::Nil) | (FastExpr::Nil, FastExpr::Header(hn)) => {
-            return Ok(header_last(headers, hn).is_none());
+            return Ok(header_lookup(ctx, headers, header_ops, hn).is_none());
         }
         (FastExpr::Host, FastExpr::Str(lit)) | (FastExpr::Str(lit), FastExpr::Host) => {
             return Ok(ctx.host == lit.as_str());
@@ -683,8 +763,12 @@ fn eval_eq(
         }
         _ => {}
     }
-    let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
-    let vb = eval_expr(b, ctx, headers, path_buf, query_buf, locals)?;
+    let va = eval_expr(
+        a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+    )?;
+    let vb = eval_expr(
+        b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+    )?;
     Ok(match (va, vb) {
         (FastValue::Nil, FastValue::Nil) => true,
         (FastValue::Int(x), FastValue::Int(y)) => x == y,
@@ -695,120 +779,204 @@ fn eval_eq(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_expr(
     expr: &FastExpr,
     ctx: &EvalContext<'_>,
     headers: &HeaderMap,
+    header_ops: &[FastHeaderOp],
     path_buf: &Option<String>,
     query_buf: &Option<String>,
     locals: &[FastValue],
+    budget: &mut EvalBudget,
 ) -> Result<FastValue, FastEvalError> {
+    budget.charge(1, 0)?;
     Ok(match expr {
         FastExpr::Int(n) => FastValue::Int(*n),
         FastExpr::Bool(b) => FastValue::Bool(*b),
-        FastExpr::Str(s) => FastValue::Str(Some(s.clone())),
+        FastExpr::Str(s) => {
+            budget.charge(0, s.len())?;
+            FastValue::Str(Some(s.clone()))
+        }
         FastExpr::Nil => FastValue::Nil,
-        FastExpr::Local(idx) => locals[*idx].clone(),
+        FastExpr::Local(idx) => {
+            let val = locals[*idx].clone();
+            if let FastValue::Str(Some(s)) = &val {
+                budget.charge(0, s.len())?;
+            }
+            val
+        }
         FastExpr::Method => FastValue::Str(Some(ctx.method.to_owned())),
         FastExpr::Path => {
-            FastValue::Str(Some(path_buf.as_deref().unwrap_or(ctx.raw_path).to_owned()))
+            let p = path_buf.as_deref().unwrap_or(ctx.raw_path);
+            budget.charge(0, p.len())?;
+            FastValue::Str(Some(p.to_owned()))
         }
-        FastExpr::Query => FastValue::Str(Some(
-            query_buf.as_deref().unwrap_or(ctx.raw_query).to_owned(),
-        )),
-        FastExpr::Host => FastValue::Str(Some(ctx.host.to_owned())),
-        FastExpr::Header(hn) => FastValue::Str(header_last(headers, hn).map(str::to_owned)),
-        FastExpr::Not(e) => {
-            FastValue::Bool(!eval_expr(e, ctx, headers, path_buf, query_buf, locals)?.truthy())
+        FastExpr::Query => {
+            let q = query_buf.as_deref().unwrap_or(ctx.raw_query);
+            budget.charge(0, q.len())?;
+            FastValue::Str(Some(q.to_owned()))
         }
-        FastExpr::Eq(a, b) => {
-            FastValue::Bool(eval_eq(a, b, ctx, headers, path_buf, query_buf, locals)?)
+        FastExpr::Host => {
+            budget.charge(0, ctx.host.len())?;
+            FastValue::Str(Some(ctx.host.to_owned()))
         }
-        FastExpr::Ne(a, b) => {
-            FastValue::Bool(!eval_eq(a, b, ctx, headers, path_buf, query_buf, locals)?)
+        FastExpr::Header(hn) => {
+            let val = header_lookup(ctx, headers, header_ops, hn);
+            if let Some(s) = &val {
+                budget.charge(0, s.len())?;
+            }
+            FastValue::Str(val.map(|s| s.into_owned()))
         }
+        FastExpr::Not(e) => FastValue::Bool(
+            !eval_expr(
+                e, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?
+            .truthy(),
+        ),
+        FastExpr::Eq(a, b) => FastValue::Bool(eval_eq(
+            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )?),
+        FastExpr::Ne(a, b) => FastValue::Bool(!eval_eq(
+            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )?),
         FastExpr::And(a, b) => FastValue::Bool(
-            eval_expr(a, ctx, headers, path_buf, query_buf, locals)?.truthy()
-                && eval_expr(b, ctx, headers, path_buf, query_buf, locals)?.truthy(),
+            eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?
+            .truthy()
+                && eval_expr(
+                    b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                )?
+                .truthy(),
         ),
         FastExpr::Or(a, b) => FastValue::Bool(
-            eval_expr(a, ctx, headers, path_buf, query_buf, locals)?.truthy()
-                || eval_expr(b, ctx, headers, path_buf, query_buf, locals)?.truthy(),
+            eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?
+            .truthy()
+                || eval_expr(
+                    b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                )?
+                .truthy(),
         ),
         FastExpr::Concat(a, b) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
-            let vb = eval_expr(b, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
+            let vb = eval_expr(
+                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
             let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
             if sa.len() + sb.len() > 65536 {
                 return Err(FastEvalError::StringTooLong);
             }
+            budget.charge(0, sa.len() + sb.len())?;
             let mut out = String::with_capacity(sa.len() + sb.len());
             out.push_str(sa);
             out.push_str(sb);
             FastValue::Str(Some(out))
         }
         FastExpr::StartsWith(a, b) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
-            let vb = eval_expr(b, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
+            let vb = eval_expr(
+                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
             let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
             FastValue::Bool(sa.starts_with(sb))
         }
         FastExpr::EndsWith(a, b) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
-            let vb = eval_expr(b, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
+            let vb = eval_expr(
+                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
             let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
             FastValue::Bool(sa.ends_with(sb))
         }
         FastExpr::Contains(a, b) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
-            let vb = eval_expr(b, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
+            let vb = eval_expr(
+                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
             let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
+            budget.charge(0, sa.len())?;
             FastValue::Bool(sa.contains(sb))
         }
         FastExpr::StrLen(a) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
             FastValue::Int(sa.len() as i64)
         }
         FastExpr::StrLower(a) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
+            budget.charge(0, sa.len())?;
             FastValue::Str(Some(sa.to_ascii_lowercase()))
         }
         FastExpr::StrTrim(a) => {
-            let va = eval_expr(a, ctx, headers, path_buf, query_buf, locals)?;
+            let va = eval_expr(
+                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+            )?;
             let sa = va.as_str().ok_or(FastEvalError::NilString)?;
+            budget.charge(0, sa.len())?;
             FastValue::Str(Some(sa.trim().to_owned()))
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_cond(
     cond: &FastExpr,
     ctx: &EvalContext<'_>,
     headers: &HeaderMap,
+    header_ops: &[FastHeaderOp],
     path_buf: &Option<String>,
     query_buf: &Option<String>,
     locals: &[FastValue],
+    budget: &mut EvalBudget,
 ) -> Result<bool, FastEvalError> {
     match cond {
-        FastExpr::Eq(a, b) => eval_eq(a, b, ctx, headers, path_buf, query_buf, locals),
-        FastExpr::Ne(a, b) => Ok(!eval_eq(a, b, ctx, headers, path_buf, query_buf, locals)?),
-        FastExpr::Not(inner) => Ok(!eval_cond(
-            inner, ctx, headers, path_buf, query_buf, locals,
+        FastExpr::Eq(a, b) => eval_eq(
+            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        ),
+        FastExpr::Ne(a, b) => Ok(!eval_eq(
+            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
         )?),
-        FastExpr::And(a, b) => Ok(eval_cond(a, ctx, headers, path_buf, query_buf, locals)?
-            && eval_cond(b, ctx, headers, path_buf, query_buf, locals)?),
-        FastExpr::Or(a, b) => Ok(eval_cond(a, ctx, headers, path_buf, query_buf, locals)?
-            || eval_cond(b, ctx, headers, path_buf, query_buf, locals)?),
-        _ => Ok(eval_expr(cond, ctx, headers, path_buf, query_buf, locals)?.truthy()),
+        FastExpr::Not(inner) => Ok(!eval_cond(
+            inner, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )?),
+        FastExpr::And(a, b) => Ok(eval_cond(
+            a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )? && eval_cond(
+            b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )?),
+        FastExpr::Or(a, b) => Ok(eval_cond(
+            a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )? || eval_cond(
+            b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )?),
+        _ => Ok(eval_expr(
+            cond, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+        )?
+        .truthy()),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_block<'a>(
     stmts: &'a [FastStmt],
     ctx: &EvalContext<'_>,
@@ -817,20 +985,26 @@ fn eval_block<'a>(
     path_buf: &mut Option<String>,
     query_buf: &mut Option<String>,
     locals: &mut [FastValue],
+    budget: &mut EvalBudget,
 ) -> Result<Option<FastDecisionRef<'a>>, FastEvalError> {
     for stmt in stmts {
+        budget.charge(1, 0)?;
         match stmt {
             FastStmt::Local(idx, expr) => {
-                locals[*idx] = eval_expr(expr, ctx, headers, path_buf, query_buf, locals)?;
+                locals[*idx] = eval_expr(
+                    expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                )?;
             }
             FastStmt::If(branches, else_body) => {
                 let mut matched = false;
                 for (cond, body) in branches {
-                    if eval_cond(cond, ctx, headers, path_buf, query_buf, locals)? {
+                    if eval_cond(
+                        cond, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                    )? {
                         matched = true;
-                        if let Some(d) =
-                            eval_block(body, ctx, headers, header_ops, path_buf, query_buf, locals)?
-                        {
+                        if let Some(d) = eval_block(
+                            body, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                        )? {
                             return Ok(Some(d));
                         }
                         break;
@@ -838,7 +1012,7 @@ fn eval_block<'a>(
                 }
                 if !matched
                     && let Some(d) = eval_block(
-                        else_body, ctx, headers, header_ops, path_buf, query_buf, locals,
+                        else_body, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
                     )?
                 {
                     return Ok(Some(d));
@@ -846,15 +1020,20 @@ fn eval_block<'a>(
             }
             FastStmt::SetHeader { name, val } => match val {
                 HeaderValSpec::Const(hv) => {
+                    budget.charge(1, name.as_str().len() + hv.len())?;
                     headers.insert(name.clone(), hv.clone());
                     header_ops.push(FastHeaderOp::Set(name.clone(), hv.clone()));
                 }
                 HeaderValSpec::Dynamic(expr) => {
-                    let v = eval_expr(expr, ctx, headers, path_buf, query_buf, locals)?;
+                    let v = eval_expr(
+                        expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                    )?;
                     let s = v.as_str().ok_or(FastEvalError::NilString)?;
-                    let (_, cleaned) = validate_header_edit(name.as_str(), Some(s.to_owned()))
-                        .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
+                    let (_, cleaned) =
+                        validate_header_edit_for(name.as_str(), Some(s.to_owned()), false)
+                            .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
                     let val_str = cleaned.as_deref().unwrap_or("");
+                    budget.charge(1, name.as_str().len() + val_str.len())?;
                     let hv = HeaderValue::from_str(val_str)
                         .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
                     headers.insert(name.clone(), hv.clone());
@@ -862,23 +1041,30 @@ fn eval_block<'a>(
                 }
             },
             FastStmt::RemoveHeader(hn) => {
+                budget.charge(1, hn.as_str().len())?;
                 headers.remove(hn);
                 header_ops.push(FastHeaderOp::Remove(hn.clone()));
             }
             FastStmt::SetPath(expr) => {
-                let v = eval_expr(expr, ctx, headers, path_buf, query_buf, locals)?;
+                let v = eval_expr(
+                    expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                )?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
                 validate_rewrite_uri(raw, true)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
                 let norm = crate::proxy::normalized_decoded_path(raw)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
+                budget.charge(1, norm.len())?;
                 *path_buf = Some(norm);
             }
             FastStmt::SetQuery(expr) => {
-                let v = eval_expr(expr, ctx, headers, path_buf, query_buf, locals)?;
+                let v = eval_expr(
+                    expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
+                )?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
                 validate_rewrite_uri(raw, false)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
+                budget.charge(1, raw.len())?;
                 *query_buf = Some(raw.to_owned());
             }
             FastStmt::Return(dec) => {

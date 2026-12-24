@@ -344,7 +344,15 @@ pub async fn run(
             resources.prepare(&options, &history),
             shared.controls.active.load().digest.clone(),
         );
-        if shared.fleet.enabled {
+        if shared.fleet.enabled
+            || !shared.rollouts.active().is_empty()
+            || resources.ingresses.iter().any(|i| {
+                i.metadata
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.contains_key("rgnix.io/traffic-policy"))
+            })
+        {
             shared.fleet.begin(crate::fleet::source_digest(&input, "")?);
         }
         shared
@@ -670,6 +678,11 @@ fn build(
                     );
                 }
 
+                if tenant_policy.is_some()
+                    && let Some(ext) = &settings.traffic.external_rate
+                {
+                    ext.validate_kubernetes_namespace(&ns)?;
+                }
                 policy::apply_resources(&mut settings, &policy_values, &resources, &backends, &ns)?;
                 Ok(settings.body_policy)
             });
@@ -912,6 +925,17 @@ fn build(
             if let Some(accepted) = history.accepted.get(&uid) {
                 settings.body_policy = accepted.body_policy;
             }
+            if tenant_policy.is_some()
+                && let Some(ext) = &settings.traffic.external_rate
+                && let Err(error) = ext.validate_kubernetes_namespace(&ns)
+            {
+                invalid = true;
+                diagnostics.push(Diagnostic {
+                    ingress: ingress.clone(),
+                    reason: "UnavailablePolicyResource",
+                    message: format!("route disabled: {error:#}"),
+                });
+            }
             if let Err(error) =
                 policy::apply_resources(&mut settings, effective_policy, &resources, &backends, &ns)
             {
@@ -1022,18 +1046,43 @@ fn build(
             }
             if !invalid {
                 match policy::parse_listener_tls_policy(effective_policy) {
-                    Ok(Some(tls_policy)) => match &listener_tls_policy {
-                        Some(existing) if existing != &tls_policy => {
+                    Ok(Some(tls_policy)) => {
+                        if tenant_policy.is_some() {
                             invalid = true;
                             diagnostics.push(Diagnostic {
                                 ingress: ingress.clone(),
-                                reason: "TLSPolicyConflict",
-                                message: "conflicting rgnix.io/ssl-pqc or rgnix.io/ssl-groups listener policy owned by an earlier Ingress".into(),
+                                reason: "InvalidTLSPolicy",
+                                message: "tenant Ingress cannot override cluster-wide listener TLS/PQC policy".into(),
                             });
+                        } else if let Err(error) = tls_policy.validate(false).and_then(|()| {
+                            tls_policy
+                                .openssl_groups(
+                                    false,
+                                    crate::tls_policy::CryptoCapabilities::detect(),
+                                )
+                                .map(|_| ())
+                        }) {
+                            invalid = true;
+                            diagnostics.push(Diagnostic {
+                                ingress: ingress.clone(),
+                                reason: "InvalidTLSPolicy",
+                                message: format!("route disabled: {error:#}"),
+                            });
+                        } else {
+                            match &listener_tls_policy {
+                                Some(existing) if existing != &tls_policy => {
+                                    invalid = true;
+                                    diagnostics.push(Diagnostic {
+                                        ingress: ingress.clone(),
+                                        reason: "TLSPolicyConflict",
+                                        message: "conflicting rgnix.io/ssl-pqc or rgnix.io/ssl-groups listener policy owned by an earlier Ingress".into(),
+                                    });
+                                }
+                                None => listener_tls_policy = Some(tls_policy),
+                                Some(_) => {}
+                            }
                         }
-                        None => listener_tls_policy = Some(tls_policy),
-                        Some(_) => {}
-                    },
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         invalid = true;
@@ -1146,7 +1195,12 @@ fn build(
                 ));
             }
             for rule in routing.rules.iter().flatten() {
-                let host = rule.host.clone().unwrap_or_default().to_ascii_lowercase();
+                let host = rule
+                    .host
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 for path in rule.http.iter().flat_map(|h| &h.paths) {
                     let value = path.path.clone().unwrap_or_else(|| "/".into());
                     let matcher = match path.path_type.as_str() {
@@ -1195,6 +1249,7 @@ fn build(
                             matcher.path()
                         }
                     ),
+                    namespace: Some(ns.clone()),
                     tenant: tenant.clone(),
                     rollout: rollout.clone(),
                     matcher: matcher.clone(),
@@ -1226,15 +1281,27 @@ fn build(
                 }
             }
             for tls in spec.tls.iter().flatten() {
-                let claims: Vec<_> = tls
-                    .hosts
-                    .iter()
-                    .flatten()
-                    .flat_map(|name| {
+                let mut valid_hosts = Vec::new();
+                for name in tls.hosts.iter().flatten() {
+                    let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+                    if normalized.is_empty() || !crate::gateway::routes::valid_hostname(&normalized)
+                    {
+                        diagnostics.push(Diagnostic {
+                            ingress: ingress.clone(),
+                            reason: "InvalidTLS",
+                            message: format!("invalid TLS host {name:?} ignored"),
+                        });
+                    } else {
+                        valid_hosts.push(normalized);
+                    }
+                }
+                let claims: Vec<_> = valid_hosts
+                    .into_iter()
+                    .flat_map(|normalized| {
                         listeners
                             .iter()
                             .filter(|l| l.tls)
-                            .map(move |l| (l.address, name.to_ascii_lowercase()))
+                            .map(move |l| (l.address, normalized.clone()))
                     })
                     .filter(|(listener, name)| {
                         if cert_names.insert((*listener, name.clone())) {
@@ -1272,15 +1339,27 @@ fn build(
                         }
                         Ok(certificate)
                     });
-                let certificate = match cert {
-                    Ok(cert) => Some(Arc::new(cert)),
-                    Err(e) => {
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "InvalidTLS",
-                            message: format!("TLS host disabled: {e:#}"),
-                        });
-                        None
+                let certificate = if invalid {
+                    // Fail closed on TLS when Ingress policy annotations are invalid so
+                    // an invalid mTLS configuration cannot silently downgrade to Mode::Off.
+                    diagnostics.push(Diagnostic {
+                        ingress: ingress.clone(),
+                        reason: "InvalidTLS",
+                        message: "TLS host disabled because Ingress policy annotations are invalid"
+                            .into(),
+                    });
+                    None
+                } else {
+                    match cert {
+                        Ok(cert) => Some(Arc::new(cert)),
+                        Err(e) => {
+                            diagnostics.push(Diagnostic {
+                                ingress: ingress.clone(),
+                                reason: "InvalidTLS",
+                                message: format!("TLS host disabled: {e:#}"),
+                            });
+                            None
+                        }
                     }
                 };
                 for (listener, name) in claims {
@@ -1298,6 +1377,7 @@ fn build(
         shared
             .tenants
             .retain(&namespace_counts.keys().cloned().collect());
+        shared.rollouts.retain_live();
         history.scripts.retain(|uid, _| uids.contains(uid));
         history.routes.retain(|uid, _| uids.contains(uid));
         history.accepted.retain(|uid, _| uids.contains(uid));

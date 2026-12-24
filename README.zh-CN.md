@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v1.0.4.md"><img src="https://img.shields.io/badge/version-v1.0.4-0f766e" alt="v1.0.4"></a>
+  <a href="docs/releases/v1.1.0.zh-CN.md"><img src="https://img.shields.io/badge/version-v1.1.0-0f766e" alt="v1.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -38,17 +38,17 @@
 
 ## 3 分钟快速上手
 
-在 [v1.0.4 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4) 下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.0.4`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.0.4`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.0.4.zh-CN.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
+在 [v1.1.0 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v1.1.0) 下载 Linux amd64 或 arm64 二进制包及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:1.1.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `1.1.0`。[安装与校验](docs/install-binary.md) · [发布说明](docs/releases/v1.1.0.zh-CN.md) · [升级至 1.0 指南](docs/upgrade-1.0.md)
 
 ### 方式一：Kubernetes Gateway API（推荐主场景）
 
-安装 Gateway API v1.6.1 标准 CRD，再用 Helm 部署。首次安装时 Chart 会安装附带的 `RoutePolicy` CRD，升级时如有 CRD 变更需要单独应用。从 v1.0.2 或 v1.0.3 升级无需变更该 CRD。
+安装 Gateway API v1.6.1 标准 CRD，再用 Helm 部署。首次安装时 Chart 会安装附带的 `RoutePolicy` CRD，升级时如有 CRD 变更需要单独应用。从 v1.0.2–v1.0.4 升级无需变更该 CRD。
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.4 -n edge --create-namespace \
+  --version 1.1.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -95,7 +95,7 @@ spec:
 
 ```sh
 # 在 Linux 构建（发行构建使用 Rust 1.100.1、cmake、pkg-config、libssl-dev）
-cargo build --release --locked --features http3,jemalloc
+cargo build --release --locked --features http3,jemalloc,io-uring
 
 # 校验并运行示例（含正则 location、rewrite 与 RGL 插件）
 ./target/release/rgnix check -c examples/rewrite-regex.conf
@@ -159,7 +159,7 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 
 | 领域 | 已实现能力 |
 | :--- | :--- |
-| **HTTP 与传输** | HTTP/1.1、HTTPS (TLS 1.2+ / SNI 热更新)、客户端/上游 HTTP/2、h2c、gRPC 双向流与 trailers、WebSocket、SSE、受限 CONNECT、可选 HTTP/3 (QUIC) |
+| **HTTP 与传输** | HTTP/1.1、HTTPS (TLS 1.2+ / SNI 热更新)、客户端/上游 HTTP/2、h2c、gRPC 双向流与 trailers、WebSocket、SSE、受限 CONNECT、可选 HTTP/3 (QUIC)、Linux `io_uring` 异步文件 I/O 与可选网络 I/O |
 | **路由与重写** | 精确匹配 (`=`)、优先前缀 (`^~`)、最长前缀、线性时间正则 (`~`/`~*` 与 Gateway `RegularExpression`)、`rewrite` (`last`/`break`/`redirect`/`permanent`) |
 | **可编程插件** | RGL (`rgnix_v1`) 与 Rust Wasm SDK；请求/响应钩子、JSON Pointer/query/Cookie/JWT claim/正则 API、受限的完整请求体或前缀检查 |
 | **缓存与重试** | Hyper 磁盘响应缓存（Vary、回源锁、过期回退、Linux sendfile）与请求体内存/磁盘缓冲 + 方法感知安全重试（独立模式与 K8s 均支持） |
@@ -216,7 +216,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.zh-CN.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](https://samuelsupe.github.io/rgnix/zh/route-policy/#wasm-plugin-delivery) |
-| **性能、发布与归档** | [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.zh-CN.md) |
+| **性能、发布与归档** | [v1.1.0 发布说明](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 1.0 指南](docs/upgrade-1.0.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) · [历史验证归档](docs/archive/README.zh-CN.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.zh-CN.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

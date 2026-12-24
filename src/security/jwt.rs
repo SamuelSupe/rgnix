@@ -84,16 +84,31 @@ impl Jwt {
                 url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
                 "JWKS URL cannot contain credentials or fragments"
             );
-            crate::tls_policy::init_crypto_provider();
-            let client = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(3))
-                .build()?;
-            let mut response = client.get(&spec.source).send()?.error_for_status()?;
-            let mut bytes = Vec::new();
-            std::io::Read::take(&mut response, 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            bytes
+            let source_url = spec.source.clone();
+            let fetch = move || -> Result<Vec<u8>> {
+                crate::tls_policy::init_crypto_provider();
+                let client = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(3))
+                    .build()?;
+                let mut response = client.get(&source_url).send()?.error_for_status()?;
+                let mut bytes = Vec::new();
+                std::io::Read::take(&mut response, 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+            // Dropping reqwest::blocking::Client inside a Tokio runtime context
+            // (including spawn_blocking during SIGHUP reload) panics; isolate it
+            // on a dedicated OS thread when a Tokio runtime is entered.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::Builder::new()
+                    .name("rgnix-jwks-load".into())
+                    .spawn(fetch)?
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("JWKS fetch thread panicked"))??
+            } else {
+                fetch()?
+            }
         } else {
             ensure!(!spec.source.contains("://"), "remote JWKS requires HTTPS");
             let file = std::fs::File::open(&spec.source)?;
@@ -220,12 +235,20 @@ impl Jwt {
             return;
         }
         let result = async {
-            crate::tls_policy::init_crypto_provider();
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(3))
-                .build()?;
+            static JWKS_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
+                OnceLock::new();
+            let client = JWKS_CLIENT
+                .get_or_init(|| {
+                    crate::tls_policy::init_crypto_provider();
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(std::time::Duration::from_secs(3))
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(|e| anyhow::anyhow!("build JWKS HTTP client: {e}"))?;
             let mut response = client
                 .get(&self.spec.source)
                 .send()
@@ -291,6 +314,21 @@ impl Keys {
             {
                 continue;
             }
+            if key
+                .common
+                .key_operations
+                .as_ref()
+                .is_some_and(|ops| !ops.contains(&jsonwebtoken::jwk::KeyOperations::Verify))
+            {
+                continue;
+            }
+            if let Some(declared) = key.common.key_algorithm
+                && declared.to_string() != spec.algorithm
+            {
+                // Skip keys in a multi-algorithm JWKS published for other algorithms
+                // instead of failing the entire key set.
+                continue;
+            }
             let compatible = match &key.algorithm {
                 AlgorithmParameters::RSA(rsa) => {
                     algorithm == Algorithm::RS256 && rsa.n.len() >= 342 && rsa.n.len() <= 1368
@@ -303,12 +341,6 @@ impl Keys {
             };
             if !compatible {
                 continue;
-            }
-            if let Some(declared) = key.common.key_algorithm {
-                ensure!(
-                    declared.to_string() == spec.algorithm,
-                    "JWKS algorithm contradicts configured algorithm"
-                );
             }
             let id = key.common.key_id.clone().unwrap_or_default();
             ensure!(

@@ -3,7 +3,7 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -41,7 +41,7 @@ enum Data {
 }
 
 struct SpoolFile {
-    file: std::fs::File,
+    file: Arc<std::fs::File>,
     // Close the file before returning its bytes, including on a cancelled blocking write.
     reservation: Reservation,
 }
@@ -91,6 +91,7 @@ impl Replay {
         }
         let mut memory = BytesMut::new();
         let mut disk: Option<SpoolFile> = None;
+        let mut disk_written = 0u64;
         let mut length = 0;
         let mut trailers = None;
         while let Some(frame) = body.frame().await {
@@ -109,7 +110,7 @@ impl Replay {
             }
             let prefix = std::mem::take(&mut memory).freeze();
             let additional = (prefix.len() + bytes.len()) as u64;
-            let mut spool = match disk.take() {
+            let spool = match disk.take() {
                 Some(mut spool) => {
                     spool.reservation.grow(additional)?;
                     spool
@@ -123,7 +124,7 @@ impl Replay {
                     let path = policy.temp_path.clone();
                     tokio::task::spawn_blocking(move || {
                         std::fs::create_dir_all(&path)?;
-                        let file = tempfile::tempfile_in(path)?;
+                        let file = Arc::new(tempfile::tempfile_in(path)?);
                         Ok::<_, std::io::Error>(SpoolFile { file, reservation })
                     })
                     .await
@@ -131,16 +132,24 @@ impl Replay {
                     .map_err(spool_error)?
                 }
             };
-            disk = Some(
-                tokio::task::spawn_blocking(move || {
-                    spool.file.write_all(&prefix)?;
-                    spool.file.write_all(&bytes)?;
-                    Ok::<_, std::io::Error>(spool)
-                })
-                .await
-                .map_err(|e| crate::proxy::error(500, e.to_string()))?
-                .map_err(spool_error)?,
-            );
+            // Always use positional pwrite (`write_all_at`) whether io_uring is active or
+            // falls back to blocking I/O, so kernel seek cursor 0 can never overwrite prior data.
+            let file = spool.file.clone();
+            disk = Some(spool);
+            if !prefix.is_empty() {
+                let n = prefix.len() as u64;
+                crate::io_uring::fs::write_all_at(file.clone(), disk_written, prefix)
+                    .await
+                    .map_err(spool_error)?;
+                disk_written += n;
+            }
+            if !bytes.is_empty() {
+                let n = bytes.len() as u64;
+                crate::io_uring::fs::write_all_at(file, disk_written, bytes)
+                    .await
+                    .map_err(spool_error)?;
+                disk_written += n;
+            }
         }
         let data = if let Some(file) = disk {
             Data::Disk(Mutex::new(file))
@@ -222,31 +231,50 @@ impl Replay {
                             Data::Memory(bytes) => {
                                 bytes.slice(offset as usize..offset as usize + length)
                             }
-                            Data::Disk(_) => {
-                                let file = stored.clone();
-                                let result =
-                                    tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                                        let Data::Disk(file) = &file.data else {
-                                            unreachable!()
-                                        };
-                                        // Seek+read are serialized so a cancelled attempt cannot
-                                        // change a retry's logical file offset.
-                                        let mut spool = file.lock().unwrap();
-                                        let file = &mut spool.file;
-                                        file.seek(SeekFrom::Start(offset))?;
-                                        let mut bytes = vec![0; length];
-                                        file.read_exact(&mut bytes)?;
-                                        Ok(Bytes::from(bytes))
-                                    })
+                            Data::Disk(spool) => {
+                                if crate::io_uring::is_active() {
+                                    let arc_file = spool.lock().unwrap().file.clone();
+                                    match crate::io_uring::fs::read_exact_at(
+                                        arc_file, offset, length,
+                                    )
+                                    .await
+                                    {
+                                        Ok(bytes) => bytes,
+                                        Err(err) => {
+                                            stored.counts.request_error.store(4, Ordering::Relaxed);
+                                            return Err(format!(
+                                                "request spool read failed: {err}"
+                                            )
+                                            .into());
+                                        }
+                                    }
+                                } else {
+                                    let file = stored.clone();
+                                    let result = tokio::task::spawn_blocking(
+                                        move || -> std::io::Result<_> {
+                                            let Data::Disk(file) = &file.data else {
+                                                unreachable!()
+                                            };
+                                            // Seek+read are serialized so a cancelled attempt cannot
+                                            // change a retry's logical file offset.
+                                            let spool = file.lock().unwrap();
+                                            let mut f: &std::fs::File = &spool.file;
+                                            f.seek(SeekFrom::Start(offset))?;
+                                            let mut bytes = vec![0; length];
+                                            f.read_exact(&mut bytes)?;
+                                            Ok(Bytes::from(bytes))
+                                        },
+                                    )
                                     .await;
-                                match result {
-                                    Ok(Ok(bytes)) => bytes,
-                                    other => {
-                                        stored.counts.request_error.store(4, Ordering::Relaxed);
-                                        return Err(format!(
-                                            "request spool read failed: {other:?}"
-                                        )
-                                        .into());
+                                    match result {
+                                        Ok(Ok(bytes)) => bytes,
+                                        other => {
+                                            stored.counts.request_error.store(4, Ordering::Relaxed);
+                                            return Err(format!(
+                                                "request spool read failed: {other:?}"
+                                            )
+                                            .into());
+                                        }
                                     }
                                 }
                             }

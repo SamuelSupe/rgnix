@@ -59,6 +59,40 @@ impl Header {
     pub fn into_request_parts(
         self,
     ) -> Result<(Method, Uri, Option<Protocol>, HeaderMap), HeaderError> {
+        if self.pseudo.status.is_some() {
+            return Err(HeaderError::InvalidHeaderName(":status".into()));
+        }
+        let method = self.pseudo.method.ok_or(HeaderError::MissingMethod)?;
+        if method != Method::CONNECT && self.pseudo.protocol.is_some() {
+            return Err(HeaderError::InvalidHeaderName(
+                ":protocol is only valid on CONNECT".into(),
+            ));
+        }
+        let is_plain_connect = method == Method::CONNECT && self.pseudo.protocol.is_none();
+        if is_plain_connect {
+            // RFC 9114 §4.4: plain CONNECT MUST include :authority and omit :scheme/:path.
+            if self.pseudo.authority.is_none() {
+                return Err(HeaderError::MissingAuthority);
+            }
+            if self.pseudo.scheme.is_some() || self.pseudo.path.is_some() {
+                return Err(HeaderError::InvalidHeaderName(
+                    "CONNECT must not include :scheme or :path".into(),
+                ));
+            }
+        } else {
+            // RFC 9114 §4.3.1: non-CONNECT (and extended CONNECT) MUST include :scheme and non-empty :path.
+            if self.pseudo.scheme.is_none() {
+                return Err(HeaderError::InvalidHeaderName("missing :scheme".into()));
+            }
+            if !self
+                .pseudo
+                .path
+                .as_ref()
+                .is_some_and(|p| !p.as_str().is_empty())
+            {
+                return Err(HeaderError::InvalidHeaderName("missing :path".into()));
+            }
+        }
         let mut uri = Uri::builder();
 
         if let Some(path) = self.pseudo.path {
@@ -69,23 +103,10 @@ impl Header {
             uri = uri.scheme(scheme.as_str().as_bytes());
         }
 
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
-        //# If the :scheme pseudo-header field identifies a scheme that has a
-        //# mandatory authority component (including "http" and "https"), the
-        //# request MUST contain either an :authority pseudo-header field or a
-        //# Host header field.
-
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
-        //= type=TODO
-        //# If the scheme does not have a mandatory authority component and none
-        //# is provided in the request target, the request MUST NOT contain the
-        //# :authority pseudo-header or Host header fields.
         match (self.pseudo.authority, self.fields.get("host")) {
             (None, None) => return Err(HeaderError::MissingAuthority),
             (Some(a), None) => uri = uri.authority(a.as_str().as_bytes()),
             (None, Some(h)) => uri = uri.authority(h.as_bytes()),
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
-            //# If both fields are present, they MUST contain the same value.
             (Some(a), Some(h)) if a.as_str() != h => {
                 return Err(HeaderError::ContradictedAuthority)
             }
@@ -93,11 +114,7 @@ impl Header {
         }
 
         Ok((
-            self.pseudo.method.ok_or(HeaderError::MissingMethod)?,
-            // When empty host field is built into an uri it fails
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
-            //# If these fields are present, they MUST NOT be
-            //# empty.
+            method,
             uri.build().map_err(HeaderError::InvalidRequest)?,
             self.pseudo.protocol,
             self.fields,
@@ -105,6 +122,16 @@ impl Header {
     }
 
     pub fn into_response_parts(self) -> Result<(StatusCode, HeaderMap), HeaderError> {
+        if self.pseudo.method.is_some()
+            || self.pseudo.scheme.is_some()
+            || self.pseudo.authority.is_some()
+            || self.pseudo.path.is_some()
+            || self.pseudo.protocol.is_some()
+        {
+            return Err(HeaderError::InvalidHeaderName(
+                "request pseudo-header in response".into(),
+            ));
+        }
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.2
         //= type=implication
         //# For responses, a single ":status" pseudo-header field is defined that
@@ -119,6 +146,22 @@ impl Header {
 
     pub fn into_fields(self) -> HeaderMap {
         self.fields
+    }
+
+    /// RFC 9114 §4.3: Pseudo-header fields MUST NOT appear in trailer sections.
+    pub fn into_trailer_fields(self) -> Result<HeaderMap, HeaderError> {
+        if self.pseudo.method.is_some()
+            || self.pseudo.scheme.is_some()
+            || self.pseudo.authority.is_some()
+            || self.pseudo.path.is_some()
+            || self.pseudo.protocol.is_some()
+            || self.pseudo.status.is_some()
+        {
+            return Err(HeaderError::InvalidHeaderName(
+                "pseudo-header in trailers".into(),
+            ));
+        }
+        Ok(self.fields)
     }
 
     pub fn len(&self) -> usize {
@@ -206,34 +249,69 @@ impl TryFrom<Vec<HeaderField>> for Header {
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
         let mut fields = HeaderMap::with_capacity(headers.len());
         let mut pseudo = Pseudo::default();
+        let mut seen_regular = false;
 
         for field in headers.into_iter() {
             let (name, value) = field.into_inner();
             match Field::parse(name, value)? {
                 Field::Method(m) => {
+                    if seen_regular || pseudo.method.is_some() {
+                        return Err(HeaderError::InvalidHeaderName(":method".into()));
+                    }
                     pseudo.method = Some(m);
                     pseudo.len += 1;
                 }
                 Field::Scheme(s) => {
+                    if seen_regular || pseudo.scheme.is_some() {
+                        return Err(HeaderError::InvalidHeaderName(":scheme".into()));
+                    }
                     pseudo.scheme = Some(s);
                     pseudo.len += 1;
                 }
                 Field::Authority(a) => {
+                    if seen_regular || pseudo.authority.is_some() {
+                        return Err(HeaderError::InvalidHeaderName(":authority".into()));
+                    }
                     pseudo.authority = Some(a);
                     pseudo.len += 1;
                 }
                 Field::Path(p) => {
+                    if seen_regular || pseudo.path.is_some() {
+                        return Err(HeaderError::InvalidHeaderName(":path".into()));
+                    }
                     pseudo.path = Some(p);
                     pseudo.len += 1;
                 }
                 Field::Status(s) => {
+                    if seen_regular || pseudo.status.is_some() {
+                        return Err(HeaderError::InvalidHeaderName(":status".into()));
+                    }
                     pseudo.status = Some(s);
                     pseudo.len += 1;
                 }
                 Field::Header((n, v)) => {
+                    seen_regular = true;
+                    // RFC 9114 §4.2: connection-specific header fields are forbidden
+                    // in HTTP/3, and TE MUST only contain "trailers".
+                    if matches!(
+                        n.as_str(),
+                        "connection"
+                            | "keep-alive"
+                            | "proxy-connection"
+                            | "transfer-encoding"
+                            | "upgrade"
+                    ) {
+                        return Err(HeaderError::InvalidHeaderName(n.as_str().into()));
+                    }
+                    if n == header::TE && v.as_bytes() != b"trailers" {
+                        return Err(HeaderError::invalid_value(n.as_str(), v.as_bytes()));
+                    }
                     fields.append(n, v);
                 }
                 Field::Protocol(p) => {
+                    if seen_regular || pseudo.protocol.is_some() {
+                        return Err(HeaderError::InvalidHeaderName(":protocol".into()));
+                    }
                     pseudo.protocol = Some(p);
                     pseudo.len += 1;
                 }
@@ -632,6 +710,65 @@ mod tests {
                 name: std::borrow::Cow::Borrowed(b"other-header"),
                 value: std::borrow::Cow::Borrowed(b"other-header-value")
             },]
+        );
+    }
+
+    #[test]
+    fn r2_b6_enforces_rfc9114_request_and_trailer_pseudo_headers() {
+        // Plain CONNECT must reject :scheme and :path.
+        let connect_with_path = Header::try_from(vec![
+            (b":method", Method::CONNECT.as_str()).into(),
+            (b":authority", b"proxy.example:443").into(),
+            (b":path", b"/forbidden").into(),
+        ])
+        .unwrap();
+        assert!(connect_with_path.into_request_parts().is_err());
+
+        let connect_with_scheme = Header::try_from(vec![
+            (b":method", Method::CONNECT.as_str()).into(),
+            (b":authority", b"proxy.example:443").into(),
+            (b":scheme", b"https").into(),
+        ])
+        .unwrap();
+        assert!(connect_with_scheme.into_request_parts().is_err());
+
+        // Plain CONNECT without :scheme or :path succeeds.
+        let valid_connect = Header::try_from(vec![
+            (b":method", Method::CONNECT.as_str()).into(),
+            (b":authority", b"proxy.example:443").into(),
+        ])
+        .unwrap();
+        assert!(valid_connect.into_request_parts().is_ok());
+
+        // Non-CONNECT must require both :scheme and non-empty :path.
+        let missing_scheme = Header::try_from(vec![
+            (b":method", Method::GET.as_str()).into(),
+            (b":authority", b"example.com").into(),
+            (b":path", b"/").into(),
+        ])
+        .unwrap();
+        assert!(missing_scheme.into_request_parts().is_err());
+
+        let missing_path = Header::try_from(vec![
+            (b":method", Method::GET.as_str()).into(),
+            (b":authority", b"example.com").into(),
+            (b":scheme", b"https").into(),
+        ])
+        .unwrap();
+        assert!(missing_path.into_request_parts().is_err());
+
+        // Trailers must reject ANY pseudo-header.
+        let bad_trailer = Header::try_from(vec![
+            (b":status", b"200").into(),
+            (b"grpc-status", b"0").into(),
+        ])
+        .unwrap();
+        assert!(bad_trailer.into_trailer_fields().is_err());
+
+        let ok_trailer = Header::try_from(vec![(b"grpc-status", b"0").into()]).unwrap();
+        assert_eq!(
+            ok_trailer.into_trailer_fields().unwrap().get("grpc-status").unwrap(),
+            "0"
         );
     }
 }

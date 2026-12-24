@@ -1,6 +1,6 @@
 [package]
 name = "rgnix"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy"
@@ -11,6 +11,7 @@ readme = "README.md"
 [features]
 default = []
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:quinn-proto"]
+io-uring = ["dep:io-uring"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
@@ -70,6 +71,7 @@ wasmtime = { version = "36.0.24", default-features = false, features = ["craneli
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.14.0"
+io-uring = { version = "0.7", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]

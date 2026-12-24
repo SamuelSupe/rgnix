@@ -57,7 +57,7 @@ impl Index {
                     PathMatch::NginxRegex(re) | PathMatch::GatewayRegex(re) => {
                         paths.regexes.push((re.clone(), route_id));
                     }
-                    PathMatch::IngressPrefix(path) => {
+                    PathMatch::IngressPrefix(path) | PathMatch::GatewayPrefix(path) => {
                         paths
                             .ingress
                             .entry(path.trim_end_matches('/').into())
@@ -147,9 +147,29 @@ impl Index {
             .map(|route| (selected, route))
             .or_else(|| {
                 if hosts[selected].ingress {
-                    names
-                        .default
-                        .and_then(|id| self.paths[id].route(path).map(|route| (id, route)))
+                    names.default.and_then(|id| {
+                        let route_idx = self.paths[id].route(path)?;
+                        // Prevent cross-namespace/cross-tenant origin hijacking: if the matched
+                        // named VirtualHost belongs to a Kubernetes namespace/tenant, do not fall
+                        // back to another namespace's defaultBackend (even without tenant_policy).
+                        fn route_ns(r: &crate::model::Route) -> Option<&str> {
+                            r.namespace
+                                .as_deref()
+                                .or_else(|| r.tenant.as_ref().map(|t| t.name.as_str()))
+                        }
+                        let default_ns = route_ns(&hosts[id].routes[route_idx]);
+                        if let Some(def_ns) = default_ns {
+                            let selected_namespaces_match = hosts[selected]
+                                .routes
+                                .iter()
+                                .filter_map(|r| route_ns(r))
+                                .all(|ns| ns == def_ns);
+                            if !selected_namespaces_match {
+                                return None;
+                            }
+                        }
+                        Some((id, route_idx))
+                    })
                 } else {
                     None
                 }
@@ -221,6 +241,7 @@ mod tests {
             Arc::new(Route {
                 id: id.into(),
                 metrics: Default::default(),
+                namespace: None,
                 tenant: None,
                 rollout: None,
                 matcher,
@@ -283,6 +304,7 @@ mod tests {
             Arc::new(Route {
                 id: id.into(),
                 metrics: Default::default(),
+                namespace: None,
                 tenant: None,
                 rollout: None,
                 matcher,

@@ -1,6 +1,6 @@
 # RGL XDP packet policies
 
-Available on Linux amd64/arm64. **v1.0.4 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition.
+Available on Linux amd64/arm64. **v1.1.0 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition.
 
 `on_xdp()` is an administrator-owned packet hook compiled through RGL → C/Clang → eBPF → Linux verifier/JIT. Packets stay in the kernel. A separate node agent owns one interface while HTTP services and tenant plugins run unprivileged. XDP matches packet IPs and ports, including a supported inner packet when tunnel parsing is enabled.
 
@@ -19,7 +19,7 @@ rgnix xdp status --ready
 
 The example starts with `observe: true`, TCP ports 80/443, and an empty dynamic blocklist. Inspect `would_drop` counters and events before changing observation to false. Use the actual **pre-NAT wire ports and destination addresses**: these may be NodePorts or a load balancer address. Changes to a projected ConfigMap, JSON configuration, source or object are watched by content every second. `--watch-interval 0` disables polling; SIGHUP always retries a load.
 
-Use little-endian Linux 6.1 or newer with BPF links, atomics and XDP SYN-cookie helpers, writable **bpffs** for shared state, and `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`. The managed ABI 3 object references the SYN-cookie helpers even when the feature is disabled in policy. Run `doctor` for interface and capability diagnostics and `check --kernel` to verify the object without attaching. Validate native-driver support on each target NIC. Select `native` or `generic` explicitly. Clang is required to compile `.rgl`; the runtime image accepts precompiled `.o` files.
+Use little-endian Linux 6.1 or newer with BPF links, atomics and XDP SYN-cookie helpers, writable **bpffs** for shared state, and `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`. The managed ABI 3 object references the SYN-cookie helpers even when the feature is disabled in policy; when enabling SYN-cookie offload, set `sysctl net.ipv4.tcp_syncookies=2` on the host. Run `doctor` for interface and capability diagnostics and `check --kernel` to verify the object without attaching. Validate native-driver support on each target NIC. Select `native` or `generic` explicitly. Clang is required to compile `.rgl`; the runtime image accepts precompiled `.o` files.
 
 An administrator must mount bpffs if the node does not already provide it. The agent does not mount filesystems or need `SYS_ADMIN`. A shared `/run/rgnix-xdp` holds exclusive interface locks. In containers, both bpffs and that lock directory must refer to the host; see the Helm template. This prevents another pod from taking over an actively managed persistent link.
 
@@ -149,11 +149,11 @@ sudo xdp-loader status eth0
 sudo xdp-loader unload eth0 --id <rgnix-component-id>
 ```
 
-`--config policy.json` can embed scope, observation mode and limiter settings at compile time. Dispatcher artifacts reject dynamic sets and sampled events, whose lifecycle requires the managed agent. They support literal CIDRs and named rate buckets. They cannot be loaded into `rgnix xdp run`, and external loader updates do not promise the managed agent's state preservation/atomic publication. Configure these immutable components through the CNI/libxdp owner's deployment procedure. This separate artifact avoids silently replacing a CNI, or promising unsupported live CNI mutation. Default `XDP_PASS` chain actions ensure accepted packets continue through other components; do not enable chaining on `XDP_DROP` if drops must remain final.
+`--config policy.json` can embed scope, observation mode and limiter settings at compile time. Dispatcher artifacts reject dynamic sets, sampled events and `rate_mode: per_cpu` (they require `rate_mode: exact` because the runtime CPU divisor is unknown at compile time). They support literal CIDRs and named rate buckets. They cannot be loaded into `rgnix xdp run`, and external loader updates do not promise the managed agent's state preservation/atomic publication. Configure these immutable components through the CNI/libxdp owner's deployment procedure. This separate artifact avoids silently replacing a CNI, or promising unsupported live CNI mutation. Default `XDP_PASS` chain actions ensure accepted packets continue through other components; do not enable chaining on `XDP_DROP` if drops must remain final.
 
 ## Kubernetes rollout
 
-Setting Helm `xdp.enabled: true` deploys a separate DaemonSet with minimal capabilities, no API token, host bpffs/locks, optional node-local history and convergence-aware probes. Set `xdp.image.tag: "1.0.4"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
+Setting Helm `xdp.enabled: true` deploys a separate DaemonSet with minimal capabilities, no API token, host bpffs/locks, optional node-local history and convergence-aware probes. Set `xdp.image.tag: "1.1.0"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
 
 Use disjoint node labels such as `rgnix.io/xdp-ring=canary|stable` and separate Helm releases/ConfigMaps. Start canaries in observe mode; inspect rule counters and node `/status`, enforce on canaries, then promote the same immutable artifact digest. `maxUnavailable: 1`, `minReadySeconds: 10` and `/readyz` convergence stop progression on rejected updates. A persistent link can cover binary restart intervals; plan explicit detach before node/interface/CNI removal. Node-local history is not replicated across nodes.
 
@@ -161,7 +161,7 @@ See [the standalone DaemonSet example](../examples/xdp-daemonset.yaml). Seccomp 
 
 ## Replay and verification
 
-The [ABI 2 validation and performance record](archive/validations/validation-xdp-enhancements-2026-09-26.md) is historical. Run these checks with an ABI 3 object and the v1.0.4 executable before enabling enforcement on target nodes.
+The [ABI 2 validation and performance record](archive/validations/validation-xdp-enhancements-2026-09-26.md) is historical. Run these checks with an ABI 3 object and the v1.1.0 executable before enabling enforcement on target nodes.
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000

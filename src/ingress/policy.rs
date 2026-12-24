@@ -34,6 +34,7 @@ pub(crate) fn parse_listener_tls_policy(
         policy.groups = crate::tls_policy::TlsPolicy::parse_groups_list(raw)?;
     }
     policy.validate(false)?;
+    policy.openssl_groups(false, crate::tls_policy::CryptoCapabilities::detect())?;
     Ok(Some(policy))
 }
 
@@ -142,12 +143,7 @@ pub(crate) fn parse(
                 settings.upstream.protocol = crate::upstream::Protocol::parse(value)?
             }
             "upstream-server-name" => {
-                ensure!(
-                    !value.is_empty()
-                        && value.len() <= 253
-                        && !value.contains(['/', ':', '$', ' ']),
-                    "invalid upstream server name"
-                );
+                crate::upstream::validate_server_name(value)?;
                 settings.upstream.server_name = Some(value.clone());
             }
             "proxy-ssl-pqc" => {
@@ -283,8 +279,9 @@ pub(crate) fn parse(
                     settings.traffic.external_rate = None;
                 } else {
                     let args: Vec<&str> = value.split_whitespace().collect();
-                    settings.traffic.external_rate =
-                        Some(crate::traffic::ExternalRateLimit::parse_args(&args)?);
+                    let parsed = crate::traffic::ExternalRateLimit::parse_args(&args)?;
+                    parsed.validate_kubernetes()?;
+                    settings.traffic.external_rate = Some(parsed);
                 }
             }
             "proxy-request-buffering" => {
@@ -384,9 +381,12 @@ pub(crate) fn parse(
             }
             "proxy-cache-key" => {
                 ensure!(
-                    !value.is_empty() && value.len() <= 2048,
+                    !value.is_empty()
+                        && value.len() <= 2048
+                        && !value.chars().any(char::is_control),
                     "invalid proxy-cache-key"
                 );
+                crate::config::validate_variables(value)?;
                 settings.proxy.configured = true;
                 settings.proxy.key = value.clone();
             }
@@ -440,6 +440,10 @@ pub(crate) fn parse(
         settings.https_redirect_port = Some(port);
     }
     settings.upstream.tls_policy.validate(false)?;
+    settings
+        .upstream
+        .tls_policy
+        .openssl_groups(true, crate::tls_policy::CryptoCapabilities::detect())?;
     let _ = parse_listener_tls_policy(values)?;
     settings.traffic.validate()?;
     settings.identity.validate()?;
@@ -595,7 +599,12 @@ pub(crate) fn auth_service(
             && path.len() <= 1024,
         "invalid auth Service reference"
     );
-    let port = if let Ok(number) = port.parse::<u16>() {
+    let port = if port.bytes().all(|b| b.is_ascii_digit()) {
+        ensure!(
+            !port.starts_with('0'),
+            "numeric auth port must be canonical without leading zeros"
+        );
+        let number = port.parse::<u16>().context("invalid numeric auth port")?;
         ensure!(number > 0, "auth port cannot be zero");
         k8s_openapi::api::networking::v1::ServiceBackendPort {
             name: None,

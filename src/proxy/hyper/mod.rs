@@ -120,6 +120,9 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
         backend.profile.tls_policy.validate(false)?;
         if backend.tls {
             backend.profile.tls_policy.openssl_groups(true, caps)?;
+            if backend.options.health.is_some() {
+                backend.profile.tls_policy.rustls_client_kx_groups()?;
+            }
         }
     }
     for host in &snapshot.hosts {
@@ -176,6 +179,26 @@ impl Listener {
             drain_timeout: Duration::from_secs(5),
             config,
         })
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "io-uring"))]
+    pub(crate) fn for_test_bound(
+        shared: Arc<Shared>,
+        config: crate::model::Listener,
+        socket: std::net::TcpListener,
+    ) -> Self {
+        let worker_shared = Arc::new(WorkerShared {
+            shared: shared.clone(),
+        });
+        Self {
+            worker: 0,
+            shared,
+            worker_shared,
+            address: config.address,
+            socket: Arc::new(Mutex::new(Some(socket))),
+            drain_timeout: Duration::from_secs(5),
+            config,
+        }
     }
 
     pub(crate) fn bind(
@@ -281,6 +304,34 @@ where
     }
 }
 
+enum AcceptSource {
+    Tokio(tokio::net::TcpListener),
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    Uring(crate::io_uring::net::UringListener),
+}
+
+enum AcceptedStream {
+    Tokio(tokio::net::TcpStream),
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    Uring(std::net::TcpStream),
+}
+
+impl AcceptSource {
+    async fn accept(&mut self) -> std::io::Result<(AcceptedStream, SocketAddr)> {
+        match self {
+            Self::Tokio(listener) => listener
+                .accept()
+                .await
+                .map(|(stream, peer)| (AcceptedStream::Tokio(stream), peer)),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::Uring(listener) => listener
+                .accept()
+                .await
+                .map(|(stream, peer)| (AcceptedStream::Uring(stream), peer)),
+        }
+    }
+}
+
 #[async_trait]
 impl BackgroundService for Listener {
     async fn start(&self, mut shutdown: ShutdownWatch) {
@@ -290,8 +341,27 @@ impl BackgroundService for Listener {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap();
-        let listener = match tokio::net::TcpListener::from_std(socket) {
-            Ok(listener) => listener,
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        let mut listener = if crate::io_uring::net_is_active() {
+            match crate::io_uring::net::UringListener::from_std(socket) {
+                Ok(uring) => AcceptSource::Uring(uring),
+                Err(error) => {
+                    log::error!("Hyper io_uring listener {}: {error}", self.address);
+                    return;
+                }
+            }
+        } else {
+            match tokio::net::TcpListener::from_std(socket) {
+                Ok(listener) => AcceptSource::Tokio(listener),
+                Err(error) => {
+                    log::error!("Hyper listener {}: {error}", self.address);
+                    return;
+                }
+            }
+        };
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        let mut listener = match tokio::net::TcpListener::from_std(socket) {
+            Ok(listener) => AcceptSource::Tokio(listener),
             Err(error) => {
                 log::error!("Hyper listener {}: {error}", self.address);
                 return;
@@ -311,7 +381,15 @@ impl BackgroundService for Listener {
                         Ok((stream, peer)) => {
                             backoff = Duration::from_millis(25);
                             let Ok(lease) = self.shared.hyper_admission.acquire(self.address, peer.ip()) else { continue; };
-                            let _ = stream.set_nodelay(true);
+                            match &stream {
+                                AcceptedStream::Tokio(s) => {
+                                    let _ = s.set_nodelay(true);
+                                }
+                                #[cfg(all(target_os = "linux", feature = "io-uring"))]
+                                AcceptedStream::Uring(s) => {
+                                    let _ = s.set_nodelay(true);
+                                }
+                            }
                             let stop = shutdown.clone();
                             let listener = request_listener.clone();
                             connections.spawn(async move {
@@ -319,12 +397,34 @@ impl BackgroundService for Listener {
                                 let mut state = io::Connection::default();
                                 state.tls = listener.config.tls;
                                 state.admission = Some(lease);
-                                let mut stream = stream;
+                                let mut plain_stream = match stream {
+                                    AcceptedStream::Tokio(s) => tls::Stream::Plain(s),
+                                    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+                                    AcceptedStream::Uring(s) => {
+                                        if listener.config.tls {
+                                            match tokio::net::TcpStream::from_std(s) {
+                                                Ok(s) => tls::Stream::Plain(s),
+                                                Err(error) => {
+                                                    log::debug!("Hyper accepted TLS stream wrap: {error}");
+                                                    return;
+                                                }
+                                            }
+                                        } else {
+                                            match crate::io_uring::net::UringTcpStream::from_std(s) {
+                                                Ok(s) => tls::Stream::PlainUring(s),
+                                                Err(error) => {
+                                                    log::debug!("Hyper accepted io_uring stream wrap: {error}");
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
                                 if listener.config.proxy_protocol {
                                     let peer_ip = crate::identity::canonical_ip(peer.ip());
                                     let trusted = listener.config.proxy_trusted.iter().any(|n| n.contains(&peer_ip));
                                     if !trusted { return; }
-                                    match tokio::time::timeout(Duration::from_secs(2), crate::proxy_protocol::read(&mut stream)).await {
+                                    match tokio::time::timeout(Duration::from_secs(2), crate::proxy_protocol::read(&mut plain_stream)).await {
                                         Ok(Ok(address)) => state.proxy_address = address.map(|a| SocketAddr::new(crate::identity::canonical_ip(a.ip()), a.port())),
                                         _ => return,
                                     }
@@ -335,12 +435,20 @@ impl BackgroundService for Listener {
                                 state.read_timeout_ms.store(header_timeout.as_millis().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::Relaxed);
                                 drop(snapshot);
                                 let stream = if let Some(acceptor) = &acceptor {
+                                    let tls::Stream::Plain(stream) = plain_stream else {
+                                        log::error!("Hyper TLS listener received non-tokio stream");
+                                        return;
+                                    };
                                     match tls::accept(acceptor, stream).await {
                                         Ok(stream) => {
                                             let ssl = stream.ssl();
                                             let sni = ssl
                                                 .servername(openssl::ssl::NameType::HOST_NAME)
                                                 .unwrap_or("");
+                                            state.sni = Some(
+                                                crate::certificates::normalize_sni(sni)
+                                                    .into_owned(),
+                                            );
                                             let live = listener.shared.snapshot.load();
                                             let cert_ok = live
                                                 .indexed_tls_host(listener.address, sni)
@@ -370,12 +478,25 @@ impl BackgroundService for Listener {
                                         }
                                         Err(error) => {
                                             listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
-                                            listener.shared.ban_client.record_tls_handshake_failure(peer.ip());
+                                            if !listener.config.proxy_protocol {
+                                                let ip = crate::identity::canonical_ip(peer.ip());
+                                                if !listener
+                                                    .config
+                                                    .proxy_trusted
+                                                    .iter()
+                                                    .any(|n| n.contains(&ip))
+                                                {
+                                                    listener
+                                                        .shared
+                                                        .ban_client
+                                                        .record_tls_handshake_failure(ip);
+                                                }
+                                            }
                                             log::debug!("Hyper TLS handshake: {error:#}");
                                             return;
                                         }
                                     }
-                                } else { tls::Stream::Plain(stream) };
+                                } else { plain_stream };
                                 let h2 = stream.h2() || (!listener.config.tls && listener.config.http2);
                                 if h2 {
                                     let state = Arc::new(state);
@@ -387,7 +508,9 @@ impl BackgroundService for Listener {
                                         let listener = request_listener.clone();
                                         let state = request_state.clone();
                                         let upgrade_stop = &upgrade_stop;
-                                        let stop = (!listener.config.tls && listener.config.http2)
+                                        let stop = (!listener.config.tls
+                                            && listener.config.http2
+                                            && request.version() == http::Version::HTTP_11)
                                             .then(|| {
                                                 request
                                                     .headers()
@@ -407,7 +530,12 @@ impl BackgroundService for Listener {
                                     });
                                     let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
                                     builder.http1().timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
-                                    builder.http2().timer(io::CoarseHyperTimer).enable_connect_protocol();
+                                    builder
+                                        .http2()
+                                        .timer(io::CoarseHyperTimer)
+                                        .keep_alive_interval(Duration::from_secs(30))
+                                        .keep_alive_timeout(Duration::from_secs(15))
+                                        .enable_connect_protocol();
                                     let builder = if listener.config.tls { builder.http2_only() } else { builder };
                                     let connection = builder.serve_connection_with_upgrades(stream, service);
                                     tokio::pin!(connection);

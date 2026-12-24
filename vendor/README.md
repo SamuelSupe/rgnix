@@ -16,8 +16,13 @@ See [patch provenance and tradeoffs](hyper-util/RGNIX.md) and the
 With `rgnix-full-body`, a complete fixed-length client response of at most 8 KiB
 already in the read buffer uses a single `Bytes` body instead of a channel.
 It uses the original decoder, never waits for more bytes to qualify, and keeps
-all other bodies on the existing streaming path. See its [patch contract](hyper/RGNIX.md)
-and [allocation, framing and streaming checks](../docs/archive/validations/validation-nginx-aligned-2026-09-28.md).
+all other bodies on the existing streaming path. rgnix also hardens HTTP/1.1
+and HTTP/2 framing in `hyper/` (rejecting `Transfer-Encoding` + `Content-Length`
+combinations, unsupported upstream `Transfer-Encoding`, comma-separated or
+conflicting `Content-Length`, ensuring `Connection: close` supersedes
+`keep-alive`, and isolating malformed H2 `CONNECT` stream resets). See its
+[patch contract](hyper/RGNIX.md) and
+[allocation, framing and streaming checks](../docs/archive/validations/validation-nginx-aligned-2026-09-28.md).
 
 ## HTTP/3 Extended CONNECT
 
@@ -27,7 +32,9 @@ The root lockfile pins it, including h3-quinn's copy through a crates.io overrid
 `websocket` and unknown tokens, rather than rejecting them before request routing.
 Unknown protocols therefore receive the RFC 9220 application response (501).
 The protocol value is now `Clone` rather than `Copy`; pseudo-header construction
-clones it. No QPACK, frame validation or QUIC transport changes are included.
+clones it. rgnix also adds bounded frame/GREASE/control-stream/QPACK decoding
+caps, truncated `DATA` frame EOF detection, empty-`DATA` and unknown-frame
+limits, and `RequestResolver` stream-accounting cleanup on early FIN or timeout.
 Retain H3 WebSocket-to-H1/H2, unknown-protocol and sibling-stream tests on upgrades.
 
 The bounded Hyper informational queue also exposes a transport-adapter channel

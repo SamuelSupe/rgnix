@@ -158,7 +158,8 @@ server {{ listen 127.0.0.1:{proxy_port} proxy_protocol; set_real_ip_from 127.0.0
             wait_for(lambda: request(admin, "/readyz")[0], 200)
             check("trusted XFF resolves the last untrusted hop and retains socket peer", request(port, "/ip", headers={"X-Forwarded-For": "192.0.2.9, 203.0.113.7, 127.0.0.2", "X-Forwarded-Proto": "https"})[2] == b"203.0.113.7|127.0.0.1|https")
             check("untrusted forwarding headers do not change client identity", request(port, "/spoof", headers={"X-Forwarded-For": "203.0.113.8"})[2] == b"127.0.0.1")
-            check("malformed trusted forwarding chain falls back to socket peer", request(port, "/ip", headers={"X-Forwarded-For": "bad, 203.0.113.7"})[2].startswith(b"127.0.0.1|"))
+            check("attacker-prefixed malformed XFF resolves rightmost untrusted hop instead of trusted peer", request(port, "/ip", headers={"X-Forwarded-For": "bad, 203.0.113.7"})[2].startswith(b"203.0.113.7|"))
+            check("malformed trusted boundary XFF is rejected rather than escalating to socket peer", request(port, "/ip", headers={"X-Forwarded-For": "203.0.113.7, bad"})[0] == 400)
             check("Forwarded supports quoted IPv6 with ports", request(port, "/forwarded", headers={"Forwarded": 'for="[2001:db8::9]:443";proto=https'})[2] == b"2001:db8::9")
             check("CIDR rules apply to resolved client identity", request(port, "/allow", headers={"X-Real-IP": "203.0.113.2"})[0] == 200 and request(port, "/allow")[0] == 403)
             statuses = [request(port, "/rate", headers={"x-tenant": "one"})[0] for _ in range(3)]

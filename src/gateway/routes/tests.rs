@@ -6,8 +6,12 @@ use serde_json::json;
 fn indexed_routes_preserve_linear_matching_and_priority() {
     let address = "127.0.0.1:8080".parse().unwrap();
     let mut entries = Vec::new();
+    // Consecutive slashes in PathPrefix must be rejected to prevent slash-padding priority hijack.
+    let bad_prefix: Match =
+        serde_json::from_value(json!({"path":{"type":"PathPrefix","value":"/api////"}})).unwrap();
+    assert!(bad_prefix.path_match(false).is_err());
     for host in ["", "*.test", "*.example.test", "api.example.test"] {
-        for path in ["/", "/api", "/api/", "/api////", "/api/v1", "/中文"] {
+        for path in ["/", "/api", "/api/", "/api/v1", "/中文"] {
             for kind in ["Exact", "PathPrefix"] {
                 for predicates in [
                     json!({}),
@@ -297,6 +301,7 @@ fn entry(id: &str, hostname: &str, matcher: serde_json::Value) -> Entry {
         route: Arc::new(Route {
             metrics: Default::default(),
             id: id.into(),
+            namespace: None,
             tenant: None,
             rollout: None,
             matcher: path,
@@ -494,6 +499,7 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
         let route = Arc::new(Route {
             id: id.into(),
             metrics: Default::default(),
+            namespace: None,
             tenant: None,
             rollout: None,
             matcher: pm,

@@ -195,17 +195,53 @@ impl Admin {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let Some(allowed_dir) = &self.shared.config_dir else {
+            return (
+                403,
+                json!({"valid":false,"error":"file preflight requires an active configuration directory"}),
+            );
+        };
+        let Ok(canonical) = request.config_path.canonicalize() else {
+            return (
+                403,
+                json!({"valid":false,"error":"config_path must reside inside the active configuration directory"}),
+            );
+        };
+        if !canonical.starts_with(allowed_dir) {
+            return (
+                403,
+                json!({"valid":false,"error":"config_path must reside inside the active configuration directory"}),
+            );
+        }
         let current = self.shared.snapshot.load_full();
         if request.expected_version != current.version {
             return (409, json!({"error":"configuration version changed"}));
         }
         let compiler = self.shared.compiler.clone();
         let base_version = current.version;
-        match tokio::task::spawn_blocking(move||crate::config::bundle::Bundle::load(&request.config_path,&compiler,current.version).map(|next|json!({"valid":true,"base_version":current.version,"diff":diff(&current,&next)}))).await {
-            Ok(Ok(_)) if self.shared.snapshot.load().version != base_version => (409, json!({"error":"configuration changed during preflight; retry"})),
-            Ok(Ok(value))=>(200,value),
-            Ok(Err(e))=>(400,json!({"valid":false,"error":e.to_string()})),
-            Err(_)=>(500,json!({"error":"preflight task failed"})),
+        match tokio::task::spawn_blocking(move || {
+            crate::config::bundle::Bundle::load(&canonical, &compiler, current.version).map(
+                |next| {
+                    json!({
+                        "valid": true,
+                        "base_version": current.version,
+                        "diff": diff(&current, &next),
+                    })
+                },
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) if self.shared.snapshot.load().version != base_version => (
+                409,
+                json!({"error":"configuration changed during preflight; retry"}),
+            ),
+            Ok(Ok(value)) => (200, value),
+            Ok(Err(_)) => (
+                400,
+                json!({"valid":false,"error":"configuration validation failed"}),
+            ),
+            Err(_) => (500, json!({"error":"preflight task failed"})),
         }
     }
 }
@@ -260,6 +296,7 @@ http {{
             let route_a = Arc::new(Route {
                 metrics: Default::default(),
                 id: "default/demo:gateway:HTTPRoute:0:0:0".into(),
+                namespace: None,
                 tenant: None,
                 rollout: None,
                 matcher: crate::model::PathMatch::IngressPrefix("/".into()),
@@ -272,6 +309,7 @@ http {{
             let route_b = Arc::new(Route {
                 metrics: Default::default(),
                 id: "default/demo:gateway:HTTPRoute:0:1:0".into(),
+                namespace: None,
                 tenant: None,
                 rollout: None,
                 matcher: crate::model::PathMatch::IngressPrefix("/".into()),

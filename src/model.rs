@@ -45,6 +45,7 @@ pub enum PathMatch {
     NginxPrefix(String),
     NginxRegex(crate::regex_util::BoundedRegex),
     IngressPrefix(String),
+    GatewayPrefix(String),
     GatewayRegex(crate::regex_util::BoundedRegex),
     IngressDefault,
 }
@@ -55,7 +56,8 @@ impl PathMatch {
             Self::Exact(p)
             | Self::NginxPrefixPriority(p)
             | Self::NginxPrefix(p)
-            | Self::IngressPrefix(p) => p,
+            | Self::IngressPrefix(p)
+            | Self::GatewayPrefix(p) => p,
             Self::NginxRegex(re) | Self::GatewayRegex(re) => re.pattern(),
             Self::IngressDefault => "/",
         }
@@ -75,6 +77,7 @@ impl PathMatch {
             Self::IngressPrefix(p) => (5, p.clone()),
             Self::GatewayRegex(re) => (6, re.pattern().to_owned()),
             Self::IngressDefault => (7, String::new()),
+            Self::GatewayPrefix(p) => (8, p.clone()),
         }
     }
     pub fn matches(&self, path: &str) -> bool {
@@ -88,6 +91,18 @@ impl PathMatch {
                     || path == p
                     || path.strip_prefix(p).is_some_and(|s| s.starts_with('/'))
             }
+            Self::GatewayPrefix(p) => {
+                if p == "/" {
+                    true
+                } else if p.ends_with('/') {
+                    // Gateway API v1.6.1: a PathPrefix with a trailing `/` matches
+                    // paths with that exact trailing slash (e.g. `/api/` matches
+                    // `/api/` and `/api/v1`, but not `/api`).
+                    path.starts_with(p)
+                } else {
+                    path == p || path.strip_prefix(p).is_some_and(|s| s.starts_with('/'))
+                }
+            }
             Self::IngressDefault => true,
         }
     }
@@ -95,6 +110,10 @@ impl PathMatch {
         match self {
             Self::IngressDefault => (0, false),
             Self::NginxRegex(re) | Self::GatewayRegex(re) => (re.pattern().len(), false),
+            Self::IngressPrefix(p) => {
+                let trimmed = p.trim_end_matches('/');
+                (trimmed.len().max(1), false)
+            }
             _ => (self.path().len(), matches!(self, Self::Exact(_))),
         }
     }
@@ -102,7 +121,10 @@ impl PathMatch {
     pub fn gateway_tier(&self) -> u8 {
         match self {
             Self::Exact(_) => 3,
-            Self::IngressPrefix(_) | Self::NginxPrefix(_) | Self::NginxPrefixPriority(_) => 2,
+            Self::IngressPrefix(_)
+            | Self::GatewayPrefix(_)
+            | Self::NginxPrefix(_)
+            | Self::NginxPrefixPriority(_) => 2,
             Self::GatewayRegex(_) | Self::NginxRegex(_) => 1,
             Self::IngressDefault => 0,
         }
@@ -184,7 +206,9 @@ pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<
             let target = if let Some((rep_prefix, rep_query)) = rule.replacement.split_once('?') {
                 let drop_original_query = rule.replacement.ends_with('?');
                 let q_tmpl = rep_query.strip_suffix('?').unwrap_or(rep_query);
-                let Some((prefix, q)) = rule.regex.replace_first_split(path, rep_prefix, q_tmpl)?
+                let Some((prefix, q)) = rule
+                    .regex
+                    .replace_first_external_split(path, rep_prefix, q_tmpl)?
                 else {
                     continue;
                 };
@@ -198,7 +222,8 @@ pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<
                     format!("{prefix}?{q}")
                 }
             } else {
-                let Some(target) = rule.regex.replace_first(path, &rule.replacement)? else {
+                let Some(target) = rule.regex.replace_first_external(path, &rule.replacement)?
+                else {
                     continue;
                 };
                 target
@@ -237,7 +262,7 @@ pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<
                 }
                 (p, None)
             };
-        let normalized = crate::proxy::normalized_path(&raw_path)?;
+        let normalized = crate::proxy::normalized_decoded_path(&raw_path)?;
         match rule.flag {
             RewriteFlag::Redirect | RewriteFlag::Permanent => {
                 let status = if rule.flag == RewriteFlag::Permanent {
@@ -384,6 +409,8 @@ impl Default for Settings {
 pub struct Route {
     pub id: String,
     pub(crate) metrics: std::sync::OnceLock<crate::telemetry::RouteMetrics>,
+    /// Kubernetes namespace owning this route (set even when `--tenant-policy-file` is off).
+    pub namespace: Option<String>,
     pub tenant: Option<Arc<crate::tenancy::Tenant>>,
     pub rollout: Option<Arc<crate::rollout::State>>,
     pub matcher: PathMatch,

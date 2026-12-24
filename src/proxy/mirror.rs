@@ -68,6 +68,7 @@ impl Proxy {
         }
         let skip = upgraded
             || header.headers.contains_key("upgrade")
+            || header.headers.contains_key("x-rgnix-mirror")
             || ctx
                 .request
                 .headers
@@ -168,30 +169,49 @@ impl MirrorRequest {
                 let lease = backend
                     .select("")
                     .ok_or_else(|| anyhow::anyhow!("mirror unavailable"))?;
-                let name = transport
-                    .server_name
-                    .as_deref()
-                    .unwrap_or(&backend.hostname);
-                let host = if name.parse::<std::net::Ipv6Addr>().is_ok() {
-                    format!("[{name}]")
-                } else {
-                    name.into()
-                };
                 let uri = mirror
                     .header
                     .uri
                     .path_and_query()
                     .map_or("/", |p| p.as_str());
-                let url = format!(
-                    "{}://{host}:{}{uri}",
-                    if backend.tls { "https" } else { "http" },
-                    lease.address.port()
-                );
                 let mut builder = transport
-                    .client_builder()?
-                    .resolve(name, lease.address)
+                    .client_builder_for(backend.tls)?
                     .timeout(mirror.timeout)
                     .pool_max_idle_per_host(0);
+                let url = if backend.tls {
+                    let name = transport
+                        .server_name
+                        .as_deref()
+                        .unwrap_or(&backend.hostname);
+                    let host = match name.parse::<std::net::IpAddr>() {
+                        Ok(ip) => {
+                            anyhow::ensure!(
+                                ip == lease.address.ip(),
+                                "mirror TLS server_name IP mismatches target endpoint"
+                            );
+                            match ip {
+                                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                                std::net::IpAddr::V4(v4) => v4.to_string(),
+                            }
+                        }
+                        Err(_) => {
+                            crate::upstream::validate_server_name(name)?;
+                            builder = builder.resolve(name, lease.address);
+                            name.to_owned()
+                        }
+                    };
+                    let formatted = format!("https://{host}:{}{uri}", lease.address.port());
+                    let parsed = url::Url::parse(&formatted)?;
+                    anyhow::ensure!(
+                        parsed.username().is_empty() && parsed.password().is_none(),
+                        "mirror URL must not contain userinfo"
+                    );
+                    formatted
+                } else {
+                    // Plain HTTP dials the selected endpoint SocketAddr directly, never
+                    // interpolating untrusted `server_name` into the URL authority.
+                    format!("http://{}{uri}", lease.address)
+                };
                 if transport.protocol == crate::upstream::Protocol::Http2 {
                     builder = builder.http2_prior_knowledge();
                 }
@@ -209,20 +229,25 @@ impl MirrorRequest {
                     "upgrade",
                     "expect",
                     "trailer",
+                    "te",
                 ] {
                     headers.remove(name);
                 }
                 if let Some(span) = &mirror.trace {
                     span.inject(&mut headers);
                 }
-                let response = client
+                let mut req = client
                     .request(mirror.header.method.clone(), url)
                     .headers(headers)
-                    .header("Host", host_header)
-                    .header("x-rgnix-mirror", "true")
-                    .body(mirror.body.to_vec())
-                    .send()
-                    .await?;
+                    .header("x-rgnix-mirror", "true");
+                // Avoid emitting a conflicting Host header alongside :authority on HTTP/2.
+                if transport.protocol != crate::upstream::Protocol::Http2 {
+                    req = req.header("Host", host_header);
+                }
+                if !mirror.body.is_empty() {
+                    req = req.body(mirror.body.to_vec());
+                }
+                let response = req.send().await?;
                 if let Some(span) = &mut mirror.trace {
                     span.status = Some(response.status().as_u16());
                 }

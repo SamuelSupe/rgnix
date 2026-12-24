@@ -31,6 +31,8 @@ const HOST_LIMIT: usize = 1024 * 1024;
 pub const FUEL: u64 = 100_000;
 pub const FUEL_V2: u64 = 200_000;
 const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+const EPOCH_TICK_MS: u64 = 5;
+const EPOCH_DEADLINE_TICKS: u64 = 10; // ~50ms hard wall-clock ceiling per hook call
 const FAST_RESET_MEMORY_LIMIT: usize = 256 * 1024;
 const REUSE_SHARDS: usize = 16;
 const REUSE_PER_SHARD: usize = 2;
@@ -46,6 +48,9 @@ pub(crate) const FORBIDDEN_TRANSPORT_HEADERS: &[&str] = &[
     "te",
     "keep-alive",
     "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "http2-settings",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,10 +100,39 @@ impl std::fmt::Display for PendingCompilation {
 }
 impl std::error::Error for PendingCompilation {}
 
+static EPOCH_ENGINES: OnceLock<Arc<Mutex<Vec<Weak<Engine>>>>> = OnceLock::new();
+
+fn register_epoch_engine(engine: &Arc<Engine>) {
+    let list = EPOCH_ENGINES.get_or_init(|| {
+        let engines = Arc::new(Mutex::new(Vec::<Weak<Engine>>::new()));
+        let bg = engines.clone();
+        let _ = std::thread::Builder::new()
+            .name("rgnix-wasm-epoch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(EPOCH_TICK_MS));
+                    let mut guard = bg.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|weak| {
+                        if let Some(eng) = weak.upgrade() {
+                            eng.increment_epoch();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        engines
+    });
+    let mut guard = list.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(engine));
+}
+
 pub struct Compiler {
     pub(crate) changed: tokio::sync::Notify,
     pub(crate) generation: std::sync::atomic::AtomicU64,
-    engine: Engine,
+    engine: Arc<Engine>,
     cache: Mutex<HashMap<[u8; 32], Cached>>,
     build_lock: Mutex<()>,
     queue: OnceLock<Arc<queue::Queue>>,
@@ -119,7 +153,7 @@ pub struct CompiledScript {
     pub abi: PluginAbi,
     pub has_response_hook: bool,
     pub(crate) fast_request: Option<Arc<fast::FastRequestPlan>>,
-    engine: Engine,
+    engine: Arc<Engine>,
     instance_pre: InstancePre<Host>,
     constants: Arc<str>,
     requires_memory: bool,
@@ -170,7 +204,11 @@ pub(crate) fn apply_header_ops(headers: &mut http::HeaderMap, ops: &[HeaderOp]) 
                     http::header::HeaderName::from_bytes(name.as_bytes()),
                     http::HeaderValue::from_str(val),
                 ) {
-                    headers.append(hn, hv);
+                    if hn == http::header::HOST {
+                        headers.insert(hn, hv);
+                    } else {
+                        headers.append(hn, hv);
+                    }
                 }
             }
             HeaderOp::Remove(name) => {
@@ -342,6 +380,7 @@ impl Compiler {
         config
             .strategy(Strategy::Cranelift)
             .consume_fuel(true)
+            .epoch_interruption(true)
             .max_wasm_stack(256 * 1024);
         if let Some(capacity) = capacity {
             let mut pool = PoolingAllocationConfig::new();
@@ -359,10 +398,12 @@ impl Compiler {
                 .memory_guard_size(64 * 1024)
                 .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         }
+        let engine = Arc::new(Engine::new(&config)?);
+        register_epoch_engine(&engine);
         Ok(Self {
             changed: tokio::sync::Notify::new(),
             generation: std::sync::atomic::AtomicU64::new(0),
-            engine: Engine::new(&config)?,
+            engine,
             cache: Mutex::new(HashMap::new()),
             build_lock: Mutex::new(()),
             queue: OnceLock::new(),
@@ -638,6 +679,7 @@ impl Compiler {
             let dummy_host = Host::new_empty(constants.clone().unwrap_or_default(), abi);
             let mut probe_store = Store::new(&self.engine, dummy_host);
             probe_store.limiter(|h| &mut h.limits);
+            probe_store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
             probe_store.set_fuel(match abi {
                 PluginAbi::V1 => FUEL,
                 PluginAbi::V2 => FUEL_V2,
@@ -815,15 +857,28 @@ impl CompiledScript {
         host.allocated = initial;
         let mut store = Store::new(&self.engine, host);
         store.limiter(|host| &mut host.limits);
+        store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
         store.set_fuel(fuel)?;
-        let instance = match self.instance_pre.instantiate(&mut store) {
-            Ok(instance) => instance,
-            Err(first_err) => {
-                if self.evict_idle_reusable() > 0 {
-                    self.instance_pre.instantiate(&mut store)?
-                } else {
-                    return Err(first_err);
+        let instance = {
+            let mut last_err = None;
+            let mut created = None;
+            for _ in 0..4 {
+                match self.instance_pre.instantiate(&mut store) {
+                    Ok(instance) => {
+                        created = Some(instance);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if self.evict_idle_reusable() == 0 {
+                            break;
+                        }
+                    }
                 }
+            }
+            match created {
+                Some(instance) => instance,
+                None => return Err(last_err.unwrap()),
             }
         };
         let cached_memory = instance.get_memory(&mut store, "memory");
@@ -941,6 +996,7 @@ impl CompiledScript {
                 host.request = request;
                 host.phase_ctx = phase_ctx;
                 host.allocated = initial;
+                exec.store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
                 exec.store.set_fuel(fuel)?;
                 return Ok(exec);
             }
@@ -1122,10 +1178,14 @@ impl Execution {
                 reason: reply.reason,
             };
         }
-        let expected = match host.outcome.decision {
-            Decision::Pass => 0,
-            Decision::Proxy(_) => 1,
-            Decision::Reply { .. } => 2,
+        let expected = if host.reply_in_progress.is_some() {
+            2
+        } else {
+            match host.outcome.decision {
+                Decision::Pass => 0,
+                Decision::Proxy(_) => 1,
+                Decision::Reply { .. } => 2,
+            }
         };
         ensure!(
             action == expected,
@@ -1213,6 +1273,7 @@ impl Execution {
         host.outcome.metrics.clear();
         host.logs.clear();
         host.dropped_logs = 0;
+        self.store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
         self.store.set_fuel(fuel)?;
         on_response.call(&mut self.store)?;
         let host = self.store.data_mut();
@@ -1284,9 +1345,40 @@ fn overlay_nth<'a>(
 }
 
 #[inline]
+fn overlay_nth_bytes<'a>(
+    base_count: usize,
+    base_nth: impl FnOnce(usize) -> Option<&'a [u8]>,
+    ops: &'a [HeaderOp],
+    name: &str,
+    idx: usize,
+) -> Option<&'a [u8]> {
+    let (use_base, set_val, tail) = overlay_tail(ops, name);
+    let head_len = if use_base {
+        if idx < base_count {
+            return base_nth(idx);
+        }
+        base_count
+    } else if let Some(val) = set_val {
+        if idx == 0 {
+            return Some(val.as_bytes());
+        }
+        1
+    } else {
+        0
+    };
+    let tail_idx = idx - head_len;
+    tail.iter()
+        .filter_map(|op| match op {
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => Some(v.as_bytes()),
+            _ => None,
+        })
+        .nth(tail_idx)
+}
+
+#[inline]
 pub(crate) fn effective_header_count(base: &RequestHeaders, ops: &[HeaderOp], name: &str) -> usize {
     let base_count = if overlay_tail(ops, name).0 {
-        base.count_all(name)
+        base.count_raw_all(name)
     } else {
         0
     };
@@ -1294,6 +1386,23 @@ pub(crate) fn effective_header_count(base: &RequestHeaders, ops: &[HeaderOp], na
 }
 
 #[inline]
+pub(crate) fn effective_header_nth_bytes<'a>(
+    base: &'a RequestHeaders,
+    ops: &'a [HeaderOp],
+    name: &str,
+    idx: usize,
+) -> Option<&'a [u8]> {
+    let (use_base, _, _) = overlay_tail(ops, name);
+    let base_count = if use_base {
+        base.count_raw_all(name)
+    } else {
+        0
+    };
+    overlay_nth_bytes(base_count, |i| base.nth_raw_bytes(name, i), ops, name, idx)
+}
+
+#[inline]
+#[allow(dead_code)]
 pub(crate) fn effective_header_nth<'a>(
     base: &'a RequestHeaders,
     ops: &'a [HeaderOp],
@@ -1366,11 +1475,7 @@ pub(crate) fn effective_resp_header_count(
 ) -> usize {
     let base_count = if overlay_tail(ops, name).0 {
         match map {
-            Some(m) => m
-                .get_all(name)
-                .iter()
-                .filter(|v| v.to_str().is_ok())
-                .count(),
+            Some(m) => m.get_all(name).iter().count(),
             None => usize::from(legacy.contains_key(name)),
         }
     } else {
@@ -1380,6 +1485,41 @@ pub(crate) fn effective_resp_header_count(
 }
 
 #[inline]
+pub(crate) fn effective_resp_header_nth_bytes<'a>(
+    map: Option<&'a http::HeaderMap>,
+    legacy: &'a BTreeMap<String, String>,
+    ops: &'a [HeaderOp],
+    name: &str,
+    idx: usize,
+) -> Option<&'a [u8]> {
+    let base_count = if overlay_tail(ops, name).0 {
+        match map {
+            Some(m) => m.get_all(name).iter().count(),
+            None => usize::from(legacy.contains_key(name)),
+        }
+    } else {
+        0
+    };
+    overlay_nth_bytes(
+        base_count,
+        |i| match map {
+            Some(m) => m
+                .get_all(name)
+                .iter()
+                .nth(i)
+                .map(http::HeaderValue::as_bytes),
+            None => (i == 0)
+                .then(|| legacy.get(name).map(String::as_bytes))
+                .flatten(),
+        },
+        ops,
+        name,
+        idx,
+    )
+}
+
+#[inline]
+#[allow(dead_code)]
 pub(crate) fn effective_resp_header_nth<'a>(
     map: Option<&'a http::HeaderMap>,
     legacy: &'a BTreeMap<String, String>,
@@ -1529,12 +1669,42 @@ pub(crate) fn validate_header_edit(
     name: &str,
     value: Option<String>,
 ) -> Result<(String, Option<String>)> {
+    validate_header_edit_inner(name, value, false, false)
+}
+
+pub(crate) fn validate_header_edit_for(
+    name: &str,
+    value: Option<String>,
+    is_response: bool,
+) -> Result<(String, Option<String>)> {
+    validate_header_edit_inner(name, value, is_response, true)
+}
+
+fn validate_header_edit_inner(
+    name: &str,
+    value: Option<String>,
+    is_response: bool,
+    check_host_value: bool,
+) -> Result<(String, Option<String>)> {
     let key = name.to_ascii_lowercase();
     http::header::HeaderName::from_bytes(key.as_bytes())?;
     ensure!(
         !FORBIDDEN_TRANSPORT_HEADERS.contains(&key.as_str()),
         "plugin cannot modify transport header {key}"
     );
+    if key == "host" {
+        ensure!(!is_response, "plugin cannot modify transport header host");
+        ensure!(value.is_some(), "plugin cannot remove Host header");
+        if check_host_value && let Some(val) = &value {
+            let auth = val
+                .parse::<http::uri::Authority>()
+                .map_err(|_| anyhow::anyhow!("invalid Host header authority"))?;
+            ensure!(
+                !auth.host().is_empty() && !val.contains('@'),
+                "invalid Host header authority"
+            );
+        }
+    }
     if let Some(val) = &value {
         ensure!(val.len() <= 8192, "header value exceeds 8 KiB");
         http::HeaderValue::from_str(val)?;
@@ -1566,6 +1736,7 @@ impl Host {
                 .memory_size(MEMORY_LIMIT)
                 .memories(1)
                 .tables(if abi == PluginAbi::V2 { 1 } else { 0 })
+                .table_elements(4096)
                 .instances(1)
                 .trap_on_grow_failure(true)
                 .build(),
@@ -1760,10 +1931,46 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 "cookie",
             ),
         };
-        let cost = (bytes / 32) as u64;
+        let base = if matches!(name, "str.regex_match" | "str.regex_replace") {
+            500u64
+        } else {
+            0u64
+        };
+        let cost = base.saturating_add((bytes / 32) as u64);
         let fuel = caller.get_fuel()?;
         ensure!(fuel >= cost, "plugin parsing/hash fuel exhausted");
         caller.set_fuel(fuel - cost)?;
+    }
+    if name == "str.regex_match" {
+        let (compiled_fresh, matched) = {
+            let host = caller.data();
+            let text = host.string(args[0])?;
+            let pattern = host.string(args[1])?;
+            let (re, fresh) = crate::regex_util::cached_arc_with_status(pattern, false)?;
+            (fresh, re.is_match(text))
+        };
+        if compiled_fresh {
+            let fuel = caller.get_fuel()?;
+            ensure!(fuel >= 10_000, "plugin regex compilation fuel exhausted");
+            caller.set_fuel(fuel - 10_000)?;
+        }
+        return Ok(i64::from(matched));
+    }
+    if name == "str.regex_replace" {
+        let (compiled_fresh, replaced) = {
+            let host = caller.data();
+            let text = host.string(args[0])?;
+            let pattern = host.string(args[1])?;
+            let replacement = host.string(args[2])?;
+            let (re, fresh) = crate::regex_util::cached_arc_with_status(pattern, false)?;
+            (fresh, re.replace_all(text, replacement, 65536)?)
+        };
+        if compiled_fresh {
+            let fuel = caller.get_fuel()?;
+            ensure!(fuel >= 10_000, "plugin regex compilation fuel exhausted");
+            caller.set_fuel(fuel - 10_000)?;
+        }
+        return caller.data_mut().put(replaced);
     }
     if matches!(
         name,
@@ -1946,7 +2153,7 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             } else {
                 None
             };
-            let (key, value) = validate_header_edit(&raw_key, raw_val)?;
+            let (key, value) = validate_header_edit_for(&raw_key, raw_val, response)?;
             host.charge(key.len() + value.as_ref().map_or(0, String::len) + 64)?;
             let op = match value {
                 Some(v) => HeaderOp::Set(key, v),
@@ -2004,21 +2211,6 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             host.put(trimmed)
         }
         "str.int_to_str" => host.put(args[0].to_string()),
-        "str.regex_match" => {
-            let text = host.string(args[0])?;
-            let pattern = host.string(args[1])?;
-            let re = crate::regex_util::cached(pattern, false)?;
-            Ok(i64::from(re.is_match(text)))
-        }
-        "str.regex_replace" => {
-            let replaced = {
-                let text = host.string(args[0])?;
-                let pattern = host.string(args[1])?;
-                let replacement = host.string(args[2])?;
-                crate::regex_util::cached(pattern, false)?.replace_all(text, replacement, 65536)?
-            };
-            host.put(replaced)
-        }
         "str.contains" => Ok(i64::from(
             host.string(args[0])?.contains(host.string(args[1])?),
         )),

@@ -41,12 +41,48 @@ fn parent_wildcard(host: &str) -> Option<String> {
     (!label.is_empty()).then(|| format!("*.{suffix}"))
 }
 
+/// Returns all ancestor wildcard patterns covering `host` under multi-label Gateway matching
+/// (e.g. `api.prod.example.com` -> `["*.prod.example.com", "*.example.com"]`,
+/// `*.prod.example.com` -> `["*.example.com"]`).
+fn ancestor_wildcards(host: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = host.strip_prefix("*.").unwrap_or(host);
+    while let Some((label, suffix)) = cur.split_once('.') {
+        if !label.is_empty() {
+            out.push(format!("*.{suffix}"));
+        }
+        cur = suffix;
+    }
+    out
+}
+
+fn covers_multilabel(pattern: &str, host: &str) -> bool {
+    if pattern == host {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let target = host.strip_prefix("*.").unwrap_or(host);
+        return target
+            .strip_suffix(suffix)
+            .and_then(|p| p.strip_suffix('.'))
+            .is_some_and(|p| !p.is_empty());
+    }
+    false
+}
+
+fn overlap_multilabel(left: &str, right: &str) -> bool {
+    covers_multilabel(left, right) || covers_multilabel(right, left)
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
 impl Domains {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.0.len() <= 4096, "at most 4096 domain grants");
-        // Distinct single-label wildcards never overlap each other, and distinct exact
-        // hosts never overlap each other. Every overlapping pair consists of one exact
-        // host `label.suffix` and its unique parent wildcard `*.suffix`.
+        // Check both single-label parent wildcards AND multi-label / wildcard-to-wildcard
+        // ancestors so Gateway API multi-label wildcard matching cannot bypass tenant grants.
         for (host, namespaces) in &self.0 {
             ensure!(
                 valid_host(host)
@@ -54,13 +90,16 @@ impl Domains {
                     && namespaces.iter().all(|n| namespace_name(n)),
                 "invalid domain grant"
             );
-            if let Some(wildcard) = parent_wildcard(host)
-                && let Some(owners) = self.0.get(&wildcard)
+            for wildcard in parent_wildcard(host)
+                .into_iter()
+                .chain(ancestor_wildcards(host))
             {
-                ensure!(
-                    namespaces == owners,
-                    "overlapping domain grants must authorize the same namespaces"
-                );
+                if let Some(owners) = self.0.get(&wildcard) {
+                    ensure!(
+                        namespaces == owners,
+                        "overlapping domain grants must authorize the same namespaces"
+                    );
+                }
             }
         }
         Ok(())
@@ -85,13 +124,13 @@ pub fn hosts(spec: &IngressSpec) -> BTreeSet<String> {
         .rules
         .iter()
         .flatten()
-        .map(|r| r.host.clone().unwrap_or_default().to_ascii_lowercase())
+        .map(|r| normalize_host(r.host.as_deref().unwrap_or("")))
         .chain(
             spec.tls
                 .iter()
                 .flatten()
                 .flat_map(|t| t.hosts.iter().flatten())
-                .map(|n| n.to_ascii_lowercase()),
+                .map(|n| normalize_host(n)),
         )
         .collect();
     if spec.default_backend.is_some() {
@@ -129,6 +168,78 @@ pub fn claim(
     }
     for host in names {
         owners.entry(host).or_insert_with(|| namespace.into());
+    }
+    Ok(())
+}
+
+/// Read-only multi-tenant domain ownership validation for Gateway API routes.
+/// Does NOT mutate `owners`; callers must invoke `commit_gateway` once the route
+/// is accepted (or programmed fail-closed) so rejected routes cannot squat domains.
+pub fn check_gateway(
+    namespace: &str,
+    hostnames: &[String],
+    grants: Option<&Domains>,
+    owners: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
+    let names: BTreeSet<String> = if hostnames.is_empty() {
+        std::iter::once(String::new()).collect()
+    } else {
+        hostnames.iter().map(|h| normalize_host(h)).collect()
+    };
+    if let Some(grants) = grants {
+        for host in &names {
+            let direct = grants.0.get(host).is_some_and(|o| o.contains(namespace));
+            let via_wc = !direct
+                && parent_wildcard(host)
+                    .into_iter()
+                    .chain(ancestor_wildcards(host))
+                    .any(|w| grants.0.get(&w).is_some_and(|o| o.contains(namespace)));
+            ensure!(
+                direct || via_wc,
+                "namespace {namespace} is not authorized for domain {host:?}"
+            );
+        }
+        return Ok(names);
+    }
+    for host in &names {
+        let conflict = if host.is_empty() {
+            owners.get("").is_some_and(|owner| owner != namespace)
+        } else {
+            owners.iter().any(|(other, owner)| {
+                !other.is_empty() && owner != namespace && overlap_multilabel(host, other)
+            })
+        };
+        ensure!(
+            !conflict,
+            "domain {host:?} belongs to another namespace; configure an explicit shared domain grant"
+        );
+    }
+    Ok(names)
+}
+
+/// Records validated Gateway host ownership after a route is programmed.
+pub fn commit_gateway(
+    namespace: &str,
+    names: BTreeSet<String>,
+    owners: &mut BTreeMap<String, String>,
+) {
+    for host in names {
+        owners.entry(host).or_insert_with(|| namespace.into());
+    }
+}
+
+/// Multi-tenant domain ownership enforcement for Gateway API routes (supports multi-label
+/// wildcard overlap detection when explicit domain grants are not configured).
+#[cfg(test)]
+pub fn claim_gateway(
+    namespace: &str,
+    hostnames: &[String],
+    grants: Option<&Domains>,
+    owners: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let names = check_gateway(namespace, hostnames, grants, owners)?;
+    if grants.is_none() {
+        commit_gateway(namespace, names, owners);
     }
     Ok(())
 }

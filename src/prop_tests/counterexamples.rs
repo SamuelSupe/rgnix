@@ -47,6 +47,7 @@ fn simple_route(id: &str, matcher: PathMatch, action: Action) -> Arc<Route> {
     Arc::new(Route {
         id: id.into(),
         metrics: Default::default(),
+        namespace: None,
         tenant: None,
         rollout: None,
         matcher,
@@ -228,8 +229,14 @@ fn ce02_xdp_scope_ports_does_not_bypass_fragment_malformed_or_unsupported_drops(
             "static u64 (*ktime_ns)(void) = (void *)5;",
             "static u64 host_ktime_ns(void) { return 1000000000ULL; }\nstatic u64 (*ktime_ns)(void) = host_ktime_ns;",
         )
+        .replace(
+            "static long (*bpf_loop)(u32, void *, void *, u64) = (void *)181;",
+            "static long host_bpf_loop(u32 n, void *fn, void *ctx, u64 f) { (void)f; long (*cb)(u32, void *) = (long (*)(u32, void *))fn; for (u32 i = 0; i < n; i++) { if (cb(i, ctx)) return (long)(i + 1); } return (long)n; }\nstatic long (*bpf_loop)(u32, void *, void *, u64) = host_bpf_loop;",
+        )
         .replace("u8 *data = (void *)(unsigned long)ctx->data;", "u8 *data = (u8 *)ctx->data;")
-        .replace("u8 *end = (void *)(unsigned long)ctx->data_end;", "u8 *end = (u8 *)ctx->data_end;");
+        .replace("u8 *end = (void *)(unsigned long)ctx->data_end;", "u8 *end = (u8 *)ctx->data_end;")
+        .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
+        .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
 
     let adapted_policy = policy_c
         .replace(

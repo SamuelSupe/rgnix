@@ -82,8 +82,6 @@ struct CoarseSleep {
     scheduled_at: std::time::Instant,
     sched_offset_ms: u64,
     coarse: bool,
-    armed: bool,
-    waker: Option<std::task::Waker>,
 }
 
 impl Future for CoarseSleep {
@@ -91,24 +89,7 @@ impl Future for CoarseSleep {
 
     #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.coarse
-            && self.armed
-            && coarse_offset_ms().saturating_add(100) < self.sched_offset_ms
-            && self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
-        {
-            return Poll::Pending;
-        }
-        let poll = self.inner.as_mut().poll(cx);
-        if poll.is_pending() {
-            self.armed = true;
-            match &mut self.waker {
-                Some(w) => w.clone_from(cx.waker()),
-                None => self.waker = Some(cx.waker().clone()),
-            }
-        } else {
-            self.armed = false;
-        }
-        poll
+        self.inner.as_mut().poll(cx)
     }
 }
 
@@ -119,8 +100,9 @@ impl hyper::rt::Timer for CoarseHyperTimer {
         let coarse = duration >= Duration::from_secs(1);
         let (deadline, sched_offset_ms) = if coarse {
             let (origin, now_ms) = coarse_clock();
-            let target_ms =
-                now_ms.saturating_add(duration.as_millis().min(u64::MAX as u128) as u64 + 100);
+            let target_ms = now_ms.saturating_add(
+                (duration.as_millis().min(u64::MAX as u128) as u64).saturating_add(100),
+            );
             (origin + Duration::from_millis(target_ms), target_ms)
         } else {
             (std::time::Instant::now() + duration, 0)
@@ -130,8 +112,6 @@ impl hyper::rt::Timer for CoarseHyperTimer {
             scheduled_at: deadline,
             sched_offset_ms,
             coarse,
-            armed: false,
-            waker: None,
         })
     }
 
@@ -140,11 +120,11 @@ impl hyper::rt::Timer for CoarseHyperTimer {
         let now = origin + Duration::from_millis(now_ms);
         let coarse = deadline.saturating_duration_since(now) >= Duration::from_secs(1);
         let (schedule, sched_offset_ms) = if coarse {
-            let sched_ms = deadline
+            let sched_ms = (deadline
                 .saturating_duration_since(origin)
                 .as_millis()
-                .min(u64::MAX as u128) as u64
-                + 100;
+                .min(u64::MAX as u128) as u64)
+                .saturating_add(100);
             (origin + Duration::from_millis(sched_ms), sched_ms)
         } else {
             (deadline, 0)
@@ -154,8 +134,6 @@ impl hyper::rt::Timer for CoarseHyperTimer {
             scheduled_at: schedule,
             sched_offset_ms,
             coarse,
-            armed: false,
-            waker: None,
         })
     }
 
@@ -194,7 +172,6 @@ impl hyper::rt::Timer for CoarseHyperTimer {
             sleep.scheduled_at = schedule;
             sleep.sched_offset_ms = sched_offset_ms;
             sleep.coarse = coarse;
-            sleep.armed = false;
             sleep.inner.as_mut().reset(Instant::from_std(schedule));
         } else {
             *sleep = self.sleep_until(new_deadline);
@@ -207,6 +184,7 @@ pub(super) const DELIVERY_TIMEOUT: u8 = 3;
 pub(crate) struct Connection {
     pub admission: Option<Arc<super::admission::Lease>>,
     pub tls: bool,
+    pub sni: Option<String>,
     pub tls_protocol: Option<&'static str>,
     pub tls_cipher: Option<&'static str>,
     pub tls_group: Option<&'static str>,
@@ -237,6 +215,7 @@ impl Default for Connection {
         Self {
             admission: None,
             tls: false,
+            sni: None,
             tls_protocol: None,
             tls_cipher: None,
             tls_group: None,
@@ -281,6 +260,10 @@ impl Connection {
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         self.read_waker.wake();
     }
+    pub fn add_stream(&self) {
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        self.read_waker.wake();
+    }
     pub fn finish_stream(&self, keepalive: Duration) {
         self.read_timeout_ms.store(
             keepalive.as_millis().min(u64::MAX as u128) as u64,
@@ -295,11 +278,17 @@ impl Connection {
         tunnels.push(Tunnel(task));
     }
     pub async fn wait_tunnel(&self) {
-        let tunnels = std::mem::take(&mut *self.tunnel.lock().unwrap_or_else(|e| e.into_inner()));
-        futures::future::join_all(tunnels.into_iter().map(|mut task| async move {
-            let _ = (&mut task.0).await;
-        }))
-        .await;
+        loop {
+            let tunnels =
+                std::mem::take(&mut *self.tunnel.lock().unwrap_or_else(|e| e.into_inner()));
+            if tunnels.is_empty() {
+                break;
+            }
+            futures::future::join_all(tunnels.into_iter().map(|mut task| async move {
+                let _ = (&mut task.0).await;
+            }))
+            .await;
+        }
     }
     pub fn queue(&self, mut request: ResponseGuard) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -462,8 +451,6 @@ impl Drop for Tunnel {
 pub(super) struct Deadline {
     timer: Option<Pin<Box<Sleep>>>,
     active: bool,
-    waker_armed: bool,
-    waker: Option<std::task::Waker>,
     duration: Duration,
     coarse_until_ms: u64,
     coarse_sched_ms: u64,
@@ -506,22 +493,11 @@ impl Deadline {
     #[inline]
     fn arm_timer(&mut self, schedule: Instant) {
         self.scheduled_at = Some(schedule);
-        self.waker_armed = false;
         if let Some(timer) = &mut self.timer {
             timer.as_mut().reset(schedule);
         } else {
             self.timer = Some(Box::pin(tokio::time::sleep_until(schedule)));
         }
-    }
-
-    #[inline]
-    fn record_waker(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
-        self.waker_armed = true;
-        match &mut self.waker {
-            Some(w) => w.clone_from(cx.waker()),
-            None => self.waker = Some(cx.waker().clone()),
-        }
-        Poll::Pending
     }
 
     #[inline]
@@ -543,13 +519,6 @@ impl Deadline {
             let reuse = self.timer.is_some()
                 && self.coarse_sched_ms >= until_ms
                 && self.coarse_sched_ms <= until_ms.saturating_add(100);
-            if reuse
-                && self.waker_armed
-                && now_ms < until_ms
-                && self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
-            {
-                return Poll::Pending;
-            }
             if !reuse {
                 let sched_ms = until_ms.saturating_add(100);
                 self.coarse_sched_ms = sched_ms;
@@ -570,7 +539,6 @@ impl Deadline {
             }
         }
         if self.timer.as_mut().unwrap().as_mut().poll(cx).is_ready() {
-            self.waker_armed = false;
             let rescheduled = if coarse {
                 let now_ms = coarse_offset_ms();
                 (self.coarse_until_ms > now_ms).then(|| {
@@ -588,13 +556,13 @@ impl Deadline {
                     self.scheduled_at = None;
                     return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
                 }
-                return self.record_waker(cx);
+                return Poll::Pending;
             }
             self.coarse_sched_ms = 0;
             self.scheduled_at = None;
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        self.record_waker(cx)
+        Poll::Pending
     }
 }
 
@@ -621,10 +589,6 @@ impl TrackedIo {
     }
     fn poll_write_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.state.read_waker.register(cx.waker());
-        if self.state.multiplexed.load(Ordering::Relaxed) {
-            self.write.clear();
-            return Poll::Pending;
-        }
         let timeout = Duration::from_millis(self.state.write_timeout_ms.load(Ordering::Relaxed));
         self.write.check(cx, timeout)
     }
@@ -719,14 +683,33 @@ impl AsyncWrite for TrackedIo {
         let result = Pin::new(&mut self.stream).poll_flush(cx);
         if result.is_pending() {
             self.state.read_waker.register(cx.waker());
+            if let Poll::Ready(Err(error)) = self.poll_write_deadline(cx) {
+                self.state.failure.store(2, Ordering::Relaxed);
+                return Poll::Ready(Err(error));
+            }
+            return Poll::Pending;
         }
+        self.write.clear();
         if matches!(result, Poll::Ready(Ok(()))) {
             self.state.flushed();
         }
         result
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        self.state.check_delivery(cx)?;
+        match Pin::new(&mut self.stream).poll_shutdown(cx) {
+            Poll::Pending => match self.poll_write_deadline(cx) {
+                Poll::Ready(Err(error)) => {
+                    self.state.failure.store(2, Ordering::Relaxed);
+                    Poll::Ready(Err(error))
+                }
+                _ => Poll::Pending,
+            },
+            ready => {
+                self.write.clear();
+                ready
+            }
+        }
     }
 }
 impl Drop for TrackedIo {
@@ -785,46 +768,122 @@ impl hyper::rt::Write for TrackedIo {
     ) -> Poll<io::Result<usize>> {
         use std::os::fd::AsRawFd;
         self.state.check_delivery(cx)?;
-        let super::tls::Stream::Plain(socket) = &self.stream.inner else {
-            return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
-        };
-        let ready = socket.poll_write_ready(cx);
-        if ready.is_pending() {
-            return self.poll_write_deadline(cx).map_ok(|_| 0);
-        }
-        if let Poll::Ready(Err(error)) = ready {
-            return Poll::Ready(Err(error));
-        }
-        let result = socket.try_io(tokio::io::Interest::WRITABLE, || {
-            let mut offset: libc::off_t = offset
+        #[cfg(feature = "io-uring")]
+        if matches!(self.stream.inner, super::tls::Stream::PlainUring(_)) {
+            let mut off: libc::off_t = offset
                 .try_into()
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            // The file and socket remain owned for this call; sendfile advances only
-            // the local offset, preserving the shared descriptor's seek position.
-            let n = unsafe {
-                libc::sendfile(socket.as_raw_fd(), file.as_raw_fd(), &mut offset, length)
+            loop {
+                let flush_or_poll = {
+                    let super::tls::Stream::PlainUring(socket) = &mut self.stream.inner else {
+                        unreachable!()
+                    };
+                    socket.poll_flush_inflight(cx)
+                };
+                match flush_or_poll {
+                    Poll::Pending => {
+                        return match self.poll_write_deadline(cx) {
+                            Poll::Ready(Err(error)) => {
+                                self.state.failure.store(2, Ordering::Relaxed);
+                                Poll::Ready(Err(error))
+                            }
+                            _ => Poll::Pending,
+                        };
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let sock_fd = {
+                    let super::tls::Stream::PlainUring(socket) = &self.stream.inner else {
+                        unreachable!()
+                    };
+                    socket.as_raw_fd()
+                };
+                let n = unsafe { libc::sendfile(sock_fd, file.as_raw_fd(), &mut off, length) };
+                if n >= 0 {
+                    self.write.clear();
+                    self.state.file_bytes(n as usize);
+                    return Poll::Ready(Ok(n as usize));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    let wait = {
+                        let super::tls::Stream::PlainUring(socket) = &mut self.stream.inner else {
+                            unreachable!()
+                        };
+                        socket.poll_write_ready(cx)
+                    };
+                    match wait {
+                        Poll::Pending => {
+                            return match self.poll_write_deadline(cx) {
+                                Poll::Ready(Err(error)) => {
+                                    self.state.failure.store(2, Ordering::Relaxed);
+                                    Poll::Ready(Err(error))
+                                }
+                                _ => Poll::Pending,
+                            };
+                        }
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Ready(Ok(())) => continue,
+                    }
+                }
+                return Poll::Ready(Err(err));
+            }
+        }
+        loop {
+            let ready = {
+                let super::tls::Stream::Plain(socket) = &self.stream.inner else {
+                    return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+                };
+                socket.poll_write_ready(cx)
             };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
+            match ready {
+                Poll::Pending => {
+                    return match self.poll_write_deadline(cx) {
+                        Poll::Ready(Err(error)) => {
+                            self.state.failure.store(2, Ordering::Relaxed);
+                            Poll::Ready(Err(error))
+                        }
+                        _ => Poll::Pending,
+                    };
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
             }
-        });
-        match result {
-            Ok(n) => {
-                self.write.clear();
-                self.state.file_bytes(n);
-                Poll::Ready(Ok(n))
+            let result = {
+                let super::tls::Stream::Plain(socket) = &self.stream.inner else {
+                    return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+                };
+                socket.try_io(tokio::io::Interest::WRITABLE, || {
+                    let mut offset: libc::off_t = offset
+                        .try_into()
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    // The file and socket remain owned for this call; sendfile advances only
+                    // the local offset, preserving the shared descriptor's seek position.
+                    let n = unsafe {
+                        libc::sendfile(socket.as_raw_fd(), file.as_raw_fd(), &mut offset, length)
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                })
+            };
+            match result {
+                Ok(n) => {
+                    self.write.clear();
+                    self.state.file_bytes(n);
+                    return Poll::Ready(Ok(n));
+                }
+                // Readiness cleared by try_io; loop so poll_write_ready re-arms or retries immediately.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Poll::Ready(Err(error)),
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let _ = socket.poll_write_ready(cx);
-                self.poll_write_deadline(cx).map_ok(|_| 0)
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Err(error) => Poll::Ready(Err(error)),
         }
     }
 }

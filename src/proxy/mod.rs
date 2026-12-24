@@ -28,6 +28,8 @@ pub struct Context {
     uri: Option<String>,
     edits: script::Edits,
     execution: Option<script::Execution>,
+    pending_response_edits: Option<Vec<script::HeaderOp>>,
+    response_plugin_ran: bool,
     phase_ctx: Option<Box<[u8]>>,
     started: Instant,
     status: u16,
@@ -96,6 +98,40 @@ pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Co
             return Ok(std::borrow::Cow::Borrowed(path));
         }
     }
+    let has_encoded_slash = bytes
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1] == b'2' && (w[2] == b'f' || w[2] == b'F'));
+    if has_encoded_slash {
+        // RFC 3986 §2.2 & §5.2.4: `%2f` is a reserved delimiter and must not participate in
+        // dot-segment traversal or empty-slash ambiguity across proxy/backend parsers.
+        for seg in path.split('/') {
+            let seg_dec = if seg.as_bytes().contains(&b'%') {
+                let mut i = 0;
+                let sb = seg.as_bytes();
+                while i < sb.len() {
+                    if sb[i] == b'%' {
+                        anyhow::ensure!(
+                            i + 2 < sb.len()
+                                && sb[i + 1].is_ascii_hexdigit()
+                                && sb[i + 2].is_ascii_hexdigit(),
+                            "invalid percent escape"
+                        );
+                        i += 2;
+                    }
+                    i += 1;
+                }
+                percent_encoding::percent_decode_str(seg).decode_utf8()?
+            } else {
+                std::borrow::Cow::Borrowed(seg)
+            };
+            anyhow::ensure!(
+                !matches!(seg_dec.as_ref(), "." | "..")
+                    && !seg_dec.contains("//")
+                    && !seg_dec.split('/').any(|s| matches!(s, "." | "..")),
+                "ambiguous encoded slash in path"
+            );
+        }
+    }
     let decoded = if bytes.contains(&b'%') {
         let mut i = 0;
         while i < bytes.len() {
@@ -118,6 +154,12 @@ pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Co
         decoded.starts_with('/') && !decoded.contains(['\0', '\\', '\r', '\n']),
         "invalid path"
     );
+    if has_encoded_slash {
+        anyhow::ensure!(
+            !decoded.contains("//") && !decoded.split('/').any(|c| matches!(c, "." | "..")),
+            "ambiguous encoded slash in path"
+        );
+    }
     if !decoded.contains("//") && !decoded.split('/').any(|c| matches!(c, "." | "..")) {
         Ok(decoded)
     } else {
@@ -169,6 +211,8 @@ impl Proxy {
             uri: None,
             edits: script::Edits::default(),
             execution: None,
+            pending_response_edits: None,
+            response_plugin_ran: false,
             phase_ctx: None,
             started: Instant::now(),
             status: 0,
@@ -206,11 +250,19 @@ impl Proxy {
 
 pub(crate) fn validate_connection_header(headers: &http::HeaderMap) -> Result<()> {
     for value in headers.get_all(http::header::CONNECTION) {
-        let Ok(text) = value.to_str() else {
-            continue;
-        };
-        for raw in text.as_bytes().split(|&b| b == b',') {
+        let bytes = value.as_bytes();
+        // RFC 9110 §7.6.1: Connection lists HTTP token field names; reject obs-text/non-ASCII.
+        if !bytes.is_ascii() {
+            return Err(error(400, "invalid Connection header"));
+        }
+        for raw in bytes.split(|&b| b == b',') {
             let trimmed = raw.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if http::header::HeaderName::from_bytes(trimmed).is_err() {
+                return Err(error(400, "invalid Connection header token"));
+            }
             if trimmed.eq_ignore_ascii_case(b"content-length")
                 || trimmed.eq_ignore_ascii_case(b"transfer-encoding")
                 || trimmed.eq_ignore_ascii_case(b"host")
@@ -223,6 +275,210 @@ pub(crate) fn validate_connection_header(headers: &http::HeaderMap) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Validates HTTP/1.1 `Transfer-Encoding` request headers. Only a single `chunked`
+/// coding is decoded by rgnix; duplicate `chunked` is rejected with `400` and any
+/// other transfer-coding (e.g. `gzip, chunked`) is rejected with `501` per RFC 9112 §6.1.
+pub(crate) fn validate_request_transfer_encoding(headers: &http::HeaderMap) -> Result<()> {
+    let mut chunked_count = 0usize;
+    for value in headers.get_all(http::header::TRANSFER_ENCODING) {
+        let bytes = value.as_bytes();
+        if !bytes.is_ascii() {
+            return Err(error(400, "invalid Transfer-Encoding header"));
+        }
+        for raw in bytes.split(|&b| b == b',') {
+            let trimmed = raw.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !trimmed.eq_ignore_ascii_case(b"chunked") {
+                return Err(error(501, "unsupported Transfer-Encoding coding"));
+            }
+            chunked_count += 1;
+            if chunked_count > 1 {
+                return Err(error(400, "duplicate chunked Transfer-Encoding"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// RFC 9110 §6.5.1 forbidden response trailer field names (strict superset of
+/// `is_forbidden_trailer`).
+pub(crate) fn is_forbidden_response_trailer(name: &http::HeaderName) -> bool {
+    is_forbidden_trailer(name)
+        || matches!(
+            name.as_str(),
+            "set-cookie"
+                | "vary"
+                | "cache-control"
+                | "content-encoding"
+                | "content-type"
+                | "content-range"
+                | "location"
+                | "www-authenticate"
+                | "age"
+                | "expires"
+                | "date"
+        )
+}
+
+pub(crate) fn filter_response_trailer_map(trailers: &mut http::HeaderMap) {
+    let drop_names: Vec<http::HeaderName> = trailers
+        .keys()
+        .filter(|name| is_forbidden_response_trailer(name))
+        .cloned()
+        .collect();
+    for name in drop_names {
+        trailers.remove(name);
+    }
+}
+
+pub(crate) fn filter_response_trailer_header(
+    headers: &http::HeaderMap,
+) -> Option<http::HeaderValue> {
+    let mut kept = Vec::new();
+    for value in headers.get_all(http::header::TRAILER) {
+        for raw in value.as_bytes().split(|&b| b == b',') {
+            let tok = raw.trim_ascii();
+            if tok.is_empty() {
+                continue;
+            }
+            let Ok(name) = http::header::HeaderName::from_bytes(tok) else {
+                continue;
+            };
+            if is_forbidden_response_trailer(&name) {
+                continue;
+            }
+            if !kept.contains(&name) {
+                kept.push(name);
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let joined = kept
+        .iter()
+        .map(http::HeaderName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    http::HeaderValue::from_str(&joined).ok()
+}
+
+/// RFC 9110 §6.5.1 forbidden trailer field names that must never be forwarded
+/// or declared in `Trailer` headers.
+pub(crate) fn is_forbidden_trailer(name: &http::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "upgrade"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "host"
+            | "authorization"
+            | "content-length"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "expect"
+    )
+}
+
+pub(crate) fn filter_trailer_map(trailers: &mut http::HeaderMap, blocked: &[http::HeaderName]) {
+    let drop_names: Vec<http::HeaderName> = trailers
+        .keys()
+        .filter(|name| is_forbidden_trailer(name) || blocked.contains(name))
+        .cloned()
+        .collect();
+    for name in drop_names {
+        trailers.remove(name);
+    }
+}
+
+pub(crate) fn filter_trailer_header_values(
+    headers: &http::HeaderMap,
+    blocked: &[http::HeaderName],
+) -> Option<http::HeaderValue> {
+    let mut kept = Vec::new();
+    for value in headers.get_all(http::header::TRAILER) {
+        for raw in value.as_bytes().split(|&b| b == b',') {
+            let tok = raw.trim_ascii();
+            if tok.is_empty() {
+                continue;
+            }
+            let Ok(name) = http::header::HeaderName::from_bytes(tok) else {
+                continue;
+            };
+            if is_forbidden_trailer(&name) || blocked.contains(&name) {
+                continue;
+            }
+            if !kept.contains(&name) {
+                kept.push(name);
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let joined = kept
+        .iter()
+        .map(http::HeaderName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    http::HeaderValue::from_str(&joined).ok()
+}
+
+/// Verifies RFC 9110 §15.5.21 / RFC 9113 §9.1.1 SNI-to-Host binding on TLS listeners.
+/// Returns `false` (421 Misdirected Request) when the request host selects a withdrawn/expired
+/// certificate, a different TLS certificate than the negotiated SNI, or (when
+/// `require_same_client_auth` is true, i.e. OpenSSL TCP listeners) a different mTLS policy.
+/// HTTP/3 negotiates a listener-wide CA union and enforces per-host `client_auth.authorize`
+/// immediately after this check.
+pub(crate) fn tls_sni_matches_host(
+    snapshot: &RuntimeSnapshot,
+    listener: SocketAddr,
+    sni: &str,
+    request_host: &str,
+    require_same_client_auth: bool,
+) -> bool {
+    let Some(req_tls) = snapshot.indexed_tls_host(listener, request_host) else {
+        return false;
+    };
+    let Some(req_cert) = req_tls.certificate.as_ref() else {
+        return false;
+    };
+    if req_cert.valid_time().is_err() {
+        return false;
+    }
+    let Some(sni_tls) = snapshot.indexed_tls_host(listener, sni) else {
+        return false;
+    };
+    if std::ptr::eq(sni_tls, req_tls) {
+        return true;
+    }
+    if require_same_client_auth
+        && (sni_tls.client_auth.mode != req_tls.client_auth.mode
+            || sni_tls.client_auth.store_id != req_tls.client_auth.store_id)
+    {
+        return false;
+    }
+    let Some(sni_cert) = sni_tls.certificate.as_ref() else {
+        return false;
+    };
+    if Arc::ptr_eq(sni_cert, req_cert) {
+        return true;
+    }
+    match (
+        sni_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
+        req_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
+    ) {
+        (Ok(a), Ok(b)) => a.as_ref() == b.as_ref(),
+        _ => false,
+    }
 }
 
 pub(crate) fn request_host_from_field<'a>(
@@ -350,8 +606,11 @@ pub(crate) fn encode_path(path: &str) -> String {
         .add(b'?')
         .add(b'<')
         .add(b'>')
+        .add(b'\\')
+        .add(b'^')
         .add(b'`')
         .add(b'{')
+        .add(b'|')
         .add(b'}');
     percent_encoding::utf8_percent_encode(path, ESCAPE).to_string()
 }
@@ -366,8 +625,11 @@ pub(crate) fn encode_configured_path(path: &str) -> String {
         .add(b'?')
         .add(b'<')
         .add(b'>')
+        .add(b'\\')
+        .add(b'^')
         .add(b'`')
         .add(b'{')
+        .add(b'|')
         .add(b'}');
     let bytes = path.as_bytes();
     let mut out = String::with_capacity(path.len());
@@ -461,10 +723,7 @@ pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present:
             }
         };
         for value in headers.get_all(header::CONNECTION) {
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            let bytes = text.as_bytes();
+            let bytes = value.as_bytes();
             if !bytes.contains(&b',') {
                 push_token(bytes);
                 continue;
@@ -537,6 +796,13 @@ fn expand(input: &str, ctx: &Context, _tls: bool, proxy_host: &str) -> String {
         tls_curve: ctx.tls_group.unwrap_or(""),
     }
     .expand(&input, proxy_host)
+}
+
+pub(crate) fn https_redirect_checked(host: &str, uri: &str, port: u16) -> Option<String> {
+    if host.trim().is_empty() {
+        return None;
+    }
+    Some(https_redirect(host, uri, port))
 }
 
 pub(crate) fn https_redirect(host: &str, uri: &str, port: u16) -> String {

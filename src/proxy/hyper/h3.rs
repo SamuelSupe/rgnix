@@ -148,18 +148,20 @@ async fn serve(
         .and_then(|data| data.downcast::<super::h3_tls::HandshakeData>().ok())
         .ok_or_else(|| anyhow::anyhow!("HTTP/3 TLS handshake metadata missing"))?;
     let snapshot = listener.shared.snapshot.load_full();
-    // A resumed TLS handshake can skip certificate resolution. Apply expiry and
-    // withdrawal checks before accepting application streams in that case too.
-    let certificate = snapshot
-        .indexed_tls_host(listener.address, hello.server_name.as_deref().unwrap_or(""))
-        .and_then(|host| host.certificate.as_ref());
+    // A resumed TLS handshake can skip certificate resolution. Apply expiry,
+    // withdrawal, and mTLS checks before accepting application streams in that case too.
+    let tls_host =
+        snapshot.indexed_tls_host(listener.address, hello.server_name.as_deref().unwrap_or(""));
+    let certificate = tls_host.and_then(|host| host.certificate.as_ref());
     if certificate.is_none_or(|cert| cert.valid_time().is_err()) {
         connection.close(0u32.into(), b"TLS certificate unavailable");
         anyhow::bail!("HTTP/3 certificate expired or withdrawn");
     }
-    drop(snapshot);
     let mut state = Connection::default();
     state.tls = true;
+    state.sni = Some(
+        crate::certificates::normalize_sni(hello.server_name.as_deref().unwrap_or("")).into_owned(),
+    );
     state.tls_protocol = Some("TLSv1.3");
     state.tls_group = hello
         .negotiated_key_exchange_group
@@ -182,12 +184,27 @@ async fn serve(
             chain,
         )));
     }
+    if let Some(host) = tls_host
+        && !host.client_auth.authorize(
+            state
+                .client_certificate
+                .as_ref()
+                .and_then(|c| c.downcast_ref()),
+        )
+    {
+        connection.close(0u32.into(), b"client certificate required or rejected");
+        anyhow::bail!("HTTP/3 client certificate rejected");
+    }
+    drop(snapshot);
     let state = Arc::new(state);
     let mut server = h3::server::builder()
         .max_field_section_size(65536)
         .enable_extended_connect(true)
         .build(h3_quinn::Connection::new(connection.clone()))
         .await?;
+    // Per-connection cap on concurrent header resolutions prevents one malicious QUIC
+    // connection from exhausting the global `headers` semaphore and closing innocent peers.
+    let conn_headers = Arc::new(tokio::sync::Semaphore::new(32));
     let mut streams = tokio::task::JoinSet::new();
     let mut draining = false;
     loop {
@@ -195,12 +212,21 @@ async fn serve(
             _ = shutdown.changed(), if !draining => { server.shutdown(0).await?; draining = true; }
             Some(result) = streams.join_next(), if !streams.is_empty() => { if let Err(error) = result { log::error!("HTTP/3 request task: {error}"); } },
             request = server.accept() => {
-                let Some(resolver) = request? else { break; };
-                let Ok(permit) = headers.clone().try_acquire_owned() else { connection.close(quinn::VarInt::from_u64(h3::error::Code::H3_EXCESSIVE_LOAD.value())?, b"header budget"); break; };
+                let Some(mut resolver) = request? else { break; };
+                let Ok(conn_permit) = conn_headers.clone().try_acquire_owned() else {
+                    resolver.frame_stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
+                    continue;
+                };
+                let Ok(permit) = headers.clone().try_acquire_owned() else {
+                    drop(conn_permit);
+                    resolver.frame_stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
+                    continue;
+                };
                 let listener = listener.clone(); let state = state.clone();
                 streams.spawn(async move {
                     let resolved = tokio::time::timeout(header_timeout, resolver.resolve_request()).await;
                     drop(permit);
+                    drop(conn_permit);
                     match resolved {
                     Ok(Ok((mut request, stream))) => {
                         *request.version_mut() = http::Version::HTTP_3;
@@ -214,6 +240,7 @@ async fn serve(
         }
     }
     while streams.join_next().await.is_some() {}
+    state.wait_tunnel().await;
     Ok(())
 }
 
@@ -259,7 +286,20 @@ async fn handle(
     if request.method() == http::Method::CONNECT {
         return handle_tunnel(request, stream, listener, peer, state).await;
     }
-    let expected = parse_h3_content_length(request.headers())?;
+    let mut stream = stream;
+    let expected = match parse_h3_content_length(request.headers()) {
+        Ok(expected) => expected,
+        Err(error) => {
+            stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+            return Err(error);
+        }
+    };
+    if let Some(len) = expected {
+        // Deduplicate validated duplicate Content-Length headers before forwarding.
+        request
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, len.into());
+    }
     let (mut send, receive) = stream.split();
     let input = futures::stream::try_unfold(
         (receive, false, 0u64),
@@ -359,8 +399,11 @@ async fn deliver(
                     tokio::time::timeout(timeout, send.send_data(data)).await??;
                 }
                 Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        tokio::time::timeout(timeout, send.send_trailers(trailers)).await??;
+                    if let Ok(mut trailers) = frame.into_trailers() {
+                        crate::proxy::filter_response_trailer_map(&mut trailers);
+                        if !trailers.is_empty() {
+                            tokio::time::timeout(timeout, send.send_trailers(trailers)).await??;
+                        }
                     }
                 }
             }
@@ -429,6 +472,7 @@ async fn handle_tunnel(
         receive.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
         return result;
     };
+    let recv_in_flight = std::sync::atomic::AtomicBool::new(false);
     let transfer = async {
         let (parts, _) = response.into_parts();
         tokio::time::timeout(
@@ -441,11 +485,30 @@ async fn handle_tunnel(
             .send(client)
             .map_err(|_| anyhow::anyhow!("HTTP/3 tunnel cancelled before acceptance"))?;
         let (mut reader, mut writer) = tokio::io::split(bridge);
+        let activity = Arc::new(tokio::sync::Notify::new());
+        let incoming_activity = activity.clone();
         let incoming = async {
             use tokio::io::AsyncWriteExt;
-            while let Some(mut data) =
-                tokio::time::timeout(settings.read, receive.recv_data()).await??
-            {
+            loop {
+                let mut idle = std::pin::pin!(tokio::time::sleep(settings.read));
+                let mut recv_fut = std::pin::pin!(receive.recv_data());
+                recv_in_flight.store(true, std::sync::atomic::Ordering::Relaxed);
+                let next = loop {
+                    tokio::select! {
+                        res = &mut recv_fut => {
+                            recv_in_flight.store(false, std::sync::atomic::Ordering::Relaxed);
+                            break res?;
+                        }
+                        _ = incoming_activity.notified() => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + settings.read);
+                        }
+                        _ = &mut idle => anyhow::bail!("HTTP/3 tunnel idle timeout"),
+                    }
+                };
+                let Some(mut data) = next else {
+                    break;
+                };
+                incoming_activity.notify_one();
                 while data.has_remaining() {
                     let bytes = data.chunk();
                     tokio::time::timeout(settings.read, writer.write_all(bytes)).await??;
@@ -456,6 +519,7 @@ async fn handle_tunnel(
             writer.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
+        let outgoing_activity = activity;
         let outgoing = async {
             use tokio::io::AsyncReadExt;
             let mut buffer = vec![0; 16384];
@@ -464,6 +528,7 @@ async fn handle_tunnel(
                 if n == 0 {
                     break;
                 }
+                outgoing_activity.notify_one();
                 tokio::time::timeout(
                     settings.write,
                     send.send_data(Bytes::copy_from_slice(&buffer[..n])),
@@ -491,7 +556,13 @@ async fn handle_tunnel(
     };
     if result.is_err() {
         send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        receive.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        // h3-quinn moves its inner RecvStream into an internal read future while
+        // `recv_data()` is pending; calling `stop_sending()` after dropping a
+        // pending `recv_data()` panics with `Option::unwrap()`. Dropping `receive`
+        // still sends QUIC STOP_SENDING cleanly via `quinn::RecvStream::drop`.
+        if !recv_in_flight.load(std::sync::atomic::Ordering::Relaxed) {
+            receive.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
     }
     let _ = delivered.send(result.is_ok());
     result?;

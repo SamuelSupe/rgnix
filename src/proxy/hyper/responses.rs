@@ -11,7 +11,6 @@ use std::{
     sync::Arc,
     task::{Context as TaskContext, Poll},
 };
-use tokio::io::AsyncSeekExt;
 
 pub(super) fn reply(status: u16, text: String, location: Option<String>) -> Response<Payload> {
     let text = if [204, 304].contains(&status) {
@@ -101,6 +100,7 @@ pub(crate) fn prepare(
     ctx.status = response.status().as_u16();
     if let Some(route) = &ctx.route
         && ctx.execution.is_none()
+        && ctx.pending_response_edits.is_none()
         && !route.script.as_ref().is_some_and(|s| s.has_response_hook)
         && ctx.affinity_cookie.is_none()
         && route.settings.gateway.is_none()
@@ -130,13 +130,16 @@ pub(crate) fn prepare(
     let mut head = parts;
     proxy.response_headers(&mut head, ctx)?;
     let policy = ctx.route.as_ref().map(|r| &r.settings.compression);
-    if let Some(policy) = policy.filter(|p| p.gzip > 0 || p.brotli > 0) {
+    let is_upgrade = head.status == http::StatusCode::SWITCHING_PROTOCOLS
+        || (ctx.request.method == "CONNECT" && head.status.is_success());
+    if !is_upgrade && let Some(policy) = policy.filter(|p| p.gzip > 0 || p.brotli > 0) {
         let headers = ctx.request.headers.http_headers();
         let method = ctx.request.method.parse().unwrap_or(http::Method::GET);
-        if let Some(encoding) =
-            crate::compression::selected_encoding(&method, &headers, &head, policy)
+        if let Some(negotiated) =
+            crate::compression::negotiate_encoding(&method, &headers, &head, policy)
         {
-            let compression = crate::compression::Encoder::new(encoding, policy, &mut head)?;
+            let compression =
+                crate::compression::Encoder::from_negotiated(negotiated, policy, &mut head)?;
             let inner = std::mem::replace(&mut body, Payload::Full(Full::new(Bytes::new())));
             body = Payload::Stream(Box::pin(Encoded {
                 inner,
@@ -144,6 +147,8 @@ pub(crate) fn prepare(
                 trailer: None,
                 ended: false,
             }));
+        } else {
+            crate::compression::apply_metadata_headers(&method, &headers, &mut head, policy)?;
         }
     }
     *response = Response::from_parts(head, body);
@@ -229,13 +234,7 @@ pub(super) async fn file(
     } else if let Some(initial) = initial {
         Payload::Full(Full::new(initial))
     } else {
-        let mut file = tokio::fs::File::from_std(file.file);
-        if selected.start > 0 {
-            file.seek(std::io::SeekFrom::Start(selected.start))
-                .await
-                .map_err(|e| error(500, e.to_string()))?;
-        }
-        super::buffering::file_payload(file, selected.length, ())
+        super::buffering::file_payload_std(file.file, selected.start, selected.length, ())
     };
     let mut response = Response::new(body);
     *response.status_mut() = selected.response.status;

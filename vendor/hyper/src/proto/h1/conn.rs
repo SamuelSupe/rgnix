@@ -644,6 +644,9 @@ where
 
     #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
     pub(crate) fn write_informational(&mut self, response: http::Response<()>) {
+        if self.state.version != Version::HTTP_11 {
+            return;
+        }
         debug_assert!(T::should_read_first() && self.can_write_head());
         let buf = self.io.headers_buf();
         buf.extend_from_slice(b"HTTP/1.1 ");

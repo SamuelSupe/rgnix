@@ -4,7 +4,10 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Response, body::Frame};
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -13,11 +16,80 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
 };
 
+const DEFAULT_MAX_GLOBAL_RESPONSE_SPOOL: u64 = 1024 * 1024 * 1024;
+static GLOBAL_SPOOL_USED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_SPOOL_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_MAX_GLOBAL_RESPONSE_SPOOL);
+
+#[cfg(test)]
+pub(crate) fn set_global_spool_limit_for_test(limit: u64) -> u64 {
+    GLOBAL_SPOOL_LIMIT.swap(limit, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+pub(crate) fn global_spool_used_for_test() -> u64 {
+    GLOBAL_SPOOL_USED.load(Ordering::Acquire)
+}
+
+struct SpoolReservation {
+    bytes: AtomicU64,
+    #[cfg(not(unix))]
+    _temporary: tempfile::NamedTempFile,
+}
+impl SpoolReservation {
+    fn new(#[cfg(not(unix))] temporary: tempfile::NamedTempFile) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: AtomicU64::new(0),
+            #[cfg(not(unix))]
+            _temporary: temporary,
+        })
+    }
+    fn try_reserve(&self, extra: u64) -> bool {
+        let limit = GLOBAL_SPOOL_LIMIT.load(Ordering::Acquire);
+        let mut cur = GLOBAL_SPOOL_USED.load(Ordering::Acquire);
+        loop {
+            if cur.saturating_add(extra) > limit {
+                return false;
+            }
+            match GLOBAL_SPOOL_USED.compare_exchange_weak(
+                cur,
+                cur + extra,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.bytes.fetch_add(extra, Ordering::Relaxed);
+                    return true;
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+impl Drop for SpoolReservation {
+    fn drop(&mut self) {
+        let held = self.bytes.load(Ordering::Relaxed);
+        if held > 0 {
+            GLOBAL_SPOOL_USED.fetch_sub(held, Ordering::AcqRel);
+        }
+    }
+}
+
+enum SpoolWriterFile {
+    Tokio(tokio::fs::File),
+    Uring(Arc<std::fs::File>),
+}
+
+enum SpoolReaderFile {
+    Tokio(tokio::fs::File),
+    Uring(Arc<std::fs::File>),
+}
+
 enum Chunk {
     Memory(Bytes, Option<OwnedSemaphorePermit>),
     Disk {
+        offset: u64,
         length: usize,
-        first: Option<(tokio::fs::File, Arc<tempfile::NamedTempFile>)>,
+        first: Option<(SpoolReaderFile, Arc<SpoolReservation>)>,
     },
     Trailers(http::HeaderMap),
     Failure(BoxError),
@@ -31,8 +103,8 @@ impl Drop for Abort {
 }
 struct Reader {
     receive: mpsc::Receiver<Chunk>,
-    file: Option<tokio::fs::File>,
-    temporary: Option<Arc<tempfile::NamedTempFile>>,
+    file: Option<SpoolReaderFile>,
+    reservation: Option<Arc<SpoolReservation>>,
     _task: Abort,
     finished: bool,
 }
@@ -109,7 +181,7 @@ fn spawn_buffered_response(
     let reader = Reader {
         receive,
         file: None,
-        temporary: None,
+        reservation: None,
         _task: Abort(task.abort_handle()),
         finished: false,
     };
@@ -122,19 +194,26 @@ fn spawn_buffered_response(
                 drop(permit);
                 Frame::data(bytes)
             }
-            Some(Chunk::Disk { length, first }) => {
-                if let Some((file, temporary)) = first {
+            Some(Chunk::Disk {
+                offset,
+                length,
+                first,
+            }) => {
+                if let Some((file, reservation)) = first {
                     reader.file = Some(file);
-                    reader.temporary = Some(temporary);
+                    reader.reservation = Some(reservation);
                 }
-                let mut bytes = vec![0; length];
-                reader
-                    .file
-                    .as_mut()
-                    .ok_or("missing response spool")?
-                    .read_exact(&mut bytes)
-                    .await?;
-                Frame::data(Bytes::from(bytes))
+                let bytes = match reader.file.as_mut().ok_or("missing response spool")? {
+                    SpoolReaderFile::Uring(file) => {
+                        crate::io_uring::fs::read_exact_at(file.clone(), offset, length).await?
+                    }
+                    SpoolReaderFile::Tokio(file) => {
+                        let mut bytes = vec![0; length];
+                        file.read_exact(&mut bytes).await?;
+                        Bytes::from(bytes)
+                    }
+                };
+                Frame::data(bytes)
             }
             Some(Chunk::Trailers(trailers)) => {
                 reader.finished = true;
@@ -286,7 +365,7 @@ pub(super) fn try_coalesce_sync(
     if has_accel_expires {
         response.headers_mut().remove("x-accel-expires");
     }
-    let (parts, mut body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
     let expected = length.unwrap_or(0) as usize;
     let mut first: Option<Bytes> = None;
     let mut buf = Vec::new();
@@ -312,6 +391,11 @@ pub(super) fn try_coalesce_sync(
         };
         let Some(frame) = next else {
             let bytes = first.unwrap_or_else(|| Bytes::from(buf));
+            if !bytes.is_empty() && parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+                parts
+                    .headers
+                    .insert(http::header::CONTENT_LENGTH, bytes.len().into());
+            }
             return Ok(Response::from_parts(parts, Payload::Full(Full::new(bytes))));
         };
         let frame = frame?;
@@ -350,6 +434,11 @@ pub(super) fn try_coalesce_sync(
             }
             if first.is_none() && buf.is_empty() {
                 if body.is_end_stream() {
+                    if parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+                        parts
+                            .headers
+                            .insert(http::header::CONTENT_LENGTH, data.len().into());
+                    }
                     return Ok(Response::from_parts(parts, Payload::Full(Full::new(data))));
                 }
                 first = Some(data);
@@ -360,6 +449,11 @@ pub(super) fn try_coalesce_sync(
                 }
                 buf.extend_from_slice(&data);
                 if body.is_end_stream() {
+                    if parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+                        parts
+                            .headers
+                            .insert(http::header::CONTENT_LENGTH, buf.len().into());
+                    }
                     return Ok(Response::from_parts(
                         parts,
                         Payload::Full(Full::new(Bytes::from(buf))),
@@ -376,16 +470,66 @@ struct Prebuffered {
     trailer: Option<http::HeaderMap>,
 }
 
-pub(super) fn file_payload<T: Send + 'static>(
+pub(crate) fn file_payload<T: Send + 'static>(
     file: tokio::fs::File,
     length: u64,
     keepalive: T,
 ) -> Payload {
+    if crate::io_uring::is_active() {
+        match file.try_into_std() {
+            Ok(std_file) => return file_payload_std(std_file, 0, length, keepalive),
+            Err(file) => return file_payload_tokio(file, 0, length, keepalive),
+        }
+    }
+    file_payload_tokio(file, 0, length, keepalive)
+}
+
+pub(super) fn file_payload_std<T: Send + 'static>(
+    file: std::fs::File,
+    start: u64,
+    length: u64,
+    keepalive: T,
+) -> Payload {
+    if crate::io_uring::is_active() {
+        let file = Arc::new(file);
+        let stream = futures::stream::try_unfold(
+            (file, start, length, keepalive),
+            |(file, offset, remaining, keepalive)| async move {
+                if remaining == 0 {
+                    return Ok::<_, BoxError>(None);
+                }
+                let chunk_len = remaining.min(64 * 1024) as usize;
+                let buffer = crate::io_uring::fs::read_at(file.clone(), offset, chunk_len).await?;
+                let n = buffer.len();
+                if n == 0 {
+                    return Err("file changed during transmission".into());
+                }
+                Ok(Some((
+                    Frame::data(Bytes::from(buffer)),
+                    (file, offset + n as u64, remaining - n as u64, keepalive),
+                )))
+            },
+        );
+        return stream_payload(stream, Some(length));
+    }
+    file_payload_tokio(tokio::fs::File::from_std(file), start, length, keepalive)
+}
+
+fn file_payload_tokio<T: Send + 'static>(
+    file: tokio::fs::File,
+    start: u64,
+    length: u64,
+    keepalive: T,
+) -> Payload {
+    use tokio::io::AsyncSeekExt;
     let stream = futures::stream::try_unfold(
-        (file, length, keepalive),
-        |(mut file, remaining, keepalive)| async move {
+        (file, Some(start).filter(|&s| s > 0), length, keepalive),
+        |(mut file, mut seek_to, remaining, keepalive)| async move {
             if remaining == 0 {
                 return Ok::<_, BoxError>(None);
+            }
+            if let Some(pos) = seek_to.take() {
+                file.seek(std::io::SeekFrom::Start(pos)).await?;
             }
             let mut buffer = vec![0; remaining.min(64 * 1024) as usize];
             let n = file.read(&mut buffer).await?;
@@ -395,7 +539,7 @@ pub(super) fn file_payload<T: Send + 'static>(
             buffer.truncate(n);
             Ok(Some((
                 Frame::data(Bytes::from(buffer)),
-                (file, remaining - n as u64, keepalive),
+                (file, None, remaining - n as u64, keepalive),
             )))
         },
     );
@@ -537,7 +681,7 @@ async fn pump_with_prefix(
 }
 struct Queue {
     memory: Arc<Semaphore>,
-    spool: Option<(tokio::fs::File, Arc<tempfile::NamedTempFile>)>,
+    spool: Option<(SpoolWriterFile, Arc<SpoolReservation>)>,
     disk_written: u64,
 }
 impl Queue {
@@ -565,42 +709,117 @@ impl Queue {
             } else if self.disk_written < policy.max_temp_file_size {
                 // Disk I/O need not use the smaller memory-buffer granularity.
                 // Publish each completed write before allowing its reader to run.
-                let length = bytes
+                let disk_len = bytes
                     .len()
                     .min(64 * 1024)
                     .min((policy.max_temp_file_size - self.disk_written) as usize);
-                let bytes = bytes.split_to(length);
                 let mut first = None;
-                if self.spool.is_none() {
-                    let path = policy.temp_path.clone();
-                    let (temporary, file, reader) =
-                        tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                let can_spool = if let Some((_, ref res)) = self.spool {
+                    res.try_reserve(disk_len as u64)
+                } else {
+                    // Reserve/check global spool budget BEFORE spawning a blocking filesystem
+                    // task so an exhausted global spool limit never churns tempfile create/unlink
+                    // cycles on every chunk and starves the worker blocking pool.
+                    #[cfg(unix)]
+                    let pre_reservation = {
+                        let res = SpoolReservation::new();
+                        res.try_reserve(disk_len as u64).then_some(res)
+                    };
+                    #[cfg(unix)]
+                    let budget_ok = pre_reservation.is_some();
+                    #[cfg(not(unix))]
+                    let budget_ok = GLOBAL_SPOOL_USED
+                        .load(Ordering::Acquire)
+                        .saturating_add(disk_len as u64)
+                        <= GLOBAL_SPOOL_LIMIT.load(Ordering::Acquire);
+                    if !budget_ok {
+                        false
+                    } else {
+                        let path = policy.temp_path.clone();
+                        let created = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                             std::fs::create_dir_all(&path)?;
                             let temporary = tempfile::Builder::new()
                                 .prefix(".rgnix-buffer-")
                                 .tempfile_in(path)?;
-                            let file = temporary.reopen()?;
                             let reader = temporary.reopen()?;
-                            // Keep independent file offsets, then unlink so even a
-                            // killed process cannot leave response spools behind.
                             #[cfg(unix)]
-                            std::fs::remove_file(temporary.path())?;
-                            Ok((temporary, file, reader))
+                            let file = {
+                                // Unlink once and disarm NamedTempFile so only 2 FDs stay open
+                                // and Drop cannot race-unlink a future temp file with the same name.
+                                std::fs::remove_file(temporary.path())?;
+                                temporary.keep().map_err(|e| e.error)?.0
+                            };
+                            #[cfg(unix)]
+                            return Ok((file, reader));
+                            #[cfg(not(unix))]
+                            {
+                                let file = temporary.reopen()?;
+                                Ok((file, reader, SpoolReservation::new(temporary)))
+                            }
                         })
                         .await??;
-                    let file = tokio::fs::File::from_std(file);
-                    let reader = tokio::fs::File::from_std(reader);
-                    let temporary = Arc::new(temporary);
-                    first = Some((reader, temporary.clone()));
-                    self.spool = Some((file, temporary));
-                }
-                let file = &mut self.spool.as_mut().unwrap().0;
-                file.write_all(&bytes).await?;
-                file.flush().await?;
-                self.disk_written += length as u64;
-                send.send(Chunk::Disk { length, first })
+                        #[cfg(unix)]
+                        let (file, reader, reservation, reserved) = {
+                            let (file, reader) = created;
+                            (file, reader, pre_reservation.unwrap(), true)
+                        };
+                        #[cfg(not(unix))]
+                        let (file, reader, reservation, reserved) = {
+                            let (file, reader, reservation) = created;
+                            let ok = reservation.try_reserve(disk_len as u64);
+                            (file, reader, reservation, ok)
+                        };
+                        if reserved {
+                            let (writer_file, reader_file) = if crate::io_uring::is_active() {
+                                (
+                                    SpoolWriterFile::Uring(Arc::new(file)),
+                                    SpoolReaderFile::Uring(Arc::new(reader)),
+                                )
+                            } else {
+                                (
+                                    SpoolWriterFile::Tokio(tokio::fs::File::from_std(file)),
+                                    SpoolReaderFile::Tokio(tokio::fs::File::from_std(reader)),
+                                )
+                            };
+                            first = Some((reader_file, reservation.clone()));
+                            self.spool = Some((writer_file, reservation));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if can_spool {
+                    let bytes = bytes.split_to(disk_len);
+                    let offset = self.disk_written;
+                    match &mut self.spool.as_mut().unwrap().0 {
+                        SpoolWriterFile::Uring(file) => {
+                            crate::io_uring::fs::write_all_at(file.clone(), offset, bytes).await?;
+                        }
+                        SpoolWriterFile::Tokio(file) => {
+                            file.write_all(&bytes).await?;
+                            file.flush().await?;
+                        }
+                    }
+                    self.disk_written += disk_len as u64;
+                    send.send(Chunk::Disk {
+                        offset,
+                        length: disk_len,
+                        first,
+                    })
                     .await
                     .map_err(|_| "downstream cancelled")?;
+                } else {
+                    let permit = self
+                        .memory
+                        .clone()
+                        .acquire_many_owned(length as u32)
+                        .await?;
+                    let bytes = bytes.split_to(length);
+                    send.send(Chunk::Memory(Bytes::copy_from_slice(&bytes), Some(permit)))
+                        .await
+                        .map_err(|_| "downstream cancelled")?;
+                }
             } else {
                 let permit = self
                     .memory

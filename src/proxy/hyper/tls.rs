@@ -266,6 +266,10 @@ pub(crate) async fn connect(
     socket: TcpStream,
     require_h2: bool,
 ) -> Result<Stream> {
+    ensure!(
+        !name.is_empty() && !name.contains('\0'),
+        "invalid upstream TLS server name"
+    );
     let ssl = connector.configure()?.into_ssl(name)?;
     let mut stream = SslStream::new(ssl, socket)?;
     futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_connect(cx)).await?;
@@ -620,6 +624,8 @@ mod socket {
 
 pub(crate) enum Stream {
     Plain(TcpStream),
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    PlainUring(crate::io_uring::net::UringTcpStream),
     Tls(Box<SslStream>),
 }
 
@@ -662,14 +668,20 @@ fn clear_errors() {
 }
 impl Stream {
     pub fn reset_on_drop(&self) {
-        let stream = match self {
-            Self::Plain(stream) => stream,
-            Self::Tls(stream) => stream.get_ref(),
-        };
-        // An expired final flush must discard queued bytes rather than let the
-        // kernel deliver them after close. No linger policy changes on success.
-        #[allow(deprecated)]
-        let _ = stream.set_linger(Some(std::time::Duration::ZERO));
+        match self {
+            Self::Plain(stream) => {
+                // An expired final flush must discard queued bytes rather than let the
+                // kernel deliver them after close. No linger policy changes on success.
+                #[allow(deprecated)]
+                let _ = stream.set_linger(Some(std::time::Duration::ZERO));
+            }
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(stream) => stream.set_linger_zero(),
+            Self::Tls(stream) => {
+                #[allow(deprecated)]
+                let _ = stream.get_ref().set_linger(Some(std::time::Duration::ZERO));
+            }
+        }
     }
     pub fn h2(&self) -> bool {
         matches!(self, Self::Tls(s) if s.ssl().selected_alpn_protocol() == Some(b"h2"))
@@ -683,6 +695,8 @@ impl AsyncRead for Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => {
                 #[cfg(not(unix))]
                 clear_errors();
@@ -699,6 +713,8 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => {
                 #[cfg(not(unix))]
                 clear_errors();
@@ -713,6 +729,8 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Tls(s) => {
                 #[cfg(not(unix))]
                 clear_errors();
@@ -755,6 +773,8 @@ impl AsyncWrite for Stream {
     fn is_write_vectored(&self) -> bool {
         match self {
             Self::Plain(s) => s.is_write_vectored(),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(s) => s.is_write_vectored(),
             Self::Tls(_) => true,
         }
     }
@@ -764,6 +784,8 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
@@ -773,6 +795,8 @@ impl AsyncWrite for Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut *self {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::PlainUring(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }

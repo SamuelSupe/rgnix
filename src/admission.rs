@@ -121,7 +121,7 @@ impl Admission {
         }
         let _permit = self
             .shared
-            .simulations
+            .admission_validations
             .try_acquire()
             .map_err(|_| (429, "validation capacity exhausted; retry".into()))?;
         let shared = self.shared.clone();

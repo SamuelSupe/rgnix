@@ -113,30 +113,6 @@ impl Maintenance {
                     dns_tasks.reap_ready();
                     health_tasks.reap_ready();
                     let snapshot = shared.snapshot.load_full();
-                    shared.telemetry.certificate_expiry.reset();
-                    shared.telemetry.certificate_valid.reset();
-                    for host in snapshot.certificates.iter().take(2048) {
-                        let listener = host.listener.to_string();
-                        let labels = [listener.as_str(), host.name.as_str()];
-                        shared
-                            .telemetry
-                            .certificate_valid
-                            .with_label_values(&labels)
-                            .set(i64::from(host.certificate.as_ref().is_some_and(|cert| {
-                                cert.valid_time().is_ok() && cert.matches_name(&host.name)
-                            })));
-                        if let Some(expires) = host
-                            .certificate
-                            .as_ref()
-                            .and_then(|cert| cert.expires_at().ok())
-                        {
-                            shared
-                                .telemetry
-                                .certificate_expiry
-                                .with_label_values(&labels)
-                                .set(expires);
-                        }
-                    }
                     let mut keys = BTreeSet::new();
                     for jwt in snapshot
                         .hosts

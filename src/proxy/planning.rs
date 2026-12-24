@@ -111,12 +111,22 @@ impl Variables<'_> {
                 "ssl_protocol" => self.tls_protocol.into(),
                 "ssl_cipher" => self.tls_cipher.into(),
                 "ssl_curve" => self.tls_curve.into(),
-                "proxy_add_x_forwarded_for" => self
-                    .request
-                    .headers
-                    .get("x-forwarded-for")
-                    .map(|v| format!("{v}, {}", self.request.remote_addr).into())
-                    .unwrap_or_else(|| self.request.remote_addr.as_str().into()),
+                "proxy_add_x_forwarded_for" => {
+                    let mut all = self.request.headers.iter_all("x-forwarded-for");
+                    match all.next() {
+                        Some(first) => {
+                            let mut joined = first.to_owned();
+                            for next in all {
+                                joined.push_str(", ");
+                                joined.push_str(next);
+                            }
+                            joined.push_str(", ");
+                            joined.push_str(&self.request.remote_addr);
+                            joined.into()
+                        }
+                        None => self.request.remote_addr.as_str().into(),
+                    }
+                }
                 _ => key
                     .strip_prefix("http_")
                     .and_then(|s| {

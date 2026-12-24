@@ -3,7 +3,7 @@ use std::{
     borrow::Cow,
     cell::OnceCell,
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
     sync::Arc,
 };
@@ -120,12 +120,20 @@ impl Bucket {
         if http_ids.len() > 16 {
             for id in http_ids {
                 let entry = &entries[id];
-                if let Some(q) = entry
+                // Mirror Gateway API v1.6.1 first-match-wins semantics for duplicate
+                // query param / header names so a shadowed Exact predicate is never
+                // chosen as the bucket index key.
+                let mut seen_queries = BTreeSet::new();
+                let active_exact_query = entry
                     .matcher
                     .query_params
                     .iter()
-                    .find(|q| q.type_ == "Exact")
-                {
+                    .find(|q| seen_queries.insert(q.name.as_str()) && q.type_ == "Exact");
+                let mut seen_headers = BTreeSet::new();
+                let active_exact_header = entry.matcher.headers.iter().find(|h| {
+                    seen_headers.insert(h.name.to_ascii_lowercase()) && h.type_ == "Exact"
+                });
+                if let Some(q) = active_exact_query {
                     bucket
                         .by_query
                         .entry(q.name.clone())
@@ -133,7 +141,7 @@ impl Bucket {
                         .entry(q.value.clone())
                         .or_default()
                         .push(id);
-                } else if let Some(h) = entry.matcher.headers.iter().find(|h| h.type_ == "Exact") {
+                } else if let Some(h) = active_exact_header {
                     bucket
                         .by_header
                         .entry(h.name.to_ascii_lowercase())
@@ -179,6 +187,7 @@ impl Bucket {
         listener: &ListenerIndex,
         entries: &[Entry],
         input: &Input<'_>,
+        allowed_tenants: Option<&BTreeSet<String>>,
         best: &mut Option<usize>,
     ) {
         if !self.grpc_exact.is_empty() || !self.grpc_service.is_empty() || !self.grpc_any.is_empty()
@@ -193,14 +202,14 @@ impl Bucket {
                 && !meth.contains('/')
             {
                 if let Some(ids) = self.grpc_exact.get(svc).and_then(|m| m.get(meth)) {
-                    listener.select(ids, entries, input, best);
+                    listener.select(ids, entries, input, allowed_tenants, best);
                 }
                 if let Some(ids) = self.grpc_service.get(svc) {
-                    listener.select(ids, entries, input, best);
+                    listener.select(ids, entries, input, allowed_tenants, best);
                 }
             }
             if !self.grpc_any.is_empty() {
-                listener.select(&self.grpc_any, entries, input, best);
+                listener.select(&self.grpc_any, entries, input, allowed_tenants, best);
             }
         }
         if !self.by_query.is_empty() && !input.request.query.is_empty() {
@@ -210,7 +219,7 @@ impl Bucket {
                     .get(k.as_ref())
                     .and_then(|m| m.get(v.as_ref()))
                 {
-                    listener.select(ids, entries, input, best);
+                    listener.select(ids, entries, input, allowed_tenants, best);
                 }
             }
         }
@@ -219,12 +228,12 @@ impl Bucket {
                 if let Some(val) = input.request.headers.get(name)
                     && let Some(ids) = values.get(val)
                 {
-                    listener.select(ids, entries, input, best);
+                    listener.select(ids, entries, input, allowed_tenants, best);
                 }
             }
         }
         if !self.unindexed.is_empty() {
-            listener.select(&self.unindexed, entries, input, best);
+            listener.select(&self.unindexed, entries, input, allowed_tenants, best);
         }
     }
 }
@@ -236,6 +245,7 @@ struct Paths {
     regex_set: Option<regex::RegexSet>,
     regex_entries: Vec<usize>,
     other: Bucket,
+    tenants: BTreeSet<String>,
 }
 
 pub(super) struct Predicate {
@@ -299,22 +309,39 @@ impl Index {
                     .matches(entry, &input, &listener.predicates[0]))
             .then(|| entry.route.clone());
         }
+        let mut claimed_tenants: Option<&BTreeSet<String>> = None;
         for host_id in listener.hosts.matching(&host) {
             let paths = &listener.paths[host_id];
+            if let Some(owners) = claimed_tenants
+                && !paths.tenants.is_empty()
+                && paths.tenants.is_disjoint(owners)
+            {
+                // Multi-tenant isolation: never fall through from a more-specific hostname
+                // owned by tenant A to a broader wildcard owned strictly by other tenants.
+                continue;
+            }
+            let allowed_tenants = claimed_tenants;
             let mut best = None;
             if let Some(bucket) = paths.exact.get(&request.path) {
-                bucket.select(listener, entries, &input, &mut best);
+                bucket.select(listener, entries, &input, allowed_tenants, &mut best);
             }
-            for prefix in std::iter::once(request.path.as_str()).chain(
-                request
-                    .path
-                    .match_indices('/')
-                    .rev()
-                    .filter(|(slash, _)| *slash > 0)
-                    .map(|(slash, _)| &request.path[..slash]),
-            ) {
-                if let Some(bucket) = paths.prefix.get(prefix) {
-                    bucket.select(listener, entries, &input, &mut best);
+            if let Some(bucket) = paths.prefix.get(&request.path) {
+                bucket.select(listener, entries, &input, allowed_tenants, &mut best);
+            }
+            for (slash, _) in request.path.match_indices('/').rev() {
+                if slash == 0 {
+                    continue;
+                }
+                // Check both trailing-slash (`/api/`) and segment (`/api`) prefix buckets.
+                let with_slash = &request.path[..=slash];
+                if with_slash != request.path
+                    && let Some(bucket) = paths.prefix.get(with_slash)
+                {
+                    bucket.select(listener, entries, &input, allowed_tenants, &mut best);
+                }
+                let without_slash = &request.path[..slash];
+                if let Some(bucket) = paths.prefix.get(without_slash) {
+                    bucket.select(listener, entries, &input, allowed_tenants, &mut best);
                 }
             }
             if let Some(set) = &paths.regex_set {
@@ -325,6 +352,15 @@ impl Index {
                         continue;
                     }
                     let entry = &entries[id];
+                    if let Some(owners) = allowed_tenants
+                        && entry
+                            .route
+                            .tenant
+                            .as_ref()
+                            .is_some_and(|t| !owners.contains(&t.name))
+                    {
+                        continue;
+                    }
                     if entry
                         .matcher
                         .matches(entry, &input, &listener.predicates[id])
@@ -333,9 +369,14 @@ impl Index {
                     }
                 }
             }
-            paths.other.select(listener, entries, &input, &mut best);
+            paths
+                .other
+                .select(listener, entries, &input, allowed_tenants, &mut best);
             if let Some(id) = best {
                 return Some(entries[id].route.clone());
+            }
+            if claimed_tenants.is_none() && !paths.tenants.is_empty() {
+                claimed_tenants = Some(&paths.tenants);
             }
         }
         None
@@ -350,6 +391,7 @@ impl ListenerIndex {
             prefix: HashMap<String, Vec<usize>>,
             regex: Vec<(usize, String)>,
             other: Vec<usize>,
+            tenants: BTreeSet<String>,
         }
         let mut groups: BTreeMap<&str, RawPaths> = BTreeMap::new();
         let predicates = entries
@@ -357,8 +399,14 @@ impl ListenerIndex {
             .enumerate()
             .map(|(id, entry)| {
                 let paths = groups.entry(&entry.hostname).or_default();
+                if let Some(tenant) = &entry.route.tenant {
+                    paths.tenants.insert(tenant.name.clone());
+                }
                 match &entry.route.matcher {
                     PathMatch::Exact(path) => paths.exact.entry(path.clone()).or_default().push(id),
+                    PathMatch::GatewayPrefix(path) if path != "/" => {
+                        paths.prefix.entry(path.clone()).or_default().push(id)
+                    }
                     PathMatch::IngressPrefix(path) if !path.trim_end_matches('/').is_empty() => {
                         paths
                             .prefix
@@ -475,6 +523,7 @@ impl ListenerIndex {
                 regex_set,
                 regex_entries,
                 other: Bucket::from_ids(raw.other, entries, &index),
+                tenants: raw.tenants,
             };
             index.hosts.insert(host, index.paths.len());
             index.paths.push(paths);
@@ -495,6 +544,7 @@ impl ListenerIndex {
         ids: &[usize],
         entries: &[Entry],
         input: &Input<'_>,
+        allowed_tenants: Option<&BTreeSet<String>>,
         best: &mut Option<usize>,
     ) {
         for &id in ids {
@@ -502,6 +552,15 @@ impl ListenerIndex {
                 break;
             }
             let entry = &entries[id];
+            if let Some(owners) = allowed_tenants
+                && entry
+                    .route
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|t| !owners.contains(&t.name))
+            {
+                continue;
+            }
             if entry.matcher.matches(entry, input, &self.predicates[id]) {
                 *best = Some(id);
                 break;

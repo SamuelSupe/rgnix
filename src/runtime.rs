@@ -66,12 +66,14 @@ pub struct Shared {
     pub rollouts: crate::rollout::Rollouts,
     pub mirrors: Arc<tokio::sync::Semaphore>,
     pub simulations: Arc<tokio::sync::Semaphore>,
+    pub admission_validations: Arc<tokio::sync::Semaphore>,
     pub controls: Arc<crate::controls::Controls>,
     pub metric_results:
         Mutex<std::collections::BTreeMap<String, crate::rollout::metrics::Observation>>,
     publication: Mutex<Publication>,
     controller_publication_failed: AtomicBool,
     pub file_mode: bool,
+    pub config_dir: Option<PathBuf>,
     pub(crate) ingress_preview: Mutex<Option<crate::ingress::PreviewInput>>,
     pub(crate) gateway_preview: Mutex<Option<crate::gateway::PreviewInput>>,
     pub auth_client: reqwest::Client,
@@ -79,6 +81,7 @@ pub struct Shared {
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
     pub(crate) ban_client: Arc<crate::xdp::handoff::BanClient>,
+    pub(crate) io_uring: crate::io_uring::RuntimeConfig,
 }
 #[derive(Clone, clap::Args)]
 pub struct Limits {
@@ -144,6 +147,21 @@ pub struct Limits {
     /// Require OpenSSL (>= 3.5 LTS) and rustls X25519MLKEM768 support at startup.
     #[arg(long, env = "RGNIX_REQUIRE_PQC")]
     pub require_pqc: bool,
+    /// Linux io_uring async file I/O mode: auto (probe and fallback), on (fail-fast), or off.
+    #[arg(long, value_enum, env = "RGNIX_IO_URING", default_value_t = crate::io_uring::Mode::Auto)]
+    pub io_uring: crate::io_uring::Mode,
+    /// Per-worker io_uring submission queue entries (power of two, 64..=16384).
+    #[arg(long, env = "RGNIX_IO_URING_ENTRIES", default_value_t = 1024)]
+    pub io_uring_entries: u32,
+    /// Experimental Linux io_uring network I/O mode (multishot accept/recv, provided buffer ring, send): off, auto, or on.
+    #[arg(long, value_enum, env = "RGNIX_IO_URING_NET", default_value_t = crate::io_uring::Mode::Off)]
+    pub io_uring_net: crate::io_uring::Mode,
+    /// Per-worker io_uring provided buffer ring entries (power of two, 64..=4096; 16 KiB each).
+    #[arg(long, env = "RGNIX_IO_URING_BUF_RING_ENTRIES", default_value_t = 256)]
+    pub io_uring_buf_ring_entries: u16,
+    /// Enable zero-copy TCP send (IORING_OP_SEND_ZC) for large writes (>= 16 KiB) when io_uring network I/O is active.
+    #[arg(long, env = "RGNIX_IO_URING_SEND_ZC", default_value_t = false)]
+    pub io_uring_send_zc: bool,
     #[command(flatten)]
     pub ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
@@ -266,6 +284,11 @@ impl Shared {
             upstream_max_fails: 1,
             upstream_fail_timeout_secs: 60,
             require_pqc: false,
+            io_uring: crate::io_uring::Mode::Auto,
+            io_uring_entries: 1024,
+            io_uring_net: crate::io_uring::Mode::Off,
+            io_uring_buf_ring_entries: 256,
+            io_uring_send_zc: false,
             ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
         };
         let telemetry = Telemetry::with_workers(
@@ -304,6 +327,7 @@ impl Shared {
             admission_listen: None,
             admission_tls_cert: None,
             admission_tls_key: None,
+            admission_client_ca: None,
             admission_controller_user: None,
         };
         let controls =
@@ -333,10 +357,12 @@ impl Shared {
             rollouts: Default::default(),
             mirrors: Arc::new(tokio::sync::Semaphore::new(4)),
             simulations: Arc::new(tokio::sync::Semaphore::new(2)),
+            admission_validations: Arc::new(tokio::sync::Semaphore::new(8)),
             controls,
             metric_results: Mutex::new(Default::default()),
             publication: Mutex::new(Publication::default()),
             file_mode: true,
+            config_dir: None,
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
             auth_client: {
@@ -350,6 +376,7 @@ impl Shared {
             upstream_fail_timeout: std::time::Duration::from_secs(60),
             controller_publication_failed: AtomicBool::new(false),
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            io_uring: crate::io_uring::RuntimeConfig::disabled(),
         })
     }
 
@@ -361,8 +388,10 @@ impl Shared {
             audit: self.audit.clone(),
             snapshot: ArcSwap::from(self.snapshot.load_full()),
             snapshot_seq: std::sync::atomic::AtomicU64::new(1),
-            compiler: self.compiler.clone(),
-            artifacts: self.artifacts.clone(),
+            compiler: crate::script::Compiler::new()
+                .map(Arc::new)
+                .unwrap_or_else(|_| self.compiler.clone()),
+            artifacts: Arc::new(crate::script::artifact::ArtifactStore::preview_only()),
             rcu: self.rcu.clone(),
             telemetry: self.telemetry.clone(),
             requests: Arc::new(RequestBudget::new(1)),
@@ -373,11 +402,13 @@ impl Shared {
             rollouts: Default::default(),
             mirrors: Arc::new(tokio::sync::Semaphore::new(1)),
             simulations: Arc::new(tokio::sync::Semaphore::new(1)),
+            admission_validations: Arc::new(tokio::sync::Semaphore::new(1)),
             controls: self.controls.clone(),
             metric_results: Mutex::new(Default::default()),
             publication: Mutex::new(Publication::default()),
             controller_publication_failed: AtomicBool::new(false),
             file_mode: self.file_mode,
+            config_dir: self.config_dir.clone(),
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
             auth_client: self.auth_client.clone(),
@@ -385,6 +416,7 @@ impl Shared {
             upstream_max_fails: self.upstream_max_fails,
             upstream_fail_timeout: self.upstream_fail_timeout,
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            io_uring: self.io_uring.clone(),
         }
     }
     pub fn history(&self) -> serde_json::Value {
@@ -634,6 +666,44 @@ pub fn serve(
     if limits.require_pqc {
         caps.verify_require_pqc()?;
     }
+    crate::io_uring::validate_entries(limits.io_uring_entries)?;
+    crate::io_uring::validate_buf_ring_entries(limits.io_uring_buf_ring_entries)?;
+    let io_uring_report = crate::io_uring::probe_with_net(
+        limits.io_uring,
+        limits.io_uring_net,
+        limits.io_uring_entries,
+        limits.io_uring_buf_ring_entries,
+        limits.io_uring_send_zc,
+    )?;
+    if io_uring_report.available {
+        log::info!(
+            "io_uring enabled (entries={}, single_issuer={}, openat2={}, net={}, buf_ring={}, send_zc={})",
+            limits.io_uring_entries,
+            io_uring_report.single_issuer,
+            io_uring_report.op_openat2,
+            io_uring_report.net_available,
+            io_uring_report.buf_ring,
+            io_uring_report.send_zc_active,
+        );
+    } else if limits.io_uring == crate::io_uring::Mode::Auto
+        && io_uring_report.reason != "disabled"
+        && io_uring_report.reason != "feature_disabled"
+    {
+        log::warn!(
+            "io_uring unavailable ({}); falling back to tokio blocking file I/O",
+            io_uring_report.reason
+        );
+    }
+    if !io_uring_report.net_available
+        && limits.io_uring_net == crate::io_uring::Mode::Auto
+        && io_uring_report.net_reason != "disabled"
+        && io_uring_report.net_reason != "feature_disabled"
+    {
+        log::warn!(
+            "io_uring network I/O unavailable ({}); falling back to epoll network I/O",
+            io_uring_report.net_reason
+        );
+    }
     log::info!("HTTP engine: {}", engine.name());
     ensure!(
         !limits.report_replicas || !matches!(source, Source::File(_)),
@@ -647,6 +717,10 @@ pub fn serve(
         diagnostics.admission_listen.is_some() == diagnostics.admission_tls_cert.is_some()
             && diagnostics.admission_listen.is_some() == diagnostics.admission_tls_key.is_some(),
         "admission-listen requires admission-tls-cert and admission-tls-key"
+    );
+    ensure!(
+        diagnostics.admission_client_ca.is_none() || diagnostics.admission_listen.is_some(),
+        "admission-client-ca requires admission-listen"
     );
     ensure!(
         diagnostics.admission_listen.is_none() || !matches!(source, Source::File(_)),
@@ -721,6 +795,17 @@ pub fn serve(
     let http3_shards = 0;
     let metric_workers = snapshot.listeners.len() * threads + http3_shards;
     let telemetry = Telemetry::with_workers(otlp, metric_workers)?;
+    telemetry.data_plane.record_io_uring_probe(
+        io_uring_report.available,
+        io_uring_report.reason,
+        io_uring_report.net_available,
+        io_uring_report.net_reason,
+    );
+    let io_uring = crate::io_uring::RuntimeConfig::from_probe(
+        limits.io_uring_entries,
+        limits.io_uring_buf_ring_entries,
+        io_uring_report,
+    );
     ensure!(
         (1..=1_000_000).contains(&limits.hyper_max_connections),
         "hyper-max-connections must be 1..1000000"
@@ -767,6 +852,13 @@ pub fn serve(
     let listeners = snapshot.listeners.clone();
     telemetry.listeners_ready.store(true, Ordering::Release);
     let file_mode = matches!(source, Source::File(_));
+    let config_dir = match &source {
+        Source::File(path) => path
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+        _ => None,
+    };
     if file_mode {
         telemetry
             .config_updated
@@ -813,11 +905,13 @@ pub fn serve(
         rollouts: Default::default(),
         mirrors: Arc::new(tokio::sync::Semaphore::new(16)),
         simulations: Arc::new(tokio::sync::Semaphore::new(2)),
+        admission_validations: Arc::new(tokio::sync::Semaphore::new(8)),
         controls,
         metric_results: Mutex::new(Default::default()),
         publication: Mutex::new(publication),
         controller_publication_failed: AtomicBool::new(false),
         file_mode,
+        config_dir,
         ingress_preview: Mutex::new(None),
         gateway_preview: Mutex::new(None),
         auth_client: {
@@ -836,6 +930,7 @@ pub fn serve(
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
         ban_client,
+        io_uring,
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);
@@ -907,13 +1002,14 @@ pub fn serve(
         )?;
         let mut admission = background_service(
             "admission",
-            http::Listener::bind(
+            http::Listener::bind_with_client_ca(
                 address,
                 crate::admission::Admission {
                     shared: shared.clone(),
                     controller_user: diagnostics.admission_controller_user.clone(),
                 },
                 Some(("admission", certificate.clone())),
+                diagnostics.admission_client_ca.as_deref(),
                 Some(shared.telemetry.clone()),
             )?,
         );
@@ -1058,6 +1154,7 @@ mod rcu_hot_reload_tests {
             let route = Arc::new(Route {
                 metrics: Default::default(),
                 id: format!("r-{ver}"),
+                namespace: None,
                 tenant: None,
                 rollout: None,
                 matcher: PathMatch::NginxPrefix("/".into()),
@@ -1205,6 +1302,7 @@ mod rcu_hot_reload_tests {
                 routes: vec![Arc::new(Route {
                     metrics: Default::default(),
                     id: format!("reload-{ver}"),
+                    namespace: None,
                     tenant: None,
                     rollout: None,
                     matcher: PathMatch::NginxPrefix("/".into()),

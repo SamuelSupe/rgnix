@@ -1,6 +1,6 @@
 # 生产验收与发布门禁
 
-[v1.0.4 发布说明](releases/v1.0.4.md)列出本次修复与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.0.4+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v1.1.0 发布说明](releases/v1.1.0.md)列出本次新增能力、安全加固与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.1.0+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
 [v0.6.0 验证记录](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度状态写入隔离与 HTTP/3 证书选择。旧版测试结果按各自的构建、硬件和负载条件解读，详见[历史性能记录](performance.md)。
 
@@ -21,7 +21,7 @@ cargo build --release --locked -j 2
 响应交付总期限另有真实 socket 回归，覆盖 TCP/TLS 最终 flush 阻塞、QUIC 发送容量不足、request/backendRequest 的较早期限及显式关闭；同时检查 HTTP/1/2/3 完整 504 与兄弟流隔离、错误响应交付预算、HTTP/3 提示首部和 CONNECT/WebSocket 发送取消，要求恢复流控后不能继续发送过期隧道数据。夹具通过公开 API 给文件路由附加 Gateway 策略，运行正式数据面，不替代 Kubernetes watch 验收：
 
 ```sh
-cargo build --locked --features http3,jemalloc --example gateway_deadlines -j 2
+cargo build --locked --features http3,jemalloc,io-uring --example gateway_deadlines -j 2
 python3 -m venv .local/protocol-venv
 .local/protocol-venv/bin/pip install -r scripts/requirements-protocols.txt
 .local/protocol-venv/bin/python scripts/deadline_regressions.py target/debug/examples/gateway_deadlines --http3

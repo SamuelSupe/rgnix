@@ -115,6 +115,16 @@ const GAUGES: &[(&str, &str, &[&str])] = &[
         "Current objects beyond the per-category exposition limit",
         &["kind"],
     ),
+    (
+        "rgnix_certificate_expiry_timestamp_seconds",
+        "Certificate expiration time",
+        &["listener", "host"],
+    ),
+    (
+        "rgnix_certificate_valid",
+        "Certificate time and hostname validity",
+        &["listener", "host"],
+    ),
 ];
 
 fn gauges() -> Result<BTreeMap<&'static str, GaugeVec>> {
@@ -373,6 +383,30 @@ impl Collector for RuntimeCollector {
                 .sum::<usize>() as f64,
         );
         set("rgnix_metric_label_limit", &[], LIMIT as f64);
+        for host in snapshot.certificates.iter().take(LIMIT) {
+            let listener = host.listener.to_string();
+            let labels = [listener.as_str(), host.name.as_str()];
+            set(
+                "rgnix_certificate_valid",
+                &labels,
+                u8::from(
+                    host.certificate.as_ref().is_some_and(|cert| {
+                        cert.valid_time().is_ok() && cert.matches_name(&host.name)
+                    }),
+                ) as f64,
+            );
+            if let Some(expires) = host
+                .certificate
+                .as_ref()
+                .and_then(|cert| cert.expires_at().ok())
+            {
+                set(
+                    "rgnix_certificate_expiry_timestamp_seconds",
+                    &labels,
+                    expires as f64,
+                );
+            }
+        }
         metrics.values().flat_map(Collector::collect).collect()
     }
 }

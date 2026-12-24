@@ -1,6 +1,6 @@
 # Hyper HTTP 数据面 { #实验性-hyper-http-数据面 }
 
-rgnix 使用 Hyper 数据面和 Tokio 运行时。源码默认构建包含 Hyper，官方 Linux 发行包和容器还启用了 HTTP/3 与 jemalloc。
+rgnix 使用 Hyper 数据面和 Tokio 运行时。源码默认构建包含 Hyper，官方 Linux 发行包和容器还启用了 HTTP/3、jemalloc 与 Linux `io_uring`（`--features http3,jemalloc,io-uring`）。
 
 旧引擎参数、Cargo 特性和 Helm values 的调整见[单引擎迁移](hyper-only.md)。
 
@@ -39,7 +39,7 @@ Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作
 rgnix ingress --ingress-class rgnix --publish-service namespace/service
 rgnix gateway --gateway namespace/name --publish-service namespace/service
 # 使用已发布的 Ingress Chart：
-helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.0.4
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.1.0
 ```
 
 CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中的配置后端或端点，不允许任意目标。路由、认证、RGL 和并发预算覆盖隧道生命周期；隧道空闲读写使用路由超时。HTTP/2 和可选 HTTP/3 支持 Extended CONNECT WebSocket，转发到 H1/H2 上游；自动协商上游的 WebSocket 使用独立 H1 池，显式 H2 上游要求支持 Extended CONNECT。明文 HTTP/2 支持 prior knowledge 和 h2c Upgrade；升级前完整接收初始 HTTP/1 body，最多 1 MiB（也受路由大小/空闲限制），然后执行原请求一次并保留 trailers。HTTPS 上的 h2c Upgrade 被拒绝。WebSocket 握手必须没有请求体；有体握手先执行大小限制，再拒绝升级。配置不能覆盖连接 framing 头，也不能把 1xx 配置为最终响应。上游 102/103 可转发到 HTTP/1、HTTP/2 或 HTTP/3 客户端，不执行最终响应钩子；提示队列最多四条、每条首部最多 64 KiB，过量提示丢弃。
@@ -85,10 +85,27 @@ TCP 待建预算覆盖 PROXY 解析、TLS 握手和第一份完整请求首部�
 
 文件模式同时支持[请求体缓冲与安全重试](proxy-request.md)。默认启用有界响应缓冲；可选 NGINX 风格磁盘缓存共享请求策略、保持 Vary 版本隔离，完整配置与资源/取消边界见[缓存与缓冲](proxy-cache.md)。HTTP/1、HTTP/2 和 HTTP/3 复用同一实现。新增缓冲默认行为后的容量/P99 需要重新测量，历史性能记录不能直接用于这一版。
 
+## Linux `io_uring` 异步 I/O { #linux-io-uring }
+
+官方 Linux 发行包和容器已内置 `--features io-uring`。数据面每个单线程 worker 在 Linux 上维护私有的 `io_uring` 环（配合 `SINGLE_ISSUER` / `COOP_TASKRUN` / `DEFER_TASKRUN` 自动探测），避免跨线程锁争用与提交路径阻塞。
+
+- **阶段 1（异步文件 I/O，默认 `--io-uring auto`）**：覆盖静态文件读取、代理磁盘缓存读写、`fsync`、临时文件写入与清理。启动时自动探测内核与 seccomp 策略；若环境限制 `io_uring_setup`（例如容器默认 seccomp 禁止 `io_uring` 系统调用），`auto` 模式会无缝回退到 Tokio 文件 I/O 并通过 `rgnix_io_uring_enabled{reason=...}` 上报原因。需要强制要求 `io_uring` 可用时，可设为 `--io-uring on`（失败即拒绝启动）。
+- **阶段 2（实验性网络 I/O，默认 `--io-uring-net off`）**：设为 `--io-uring-net auto` 或 `on` 时，为纯 TCP/TLS 监听器启用 multishot `accept`、multishot `recv`（配合注册的 provided buffer ring，每槽 16 KiB）、异步 `send` 以及可选零拷贝 `IORING_OP_SEND_ZC`（仅对 `>= 16 KiB` 写缓冲启用）。明文 HTTP/1.1 静态文件在 `io_uring` 网络套接字上仍支持 Linux `sendfile` 零拷贝传输。
+
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `--io-uring <auto\|on\|off>` | `RGNIX_IO_URING` | `auto` | Linux `io_uring` 异步文件 I/O 模式；`auto` 探测失败自动回退，`on` 快速失败，`off` 禁用 |
+| `--io-uring-entries <N>` | `RGNIX_IO_URING_ENTRIES` | `1024` | 每个 worker 的 SQ 队列深度，必须为 2 的幂且在 64..=16384 范围内 |
+| `--io-uring-net <off\|auto\|on>` | `RGNIX_IO_URING_NET` | `off` | 实验性 `io_uring` 网络数据面模式；`on` 要求 `--io-uring` 未关闭 |
+| `--io-uring-buf-ring-entries <N>` | `RGNIX_IO_URING_BUF_RING_ENTRIES` | `256` | 每个 worker 的 provided buffer ring 槽位数（每槽 16 KiB），必须为 2 的幂且在 64..=4096 范围内 |
+| `--io-uring-send-zc` | `RGNIX_IO_URING_SEND_ZC` | `false` | 网络 `io_uring` 激活时，对 `>= 16 KiB` 写入启用 `IORING_OP_SEND_ZC` 零拷贝发送 |
+
+完整指标见[运维指标 — Linux `io_uring` 指标](metrics.md#linux-io-uring-metrics)。
+
 ## 可选 HTTP/3
 
 ```sh
-cargo build --locked --release --features http3,jemalloc
+cargo build --locked --release --features http3,jemalloc,io-uring
 rgnix serve -c nginx.conf
 # nginx.conf 的 TLS server/http 上下文中加入 http3 on;
 # Ingress/Gateway 的监听由资源生成，用此选项为 TLS 监听开启 UDP：

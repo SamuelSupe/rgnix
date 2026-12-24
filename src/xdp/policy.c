@@ -70,25 +70,28 @@ static __noinline int token_rate(struct packet *p, const struct settings *cfg, u
     u32 burst = (u32)(rate_burst & 0xffffffffU);
     if (!rate || !burst) { if (account) count(7); p->reason = 7; return 0; }
     u64 now = ktime_ns(), initial = now;
-    u32 per_cpu = cfg && cfg->rate_mode == 1 && account;
+    u32 per_cpu = cfg && cfg->rate_mode == 1 && account && (kind == 0 || kind == 2);
     if (per_cpu) {
         u32 div = cfg->rate_divisor > 1 ? cfg->rate_divisor : 1;
+        // Global and dst-port budgets are split across RX queues on per-CPU maps;
+        // per-source-IP / subnet buckets (kind 1 or 3) intentionally stay on the
+        // shared atomic map so RSS flow-label/src-port spraying cannot multiply
+        // per-source limits by N CPUs.
         rate = rate / div;
         if (!rate) rate = 1;
-        burst = burst / div;
-        if (!burst) burst = 1;
+        u32 divided_burst = burst / div;
+        if (cost > 1) {
+            u32 floor_burst = burst < 9000U ? burst : 9000U;
+            burst = divided_burst > floor_burst ? divided_burst : floor_burst;
+        } else {
+            burst = divided_burst ? divided_burst : 1;
+        }
         if (!kind) {
             u64 *state = map_lookup(&rgnix_rates_pcpu, &id);
             if (!state) { map_update(&rgnix_rates_pcpu, &id, &initial, 1); state = map_lookup(&rgnix_rates_pcpu, &id); }
             return bucket_local(state, now, rate, burst, cost, p, account);
         }
-        struct rate_key key = { .id = id, .version = p->version };
-        if (kind == 1 || kind == 3) {
-            __builtin_memcpy(key.address, p->src, 16);
-            if (p->version == 4 && prefix4 == 24) key.address[3] = 0;
-            if (p->version == 6 && prefix6 == 64) __builtin_memset(key.address + 8, 0, 8);
-        }
-        if (kind == 2 || kind == 3) key.port = p->dst_port;
+        struct rate_key key = { .id = id, .version = p->version, .port = p->dst_port };
         u64 *state = map_lookup(&rgnix_keys_pcpu, &key);
         if (!state) {
             if (!map_update(&rgnix_keys_pcpu, &key, &initial, 1)) count(8);
@@ -120,40 +123,49 @@ static __always_inline int in_set(struct packet *p, u32 set, u32 destination) {
     struct set_key key = { .prefix = p->version == 4 ? 96 : 192, .set = set, .version = p->version };
     if (destination) __builtin_memcpy(key.address, p->dst, 16);
     else __builtin_memcpy(key.address, p->src, 16);
-    u64 now = 0;
-    // Expiring a more-specific entry must not hide an unexpired covering prefix.
-#pragma clang loop unroll(disable)
-    for (int i = 0; i < 129; i++) {
-        struct set_value *value = map_lookup(&rgnix_sets, &key);
-        if (!value) return 0;
-        if (!value->expires) return 1;
-        if (!now) now = ktime_ns();
-        if (value->expires > now) return 1;
-        if (value->prefix <= 64 || value->prefix > 192) return 0;
-        key.prefix = value->prefix - 1;
-    }
-    return 0;
+    // BPF_MAP_TYPE_LPM_TRIE ignores key.prefix on lookup and returns the longest
+    // matching entry directly; userspace propagates covering-prefix expiries so a
+    // more-specific entry never expires before an active covering prefix.
+    struct set_value *value = map_lookup(&rgnix_sets, &key);
+    if (!value) return 0;
+    if (!value->expires) return 1;
+    return value->expires > ktime_ns();
 }
 static __noinline int in_dynamic_ban(struct packet *p) {
     if (p->version != 4 && p->version != 6) return 0;
     struct ban_key key = { .prefix = p->version == 4 ? 64 : 160, .version = p->version };
     __builtin_memcpy(key.address, p->src, 16);
-    u64 now = 0;
-#pragma clang loop unroll(disable)
-    for (int i = 0; i < 129; i++) {
-        struct ban_value *value = map_lookup(&rgnix_dynamic_bans, &key);
-        if (!value) return 0;
-        if (!value->expires) return 1;
-        if (!now) now = ktime_ns();
-        if (value->expires > now) return 1;
-        if (value->prefix <= 32 || value->prefix > 160) return 0;
-        key.prefix = value->prefix - 1;
-    }
+    struct ban_value *value = map_lookup(&rgnix_dynamic_bans, &key);
+    if (!value) return 0;
+    if (!value->expires) return 1;
+    return value->expires > ktime_ns();
+}
+static __always_inline int in_destination_scope(struct packet *p, const struct settings *cfg) {
+    if (cfg->destinations && p->version && !in_set(p, 0xffffffff, 1)) return 0;
+    return 1;
+}
+static __always_inline int is_ipv6_ext_hdr(u8 proto) {
+    return proto == 0 || proto == 43 || proto == 44 || proto == 51 || proto == 60;
+}
+static __always_inline int is_encap_outer_proto(const struct packet *p, const struct settings *cfg) {
+    if (p->encapsulated || !cfg->encap_mode) return 0;
+    if (cfg->encap_mode == 1) return p->protocol == 4 || p->protocol == 41;
+    if (cfg->encap_mode == 2) return p->protocol == 47;
+    if (cfg->encap_mode == 3) return p->protocol == 17;
     return 0;
+}
+static __noinline int in_protocol_scope(struct packet *p, const struct settings *cfg) {
+    if (!cfg->protocol_count) return 1;
+    int found = 0;
+#pragma clang loop unroll(disable)
+    for (u32 i = 0; i < 16 && i < cfg->protocol_count; i++) {
+        if (p->protocol == cfg->protocols[i]) { found = 1; break; }
+    }
+    return found;
 }
 static __noinline int in_scope(struct packet *p, const struct settings *cfg) {
     if (cfg->destinations && !in_set(p, 0xffffffff, 1)) return 0;
-    if (cfg->port_count) {
+    if (cfg->port_count && !p->fragmented) {
         if (!p->ports) return 0;
         int found = 0;
 #pragma clang loop unroll(disable)
@@ -162,14 +174,7 @@ static __noinline int in_scope(struct packet *p, const struct settings *cfg) {
         }
         if (!found) return 0;
     }
-    if (cfg->protocol_count) {
-        int found = 0;
-#pragma clang loop unroll(disable)
-        for (u32 i = 0; i < 16 && i < cfg->protocol_count; i++) {
-            if (p->protocol == cfg->protocols[i]) { found = 1; break; }
-        }
-        if (!found) return 0;
-    }
+    if (!is_encap_outer_proto(p, cfg) && !in_protocol_scope(p, cfg)) return 0;
     return 1;
 }
 static __always_inline void record_rule(u32 rule, u32 action, struct packet *p) {

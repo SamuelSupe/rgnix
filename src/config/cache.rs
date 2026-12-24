@@ -228,7 +228,7 @@ pub(super) fn apply(
     policy.configured = true;
     Ok(true)
 }
-fn validate_condition(value: &str, upstream: bool) -> Result<()> {
+pub(crate) fn validate_condition(value: &str, upstream: bool) -> Result<()> {
     let mut value = value.to_owned();
     if upstream {
         for name in value

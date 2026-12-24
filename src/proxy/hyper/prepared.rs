@@ -17,7 +17,7 @@ use std::{
 };
 
 pub(crate) struct Prepared {
-    zones: HashMap<crate::cache::ZoneConfig, Arc<crate::cache::Zone>>,
+    zones: HashMap<std::path::PathBuf, Arc<crate::cache::Zone>>,
     pub(super) all_zones: Box<[Arc<crate::cache::Zone>]>,
     pub acceptors: HashMap<SocketAddr, openssl::ssl::SslAcceptor>,
     #[cfg(feature = "http3")]
@@ -29,6 +29,7 @@ pub(crate) struct Prepared {
     pub pool_size: usize,
     pub workers: usize,
     pub idle_budget: hyper_util::client::legacy::IdlePoolBudget,
+    worker_siblings: Vec<super::inline::Siblings>,
     // Route IDs need not be unique (exact and prefix locations can share a path).
     // These identities remain valid while the owning snapshot retains its routes.
     route_ids: HashMap<(SocketAddr, usize), usize>,
@@ -79,7 +80,7 @@ struct Clients {
     websocket_workers: Vec<OnceLock<ProxyClient>>,
     inline: Vec<OnceLock<Arc<super::inline::Client>>>,
     observer: super::inline::Observer,
-    worker_budgets: Vec<hyper_util::client::legacy::IdlePoolBudget>,
+    idle_budget: hyper_util::client::legacy::IdlePoolBudget,
     worker_siblings: Vec<super::inline::Siblings>,
     maximum: usize,
     keepalive: std::time::Duration,
@@ -97,7 +98,7 @@ impl PreparedTarget {
             super::inline::Client::new_with_siblings(
                 clients.connector.clone(),
                 clients.observer.clone(),
-                clients.worker_budgets[idx].clone(),
+                clients.idle_budget.clone(),
                 Some(clients.worker_siblings[idx].clone()),
                 clients.maximum,
                 clients.keepalive,
@@ -226,26 +227,32 @@ impl Prepared {
         let mut zones = HashMap::new();
         let mut routes = Vec::new();
         let mut route_ids = HashMap::new();
-        let worker_budgets: Vec<_> = (0..workers.max(1))
-            .map(|_| {
-                hyper_util::client::legacy::IdlePoolBudget::new((pool_size / workers.max(1)).max(1))
-            })
-            .collect();
-        let worker_siblings: Vec<super::inline::Siblings> = (0..workers.max(1))
-            .map(|_| Arc::new(std::sync::Mutex::new(Vec::new())))
-            .collect();
+        let worker_count = workers.max(1);
+        let worker_siblings: Vec<super::inline::Siblings> = match previous {
+            Some(prev) if prev.worker_siblings.len() == worker_count => {
+                prev.worker_siblings.clone()
+            }
+            _ => (0..worker_count)
+                .map(|_| Arc::new(std::sync::Mutex::new(Vec::new())))
+                .collect(),
+        };
         for host in &snapshot.hosts {
             for route in &host.routes {
                 let settings = &route.settings;
                 let cache = if let Some(config) = &settings.proxy.zone {
-                    if !zones.contains_key(config) {
-                        let zone = match previous.and_then(|p| p.zones.get(config)) {
-                            Some(zone) => zone.clone(),
+                    let zone_key =
+                        std::fs::canonicalize(&config.path).unwrap_or_else(|_| config.path.clone());
+                    if !zones.contains_key(&zone_key) {
+                        let zone = match previous.and_then(|p| p.zones.get(&zone_key)) {
+                            Some(zone) => {
+                                zone.update_config(config);
+                                zone.clone()
+                            }
                             None => crate::cache::Zone::open(config)?,
                         };
-                        zones.insert(config.clone(), zone);
+                        zones.insert(zone_key.clone(), zone);
                     }
-                    zones.get(config).cloned()
+                    zones.get(&zone_key).cloned()
                 } else {
                     None
                 };
@@ -364,7 +371,7 @@ impl Prepared {
                         Arc::new(Clients {
                             inline: (0..client_workers).map(|_| OnceLock::new()).collect(),
                             observer,
-                            worker_budgets: worker_budgets[..client_workers].to_vec(),
+                            idle_budget: idle_budget.clone(),
                             worker_siblings: worker_siblings[..client_workers].to_vec(),
                             maximum: pool_size / client_workers,
                             keepalive: settings.keepalive,
@@ -515,6 +522,7 @@ impl Prepared {
             route_ids,
             route_positions,
             idle_budget,
+            worker_siblings,
             clients,
             tls_keys,
             worker_caches: (0..workers.max(1))

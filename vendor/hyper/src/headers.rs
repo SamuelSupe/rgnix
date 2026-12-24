@@ -34,17 +34,16 @@ pub(super) fn connection_any_close(headers: &http::HeaderMap) -> bool {
 #[inline]
 fn connection_has(value: &HeaderValue, needle: &str) -> bool {
     let bytes = value.as_bytes();
-    if bytes.eq_ignore_ascii_case(needle.as_bytes()) {
+    let needle = needle.as_bytes();
+    if bytes.eq_ignore_ascii_case(needle) {
         return true;
     }
     if bytes.eq_ignore_ascii_case(b"keep-alive") || bytes.eq_ignore_ascii_case(b"close") {
         return false;
     }
-    if let Ok(s) = value.to_str() {
-        for val in s.split(',') {
-            if val.trim().eq_ignore_ascii_case(needle) {
-                return true;
-            }
+    for val in bytes.split(|&b| b == b',') {
+        if val.trim_ascii().eq_ignore_ascii_case(needle) {
+            return true;
         }
     }
     false
@@ -149,6 +148,7 @@ pub(super) fn set_content_length_if_missing(headers: &mut HeaderMap, len: u64) {
 }
 
 #[cfg(all(feature = "client", feature = "http1"))]
+#[allow(dead_code)]
 pub(super) fn transfer_encoding_is_chunked(headers: &HeaderMap) -> bool {
     is_chunked(headers.get_all(http::header::TRANSFER_ENCODING).into_iter())
 }
@@ -173,6 +173,29 @@ pub(super) fn is_chunked_(value: &HeaderValue) -> bool {
     }
 
     false
+}
+
+/// Returns `true` iff all `Transfer-Encoding` header lines contain strictly a single
+/// non-empty `chunked` token and no compound/duplicate codings (RFC 9112 §6.1).
+#[cfg(all(feature = "client", feature = "http1"))]
+pub(super) fn transfer_encoding_is_single_chunked(headers: &HeaderMap) -> bool {
+    let mut count = 0usize;
+    for value in headers.get_all(http::header::TRANSFER_ENCODING) {
+        let Ok(s) = value.to_str() else {
+            return false;
+        };
+        for raw in s.split(',') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if !tok.eq_ignore_ascii_case("chunked") {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count == 1
 }
 
 #[cfg(all(feature = "client", feature = "http1"))]

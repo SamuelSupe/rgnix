@@ -19,21 +19,36 @@ use crate::{
     quic::{BidiStream, RecvStream, SendStream},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DataRemaining {
+    None,
+    Finite(usize),
+    Unbounded,
+}
+
 /// Decodes Frames from the underlying QUIC stream
 pub struct FrameStream<S, B> {
     pub stream: BufRecvStream<S, B>,
     // Already read data from the stream
     decoder: FrameDecoder,
-    remaining_data: usize,
+    remaining_data: DataRemaining,
 }
 
 impl<S, B> FrameStream<S, B> {
     pub fn new(stream: BufRecvStream<S, B>) -> Self {
+        Self::with_max_frame_size(stream, 128 * 1024)
+    }
+
+    pub fn with_max_frame_size(stream: BufRecvStream<S, B>, max_frame_size: usize) -> Self {
         Self {
             stream,
-            decoder: FrameDecoder::default(),
-            remaining_data: 0,
+            decoder: FrameDecoder::with_max_frame_size(max_frame_size),
+            remaining_data: DataRemaining::None,
         }
+    }
+
+    pub(crate) fn set_max_frame_size(&mut self, max_frame_size: usize) {
+        self.decoder.max_frame_size = max_frame_size;
     }
 
     /// Unwraps the Framed streamer and returns the underlying stream **without** data loss for
@@ -55,7 +70,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Frame<PayloadLen>>, FrameStreamError>> {
         assert!(
-            self.remaining_data == 0,
+            self.remaining_data == DataRemaining::None,
             "There is still data to read, please call poll_data() until it returns None."
         );
 
@@ -64,11 +79,15 @@ where
 
             return match self.decoder.decode(self.stream.buf_mut())? {
                 Some(Frame::Data(PayloadLen(len))) => {
-                    self.remaining_data = len;
+                    self.remaining_data = if len == 0 {
+                        DataRemaining::None
+                    } else {
+                        DataRemaining::Finite(len)
+                    };
                     Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))))
                 }
                 frame @ Some(Frame::WebTransportStream(_)) => {
-                    self.remaining_data = usize::MAX;
+                    self.remaining_data = DataRemaining::Unbounded;
                     Poll::Ready(Ok(frame))
                 }
                 Some(frame) => Poll::Ready(Ok(Some(frame))),
@@ -98,8 +117,10 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, FrameStreamError>> {
-        if self.remaining_data == 0 {
-            return Poll::Ready(Ok(None));
+        let take_limit = match self.remaining_data {
+            DataRemaining::None => return Poll::Ready(Ok(None)),
+            DataRemaining::Finite(rem) => rem,
+            DataRemaining::Unbounded => usize::MAX,
         };
 
         let end = match self.try_recv(cx) {
@@ -107,31 +128,47 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => false,
         };
-        let data = self.stream.buf_mut().take_chunk(self.remaining_data);
+        let data = self.stream.buf_mut().take_chunk(take_limit);
 
-        match (data, end) {
-            (None, true) => Poll::Ready(Ok(None)),
-            (None, false) => Poll::Pending,
-            (Some(d), true)
-                if d.remaining() < self.remaining_data
-                    && !self.stream.buf_mut().has_remaining() =>
-            {
+        match (data, end, self.remaining_data) {
+            (None, true, DataRemaining::Unbounded) => {
+                self.remaining_data = DataRemaining::None;
+                Poll::Ready(Ok(None))
+            }
+            (None, true, DataRemaining::Finite(_)) => {
+                // RFC 9114 §7.1: stream FIN arrived before all declared DATA frame bytes.
+                self.remaining_data = DataRemaining::None;
                 Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
             }
-            (Some(d), _) => {
-                self.remaining_data -= d.remaining();
+            (None, true, DataRemaining::None) => Poll::Ready(Ok(None)),
+            (None, false, _) => Poll::Pending,
+            (Some(d), true, DataRemaining::Finite(rem))
+                if d.remaining() < rem && !self.stream.buf_mut().has_remaining() =>
+            {
+                self.remaining_data = DataRemaining::None;
+                Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
+            }
+            (Some(d), _, DataRemaining::Finite(rem)) => {
+                let left = rem - d.remaining();
+                self.remaining_data = if left == 0 {
+                    DataRemaining::None
+                } else {
+                    DataRemaining::Finite(left)
+                };
                 Poll::Ready(Ok(Some(d)))
             }
+            (Some(d), _, DataRemaining::Unbounded) => Poll::Ready(Ok(Some(d))),
+            (Some(_), _, DataRemaining::None) => unreachable!(),
         }
     }
 
     /// Stops the underlying stream with the provided error code
-    pub(crate) fn stop_sending(&mut self, error_code: Code) {
+    pub fn stop_sending(&mut self, error_code: Code) {
         self.stream.stop_sending(error_code.into());
     }
 
     pub(crate) fn has_data(&self) -> bool {
-        self.remaining_data != 0
+        self.remaining_data != DataRemaining::None
     }
 
     pub(crate) fn is_eos(&self) -> bool {
@@ -191,7 +228,7 @@ where
             FrameStream {
                 stream: send,
                 decoder: FrameDecoder::default(),
-                remaining_data: 0,
+                remaining_data: DataRemaining::None,
             },
             FrameStream {
                 stream: recv,
@@ -202,12 +239,27 @@ where
     }
 }
 
-#[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
+    max_frame_size: usize,
+    unknown_frames_seen: usize,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::with_max_frame_size(128 * 1024)
+    }
 }
 
 impl FrameDecoder {
+    fn with_max_frame_size(max_frame_size: usize) -> Self {
+        Self {
+            expected: None,
+            max_frame_size,
+            unknown_frames_seen: 0,
+        }
+    }
+
     fn decode<B: Buf>(
         &mut self,
         src: &mut BufList<B>,
@@ -227,7 +279,7 @@ impl FrameDecoder {
 
             let (pos, decoded) = {
                 let mut cur = src.cursor();
-                let decoded = Frame::decode(&mut cur);
+                let decoded = Frame::decode_bounded(&mut cur, self.max_frame_size);
                 (cur.position(), decoded)
             };
 
@@ -239,6 +291,10 @@ impl FrameDecoder {
                     #[cfg(feature = "tracing")]
                     trace!("ignore unknown frame type {:#x}", _ty);
 
+                    self.unknown_frames_seen += 1;
+                    if self.unknown_frames_seen > 64 {
+                        return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
+                    }
                     src.advance(pos);
                     self.expected = None;
                     continue;

@@ -35,7 +35,7 @@ pub fn doctor(interface: &str) -> Result<()> {
             "interface": link, "capabilities": capabilities, "bpffs_mounted": mounts.lines().any(|l| l.split_whitespace().nth(2) == Some("bpf")),
             "kernel_btf": Path::new("/sys/kernel/btf/vmlinux").exists(),
             "tcp_syncookies": tcp_syncookies,
-            "requirements": ["CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON", "bpffs writable private pin directory", "native or generic selected explicitly", "existing XDP attachment must not be overwritten", "sysctl net.ipv4.tcp_syncookies=1 or 2 for XDP SYN-Cookie offload"],
+            "requirements": ["CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON", "bpffs writable private pin directory", "native or generic selected explicitly", "existing XDP attachment must not be overwritten", "sysctl net.ipv4.tcp_syncookies=2 for XDP SYN-Cookie offload"],
             "cni": "rgnix run refuses existing attachments. For a libxdp-compatible CNI, compile --dispatcher produces an immutable BTF component for xdp-loader; it must never replace an incompatible legacy program.",
             "validation": "Read-only preflight; native NIC support and kernel verifier acceptance must be tested on the target interface/kernel."
         }))?

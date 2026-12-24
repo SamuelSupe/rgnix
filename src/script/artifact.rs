@@ -101,6 +101,7 @@ impl ArtifactPolicy {
             .host_str()
             .context("artifact URL missing host")?
             .to_ascii_lowercase();
+        let default_port = parsed.url.port_or_known_default() == Some(443);
         let host_port = match parsed.url.port() {
             Some(port) => format!("{host}:{port}"),
             None => host.clone(),
@@ -108,9 +109,18 @@ impl ArtifactPolicy {
         let host_ok = self.allowed_hosts.iter().any(|allowed| {
             let allowed = allowed.trim().to_ascii_lowercase();
             if let Some(suffix) = allowed.strip_prefix("*.") {
-                host == suffix || host.ends_with(&format!(".{suffix}"))
+                !suffix.is_empty()
+                    && default_port
+                    && (host == suffix || host.ends_with(&format!(".{suffix}")))
             } else {
-                host == allowed || host_port == allowed
+                let has_explicit_port = allowed.rsplit_once(':').is_some_and(|(h, p)| {
+                    !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty()
+                }) || (allowed.starts_with('[') && allowed.contains("]:"));
+                if has_explicit_port {
+                    host_port == allowed || (default_port && format!("{host}:443") == allowed)
+                } else {
+                    default_port && host == allowed
+                }
             }
         });
         ensure!(
@@ -227,9 +237,19 @@ enum Entry {
 
 const MAX_VERIFIED_SIG_CACHE: usize = 512;
 
+type CacheKey = (String, [u8; 32]);
+
+fn cache_scope(namespace: &str, authenticated: bool) -> String {
+    if authenticated {
+        format!("ns:{namespace}")
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Default)]
 struct State {
-    entries: HashMap<[u8; 32], Entry>,
+    entries: HashMap<CacheKey, Entry>,
     verified_sigs: std::collections::HashSet<([u8; 32], [u8; 32], [u8; 32])>,
     seq: u64,
     inflight_total: usize,
@@ -276,27 +296,27 @@ impl State {
 
     fn insert_ready(
         &mut self,
-        sha256: [u8; 32],
+        key: CacheKey,
         bytes: Arc<[u8]>,
         signature: Option<Vec<u8>>,
         policy: &ArtifactPolicy,
     ) {
         let seq = self.next_seq();
         self.entries.insert(
-            sha256,
+            key.clone(),
             Entry::Ready {
                 bytes,
                 signature,
                 last_used: seq,
             },
         );
-        self.evict_memory(sha256, policy);
+        self.evict_memory(&key, policy);
     }
 
-    fn evict_memory(&mut self, keep: [u8; 32], policy: &ArtifactPolicy) {
+    fn evict_memory(&mut self, keep: &CacheKey, policy: &ArtifactPolicy) {
         let failed_ttl = FAILURE_RETRY_BACKOFF.saturating_mul(4);
         self.entries.retain(|k, entry| match entry {
-            Entry::Failed { at, .. } if *k != keep => at.elapsed() < failed_ttl,
+            Entry::Failed { at, .. } if k != keep => at.elapsed() < failed_ttl,
             _ => true,
         });
         let max_entries = policy.max_memory_entries.max(1);
@@ -304,7 +324,7 @@ impl State {
         loop {
             let mut ready_count = 0usize;
             let mut ready_bytes = 0usize;
-            let mut victim: Option<([u8; 32], u64)> = None;
+            let mut victim: Option<(CacheKey, u64)> = None;
             for (k, entry) in &self.entries {
                 if let Entry::Ready {
                     bytes, last_used, ..
@@ -312,8 +332,12 @@ impl State {
                 {
                     ready_count += 1;
                     ready_bytes = ready_bytes.saturating_add(bytes.len());
-                    if *k != keep && victim.is_none_or(|(_, oldest)| *last_used < oldest) {
-                        victim = Some((*k, *last_used));
+                    if k != keep
+                        && victim
+                            .as_ref()
+                            .is_none_or(|(_, oldest)| *last_used < *oldest)
+                    {
+                        victim = Some((k.clone(), *last_used));
                     }
                 }
             }
@@ -338,6 +362,7 @@ pub struct ArtifactStore {
     state: Mutex<State>,
     client: reqwest::Client,
     ca_client: Mutex<Option<CachedCaClient>>,
+    preview_only: bool,
 }
 
 impl Default for ArtifactStore {
@@ -354,7 +379,16 @@ impl ArtifactStore {
             state: Mutex::new(State::default()),
             client,
             ca_client: Mutex::new(None),
+            preview_only: false,
         }
+    }
+
+    /// Isolated dry-run store for `/v1/validate-gateway`: never triggers live outbound
+    /// network fetches or mutates live download/cache quotas.
+    pub fn preview_only() -> Self {
+        let mut store = Self::new();
+        store.preview_only = true;
+        store
     }
 
     fn build_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client> {
@@ -408,13 +442,17 @@ impl ArtifactStore {
             req.max_bytes > 0 && req.max_bytes <= MAX_ARTIFACT_BYTES,
             "invalid artifact size limit"
         );
+        let authenticated = req.pull_auth.is_some();
+        let ready_key: CacheKey = (cache_scope(&req.namespace, authenticated), req.sha256);
+        let fetch_key: CacheKey = (format!("fetch:{}", req.namespace), req.sha256);
+        let disk_scope = authenticated.then_some(req.namespace.as_str());
         // P20: Check in-memory LRU cache FIRST before touching the filesystem, and
         // memoize verified (artifact, pubkey, sig) tuples to avoid re-reading disk +
         // re-hashing SHA-256 + re-verifying Ed25519 on every reconcile.
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let next_seq = state.next_seq();
-            let hit = match state.entries.get(&req.sha256) {
+            let hit = match state.entries.get(&ready_key) {
                 Some(Entry::Ready {
                     bytes, signature, ..
                 }) => Some((bytes.clone(), signature.clone())),
@@ -433,24 +471,24 @@ impl ArtifactStore {
                     signature.as_deref(),
                 );
                 if verified.is_ok() {
-                    if let Some(Entry::Ready { last_used, .. }) = state.entries.get_mut(&req.sha256)
+                    if let Some(Entry::Ready { last_used, .. }) = state.entries.get_mut(&ready_key)
                     {
                         *last_used = next_seq;
                     }
                     return Ok(bytes);
                 }
-                if req.public_key_pem.is_some()
-                    && (req.inline_signature_b64.is_some() || signature.is_some())
-                {
+                if req.public_key_pem.is_some() && req.inline_signature_b64.is_some() {
                     return Err(verified.unwrap_err());
                 }
-                // Missing companion signature for an already-cached artifact; fall through
-                // to check disk cache (which may have `.sig`) or re-fetch without losing `bytes`.
+                // Missing or stale/unmatched companion signature for an already-cached
+                // artifact (e.g., key rotation or another tenant's pubkey); fall through
+                // to check disk cache or re-fetch from the caller's configured URL.
             }
         }
 
         if let Some(dir) = policy.cache_dir.as_deref()
-            && let Some((bytes, disk_sig)) = read_disk_cache(dir, &req.sha256, &req.sha256_hex)?
+            && let Some((bytes, disk_sig)) =
+                read_disk_cache_scoped(dir, &req.sha256, &req.sha256_hex, disk_scope)?
         {
             ensure!(
                 bytes.len() <= req.max_bytes,
@@ -465,21 +503,27 @@ impl ArtifactStore {
                 disk_sig.as_deref(),
             );
             if verified.is_ok() {
-                state.insert_ready(req.sha256, bytes.clone(), disk_sig, policy);
+                state.insert_ready(ready_key.clone(), bytes.clone(), disk_sig, policy);
                 return Ok(bytes);
             }
-            if req.public_key_pem.is_some()
-                && (req.inline_signature_b64.is_some() || disk_sig.is_some())
-            {
+            if req.public_key_pem.is_some() && req.inline_signature_b64.is_some() {
                 return Err(verified.unwrap_err());
             }
         }
 
+        if self.preview_only {
+            bail!(PendingCompilation(
+                "artifact download disabled in read-only preview"
+            ));
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = match state.entries.get(&req.sha256) {
+        let previous = match state.entries.get(&ready_key) {
             Some(Entry::Ready {
                 bytes, signature, ..
             }) => Some((bytes.clone(), signature.clone())),
+            _ => None,
+        };
+        match state.entries.get(&fetch_key) {
             Some(Entry::Pending { .. }) => {
                 bail!(PendingCompilation(
                     "artifact download pending; update will retry when ready"
@@ -488,8 +532,8 @@ impl ArtifactStore {
             Some(Entry::Failed { at, message }) if at.elapsed() < FAILURE_RETRY_BACKOFF => {
                 bail!("{message}");
             }
-            _ => None,
-        };
+            _ => {}
+        }
 
         ensure!(
             state.inflight_total < MAX_GLOBAL_INFLIGHT,
@@ -512,7 +556,7 @@ impl ArtifactStore {
             .insert(req.namespace.clone(), ns_count + 1);
         state
             .entries
-            .insert(req.sha256, Entry::Pending { previous });
+            .insert(fetch_key.clone(), Entry::Pending { previous });
         drop(state);
 
         let store = self.clone();
@@ -522,16 +566,18 @@ impl ArtifactStore {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 store
-                    .run_fetch(parsed, req, cache_dir, policy, compiler)
+                    .run_fetch(
+                        parsed, req, ready_key, fetch_key, cache_dir, policy, compiler,
+                    )
                     .await;
             });
         } else {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(Entry::Pending {
                 previous: Some((bytes, sig)),
-            }) = state.entries.remove(&req.sha256)
+            }) = state.entries.remove(&fetch_key)
             {
-                state.insert_ready(req.sha256, bytes, sig, &policy);
+                state.insert_ready(ready_key, bytes, sig, &policy);
             }
             state.inflight_total = state.inflight_total.saturating_sub(1);
             if let Some(count) = state.inflight_ns.get_mut(&req.namespace) {
@@ -548,22 +594,27 @@ impl ArtifactStore {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_fetch(
         self: Arc<Self>,
         parsed: ParsedArtifactUrl,
         req: ArtifactRequest,
+        ready_key: CacheKey,
+        fetch_key: CacheKey,
         cache_dir: Option<PathBuf>,
         policy: ArtifactPolicy,
         compiler: Option<Arc<Compiler>>,
     ) {
+        let disk_scope = req.pull_auth.is_some().then_some(req.namespace.as_str());
         let outcome = self
             .fetch_and_verify(&parsed, &req, &policy)
             .await
             .and_then(|(bytes, sig)| {
                 if let Some(dir) = cache_dir.as_deref() {
-                    write_disk_cache(
+                    write_disk_cache_scoped(
                         dir,
                         &req.sha256_hex,
+                        disk_scope,
                         &bytes,
                         sig.as_deref(),
                         policy.max_disk_bytes,
@@ -581,26 +632,25 @@ impl ArtifactStore {
                     state.inflight_ns.remove(&req.namespace);
                 }
             }
+            let previous = match state.entries.remove(&fetch_key) {
+                Some(Entry::Pending { previous }) => previous,
+                _ => None,
+            };
             match outcome {
                 Ok((bytes, signature)) => {
-                    state.insert_ready(req.sha256, Arc::from(bytes), signature, &policy);
+                    state.insert_ready(ready_key, Arc::from(bytes), signature, &policy);
                 }
                 Err(err) => {
-                    let previous = match state.entries.remove(&req.sha256) {
-                        Some(Entry::Pending { previous }) => previous,
-                        _ => None,
-                    };
                     if let Some((bytes, sig)) = previous {
-                        state.insert_ready(req.sha256, bytes, sig, &policy);
-                    } else {
-                        state.entries.insert(
-                            req.sha256,
-                            Entry::Failed {
-                                at: Instant::now(),
-                                message: format!("{err:#}"),
-                            },
-                        );
+                        state.insert_ready(ready_key, bytes, sig, &policy);
                     }
+                    state.entries.insert(
+                        fetch_key,
+                        Entry::Failed {
+                            at: Instant::now(),
+                            message: format!("{err:#}"),
+                        },
+                    );
                 }
             }
         }
@@ -635,6 +685,7 @@ impl ArtifactStore {
                     parsed,
                     req.pull_auth.as_ref(),
                     req.max_bytes,
+                    &req.sha256,
                     policy,
                 )
                 .await?
@@ -670,7 +721,14 @@ impl ArtifactStore {
             req.inline_signature_b64.as_deref(),
             sig.as_deref(),
         )?;
-        Ok((bytes, sig))
+        // Never persist an unverified header/companion signature into shared cache
+        // (prevents an unsigned fetch from poisoning `.wasm.sig` for signed tenants).
+        let persisted_sig = if req.public_key_pem.is_some() && req.inline_signature_b64.is_none() {
+            sig
+        } else {
+            None
+        };
+        Ok((bytes, persisted_sig))
     }
 }
 
@@ -727,8 +785,10 @@ pub(crate) fn is_forbidden_redirect_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_documentation()
                 || a == 0
+                || a >= 240
                 || (a == 100 && (b & 0b1100_0000) == 0b0100_0000)
                 || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 88 && c == 99)
                 || (a == 198 && (b == 18 || b == 19))
         }
         std::net::IpAddr::V6(v6) => {
@@ -743,11 +803,22 @@ pub(crate) fn is_forbidden_redirect_ip(ip: std::net::IpAddr) -> bool {
                     (segs[7] >> 8) as u8,
                     (segs[7] & 0xff) as u8,
                 )));
+            let v4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || ((segs[0] & 0xfe00) == 0xfc00)
                 || ((segs[0] & 0xffc0) == 0xfe80)
+                || ((segs[0] & 0xffc0) == 0xfec0)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || v4_compat
                 || nat64_forbidden
                 || v6
                     .to_ipv4_mapped()
@@ -783,6 +854,7 @@ pub(crate) fn validate_oci_blob_redirect(
         .context("OCI blob redirect target missing host")?;
     ensure!(
         !host.is_empty()
+            && !host.ends_with('.')
             && !target
                 .as_str()
                 .chars()
@@ -814,6 +886,7 @@ async fn download_oci(
     parsed: &ParsedArtifactUrl,
     auth: Option<&PullAuth>,
     max_bytes: usize,
+    expected_sha256: &[u8; 32],
     policy: &ArtifactPolicy,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let authority = match parsed.url.port() {
@@ -828,18 +901,18 @@ async fn download_oci(
             .to_owned(),
     };
     let path = parsed.url.path().trim_start_matches('/');
-    let (repo, reference) = if let Some((repo, digest)) = path.split_once("@sha256:") {
-        (repo, format!("sha256:{digest}"))
-    } else if let Some((repo, tag)) = path.split_once(':') {
-        (repo, tag.to_owned())
-    } else {
-        bail!("oci:// reference must specify @sha256:<digest>");
-    };
+    let (repo, digest_hex) = path
+        .split_once("@sha256:")
+        .context("oci:// reference must specify @sha256:<64-hex-digest>")?;
+    let (_, norm_ref_hex) = parse_sha256_hex(digest_hex)
+        .context("oci:// reference must pin a valid 64-hex @sha256:<digest>")?;
     ensure!(
-        !repo.is_empty() && reference.starts_with("sha256:"),
-        "oci:// reference must pin an immutable @sha256:<digest>"
+        !repo.is_empty() && !repo.contains([':', '@', '?', '#']),
+        "invalid OCI repository path"
     );
+    let reference = format!("sha256:{norm_ref_hex}");
     let manifest_url = format!("https://{authority}/v2/{repo}/manifests/{reference}");
+    let manifest_parsed = Url::parse(&manifest_url)?;
     let mut token = auth.cloned();
     let resp = oci_get(
         client,
@@ -854,7 +927,9 @@ async fn download_oci(
             .get(reqwest::header::WWW_AUTHENTICATE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        if let Some(bearer) = exchange_oci_bearer(client, hdr.as_deref(), auth, policy).await? {
+        if let Some(bearer) =
+            exchange_oci_bearer(client, &manifest_parsed, hdr.as_deref(), auth, policy).await?
+        {
             token = Some(PullAuth::Bearer(bearer));
             oci_get(
                 client,
@@ -884,10 +959,17 @@ async fn download_oci(
         .find(|l| l["mediaType"].as_str().is_some_and(|m| m.contains("wasm")))
         .or_else(|| layers.first())
         .context("OCI manifest contains no artifact layer")?;
-    let blob_digest = layer["digest"]
+    let raw_blob_digest = layer["digest"]
         .as_str()
-        .filter(|d| d.starts_with("sha256:"))
-        .context("OCI layer missing sha256 digest")?;
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .context("OCI layer missing sha256:<digest>")?;
+    let (layer_sha, norm_layer_hex) =
+        parse_sha256_hex(raw_blob_digest).context("OCI layer digest is not valid sha256 hex")?;
+    ensure!(
+        &layer_sha == expected_sha256,
+        "OCI manifest layer digest does not match expected artifact sha256"
+    );
+    let blob_digest = format!("sha256:{norm_layer_hex}");
     let registry_blob_url = Url::parse(&format!(
         "https://{authority}/v2/{repo}/blobs/{blob_digest}"
     ))?;
@@ -1045,8 +1127,35 @@ pub(crate) fn parse_www_authenticate_params(rest: &str) -> Vec<(&str, &str)> {
     out
 }
 
+pub(crate) fn realm_trusted_for_auth(registry_url: &Url, realm_url: &Url) -> bool {
+    if same_origin(registry_url, realm_url) {
+        return true;
+    }
+    let (Some(reg_host), Some(realm_host)) = (registry_url.host_str(), realm_url.host_str()) else {
+        return false;
+    };
+    let reg = reg_host.trim_end_matches('.').to_ascii_lowercase();
+    let realm = realm_host.trim_end_matches('.').to_ascii_lowercase();
+    if reg == realm {
+        return registry_url.port_or_known_default() == realm_url.port_or_known_default();
+    }
+    if realm_url.scheme() != "https" || realm_url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    // Explicit allowlist of well-known cross-host OCI token realms. Avoid generic
+    // parent-domain matching (which would trust `attacker.azurecr.io` for `myorg.azurecr.io`).
+    matches!(
+        (reg.as_str(), realm.as_str()),
+        (
+            "registry-1.docker.io" | "index.docker.io" | "docker.io" | "registry.hub.docker.com",
+            "auth.docker.io"
+        ) | ("registry.gitlab.com", "gitlab.com")
+    )
+}
+
 async fn exchange_oci_bearer(
     client: &reqwest::Client,
+    registry_url: &Url,
     www_auth: Option<&str>,
     auth: Option<&PullAuth>,
     policy: &ArtifactPolicy,
@@ -1077,6 +1186,7 @@ async fn exchange_oci_bearer(
     };
     policy.validate_url(realm)?;
     let mut url = Url::parse(realm)?;
+    ensure!(url.scheme() == "https", "OCI auth realm must use https://");
     {
         let mut pairs = url.query_pairs_mut();
         if let Some(s) = service {
@@ -1086,8 +1196,10 @@ async fn exchange_oci_bearer(
             pairs.append_pair("scope", s);
         }
     }
-    let mut rb = client.get(url);
-    rb = apply_auth(rb, auth);
+    let mut rb = client.get(url.clone());
+    if realm_trusted_for_auth(registry_url, &url) {
+        rb = apply_auth(rb, auth);
+    }
     let resp = rb.send().await?;
     ensure!(
         resp.status().is_success(),
@@ -1175,21 +1287,47 @@ fn verify_optional_signature(
     anyhow::bail!("artifact signature required by signature.publicKeyRef but none provided")
 }
 
-fn cache_paths(cache_dir: &Path, sha256_hex: &str) -> (PathBuf, PathBuf) {
+fn cache_stem(sha256_hex: &str, namespace: Option<&str>) -> String {
+    match namespace {
+        Some(ns) => {
+            let ns_hash: [u8; 32] = Sha256::digest(ns.as_bytes()).into();
+            let ns_prefix: String = ns_hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+            format!("ns-{ns_prefix}-{sha256_hex}")
+        }
+        None => sha256_hex.to_owned(),
+    }
+}
+
+fn cache_paths_scoped(
+    cache_dir: &Path,
+    sha256_hex: &str,
+    namespace: Option<&str>,
+) -> (PathBuf, PathBuf) {
     let dir = cache_dir.join("plugins");
-    let wasm = dir.join(format!("{sha256_hex}.wasm"));
-    let sig = dir.join(format!("{sha256_hex}.wasm.sig"));
+    let stem = cache_stem(sha256_hex, namespace);
+    let wasm = dir.join(format!("{stem}.wasm"));
+    let sig = dir.join(format!("{stem}.wasm.sig"));
     (wasm, sig)
 }
 
-type DiskArtifact = (Arc<[u8]>, Option<Vec<u8>>);
-
+#[cfg(test)]
 fn read_disk_cache(
     cache_dir: &Path,
     sha256: &[u8; 32],
     sha256_hex: &str,
 ) -> Result<Option<DiskArtifact>> {
-    let (wasm_path, sig_path) = cache_paths(cache_dir, sha256_hex);
+    read_disk_cache_scoped(cache_dir, sha256, sha256_hex, None)
+}
+
+type DiskArtifact = (Arc<[u8]>, Option<Vec<u8>>);
+
+fn read_disk_cache_scoped(
+    cache_dir: &Path,
+    sha256: &[u8; 32],
+    sha256_hex: &str,
+    namespace: Option<&str>,
+) -> Result<Option<DiskArtifact>> {
+    let (wasm_path, sig_path) = cache_paths_scoped(cache_dir, sha256_hex, namespace);
     let Ok(file) = std::fs::File::open(&wasm_path) else {
         return Ok(None);
     };
@@ -1225,6 +1363,7 @@ pub fn parse_dockerconfigjson(bytes: &[u8], artifact_url: &str) -> Result<PullAu
         .host_str()
         .context("artifact URL missing host")?
         .to_ascii_lowercase();
+    let default_port = target_url.port_or_known_default() == Some(443);
     let host_port = match target_url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.clone(),
@@ -1243,12 +1382,22 @@ pub fn parse_dockerconfigjson(bytes: &[u8], artifact_url: &str) -> Result<PullAu
             .or_else(|| trimmed.strip_prefix("http://"))
             .unwrap_or(&trimmed);
         let candidate_host = candidate.split('/').next().unwrap_or("");
-        if candidate_host == host_port || candidate_host == host {
+        let candidate_has_port = candidate_host.rsplit_once(':').is_some_and(|(h, p)| {
+            !h.contains(':') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+        }) || (candidate_host.starts_with('[')
+            && candidate_host.contains("]:"));
+        if candidate_has_port {
+            if candidate_host == host_port
+                || (default_port && candidate_host == format!("{host}:443"))
+            {
+                return true;
+            }
+        } else if default_port && candidate_host == host {
             return true;
         }
         let docker_hub =
             |h: &str| matches!(h, "index.docker.io" | "registry-1.docker.io" | "docker.io");
-        docker_hub(candidate_host) && docker_hub(&host)
+        default_port && docker_hub(candidate_host) && docker_hub(&host)
     };
 
     let entry = auths
@@ -1287,6 +1436,7 @@ pub fn parse_dockerconfigjson(bytes: &[u8], artifact_url: &str) -> Result<PullAu
     anyhow::bail!(".dockerconfigjson entry for {host_port} has no usable credentials")
 }
 
+#[cfg(test)]
 fn write_disk_cache(
     cache_dir: &Path,
     sha256_hex: &str,
@@ -1294,14 +1444,31 @@ fn write_disk_cache(
     sig: Option<&[u8]>,
     max_disk_bytes: u64,
 ) -> Result<()> {
-    let (wasm_path, sig_path) = cache_paths(cache_dir, sha256_hex);
+    write_disk_cache_scoped(cache_dir, sha256_hex, None, bytes, sig, max_disk_bytes)
+}
+
+fn write_disk_cache_scoped(
+    cache_dir: &Path,
+    sha256_hex: &str,
+    namespace: Option<&str>,
+    bytes: &[u8],
+    sig: Option<&[u8]>,
+    max_disk_bytes: u64,
+) -> Result<()> {
+    let (wasm_path, sig_path) = cache_paths_scoped(cache_dir, sha256_hex, namespace);
+    let stem = cache_stem(sha256_hex, namespace);
     let parent = wasm_path.parent().context("plugin cache dir missing")?;
     std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
     write_atomic_readonly(parent, &wasm_path, bytes)?;
     if let Some(sig) = sig {
         write_atomic_readonly(parent, &sig_path, sig)?;
     }
-    enforce_disk_cache_budget(parent, max_disk_bytes, sha256_hex);
+    enforce_disk_cache_budget(parent, max_disk_bytes, &stem);
     Ok(())
 }
 
@@ -1355,7 +1522,7 @@ fn write_atomic_readonly(parent: &Path, target: &Path, data: &[u8]) -> Result<()
     {
         use std::os::unix::fs::PermissionsExt;
         tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o444))?;
+            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
     }
     tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
@@ -1482,17 +1649,20 @@ mod tests {
             ..ArtifactPolicy::default()
         };
         let mut state = State::default();
-        state.insert_ready(sha1, Arc::from(wasm1.clone()), None, &policy);
-        state.insert_ready(sha2, Arc::from(wasm2.clone()), None, &policy);
+        let k1 = (String::new(), sha1);
+        let k2 = (String::new(), sha2);
+        let k3 = (String::new(), sha3);
+        state.insert_ready(k1.clone(), Arc::from(wasm1.clone()), None, &policy);
+        state.insert_ready(k2.clone(), Arc::from(wasm2.clone()), None, &policy);
         // Touch sha1 so it becomes fresher than sha2.
         let seq = state.next_seq();
-        if let Some(Entry::Ready { last_used, .. }) = state.entries.get_mut(&sha1) {
+        if let Some(Entry::Ready { last_used, .. }) = state.entries.get_mut(&k1) {
             *last_used = seq;
         }
-        state.insert_ready(sha3, Arc::from(wasm3.clone()), None, &policy);
-        assert!(state.entries.contains_key(&sha1));
-        assert!(!state.entries.contains_key(&sha2));
-        assert!(state.entries.contains_key(&sha3));
+        state.insert_ready(k3.clone(), Arc::from(wasm3.clone()), None, &policy);
+        assert!(state.entries.contains_key(&k1));
+        assert!(!state.entries.contains_key(&k2));
+        assert!(state.entries.contains_key(&k3));
 
         // Disk budget eviction: budget allows only 2 files -> oldest is removed.
         let dir = tempfile::tempdir()?;

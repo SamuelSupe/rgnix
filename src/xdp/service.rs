@@ -83,6 +83,14 @@ pub fn run(options: Options) -> Result<()> {
         initial.metadata.dispatcher_config.is_none(),
         "dispatcher artifacts must be attached with libxdp/xdp-loader; compile without --dispatcher for rgnix run"
     );
+    if initial.config.syncookie.enabled {
+        let val = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_syncookies").unwrap_or_default();
+        anyhow::ensure!(
+            val.trim() == "2",
+            "XDP SYN-Cookie offload requires sysctl net.ipv4.tcp_syncookies=2 (found {:?}); value 1 drops valid XDP-challenged handshakes when the kernel listen queue is not full",
+            val.trim()
+        );
+    }
     let mut pins = Pins::open(
         &options.interface,
         options.mode,
@@ -134,11 +142,13 @@ pub fn run(options: Options) -> Result<()> {
                     ticks += 1;
                     let mut active = state.lock().unwrap();
                     super::events::export(&mut active.loaded, exporter.as_ref())?;
+                    if ticks.is_multiple_of(25)
+                        && let Ok((entries, _)) = active.loaded.prune_dynamic_bans()
+                    {
+                        active.dynamic_ban_entries = entries;
+                    }
                     if ticks.is_multiple_of(150) {
                         active.rate_entries = active.loaded.rate_entries()?;
-                        if let Ok((entries, _)) = active.loaded.prune_dynamic_bans() {
-                            active.dynamic_ban_entries = entries;
-                        }
                     }
                     if options.watch_interval == 0 || !ticks.is_multiple_of(5 * options.watch_interval) { continue; }
                     false

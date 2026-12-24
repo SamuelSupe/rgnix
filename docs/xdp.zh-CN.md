@@ -1,6 +1,6 @@
 # RGL XDP 报文策略
 
-支持 Linux amd64 和 arm64。**v1.0.4 使用 XDP ABI 3。** 请重新编译旧目标文件并使用配套 XDP 镜像。持久化部署需要先停掉旧代理，用旧二进制解除挂接，再启动新代理。切换期间策略会暂停执行，请安排节点维护窗口。
+支持 Linux amd64 和 arm64。**v1.1.0 使用 XDP ABI 3。** 请重新编译旧目标文件并使用配套 XDP 镜像。持久化部署需要先停掉旧代理，用旧二进制解除挂接，再启动新代理。切换期间策略会暂停执行，请安排节点维护窗口。
 
 `on_xdp()` 是管理员管理的报文钩子，编译链路为 RGL → C/Clang → eBPF → Linux 校验器/JIT。报文始终在内核中处理。单独的节点代理负责一个网络接口，HTTP 服务及租户插件仍以非特权身份运行。XDP 匹配报文的 IP 地址和端口。启用隧道解析后，也可匹配支持的内层报文。
 
@@ -19,7 +19,7 @@ rgnix xdp status --ready
 
 示例初始设置为 `observe: true`、TCP 端口 80/443，动态阻止列表为空。将观察模式设为 false 前，检查 `would_drop` 计数和事件。使用实际的 **NAT 前线路端口及目标地址**，可能是 NodePort 或负载均衡器地址。每秒按内容检查挂载的 ConfigMap、JSON 配置、源码或目标文件的变化。`--watch-interval 0` 停用轮询，SIGHUP 始终重新尝试加载。
 
-使用小端 Linux 6.1 或更高版本，需支持 BPF 链接、原子操作和 XDP SYN cookie 辅助函数，提供可写的 **bpffs** 共享状态，并具有 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_PERFMON` 权限。即使策略关闭 SYN cookie，托管 ABI 3 目标文件仍引用相应辅助函数。运行 `doctor` 检查接口与权限，用 `check --kernel` 在不挂接的情况下验证目标文件。逐一确认目标网卡的原生驱动支持，显式选择 `native` 或 `generic`。编译 `.rgl` 需要 Clang，运行镜像接受预编译的 `.o` 文件。
+使用小端 Linux 6.1 或更高版本，需支持 BPF 链接、原子操作和 XDP SYN cookie 辅助函数，提供可写的 **bpffs** 共享状态，并具有 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_PERFMON` 权限。即使策略关闭 SYN cookie，托管 ABI 3 目标文件仍引用相应辅助函数；启用 SYN cookie 卸载时需在宿主机配置 `sysctl net.ipv4.tcp_syncookies=2`。运行 `doctor` 检查接口与权限，用 `check --kernel` 在不挂接的情况下验证目标文件。逐一确认目标网卡的原生驱动支持，显式选择 `native` 或 `generic`。编译 `.rgl` 需要 Clang，运行镜像接受预编译的 `.o` 文件。
 
 若节点尚未挂载 bpffs，请由管理员挂载。代理不挂载文件系统，也无需 `SYS_ADMIN`。共享目录 `/run/rgnix-xdp` 保存接口独占锁。容器中，bpffs 和锁目录都必须指向宿主机，详见 Helm 模板。这样可防止其他 Pod 接管正在管理的持久化链接。
 
@@ -149,11 +149,11 @@ sudo xdp-loader status eth0
 sudo xdp-loader unload eth0 --id <rgnix-component-id>
 ```
 
-`--config policy.json` 可在编译时嵌入范围、观察模式及限流配置。分发器产物支持字面量 CIDR 和命名限流桶，不支持需由托管代理管理生命周期的动态集合及采样事件。这些产物不能由 `rgnix xdp run` 加载，外部加载器更新也不保证托管代理的状态保留或原子发布。请按 CNI/libxdp 管理方的流程部署。使用独立产物可避免静默替换 CNI，不提供在线修改 CNI 的承诺。默认 `XDP_PASS` 链式动作使已放行的报文继续经过其他组件。丢包必须作为最终判定时，不要为 `XDP_DROP` 启用链式动作。
+`--config policy.json` 可在编译时嵌入范围、观察模式及限流配置。分发器产物支持字面量 CIDR 和命名限流桶，不支持动态集合、采样事件及 `rate_mode: per_cpu`（因编译期无法预知运行节点 CPU 分摊数，仅支持 `rate_mode: exact`）。这些产物不能由 `rgnix xdp run` 加载，外部加载器更新也不保证托管代理的状态保留或原子发布。请按 CNI/libxdp 管理方的流程部署。使用独立产物可避免静默替换 CNI，不提供在线修改 CNI 的承诺。默认 `XDP_PASS` 链式动作使已放行的报文继续经过其他组件。丢包必须作为最终判定时，不要为 `XDP_DROP` 启用链式动作。
 
 ## Kubernetes 发布
 
-在 Helm 中设置 `xdp.enabled: true` 可部署独立 DaemonSet。它只请求必要权限，不挂载 API 令牌，使用宿主机 bpffs 和锁目录，支持可选的节点本地历史和检查配置收敛的探针。请设置 `xdp.image.tag: "1.0.4"`、`xdp.policyConfigMap`、接口及节点选择器。该功能默认关闭，不改变 HTTP Deployment 的权限。ConfigMap 必须同时包含编译产物及 JSON，并按整个卷挂载，以便接收投射更新。
+在 Helm 中设置 `xdp.enabled: true` 可部署独立 DaemonSet。它只请求必要权限，不挂载 API 令牌，使用宿主机 bpffs 和锁目录，支持可选的节点本地历史和检查配置收敛的探针。请设置 `xdp.image.tag: "1.1.0"`、`xdp.policyConfigMap`、接口及节点选择器。该功能默认关闭，不改变 HTTP Deployment 的权限。ConfigMap 必须同时包含编译产物及 JSON，并按整个卷挂载，以便接收投射更新。
 
 使用互斥的节点标签（如 `rgnix.io/xdp-ring=canary|stable`），分别使用独立的 Helm 发布和 ConfigMap。先在灰度节点以观察模式运行，检查规则计数和节点 `/status`，再在灰度节点执行策略，最后推广相同摘要的不可变产物。配置 `maxUnavailable: 1`、`minReadySeconds: 10` 并用 `/readyz` 检查收敛，更新被拒绝时可停止推进。持久化链接能覆盖二进制重启间隙。移除节点、接口或 CNI 前请安排解除挂接。节点本地历史不跨节点复制。
 
@@ -161,7 +161,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## 回放与验证
 
-[ABI 2 验证与性能记录](archive/validations/validation-xdp-enhancements-2026-09-26.md)仅供历史参考。在目标节点启用策略前，使用 ABI 3 目标文件及 v1.0.4 可执行文件完成以下检查。
+[ABI 2 验证与性能记录](archive/validations/validation-xdp-enhancements-2026-09-26.md)仅供历史参考。在目标节点启用策略前，使用 ABI 3 目标文件及 v1.1.0 可执行文件完成以下检查。
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000

@@ -187,3 +187,21 @@ curl -fsS http://127.0.0.1:9090/metrics | promtool check metrics
 普通 Hyper H1 在取得最终响应头时记录接收时间，同时用于响应头耗时与
 已完成连接的闲置过期计算；响应头耗时不再包含随后归还连接池的工作。
 流式响应仍以实际 body 完成时刻开始计算闲置过期，所有精确超时保持原规则。
+
+## Linux `io_uring` 指标 { #linux-io-uring-metrics }
+
+所有构建均注册以下指标；未启用 `io-uring` 特性、非 Linux 平台或运行时探测回退时，对应启用状态 Gauge 为 `0` 并通过 `reason` 标签说明原因。配置选项见 [Hyper 数据面 — Linux `io_uring` 异步 I/O](hyper-experimental.md#linux-io-uring)。
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `rgnix_io_uring_enabled{reason}` | Gauge | 数据面 worker 的 `io_uring` 异步文件 I/O 是否激活（1=启用，0=回退/关闭） |
+| `rgnix_io_uring_net_enabled{reason}` | Gauge | 实验性 `io_uring` 网络 I/O 是否激活（1=启用，0=回退/关闭） |
+| `rgnix_io_uring_submissions_total` | Counter | 已提交的 `io_uring` SQE 总数 |
+| `rgnix_io_uring_completions_total` | Counter | 已收割的 `io_uring` CQE 总数 |
+| `rgnix_io_uring_cancelled_ops_total` | Counter | 因 Future drop 触发取消的在途 `io_uring` 操作总数 |
+| `rgnix_io_uring_errors_total` | Counter | 以 OS 错误完成的 `io_uring` 操作总数 |
+| `rgnix_io_uring_accepts_total` | Counter | 通过 `io_uring` multishot `accept` 接收的 TCP 连接总数 |
+| `rgnix_io_uring_recv_bytes_total` | Counter | 通过 `io_uring` 网络 `recv`/`recv_multi` 读取的字节总数 |
+| `rgnix_io_uring_send_bytes_total` | Counter | 通过 `io_uring` 网络 `send`/`send_zc` 发送的字节总数 |
+| `rgnix_io_uring_send_zc_total` | Counter | 在 `io_uring` 套接字上提交的零拷贝 `send_zc` 操作总数 |
+| `rgnix_io_uring_buf_ring_enobufs_total` | Counter | `io_uring` provided buffer ring 暂时耗尽（`ENOBUFS`）的次数 |

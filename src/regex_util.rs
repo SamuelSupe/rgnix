@@ -61,9 +61,60 @@ impl BoundedRegex {
             replacement,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
-            false,
+            CaptureEncoding::Raw,
         )?;
         Ok(Some(out))
+    }
+
+    /// Apply substitution for an external `http(s)://` redirect without a literal `?`
+    /// in the template, percent-encoding `?`, `#`, `%`, whitespace, and controls inside
+    /// regex captures so decoded path characters cannot inject query/fragment delimiters.
+    pub fn replace_first_external(&self, text: &str, replacement: &str) -> Result<Option<String>> {
+        let Some(captures) = self.compiled.captures(text) else {
+            return Ok(None);
+        };
+        let mut out = String::with_capacity(replacement.len().min(MAX_REWRITE_OUTPUT));
+        append_captures(
+            &mut out,
+            &captures,
+            replacement,
+            MAX_REWRITE_OUTPUT,
+            "rewrite output exceeds 8 KiB",
+            CaptureEncoding::ExternalPath,
+        )?;
+        Ok(Some(out))
+    }
+
+    /// Apply split path + query substitution for external `http(s)://` redirects,
+    /// percent-encoding captures in both the path prefix and query portions.
+    pub fn replace_first_external_split(
+        &self,
+        text: &str,
+        prefix_repl: &str,
+        query_repl: &str,
+    ) -> Result<Option<(String, String)>> {
+        let Some(captures) = self.compiled.captures(text) else {
+            return Ok(None);
+        };
+        let mut prefix_out = String::with_capacity(prefix_repl.len().min(MAX_REWRITE_OUTPUT));
+        append_captures(
+            &mut prefix_out,
+            &captures,
+            prefix_repl,
+            MAX_REWRITE_OUTPUT,
+            "rewrite output exceeds 8 KiB",
+            CaptureEncoding::ExternalPath,
+        )?;
+        let mut query_out = String::with_capacity(query_repl.len().min(MAX_REWRITE_OUTPUT));
+        append_captures(
+            &mut query_out,
+            &captures,
+            query_repl,
+            MAX_REWRITE_OUTPUT,
+            "rewrite output exceeds 8 KiB",
+            CaptureEncoding::Query,
+        )?;
+        Ok(Some((prefix_out, query_out)))
     }
 
     /// Apply split path + query substitution in a single regex match (`CE-14`),
@@ -84,7 +135,7 @@ impl BoundedRegex {
             path_repl,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
-            false,
+            CaptureEncoding::Raw,
         )?;
         let mut query_out = String::with_capacity(query_repl.len().min(MAX_REWRITE_OUTPUT));
         append_captures(
@@ -93,7 +144,7 @@ impl BoundedRegex {
             query_repl,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
-            true,
+            CaptureEncoding::Query,
         )?;
         Ok(Some((path_out, query_out)))
     }
@@ -116,7 +167,7 @@ impl BoundedRegex {
                 replacement,
                 max_output,
                 "regex replacement exceeds size limit",
-                false,
+                CaptureEncoding::Raw,
             )?;
             last = m.end();
         }
@@ -130,27 +181,62 @@ impl BoundedRegex {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CaptureEncoding {
+    Raw,
+    Query,
+    ExternalPath,
+}
+
 const QUERY_CAPTURE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
 
+const EXTERNAL_PATH_CAPTURE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'?')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'@')
+    .add(b'\\');
+
 fn append_capture_value(
     out: &mut String,
     value: &str,
     max_output: usize,
     err_msg: &'static str,
-    encode_query: bool,
+    encoding: CaptureEncoding,
 ) -> Result<()> {
-    if encode_query {
-        let encoded: std::borrow::Cow<'_, str> =
-            percent_encoding::utf8_percent_encode(value, QUERY_CAPTURE_ENCODE_SET).into();
-        ensure!(out.len() + encoded.len() <= max_output, "{err_msg}");
-        out.push_str(&encoded);
-    } else {
-        ensure!(out.len() + value.len() <= max_output, "{err_msg}");
-        out.push_str(value);
+    match encoding {
+        CaptureEncoding::Query => {
+            let encoded: std::borrow::Cow<'_, str> =
+                percent_encoding::utf8_percent_encode(value, QUERY_CAPTURE_ENCODE_SET).into();
+            ensure!(out.len() + encoded.len() <= max_output, "{err_msg}");
+            out.push_str(&encoded);
+        }
+        CaptureEncoding::ExternalPath => {
+            ensure!(
+                !value.contains(['\r', '\n', '\0']),
+                "rewrite redirect contains invalid control characters"
+            );
+            let encoded: std::borrow::Cow<'_, str> =
+                percent_encoding::utf8_percent_encode(value, EXTERNAL_PATH_CAPTURE_ENCODE_SET)
+                    .into();
+            ensure!(out.len() + encoded.len() <= max_output, "{err_msg}");
+            out.push_str(&encoded);
+        }
+        CaptureEncoding::Raw => {
+            ensure!(out.len() + value.len() <= max_output, "{err_msg}");
+            out.push_str(value);
+        }
     }
     Ok(())
 }
@@ -161,7 +247,7 @@ fn append_captures(
     replacement: &str,
     max_output: usize,
     err_msg: &'static str,
-    encode_query: bool,
+    encoding: CaptureEncoding,
 ) -> Result<()> {
     if !replacement.as_bytes().contains(&b'$') {
         ensure!(out.len() + replacement.len() <= max_output, "{err_msg}");
@@ -183,7 +269,7 @@ fn append_captures(
                 if next.is_ascii_digit() {
                     let idx = usize::from(next - b'0');
                     if let Some(m) = captures.get(idx) {
-                        append_capture_value(out, m.as_str(), max_output, err_msg, encode_query)?;
+                        append_capture_value(out, m.as_str(), max_output, err_msg, encoding)?;
                     }
                     i += 2;
                     continue;
@@ -196,13 +282,7 @@ fn append_captures(
                         && idx <= 9
                     {
                         if let Some(m) = captures.get(idx) {
-                            append_capture_value(
-                                out,
-                                m.as_str(),
-                                max_output,
-                                err_msg,
-                                encode_query,
-                            )?;
+                            append_capture_value(out, m.as_str(), max_output, err_msg, encoding)?;
                         }
                         i += 3 + end;
                         continue;
@@ -340,29 +420,39 @@ impl RuntimeCache {
 }
 
 /// Lock-free thread-local L1 + shared L2 cached `Arc<BoundedRegex>` lookup for Wasm v2 & RGL.
-pub fn cached_arc(pattern: &str, case_insensitive: bool) -> Result<Arc<BoundedRegex>> {
-    const TLS_CACHE_CAP: usize = 64;
+/// Returns `(compiled_regex, compiled_fresh)` where `compiled_fresh` indicates a new L2 compile.
+pub fn cached_arc_with_status(
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<(Arc<BoundedRegex>, bool)> {
+    const TLS_CACHE_CAP: usize = 16;
+    struct TlsLru {
+        map: HashMap<(String, bool), Arc<BoundedRegex>>,
+        order: VecDeque<(String, bool)>,
+    }
     thread_local! {
-        static TLS_CACHE: std::cell::RefCell<HashMap<(String, bool), Arc<BoundedRegex>>> =
-            std::cell::RefCell::new(HashMap::new());
+        static TLS_CACHE: std::cell::RefCell<TlsLru> = std::cell::RefCell::new(TlsLru {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        });
     }
     if let Some(hit) = TLS_CACHE.with(|cell| {
-        let map = cell.borrow();
-        // Linear probe only when small; avoid String allocation on lookup by checking exact/nocase.
-        map.iter()
+        let lru = cell.borrow();
+        lru.map
+            .iter()
             .find(|((p, ci), _)| *ci == case_insensitive && p.as_str() == pattern)
             .map(|(_, re)| Arc::clone(re))
     }) {
-        return Ok(hit);
+        return Ok((hit, false));
     }
     static CACHE: OnceLock<Mutex<RuntimeCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(RuntimeCache::default()));
-    let compiled = if let Some(existing) = cache
+    let (compiled, fresh) = if let Some(existing) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(pattern, case_insensitive)
     {
-        existing
+        (existing, false)
     } else {
         let re = Arc::new(BoundedRegex::compile(pattern, case_insensitive)?);
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -370,19 +460,29 @@ pub fn cached_arc(pattern: &str, case_insensitive: bool) -> Result<Arc<BoundedRe
             case_insensitive,
             Arc::clone(&re),
         );
-        re
+        (re, true)
     };
     TLS_CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() >= TLS_CACHE_CAP {
-            map.clear();
+        let mut lru = cell.borrow_mut();
+        let key = (pattern.to_owned(), case_insensitive);
+        if !lru.map.contains_key(&key) {
+            while lru.map.len() >= TLS_CACHE_CAP {
+                if let Some(oldest) = lru.order.pop_front() {
+                    lru.map.remove(&oldest);
+                } else {
+                    lru.map.clear();
+                    break;
+                }
+            }
+            lru.order.push_back(key.clone());
         }
-        map.insert(
-            (pattern.to_owned(), case_insensitive),
-            Arc::clone(&compiled),
-        );
+        lru.map.insert(key, Arc::clone(&compiled));
     });
-    Ok(compiled)
+    Ok((compiled, fresh))
+}
+
+pub fn cached_arc(pattern: &str, case_insensitive: bool) -> Result<Arc<BoundedRegex>> {
+    Ok(cached_arc_with_status(pattern, case_insensitive)?.0)
 }
 
 /// Cached compilation for RGL runtime regex functions. Bounded FIFO cache with zero-allocation hits.

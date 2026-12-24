@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v1.0.4.md"><img src="https://img.shields.io/badge/version-v1.0.4-0f766e" alt="v1.0.4"></a>
+  <a href="docs/releases/v1.1.0.md"><img src="https://img.shields.io/badge/version-v1.1.0-0f766e" alt="v1.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -38,17 +38,17 @@ It is designed for platform teams that need:
 
 ## Quick start
 
-Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v1.0.4](https://github.com/SamuelSupe/rgnix/releases/tag/v1.0.4). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:1.0.4` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `1.0.4`. [Install and verify](docs/install-binary.en.md) · [Release notes](docs/releases/v1.0.4.md) · [Upgrade to 1.0](docs/upgrade-1.0.en.md)
+Download the Linux amd64 or arm64 binary archive and `SHA256SUMS` from [v1.1.0](https://github.com/SamuelSupe/rgnix/releases/tag/v1.1.0). The release also provides the multi-platform image `ghcr.io/samuelsupe/rgnix:1.1.0` and the chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `1.1.0`. [Install and verify](docs/install-binary.en.md) · [Release notes](docs/releases/v1.1.0.md) · [Upgrade to 1.0](docs/upgrade-1.0.en.md)
 
 ### Option 1: Kubernetes Gateway API (primary workflow)
 
-Install the Gateway API v1.6.1 standard CRDs, then install the rgnix chart. Helm installs the bundled `RoutePolicy` CRD on first installation. When upgrading, apply any changes to that CRD separately. The schema is unchanged from v1.0.2 and v1.0.3.
+Install the Gateway API v1.6.1 standard CRDs, then install the rgnix chart. Helm installs the bundled `RoutePolicy` CRD on first installation. When upgrading, apply any changes to that CRD separately. The schema is unchanged from v1.0.2–v1.0.4.
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.0.4 -n edge --create-namespace \
+  --version 1.1.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -95,7 +95,7 @@ spec:
 
 ```sh
 # Build from source on Linux (release toolchain: Rust 1.100.1, cmake, pkg-config, libssl-dev)
-cargo build --release --locked --features http3,jemalloc
+cargo build --release --locked --features http3,jemalloc,io-uring
 
 ./target/release/rgnix check -c examples/rewrite-regex.conf
 ./target/release/rgnix check -c examples/nginx.conf
@@ -158,7 +158,7 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 
 | Area | Capabilities |
 | :--- | :--- |
-| **HTTP & transport** | HTTP/1.1, HTTPS (TLS 1.2+ with live SNI reload), client/upstream HTTP/2, h2c, gRPC duplex streams & trailers, WebSocket, SSE, bounded CONNECT, optional HTTP/3 (QUIC) |
+| **HTTP & transport** | HTTP/1.1, HTTPS (TLS 1.2+ with live SNI reload), client/upstream HTTP/2, h2c, gRPC duplex streams & trailers, WebSocket, SSE, bounded CONNECT, optional HTTP/3 (QUIC), Linux `io_uring` async file I/O & opt-in network I/O |
 | **Routing & rewrites** | Exact (`=`), preferential prefix (`^~`), longest prefix, bounded Rust regex (`~`/`~*` and Gateway `RegularExpression`), `rewrite` (`last`/`break`/`redirect`/`permanent`) |
 | **Programmable plugins** | RGL & Rust Wasm SDK; request/response hooks, JSON Pointer/query/cookie/JWT claim/regex helpers, bounded full or prefix request-body inspection |
 | **Caching & retries** | Hyper disk response caching (Vary, cache locks, stale fallback, Linux sendfile) and request body buffering + method-aware safe retries across standalone and K8s modes |
@@ -215,7 +215,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.en.md) · [Proxy Cache & Buffering](docs/proxy-cache.en.md) · [Request Buffering & Retries](docs/proxy-request.en.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.en.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.en.md) · [Traffic Policies](docs/product-features.en.md) · [OTLP Logs](docs/otlp.en.md) · [Tracing](docs/tracing.en.md) · [Log Rotation](docs/log-rotation.en.md) · [Metrics](docs/metrics.en.md) · [Publication Gates](docs/publication.en.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.en.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance, Releases & Archive** | [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 1.0](docs/upgrade-1.0.en.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) · [Validation Archive](docs/archive/README.md) |
+| **Performance, Releases & Archive** | [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 1.0](docs/upgrade-1.0.en.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) · [Validation Archive](docs/archive/README.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License

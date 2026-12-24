@@ -38,7 +38,7 @@ jobs:
     container: rust:1.100.1-trixie
     timeout-minutes: 90
     env:
-      RGNIX_CARGO_FEATURES: http3,jemalloc
+      RGNIX_CARGO_FEATURES: http3,jemalloc,io-uring
       # Match CI's build profile for the large-resource recovery deadline.
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -64,10 +64,10 @@ jobs:
           python3 scripts/release_version.py
           python3 scripts/release_version.py --notes > /dev/null
           RGNIX_ENGINE=hyper bash scripts/check.sh
-          cargo clippy --locked --features http3,jemalloc --all-targets -j 2 -- -D warnings
+          cargo clippy --locked --features http3,jemalloc,io-uring --all-targets -j 2 -- -D warnings
           cargo test --manifest-path vendor/hyper/Cargo.toml --lib --features client,server,http1,http2,rgnix-full-body,rgnix-reuse-buffer,rgnix-extensions -j 2
           cargo test --manifest-path vendor/hyper-util/Cargo.toml --lib --features client-legacy,server-auto,http1,http2,tokio,rgnix-sendfile -j 2 client::legacy
-          cargo build --release --locked --features http3,jemalloc -j 2
+          cargo build --release --locked --features http3,jemalloc,io-uring -j 2
           python3 -m venv --system-site-packages .local/protocol-venv
           .local/protocol-venv/bin/pip install -r scripts/requirements-protocols.txt
           RGNIX_PROTOCOL_PYTHON=.local/protocol-venv/bin/python bash scripts/validate_artifact.sh target/release/rgnix
@@ -149,7 +149,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.100.1
-      - run: cargo check --locked --features http3,jemalloc -j 2
+      - run: cargo check --locked --features http3,jemalloc,io-uring -j 2
 
   conformance-inventory:
     runs-on: ubuntu-24.04

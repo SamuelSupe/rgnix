@@ -12,7 +12,8 @@ use aya::{
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, Ipv6Addr},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -196,16 +197,7 @@ impl Loaded {
             LpmTrie::try_from(self.bpf.map_mut("rgnix_sets").context("missing sets map")?)?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let mono = monotonic_ns();
-        let mut insert = |set: u32, cidr: ipnet::IpNet, expires_at: u64| -> Result<()> {
-            let deadline = u128::from(expires_at) * 1_000_000_000;
-            if expires_at != 0 && deadline <= wall {
-                return Ok(());
-            }
-            let expires = if expires_at == 0 {
-                0
-            } else {
-                mono.saturating_add((deadline - wall).min(u128::from(u64::MAX)) as u64)
-            };
+        let mut insert_raw = |set: u32, cidr: ipnet::IpNet, expires: u64| -> Result<()> {
             let mut bytes = [0; 24];
             bytes[..4].copy_from_slice(&set.to_ne_bytes());
             let bits = cidr.prefix_len() as u32;
@@ -231,15 +223,28 @@ impl Loaded {
             Ok(())
         };
         for cidr in &config.scope.destinations {
-            insert(u32::MAX, *cidr, 0)?;
+            insert_raw(u32::MAX, *cidr, 0)?;
         }
         for (slot, name) in self.candidate.metadata.sets.iter().enumerate() {
             let entries = config
                 .sets
                 .get(name)
                 .with_context(|| format!("missing address set {name}"))?;
+            let mut live = Vec::with_capacity(entries.len());
             for entry in entries {
-                insert(slot as u32, entry.cidr, entry.expires_at)?;
+                let deadline = u128::from(entry.expires_at) * 1_000_000_000;
+                if entry.expires_at != 0 && deadline <= wall {
+                    continue;
+                }
+                let expires = if entry.expires_at == 0 {
+                    0
+                } else {
+                    mono.saturating_add((deadline - wall).min(u128::from(u64::MAX)) as u64)
+                };
+                live.push((entry.cidr, expires));
+            }
+            for (cidr, expires) in effective_set_entries(&live) {
+                insert_raw(slot as u32, cidr, expires)?;
             }
         }
         Ok(())
@@ -320,26 +325,28 @@ impl Loaded {
         Ok(rows)
     }
     pub fn rate_entries(&self) -> Result<usize> {
+        let shared: HashMap<_, [u8; 32], u64> =
+            HashMap::try_from(self.bpf.map("rgnix_keys").context("missing keyed rates")?)?;
+        // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
+        let mut total = shared
+            .keys()
+            .take(config::RATE_CAPACITY as usize)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .len();
         if matches!(self.candidate.config.rate_mode, RateMode::PerCpu) {
             let map: PerCpuHashMap<_, [u8; 32], u64> = PerCpuHashMap::try_from(
                 self.bpf
                     .map("rgnix_keys_pcpu")
                     .context("missing percpu keyed rates")?,
             )?;
-            return Ok(map
-                .keys()
-                .take(config::RATE_CAPACITY as usize)
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .len());
+            total = total.saturating_add(
+                map.keys()
+                    .take(config::RATE_CAPACITY as usize)
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .len(),
+            );
         }
-        let map: HashMap<_, [u8; 32], u64> =
-            HashMap::try_from(self.bpf.map("rgnix_keys").context("missing keyed rates")?)?;
-        // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
-        Ok(map
-            .keys()
-            .take(config::RATE_CAPACITY as usize)
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .len())
+        Ok(total)
     }
     pub fn prune_rates(&mut self) -> Result<()> {
         let config = &self.candidate.config;
@@ -389,34 +396,58 @@ impl Loaded {
         Ok(events)
     }
     pub fn upsert_dynamic_ban(&mut self, cidr: ipnet::IpNet, ttl_secs: u64) -> Result<()> {
+        let cidr = cidr.trunc();
         let max_entries = self.candidate.config.dynamic_bans.max_entries as usize;
         let (key, prefix) = ban_lpm_key(cidr);
-        let already_exists = {
+        let mono = monotonic_ns();
+        if self.dynamic_ban_index.is_none() {
+            let _ = self.prune_dynamic_bans()?;
+        }
+        // LpmTrie::get performs longest-prefix match, so require an exact prefix match
+        // (and an unexpired entry) before skipping the capacity check.
+        let (already_active, covering_expires) = {
             let bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
                 self.bpf
                     .map("rgnix_dynamic_bans")
                     .context("missing rgnix_dynamic_bans map")?,
             )?;
-            bans.get(&key, 0).is_ok()
+            match bans.get(&key, 0) {
+                Ok(v) if v.prefix == prefix => (v.expires == 0 || v.expires > mono, None),
+                Ok(v) if v.prefix < prefix && (v.expires == 0 || v.expires > mono) => {
+                    (false, Some(v.expires))
+                }
+                _ => (false, None),
+            }
         };
-        if !already_exists {
-            let (active, _) = self.prune_dynamic_bans()?;
+        if !already_active {
+            let active = match self.dynamic_ban_active {
+                Some(count) if count < max_entries => count,
+                _ => self.prune_dynamic_bans()?.0,
+            };
             ensure!(
                 active < max_entries,
                 "dynamic_bans capacity exceeded (max_entries={max_entries})"
             );
+            self.dynamic_ban_active = Some(active + 1);
+        }
+        let mut expires = if ttl_secs == 0 {
+            0
+        } else {
+            mono.saturating_add(ttl_secs.saturating_mul(1_000_000_000))
+        };
+        if let Some(cov) = covering_expires {
+            expires = merge_expiry(expires, cov);
+        }
+        if let Some(index) = &self.dynamic_ban_index
+            && let Some(cov) = index.covering_expiry(cidr, mono)
+        {
+            expires = merge_expiry(expires, cov);
         }
         let mut bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
             self.bpf
                 .map_mut("rgnix_dynamic_bans")
                 .context("missing rgnix_dynamic_bans map")?,
         )?;
-        let mono = monotonic_ns();
-        let expires = if ttl_secs == 0 {
-            0
-        } else {
-            mono.saturating_add(ttl_secs.saturating_mul(1_000_000_000))
-        };
         bans.insert(
             &key,
             BanValue {
@@ -426,9 +457,42 @@ impl Loaded {
             },
             0,
         )?;
+        let has_more_specific = if let Some(index) = &mut self.dynamic_ban_index {
+            index.insert(cidr, expires);
+            index.has_more_specific_than(cidr)
+        } else {
+            cidr.prefix_len() < cidr.max_prefix_len()
+        };
+        // Only scan the BPF trie if an active entry with a strictly longer prefix length
+        // actually exists (e.g., homogeneous IPv6 /64 auto-bans do ZERO BPF scans!).
+        if has_more_specific {
+            let mut to_raise = Vec::new();
+            for item in bans.iter().take(config::DYNAMIC_BAN_CAPACITY as usize) {
+                let (existing_key, existing_val) = item?;
+                if let Some(existing_cidr) = ban_key_to_ipnet(&existing_key)
+                    && cidr_strictly_covers(cidr, existing_cidr)
+                {
+                    let merged = merge_expiry(existing_val.expires, expires);
+                    if merged != existing_val.expires {
+                        to_raise.push((
+                            existing_key,
+                            BanValue {
+                                expires: merged,
+                                prefix: existing_val.prefix,
+                                pad: 0,
+                            },
+                        ));
+                    }
+                }
+            }
+            for (k, v) in to_raise {
+                let _ = bans.insert(&k, v, 0);
+            }
+        }
         Ok(())
     }
     pub fn delete_dynamic_ban(&mut self, cidr: ipnet::IpNet) -> Result<()> {
+        let cidr = cidr.trunc();
         let mut bans: LpmTrie<_, [u8; 20], BanValue> = LpmTrie::try_from(
             self.bpf
                 .map_mut("rgnix_dynamic_bans")
@@ -436,6 +500,12 @@ impl Loaded {
         )?;
         let (key, _) = ban_lpm_key(cidr);
         bans.remove(&key)?;
+        if let Some(active) = &mut self.dynamic_ban_active {
+            *active = active.saturating_sub(1);
+        }
+        if let Some(index) = &mut self.dynamic_ban_index {
+            index.remove(cidr);
+        }
         Ok(())
     }
     pub fn prune_dynamic_bans(&mut self) -> Result<(usize, usize)> {
@@ -447,19 +517,269 @@ impl Loaded {
         let now = monotonic_ns();
         let mut active = 0usize;
         let mut expired = Vec::new();
+        let mut index = DynamicBanIndex::default();
+        let mut live_entries = Vec::new();
         for item in bans.iter().take(config::DYNAMIC_BAN_CAPACITY as usize) {
             let (key, value) = item?;
             if value.expires != 0 && value.expires <= now {
                 expired.push(key);
             } else {
                 active += 1;
+                if let Some(cidr) = ban_key_to_ipnet(&key) {
+                    index.insert(cidr, value.expires);
+                    live_entries.push((key, cidr, value));
+                }
             }
         }
         let purged = expired.len();
         for key in expired {
             let _ = bans.remove(&key);
         }
+        // Repair any pre-existing shadowing loaded from pinned maps in O(N * K),
+        // where K is the number of distinct active prefix lengths (<= 32/128, 0 for homogeneous /64s).
+        if !index.subnets.is_empty() {
+            for (key, cidr, value) in live_entries {
+                if let Some(cov) = index.covering_expiry(cidr, now) {
+                    let merged = merge_expiry(value.expires, cov);
+                    if merged != value.expires {
+                        let _ = bans.insert(
+                            &key,
+                            BanValue {
+                                expires: merged,
+                                prefix: value.prefix,
+                                pad: 0,
+                            },
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+        self.dynamic_ban_active = Some(active);
+        self.dynamic_ban_index = Some(index);
         Ok((active, purged))
+    }
+}
+
+/// Prefix-length-indexed view of active dynamic bans enabling O(1) covering-prefix
+/// queries (at most 32 IPv4 / 128 IPv6 hash probes) and skipping full-map scans when
+/// no more-specific prefixes exist.
+#[derive(Default)]
+pub(super) struct DynamicBanIndex {
+    subnets: std::collections::HashMap<(u8, u8, u128), u64>,
+    v4_subnet_lens: u64,
+    v6_subnet_lens: u128,
+    v4_all_lens: u64,
+    v6_all_lens_lo: u128,
+    has_v6_128: bool,
+}
+
+impl DynamicBanIndex {
+    fn insert(&mut self, cidr: ipnet::IpNet, expires: u64) {
+        let (ver, plen, addr) = cidr_key(cidr);
+        if ver == 4 {
+            self.v4_all_lens |= 1u64 << plen;
+            if plen < 32 {
+                self.v4_subnet_lens |= 1u64 << plen;
+                self.subnets
+                    .entry((4, plen, addr))
+                    .and_modify(|cur| *cur = merge_expiry(*cur, expires))
+                    .or_insert(expires);
+            }
+        } else {
+            if plen == 128 {
+                self.has_v6_128 = true;
+            } else {
+                self.v6_all_lens_lo |= 1u128 << plen;
+                self.v6_subnet_lens |= 1u128 << plen;
+                self.subnets
+                    .entry((6, plen, addr))
+                    .and_modify(|cur| *cur = merge_expiry(*cur, expires))
+                    .or_insert(expires);
+            }
+        }
+    }
+
+    fn remove(&mut self, cidr: ipnet::IpNet) {
+        let (ver, plen, addr) = cidr_key(cidr);
+        if (ver == 4 && plen < 32) || (ver == 6 && plen < 128) {
+            self.subnets.remove(&(ver, plen, addr));
+        }
+    }
+
+    fn has_more_specific_than(&self, cidr: ipnet::IpNet) -> bool {
+        let (ver, plen, _) = cidr_key(cidr);
+        if ver == 4 {
+            plen < 32 && (self.v4_all_lens >> (plen + 1)) != 0
+        } else {
+            plen < 128
+                && (self.has_v6_128 || (plen < 127 && (self.v6_all_lens_lo >> (plen + 1)) != 0))
+        }
+    }
+
+    fn covering_expiry(&self, cidr: ipnet::IpNet, now: u64) -> Option<u64> {
+        let (ver, plen, addr) = cidr_key(cidr);
+        if plen == 0 {
+            return None;
+        }
+        let mut best: Option<u64> = None;
+        if ver == 4 {
+            let mut mask = self.v4_subnet_lens & ((1u64 << plen) - 1);
+            while mask != 0 {
+                let p = mask.trailing_zeros() as u8;
+                mask &= mask - 1;
+                if let Some(&sub_exp) = self.subnets.get(&(4, p, truncate_addr_key(4, addr, p)))
+                    && (sub_exp == 0 || sub_exp > now)
+                {
+                    best = Some(best.map_or(sub_exp, |cur| merge_expiry(cur, sub_exp)));
+                }
+            }
+        } else {
+            let mut mask = if plen >= 128 {
+                self.v6_subnet_lens
+            } else {
+                self.v6_subnet_lens & ((1u128 << plen) - 1)
+            };
+            while mask != 0 {
+                let p = mask.trailing_zeros() as u8;
+                mask &= mask - 1;
+                if let Some(&sub_exp) = self.subnets.get(&(6, p, truncate_addr_key(6, addr, p)))
+                    && (sub_exp == 0 || sub_exp > now)
+                {
+                    best = Some(best.map_or(sub_exp, |cur| merge_expiry(cur, sub_exp)));
+                }
+            }
+        }
+        best
+    }
+}
+
+#[inline]
+fn cidr_key(cidr: ipnet::IpNet) -> (u8, u8, u128) {
+    match cidr.trunc() {
+        ipnet::IpNet::V4(v4) => (4, v4.prefix_len(), u128::from(u32::from(v4.network()))),
+        ipnet::IpNet::V6(v6) => (6, v6.prefix_len(), u128::from(v6.network())),
+    }
+}
+
+#[inline]
+fn truncate_addr_key(ver: u8, addr: u128, prefix_len: u8) -> u128 {
+    match ver {
+        4 => {
+            if prefix_len == 0 {
+                0
+            } else if prefix_len >= 32 {
+                addr
+            } else {
+                addr & u128::from(u32::MAX << (32 - prefix_len))
+            }
+        }
+        _ => {
+            if prefix_len == 0 {
+                0
+            } else if prefix_len >= 128 {
+                addr
+            } else {
+                addr & (u128::MAX << (128 - prefix_len))
+            }
+        }
+    }
+}
+
+/// Combines two LPM entry expirations where `0` represents "never expires" (infinity).
+pub(crate) fn merge_expiry(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
+pub(crate) fn cidr_strictly_covers(covering: ipnet::IpNet, inner: ipnet::IpNet) -> bool {
+    match (covering, inner) {
+        (ipnet::IpNet::V4(cov), ipnet::IpNet::V4(sub)) => {
+            cov.prefix_len() < sub.prefix_len() && cov.contains(&sub.network())
+        }
+        (ipnet::IpNet::V6(cov), ipnet::IpNet::V6(sub)) => {
+            cov.prefix_len() < sub.prefix_len() && cov.contains(&sub.network())
+        }
+        _ => false,
+    }
+}
+
+/// Propagates covering-prefix expirations onto more-specific CIDRs in O(N * K) time
+/// (K <= distinct active prefix lengths) so a single BPF `LPM_TRIE` lookup never lets
+/// an expiring specific entry shadow an active covering prefix.
+pub(crate) fn effective_set_entries(entries: &[(ipnet::IpNet, u64)]) -> Vec<(ipnet::IpNet, u64)> {
+    let mut merged: BTreeMap<ipnet::IpNet, u64> = BTreeMap::new();
+    for &(cidr, exp) in entries {
+        let norm = cidr.trunc();
+        merged
+            .entry(norm)
+            .and_modify(|cur| *cur = merge_expiry(*cur, exp))
+            .or_insert(exp);
+    }
+    let mut by_key: std::collections::HashMap<(u8, u8, u128), u64> =
+        std::collections::HashMap::with_capacity(merged.len());
+    let mut v4_lens = 0u64;
+    let mut v6_lens = 0u128;
+    for (&cidr, &exp) in &merged {
+        let (ver, plen, addr) = cidr_key(cidr);
+        by_key.insert((ver, plen, addr), exp);
+        if ver == 4 && plen < 32 {
+            v4_lens |= 1u64 << plen;
+        } else if ver == 6 && plen < 128 {
+            v6_lens |= 1u128 << plen;
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(cidr, mut exp)| {
+            let (ver, plen, addr) = cidr_key(cidr);
+            if plen > 0 {
+                if ver == 4 {
+                    let mut mask = v4_lens & ((1u64 << plen) - 1);
+                    while mask != 0 {
+                        let p = mask.trailing_zeros() as u8;
+                        mask &= mask - 1;
+                        if let Some(&cov_exp) = by_key.get(&(4, p, truncate_addr_key(4, addr, p))) {
+                            exp = merge_expiry(exp, cov_exp);
+                        }
+                    }
+                } else {
+                    let mut mask = if plen >= 128 {
+                        v6_lens
+                    } else {
+                        v6_lens & ((1u128 << plen) - 1)
+                    };
+                    while mask != 0 {
+                        let p = mask.trailing_zeros() as u8;
+                        mask &= mask - 1;
+                        if let Some(&cov_exp) = by_key.get(&(6, p, truncate_addr_key(6, addr, p))) {
+                            exp = merge_expiry(exp, cov_exp);
+                        }
+                    }
+                }
+            }
+            (cidr, exp)
+        })
+        .collect()
+}
+
+fn ban_key_to_ipnet(key: &Key<[u8; 20]>) -> Option<ipnet::IpNet> {
+    let bits = key.prefix_len().checked_sub(32)?;
+    let data = key.data();
+    let version = u32::from_ne_bytes(data[..4].try_into().ok()?);
+    match version {
+        4 if bits <= 32 => {
+            let octets: [u8; 4] = data[4..8].try_into().ok()?;
+            ipnet::Ipv4Net::new(Ipv4Addr::from(octets), bits as u8)
+                .ok()
+                .map(|n| ipnet::IpNet::V4(n.trunc()))
+        }
+        6 if bits <= 128 => {
+            let octets: [u8; 16] = data[4..20].try_into().ok()?;
+            ipnet::Ipv6Net::new(Ipv6Addr::from(octets), bits as u8)
+                .ok()
+                .map(|n| ipnet::IpNet::V6(n.trunc()))
+        }
+        _ => None,
     }
 }
 fn ban_lpm_key(cidr: ipnet::IpNet) -> (Key<[u8; 20]>, u32) {

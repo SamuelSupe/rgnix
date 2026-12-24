@@ -1,55 +1,148 @@
 use crate::headers::ResponseHeader;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::{
+    io::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const MAX_CONCURRENT_BROTLI: usize = 64;
+static ACTIVE_BROTLI: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct BrotliPermit;
+impl BrotliPermit {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_BROTLI.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_BROTLI {
+                return None;
+            }
+            match ACTIVE_BROTLI.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+impl Drop for BrotliPermit {
+    fn drop(&mut self) {
+        ACTIVE_BROTLI.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) enum Negotiated {
+    Brotli(BrotliPermit),
+    Gzip,
+}
 
 pub(crate) struct Encoder(Option<Writer>);
 enum Writer {
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>, BrotliPermit),
+}
+fn brotli_lgwin(head: &ResponseHeader) -> u32 {
+    let known = head
+        .headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    // Cap Brotli window at 18 (256 KiB) instead of 22 (4 MiB) to prevent per-stream
+    // heap amplification across multiplexed H2/H3 streams, shrinking further for small bodies.
+    match known {
+        Some(n) if n <= 4 * 1024 => 12,
+        Some(n) if n <= 32 * 1024 => 15,
+        Some(n) if n <= 128 * 1024 => 17,
+        _ => 18,
+    }
+}
+fn add_vary_accept_encoding(head: &mut ResponseHeader) -> crate::error::Result<()> {
+    use crate::headers::HeaderExt;
+    let varies = head.headers.get_all("vary").iter().any(|v| {
+        v.as_bytes().split(|&b| b == b',').any(|tok| {
+            let tok = tok.trim_ascii();
+            tok == b"*" || tok.eq_ignore_ascii_case(b"accept-encoding")
+        })
+    });
+    if !varies {
+        head.append_header("Vary", "Accept-Encoding")?;
+    }
+    Ok(())
+}
+fn weaken_etag(head: &mut ResponseHeader) -> crate::error::Result<()> {
+    use crate::headers::HeaderExt;
+    if let Some(tag) = head.headers.get("etag") {
+        let tag = tag.as_bytes();
+        if tag.starts_with(b"\"") {
+            head.insert_header("ETag", [b"W/", tag].concat())?;
+        } else if !tag.starts_with(b"W/") {
+            head.remove_header("etag");
+        }
+    }
+    Ok(())
 }
 impl Encoder {
+    pub(crate) fn from_negotiated(
+        negotiated: Negotiated,
+        policy: &Compression,
+        head: &mut ResponseHeader,
+    ) -> crate::error::Result<Self> {
+        use crate::headers::HeaderExt;
+        let (actual_encoding, writer) = match negotiated {
+            Negotiated::Brotli(permit) => {
+                let lgwin = brotli_lgwin(head);
+                (
+                    "br",
+                    Writer::Brotli(
+                        Box::new(brotli::CompressorWriter::new(
+                            Vec::new(),
+                            4096,
+                            policy.brotli,
+                            lgwin,
+                        )),
+                        permit,
+                    ),
+                )
+            }
+            Negotiated::Gzip => (
+                "gzip",
+                Writer::Gzip(flate2::write::GzEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::new(policy.gzip),
+                )),
+            ),
+        };
+        head.insert_header("Content-Encoding", actual_encoding)?;
+        head.remove_header("content-length");
+        head.remove_header("accept-ranges");
+        head.remove_header("transfer-encoding");
+        add_vary_accept_encoding(head)?;
+        weaken_etag(head)?;
+        Ok(Self(Some(writer)))
+    }
+
+    #[cfg(test)]
     pub fn new(
         encoding: &str,
         policy: &Compression,
         head: &mut ResponseHeader,
     ) -> crate::error::Result<Self> {
-        use crate::headers::HeaderExt;
-        let writer = if encoding == "br" {
-            Writer::Brotli(Box::new(brotli::CompressorWriter::new(
-                Vec::new(),
-                4096,
-                policy.brotli,
-                22,
-            )))
-        } else {
-            Writer::Gzip(flate2::write::GzEncoder::new(
-                Vec::new(),
-                flate2::Compression::new(policy.gzip),
-            ))
-        };
-        head.insert_header("Content-Encoding", encoding)?;
-        head.remove_header("content-length");
-        head.remove_header("accept-ranges");
-        head.remove_header("transfer-encoding");
-        let varies = head
-            .headers
-            .get_all("vary")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|v| v.trim() == "*" || v.trim().eq_ignore_ascii_case("accept-encoding"));
-        if !varies {
-            head.append_header("Vary", "Accept-Encoding")?;
-        }
-        if let Some(tag) = head.headers.get("etag") {
-            let tag = tag.as_bytes();
-            if tag.starts_with(b"\"") {
-                head.insert_header("ETag", [b"W/", tag].concat())?;
-            } else if !tag.starts_with(b"W/") {
-                head.remove_header("etag");
+        let negotiated = if encoding == "br" {
+            if let Some(permit) = BrotliPermit::try_acquire() {
+                Negotiated::Brotli(permit)
+            } else {
+                return Err(crate::error::Error::explain(
+                    crate::error::ErrorType::HTTPStatus(503),
+                    "brotli concurrency budget exhausted",
+                ));
             }
-        }
-        Ok(Self(Some(writer)))
+        } else {
+            Negotiated::Gzip
+        };
+        Self::from_negotiated(negotiated, policy, head)
     }
     pub fn encode(
         &mut self,
@@ -63,13 +156,13 @@ impl Encoder {
         if let Some(data) = data {
             match writer {
                 Writer::Gzip(w) => w.write_all(data)?,
-                Writer::Brotli(w) => w.write_all(data)?,
+                Writer::Brotli(w, _) => w.write_all(data)?,
             }
         }
         let output = if end {
             match self.0.take().unwrap() {
                 Writer::Gzip(w) => w.finish()?,
-                Writer::Brotli(w) => w.into_inner(),
+                Writer::Brotli(w, _permit) => w.into_inner(),
             }
         } else {
             match writer {
@@ -77,7 +170,7 @@ impl Encoder {
                     w.flush()?;
                     std::mem::take(w.get_mut())
                 }
-                Writer::Brotli(w) => {
+                Writer::Brotli(w, _) => {
                     w.flush()?;
                     std::mem::take(w.get_mut())
                 }
@@ -111,16 +204,19 @@ impl Default for Compression {
         }
     }
 }
-pub(crate) fn selected_encoding(
-    method: &http::Method,
-    headers: &http::HeaderMap,
-    response: &ResponseHeader,
-    policy: &Compression,
-) -> Option<&'static str> {
-    if policy.gzip == 0 && policy.brotli == 0 {
-        return None;
-    }
-    let encoding = negotiated_encoding(headers, policy)?;
+fn has_no_transform(headers: &http::HeaderMap, response: &ResponseHeader) -> bool {
+    response
+        .headers
+        .get_all("cache-control")
+        .iter()
+        .chain(headers.get_all("cache-control").iter())
+        .any(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .any(|d| d.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+        })
+}
+fn is_compressible_type(response: &ResponseHeader, policy: &Compression) -> bool {
     let content_type = response
         .headers
         .get("content-type")
@@ -130,39 +226,139 @@ pub(crate) fn selected_encoding(
         .next()
         .unwrap_or("")
         .trim();
-    let no_transform = response
-        .headers
-        .get_all("cache-control")
-        .iter()
-        .chain(headers.get_all("cache-control").iter())
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| {
-            v.split(',')
-                .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
-        });
+    !content_type.eq_ignore_ascii_case("text/event-stream")
+        && !crate::headers::has_grpc_prefix(content_type.as_bytes())
+        && policy
+            .types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(content_type))
+}
+/// RFC 9110 §12.5.5 & §15.4.5: `200`, `304`, and `HEAD` responses for a compressible
+/// resource on a compression-enabled route must carry `Vary: Accept-Encoding` even when
+/// the request opted out of compression (`identity` / omitted `Accept-Encoding`), and
+/// `304`/`HEAD` must not upgrade a previously weakened compressed `ETag` back to strong.
+pub(crate) fn apply_metadata_headers(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    response: &mut ResponseHeader,
+    policy: &Compression,
+) -> crate::error::Result<()> {
+    if (policy.gzip == 0 && policy.brotli == 0)
+        || *method == http::Method::CONNECT
+        || response.headers.contains_key("content-encoding")
+        || response.headers.contains_key("content-range")
+        || headers.contains_key("range")
+        || has_no_transform(headers, response)
+    {
+        return Ok(());
+    }
     let small = response
         .headers
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|n| n < policy.min_length);
-    if *method == http::Method::HEAD
+    if small {
+        return Ok(());
+    }
+    let status = response.status.as_u16();
+    if status == 304 {
+        let type_matches = is_compressible_type(response, policy)
+            || !response.headers.contains_key("content-type");
+        if type_matches {
+            add_vary_accept_encoding(response)?;
+            if negotiated_encoding(headers, policy).is_some() {
+                weaken_etag(response)?;
+            }
+        }
+    } else if status == 200 && is_compressible_type(response, policy) {
+        add_vary_accept_encoding(response)?;
+        if *method == http::Method::HEAD && negotiated_encoding(headers, policy).is_some() {
+            weaken_etag(response)?;
+        }
+    }
+    Ok(())
+}
+fn eligible_for_compression(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    response: &ResponseHeader,
+    policy: &Compression,
+) -> bool {
+    let no_transform = has_no_transform(headers, response);
+    let small = response
+        .headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| n < policy.min_length);
+    !(*method == http::Method::HEAD
+        || *method == http::Method::CONNECT
         || headers.contains_key("range")
         || response.status.as_u16() != 200
         || response.headers.contains_key("content-encoding")
         || response.headers.contains_key("content-range")
         || no_transform
         || small
-        || content_type.eq_ignore_ascii_case("text/event-stream")
-        || crate::headers::has_grpc_prefix(content_type.as_bytes())
-        || !policy
-            .types
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(content_type))
+        || !is_compressible_type(response, policy))
+}
+
+/// Atomically acquires a `BrotliPermit` during negotiation so concurrent requests never hit a
+/// TOCTOU race that either sends unnegotiated `gzip` or fails valid responses with HTTP 500.
+pub(crate) fn negotiate_encoding(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    response: &ResponseHeader,
+    policy: &Compression,
+) -> Option<Negotiated> {
+    if (policy.gzip == 0 && policy.brotli == 0)
+        || !eligible_for_compression(method, headers, response, policy)
     {
         return None;
     }
+    match negotiated_encoding(headers, policy)? {
+        "br" => {
+            if let Some(permit) = BrotliPermit::try_acquire() {
+                Some(Negotiated::Brotli(permit))
+            } else if policy.gzip > 0 && accepts_gzip(headers) {
+                Some(Negotiated::Gzip)
+            } else {
+                None
+            }
+        }
+        _ => Some(Negotiated::Gzip),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn selected_encoding(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    response: &ResponseHeader,
+    policy: &Compression,
+) -> Option<&'static str> {
+    if (policy.gzip == 0 && policy.brotli == 0)
+        || !eligible_for_compression(method, headers, response, policy)
+    {
+        return None;
+    }
+    let mut encoding = negotiated_encoding(headers, policy)?;
+    if encoding == "br" && ACTIVE_BROTLI.load(Ordering::Relaxed) >= MAX_CONCURRENT_BROTLI {
+        if policy.gzip > 0 && accepts_gzip(headers) {
+            encoding = "gzip";
+        } else {
+            return None;
+        }
+    }
     Some(encoding)
+}
+fn accepts_gzip(headers: &http::HeaderMap) -> bool {
+    let only_gzip = Compression {
+        gzip: 1,
+        brotli: 0,
+        ..Compression::default()
+    };
+    negotiated_encoding(headers, &only_gzip) == Some("gzip")
 }
 
 fn negotiated_encoding(headers: &http::HeaderMap, policy: &Compression) -> Option<&'static str> {
@@ -215,7 +411,8 @@ fn negotiated_encoding(headers: &http::HeaderMap, policy: &Compression) -> Optio
         0
     };
     let best = br.max(gzip);
-    if best == 0 || qualities[3].is_some_and(|identity| identity > best) {
+    let identity = qualities[3].unwrap_or(wildcard);
+    if best == 0 || identity > best {
         None
     } else if br >= gzip {
         Some("br")

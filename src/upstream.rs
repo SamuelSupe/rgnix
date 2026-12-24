@@ -43,6 +43,36 @@ pub struct Transport {
     #[serde(default)]
     pub tls_policy: crate::tls_policy::TlsPolicy,
 }
+/// Strictly validates a configured upstream TLS server name (`upstream-server-name`,
+/// `RoutePolicy.spec.upstream.serverName`, `proxy_ssl_name`) as a non-wildcard DNS hostname.
+/// Rejects IP literals (which bypass `reqwest::resolve`), `@` userinfo, `?`/`#`/`/`/`:`,
+/// whitespace, and control characters (including `\0` which panics OpenSSL `set_hostname`).
+pub(crate) fn validate_server_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name.len() <= 253,
+        "upstream server name must be 1..=253 characters"
+    );
+    ensure!(
+        name.parse::<std::net::IpAddr>().is_err(),
+        "upstream server name must be a DNS hostname, not a literal IP address"
+    );
+    ensure!(
+        !name.starts_with('.')
+            && !name.ends_with('.')
+            && name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }),
+        "invalid upstream server name"
+    );
+    Ok(())
+}
+
 impl Transport {
     pub fn set_identity(&mut self, cert: String, key: String) -> Result<()> {
         ensure!(
@@ -60,32 +90,28 @@ impl Transport {
         Ok(())
     }
     pub fn client_builder(&self) -> Result<reqwest::ClientBuilder> {
+        self.client_builder_for(true)
+    }
+    pub fn client_builder_for(&self, tls: bool) -> Result<reqwest::ClientBuilder> {
         crate::tls_policy::init_crypto_provider();
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
-        if self.tls_policy != crate::tls_policy::TlsPolicy::default() {
-            let tls_config = self
-                .tls_policy
-                .rustls_client_config(self.ca_pem.as_deref(), self.identity_pem.as_ref())?;
-            return Ok(builder.use_preconfigured_tls(tls_config));
+        if !tls {
+            return Ok(builder.tls_built_in_root_certs(false));
         }
-        if let Some(pem) = &self.ca_pem {
-            builder = builder.tls_built_in_root_certs(false);
-            for cert in reqwest::Certificate::from_pem_bundle(pem.as_bytes())? {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        if let Some((cert, key)) = &self.identity_pem {
-            let mut combined = Vec::with_capacity(cert.len() + key.len() + 1);
-            combined.extend_from_slice(cert.as_bytes());
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(key.as_bytes());
-            builder = builder.identity(reqwest::Identity::from_pem(&combined)?);
-        }
-        Ok(builder)
+        // Always reuse our cached native root store via `rustls_client_config` instead of
+        // letting reqwest synchronously reload OS CA bundles on Tokio worker threads, and
+        // configure ALPN explicitly so HTTP/2 works under all TLS policies.
+        let mut tls_config = self
+            .tls_policy
+            .rustls_client_config(self.ca_pem.as_deref(), self.identity_pem.as_ref())?;
+        tls_config.alpn_protocols = match self.protocol {
+            Protocol::Http1 => vec![b"http/1.1".to_vec()],
+            Protocol::Http2 => vec![b"h2".to_vec()],
+            Protocol::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        Ok(builder.use_preconfigured_tls(tls_config))
     }
     pub fn set_ca(&mut self, pem: String) -> Result<()> {
         ensure!(pem.len() <= 1024 * 1024, "upstream CA exceeds 1 MiB");

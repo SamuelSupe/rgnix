@@ -26,9 +26,10 @@ impl Proxy {
             return Ok(Dispatch::Proxy);
         }
         if let Some(policy) = &route.settings.gateway {
-            if let Some((status, location)) =
-                policy.location(&ctx.original_uri, &ctx.request, &route.matcher, self.tls)
-            {
+            if policy.redirect.is_some() {
+                let (status, location) = policy
+                    .location(&ctx.original_uri, &ctx.request, &route.matcher, self.tls)
+                    .ok_or_else(|| error(400, "Host header required for redirect"))?;
                 return Ok(Dispatch::Reply(status, String::new(), Some(location)));
             }
             ctx.backend = Some(
@@ -71,7 +72,42 @@ impl Proxy {
         message: &str,
     ) -> Result<Option<crate::traffic::Permit>> {
         let phase = route.settings.traffic.phase(pre_auth);
+        let validate_header_key = |key: &crate::traffic::Key| -> Result<()> {
+            if let crate::traffic::Key::Header(name) = key
+                && (ctx.request.headers.count_raw_all(name) > 1
+                    || ctx.request.headers.has_non_utf8(name))
+            {
+                return Err(error(400, "duplicate or invalid rate-limit key header"));
+            }
+            Ok(())
+        };
+        for key in phase
+            .external_rate
+            .as_ref()
+            .map(|e| &e.key)
+            .into_iter()
+            .chain(phase.rate.as_ref().map(|r| &r.key))
+            .chain(phase.concurrency.as_ref().map(|c| &c.key))
+        {
+            validate_header_key(key)?;
+        }
         let local_policy = if let Some(ext) = &phase.external_rate {
+            let _tenant_rls_permit = if let Some(tenant) = &route.tenant {
+                Some(
+                    tenant
+                        .acquire(crate::tenancy::Resource::Auth)
+                        .map_err(|s| {
+                            self.shared
+                                .telemetry
+                                .rejected
+                                .with_label_values(&["tenant_auth"])
+                                .inc();
+                            error(s, "tenant external rate-limit concurrency limit exceeded")
+                        })?,
+                )
+            } else {
+                None
+            };
             match self
                 .shared
                 .rls_client
@@ -111,7 +147,28 @@ impl Proxy {
                     return Err(error(503, "external rate-limit service unavailable"));
                 }
                 crate::traffic::rls::Verdict::FallbackOpen => phase.concurrency_only(),
-                crate::traffic::rls::Verdict::FallbackLocal => phase.local_only(),
+                crate::traffic::rls::Verdict::FallbackLocal => {
+                    if phase.rate.is_some() {
+                        phase.local_only()
+                    } else if let Some(fallback_rate) = &route.settings.traffic.rate {
+                        validate_header_key(&fallback_rate.key)?;
+                        crate::traffic::Policy {
+                            rate: Some(fallback_rate.clone()),
+                            concurrency: phase.concurrency.clone(),
+                            external_rate: None,
+                        }
+                    } else {
+                        self.shared
+                            .telemetry
+                            .rejected
+                            .with_label_values(&["rate"])
+                            .inc();
+                        return Err(error(
+                            503,
+                            "external rate-limit service unavailable; no local fallback rate configured",
+                        ));
+                    }
+                }
             }
         } else {
             phase.local_only()
@@ -201,11 +258,23 @@ impl Proxy {
                 ctx.request.headers.remove(name);
                 ctx.edits.remove_header(name.clone());
             }
+            // Pass the canonical post-normalization, post-rewrite URI to external auth so
+            // auth decisions match the exact path routed and forwarded upstream.
+            let effective_path = ctx.edits.path.as_deref().unwrap_or(&ctx.request.path);
+            let effective_query = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
+            let effective_uri = if effective_query.is_empty() {
+                crate::proxy::encode_path(effective_path)
+            } else {
+                format!(
+                    "{}?{effective_query}",
+                    crate::proxy::encode_path(effective_path)
+                )
+            };
             let headers = auth
                 .authorize(
                     &self.shared.auth_client,
                     &ctx.request,
-                    &ctx.original_uri,
+                    &effective_uri,
                     ctx.trace.as_deref(),
                     self.shared.telemetry.traces.as_ref(),
                 )
@@ -324,10 +393,15 @@ impl Proxy {
                     .as_ref()
                     .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
             {
+                let scoped = match &route.tenant {
+                    Some(tenant) => std::borrow::Cow::Owned(format!("{}:{name}", tenant.name)),
+                    None => std::borrow::Cow::Borrowed(name.as_str()),
+                };
+                let label = self.shared.telemetry.label("plugin_metric", &scoped);
                 self.shared
                     .telemetry
                     .plugin_metrics
-                    .with_label_values(&[name.as_str()])
+                    .with_label_values(&[label])
                     .inc_by(*delta);
             }
         }
@@ -629,35 +703,95 @@ impl Proxy {
         }
         Ok(())
     }
-    pub(super) fn response_headers(
+    /// Evaluates post-upstream response modifiers (`ResponseHeaderModifier`,
+    /// `add_header`, and `on_response` plugin) onto a preview `HeaderMap` before
+    /// cache publication, storing any plugin edits in `ctx.pending_response_edits`
+    /// so `response_headers()` replays them once without re-running the plugin.
+    pub(super) fn preview_cache_policy_headers(
         &self,
-        response: &mut crate::headers::ResponseHeader,
+        status: u16,
+        upstream_headers: &http::HeaderMap,
         ctx: &mut Context,
-    ) -> Result<()> {
-        if response.status.is_informational() && response.status.as_u16() != 101 {
-            return Ok(());
+    ) -> Result<Option<http::HeaderMap>> {
+        let Some(route) = ctx.route.clone() else {
+            return Ok(None);
+        };
+        let has_plugin = ctx.execution.is_some()
+            || route
+                .script
+                .as_ref()
+                .is_some_and(|p| p.abi == script::PluginAbi::V2 && p.has_response_hook);
+        let has_gateway_resp = route.settings.gateway.as_ref().is_some_and(|g| {
+            !g.response_headers.set.is_empty()
+                || !g.response_headers.add.is_empty()
+                || !g.response_headers.remove.is_empty()
+        });
+        let has_cache_affecting_add = route.settings.response_headers.iter().any(|h| {
+            let name = h.name.as_str();
+            name.eq_ignore_ascii_case("cache-control")
+                || name.eq_ignore_ascii_case("set-cookie")
+                || name.eq_ignore_ascii_case("vary")
+                || name.eq_ignore_ascii_case("expires")
+                || name.eq_ignore_ascii_case("x-accel-expires")
+                || name.eq_ignore_ascii_case("x-accel-buffering")
+                || name.eq_ignore_ascii_case("age")
+                || name.eq_ignore_ascii_case("content-type")
+        });
+        let has_affinity = ctx.affinity_cookie.is_some();
+        if !has_plugin && !has_gateway_resp && !has_cache_affecting_add && !has_affinity {
+            return Ok(None);
         }
-        ctx.status = response.status.as_u16();
-        if let Some(route) = &ctx.route {
-            if let Some(policy) = &route.settings.gateway {
-                policy.response_headers.response(response)?;
-            }
-            for header in &route.settings.response_headers {
-                if header.always
-                    || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&ctx.status)
-                {
-                    let value = expand(&header.value, ctx, self.tls, "");
-                    if !value.is_empty() {
-                        response.append_header(header.name.clone(), value)?;
-                    }
+        ctx.status = status;
+        let (mut preview, _) = http::Response::new(()).into_parts();
+        preview.status =
+            http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+        preview.headers = upstream_headers.clone();
+        if let Some(policy) = &route.settings.gateway {
+            policy.response_headers.response(&mut preview)?;
+        }
+        for header in &route.settings.response_headers {
+            if header.always || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&status)
+            {
+                let value = expand(&header.value, ctx, self.tls, "");
+                if !value.is_empty() {
+                    preview.append_header(header.name.clone(), value)?;
                 }
             }
         }
+        if has_plugin {
+            let edits = self.run_response_plugin(&preview.headers, ctx)?;
+            ctx.response_plugin_ran = true;
+            for op in &edits {
+                match op {
+                    script::HeaderOp::Set(key, value) => {
+                        preview.insert_header(key.clone(), value.as_str())?
+                    }
+                    script::HeaderOp::Append(key, value) => {
+                        preview.append_header(key.clone(), value.as_str())?
+                    }
+                    script::HeaderOp::Remove(key) => {
+                        preview.remove_header(key);
+                    }
+                }
+            }
+            ctx.pending_response_edits = Some(edits);
+        }
+        if let Some(cookie) = &ctx.affinity_cookie {
+            preview.append_header("Set-Cookie", cookie.as_str())?;
+        }
+        Ok(Some(preview.headers))
+    }
+
+    fn run_response_plugin(
+        &self,
+        headers: &http::HeaderMap,
+        ctx: &mut Context,
+    ) -> Result<Vec<script::HeaderOp>> {
         let resp_outcome = if let Some(mut execution) = ctx.execution.take() {
             self.shared.telemetry.plugin_calls.inc();
             let result = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
-                execution.response_headers(ctx.status, &response.headers)
+                execution.response_headers(ctx.status, headers)
             };
             drop(execution);
             ctx.plugin_permit.take();
@@ -674,7 +808,7 @@ impl Proxy {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
                 plugin.response_stateless(
                     ctx.status,
-                    &response.headers,
+                    headers,
                     ctx.phase_ctx.as_deref(),
                     route.plugin_config.clone(),
                 )
@@ -701,13 +835,49 @@ impl Proxy {
                     &resp_outcome.metrics,
                 );
             }
-            for op in resp_outcome.edits {
-                match op {
-                    script::HeaderOp::Set(key, value) => response.insert_header(key, value)?,
-                    script::HeaderOp::Append(key, value) => response.append_header(key, value)?,
-                    script::HeaderOp::Remove(key) => {
-                        response.remove_header(&key);
+            Ok(resp_outcome.edits)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn response_headers(
+        &self,
+        response: &mut crate::headers::ResponseHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        if response.status.is_informational() && response.status.as_u16() != 101 {
+            return Ok(());
+        }
+        ctx.status = response.status.as_u16();
+        if let Some(route) = &ctx.route {
+            if let Some(policy) = &route.settings.gateway {
+                policy.response_headers.response(response)?;
+            }
+            for header in &route.settings.response_headers {
+                if header.always
+                    || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&ctx.status)
+                {
+                    let value = expand(&header.value, ctx, self.tls, "");
+                    if !value.is_empty() {
+                        response.append_header(header.name.clone(), value)?;
                     }
+                }
+            }
+        }
+        let edits = if let Some(pending) = ctx.pending_response_edits.take() {
+            pending
+        } else if ctx.response_plugin_ran {
+            Vec::new()
+        } else {
+            self.run_response_plugin(&response.headers, ctx)?
+        };
+        for op in edits {
+            match op {
+                script::HeaderOp::Set(key, value) => response.insert_header(key, value)?,
+                script::HeaderOp::Append(key, value) => response.append_header(key, value)?,
+                script::HeaderOp::Remove(key) => {
+                    response.remove_header(&key);
                 }
             }
         }

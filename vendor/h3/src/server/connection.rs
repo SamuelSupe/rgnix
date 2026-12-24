@@ -7,6 +7,7 @@ use std::{
     future::poll_fn,
     option::Option,
     result::Result,
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 
@@ -123,7 +124,13 @@ where
     pub async fn accept(&mut self) -> Result<Option<RequestResolver<C, B>>, ConnectionError> {
         // Accept the incoming stream
         let stream = match poll_fn(|cx| self.poll_accept_request_stream_internal(cx)).await? {
-            Some(s) => FrameStream::new(BufRecvStream::new(s)),
+            Some(s) => {
+                let max_frame = usize::try_from(self.max_field_section_size)
+                    .unwrap_or(128 * 1024)
+                    .saturating_add(4096)
+                    .min(256 * 1024);
+                FrameStream::with_max_frame_size(BufRecvStream::new(s), max_frame)
+            }
             None => {
                 // We always send a last GoAway frame to the client, so it knows which was the last
                 // non-rejected request.
@@ -144,9 +151,13 @@ where
         &self,
         stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
+        let request_end = Arc::new(RequestEnd {
+            request_end: self.request_end_send.clone(),
+            stream_id: stream.send_id(),
+        });
         RequestResolver {
             frame_stream: stream,
-            request_end_send: self.request_end_send.clone(),
+            request_end,
             send_grease_frame: self.inner.send_grease_frame,
             max_field_section_size: self.max_field_section_size,
             shared: self.inner.shared.clone(),
@@ -209,8 +220,10 @@ where
                             continue;
                         }
                     }
-                    self.last_accepted_stream = Some(s.send_id());
-                    self.ongoing_streams.insert(s.send_id());
+                    let sid = s.send_id();
+                    self.last_accepted_stream =
+                        Some(self.last_accepted_stream.map_or(sid, |prev| prev.max(sid)));
+                    self.ongoing_streams.insert(sid);
                     Poll::Ready(Ok(Some(s)))
                 }
             };

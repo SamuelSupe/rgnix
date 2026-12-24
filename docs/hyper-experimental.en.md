@@ -1,6 +1,6 @@
 # Hyper HTTP data plane { #实验性-hyper-http-数据面 }
 
-rgnix uses the Hyper data plane and the Tokio runtime. The default source build includes Hyper. Official Linux packages and containers also enable HTTP/3 and jemalloc.
+rgnix uses the Hyper data plane and the Tokio runtime. The default source build includes Hyper. Official Linux packages and containers also enable HTTP/3, jemalloc and Linux `io_uring` (`--features http3,jemalloc,io-uring`).
 
 See [Migrating to Hyper](hyper-only.md) for changes to engine flags, Cargo features and Helm values.
 
@@ -39,7 +39,7 @@ Standalone file mode, Ingress and Gateway share the same data plane. Features in
 rgnix ingress --ingress-class rgnix --publish-service namespace/service
 rgnix gateway --gateway namespace/name --publish-service namespace/service
 # Use the published Ingress chart
-helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.0.4
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.1.0
 ```
 
 Enable CONNECT explicitly with `rgnix_connect on;`. The target must match the selected configured backend or endpoint. Routing, authentication, RGL and concurrency budgets cover the tunnel lifetime. Idle tunnel reads and writes use route timeouts. HTTP/2 and optional HTTP/3 support Extended CONNECT WebSocket forwarding to H1/H2 upstreams. WebSocket with automatic upstream negotiation uses a separate H1 pool. An explicit H2 upstream must support Extended CONNECT. Cleartext HTTP/2 supports prior knowledge and h2c Upgrade. Before upgrading, rgnix receives the initial HTTP/1 body in full, up to 1 MiB and subject to route size and idle limits. It then executes the original request once with trailers preserved. HTTPS rejects h2c Upgrade. WebSocket handshakes must have no body. A handshake with a body undergoes size checks before upgrade rejection. Configuration cannot override framing headers or use 1xx as a final response. Upstream 102/103 responses can reach HTTP/1, HTTP/2 and HTTP/3 clients without invoking final response hooks. The queue accepts up to four informational responses with at most 64 KiB of headers each. Excess responses are dropped.
@@ -85,10 +85,27 @@ See [Release engineering](releases.md) for release tests and build options.
 
 File mode also supports [request body buffering and safe retries](proxy-request.md). Bounded response buffering is on by default. Optional NGINX-style disk caching shares request policies and isolates Vary variants. See [Caching and buffering](proxy-cache.md) for configuration, resources and cancellation. HTTP/1, HTTP/2 and HTTP/3 share one implementation. Remeasure capacity and P99 with the new buffering defaults before applying historical results.
 
+## Linux `io_uring` async I/O { #linux-io-uring }
+
+Official Linux packages and containers are built with `--features io-uring`. On Linux, each single-threaded data-plane worker owns a private `io_uring` ring (probing `SINGLE_ISSUER`, `COOP_TASKRUN` and `DEFER_TASKRUN` automatically) to avoid cross-thread lock contention and blocking submission paths.
+
+- **Stage 1 (async file I/O, default `--io-uring auto`)**: Covers static file reads, proxy disk cache I/O, `fsync`, temporary upload writes and unlinks. Startup probes kernel and seccomp support automatically; when `io_uring_setup` is restricted (such as default container seccomp profiles), `auto` falls back seamlessly to Tokio file I/O and reports the reason via `rgnix_io_uring_enabled{reason=...}`. Pass `--io-uring on` to fail fast if `io_uring` is unavailable.
+- **Stage 2 (experimental network I/O, default `--io-uring-net off`)**: Setting `--io-uring-net auto` or `on` enables multishot `accept`, multishot `recv` backed by a registered provided buffer ring (16 KiB per slot), async `send` and optional zero-copy `IORING_OP_SEND_ZC` (applied to writes `>= 16 KiB`). Cleartext HTTP/1.1 static file responses keep Linux `sendfile` zero-copy support on `io_uring` network sockets.
+
+| CLI option | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `--io-uring <auto\|on\|off>` | `RGNIX_IO_URING` | `auto` | Linux `io_uring` async file I/O mode (`auto` probes and falls back, `on` fails fast, `off` disables) |
+| `--io-uring-entries <N>` | `RGNIX_IO_URING_ENTRIES` | `1024` | Per-worker submission queue entries (power of two, 64..=16384) |
+| `--io-uring-net <off\|auto\|on>` | `RGNIX_IO_URING_NET` | `off` | Experimental `io_uring` network I/O mode (`on` requires `--io-uring` enabled) |
+| `--io-uring-buf-ring-entries <N>` | `RGNIX_IO_URING_BUF_RING_ENTRIES` | `256` | Per-worker provided buffer ring slots of 16 KiB each (power of two, 64..=4096) |
+| `--io-uring-send-zc` | `RGNIX_IO_URING_SEND_ZC` | `false` | Enable `IORING_OP_SEND_ZC` zero-copy TCP sends for writes `>= 16 KiB` when network `io_uring` is active |
+
+See [Operations metrics — Linux `io_uring` metrics](metrics.md#linux-io-uring-metrics) for telemetry series.
+
 ## Optional HTTP/3 { #可选-http3 }
 
 ```sh
-cargo build --locked --release --features http3,jemalloc
+cargo build --locked --release --features http3,jemalloc,io-uring
 rgnix serve -c nginx.conf
 # Add http3 on; in the TLS server or http context of nginx.conf.
 # Ingress/Gateway generate listeners from resources. Enable UDP on TLS listeners as follows.

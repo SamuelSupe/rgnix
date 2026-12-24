@@ -41,6 +41,16 @@ struct FloodTracker {
     entries: HashMap<IpAddr, FloodEntry>,
 }
 
+fn flood_key(ip: IpAddr) -> IpAddr {
+    match crate::identity::canonical_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        // Aggregate IPv6 floods by /64 prefix so rotating host suffixes cannot evade tracking.
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+        )),
+    }
+}
+
 impl FloodTracker {
     fn new() -> Self {
         Self {
@@ -49,6 +59,7 @@ impl FloodTracker {
     }
 
     fn record_failure(&mut self, ip: IpAddr) -> bool {
+        let ip = flood_key(ip);
         let now = Instant::now();
         if self.entries.len() >= 1024 && !self.entries.contains_key(&ip) {
             self.entries
@@ -125,6 +136,7 @@ impl BanClient {
     }
 
     pub fn record_tls_handshake_failure(&self, ip: IpAddr) {
+        let ip = crate::identity::canonical_ip(ip);
         if self.tx.is_none() || ip.is_loopback() || ip.is_unspecified() {
             return;
         }
@@ -142,9 +154,14 @@ impl BanClient {
         let Some(tx) = &self.tx else {
             return;
         };
-        let cidr = match ip {
+        let cidr = match crate::identity::canonical_ip(ip) {
             IpAddr::V4(v4) => format!("{v4}/32"),
-            IpAddr::V6(v6) => format!("{v6}/128"),
+            IpAddr::V6(v6) => {
+                let net = std::net::Ipv6Addr::from(
+                    u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+                );
+                format!("{net}/64")
+            }
         };
         let _ = tx.try_send(BanRequest {
             cidr,
@@ -225,16 +242,20 @@ pub fn validate_ban_request(
             );
         }
     }
-    const FORBIDDEN: [&str; 10] = [
+    const FORBIDDEN: [&str; 14] = [
         "0.0.0.0/8",
+        "100.64.0.0/10",
         "127.0.0.0/8",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
         "169.254.0.0/16",
         "224.0.0.0/4",
+        "240.0.0.0/4",
         "::/128",
         "::1/128",
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
         "fe80::/10",
     ];
     for reserved in FORBIDDEN {
@@ -295,6 +316,26 @@ pub mod ban_server {
     };
 
     pub fn bind(path: &Path, allowed_gid: Option<u32>) -> Result<UnixListener> {
+        use std::os::unix::fs::MetadataExt;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("ban socket path must have a parent directory")?;
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .with_context(|| format!("stat ban socket parent {}", parent.display()))?;
+        ensure!(
+            parent_meta.is_dir() && !parent_meta.file_type().is_symlink(),
+            "ban socket parent must be a real directory"
+        );
+        let euid = unsafe { libc::geteuid() };
+        ensure!(
+            parent_meta.uid() == 0 || parent_meta.uid() == euid,
+            "ban socket parent directory must be owned by root or current user"
+        );
+        ensure!(
+            parent_meta.mode() & 0o022 == 0,
+            "ban socket parent directory must not be group- or world-writable"
+        );
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             ensure!(
                 !meta.file_type().is_symlink(),
@@ -308,10 +349,21 @@ pub mod ban_server {
         }
         let std_listener = StdUnixListener::bind(path)
             .with_context(|| format!("bind dynamic ban socket {}", path.display()))?;
+        let meta = std::fs::symlink_metadata(path)?;
+        ensure!(
+            meta.file_type().is_socket() && !meta.file_type().is_symlink(),
+            "bound ban socket changed unexpectedly"
+        );
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
         if let Some(gid) = allowed_gid {
             let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-            unsafe { libc::chown(cpath.as_ptr(), libc::uid_t::MAX, gid as libc::gid_t) };
+            let rc = unsafe { libc::chown(cpath.as_ptr(), libc::uid_t::MAX, gid as libc::gid_t) };
+            ensure!(
+                rc == 0,
+                "chown dynamic ban socket {} failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
         }
         std_listener.set_nonblocking(true)?;
         Ok(UnixListener::from_std(std_listener)?)
@@ -417,12 +469,12 @@ pub mod ban_server {
             }
             raw.extend_from_slice(&buf[..n]);
         }
-        let body = &raw[header_end..(header_end + content_len).min(raw.len())];
-        let (status, json) = {
+        let body = raw[header_end..(header_end + content_len).min(raw.len())].to_vec();
+        let (status, json) = tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
             let mut active = state
                 .lock()
                 .map_err(|_| anyhow::anyhow!("XDP state poisoned"))?;
-            match (method.as_str(), target.as_str()) {
+            Ok(match (method.as_str(), target.as_str()) {
                 ("GET", "/v1/bans/stats") => {
                     let (entries, _) = active.loaded.prune_dynamic_bans().unwrap_or((0, 0));
                     active.dynamic_ban_entries = entries;
@@ -440,7 +492,7 @@ pub mod ban_server {
                         .to_string(),
                     )
                 }
-                ("POST", "/v1/bans") => match serde_json::from_slice::<BanRequest>(body) {
+                ("POST", "/v1/bans") => match serde_json::from_slice::<BanRequest>(&body) {
                     Ok(req) => {
                         let cfg = &active.loaded.candidate.config;
                         match validate_ban_request(
@@ -485,7 +537,7 @@ pub mod ban_server {
                 ("DELETE", p) if p == "/v1/bans" || p.starts_with("/v1/bans/") => {
                     let target_cidr = if let Some(rest) = p.strip_prefix("/v1/bans/") {
                         Ok(rest.to_string())
-                    } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                    } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                         v.get("cidr")
                             .and_then(|s| s.as_str())
                             .map(str::to_string)
@@ -512,8 +564,10 @@ pub mod ban_server {
                     }
                 }
                 _ => (404, r#"{"error":"not found"}"#.to_string()),
-            }
-        };
+            })
+        })
+        .await
+        .context("XDP ban handler task panicked")??;
         write_reply(&mut stream, status, &json).await
     }
 

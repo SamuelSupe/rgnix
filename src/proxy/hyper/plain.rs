@@ -366,17 +366,17 @@ pub(super) struct Selected {
 }
 
 fn has_custom_connection_tokens(headers: &http::HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .any(|tok| {
+    headers.get_all(http::header::CONNECTION).iter().any(|v| {
+        if v.to_str().is_err() {
+            return true;
+        }
+        v.as_bytes().split(|&b| b == b',').any(|tok| {
+            let tok = tok.trim_ascii();
             !tok.is_empty()
-                && !tok.eq_ignore_ascii_case("keep-alive")
-                && !tok.eq_ignore_ascii_case("close")
+                && !tok.eq_ignore_ascii_case(b"keep-alive")
+                && !tok.eq_ignore_ascii_case(b"close")
         })
+    })
 }
 
 fn cache_request_bypass(request: &Request<Payload>) -> bool {
@@ -426,7 +426,7 @@ fn try_cache_hit(
         existing.clone()
     } else {
         let scheme = if tls { "https" } else { "http" };
-        let key = format!("{scheme}{}{orig_uri}", target.backend.backend.host_header);
+        let key = format!("{scheme}\0{}{orig_uri}", target.backend.backend.host_header);
         if key.is_empty() || key.len() > 8192 {
             return None;
         }
@@ -509,13 +509,14 @@ pub(crate) fn selected_for_test(
     request: &Request<Payload>,
     tls: bool,
 ) -> bool {
-    select(listener, request, tls).is_some()
+    select(listener, request, tls, None).is_some()
 }
 
 pub(super) fn select(
     listener: &Listener,
     request: &Request<Payload>,
     tls: bool,
+    sni: Option<&str>,
 ) -> Option<Selected> {
     if request.version() != http::Version::HTTP_11
         || request.method() == http::Method::CONNECT
@@ -530,6 +531,11 @@ pub(super) fn select(
         let mut first_content_type = true;
         for (name, value) in request.headers().iter() {
             if *name == TRACEPARENT || *name == header::UPGRADE || *name == header::EXPECT {
+                return None;
+            }
+            if *name == header::TRANSFER_ENCODING
+                && crate::proxy::validate_request_transfer_encoding(request.headers()).is_err()
+            {
                 return None;
             }
             if *name == header::CONTENT_TYPE && first_content_type {
@@ -561,6 +567,8 @@ pub(super) fn select(
         if request.headers().contains_key(&TRACEPARENT)
             || request.headers().contains_key(header::UPGRADE)
             || request.headers().contains_key(header::EXPECT)
+            || (request.headers().contains_key(header::TRANSFER_ENCODING)
+                && crate::proxy::validate_request_transfer_encoding(request.headers()).is_err())
             || request
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -576,6 +584,12 @@ pub(super) fn select(
     };
     let started = Instant::now();
     let snapshot = listener.shared.worker_snapshot();
+    if tls
+        && let Some(sni) = sni
+        && !crate::proxy::tls_sni_matches_host(&snapshot, listener.address, sni, &host, true)
+    {
+        return None;
+    }
     let prepared = snapshot.hyper.as_ref()?;
     if snapshot.gateway.is_some() || !prepared.has_plain {
         return None;
@@ -1119,7 +1133,8 @@ fn eval_plain_script<'a>(
         path: path_str,
         query: request.uri().query().unwrap_or("").to_owned(),
         host: host_str,
-        remote_addr: connection.proxy_address.unwrap_or(peer).ip().to_string(),
+        remote_addr: crate::identity::canonical_ip(connection.proxy_address.unwrap_or(peer).ip())
+            .to_string(),
         scheme: if connection.tls { "https" } else { "http" }.into(),
         now_ms,
         headers: crate::script::RequestHeaders::from_http(request.headers()),
@@ -1162,11 +1177,15 @@ fn eval_plain_script<'a>(
                 .as_ref()
                 .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
         {
+            let label = listener
+                .shared
+                .telemetry
+                .label("plugin_metric", name.as_str());
             listener
                 .shared
                 .telemetry
                 .plugin_metrics
-                .with_label_values(&[name.as_str()])
+                .with_label_values(&[label])
                 .inc_by(*delta);
         }
     }
@@ -1192,9 +1211,9 @@ fn eval_plain_script<'a>(
             Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
             _ => encoded.into_owned(),
         };
-        if let Ok(parsed) = target_uri.parse::<http::Uri>() {
-            *request.uri_mut() = parsed;
-        }
+        *request.uri_mut() = target_uri
+            .parse::<http::Uri>()
+            .map_err(|_| error(500, "invalid rewritten URI"))?;
     }
     let header_ops = if outcome.edits.headers.is_empty() {
         PlainScriptHeaderOps::None
@@ -1307,9 +1326,7 @@ pub(super) fn serve_h1(
     let max_body = guard.route().settings.max_body;
     let client_body_timeout = guard.route().settings.client_body_timeout;
     let small_req_headers = request.headers().len() <= 16;
-    if (!small_req_headers || guard.route().script.is_some())
-        && let Err(failure) = check_max_body(&request, max_body)
-    {
+    if let Err(failure) = check_max_body(&request, max_body) {
         return fail_ready(guard, connection, failure, head);
     }
     let (lease, inline_client, backend_host, selected_override, script_header_ops) = {
@@ -1493,30 +1510,43 @@ pub(super) fn serve_h1(
             _ => None,
         }
     };
-    let mut skip_request_headers = false;
-    let (te, trailer) = if small_req_headers {
-        let mut te = false;
-        let mut trailer: Option<http::HeaderValue> = None;
-        let mut hop_mask = 0u16;
-        let mut checked_cl = false;
-        let mut host_matches = 0u8;
-        for (name, value) in request.headers().iter() {
-            if max_body > 0 && !checked_cl && *name == header::CONTENT_LENGTH {
-                checked_cl = true;
-                if value
-                    .to_str()
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .is_some_and(|n| n > max_body)
-                {
-                    return fail_ready(
-                        guard,
-                        connection,
-                        error(413, "request body too large"),
-                        head,
-                    );
+    let mut blocked_trailers: Vec<header::HeaderName> = {
+        let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
+        prepared
+            .request_headers
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect()
+    };
+    match &script_header_ops {
+        PlainScriptHeaderOps::Fast(ops) => {
+            for op in ops {
+                match op {
+                    crate::script::fast::FastHeaderOp::Set(n, _)
+                    | crate::script::fast::FastHeaderOp::Remove(n) => {
+                        blocked_trailers.push(n.clone());
+                    }
                 }
             }
+        }
+        PlainScriptHeaderOps::Wasm(ops) => {
+            for op in ops {
+                if let Ok(n) = header::HeaderName::from_bytes(op.name().as_bytes()) {
+                    blocked_trailers.push(n);
+                }
+            }
+        }
+        PlainScriptHeaderOps::None => {}
+    }
+    let blocked_trailers = Arc::new(blocked_trailers);
+    let filtered_trailer =
+        crate::proxy::filter_trailer_header_values(request.headers(), &blocked_trailers);
+    let mut skip_request_headers = false;
+    let te = if small_req_headers {
+        let mut te = false;
+        let mut hop_mask = 0u16;
+        let mut host_matches = 0u8;
+        for (name, value) in request.headers().iter() {
             if let Some(expected_host) = single_host_match
                 && *name == header::HOST
             {
@@ -1530,8 +1560,6 @@ pub(super) fn serve_h1(
                 hop_mask |= 1 << idx;
                 if idx == 5 && value.as_bytes().eq_ignore_ascii_case(b"trailers") {
                     te = true;
-                } else if idx == 6 && trailer.is_none() {
-                    trailer = Some(value.clone());
                 }
             }
         }
@@ -1541,15 +1569,14 @@ pub(super) fn serve_h1(
         if hop_mask != 0 {
             crate::proxy::strip_hop_headers_mask(request.headers_mut(), hop_mask);
         }
-        (te, trailer)
+        te
     } else {
         let te = request
             .headers()
             .get(header::TE)
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
-        let trailer = request.headers().get(header::TRAILER).cloned();
         strip_hop_headers(request.headers_mut());
-        (te, trailer)
+        te
     };
     let mut touched_host = skip_request_headers;
     if !skip_request_headers {
@@ -1576,8 +1603,18 @@ pub(super) fn serve_h1(
             .headers_mut()
             .insert(header::TE, http::HeaderValue::from_static("trailers"));
     }
-    if let Some(trailer) = trailer {
+    if let Some(trailer) = filtered_trailer {
         request.headers_mut().insert(header::TRAILER, trailer);
+    }
+    if matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+        && (!request.body().is_end_stream() || request.headers().contains_key(header::TRAILER))
+        && !request.headers().contains_key(header::CONTENT_LENGTH)
+        && !request.headers().contains_key(header::TRANSFER_ENCODING)
+    {
+        request.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
     }
     let informational = if !request.extensions().is_empty()
         && let Some(mut sender) = request
@@ -1595,7 +1632,9 @@ pub(super) fn serve_h1(
         }
         let counts = Arc::new(Counters::default());
         guard.upload_counts = Some(counts.clone());
-        RequestBody::new(body, counts, max_body, client_body_timeout)
+        let mut body = RequestBody::new(body, counts, max_body, client_body_timeout);
+        body.set_blocked_trailers(blocked_trailers);
+        body
     });
     let future = inline_client.request_with_informational(request, address, informational);
     PlainFuture {
@@ -2009,11 +2048,7 @@ fn serve_static_plain<'a>(
                 unreachable!()
             }
         } else {
-            super::buffering::file_payload(
-                tokio::fs::File::from_std(file.file),
-                selected.length,
-                (),
-            )
+            super::buffering::file_payload_std(file.file, selected.start, selected.length, ())
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -2065,6 +2100,15 @@ fn finish_upstream_response(
     if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
         return Err(error(502, "unsolicited upstream upgrade"));
     }
+    if response.headers().contains_key(header::TRANSFER_ENCODING)
+        && response.headers().contains_key(header::CONTENT_LENGTH)
+    {
+        return Err(error(
+            502,
+            "upstream response contained both Transfer-Encoding and Content-Length",
+        ));
+    }
+    let is_no_content = response.status() == http::StatusCode::NO_CONTENT;
     static X_ACCEL_BUFFERING: header::HeaderName =
         header::HeaderName::from_static("x-accel-buffering");
     static X_ACCEL_EXPIRES: header::HeaderName = header::HeaderName::from_static("x-accel-expires");
@@ -2093,14 +2137,10 @@ fn finish_upstream_response(
             has_accel_expires = true;
         }
     }
-    let trailers = if has_trailer {
-        headers
-            .get_all(header::TRAILER)
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
+    let filtered_trailer = if has_trailer {
+        crate::proxy::filter_response_trailer_header(headers)
     } else {
-        Vec::new()
+        None
     };
     if hop_mask == 1 && conn_count == 1 && conn_simple {
         headers.remove(header::CONNECTION);
@@ -2111,8 +2151,12 @@ fn finish_upstream_response(
             strip_hop_headers(headers);
         }
     }
-    for trailer in trailers {
-        headers.append(header::TRAILER, trailer);
+    if let Some(trailer) = filtered_trailer {
+        headers.insert(header::TRAILER, trailer);
+    }
+    if is_no_content {
+        headers.remove(header::CONTENT_LENGTH);
+        headers.remove(header::TRANSFER_ENCODING);
     }
     let settings = &guard.route().settings;
     if settings.proxy.buffering || has_accel_buffering || has_accel_expires {

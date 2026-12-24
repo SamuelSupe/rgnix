@@ -192,6 +192,7 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                 total_locals += locals;
                 ensure!(total_locals <= 32768, "Wasm module exceeds 32768 locals");
                 let mut depth = 0usize;
+                let mut bulk_mem_ops = 0usize;
                 let mut reader = body.get_operators_reader()?;
                 while !reader.eof() {
                     instructions += 1;
@@ -205,6 +206,15 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                             ensure!(depth <= 128, "Wasm control nesting exceeds 128");
                         }
                         Operator::End => depth = depth.saturating_sub(1),
+                        Operator::MemoryFill { .. }
+                        | Operator::MemoryCopy { .. }
+                        | Operator::MemoryInit { .. } => {
+                            bulk_mem_ops += 1;
+                            ensure!(
+                                bulk_mem_ops <= 32,
+                                "Wasm function exceeds bulk-memory instruction budget (32)"
+                            );
+                        }
                         Operator::TableSet { .. }
                         | Operator::TableGrow { .. }
                         | Operator::TableFill { .. }

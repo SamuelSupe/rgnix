@@ -169,6 +169,24 @@ fn run(
     reopen: Arc<AtomicBool>,
     metrics: Metrics,
 ) {
+    // Dedicated bounded background worker for archive gzip compression and pruning so
+    // rotating a large log file never stalls the main `file-logs` writer thread across vhosts.
+    let (bg_tx, bg_rx) = mpsc::sync_channel::<(PathBuf, PathBuf, bool, usize)>(16);
+    let bg_metrics = metrics.clone();
+    let bg_worker = std::thread::Builder::new()
+        .name("file-logs-bg".into())
+        .spawn(move || {
+            let mut bg_warning = None;
+            while let Ok((path, archive, gzip, keep)) = bg_rx.recv() {
+                if gzip && let Err(e) = rotation::compress(&archive) {
+                    report(&bg_metrics, &mut bg_warning, "compress", &path, &e);
+                }
+                if let Err(e) = rotation::prune(&path, keep) {
+                    report(&bg_metrics, &mut bg_warning, "cleanup", &path, &e);
+                }
+            }
+        })
+        .ok();
     let mut files: HashMap<PathBuf, FileSink> = HashMap::new();
     let mut warning = None;
     loop {
@@ -227,12 +245,10 @@ fn run(
             match file.rotate_if_needed(&path, line.len() + 1) {
                 Ok(Some(archive)) => {
                     metrics.rotations.inc();
-                    if policy.gzip
-                        && let Err(e) = rotation::compress(&archive)
+                    let job = (path.clone(), archive, policy.gzip, policy.keep);
+                    if (bg_worker.is_none() || bg_tx.try_send(job).is_err())
+                        && let Err(e) = rotation::prune(&path, policy.keep)
                     {
-                        report(&metrics, &mut warning, "compress", &path, &e);
-                    }
-                    if let Err(e) = rotation::prune(&path, policy.keep) {
                         report(&metrics, &mut warning, "cleanup", &path, &e);
                     }
                 }
@@ -256,6 +272,10 @@ fn run(
                 files.remove(&path);
             }
         }
+    }
+    drop(bg_tx);
+    if let Some(handle) = bg_worker {
+        let _ = handle.join();
     }
 }
 

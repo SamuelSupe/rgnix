@@ -727,14 +727,15 @@ function on_response() resp.set_header("x-partial", "must-not-escape") while tru
                         sock.sendall(b"POST /api/upload HTTP/1.1\r\nHost: example.test\r\n" + framing + b"\r\n3\r\nabc\r\n0\r\n\r\n")
                         response = http.client.HTTPResponse(sock)
                         response.begin()
-                        reply = json.loads(response.read())
-                        assert response.status == 200 and reply["size"] == 3
-                        upstream_headers = {key.lower(): value for key, value in reply["headers"].items()}
-                        assert upstream_headers.get("content-length") in (None, "3")
-                        assert not {"content-length", "transfer-encoding"} <= upstream_headers.keys()
+                        body_bytes = response.read()
                         if ambiguous:
-                            check("TE plus Content-Length cannot re-enable connection reuse", response.will_close and sock.recv(1) == b"")
+                            check("TE plus Content-Length is rejected with 400 and closes connection", response.status == 400 and response.will_close and sock.recv(1) == b"")
                         else:
+                            reply = json.loads(body_bytes)
+                            assert response.status == 200 and reply["size"] == 3
+                            upstream_headers = {key.lower(): value for key, value in reply["headers"].items()}
+                            assert upstream_headers.get("content-length") in (None, "3")
+                            assert not {"content-length", "transfer-encoding"} <= upstream_headers.keys()
                             assert not response.will_close
                             sock.sendall(b"GET /api/next HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
                             following = http.client.HTTPResponse(sock)
