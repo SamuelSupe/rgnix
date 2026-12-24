@@ -5,4 +5,5 @@ search:
   exclude: true
 ---
 
-rgnix is a Rust HTTP server, reverse proxy, and Kubernetes Gateway API controller in a single binary.
+**Agent-Native Traffic Gateway for Kubernetes.**
+The Agent-Native Kubernetes Gateway — Guardrailed Shadowing, Auto-Staining & Safe Delivery for Autonomous Code Evolution.

@@ -63,8 +63,17 @@ After matching a route, rgnix calls `on_request()`. In the table, `string?` deno
 | `req.json_int(pointer, fallback)` | Integer representable as i64 from complete JSON. Returns fallback for missing fields, non-integers or invalid or truncated JSON. No string or float conversion |
 | `req.json_bool(pointer, fallback)` | Boolean field from complete JSON or the boolean fallback |
 | `req.arg(name)` | First matching query parameter, form-decoded including `+`, or nil. Reads the plugin-modified query |
+| `req.arg_or(name, default)` | Same as `req.arg(name)`, returning non-nil `default` when missing |
+| `req.header_or(name, default)` | Same as `req.header(name)`, returning non-nil `default` when missing |
+| `req.json_string_or(pointer, default)` | Same as `req.json_string(pointer)`, returning non-nil `default` when missing, non-string, or truncated |
 | `req.cookie(name)` | First raw value for this cookie name or nil. Reads the plugin-modified Cookie header |
 | `req.claim(name)` | Verified scalar JWT claim after authentication, or nil. Numbers and booleans become strings. Objects and arrays are hidden |
+| `config.get(key)` / `config.get_or(key, default)` | Reads scalar parameters from `RoutePolicy` `params.json` (`spec.script.configRef` / `spec.script.config`) so tuning requires zero recompilation |
+| `config.int(key, fallback)` | Reads an integer parameter from `params.json`, returning `fallback` when missing or invalid |
+| `backend.healthy(backend)` | Checks whether a declared backend currently has healthy, non-saturated endpoints |
+| `cohort.bucket(key, salt, buckets)` | Deterministic SHA-256 `Full64` bucketing returning an integer in `[0, buckets)` |
+| `route.add_mirror(backend)` | Stages an asynchronous shadow mirror target (up to 4 per request), composable with `route.pass()` / `route.proxy()` |
+| `exp.set_reason(reason)` | Attaches a low-cardinality scheduling reason tag to OTLP Traces and Access Logs |
 | `req.set_path(path)` | Decoded absolute path without query, up to 8 KiB. Preserves literal `%` and path-encodes it on forwarding and directory redirects. Does not rematch locations |
 | `req.set_query(query)` | Raw query up to 8 KiB. The caller handles escaping. An empty string clears the query. If the path is unchanged and proxy_pass has no URI, raw path bytes pass through without renormalization |
 | `req.set_header(name, value)` | Sets a valid HTTP request header, value up to 8 KiB |
@@ -99,6 +108,10 @@ String functions include `str.concat(a,b)`, `str.eq(a,b)` (allows nil comparison
 Since v0.7.0, the Rust SDK offers a separate [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2) with plugin configuration, phase context and host telemetry. RGL still compiles to `rgnix_v1`.
 
 - **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`** runs offline unit tests for both `.rgl` and standard `.wasm` plugins.
+- **`rgnix rgl inspect --k8s-namespace <ns> --route <name> | --manifest <yaml>`** exports the machine-readable route contract (allowed backends including `weight: 0` candidates, Service labels, capabilities, `body_mode`, `max_experiment_ttl_secs`, RGL builtin table, and live `RoutePolicy.status`).
+- **`rgnix rgl verify [route.rgl] [--contract <json>] [--params <json>] [--fuzz 100]`** executes the unified Agent verification gate for either scriptless declarative `params.json` rules or RGL scripts (`--strict` static null-safety emitting `RGL_NULLABLE_USE`, capability/backend/header checks emitting `RGL_CAPABILITY_FORBIDDEN` / `RGL_PROTECTED_HEADER` / `RGL_UNKNOWN_BACKEND`, TTL/warmup checks, unit tests, 100-case fuzzing + fuel audit, and corpus decision diff).
+- **`rgnix rgl wait --k8s-namespace <ns> --route-policy <name> --expected-sha256 <sha>`** waits for multi-replica convergence purely through `RoutePolicy.status`, failing fast on rejection or auto-rollback.
+- **`rgnix mcp`** runs a built-in zero-dependency stdio JSON-RPC 2.0 MCP server exposing `rgnix_inspect_route`, `rgnix_verify_rgl`, and `rgnix_wait_ready`.
 - **`rgnix fmt <file.rgl> [--check]`** formats RGL code.
 - **`rgnix lsp` and the [VS Code extension](../editors/vscode-rgl/)** use a built-in JSON-RPC language server for live compiler diagnostics, built-in API completion, hover documentation and formatting.
 - **[Official Rust Wasm SDK](../sdk/rust/README.md)** provides the `#![no_std]` `rgnix-sdk` crate to write and compile v1 or v2 plugins. In v1, `str.read(handle, ptr, cap)` copies a string handle's data into plugin linear memory.

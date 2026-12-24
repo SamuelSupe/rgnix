@@ -1,38 +1,48 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" fill="none" role="img" aria-labelledby="title desc">
-  <title id="title">rgnix — programmable HTTP in Rust</title>
-  <desc id="desc">NGINX-style configuration and compiled Lua-style routing in one binary. Example: select a canary upstream with a request header.</desc>
+  <title id="title">rgnix 2.0 — Agent-Native Traffic Gateway for Kubernetes</title>
+  <desc id="desc">The Agent-Native Kubernetes Gateway — Guardrailed Shadowing, Auto-Staining &amp; Safe Delivery for Autonomous Code Evolution.</desc>
   <rect width="1280" height="440" rx="20" fill="#F3F2EC"/>
-  <path d="M44 350H568M44 376H568M44 402H568" stroke="#DDDFD5"/>
+  <path d="M44 362H564M44 386H564M44 410H564" stroke="#DDDFD5"/>
   <path d="M48 53H76L94 71H125M76 53L94 35H125" stroke="#087F70" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
   <circle cx="130" cy="35" r="5" fill="#EA6A31"/>
   <circle cx="130" cy="71" r="5" fill="#087F70"/>
-  <text x="156" y="58" fill="#4F5E59" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="14" letter-spacing="2">PROGRAMMABLE HTTP</text>
-  <text x="42" y="193" fill="#152D28" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="750" font-size="112" letter-spacing="-7">rgnix<tspan fill="#EA6A31">.</tspan></text>
-  <text x="48" y="246" fill="#233E36" font-family="Inter,Arial,Helvetica,sans-serif" font-size="27" font-weight="600">One binary. Your routing logic.</text>
-  <text x="48" y="282" fill="#586760" font-family="Inter,Arial,Helvetica,sans-serif" font-size="19">HTTP server · Ingress · Gateway API</text>
-  <rect x="48" y="322" width="77" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="86.5" y="342" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">RUST</text>
-  <rect x="135" y="322" width="101" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="185.5" y="342" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">PINGORA</text>
-  <rect x="246" y="322" width="130" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="311" y="342" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">WEBASSEMBLY</text>
-  <rect x="610" y="35" width="630" height="370" rx="15" fill="#142C27"/>
-  <path d="M610 87H1240" stroke="#30453E"/>
-  <circle cx="637" cy="61" r="5" fill="#EB7851"/>
-  <circle cx="656" cy="61" r="5" fill="#DEC56E"/>
-  <circle cx="675" cy="61" r="5" fill="#81B598"/>
-  <text x="706" y="66" fill="#A5B9AB" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13">routes.rgl</text>
-  <text x="1176" y="66" text-anchor="end" fill="#95AB9D" font-family="ui-monospace,Consolas,monospace" font-size="12">v0.3 / preview</text>
-  <g font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="17">
-    <text x="638" y="127" fill="#9EC1AC">function <tspan fill="#F1F0DE">on_request()</tspan></text>
-    <text x="658" y="162" fill="#D0DED3">if req.header(<tspan fill="#EDC184">"x-canary"</tspan>) == <tspan fill="#EDC184">"1"</tspan> then</text>
-    <text x="678" y="197" fill="#D0DED3">return route.proxy(<tspan fill="#EDC184">"canary"</tspan>)</text>
-    <text x="658" y="232" fill="#9EC1AC">end</text>
-    <text x="658" y="267" fill="#D0DED3">return route.pass()</text>
-    <text x="638" y="302" fill="#9EC1AC">end</text>
+  <text x="152" y="58" fill="#4F5E59" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13" letter-spacing="1.4">AGENT-NATIVE TRAFFIC GATEWAY · FOR KUBERNETES</text>
+  <text x="42" y="182" fill="#152D28" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="750" font-size="108" letter-spacing="-6">rgnix<tspan fill="#EA6A31">.</tspan></text>
+  <rect x="386" y="148" width="76" height="32" rx="16" fill="#087F70"/>
+  <text x="424" y="169" text-anchor="middle" fill="#F3F2EC" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="700">v2.0</text>
+  <text x="48" y="230" fill="#1F3B33" font-family="Inter,Arial,Helvetica,sans-serif" font-size="24" font-weight="650">The Agent-Native Kubernetes Gateway</text>
+  <text x="48" y="264" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">Guardrailed Shadowing, Auto-Staining &amp; Safe Delivery</text>
+  <text x="48" y="290" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">for Autonomous Code Evolution.</text>
+  <rect x="48" y="316" width="74" height="30" rx="15" fill="#DFE7DC"/>
+  <text x="85" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">RUST</text>
+  <rect x="132" y="316" width="84" height="30" rx="15" fill="#DFE7DC"/>
+  <text x="174" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">HYPER</text>
+  <rect x="226" y="316" width="82" height="30" rx="15" fill="#DFE7DC"/>
+  <text x="267" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">WASM</text>
+  <rect x="318" y="316" width="68" height="30" rx="15" fill="#DFE7DC"/>
+  <text x="352" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">MCP</text>
+  <rect x="396" y="316" width="136" height="30" rx="15" fill="#F2E2D5"/>
+  <text x="464" y="336" text-anchor="middle" fill="#9A3E14" font-family="ui-monospace,Consolas,monospace" font-size="13">MIRRORGUARD</text>
+  <rect x="600" y="32" width="644" height="376" rx="15" fill="#142C27"/>
+  <path d="M600 84H1244" stroke="#30453E"/>
+  <circle cx="627" cy="58" r="5" fill="#EB7851"/>
+  <circle cx="646" cy="58" r="5" fill="#DEC56E"/>
+  <circle cx="665" cy="58" r="5" fill="#81B598"/>
+  <text x="690" y="63" fill="#A5B9AB" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13">params.json · scriptless shadow experiment</text>
+  <text x="1220" y="63" text-anchor="end" fill="#81B598" font-family="ui-monospace,Consolas,monospace" font-size="12">allowProxy: false</text>
+  <g font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="14">
+    <text x="626" y="114" fill="#9EC1AC">{</text>
+    <text x="644" y="140" fill="#D0DED3">"enabled": <tspan fill="#81B598">true</tspan>, "expires_at": <tspan fill="#EDC184">"2026-12-25T01:00:00Z"</tspan>,</text>
+    <text x="644" y="166" fill="#D0DED3">"warmup_until": <tspan fill="#EDC184">"2026-12-24T23:35:00Z"</tspan>,</text>
+    <text x="644" y="192" fill="#D0DED3">"rules": [{</text>
+    <text x="662" y="218" fill="#D0DED3">"match": { "methods": [<tspan fill="#EDC184">"POST"</tspan>], "path_prefix": <tspan fill="#EDC184">"/api/v1/query"</tspan>,</text>
+    <text x="680" y="244" fill="#D0DED3">"json_eq": { <tspan fill="#EDC184">"/query_type"</tspan>: <tspan fill="#EDC184">"dql_readonly"</tspan> } },</text>
+    <text x="662" y="270" fill="#D0DED3">"mirror_bps": <tspan fill="#81B598">500</tspan>, "mirrors": [<tspan fill="#EDC184">"query-v2:8080"</tspan>, <tspan fill="#EDC184">"query-v3:8080"</tspan>]</text>
+    <text x="644" y="296" fill="#D0DED3">}]</text>
+    <text x="626" y="320" fill="#9EC1AC">}</text>
   </g>
-  <path d="M638 326H1212" stroke="#30453E"/>
-  <circle cx="643" cy="367" r="5" fill="#B1D4AC"/>
-  <text x="660" y="372" fill="#C5D5C8" font-family="ui-monospace,Consolas,monospace" font-size="14">RGL → Wasm → native code</text>
-  <text x="48" y="405" fill="#607068" font-family="ui-monospace,Consolas,monospace" font-size="12" letter-spacing="1.2">NGINX-STYLE CONFIG. COMPILED ROUTING.</text>
+  <path d="M626 340H1218" stroke="#30453E"/>
+  <circle cx="632" cy="376" r="5" fill="#81B598"/>
+  <text x="648" y="381" fill="#C5D5C8" font-family="ui-monospace,Consolas,monospace" font-size="13">rgnix mcp · auto-staining (X-Rgnix-*) · zero-risk shadowing · RGL</text>
+  <text x="48" y="405" fill="#607068" font-family="ui-monospace,Consolas,monospace" font-size="12" letter-spacing="1.1">AUTO-STAINING · GUARDRAILED SHADOWING · SAFE DELIVERY</text>
 </svg>

@@ -761,6 +761,7 @@ end"#,
                 now_ms: 1_700_000_000_000,
                 headers: RequestHeaders::from_http(&headers),
                 body: None,
+                backend_health: Default::default(),
             });
             let wasm_res = compiled.eval_request_fast(req_data, None);
 

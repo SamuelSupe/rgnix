@@ -762,16 +762,93 @@ async fn dispatch_request(
         .map_or((0, 0), |r| r.observation_window());
     ctx.rollout_stage = rollout_stage;
     ctx.rollout_epoch = rollout_epoch;
-    if route.script.is_some() {
-        guard.proxy.acquire_plugin(ctx)?;
-        let started = Instant::now();
-        let inspected = request.body_mut().inspect(settings.body_policy).await;
-        guard.proxy.observe_inspection(ctx, started, &inspected);
-        if let Some(plugin_reply) = guard.proxy.request_plugin(ctx, inspected?)? {
-            return Ok(responses::reply_structured(plugin_reply));
+    if settings.gateway.is_some() {
+        // Strip client-spoofed rgnix staining headers before any RGL script runs.
+        for name in [
+            "x-rgnix-traffic-type",
+            "x-rgnix-variant",
+            "x-rgnix-service-version",
+            "x-rgnix-exp-id",
+            "x-rgnix-pair-id",
+            "x-rgnix-warmup",
+            "x-rgnix-mirror-readonly",
+        ] {
+            ctx.request.headers.remove(name);
+            request.headers_mut().remove(name);
         }
-        if settings.body_policy.inspection != crate::body::Inspection::Off {
-            request.headers_mut().remove(header::EXPECT);
+    }
+    if let Some(decl) = route.settings.experiment.declarative.as_ref() {
+        if guard.proxy.should_bypass_script(&route) {
+            ctx.staining.script_decision = Some("bypassed");
+            let route_label = listener.shared.telemetry.label("route", &route.id);
+            listener
+                .shared
+                .telemetry
+                .plugin_evaluations
+                .with_label_values(&[route_label, "bypassed"])
+                .inc();
+        } else {
+            let inspected = if decl.needs_body {
+                let started = Instant::now();
+                let res = request.body_mut().inspect(settings.body_policy).await;
+                guard.proxy.observe_inspection(ctx, started, &res);
+                if settings.body_policy.inspection != crate::body::Inspection::Off {
+                    request.headers_mut().remove(header::EXPECT);
+                }
+                res?
+            } else {
+                None
+            };
+            if let Some(plugin_reply) = guard.proxy.run_declarative_experiment(ctx, inspected)? {
+                return Ok(responses::reply_structured(plugin_reply));
+            }
+        }
+    } else if let Some(plugin) = route.script.as_ref() {
+        if guard.proxy.should_bypass_script(&route) {
+            ctx.staining.script_decision = Some("bypassed");
+            let route_label = listener.shared.telemetry.label("route", &route.id);
+            listener
+                .shared
+                .telemetry
+                .plugin_evaluations
+                .with_label_values(&[route_label, "bypassed"])
+                .inc();
+        } else {
+            let acquired = match guard.proxy.acquire_plugin(ctx) {
+                Ok(()) => true,
+                Err(err) => {
+                    guard.proxy.handle_plugin_budget_error(ctx, &route, err)?;
+                    false
+                }
+            };
+            if acquired {
+                // Only build backend_health map when Wasm fallback actually imports backend.healthy;
+                // FastRequestPlan queries Backend::is_healthy_for_routing() lock-free directly.
+                if plugin.uses_backend_health
+                    && (plugin.fast_request.is_none() || plugin.has_response_hook)
+                    && !route.allowed_backends.is_empty()
+                    && let Some(snap) = ctx.snapshot.as_ref()
+                {
+                    let mut health = std::collections::BTreeMap::new();
+                    for (alias, key) in &route.allowed_backends {
+                        let healthy = snap
+                            .backends
+                            .get(key)
+                            .is_some_and(|b| b.is_healthy_for_routing());
+                        health.insert(alias.clone(), healthy);
+                    }
+                    ctx.request.backend_health = health;
+                }
+                let started = Instant::now();
+                let inspected = request.body_mut().inspect(settings.body_policy).await;
+                guard.proxy.observe_inspection(ctx, started, &inspected);
+                if let Some(plugin_reply) = guard.proxy.request_plugin(ctx, inspected?)? {
+                    return Ok(responses::reply_structured(plugin_reply));
+                }
+                if settings.body_policy.inspection != crate::body::Inspection::Off {
+                    request.headers_mut().remove(header::EXPECT);
+                }
+            }
         }
     }
     let sendfile = cfg!(target_os = "linux")
@@ -807,6 +884,19 @@ async fn dispatch_request(
         }
     }
     if let Some(gw) = &settings.gateway {
+        for h in [
+            "x-rgnix-traffic-type",
+            "x-rgnix-variant",
+            "x-rgnix-service-version",
+            "x-rgnix-exp-id",
+            "x-rgnix-pair-id",
+            "x-rgnix-warmup",
+            "x-rgnix-mirror-readonly",
+            "x-rgnix-mirror",
+            "baggage",
+        ] {
+            blocked_trailers.push(header::HeaderName::from_static(h));
+        }
         for h in gw
             .request_headers
             .set
@@ -1234,14 +1324,15 @@ async fn dispatch_request(
         || route
             .rollout
             .as_ref()
-            .is_some_and(|p| p.policy.mirror.is_some())
+            .is_some_and(|p| p.policy.has_mirrors())
+        || !ctx.script_mirrors.is_empty()
     {
         let empty = request.body().is_end_stream();
         let (parts, mut body) = request.into_parts();
-        let header = parts;
+        let mut header = parts;
         guard
             .proxy
-            .prepare_mirror_headers(&header, ctx, websocket, empty);
+            .prepare_mirror_headers(&mut header, ctx, websocket, empty);
         body.set_mirror(ctx.mirror.take());
         request = Request::from_parts(header, body);
     }

@@ -94,8 +94,73 @@ spec:
                       properties:
                         service: { type: string }
                         percent: { type: integer, minimum: 0, maximum: 100 }
-                        maxBodyBytes: { type: integer, minimum: 0, maximum: 65536 }
-                        timeoutMs: { type: integer, minimum: 1, maximum: 5000 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                    mirrors:
+                      type: array
+                      maxItems: 4
+                      items:
+                        type: object
+                        required: [service, percent]
+                        properties:
+                          service: { type: string }
+                          percent: { type: integer, minimum: 0, maximum: 100 }
+                          maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                          timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                    expiresAt:
+                      type: string
+                      description: RFC3339 absolute expiration timestamp; after expiry traffic reverts to fallback and mirrors stop.
+                    maxExperimentTtl:
+                      type: string
+                      description: Maximum permitted experiment TTL enforced on Agent params.json expires_at (1s..=7d).
+                    forceTraceSample:
+                      type: boolean
+                      default: false
+                      description: Force OTel traceparent sampling bit on mirrored/canary experiment requests.
+                    experimentsDisabled:
+                      type: boolean
+                      default: false
+                      description: RoutePolicy-level emergency kill switch overriding Agent params.json enabled=true.
+                    experimentId:
+                      type: string
+                    agentTaskId:
+                      type: string
+                    mirrorGuard:
+                      type: object
+                      properties:
+                        maxQps: { type: integer, minimum: 1, maximum: 1000000 }
+                        maxConcurrency: { type: integer, minimum: 1, maximum: 1024 }
+                        budgetScope:
+                          type: string
+                          enum: [perReplica, cluster]
+                          default: perReplica
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                        timeout: { type: string, default: 5s }
+                        newTraceId: { type: boolean, default: false }
+                        allowSelfMirror: { type: boolean, default: false }
+                        stripHeaders:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
+                        allowHeaders:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
+                        allowedMethods:
+                          type: array
+                          maxItems: 16
+                          items: { type: string }
+                        allowedPathPrefixes:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
+                        replaceHeaderFromSecret:
+                          type: object
+                          required: [header, secretRef, key]
+                          properties:
+                            header: { type: string }
+                            secretRef: { type: string }
+                            key: { type: string }
                     rollback:
                       type: object
                       required: [fallback, minRequests, errorPercent, windowSeconds]
@@ -236,8 +301,10 @@ spec:
                 script:
                   type: object
                   x-kubernetes-validations:
-                    - rule: "(has(self.configMapRef) || has(self.key)) != has(self.artifact)"
-                      message: "configMapRef+key and artifact are mutually exclusive and one must be set"
+                    - rule: "!((has(self.configMapRef) || has(self.key)) && has(self.artifact))"
+                      message: "configMapRef+key and artifact are mutually exclusive"
+                    - rule: "(has(self.configMapRef) || has(self.key)) || has(self.artifact) || has(self.configRef) || has(self.config)"
+                      message: "one of configMapRef+key, artifact, or declarative configRef/config must be set"
                     - rule: "!(has(self.configMapRef) || has(self.key)) || (has(self.configMapRef) && size(self.configMapRef) > 0 && has(self.key) && size(self.key) > 0)"
                       message: "configMapRef and key must both be non-empty when referencing a ConfigMap"
                   properties:
@@ -277,6 +344,27 @@ spec:
                       type: integer
                       minimum: 10000
                       maximum: 1000000
+                    strictNullCheck:
+                      type: boolean
+                      default: false
+                    onError:
+                      type: string
+                      enum: [failClosed, failOpen, fallback]
+                      default: failClosed
+                    fallbackBackend:
+                      type: string
+                    capabilities:
+                      type: object
+                      properties:
+                        allowReply: { type: boolean, default: true }
+                        allowPathRewrite: { type: boolean, default: true }
+                        allowMirror: { type: boolean, default: true }
+                        allowProxy: { type: boolean, default: true }
+                        maxMirrorsPerRequest: { type: integer, minimum: 0, maximum: 4, default: 3 }
+                        protectedHeaders:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
                 compression:
                   type: array
                   items: { type: string, enum: [gzip, br] }
@@ -371,8 +459,73 @@ spec:
                       properties:
                         service: { type: string }
                         percent: { type: integer, minimum: 0, maximum: 100 }
-                        maxBodyBytes: { type: integer, minimum: 0, maximum: 65536 }
-                        timeoutMs: { type: integer, minimum: 1, maximum: 5000 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                    mirrors:
+                      type: array
+                      maxItems: 4
+                      items:
+                        type: object
+                        required: [service, percent]
+                        properties:
+                          service: { type: string }
+                          percent: { type: integer, minimum: 0, maximum: 100 }
+                          maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                          timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                    expiresAt:
+                      type: string
+                      description: RFC3339 absolute expiration timestamp; after expiry traffic reverts to fallback and mirrors stop.
+                    maxExperimentTtl:
+                      type: string
+                      description: Maximum permitted experiment TTL enforced on Agent params.json expires_at (1s..=7d).
+                    forceTraceSample:
+                      type: boolean
+                      default: false
+                      description: Force OTel traceparent sampling bit on mirrored/canary experiment requests.
+                    experimentsDisabled:
+                      type: boolean
+                      default: false
+                      description: RoutePolicy-level emergency kill switch overriding Agent params.json enabled=true.
+                    experimentId:
+                      type: string
+                    agentTaskId:
+                      type: string
+                    mirrorGuard:
+                      type: object
+                      properties:
+                        maxQps: { type: integer, minimum: 1, maximum: 1000000 }
+                        maxConcurrency: { type: integer, minimum: 1, maximum: 1024 }
+                        budgetScope:
+                          type: string
+                          enum: [perReplica, cluster]
+                          default: perReplica
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                        timeout: { type: string, default: 5s }
+                        newTraceId: { type: boolean, default: false }
+                        allowSelfMirror: { type: boolean, default: false }
+                        stripHeaders:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
+                        allowHeaders:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
+                        allowedMethods:
+                          type: array
+                          maxItems: 16
+                          items: { type: string }
+                        allowedPathPrefixes:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
+                        replaceHeaderFromSecret:
+                          type: object
+                          required: [header, secretRef, key]
+                          properties:
+                            header: { type: string }
+                            secretRef: { type: string }
+                            key: { type: string }
                     rollback:
                       type: object
                       required: [fallback, minRequests, errorPercent, windowSeconds]
@@ -545,6 +698,27 @@ spec:
                       type: integer
                       minimum: 10000
                       maximum: 1000000
+                    strictNullCheck:
+                      type: boolean
+                      default: false
+                    onError:
+                      type: string
+                      enum: [failClosed, failOpen, fallback]
+                      default: failClosed
+                    fallbackBackend:
+                      type: string
+                    capabilities:
+                      type: object
+                      properties:
+                        allowReply: { type: boolean, default: true }
+                        allowPathRewrite: { type: boolean, default: true }
+                        allowMirror: { type: boolean, default: true }
+                        allowProxy: { type: boolean, default: true }
+                        maxMirrorsPerRequest: { type: integer, minimum: 0, maximum: 4, default: 3 }
+                        protectedHeaders:
+                          type: array
+                          maxItems: 32
+                          items: { type: string }
                 compression:
                   type: array
                   items: { type: string, enum: [gzip, br] }

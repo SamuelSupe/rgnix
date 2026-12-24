@@ -111,3 +111,78 @@ fn valid_key(key: &str) -> bool {
         (1..=256).contains(&key.len()) && lower(key) && valid(key)
     }
 }
+
+/// Strips any client-supplied `rgnix.*` baggage entries across one or more `baggage`
+/// header values and prepends authoritative experiment/version staining key-value pairs
+/// FIRST so oversized client baggage can never starve or evict trusted `rgnix.*` context,
+/// bounded to W3C baggage limits (8 KiB) in a single pre-sized allocation.
+pub(crate) fn merge_baggage_all<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+    entries: &[(&str, &str)],
+) -> Option<String> {
+    const MAX_BAGGAGE_BYTES: usize = 8192;
+    let mut out = String::new();
+    let ensure_cap = |buf: &mut String| {
+        if buf.capacity() == 0 {
+            buf.reserve(256);
+        }
+    };
+    // 1. Authoritative rgnix.* entries ALWAYS take precedence inside the 8 KiB budget.
+    for &(k, v) in entries {
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        let val_len = v
+            .bytes()
+            .filter(|b| b.is_ascii_graphic() && !matches!(b, b',' | b';' | b'\\'))
+            .count();
+        if val_len == 0 {
+            continue;
+        }
+        let extra = k.len() + 1 + val_len + usize::from(!out.is_empty());
+        if out.len() + extra > MAX_BAGGAGE_BYTES {
+            break;
+        }
+        ensure_cap(&mut out);
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        for b in v.bytes() {
+            if b.is_ascii_graphic() && !matches!(b, b',' | b';' | b'\\') {
+                out.push(char::from(b));
+            }
+        }
+    }
+    // 2. Append sanitized non-rgnix client baggage only within remaining budget.
+    for raw in existing {
+        for member in raw.split(',') {
+            let trimmed = member.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                continue;
+            }
+            let key = trimmed.split_once('=').map_or(trimmed, |(k, _)| k.trim());
+            if key.eq_ignore_ascii_case("rgnix")
+                || (key.len() >= 6 && key.as_bytes()[..6].eq_ignore_ascii_case(b"rgnix."))
+            {
+                continue;
+            }
+            let extra = trimmed.len() + usize::from(!out.is_empty());
+            if out.len() + extra > MAX_BAGGAGE_BYTES {
+                continue;
+            }
+            ensure_cap(&mut out);
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn merge_baggage(existing: Option<&str>, entries: &[(&str, &str)]) -> Option<String> {
+    merge_baggage_all(existing, entries)
+}

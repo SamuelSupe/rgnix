@@ -178,6 +178,7 @@ impl Proxy {
             )
         {
             self.shared.telemetry.rollbacks.inc();
+            self.shared.compiler.changed.notify_one();
             log::warn!(
                 "traffic revision {} rolled back for {}",
                 rollout.policy.revision,
@@ -197,6 +198,33 @@ impl Proxy {
                 || grpc_status.is_some_and(|s| s != 0),
             grpc_status,
         );
+        if let Some(variant) = ctx.staining.variant.as_deref() {
+            let route_label = self.shared.telemetry.label("route", route_id);
+            let variant_label = self.shared.telemetry.label("variant", variant);
+            let traffic_type = if ctx.staining.traffic_type.is_empty() {
+                "primary"
+            } else {
+                ctx.staining.traffic_type
+            };
+            let status_class = match status {
+                100..=199 => "1xx",
+                200..=299 => "2xx",
+                300..=399 => "3xx",
+                400..=499 => "4xx",
+                500..=599 => "5xx",
+                _ => "other",
+            };
+            self.shared
+                .telemetry
+                .experiment_requests
+                .with_label_values(&[route_label, variant_label, traffic_type, status_class])
+                .inc();
+        }
+        if let Some(trace) = &mut ctx.trace {
+            for (k, v) in ctx.staining.otlp_attrs() {
+                trace.set_experiment_attribute(&k, &v);
+            }
+        }
         if let (Some(trace), Some(exporter)) = (&ctx.trace, &self.shared.telemetry.traces) {
             trace.export(
                 exporter,
@@ -224,6 +252,7 @@ impl Proxy {
                     .map_or_else(|| "-".into(), |t| crate::otlp::trace::hex(&t.span_id))
             );
         }
+        let staining_attrs = ctx.staining.otlp_attrs();
         if let Some(path) = ctx
             .route
             .as_ref()
@@ -237,6 +266,7 @@ impl Proxy {
             if let Some(exporter) = &self.shared.telemetry.otlp {
                 exporter.access(crate::otlp::AccessRecord {
                     trace: ctx.trace.as_deref(),
+                    experiment_attrs: &staining_attrs,
                     method: &ctx.request.method,
                     path: ctx.original_uri.split('?').next().unwrap_or("/"),
                     host: &ctx.request.host,
@@ -370,6 +400,13 @@ impl Proxy {
                     "ssl_protocol": ctx.tls_protocol.unwrap_or("-"),
                     "ssl_cipher": ctx.tls_cipher.unwrap_or("-"),
                     "ssl_curve": ctx.tls_group.unwrap_or("-"),
+                    "traffic_type": if ctx.staining.traffic_type.is_empty() { "-" } else { ctx.staining.traffic_type },
+                    "variant": ctx.staining.variant.as_deref().unwrap_or("-"),
+                    "service_version": ctx.staining.version.as_deref().unwrap_or("-"),
+                    "exp_id": ctx.staining.experiment_id.as_deref().unwrap_or("-"),
+                    "pair_id": ctx.staining.pair_id.as_deref().unwrap_or("-"),
+                    "script_decision": ctx.staining.script_decision.unwrap_or("-"),
+                    "script_reason": ctx.staining.script_reason.as_deref().unwrap_or("-"),
                 }))
             };
             self.shared.telemetry.access(path, line);

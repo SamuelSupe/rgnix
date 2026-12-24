@@ -85,6 +85,8 @@ pub struct TrafficSpec {
     #[serde(default)]
     pub mirror: Option<TrafficMirror>,
     #[serde(default)]
+    pub mirrors: Vec<TrafficMirror>,
+    #[serde(default)]
     pub rollback: Option<TrafficRollback>,
     #[serde(default)]
     pub steps: Vec<TrafficStep>,
@@ -92,6 +94,64 @@ pub struct TrafficSpec {
     pub metric_gates: Vec<String>,
     #[serde(default)]
     pub metric_rollback: Option<TrafficMetricRollback>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub max_experiment_ttl: Option<String>,
+    #[serde(default)]
+    pub force_trace_sample: bool,
+    #[serde(default)]
+    pub experiments_disabled: bool,
+    #[serde(default)]
+    pub experiment_id: Option<String>,
+    #[serde(default)]
+    pub agent_task_id: Option<String>,
+    #[serde(default)]
+    pub mirror_guard: Option<MirrorGuardSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MirrorGuardSpec {
+    #[serde(default)]
+    pub max_qps: Option<u32>,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    #[serde(default)]
+    pub budget_scope: crate::model::MirrorBudgetScope,
+    #[serde(default = "default_mirror_guard_body")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_mirror_guard_timeout")]
+    pub timeout: String,
+    #[serde(default)]
+    pub new_trace_id: bool,
+    #[serde(default)]
+    pub allow_self_mirror: bool,
+    #[serde(default)]
+    pub strip_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_headers: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
+    #[serde(default)]
+    pub replace_header_from_secret: Option<ReplaceHeaderSecretSpec>,
+}
+
+fn default_mirror_guard_body() -> usize {
+    262_144
+}
+fn default_mirror_guard_timeout() -> String {
+    "5s".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplaceHeaderSecretSpec {
+    pub header: String,
+    pub secret_ref: String,
+    pub key: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -335,6 +395,14 @@ pub struct ScriptSpec {
     pub metrics: Vec<String>,
     #[serde(default)]
     pub fuel: Option<u64>,
+    #[serde(default)]
+    pub strict_null_check: bool,
+    #[serde(default)]
+    pub on_error: Option<String>,
+    #[serde(default)]
+    pub fallback_backend: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<crate::model::ScriptCapabilities>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -416,6 +484,31 @@ fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
                 "timeout_ms": m.timeout_ms,
             });
         }
+        if !t.mirrors.is_empty() {
+            raw["mirrors"] = json!(
+                t.mirrors
+                    .iter()
+                    .map(|m| json!({
+                        "service": m.service,
+                        "percent": m.percent,
+                        "max_body_bytes": m.max_body_bytes,
+                        "timeout_ms": m.timeout_ms,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(exp) = &t.expires_at {
+            raw["expires_at"] = json!(exp);
+        }
+        if t.force_trace_sample {
+            raw["force_trace_sample"] = json!(true);
+        }
+        if let Some(id) = &t.experiment_id {
+            raw["experiment_id"] = json!(id);
+        }
+        if let Some(task) = &t.agent_task_id {
+            raw["agent_task_id"] = json!(task);
+        }
         if let Some(r) = &t.rollback {
             raw["rollback"] = json!({
                 "fallback": r.fallback,
@@ -467,9 +560,15 @@ fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
 
 fn validate_script_spec(script: &ScriptSpec) -> Result<()> {
     let has_cm = script.config_map_ref.is_some() || script.key.is_some();
+    let has_artifact = script.artifact.is_some();
+    let has_declarative_cfg = script.config_ref.is_some() || script.config.is_some();
     ensure!(
-        has_cm ^ script.artifact.is_some(),
-        "RoutePolicy script must specify either configMapRef+key or artifact (mutually exclusive)"
+        !(has_cm && has_artifact),
+        "RoutePolicy script configMapRef+key and artifact are mutually exclusive"
+    );
+    ensure!(
+        has_cm || has_artifact || has_declarative_cfg,
+        "RoutePolicy script must specify configMapRef+key, artifact, or configRef/config"
     );
     if has_cm {
         ensure!(
@@ -512,6 +611,24 @@ fn validate_script_spec(script: &ScriptSpec) -> Result<()> {
             !cfg_ref.config_map_ref.is_empty() && !cfg_ref.key.is_empty(),
             "RoutePolicy script.configRef requires non-empty configMapRef and key"
         );
+    }
+    if let Some(mode) = &script.on_error {
+        ensure!(
+            matches!(mode.as_str(), "failClosed" | "failOpen" | "fallback"),
+            "RoutePolicy script.onError must be failClosed, failOpen, or fallback"
+        );
+        if mode == "fallback" {
+            ensure!(
+                script
+                    .fallback_backend
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+                "RoutePolicy script.onError=fallback requires fallbackBackend"
+            );
+        }
+    }
+    if let Some(caps) = &script.capabilities {
+        caps.validate()?;
     }
     crate::script::PluginConfig::default().with_policy(&script.metrics, script.fuel)?;
     Ok(())
@@ -826,13 +943,158 @@ fn apply_spec_fields(
         settings.body_policy = crate::body::BodyPolicy::from_annotations(&ann)?;
     }
 
-    if let Some(script) = &spec.script
-        && let (Some(cm), Some(key)) = (&script.config_map_ref, &script.key)
-    {
-        ensure!(
-            crate::tenancy::namespace_name(cm) && !key.is_empty() && !key.contains('/'),
-            "invalid script configMapRef/key"
-        );
+    if let Some(script) = &spec.script {
+        if let (Some(cm), Some(key)) = (&script.config_map_ref, &script.key) {
+            ensure!(
+                crate::tenancy::namespace_name(cm) && !key.is_empty() && !key.contains('/'),
+                "invalid script configMapRef/key"
+            );
+        }
+        settings.script_policy.strict_null_check = script.strict_null_check;
+        settings.script_policy.on_error = match script.on_error.as_deref() {
+            Some("failOpen") => crate::model::ScriptErrorMode::FailOpen,
+            Some("fallback") => crate::model::ScriptErrorMode::Fallback,
+            _ => crate::model::ScriptErrorMode::FailClosed,
+        };
+        settings.script_policy.fallback_backend = script.fallback_backend.clone();
+        if let Some(caps) = &script.capabilities {
+            let mut normalized = caps.clone();
+            normalized.protected_headers = normalized
+                .protected_headers
+                .into_iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect();
+            settings.script_policy.capabilities = normalized;
+        }
+    }
+
+    if let Some(t) = &spec.traffic {
+        settings.experiment.experiment_id =
+            t.experiment_id.clone().or_else(|| Some(t.revision.clone()));
+        settings.experiment.agent_task_id = t.agent_task_id.clone();
+        settings.experiment.force_trace_sample = t.force_trace_sample;
+        if t.experiments_disabled {
+            settings.experiment.experiments_disabled = true;
+        }
+        if let Some(max_ttl) = &t.max_experiment_ttl {
+            let d = crate::config::duration(max_ttl)?;
+            ensure!(
+                !d.is_zero() && d <= Duration::from_secs(7 * 86400),
+                "maxExperimentTtl must be 1s..=7d"
+            );
+            settings.experiment.max_experiment_ttl_secs = Some(d.as_secs());
+        }
+        if let Some(exp) = &t.expires_at {
+            settings.experiment.expires_at_unix =
+                Some(crate::model::ExperimentPolicy::validate_expires_at(
+                    exp,
+                    settings.experiment.max_experiment_ttl_secs,
+                )?);
+        }
+        if let Some(guard) = &t.mirror_guard {
+            let timeout = crate::config::duration(&guard.timeout)?;
+            ensure!(
+                !timeout.is_zero() && timeout <= Duration::from_secs(30),
+                "mirrorGuard.timeout must be 1ms..=30s"
+            );
+            ensure!(
+                guard.max_body_bytes <= 1024 * 1024,
+                "mirrorGuard.maxBodyBytes must be <= 1 MiB"
+            );
+            ensure!(
+                guard.max_qps.is_none_or(|q| (1..=1_000_000).contains(&q)),
+                "mirrorGuard.maxQps must be 1..=1000000"
+            );
+            ensure!(
+                guard
+                    .max_concurrency
+                    .is_none_or(|c| (1..=1024).contains(&c)),
+                "mirrorGuard.maxConcurrency must be 1..=1024"
+            );
+            ensure!(
+                guard.strip_headers.len() <= 32,
+                "mirrorGuard.stripHeaders allows at most 32 entries"
+            );
+            let mut strip = Vec::with_capacity(guard.strip_headers.len());
+            for h in &guard.strip_headers {
+                http::header::HeaderName::from_bytes(h.as_bytes())
+                    .with_context(|| format!("invalid mirrorGuard stripHeader {h:?}"))?;
+                strip.push(h.to_ascii_lowercase());
+            }
+            ensure!(
+                guard.allow_headers.len() <= 32,
+                "mirrorGuard.allowHeaders allows at most 32 entries"
+            );
+            let mut allow_headers = Vec::with_capacity(guard.allow_headers.len());
+            for h in &guard.allow_headers {
+                http::header::HeaderName::from_bytes(h.as_bytes())
+                    .with_context(|| format!("invalid mirrorGuard allowHeader {h:?}"))?;
+                allow_headers.push(h.to_ascii_lowercase());
+            }
+            ensure!(
+                guard.allowed_methods.len() <= 16,
+                "mirrorGuard.allowedMethods allows at most 16 entries"
+            );
+            let mut allowed_methods = Vec::with_capacity(guard.allowed_methods.len());
+            for m in &guard.allowed_methods {
+                ensure!(
+                    !m.is_empty() && m.len() <= 16 && m.bytes().all(|b| b.is_ascii_alphabetic()),
+                    "invalid mirrorGuard allowedMethod {m:?}"
+                );
+                allowed_methods.push(m.to_ascii_uppercase());
+            }
+            ensure!(
+                guard.allowed_path_prefixes.len() <= 32,
+                "mirrorGuard.allowedPathPrefixes allows at most 32 entries"
+            );
+            for p in &guard.allowed_path_prefixes {
+                ensure!(
+                    p.starts_with('/') && p.len() <= 1024 && !p.chars().any(char::is_control),
+                    "invalid mirrorGuard allowedPathPrefix {p:?}"
+                );
+            }
+            if let Some(rep) = &guard.replace_header_from_secret {
+                let hn = http::header::HeaderName::from_bytes(rep.header.as_bytes()).with_context(
+                    || format!("invalid replaceHeaderFromSecret header {:?}", rep.header),
+                )?;
+                let lower = hn.as_str();
+                ensure!(
+                    !matches!(
+                        lower,
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "connection"
+                            | "upgrade"
+                            | "expect"
+                            | "te"
+                            | "trailer"
+                            | "baggage"
+                            | "traceparent"
+                            | "tracestate"
+                    ) && !lower.starts_with("x-rgnix-"),
+                    "replaceHeaderFromSecret cannot override framing, trace, or x-rgnix-* header {lower:?}"
+                );
+                ensure!(
+                    crate::tenancy::namespace_name(&rep.secret_ref) && !rep.key.is_empty(),
+                    "replaceHeaderFromSecret requires valid secretRef and non-empty key"
+                );
+            }
+            settings.experiment.mirror_guard = Some(crate::model::MirrorGuard {
+                max_qps: guard.max_qps,
+                max_concurrency: guard.max_concurrency,
+                budget_scope: guard.budget_scope,
+                max_body_bytes: guard.max_body_bytes,
+                timeout_ms: timeout.as_millis().max(1) as u64,
+                new_trace_id: guard.new_trace_id,
+                allow_self_mirror: guard.allow_self_mirror,
+                strip_headers: strip,
+                allow_headers,
+                allowed_methods,
+                allowed_path_prefixes: guard.allowed_path_prefixes.clone(),
+                replace_headers: Vec::new(),
+            });
+        }
     }
 
     if !spec.compression.is_empty() {
@@ -1103,6 +1365,54 @@ impl Policies {
                 .context("external rateLimit caSecret ca.crt must be UTF-8 PEM")?;
             external_rate.ca_pem = Some(pem);
             external_rate.validate()?;
+        }
+        if let Some(t) = &policy.spec.traffic
+            && let Some(guard_spec) = &t.mirror_guard
+            && let Some(rep) = &guard_spec.replace_header_from_secret
+            && let Some(guard) = settings.experiment.mirror_guard.as_mut()
+        {
+            let secret = dependencies
+                .1
+                .secret(namespace, &rep.secret_ref)
+                .or_else(|| {
+                    dependencies
+                        .0
+                        .secrets
+                        .iter()
+                        .find(|s| {
+                            s.metadata.namespace.as_deref() == Some(namespace)
+                                && s.name_any() == rep.secret_ref
+                        })
+                        .map(std::sync::Arc::as_ref)
+                })
+                .with_context(|| {
+                    format!(
+                        "mirrorGuard replaceHeaderFromSecret Secret {} missing",
+                        rep.secret_ref
+                    )
+                })?;
+            let bytes = secret
+                .data
+                .as_ref()
+                .and_then(|d| d.get(&rep.key))
+                .with_context(|| {
+                    format!(
+                        "mirrorGuard replaceHeaderFromSecret Secret {} missing key {}",
+                        rep.secret_ref, rep.key
+                    )
+                })?;
+            let val = String::from_utf8(bytes.0.clone())
+                .context("mirrorGuard replaceHeaderFromSecret value must be UTF-8")?;
+            let trimmed = val.trim().to_owned();
+            ensure!(
+                !trimmed.is_empty() && trimmed.len() <= 8192,
+                "mirrorGuard replaceHeaderFromSecret value must be 1..=8192 bytes"
+            );
+            http::header::HeaderValue::from_str(&trimmed)
+                .context("mirrorGuard replaceHeaderFromSecret value is not a valid HTTP header")?;
+            guard
+                .replace_headers
+                .push((rep.header.to_ascii_lowercase(), trimmed));
         }
         // Resolve same-namespace Secret/Service dependencies declared in RoutePolicy.
         let mut synthetic_annotations = BTreeMap::new();

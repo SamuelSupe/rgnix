@@ -1704,3 +1704,372 @@ fn bench_p30_jwt_verify_cached_vs_rs256() {
         before_dt.as_secs_f64() / after_dt.as_secs_f64().max(1e-9)
     );
 }
+
+const AGENT_PILOT_RGL: &str = r#"
+function on_request()
+    if not req.body_complete() then
+        return route.pass()
+    end
+    if req.json_string_or("/query_type", "") ~= "dql_readonly" then
+        return route.pass()
+    end
+    local ws = req.header_or("x-workspace-uuid", "anon")
+    local salt = config.get_or("salt", "exp001")
+    local bucket = cohort.bucket(ws, salt, 10000)
+    local mirror_bps = config.int("mirror_bps", 500)
+    local mode = req.arg_or("mode", "normal")
+    if mode == "force" or bucket < mirror_bps then
+        if backend.healthy("query-v2:8080") then
+            route.add_mirror("query-v2:8080")
+        end
+        if backend.healthy("query-v3:8080") then
+            route.add_mirror("query-v3:8080")
+        end
+        exp.set_reason("dql_readonly_shadow")
+    end
+    return route.pass()
+end
+"#;
+
+/// P31: Agent RGL scheduling script evaluation (Wasmtime baseline vs native FastRequestPlan).
+#[ignore]
+#[test]
+fn bench_p31_agent_rgl_eval() {
+    let compiler = script::Compiler::for_runtime(4).unwrap();
+    let compiled = compiler
+        .from_bytes(AGENT_PILOT_RGL.as_bytes(), false)
+        .unwrap();
+    let cfg = Arc::new(
+        script::PluginConfig::from_value(
+            &serde_json::json!({"salt": "exp001", "mirror_bps": 10000}),
+            None,
+        )
+        .unwrap(),
+    );
+    let mut hm = HeaderMap::new();
+    hm.insert("x-workspace-uuid", "ws-tenant-42".parse().unwrap());
+    let req = Arc::new(RequestData {
+        method: "POST".into(),
+        path: "/api/v1/query".into(),
+        query: "mode=normal&limit=100".into(),
+        host: "query.guancedb.svc".into(),
+        remote_addr: "10.0.1.7".into(),
+        scheme: "http".into(),
+        now_ms: 1_766_000_000_000,
+        headers: script::RequestHeaders::from_http(&hm),
+        body: Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from_static(br#"{"query_type":"dql_readonly","limit":100}"#),
+            complete: true,
+        }),
+        backend_health: BTreeMap::from([
+            ("query-v1:8080".into(), true),
+            ("query-v2:8080".into(), true),
+            ("query-v3:8080".into(), true),
+        ]),
+        ..Default::default()
+    });
+    let n = 20_000usize;
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let out = compiled
+            .eval_request_fast(black_box(req.clone()), black_box(Some(cfg.clone())))
+            .unwrap();
+        black_box(out.mirrors.len());
+    }
+    let dt_wasm = t0.elapsed();
+
+    let fast = compiled
+        .fast_request
+        .as_deref()
+        .expect("Agent pilot RGL must lower to FastRequestPlan");
+    let health_fn = |_: &str| true;
+    let t1 = Instant::now();
+    for _ in 0..n {
+        let out = fast
+            .eval_request_with_config(black_box(&req), black_box(Some(&cfg)), Some(&health_fn))
+            .unwrap();
+        black_box(out.mirrors.len());
+    }
+    let dt_fast = t1.elapsed();
+
+    // Also measure pure-routing/early-exit Agent RGL (non-matching query_type or header+config routing)
+    let early_req = Arc::new(RequestData {
+        method: "POST".into(),
+        path: "/api/v1/query".into(),
+        body: Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from_static(br#"{"query_type":"write"}"#),
+            complete: true,
+        }),
+        ..Default::default()
+    });
+    let t2 = Instant::now();
+    for _ in 0..n {
+        let out = compiled
+            .eval_request_fast(black_box(early_req.clone()), black_box(Some(cfg.clone())))
+            .unwrap();
+        black_box(out.mirrors.len());
+    }
+    let dt_early_wasm = t2.elapsed();
+    let t3 = Instant::now();
+    for _ in 0..n {
+        let out = fast
+            .eval_request_with_config(
+                black_box(&early_req),
+                black_box(Some(&cfg)),
+                Some(&health_fn),
+            )
+            .unwrap();
+        black_box(out.mirrors.len());
+    }
+    let dt_early_fast = t3.elapsed();
+
+    // Pure config + header + health routing (no SHA-256 / JSON): shows raw dispatch speedup.
+    let cfg_rgl = r#"function on_request()
+        if config.get_or("enabled", "true") == "false" then return route.pass() end
+        if req.header_or("x-canary", "0") == "1" and backend.healthy("query-v2:8080") then
+            route.add_mirror("query-v2:8080")
+            exp.set_reason("canary_header")
+        end
+        return route.pass()
+    end"#;
+    let compiled_hdr = compiler.from_bytes(cfg_rgl.as_bytes(), false).unwrap();
+    let fast_hdr = compiled_hdr.fast_request.as_deref().unwrap();
+    let t4 = Instant::now();
+    for _ in 0..n {
+        let out = compiled_hdr
+            .eval_request_fast(black_box(req.clone()), black_box(Some(cfg.clone())))
+            .unwrap();
+        black_box(out.decision);
+    }
+    let dt_hdr_wasm = t4.elapsed();
+    let t5 = Instant::now();
+    for _ in 0..n {
+        let out = fast_hdr
+            .eval_request_with_config(black_box(&req), black_box(Some(&cfg)), Some(&health_fn))
+            .unwrap();
+        black_box(out.decision);
+    }
+    let dt_hdr_fast = t5.elapsed();
+    println!(
+        "BENCH P31a agent_rgl_pilot (SHA256+JSON, {n} calls): wasm={:.3} ms ({:.3} us/op) vs fast={:.3} ms ({:.3} us/op) ({:.1}x speedup)",
+        dt_wasm.as_secs_f64() * 1e3,
+        dt_wasm.as_secs_f64() * 1e6 / n as f64,
+        dt_fast.as_secs_f64() * 1e3,
+        dt_fast.as_secs_f64() * 1e6 / n as f64,
+        dt_wasm.as_secs_f64() / dt_fast.as_secs_f64().max(1e-12),
+    );
+    println!(
+        "BENCH P31b agent_rgl_early_exit ({n} calls): wasm={:.3} ms ({:.3} us/op) vs fast={:.3} ms ({:.3} us/op) ({:.1}x speedup)",
+        dt_early_wasm.as_secs_f64() * 1e3,
+        dt_early_wasm.as_secs_f64() * 1e6 / n as f64,
+        dt_early_fast.as_secs_f64() * 1e3,
+        dt_early_fast.as_secs_f64() * 1e6 / n as f64,
+        dt_early_wasm.as_secs_f64() / dt_early_fast.as_secs_f64().max(1e-12),
+    );
+    println!(
+        "BENCH P31c agent_rgl_config_header_health ({n} calls): wasm={:.3} ms ({:.3} us/op) vs fast={:.3} ms ({:.3} us/op) ({:.1}x speedup)",
+        dt_hdr_wasm.as_secs_f64() * 1e3,
+        dt_hdr_wasm.as_secs_f64() * 1e6 / n as f64,
+        dt_hdr_fast.as_secs_f64() * 1e3,
+        dt_hdr_fast.as_secs_f64() * 1e6 / n as f64,
+        dt_hdr_wasm.as_secs_f64() / dt_hdr_fast.as_secs_f64().max(1e-12),
+    );
+}
+
+/// P32: Per-request `Backend::is_healthy_for_routing` across 3 backends x 500 endpoints.
+#[ignore]
+#[test]
+fn bench_p32_backend_health_routing() {
+    let make_backend = |tag: u8| {
+        let endpoints: Vec<_> = (0..500u16)
+            .map(|i| Endpoint {
+                address: format!("10.{tag}.{}.{}:8080", i / 250, (i % 250) + 1)
+                    .parse()
+                    .unwrap(),
+                weight: 1,
+            })
+            .collect();
+        Arc::new(Backend::new(
+            endpoints,
+            false,
+            format!("q-v{tag}"),
+            format!("q-v{tag}:8080"),
+        ))
+    };
+    let backends = [make_backend(1), make_backend(2), make_backend(3)];
+    let n = 10_000usize;
+    let t0 = Instant::now();
+    let mut healthy = 0usize;
+    for _ in 0..n {
+        for b in &backends {
+            healthy += usize::from(black_box(b.is_healthy_for_routing()));
+        }
+    }
+    black_box(healthy);
+    let dt = t0.elapsed();
+    println!(
+        "BENCH P32 backend_health_routing (3x500 endpoints, {n} reqs): {:.3} ms ({:.3} us/req)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / n as f64
+    );
+}
+
+/// P33: Mirror HTTP client acquisition (per-request ClientBuilder vs cached pooled client).
+#[ignore]
+#[test]
+fn bench_p33_mirror_client_acquire() {
+    let transport = crate::upstream::Transport::default();
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let backend = Backend::new(
+        vec![Endpoint {
+            address: addr,
+            weight: 1,
+        }],
+        false,
+        "q-v2".into(),
+        "q-v2:8080".into(),
+    );
+    let n = 500usize;
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let client = transport
+            .client_builder_for(false)
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        black_box(client);
+    }
+    let dt_before = t0.elapsed();
+    // Warm OnceLock once, then measure steady-state pooled mirror client acquisition.
+    let _ = backend.mirror_client(&transport, None, addr).unwrap();
+    let m = 200_000usize;
+    let t1 = Instant::now();
+    for _ in 0..m {
+        let client = backend.mirror_client(&transport, None, addr).unwrap();
+        black_box(client);
+    }
+    let dt_after = t1.elapsed();
+    let before_us = dt_before.as_secs_f64() * 1e6 / n as f64;
+    let after_us = dt_after.as_secs_f64() * 1e6 / m as f64;
+    println!(
+        "BENCH P33a mirror_client_http: build={before_us:.3} us/req vs pooled={after_us:.5} us/req ({:.0}x speedup)",
+        before_us / after_us.max(1e-9)
+    );
+
+    // TLS mirror client: building TLS stack per request vs cached TLS client.
+    let tls_backend = Backend::new(
+        vec![Endpoint {
+            address: addr,
+            weight: 1,
+        }],
+        true,
+        "query-v2.guancedb.svc".into(),
+        "query-v2.guancedb.svc:8443".into(),
+    );
+    let k = 20usize;
+    let t2 = Instant::now();
+    for _ in 0..k {
+        let client = transport
+            .client_builder_for(true)
+            .unwrap()
+            .resolve("query-v2.guancedb.svc", addr)
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        black_box(client);
+    }
+    let dt_tls_before = t2.elapsed();
+    let _ = tls_backend
+        .mirror_client(&transport, Some("query-v2.guancedb.svc"), addr)
+        .unwrap();
+    let t3 = Instant::now();
+    for _ in 0..m {
+        let client = tls_backend
+            .mirror_client(&transport, Some("query-v2.guancedb.svc"), addr)
+            .unwrap();
+        black_box(client);
+    }
+    let dt_tls_after = t3.elapsed();
+    let tls_before_us = dt_tls_before.as_secs_f64() * 1e6 / k as f64;
+    let tls_after_us = dt_tls_after.as_secs_f64() * 1e6 / m as f64;
+    println!(
+        "BENCH P33b mirror_client_tls: build={tls_before_us:.2} us/req vs cached={tls_after_us:.5} us/req ({:.0}x speedup)",
+        tls_before_us / tls_after_us.max(1e-9)
+    );
+}
+
+/// P34: W3C `merge_baggage` anti-spoofing + staining hot path.
+#[ignore]
+#[test]
+fn bench_p34_staining_and_baggage() {
+    let existing = Some("user_tier=gold, rgnix.variant=spoofed, tenant=acme, rgnix.exp_id=bad");
+    let entries = [
+        ("rgnix.traffic_type", "primary"),
+        ("rgnix.variant", "baseline"),
+        ("rgnix.service_version", "v1.59.1"),
+        ("rgnix.exp_id", "exp-20261224-001"),
+        ("rgnix.pair_id", "01948a0f123456789abcdef012345678"),
+    ];
+    let n = 100_000usize;
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let out = crate::otlp::propagation::merge_baggage(black_box(existing), black_box(&entries));
+        black_box(out);
+    }
+    let dt = t0.elapsed();
+    println!(
+        "BENCH P34 merge_baggage ({n} calls): {:.3} ms ({:.3} us/op)",
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / n as f64
+    );
+}
+
+/// P35: `verify_rgl` corpus diff on 500 requests.
+#[ignore]
+#[test]
+fn bench_p35_verify_corpus_diff() {
+    let corpus: Vec<script::tools::TestRequest> = (0..500usize)
+        .map(|i| script::tools::TestRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: "mode=normal".into(),
+            headers: BTreeMap::from([(
+                "x-workspace-uuid".into(),
+                script::tools::HeaderValueSpec::One(format!("ws-{i}")),
+            )]),
+            body: Some(r#"{"query_type":"dql_readonly","limit":50}"#.into()),
+            body_complete: true,
+            healthy_backends: vec!["query-v2:8080".into(), "query-v3:8080".into()],
+            ..Default::default()
+        })
+        .collect();
+    let t0 = Instant::now();
+    let report = script::agent::verify_rgl(script::agent::VerifyInput {
+        source: AGENT_PILOT_RGL.into(),
+        params: Some(serde_json::json!({"salt": "exp001", "mirror_bps": 2000})),
+        contract: None,
+        strict: true,
+        tests: None,
+        fuzz_cases: 0,
+        max_fuel_pct: 50.0,
+        before_source: Some(AGENT_PILOT_RGL.into()),
+        before_params: Some(serde_json::json!({"salt": "exp001", "mirror_bps": 500})),
+        corpus: Some(corpus),
+        validate_admin_url: None,
+        validate_token_file: None,
+        validate_ca_file: None,
+        validate_manifest_yaml: None,
+    })
+    .unwrap();
+    let dt = t0.elapsed();
+    assert!(report.ok);
+    let diff = report.diff.unwrap();
+    println!(
+        "BENCH P35 verify_corpus_diff (500 reqs x 2 versions, changed={}): {:.3} ms ({:.2} us/req)",
+        diff.changed,
+        dt.as_secs_f64() * 1e3,
+        dt.as_secs_f64() * 1e6 / 500.0
+    );
+}

@@ -1,6 +1,6 @@
 # Gateway API
 
-本指南适用于 **rgnix 1.1** 和 **Gateway API v1.6.1 标准 CRD**。要使用可选的原生 `HTTPRoute` 重试，已安装的 CRD 模式必须包含 `spec.rules[].retry`。v1.6.1 标准模式未提供此字段。实现限制和上游一致性测试状态见 [Gateway API 支持矩阵](gateway-conformance.md)。
+本指南适用于 **rgnix 2.0** 和 **Gateway API v1.6.1 标准 CRD**。要使用可选的原生 `HTTPRoute` 重试，已安装的 CRD 模式必须包含 `spec.rules[].retry`。v1.6.1 标准模式未提供此字段。实现限制和上游一致性测试状态见 [Gateway API 支持矩阵](gateway-conformance.md)。
 
 ## 部署模型
 
@@ -11,7 +11,7 @@
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.1.0 -n edge --create-namespace \
+  --version 2.0.0 -n edge --create-namespace \
   --set mode=gateway --set gateway.className=edge
 kubectl -n edge rollout status deployment/edge
 ```

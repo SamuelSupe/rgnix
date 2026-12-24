@@ -39,7 +39,7 @@ Hyper 是唯一运行引擎。保留 `--engine hyper` / `RGNIX_ENGINE=hyper` 作
 rgnix ingress --ingress-class rgnix --publish-service namespace/service
 rgnix gateway --gateway namespace/name --publish-service namespace/service
 # 使用已发布的 Ingress Chart：
-helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.1.0
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 2.0.0
 ```
 
 CONNECT 通过 `rgnix_connect on;` 显式启用，目的地址必须匹配选中的配置后端或端点，不允许任意目标。路由、认证、RGL 和并发预算覆盖隧道生命周期；隧道空闲读写使用路由超时。HTTP/2 和可选 HTTP/3 支持 Extended CONNECT WebSocket，转发到 H1/H2 上游；自动协商上游的 WebSocket 使用独立 H1 池，显式 H2 上游要求支持 Extended CONNECT。明文 HTTP/2 支持 prior knowledge 和 h2c Upgrade；升级前完整接收初始 HTTP/1 body，最多 1 MiB（也受路由大小/空闲限制），然后执行原请求一次并保留 trailers。HTTPS 上的 h2c Upgrade 被拒绝。WebSocket 握手必须没有请求体；有体握手先执行大小限制，再拒绝升级。配置不能覆盖连接 framing 头，也不能把 1xx 配置为最终响应。上游 102/103 可转发到 HTTP/1、HTTP/2 或 HTTP/3 客户端，不执行最终响应钩子；提示队列最多四条、每条首部最多 64 KiB，过量提示丢弃。

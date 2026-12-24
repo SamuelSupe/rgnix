@@ -27,18 +27,18 @@ Helm disables `shutdown.enabled` by default. When enabled, `preStop` writes a dr
 The multi-stage `Dockerfile` uses Rust 1.100.1 and Debian 13 (Trixie, OpenSSL 3.5 LTS). The runtime user is non-root with UID/GID 10101. Rust dependencies use `--locked`. Build environments with enterprise TLS roots can use a BuildKit secret while keeping certificate verification enabled.
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:1.1.0 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.0.0 .
 ```
 
 A dual-architecture OCI image requires buildx and local or remote builders for the target architectures.
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:1.1.0 \
-  --output type=oci,dest=rgnix-1.1.0.oci.tar .
+  -t YOUR_REGISTRY/rgnix:2.0.0 \
+  --output type=oci,dest=rgnix-2.0.0.oci.tar .
 ```
 
-For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:1.1.0` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
+For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.0.0` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
 
 Enable `reportReplicas: true` and use [replica publication status and the CLI wait command](publication.md) to confirm that all replicas adopted the target configuration.
 
@@ -50,7 +50,7 @@ Gateway API uses a dedicated `rgnix gateway` command or Helm `mode=gateway`. See
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 1.1.0 --namespace rgnix-system --create-namespace \
+  --version 2.0.0 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```

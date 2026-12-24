@@ -5,4 +5,5 @@ search:
   exclude: true
 ---
 
-rgnix 使用 Rust 编写。只需一个二进制文件，就能运行 HTTP 服务器、反向代理和 Kubernetes Gateway API 控制器。
+**Agent 原生流量实验网关（面向 AI Agent 的生产流量验证网关）。**
+面向软件自主演进的 K8s 流量网关：全流量自动染色、零风险镜像验证与硬护栏灰度。

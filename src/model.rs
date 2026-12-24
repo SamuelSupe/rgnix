@@ -312,6 +312,673 @@ pub enum Action {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScriptErrorMode {
+    #[default]
+    FailClosed,
+    FailOpen,
+    Fallback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptCapabilities {
+    #[serde(default = "default_true")]
+    pub allow_reply: bool,
+    #[serde(default = "default_true")]
+    pub allow_path_rewrite: bool,
+    #[serde(default = "default_true")]
+    pub allow_mirror: bool,
+    #[serde(default = "default_true")]
+    pub allow_proxy: bool,
+    #[serde(default = "default_max_mirrors")]
+    pub max_mirrors_per_request: usize,
+    #[serde(default)]
+    pub protected_headers: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_max_mirrors() -> usize {
+    3
+}
+
+impl Default for ScriptCapabilities {
+    fn default() -> Self {
+        Self {
+            allow_reply: true,
+            allow_path_rewrite: true,
+            allow_mirror: true,
+            allow_proxy: true,
+            max_mirrors_per_request: default_max_mirrors(),
+            protected_headers: Vec::new(),
+        }
+    }
+}
+
+impl ScriptCapabilities {
+    /// Zero-allocation case-insensitive check against `x-rgnix-*` and configured patterns.
+    #[inline]
+    pub fn is_header_protected(&self, name: &str) -> bool {
+        if name.len() >= 8 && name.as_bytes()[..8].eq_ignore_ascii_case(b"x-rgnix-") {
+            return true;
+        }
+        self.protected_headers.iter().any(|pat| {
+            if let Some(prefix) = pat.strip_suffix('*') {
+                name.len() >= prefix.len()
+                    && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            } else {
+                name.eq_ignore_ascii_case(pat)
+            }
+        })
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_mirrors_per_request <= 4,
+            "RoutePolicy script.capabilities.maxMirrorsPerRequest must be <= 4"
+        );
+        anyhow::ensure!(
+            self.protected_headers.len() <= 32,
+            "RoutePolicy script.capabilities.protectedHeaders allows at most 32 entries"
+        );
+        for h in &self.protected_headers {
+            anyhow::ensure!(
+                !h.is_empty() && h.len() <= 128 && !h.chars().any(char::is_control),
+                "invalid protected header pattern {h:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Canonical runtime capability & backend check shared by live proxy (`policy.rs`)
+    /// and offline verification (`agent.rs`) so both enforce identical invariants.
+    pub fn validate_request_outcome(
+        &self,
+        outcome: &crate::script::RequestOutcome,
+        backend_allowed: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<()> {
+        if !self.allow_reply && matches!(outcome.decision, crate::script::Decision::Reply { .. }) {
+            anyhow::bail!("capability: resp.reply forbidden by RoutePolicy");
+        }
+        if !self.allow_proxy && matches!(outcome.decision, crate::script::Decision::Proxy(_)) {
+            anyhow::bail!("capability: route.proxy forbidden by RoutePolicy");
+        }
+        if !self.allow_path_rewrite
+            && (outcome.edits.path.is_some() || outcome.edits.query.is_some())
+        {
+            anyhow::bail!("capability: path/query rewrite forbidden by RoutePolicy");
+        }
+        if !self.allow_mirror && !outcome.mirrors.is_empty() {
+            anyhow::bail!("capability: route.add_mirror forbidden by RoutePolicy");
+        }
+        let cap = self.max_mirrors_per_request.min(4);
+        if outcome.mirrors.len() > cap {
+            anyhow::bail!(
+                "capability: {} mirrors exceeds maxMirrorsPerRequest ({cap})",
+                outcome.mirrors.len()
+            );
+        }
+        for op in &outcome.edits.headers {
+            if self.is_header_protected(op.name()) {
+                anyhow::bail!(
+                    "capability: modifying protected header {} forbidden",
+                    op.name()
+                );
+            }
+        }
+        if let crate::script::Decision::Proxy(name) = &outcome.decision
+            && !backend_allowed(name)
+        {
+            anyhow::bail!("bad_backend: plugin selected undeclared backend {name}");
+        }
+        for m in &outcome.mirrors {
+            if !backend_allowed(m) {
+                anyhow::bail!("bad_backend: plugin selected undeclared mirror backend {m}");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptPolicy {
+    #[serde(default)]
+    pub on_error: ScriptErrorMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_backend: Option<String>,
+    #[serde(default)]
+    pub strict_null_check: bool,
+    #[serde(default)]
+    pub capabilities: ScriptCapabilities,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MirrorBudgetScope {
+    #[default]
+    PerReplica,
+    Cluster,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorGuard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_qps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(default)]
+    pub budget_scope: MirrorBudgetScope,
+    #[serde(default = "default_mirror_guard_body")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_mirror_guard_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub new_trace_id: bool,
+    #[serde(default)]
+    pub allow_self_mirror: bool,
+    #[serde(default)]
+    pub strip_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_headers: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
+    #[serde(skip_serializing, default)]
+    pub replace_headers: Vec<(String, String)>,
+}
+
+fn default_mirror_guard_body() -> usize {
+    262_144
+}
+fn default_mirror_guard_timeout() -> u64 {
+    5_000
+}
+
+impl Default for MirrorGuard {
+    fn default() -> Self {
+        Self {
+            max_qps: None,
+            max_concurrency: None,
+            budget_scope: MirrorBudgetScope::PerReplica,
+            max_body_bytes: default_mirror_guard_body(),
+            timeout_ms: default_mirror_guard_timeout(),
+            new_trace_id: false,
+            allow_self_mirror: false,
+            strip_headers: Vec::new(),
+            allow_headers: Vec::new(),
+            allowed_methods: Vec::new(),
+            allowed_path_prefixes: Vec::new(),
+            replace_headers: Vec::new(),
+        }
+    }
+}
+
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    if prefix.ends_with('/') {
+        return path.starts_with(prefix);
+    }
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+/// Returns true if a raw URI path contains unnormalized dot-segments or percent-encoded
+/// traversal characters (`%2e`, `%2f`, `%5c`, `%00`) that could bypass prefix locks upstream.
+pub fn has_suspicious_path_encoding(raw_path: &str) -> bool {
+    if raw_path.split('/').any(|seg| seg == "." || seg == "..") || raw_path.contains('\\') {
+        return true;
+    }
+    let bytes = raw_path.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = bytes[i + 1].to_ascii_lowercase();
+            let h2 = bytes[i + 2].to_ascii_lowercase();
+            if matches!(
+                (h1, h2),
+                (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'0', b'0')
+            ) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+impl MirrorGuard {
+    /// Platform-enforced HTTP method and path-prefix lock for mirroring.
+    /// Checks both normalized inbound path and actual outbound URI path (rejecting
+    /// rewrite bypasses and encoded path traversal).
+    pub fn allows_request(&self, method: &str, inbound_path: &str, outbound_path: &str) -> bool {
+        if !self.allowed_methods.is_empty()
+            && !self
+                .allowed_methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(method))
+        {
+            return false;
+        }
+        if !self.allowed_path_prefixes.is_empty() {
+            if has_suspicious_path_encoding(outbound_path)
+                || has_suspicious_path_encoding(inbound_path)
+            {
+                return false;
+            }
+            let inbound_ok = self
+                .allowed_path_prefixes
+                .iter()
+                .any(|p| path_matches_prefix(inbound_path, p));
+            let outbound_ok = self
+                .allowed_path_prefixes
+                .iter()
+                .any(|p| path_matches_prefix(outbound_path, p));
+            if !inbound_ok || !outbound_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Divides cluster-scoped QPS and concurrency budgets across ready Gateway replicas.
+    pub fn scale_for_replicas(&mut self, ready_replicas: usize) {
+        if self.budget_scope != MirrorBudgetScope::Cluster || ready_replicas <= 1 {
+            return;
+        }
+        if let Some(qps) = self.max_qps {
+            self.max_qps = Some(qps.div_ceil(ready_replicas as u32).max(1));
+        }
+        if let Some(conc) = self.max_concurrency {
+            self.max_concurrency = Some(conc.div_ceil(ready_replicas).max(1));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingMode {
+    #[default]
+    Request,
+    Cohort,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclarativeMatch {
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub json_eq: BTreeMap<String, String>,
+}
+
+fn default_bps_10000() -> u32 {
+    10_000
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclarativeRule {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "match")]
+    pub matcher: DeclarativeMatch,
+    #[serde(default)]
+    pub sampling: SamplingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_header: Option<String>,
+    #[serde(default)]
+    pub salt: String,
+    #[serde(default = "default_bps_10000")]
+    pub mirror_bps: u32,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default = "default_true")]
+    pub require_healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeclarativeExperiment {
+    pub rules: Vec<DeclarativeRule>,
+    pub needs_body: bool,
+    pub digest: String,
+}
+
+impl DeclarativeExperiment {
+    pub fn from_params_value(value: &serde_json::Value) -> anyhow::Result<Option<Self>> {
+        let Some(raw_rules) = value.get("rules").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let mut rules: Vec<DeclarativeRule> = serde_json::from_value(raw_rules.clone())
+            .map_err(|e| anyhow::anyhow!("invalid declarative params.json rules: {e}"))?;
+        anyhow::ensure!(
+            rules.len() <= 32,
+            "declarative params.json allows at most 32 rules"
+        );
+        let mut needs_body = false;
+        for rule in &mut rules {
+            anyhow::ensure!(
+                rule.name.len() <= 128 && !rule.name.chars().any(char::is_control),
+                "invalid declarative rule name {:?}",
+                rule.name
+            );
+            anyhow::ensure!(
+                rule.salt.len() <= 128 && !rule.salt.chars().any(char::is_control),
+                "invalid declarative rule salt"
+            );
+            if let Some(reason) = &rule.reason {
+                anyhow::ensure!(
+                    reason.len() <= 128 && !reason.chars().any(char::is_control),
+                    "invalid declarative rule reason {:?}",
+                    reason
+                );
+            }
+            anyhow::ensure!(
+                rule.mirror_bps <= 10_000,
+                "declarative rule {:?} mirror_bps ({}) must be <= 10000",
+                rule.name,
+                rule.mirror_bps
+            );
+            anyhow::ensure!(
+                rule.mirrors.len() <= 4,
+                "declarative rule {:?} allows at most 4 mirrors",
+                rule.name
+            );
+            let mut seen_mirrors = std::collections::BTreeSet::new();
+            for m in &rule.mirrors {
+                anyhow::ensure!(
+                    !m.is_empty() && m.len() <= 256 && !m.chars().any(char::is_control),
+                    "invalid mirror target {m:?} in declarative rule"
+                );
+                anyhow::ensure!(
+                    seen_mirrors.insert(m.as_str()),
+                    "duplicate mirror target {m:?} in declarative rule {:?}",
+                    rule.name
+                );
+            }
+            anyhow::ensure!(
+                rule.matcher.methods.len() <= 16,
+                "declarative rule {:?} allows at most 16 methods",
+                rule.name
+            );
+            for m in &mut rule.matcher.methods {
+                anyhow::ensure!(
+                    !m.is_empty() && m.len() <= 16 && m.bytes().all(|b| b.is_ascii_alphabetic()),
+                    "invalid HTTP method {m:?} in declarative rule"
+                );
+                *m = m.to_ascii_uppercase();
+            }
+            if let Some(prefix) = &rule.matcher.path_prefix {
+                anyhow::ensure!(
+                    prefix.starts_with('/')
+                        && prefix.len() <= 1024
+                        && !prefix.chars().any(char::is_control),
+                    "invalid path_prefix {prefix:?} in declarative rule"
+                );
+            }
+            anyhow::ensure!(
+                rule.matcher.headers.len() <= 16,
+                "declarative rule allows at most 16 header matchers"
+            );
+            let mut normalized_headers = BTreeMap::new();
+            for (k, v) in &rule.matcher.headers {
+                http::header::HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("invalid match header {k:?}: {e}"))?;
+                anyhow::ensure!(
+                    v.len() <= 1024 && !v.chars().any(char::is_control),
+                    "invalid match header value for {k:?} in declarative rule"
+                );
+                normalized_headers.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            rule.matcher.headers = normalized_headers;
+            anyhow::ensure!(
+                rule.matcher.json_eq.len() <= 16,
+                "declarative rule allows at most 16 json_eq matchers"
+            );
+            for (ptr, val) in &rule.matcher.json_eq {
+                anyhow::ensure!(
+                    ptr.starts_with('/') && ptr.len() <= 256 && !ptr.chars().any(char::is_control),
+                    "invalid JSON pointer {ptr:?} in declarative rule"
+                );
+                anyhow::ensure!(
+                    val.len() <= 1024 && !val.chars().any(char::is_control),
+                    "invalid json_eq value for {ptr:?} in declarative rule"
+                );
+                needs_body = true;
+            }
+            if let Some(ch) = &mut rule.cohort_header {
+                http::header::HeaderName::from_bytes(ch.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("invalid cohort_header {ch:?}: {e}"))?;
+                *ch = ch.to_ascii_lowercase();
+            }
+            if rule.sampling == SamplingMode::Cohort {
+                anyhow::ensure!(
+                    rule.cohort_header.as_deref().is_some_and(|h| !h.is_empty()),
+                    "declarative rule with sampling=cohort requires cohort_header"
+                );
+            }
+        }
+        use sha2::{Digest, Sha256};
+        let canonical = serde_json::to_vec(value)?;
+        let digest = format!("{:x}", Sha256::digest(&canonical));
+        Ok(Some(Self {
+            rules,
+            needs_body,
+            digest,
+        }))
+    }
+
+    pub fn validate_against(
+        &self,
+        caps: &ScriptCapabilities,
+        backend_allowed: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<()> {
+        let cap = caps.max_mirrors_per_request.min(4);
+        for rule in &self.rules {
+            if !caps.allow_mirror && !rule.mirrors.is_empty() {
+                anyhow::bail!("capability: declarative rule mirrors forbidden by RoutePolicy");
+            }
+            if rule.mirrors.len() > cap {
+                anyhow::bail!(
+                    "capability: declarative rule {:?} requests {} mirrors, exceeding maxMirrorsPerRequest ({cap})",
+                    rule.name,
+                    rule.mirrors.len()
+                );
+            }
+            if !caps.allow_proxy && rule.proxy.is_some() {
+                anyhow::bail!(
+                    "capability: declarative rule {:?} proxy forbidden by RoutePolicy allowProxy=false",
+                    rule.name
+                );
+            }
+            if let Some(target) = &rule.proxy {
+                anyhow::ensure!(
+                    backend_allowed(target),
+                    "bad_backend: declarative rule selected undeclared backend {target}"
+                );
+            }
+            for m in &rule.mirrors {
+                anyhow::ensure!(
+                    backend_allowed(m),
+                    "bad_backend: declarative rule selected undeclared mirror backend {m}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-Wasm native evaluation of declarative experiment rules.
+    pub fn evaluate(
+        &self,
+        req: &crate::script::RequestData,
+        is_healthy: impl Fn(&str) -> bool,
+        mut sample_roll: impl FnMut() -> u32,
+    ) -> crate::script::RequestOutcome {
+        let mut outcome = crate::script::RequestOutcome {
+            decision: crate::script::Decision::Pass,
+            edits: crate::script::Edits::default(),
+            logs: Vec::new(),
+            dropped_logs: 0,
+            trace_attrs: Vec::new(),
+            metrics: Vec::new(),
+            phase_ctx: None,
+            mirrors: Vec::new(),
+            fuel_used: 0,
+        };
+        for rule in &self.rules {
+            if !rule.matcher.methods.is_empty()
+                && !rule
+                    .matcher
+                    .methods
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&req.method))
+            {
+                continue;
+            }
+            if let Some(prefix) = &rule.matcher.path_prefix
+                && !path_matches_prefix(&req.path, prefix)
+            {
+                continue;
+            }
+            if !rule
+                .matcher
+                .headers
+                .iter()
+                .all(|(k, v)| req.headers.get(k).is_some_and(|actual| actual == v))
+            {
+                continue;
+            }
+            if !rule.matcher.json_eq.is_empty() {
+                let Some(body) = req.body.as_ref().filter(|b| b.complete) else {
+                    continue;
+                };
+                let json_ok = rule.matcher.json_eq.iter().all(|(ptr, expected)| {
+                    crate::script::json_string_at(&body.bytes, ptr)
+                        .is_some_and(|actual| actual == *expected)
+                });
+                if !json_ok {
+                    continue;
+                }
+            }
+            if rule.mirror_bps == 0 {
+                continue;
+            }
+            let hit = if rule.mirror_bps >= 10_000 {
+                true
+            } else {
+                let bucket = match rule.sampling {
+                    SamplingMode::Request => sample_roll() % 10_000,
+                    SamplingMode::Cohort => {
+                        let key = rule
+                            .cohort_header
+                            .as_deref()
+                            .and_then(|h| req.headers.get(h))
+                            .unwrap_or("anon");
+                        crate::script::cohort_bucket_u32(key, &rule.salt, 10_000)
+                    }
+                };
+                bucket < rule.mirror_bps
+            };
+            if !hit {
+                continue;
+            }
+            for m in &rule.mirrors {
+                if (!rule.require_healthy || is_healthy(m)) && !outcome.mirrors.contains(m) {
+                    outcome.mirrors.push(m.clone());
+                }
+            }
+            if let Some(target) = &rule.proxy
+                && (!rule.require_healthy || is_healthy(target))
+            {
+                outcome.decision = crate::script::Decision::Proxy(target.clone());
+            }
+            let reason = rule
+                .reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!rule.name.is_empty()).then_some(rule.name.as_str()));
+            if let Some(reason) = reason {
+                outcome
+                    .trace_attrs
+                    .push(("rgnix.plugin.reason".to_owned(), reason.to_owned()));
+            }
+            break;
+        }
+        outcome
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExperimentPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_task_id: Option<String>,
+    #[serde(default)]
+    pub force_trace_sample: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_experiment_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_until_unix: Option<i64>,
+    #[serde(default)]
+    pub experiments_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_guard: Option<MirrorGuard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declarative: Option<Arc<DeclarativeExperiment>>,
+}
+
+impl ExperimentPolicy {
+    pub fn is_expired_now(&self) -> bool {
+        self.expires_at_unix.is_some_and(|exp| unix_now() >= exp)
+    }
+
+    pub fn is_warming_up_now(&self) -> bool {
+        self.warmup_until_unix
+            .is_some_and(|warmup| unix_now() < warmup)
+    }
+
+    pub fn validate_expires_at(exp_str: &str, max_ttl_secs: Option<u64>) -> anyhow::Result<i64> {
+        let exp_unix = parse_rfc3339_unix(exp_str)?;
+        if let Some(max_ttl) = max_ttl_secs {
+            anyhow::ensure!(
+                exp_unix <= unix_now().saturating_add(max_ttl as i64).saturating_add(60),
+                "expires_at ({exp_str}) exceeds RoutePolicy maxExperimentTtl ({max_ttl}s)"
+            );
+        }
+        Ok(exp_unix)
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+pub fn parse_rfc3339_unix(value: &str) -> anyhow::Result<i64> {
+    let dt = chrono::DateTime::parse_from_rfc3339(value)
+        .map_err(|e| anyhow::anyhow!("invalid RFC3339 timestamp {value:?}: {e}"))?;
+    Ok(dt.timestamp())
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AddedHeader {
     pub name: String,
@@ -354,6 +1021,8 @@ pub struct Settings {
     pub security: crate::security::Security,
     pub https_redirect_port: Option<u16>,
     pub rewrites: Vec<RewriteRule>,
+    pub script_policy: ScriptPolicy,
+    pub experiment: ExperimentPolicy,
 }
 
 impl Default for Settings {
@@ -401,6 +1070,8 @@ impl Default for Settings {
             security: Default::default(),
             https_redirect_port: None,
             rewrites: vec![],
+            script_policy: Default::default(),
+            experiment: Default::default(),
         }
     }
 }

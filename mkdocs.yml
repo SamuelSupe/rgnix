@@ -1,5 +1,5 @@
 site_name: rgnix
-site_description: A Rust HTTP server, reverse proxy, and Kubernetes Gateway API controller in a single binary.
+site_description: The Agent-Native Kubernetes Gateway — Guardrailed Shadowing, Auto-Staining & Safe Delivery for Autonomous Code Evolution.
 site_url: https://samuelsupe.github.io/rgnix/
 repo_name: SamuelSupe/rgnix
 repo_url: https://github.com/SamuelSupe/rgnix
@@ -35,7 +35,7 @@ theme:
     - search.highlight
     - search.suggest
 extra:
-  release: v1.1.0
+  release: v2.0.0
   scope: /rgnix/
 extra_css:
   - assets/manual.css
@@ -84,6 +84,7 @@ nav:
       - Upgrade to 1.0: upgrade-1.0.md
       - Migration: migration.md
   - Kubernetes:
+      - Agent-Native Gateway: agent-gateway.md
       - Gateway API: gateway-api.md
       - Gateway API support: gateway-conformance.md
       - Replica status: publication.md
@@ -115,6 +116,7 @@ nav:
       - Validation archive: archive/README.md
       - Original PQC design: pqc-design.md
   - Releases:
+      - v2.0.0: releases/v2.0.0.md
       - v1.1.0: releases/v1.1.0.md
       - v1.0.4: releases/v1.0.4.md
       - v1.0.3: releases/v1.0.3.md

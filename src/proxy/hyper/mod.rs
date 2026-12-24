@@ -181,7 +181,7 @@ impl Listener {
         })
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "io-uring"))]
+    #[cfg(test)]
     pub(crate) fn for_test_bound(
         shared: Arc<Shared>,
         config: crate::model::Listener,

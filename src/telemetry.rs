@@ -46,6 +46,9 @@ pub struct Telemetry {
     pub requests: sharded::CounterVec,
     pub duration: sharded::Histogram,
     pub plugin_errors: IntCounter,
+    pub plugin_evaluations: IntCounterVec,
+    pub plugin_error_reasons: IntCounterVec,
+    pub experiment_requests: IntCounterVec,
     pub plugin_calls: sharded::Counter,
     pub plugin_duration: Histogram,
     pub plugin_logs_dropped: IntCounter,
@@ -224,6 +227,21 @@ impl Telemetry {
             plugin_errors: ic!(
                 "rgnix_plugin_errors_total",
                 "Plugin traps or invalid actions"
+            ),
+            plugin_evaluations: icv!(
+                "rgnix_plugin_evaluations_total",
+                "Plugin evaluations by route and decision outcome",
+                &["route", "decision"]
+            ),
+            plugin_error_reasons: icv!(
+                "rgnix_plugin_error_reasons_total",
+                "Plugin failures by route and error category",
+                &["route", "reason"]
+            ),
+            experiment_requests: icv!(
+                "rgnix_experiment_requests_total",
+                "Stained Gateway requests by route, variant, traffic type and status class",
+                &["route", "variant", "traffic_type", "status_class"]
             ),
             plugin_calls,
             plugin_duration: register_histogram_with_registry!(

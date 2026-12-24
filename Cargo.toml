@@ -1,9 +1,9 @@
 [package]
 name = "rgnix"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Safe, programmable Rust Kubernetes Gateway and HTTP reverse proxy"
+description = "Agent-Native Traffic Gateway for Kubernetes — guardrailed shadowing, auto-staining, and safe delivery"
 license = "Apache-2.0"
 repository = "https://github.com/SamuelSupe/rgnix"
 readme = "README.md"

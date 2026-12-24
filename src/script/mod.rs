@@ -1,3 +1,6 @@
+pub mod agent;
+#[cfg(test)]
+mod agent_tests;
 pub mod artifact;
 pub(crate) mod budget;
 mod codegen;
@@ -26,7 +29,10 @@ use wasmtime::{
     PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, Strategy,
 };
 
-pub use codegen::compile;
+pub use codegen::{
+    CompileDiagnostic, CompileError, CompileOptions, compile, compile_with_options,
+    extract_diagnostic,
+};
 const HOST_LIMIT: usize = 1024 * 1024;
 pub const FUEL: u64 = 100_000;
 pub const FUEL_V2: u64 = 200_000;
@@ -152,6 +158,7 @@ pub struct CompiledScript {
     pub digest: String,
     pub abi: PluginAbi,
     pub has_response_hook: bool,
+    pub uses_backend_health: bool,
     pub(crate) fast_request: Option<Arc<fast::FastRequestPlan>>,
     engine: Arc<Engine>,
     instance_pre: InstancePre<Host>,
@@ -173,6 +180,7 @@ pub struct RequestData {
     pub now_ms: u64,
     pub headers: RequestHeaders,
     pub body: Option<crate::body::BodyView>,
+    pub backend_health: BTreeMap<String, bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum HeaderOp {
@@ -219,6 +227,29 @@ pub(crate) fn apply_header_ops(headers: &mut http::HeaderMap, ops: &[HeaderOp]) 
         }
     }
 }
+
+/// Deterministic unbiased cohort bucket matching RGL `cohort.bucket(key, salt, buckets)`
+/// bit-for-bit across Wasmtime, FastRequestPlan, and declarative `params.json`.
+pub(crate) fn cohort_bucket_u32(key: &str, salt: &str, buckets: u32) -> u32 {
+    if buckets == 0 {
+        return 0;
+    }
+    let mut digest = Sha256::new();
+    digest.update(salt.as_bytes());
+    digest.update([0]);
+    digest.update(key.as_bytes());
+    let hash: [u8; 32] = digest.finalize().into();
+    let raw = u64::from_be_bytes(hash[..8].try_into().unwrap());
+    crate::rollout::cohort_bucket(raw, u64::from(buckets), crate::rollout::CohortHash::Full64)
+        as u32
+}
+
+/// Extracts a JSON string at RFC 6901 `pointer` using streaming single-pass validation.
+pub(crate) fn json_string_at(bytes: &[u8], pointer: &str) -> Option<String> {
+    let raw = json::value_at(bytes, pointer)?;
+    serde_json::from_str::<String>(raw.get()).ok()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Edits {
     pub path: Option<String>,
@@ -285,6 +316,8 @@ impl Decision {
 pub struct RequestOutcome {
     pub edits: Edits,
     pub decision: Decision,
+    pub mirrors: Vec<String>,
+    pub fuel_used: u64,
     pub phase_ctx: Option<Box<[u8]>>,
     pub logs: Vec<(u8, String)>,
     pub dropped_logs: u64,
@@ -752,11 +785,16 @@ impl Compiler {
         };
         let reuse_shards = (0..REUSE_SHARDS).map(|_| Mutex::new(Vec::new())).collect();
         let has_response_hook = module.get_export("on_response").is_some();
+        let uses_backend_health = abi == PluginAbi::V1
+            && module
+                .imports()
+                .any(|import| import.name() == "backend.healthy");
         let fast_request = (!has_response_hook).then_some(fast_request).flatten();
         let script = Arc::new(CompiledScript {
             digest: raw_digest,
             abi,
             has_response_hook,
+            uses_backend_health,
             fast_request,
             engine: self.engine.clone(),
             instance_pre,
@@ -1163,7 +1201,10 @@ fn export_mutable_globals(binary: &[u8], unexported: &[u32]) -> Result<(Vec<u8>,
 impl Execution {
     #[inline]
     fn run_request_hook(&mut self, consume_outcome: bool) -> Result<RequestOutcome> {
+        let initial_fuel = self.store.get_fuel().unwrap_or(0);
         let action = self.on_request.call(&mut self.store)?;
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+        let fuel_used = initial_fuel.saturating_sub(remaining_fuel);
         ensure!((0..=2).contains(&action), "invalid route action");
         let abi = self.abi;
         let host = self.store.data_mut();
@@ -1201,6 +1242,7 @@ impl Execution {
             cloned.phase_ctx = host.phase_ctx.clone();
             cloned
         };
+        outcome.fuel_used = fuel_used;
         outcome.logs = std::mem::take(&mut host.logs);
         outcome.dropped_logs = std::mem::take(&mut host.dropped_logs);
         Ok(outcome)
@@ -1746,6 +1788,8 @@ impl Host {
     #[inline]
     fn clear_request_state(&mut self) {
         self.outcome.decision = Decision::Pass;
+        self.outcome.mirrors.clear();
+        self.outcome.fuel_used = 0;
         self.outcome.edits.path = None;
         self.outcome.edits.query = None;
         self.outcome.edits.headers.clear();
@@ -1905,19 +1949,24 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
     if matches!(
         name,
         "str.hash"
+            | "cohort.bucket"
             | "str.contains"
             | "str.regex_match"
             | "str.regex_replace"
             | "req.arg"
+            | "req.arg_or"
             | "req.cookie"
     ) {
         let bytes = match name {
             "str.hash" | "str.contains" => caller.data().string(args[0])?.len(),
+            "cohort.bucket" => {
+                caller.data().string(args[0])?.len() + caller.data().string(args[1])?.len()
+            }
             "str.regex_match" | "str.regex_replace" => {
                 caller.data().string(args[0])?.len()
                     + caller.data().string(args[1])?.len().saturating_mul(4)
             }
-            "req.arg" => caller
+            "req.arg" | "req.arg_or" => caller
                 .data()
                 .outcome
                 .edits
@@ -1974,7 +2023,12 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
     }
     if matches!(
         name,
-        "req.body" | "req.body_contains" | "req.json_string" | "req.json_int" | "req.json_bool"
+        "req.body"
+            | "req.body_contains"
+            | "req.json_string"
+            | "req.json_string_or"
+            | "req.json_int"
+            | "req.json_bool"
     ) {
         let bytes = caller
             .data()
@@ -2022,8 +2076,12 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 memchr::memmem::find(&b.bytes, needle.as_bytes()).is_some()
             })))
         }
-        "req.json_string" | "req.json_int" | "req.json_bool" => {
+        "req.json_string" | "req.json_string_or" | "req.json_int" | "req.json_bool" => {
             let fallback = args.get(1).copied().unwrap_or(0);
+            if name == "req.json_string_or" {
+                // Validate fallback handle is a valid non-nil string even on hit.
+                let _ = host.string(fallback)?;
+            }
             let Some(body) = &host.request.body else {
                 return Ok(fallback);
             };
@@ -2041,18 +2099,27 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 "req.json_bool" => Ok(serde_json::from_str::<bool>(value.get())
                     .map(i64::from)
                     .unwrap_or(fallback)),
+                "req.json_string_or" => serde_json::from_str::<String>(value.get())
+                    .ok()
+                    .map_or(Ok(fallback), |v| host.put(v)),
                 _ => serde_json::from_str::<String>(value.get())
                     .ok()
                     .map_or(Ok(0), |v| host.put(v)),
             }
         }
-        "req.arg" | "req.cookie" => {
+        "req.arg" | "req.arg_or" | "req.cookie" => {
             let key = host.string(args[0])?;
             ensure!(
                 key.len() <= 256,
                 "argument or cookie name exceeds 256 bytes"
             );
-            let value = if name == "req.arg" {
+            let fallback = if name == "req.arg_or" {
+                let _ = host.string(args[1])?;
+                args[1]
+            } else {
+                0
+            };
+            let value = if matches!(name, "req.arg" | "req.arg_or") {
                 let query = host
                     .outcome
                     .edits
@@ -2072,7 +2139,119 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             } else {
                 host.request.headers.cookie(key).map(str::to_owned)
             };
-            value.map_or(Ok(0), |v| host.put(v))
+            value.map_or(Ok(fallback), |v| host.put(v))
+        }
+        "req.header_or" => {
+            let key = host.string(args[0])?.to_ascii_lowercase();
+            let _ = host.string(args[1])?;
+            let value = match host.outcome.edits.get_last(&key) {
+                Some(v) => v.map(str::to_owned),
+                None => host.request.headers.get(&key).map(str::to_owned),
+            };
+            value.map_or(Ok(args[1]), |v| host.put(v))
+        }
+        "config.get" | "config.get_or" => {
+            let key = host.string(args[0])?;
+            ensure!(key.len() <= 512, "config key exceeds 512 bytes");
+            let fallback = if name == "config.get_or" {
+                let _ = host.string(args[1])?;
+                args[1]
+            } else {
+                0
+            };
+            let value = host
+                .plugin_config
+                .as_ref()
+                .and_then(|c| c.lookup(key))
+                .map(str::to_owned);
+            value.map_or(Ok(fallback), |v| host.put(v))
+        }
+        "config.int" => {
+            let key = host.string(args[0])?;
+            ensure!(key.len() <= 512, "config key exceeds 512 bytes");
+            let fallback = args[1];
+            let parsed = host
+                .plugin_config
+                .as_ref()
+                .and_then(|c| c.lookup(key))
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(fallback);
+            Ok(parsed)
+        }
+        "route.add_mirror" => {
+            host.request_phase()?;
+            let backend = host.string(args[0])?.to_owned();
+            ensure!(
+                !backend.is_empty() && backend.len() <= 512,
+                "invalid mirror backend name"
+            );
+            host.charge(backend.len() + 32)?;
+            if host.outcome.mirrors.contains(&backend) {
+                return Ok(0);
+            }
+            ensure!(
+                host.outcome.mirrors.len() < 4,
+                "at most 4 mirror targets may be staged per request"
+            );
+            host.outcome.mirrors.push(backend);
+            Ok(0)
+        }
+        "backend.healthy" => {
+            let backend = host.string(args[0])?;
+            ensure!(backend.len() <= 512, "backend name too long");
+            Ok(i64::from(
+                host.request
+                    .backend_health
+                    .get(backend)
+                    .copied()
+                    .unwrap_or(false),
+            ))
+        }
+        "cohort.bucket" => {
+            let key = host.string(args[0])?;
+            let salt = host.string(args[1])?;
+            let buckets = args[2];
+            ensure!(
+                (1..=1_000_000).contains(&buckets),
+                "cohort.bucket buckets must be 1..=1000000"
+            );
+            let mut digest = Sha256::new();
+            digest.update(salt.as_bytes());
+            digest.update([0]);
+            digest.update(key.as_bytes());
+            let hash: [u8; 32] = digest.finalize().into();
+            let raw = u64::from_be_bytes(hash[..8].try_into().unwrap());
+            Ok(crate::rollout::cohort_bucket(
+                raw,
+                buckets as u64,
+                crate::rollout::CohortHash::Full64,
+            ) as i64)
+        }
+        "exp.set_reason" => {
+            host.request_phase()?;
+            let reason = host.string(args[0])?.to_owned();
+            ensure!(
+                !reason.is_empty()
+                    && reason.len() <= 128
+                    && reason
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')),
+                "invalid experiment reason"
+            );
+            host.charge(reason.len() + 32)?;
+            if let Some((_, val)) = host
+                .outcome
+                .trace_attrs
+                .iter_mut()
+                .find(|(k, _)| k == "rgnix.plugin.reason")
+            {
+                *val = reason;
+            } else if host.outcome.trace_attrs.len() < 8 {
+                host.outcome
+                    .trace_attrs
+                    .push(("rgnix.plugin.reason".into(), reason));
+            }
+            Ok(0)
         }
         "str.hash" => {
             let value = host.string(args[0])?;

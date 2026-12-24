@@ -90,3 +90,14 @@ location /api/ {
   "external_rate_limit": { "code": "over_limit" }
 }
 ```
+
+## Agent 原生流量实验与安全镜像护栏（v2.0）
+
+在 Kubernetes Gateway 模式下，`RoutePolicy` 承载 **Agent 原生流量实验网关** 闭环（不内置 Response Diff Worker 或指标存储，效果评估由 Agent 直接读取观测平台数据完成），完整说明见 [Agent 原生流量实验网关指南](agent-gateway.md)：
+
+- **全流量自动版本染色（含不过 RGL 流量）：** `rgnix gateway` 自动从目标 Kubernetes `Service` 标签（`rgnix.io/variant`、`app.kubernetes.io/version` / `version`、`rgnix.io/git-sha`）提取版本信息；转发前剥离客户端伪造的 `x-rgnix-*` 头、`baggage` 中的 `rgnix.*` 键及 `x-rgnix-*` Trailer，并权威注入 `X-Rgnix-Traffic-Type`（`primary`/`canary`/`shadow`）、`X-Rgnix-Variant`、`X-Rgnix-Service-Version`、`X-Rgnix-Exp-Id`、`X-Rgnix-Pair-Id`、`X-Rgnix-Warmup` 以及 W3C `baggage`。
+- **多候选异步镜像与 `MirrorGuard`：** 在 `spec.traffic` 中支持 `mirrors`（最多 4 个候选）、`maxExperimentTtl`、`expiresAt`、`experimentsDisabled`、`forceTraceSample` 与 `mirrorGuard`（`maxQps`、`maxConcurrency`、`budgetScope: cluster` 副本级配额分摊、`maxBodyBytes`、`timeout`、`newTraceId`、`allowSelfMirror: false`、fail-closed 请求头白名单 `allowHeaders`、`allowedMethods`、`allowedPathPrefixes`、`stripHeaders`、`replaceHeaderFromSecret`）。镜像请求自动携带 `X-Rgnix-Mirror: true` 与 `X-Rgnix-Mirror-ReadOnly: true`。在 `Gateway` 上设置注解 `rgnix.io/experiments-disabled: "true"` 可秒级全局关闭全部实验。
+- **无脚本声明式 `params.json` 与 RGL 能力护栏：** 推荐拆分两个 ConfigMap（`spec.script.configRef` 承载 `params.json`，可选 `spec.script.configMapRef` 承载 `route.rgl`）。当 `params.json` 声明 `rules` 时，零 Wasm 原生求值并优先于 `route.rgl`，同时强制校验 `expires_at` 与 `warmup_until`。在 `spec.script` 中可配置 `capabilities`（`allowProxy: false`、`allowReply: false`、`allowPathRewrite: false`、`allowMirror: true`、`maxMirrorsPerRequest`、`protectedHeaders`）、`strictNullCheck: true` 与 `onError: failOpen | fallback | failClosed`。`params.json` 设置 `"enabled": false` 时立即跳过请求体预读与策略执行。
+- **状态收敛与单通道 K8s CLI / MCP：** 控制器持续向 `RoutePolicy.status` 回写 `readyReplicas`、`observedScriptDigest`、`observedParamsDigest`（含声明式规范摘要 `decl.digest`）、`rollbackActive`、`rollbackReason` 与 `rgnix.io/Converged` 条件。AI Agent 与 CI 可通过 `rgnix rgl inspect|verify|wait` 或 `rgnix mcp`（`rgnix_inspect_route`、`rgnix_verify_rgl`、`rgnix_wait_ready`）纯经 Kubernetes API 完成闭环，无需访问 `rgnix-admin`。
+
+完整 Kubernetes 试点清单（含仅授予 Coding Agent 写授权 ConfigMap 的最小 RBAC `Role`）见 [`examples/agent-experiment-gateway.yaml`](../examples/agent-experiment-gateway.yaml)。

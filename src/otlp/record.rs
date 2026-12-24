@@ -22,6 +22,7 @@ pub struct AccessRecord<'a> {
     pub config_version: u64,
     pub error_source: Option<&'a str>,
     pub trace: Option<&'a super::trace::Trace>,
+    pub experiment_attrs: &'a [(String, String)],
 }
 
 impl AccessRecord<'_> {
@@ -64,6 +65,9 @@ impl AccessRecord<'_> {
         }
         if let Some(source) = self.error_source {
             attributes.push(string_attribute("rgnix.error.source", source));
+        }
+        for (k, v) in self.experiment_attrs {
+            attributes.push(string_attribute(k, v));
         }
         if let Some(trace) = self.trace {
             if trace.enabled && trace.parent != [0; 8] {

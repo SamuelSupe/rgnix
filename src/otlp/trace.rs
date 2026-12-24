@@ -15,11 +15,13 @@ pub struct Trace {
     pub parent: [u8; 8],
     pub sampled: bool,
     pub enabled: bool,
+    pub force_sampled: bool,
     start: u64,
     state: String,
     forwarded_parent: Option<String>,
     pub upstream: Option<ClientSpan>,
     custom_attributes: Vec<KeyValue>,
+    experiment_attributes: Vec<KeyValue>,
 }
 
 pub struct ClientSpan {
@@ -48,6 +50,7 @@ impl Trace {
             parent: parent_id,
             sampled,
             enabled,
+            force_sampled: false,
             start: now(),
             state: parent
                 .as_ref()
@@ -55,6 +58,7 @@ impl Trace {
             forwarded_parent: parent.filter(|_| !enabled).map(|p| p.header),
             upstream: None,
             custom_attributes: Vec::new(),
+            experiment_attributes: Vec::new(),
         })
     }
 
@@ -64,22 +68,111 @@ impl Trace {
         }
     }
 
+    pub fn set_experiment_attribute(&mut self, key: &str, value: &str) {
+        if let Some(existing) = self
+            .experiment_attributes
+            .iter_mut()
+            .find(|kv| kv.key == key)
+        {
+            *existing = string_attribute(key, value);
+        } else if self.experiment_attributes.len() < 16 {
+            self.experiment_attributes
+                .push(string_attribute(key, value));
+        }
+    }
+
+    /// Synthesize a force-sampled W3C trace context even when no OTLP exporter is
+    /// configured and the incoming request carried no valid `traceparent`.
+    pub fn new_forced_sample() -> Self {
+        Self {
+            trace_id: random_id(),
+            span_id: random_id(),
+            parent: [0; 8],
+            sampled: true,
+            enabled: false,
+            force_sampled: true,
+            start: now(),
+            state: String::new(),
+            forwarded_parent: None,
+            upstream: None,
+            custom_attributes: Vec::new(),
+            experiment_attributes: Vec::new(),
+        }
+    }
+
+    pub fn should_inject(&self) -> bool {
+        self.enabled || self.force_sampled
+    }
+
+    pub fn force_sample(&mut self) {
+        self.sampled = true;
+        self.force_sampled = true;
+        if let Some(up) = &mut self.upstream {
+            up.force_sample();
+        }
+        if let Some(parent) = &mut self.forwarded_parent
+            && parent.len() >= 55
+            && parent.as_bytes()[52] == b'-'
+            && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
+        {
+            *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
+        }
+    }
+
     pub fn client(&self, method: &str, backend: &str, role: &str) -> ClientSpan {
-        let id = if self.enabled {
+        self.client_with_options(method, backend, role, false, false, &[])
+    }
+
+    pub fn client_with_options(
+        &self,
+        method: &str,
+        backend: &str,
+        role: &str,
+        new_trace_id: bool,
+        force_sample: bool,
+        extra_attrs: &[(&str, &str)],
+    ) -> ClientSpan {
+        let trace_id = if new_trace_id {
+            random_id()
+        } else {
+            self.trace_id
+        };
+        let id = if self.enabled || new_trace_id {
             random_id()
         } else {
             self.span_id
         };
+        let sampled = self.sampled || force_sample;
         let mut attributes = method_attributes(method);
         attributes.push(string_attribute("rgnix.upstream.name", backend));
         attributes.push(string_attribute("rgnix.upstream.role", role));
+        for (k, v) in extra_attrs {
+            attributes.push(string_attribute(k, v));
+        }
+        let mut forwarded = if new_trace_id {
+            None
+        } else {
+            self.forwarded_parent.clone()
+        };
+        if force_sample
+            && let Some(parent) = &mut forwarded
+            && parent.len() >= 55
+            && parent.as_bytes()[52] == b'-'
+            && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
+        {
+            *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
+        }
         ClientSpan {
             span: Span {
-                trace_id: self.trace_id.to_vec(),
+                trace_id: trace_id.to_vec(),
                 span_id: id.to_vec(),
-                parent_span_id: self.span_id.to_vec(),
+                parent_span_id: if new_trace_id {
+                    Vec::new()
+                } else {
+                    self.span_id.to_vec()
+                },
                 trace_state: self.state.clone(),
-                flags: u32::from(self.sampled) | SpanFlags::ContextHasIsRemoteMask as u32,
+                flags: u32::from(sampled) | SpanFlags::ContextHasIsRemoteMask as u32,
                 name: format!("{} {role}", known_method(method)),
                 kind: SpanKind::Client as i32,
                 start_time_unix_nano: now(),
@@ -87,7 +180,7 @@ impl Trace {
                 ..Default::default()
             },
             enabled: self.enabled,
-            forwarded_parent: self.forwarded_parent.clone(),
+            forwarded_parent: forwarded,
             status: None,
         }
     }
@@ -124,6 +217,7 @@ impl Trace {
                 grpc_error(grpc_status)
             }
         });
+        attributes.extend(self.experiment_attributes.iter().cloned());
         attributes.extend(self.custom_attributes.iter().cloned());
         let span_status = span_status(&mut attributes, failure);
         if let Some(client) = &self.upstream {
@@ -167,6 +261,25 @@ impl Trace {
 impl ClientSpan {
     pub fn id(&self) -> String {
         hex(&self.span.span_id)
+    }
+
+    pub fn force_sample(&mut self) {
+        self.span.flags |= 1;
+        if let Some(parent) = &mut self.forwarded_parent
+            && parent.len() >= 55
+            && parent.as_bytes()[52] == b'-'
+            && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
+        {
+            *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
+        }
+    }
+
+    pub fn set_attribute(&mut self, key: &str, value: &str) {
+        if let Some(existing) = self.span.attributes.iter_mut().find(|kv| kv.key == key) {
+            *existing = string_attribute(key, value);
+        } else {
+            self.span.attributes.push(string_attribute(key, value));
+        }
     }
 
     pub fn inject(&self, headers: &mut http::HeaderMap) {

@@ -86,6 +86,7 @@ fn prop_b50_b53_rollout_window_matches_exact_sorted_p95_oracle() {
                     },
                 ],
                 mirror: None,
+                mirrors: vec![],
                 rollback: Some(Rollback {
                     fallback: "stable".into(),
                     min_requests: case.min_requests,
@@ -98,6 +99,10 @@ fn prop_b50_b53_rollout_window_matches_exact_sorted_p95_oracle() {
                 cohort_hash: None,
                 metric_gates: vec![],
                 metric_rollback: None,
+                expires_at: None,
+                force_trace_sample: false,
+                experiment_id: None,
+                agent_task_id: None,
             };
             let backends = BTreeMap::from([
                 ("stable".into(), "b-stable".into()),

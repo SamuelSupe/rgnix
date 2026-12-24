@@ -39,7 +39,7 @@ Standalone file mode, Ingress and Gateway share the same data plane. Features in
 rgnix ingress --ingress-class rgnix --publish-service namespace/service
 rgnix gateway --gateway namespace/name --publish-service namespace/service
 # Use the published Ingress chart
-helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 1.1.0
+helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version 2.0.0
 ```
 
 Enable CONNECT explicitly with `rgnix_connect on;`. The target must match the selected configured backend or endpoint. Routing, authentication, RGL and concurrency budgets cover the tunnel lifetime. Idle tunnel reads and writes use route timeouts. HTTP/2 and optional HTTP/3 support Extended CONNECT WebSocket forwarding to H1/H2 upstreams. WebSocket with automatic upstream negotiation uses a separate H1 pool. An explicit H2 upstream must support Extended CONNECT. Cleartext HTTP/2 supports prior knowledge and h2c Upgrade. Before upgrading, rgnix receives the initial HTTP/1 body in full, up to 1 MiB and subject to route size and idle limits. It then executes the original request once with trailers preserved. HTTPS rejects h2c Upgrade. WebSocket handshakes must have no body. A handshake with a body undergoes size checks before upgrade rejection. Configuration cannot override framing headers or use 1xx as a final response. Upstream 102/103 responses can reach HTTP/1, HTTP/2 and HTTP/3 clients without invoking final response hooks. The queue accepts up to four informational responses with at most 64 KiB of headers each. Excess responses are dropped.

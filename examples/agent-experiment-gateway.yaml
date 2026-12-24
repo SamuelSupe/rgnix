@@ -1,0 +1,220 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: query-v1
+  namespace: guancedb
+  labels:
+    app.kubernetes.io/version: v1.59.1
+    rgnix.io/variant: baseline
+    rgnix.io/git-sha: 4f38c28
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: query-v2
+  namespace: guancedb
+  labels:
+    app.kubernetes.io/version: v1.59.2-opt1
+    rgnix.io/variant: candidate-v2
+    rgnix.io/git-sha: a82b37f
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: query-v3
+  namespace: guancedb
+  labels:
+    app.kubernetes.io/version: v1.59.2-opt2
+    rgnix.io/variant: candidate-v3
+    rgnix.io/git-sha: 9c12e4b
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: query-node
+  namespace: guancedb
+spec:
+  parentRefs:
+    - name: edge
+      namespace: edge
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/query
+          method: POST
+      backendRefs:
+        - name: query-v1
+          port: 8080
+          weight: 100
+        - name: query-v2
+          port: 8080
+          weight: 0
+        - name: query-v3
+          port: 8080
+          weight: 0
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: query-v1
+          port: 8080
+          weight: 100
+        - name: query-v2
+          port: 8080
+          weight: 0
+        - name: query-v3
+          port: 8080
+          weight: 0
+---
+apiVersion: rgnix.io/v1beta1
+kind: RoutePolicy
+metadata:
+  name: query-node-policy
+  namespace: guancedb
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: query-node
+  body:
+    mode: full
+    maxSize: 256k
+  traffic:
+    revision: exp-20261224-001
+    forceTraceSample: true
+    maxExperimentTtl: 2h
+    backends:
+      - service: query-v1:8080
+        weight: 100
+      - service: query-v2:8080
+        weight: 0
+      - service: query-v3:8080
+        weight: 0
+    cohort: header:x-workspace-uuid
+    cohortHash: full64
+    rollback:
+      fallback: query-v1:8080
+      minRequests: 50
+      errorPercent: 5
+      windowSeconds: 60
+      maxP95Ms: 1500
+    mirrorGuard:
+      maxQps: 100
+      maxConcurrency: 20
+      budgetScope: cluster
+      maxBodyBytes: 262144
+      timeout: 5s
+      newTraceId: false
+      allowSelfMirror: false
+      allowHeaders: [content-type, accept, x-workspace-uuid]
+      allowedMethods: [POST]
+      allowedPathPrefixes: [/api/v1/query]
+      replaceHeaderFromSecret:
+        header: authorization
+        secretRef: guancedb-readonly-sa
+        key: bearer_token
+  script:
+    configMapRef: query-scheduler-rgl
+    key: route.rgl
+    configRef:
+      configMapRef: query-scheduler-params
+      key: params.json
+    strictNullCheck: true
+    onError: failOpen
+    capabilities:
+      allowReply: false
+      allowPathRewrite: false
+      allowProxy: false
+      allowMirror: true
+      maxMirrorsPerRequest: 2
+      protectedHeaders: [authorization, cookie, host]
+    fuel: 100000
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: coding-agent-rgl-editor
+  namespace: guancedb
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["query-scheduler-rgl", "query-scheduler-params"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["gateway.networking.k8s.io", "rgnix.io", ""]
+    resources: ["httproutes", "routepolicies", "services"]
+    verbs: ["get", "list"]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: guancedb-readonly-sa
+  namespace: guancedb
+type: Opaque
+data:
+  # base64("Bearer guancedb-readonly-mirror-token")
+  bearer_token: QmVhcmVyIGd1YW5jZWRiLXJlYWRvbmx5LW1pcnJvci10b2tlbg==
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: query-scheduler-params
+  namespace: guancedb
+data:
+  # Split runtime params ConfigMap (decoupled from route.rgl code to prevent SRE/Agent patch races).
+  # Initial safe baseline (enabled=false). When activating an experiment, the Agent sets
+  # "enabled": true, an explicit RFC3339 "expires_at" within maxExperimentTtl (2h),
+  # and an optional "warmup_until" to tag cold-start samples with X-Rgnix-Warmup: true.
+  params.json: |
+    {
+      "enabled": false,
+      "experiment_id": "guancedb-query-opt-001",
+      "mode": "shadow",
+      "salt": "exp001",
+      "mirror_bps": 500
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: query-scheduler-rgl
+  namespace: guancedb
+data:
+  route.rgl: |
+    function on_request()
+        if not req.body_complete() then
+            return route.pass()
+        end
+        if req.json_string_or("/query_type", "") ~= "dql_readonly" then
+            return route.pass()
+        end
+
+        local ws = req.header_or("x-workspace-uuid", "anon")
+        local bucket = cohort.bucket(ws, config.get_or("salt", "exp001"), 10000)
+        if config.get_or("mode", "off") == "shadow" and bucket < config.int("mirror_bps", 0) then
+            if backend.healthy("query-v2:8080") then
+                route.add_mirror("query-v2:8080")
+            end
+            if backend.healthy("query-v3:8080") then
+                route.add_mirror("query-v3:8080")
+            end
+            exp.set_reason("dql_readonly_shadow")
+        end
+        return route.pass()
+    end

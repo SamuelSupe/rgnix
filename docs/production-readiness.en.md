@@ -1,6 +1,6 @@
 # Production readiness and release gates
 
-The [v1.1.0 release notes](releases/v1.1.0.md) list new capabilities, security hardening and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.1.0+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
+The [v2.0.0 release notes](releases/v2.0.0.md) list new capabilities, security hardening and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
 
 The [v0.6.0 validation record](validation-release-0.6.0.md) covers configuration publication retries, Gateway address retention, isolation of Ingress canary status writes and HTTP/3 certificate selection. Interpret older results in the context of their builds, hardware and workloads. See [Performance history](performance.md).
 

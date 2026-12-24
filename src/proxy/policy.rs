@@ -1,6 +1,86 @@
 use super::*;
 use crate::headers::HeaderExt;
 
+pub(super) const STAINING_HEADERS: &[&str] = &[
+    "x-rgnix-traffic-type",
+    "x-rgnix-variant",
+    "x-rgnix-service-version",
+    "x-rgnix-exp-id",
+    "x-rgnix-pair-id",
+    "x-rgnix-warmup",
+    "x-rgnix-mirror-readonly",
+];
+
+pub(super) fn strip_spoofed_staining_headers(headers: &mut http::HeaderMap) {
+    for name in STAINING_HEADERS {
+        headers.remove(*name);
+    }
+}
+
+pub(super) fn apply_staining_headers(
+    headers: &mut http::HeaderMap,
+    staining: &StainingContext,
+) -> Result<()> {
+    strip_spoofed_staining_headers(headers);
+    let insert_str = |map: &mut http::HeaderMap, key: &'static str, val: &str| {
+        if let Ok(hv) = http::HeaderValue::from_str(val) {
+            map.insert(http::header::HeaderName::from_static(key), hv);
+        }
+    };
+    if !staining.traffic_type.is_empty() {
+        insert_str(headers, "x-rgnix-traffic-type", staining.traffic_type);
+    }
+    if let Some(v) = &staining.variant {
+        insert_str(headers, "x-rgnix-variant", v);
+    }
+    if let Some(v) = &staining.version {
+        insert_str(headers, "x-rgnix-service-version", v);
+    }
+    if let Some(v) = &staining.experiment_id {
+        insert_str(headers, "x-rgnix-exp-id", v);
+    }
+    if let Some(v) = &staining.pair_id {
+        insert_str(headers, "x-rgnix-pair-id", v);
+    }
+    if staining.warmup {
+        insert_str(headers, "x-rgnix-warmup", "true");
+    }
+    let entries = staining.baggage_entries();
+    let merged = crate::otlp::propagation::merge_baggage_all(
+        headers
+            .get_all("baggage")
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        &entries,
+    );
+    headers.remove("baggage");
+    if let Some(merged) = merged
+        && let Ok(hv) = http::HeaderValue::from_str(&merged)
+    {
+        headers.insert(http::header::HeaderName::from_static("baggage"), hv);
+    }
+    Ok(())
+}
+
+fn classify_plugin_error(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("nil string") {
+        "nil_trap"
+    } else if msg.contains("fuel") {
+        "fuel"
+    } else if msg.contains("epoch") {
+        "epoch"
+    } else if msg.contains("bad_backend") || msg.contains("undeclared backend") {
+        "bad_backend"
+    } else if msg.contains("capability:") || msg.contains("protected header") {
+        "capability"
+    } else if msg.contains("budget") || msg.contains("limit") {
+        "budget"
+    } else {
+        "other"
+    }
+}
+
 pub(super) struct PluginReply {
     pub status: u16,
     pub headers: Vec<(String, String, bool)>,
@@ -16,13 +96,29 @@ pub(super) enum Dispatch {
 impl Proxy {
     pub(super) fn dispatch(&self, ctx: &mut Context) -> Result<Dispatch> {
         let route = ctx.route.as_ref().unwrap();
+        let exp_stopped = route.settings.experiment.experiments_disabled
+            || route.settings.experiment.is_expired_now();
+        let enforce_rollout = |r: &crate::rollout::State, chosen: String| -> String {
+            if exp_stopped {
+                r.fallback_backend()
+                    .map_or_else(|| r.enforce(chosen), str::to_owned)
+            } else {
+                r.enforce(chosen)
+            }
+        };
+        let select_rollout = |r: &crate::rollout::State| -> String {
+            if exp_stopped {
+                r.fallback_backend()
+                    .map_or_else(|| r.select(&ctx.request), str::to_owned)
+            } else {
+                r.select(&ctx.request)
+            }
+        };
         if let Some(backend) = ctx.backend.take() {
-            ctx.backend = Some(
-                route
-                    .rollout
-                    .as_ref()
-                    .map_or_else(|| backend.clone(), |r| r.enforce(backend.clone())),
-            );
+            ctx.backend = Some(match &route.rollout {
+                Some(r) => enforce_rollout(r, backend),
+                None => backend,
+            });
             return Ok(Dispatch::Proxy);
         }
         if let Some(policy) = &route.settings.gateway {
@@ -36,7 +132,7 @@ impl Proxy {
                 route
                     .rollout
                     .as_ref()
-                    .map_or_else(|| policy.select(), |r| Some(r.select(&ctx.request)))
+                    .map_or_else(|| policy.select(), |r| Some(select_rollout(r)))
                     .ok_or_else(|| error(500, "Gateway backend reference is invalid or missing"))?,
             );
             return Ok(Dispatch::Proxy);
@@ -47,7 +143,7 @@ impl Proxy {
                     route
                         .rollout
                         .as_ref()
-                        .map_or_else(|| backend.clone(), |r| r.select(&ctx.request)),
+                        .map_or_else(|| backend.clone(), |r| select_rollout(r)),
                 );
                 ctx.uri = uri.clone();
                 Ok(Dispatch::Proxy)
@@ -415,17 +511,32 @@ impl Proxy {
         let route = ctx.route.as_ref().unwrap().clone();
         let plugin = route.script.as_ref().unwrap();
         self.shared.telemetry.plugin_calls.inc();
-        // P23: Dispatch fast-plan-eligible RGL scripts natively on `serve_full` too
-        // (~100 ns vs ~100 us Wasmtime instantiate), and pool stateless V1 scripts.
+        // P23 + P31: Dispatch fast-plan-eligible RGL scripts natively on `serve_full` too
+        // (including config.*, body/json, cohort.bucket, lock-free backend.healthy, mirrors).
         if plugin.abi == script::PluginAbi::V1
             && !plugin.has_response_hook
-            && route.plugin_config.is_none()
             && let Some(fast_plan) = plugin.fast_request.as_deref()
         {
+            ctx.request.body = inspected;
+            let snap = ctx.snapshot.as_deref();
+            let health_lookup = |alias: &str| -> bool {
+                snap.and_then(|s| {
+                    route
+                        .allowed_backends
+                        .get(alias)
+                        .and_then(|k| s.backends.get(k))
+                })
+                .is_some_and(|b| b.is_healthy_for_routing())
+            };
             let outcome = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
-                fast_plan.eval_request_data(&ctx.request)
+                fast_plan.eval_request_with_config(
+                    &ctx.request,
+                    route.plugin_config.as_deref(),
+                    Some(&health_lookup),
+                )
             };
+            ctx.request.body = None;
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
             return self.finish_request_plugin(ctx, &route, outcome);
@@ -474,13 +585,137 @@ impl Proxy {
         self.finish_request_plugin(ctx, &route, result)
     }
 
-    fn finish_request_plugin(
+    pub(super) fn run_declarative_experiment(
+        &self,
+        ctx: &mut Context,
+        inspected: Option<crate::body::BodyView>,
+    ) -> Result<Option<PluginReply>> {
+        let route = ctx.route.as_ref().unwrap().clone();
+        let Some(decl) = route.settings.experiment.declarative.as_ref() else {
+            return Ok(None);
+        };
+        ctx.request.body = inspected;
+        let snap = ctx.snapshot.as_deref();
+        let health_lookup = |alias: &str| -> bool {
+            snap.and_then(|s| {
+                route
+                    .allowed_backends
+                    .get(alias)
+                    .and_then(|key| s.backends.get(key))
+            })
+            .is_some_and(|b| b.is_healthy_for_routing())
+        };
+        let outcome = decl.evaluate(&ctx.request, health_lookup, rand::random::<u32>);
+        ctx.staining.script_digest = Some(decl.digest.clone());
+        self.finish_request_plugin(ctx, &route, Ok(outcome))
+    }
+
+    pub(super) fn should_bypass_script(&self, route: &Route) -> bool {
+        if route.settings.experiment.experiments_disabled
+            || route.settings.experiment.is_expired_now()
+            || route
+                .rollout
+                .as_ref()
+                .is_some_and(|r| r.is_expired() || r.rolled_back())
+        {
+            return true;
+        }
+        route.plugin_config.as_ref().is_some_and(|c| {
+            c.lookup("enabled")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+        })
+    }
+
+    fn apply_script_error_mode(
+        &self,
+        ctx: &mut Context,
+        route: &Route,
+        reason: &'static str,
+        err: Box<crate::error::Error>,
+        allow_fallback_backend: bool,
+    ) -> Result<()> {
+        let route_label = self.shared.telemetry.label("route", &route.id);
+        self.shared
+            .telemetry
+            .plugin_error_reasons
+            .with_label_values(&[route_label, reason])
+            .inc();
+        match route.settings.script_policy.on_error {
+            crate::model::ScriptErrorMode::FailOpen => {
+                ctx.execution = None;
+                ctx.plugin_permit.take();
+                ctx.tenant_plugin.take();
+                ctx.staining.script_decision = Some("fail_open");
+                self.shared
+                    .telemetry
+                    .plugin_evaluations
+                    .with_label_values(&[route_label, "fail_open"])
+                    .inc();
+                Ok(())
+            }
+            crate::model::ScriptErrorMode::Fallback => {
+                ctx.execution = None;
+                ctx.plugin_permit.take();
+                ctx.tenant_plugin.take();
+                if allow_fallback_backend
+                    && let Some(fb) = route
+                        .settings
+                        .script_policy
+                        .fallback_backend
+                        .as_deref()
+                        .and_then(|name| route.allowed_backends.get(name))
+                {
+                    ctx.backend = Some(fb.clone());
+                }
+                ctx.staining.script_decision = Some("fallback");
+                self.shared
+                    .telemetry
+                    .plugin_evaluations
+                    .with_label_values(&[route_label, "fallback"])
+                    .inc();
+                Ok(())
+            }
+            crate::model::ScriptErrorMode::FailClosed => {
+                self.shared
+                    .telemetry
+                    .plugin_evaluations
+                    .with_label_values(&[route_label, "error"])
+                    .inc();
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn handle_plugin_budget_error(
+        &self,
+        ctx: &mut Context,
+        route: &Route,
+        err: Box<crate::error::Error>,
+    ) -> Result<()> {
+        self.apply_script_error_mode(ctx, route, "budget", err, true)
+    }
+
+    pub(super) fn finish_request_plugin(
         &self,
         ctx: &mut Context,
         route: &Route,
         result: anyhow::Result<script::RequestOutcome>,
     ) -> Result<Option<PluginReply>> {
-        match result {
+        if let Some(plugin) = &route.script {
+            ctx.staining.script_digest = Some(plugin.digest.clone());
+        }
+        let route_label = self.shared.telemetry.label("route", &route.id);
+        let validated: anyhow::Result<script::RequestOutcome> = result.and_then(|outcome| {
+            route
+                .settings
+                .script_policy
+                .capabilities
+                .validate_request_outcome(&outcome, |name| {
+                    route.allowed_backends.contains_key(name)
+                })?;
+            Ok(outcome)
+        });
+        match validated {
             Ok(outcome) => {
                 self.record_plugin_effects(
                     ctx,
@@ -490,6 +725,13 @@ impl Proxy {
                     &outcome.trace_attrs,
                     &outcome.metrics,
                 );
+                if let Some((_, reason)) = outcome
+                    .trace_attrs
+                    .iter()
+                    .find(|(k, _)| k == "rgnix.plugin.reason")
+                {
+                    ctx.staining.script_reason = Some(reason.clone());
+                }
                 ctx.phase_ctx = outcome.phase_ctx;
                 if let Some(path) = outcome.edits.path {
                     ctx.edits.path = Some(path);
@@ -498,14 +740,33 @@ impl Proxy {
                     ctx.edits.query = Some(query);
                 }
                 ctx.edits.headers.extend(outcome.edits.headers);
+                for name in outcome.mirrors {
+                    if let Some(key) = route.allowed_backends.get(&name)
+                        && !ctx.script_mirrors.contains(key)
+                    {
+                        ctx.script_mirrors.push(key.clone());
+                    }
+                }
                 match outcome.decision {
-                    script::Decision::Pass => {}
+                    script::Decision::Pass => {
+                        ctx.staining.script_decision = Some("pass");
+                        self.shared
+                            .telemetry
+                            .plugin_evaluations
+                            .with_label_values(&[route_label, "pass"])
+                            .inc();
+                    }
                     script::Decision::Proxy(name) => {
                         let Some(key) = route.allowed_backends.get(&name) else {
-                            self.shared.telemetry.plugin_errors.inc();
-                            return Err(error(500, "plugin selected an undeclared backend"));
+                            return Err(error(500, "plugin selected undeclared backend"));
                         };
                         ctx.backend = Some(key.clone());
+                        ctx.staining.script_decision = Some("proxy");
+                        self.shared
+                            .telemetry
+                            .plugin_evaluations
+                            .with_label_values(&[route_label, "proxy"])
+                            .inc();
                     }
                     script::Decision::Reply {
                         status,
@@ -513,6 +774,12 @@ impl Proxy {
                         body,
                         reason: _,
                     } => {
+                        ctx.staining.script_decision = Some("reply");
+                        self.shared
+                            .telemetry
+                            .plugin_evaluations
+                            .with_label_values(&[route_label, "reply"])
+                            .inc();
                         return Ok(Some(PluginReply {
                             status,
                             headers,
@@ -522,9 +789,16 @@ impl Proxy {
                 }
             }
             Err(e) => {
+                let reason = classify_plugin_error(&e);
                 self.shared.telemetry.plugin_errors.inc();
-                log::error!("plugin {}: {e:#}", route.id);
-                return Err(error(500, "plugin execution failed"));
+                log::error!("plugin {} ({reason}): {e:#}", route.id);
+                self.apply_script_error_mode(
+                    ctx,
+                    route,
+                    reason,
+                    error(500, "plugin execution failed"),
+                    true,
+                )?;
             }
         }
         Ok(None)
@@ -684,8 +958,89 @@ impl Proxy {
                 }
             }
         }
+        if route.settings.gateway.is_some() {
+            let active_experiment = !route.settings.experiment.experiments_disabled
+                && !route.settings.experiment.is_expired_now()
+                && !route
+                    .rollout
+                    .as_ref()
+                    .is_some_and(|r| r.is_expired() || r.rolled_back())
+                && route.plugin_config.as_ref().is_none_or(|c| {
+                    !c.lookup("enabled")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+                });
+            let primary_backend = route
+                .rollout
+                .as_ref()
+                .and_then(|r| r.fallback_backend())
+                .or_else(|| {
+                    route.settings.gateway.as_ref().and_then(|g| {
+                        g.backends
+                            .iter()
+                            .filter_map(|(b, w)| b.as_deref().map(|k| (k, *w)))
+                            .max_by_key(|(_, w)| *w)
+                            .map(|(k, _)| k)
+                    })
+                });
+            let selected_key = ctx.backend.as_deref().unwrap_or("");
+            let is_canary = active_experiment
+                && primary_backend.is_some_and(|base| !base.is_empty() && base != selected_key);
+            ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
+            ctx.staining.variant = backend
+                .tags
+                .variant
+                .clone()
+                .or_else(|| Some(backend.hostname.clone()));
+            ctx.staining.version = backend.tags.version.clone();
+            ctx.staining.commit = backend.tags.commit.clone();
+            if active_experiment {
+                ctx.staining.warmup = route.settings.experiment.is_warming_up_now();
+                ctx.staining.experiment_id = route
+                    .plugin_config
+                    .as_ref()
+                    .and_then(|c| c.lookup("experiment_id").map(str::to_owned))
+                    .or_else(|| route.settings.experiment.experiment_id.clone())
+                    .or_else(|| {
+                        route
+                            .rollout
+                            .as_ref()
+                            .and_then(|r| r.policy.experiment_id.clone())
+                    });
+                ctx.staining.agent_task_id = route
+                    .plugin_config
+                    .as_ref()
+                    .and_then(|c| c.lookup("agent_task_id").map(str::to_owned))
+                    .or_else(|| route.settings.experiment.agent_task_id.clone())
+                    .or_else(|| {
+                        route
+                            .rollout
+                            .as_ref()
+                            .and_then(|r| r.policy.agent_task_id.clone())
+                    });
+            }
+            if is_canary
+                && (route.settings.experiment.force_trace_sample
+                    || route
+                        .rollout
+                        .as_ref()
+                        .is_some_and(|r| r.policy.force_trace_sample))
+            {
+                let trace = ctx.trace.get_or_insert_with(|| {
+                    Box::new(crate::otlp::trace::Trace::new_forced_sample())
+                });
+                if trace.upstream.is_none() {
+                    trace.upstream = Some(trace.client(
+                        &ctx.request.method,
+                        ctx.backend.as_deref().unwrap_or("-"),
+                        "proxy",
+                    ));
+                }
+                trace.force_sample();
+            }
+            apply_staining_headers(&mut request.headers, &ctx.staining)?;
+        }
         if let Some(trace) = &ctx.trace
-            && trace.enabled
+            && trace.should_inject()
             && let Some(span) = &trace.upstream
         {
             request.remove_header("tracestate");
@@ -787,6 +1142,15 @@ impl Proxy {
         headers: &http::HeaderMap,
         ctx: &mut Context,
     ) -> Result<Vec<script::HeaderOp>> {
+        let Some(route) = ctx.route.clone() else {
+            return Ok(Vec::new());
+        };
+        if self.should_bypass_script(&route) {
+            ctx.execution = None;
+            ctx.plugin_permit.take();
+            ctx.tenant_plugin.take();
+            return Ok(Vec::new());
+        }
         let resp_outcome = if let Some(mut execution) = ctx.execution.take() {
             self.shared.telemetry.plugin_calls.inc();
             let result = {
@@ -797,12 +1161,14 @@ impl Proxy {
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
             Some(result)
-        } else if let Some(route) = ctx.route.clone()
-            && let Some(plugin) = &route.script
+        } else if let Some(plugin) = &route.script
             && plugin.abi == script::PluginAbi::V2
             && plugin.has_response_hook
         {
-            self.acquire_plugin(ctx)?;
+            if let Err(err) = self.acquire_plugin(ctx) {
+                self.apply_script_error_mode(ctx, &route, "budget", err, false)?;
+                return Ok(Vec::new());
+            }
             self.shared.telemetry.plugin_calls.inc();
             let result = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
@@ -819,13 +1185,23 @@ impl Proxy {
         } else {
             None
         };
-        if let Some(result) = resp_outcome {
-            let resp_outcome = result.map_err(|e| {
-                self.shared.telemetry.plugin_errors.inc();
-                log::error!("response plugin: {e:#}");
-                error(500, "response plugin failed")
-            })?;
-            if let Some(route) = ctx.route.clone() {
+        let Some(result) = resp_outcome else {
+            return Ok(Vec::new());
+        };
+        let caps = &route.settings.script_policy.capabilities;
+        let validated = result.and_then(|outcome| {
+            for op in &outcome.edits {
+                if caps.is_header_protected(op.name()) {
+                    anyhow::bail!(
+                        "capability: modifying protected response header {} forbidden",
+                        op.name()
+                    );
+                }
+            }
+            Ok(outcome)
+        });
+        match validated {
+            Ok(resp_outcome) => {
                 self.record_plugin_effects(
                     ctx,
                     &route,
@@ -834,10 +1210,21 @@ impl Proxy {
                     &resp_outcome.trace_attrs,
                     &resp_outcome.metrics,
                 );
+                Ok(resp_outcome.edits)
             }
-            Ok(resp_outcome.edits)
-        } else {
-            Ok(Vec::new())
+            Err(e) => {
+                let reason = classify_plugin_error(&e);
+                self.shared.telemetry.plugin_errors.inc();
+                log::error!("response plugin {} ({reason}): {e:#}", route.id);
+                self.apply_script_error_mode(
+                    ctx,
+                    &route,
+                    reason,
+                    error(500, "response plugin failed"),
+                    false,
+                )?;
+                Ok(Vec::new())
+            }
         }
     }
 

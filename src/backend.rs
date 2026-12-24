@@ -156,6 +156,16 @@ struct FixedEndpoint {
     handles: [Arc<WorkerLeaseHandle>; ACTIVE_SHARDS],
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackendTags {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Backend {
     pub endpoints: Vec<Endpoint>,
@@ -166,13 +176,17 @@ pub struct Backend {
     pub origins: Vec<Origin>,
     pub ca_pem: Option<String>,
     pub profile: crate::upstream::Transport,
+    pub tags: BackendTags,
     cursor: AtomicU64,
     counters: Arc<BackendCounters>,
     endpoint_count: AtomicUsize,
+    cached_health: AtomicU64,
     pool: Mutex<Pool>,
     fast_selection: arc_swap::ArcSwapOption<Selection>,
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
     http_probe_client: OnceLock<reqwest::Client>,
+    http_mirror_client: OnceLock<reqwest::Client>,
+    tls_mirror_client: Mutex<Option<(String, SocketAddr, reqwest::Client)>>,
 }
 #[derive(Debug)]
 struct Pool {
@@ -329,13 +343,17 @@ impl Backend {
             origins: vec![],
             ca_pem: None,
             profile: Default::default(),
+            tags: BackendTags::default(),
             cursor: AtomicU64::new(0),
             counters: Arc::new(BackendCounters::default()),
             endpoint_count: AtomicUsize::new(pool.endpoints.len()),
+            cached_health: AtomicU64::new(u64::MAX),
             pool: Mutex::new(pool),
             fast_selection: arc_swap::ArcSwapOption::empty(),
             fixed_endpoint: OnceLock::new(),
             http_probe_client: OnceLock::new(),
+            http_mirror_client: OnceLock::new(),
+            tls_mirror_client: Mutex::new(None),
         }
     }
     pub(crate) fn resolve_origins(
@@ -380,6 +398,7 @@ impl Backend {
             .clone();
         result.ca_pem = self.ca_pem.clone();
         result.profile = self.profile.clone();
+        result.tags = self.tags.clone();
         result
     }
     pub(crate) fn transport_shared_limits(
@@ -441,6 +460,7 @@ impl Backend {
             && self.origins == previous.origins
             && self.ca_pem == previous.ca_pem
             && self.profile.pool_key() == previous.profile.pool_key()
+            && self.tags == previous.tags
     }
     pub fn record_result(
         &self,
@@ -457,8 +477,106 @@ impl Backend {
     }
     pub fn diagnostic(&self) -> serde_json::Value {
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"active":self.counters.active.load(),
+        serde_json::json!({"tls":self.tls,"hostname":self.hostname,"options":self.options,"origins":self.origins,"tags":self.tags,"active":self.counters.active.load(),
             "endpoints":pool.endpoints.iter().map(|(e,s)| { let h=s.health.lock().unwrap_or_else(|e|e.into_inner()); serde_json::json!({"address":e.address,"weight":e.weight,"active":s.active.load(),"failures":h.failures,"active_health":h.active_ok,"ejected":h.blocked_until.is_some_and(|t|t>Instant::now())}) }).collect::<Vec<_>>()})
+    }
+    /// Exact lock-free O(1) routing-health check backed by a revision-stamped
+    /// single-word atomic cache. Falls back to `observation()` only on cache miss
+    /// or while any endpoint has an active wall-clock passive cooldown.
+    #[inline]
+    pub fn is_healthy_for_routing(&self) -> bool {
+        if self.options.max_inflight > 0 && self.counters.active.load() >= self.options.max_inflight
+        {
+            return false;
+        }
+        let rev = self.counters.health_revision.load(Ordering::Acquire);
+        let packed = self.cached_health.load(Ordering::Acquire);
+        if (packed >> 2) == rev && (packed & 2) == 0 {
+            return (packed & 1) == 1;
+        }
+        self.is_healthy_for_routing_slow()
+    }
+
+    #[cold]
+    fn is_healthy_for_routing_slow(&self) -> bool {
+        let rev_before = self.counters.health_revision.load(Ordering::Acquire);
+        let obs = self.observation();
+        let rev_after = self.counters.health_revision.load(Ordering::Acquire);
+        if rev_before == rev_after {
+            let state = if obs.ejected > 0 {
+                2
+            } else {
+                u64::from(obs.eligible > 0)
+            };
+            self.cached_health
+                .store((rev_after << 2) | state, Ordering::Release);
+        }
+        obs.eligible > 0
+            && (self.options.max_inflight == 0 || obs.active < self.options.max_inflight)
+    }
+
+    /// Returns a pooled `reqwest::Client` suitable for async traffic mirroring to `address`,
+    /// caching plain HTTP clients lock-free in `OnceLock` and TLS clients by `(server_name, addr)`.
+    pub(crate) fn mirror_client(
+        &self,
+        transport: &crate::upstream::Transport,
+        server_name: Option<&str>,
+        address: SocketAddr,
+    ) -> Result<reqwest::Client> {
+        let same_profile = transport.pool_key() == self.profile.pool_key();
+        if !self.tls && same_profile {
+            if let Some(client) = self.http_mirror_client.get() {
+                return Ok(client.clone());
+            }
+            let mut builder = transport
+                .client_builder_for(false)?
+                .pool_max_idle_per_host(16);
+            if transport.protocol == crate::upstream::Protocol::Http2 {
+                builder = builder.http2_prior_knowledge();
+            }
+            let client = builder.build()?;
+            let _ = self.http_mirror_client.set(client.clone());
+            return Ok(client);
+        }
+        if self.tls
+            && same_profile
+            && let Some(sni) = server_name
+        {
+            let guard = self
+                .tls_mirror_client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_sni, cached_addr, client)) = guard.as_ref()
+                && cached_sni == sni
+                && *cached_addr == address
+            {
+                return Ok(client.clone());
+            }
+        }
+        let mut builder = transport
+            .client_builder_for(self.tls)?
+            .pool_max_idle_per_host(if same_profile { 16 } else { 0 });
+        if self.tls
+            && let Some(sni) = server_name
+            && sni.parse::<std::net::IpAddr>().is_err()
+        {
+            builder = builder.resolve(sni, address);
+        }
+        if transport.protocol == crate::upstream::Protocol::Http2 {
+            builder = builder.http2_prior_knowledge();
+        }
+        let client = builder.build()?;
+        if self.tls
+            && same_profile
+            && let Some(sni) = server_name
+        {
+            *self
+                .tls_mirror_client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some((sni.to_owned(), address, client.clone()));
+        }
+        Ok(client)
     }
     #[cfg(test)]
     pub(crate) fn active(&self) -> usize {
@@ -651,6 +769,9 @@ impl Backend {
                 .collect();
             self.endpoint_count
                 .store(pool.endpoints.len(), Ordering::Relaxed);
+            self.counters
+                .health_revision
+                .fetch_add(1, Ordering::Release);
             pool.selection = None;
             self.fast_selection.store(None);
             pool.swrr_primary.clear();

@@ -55,7 +55,11 @@ impl Admission {
         }
         .map_err(|error| (503, error.to_string()))
     }
-    async fn validate(&self, path: &str, request: &Value) -> Result<Vec<String>, (u16, String)> {
+    pub(crate) async fn validate(
+        &self,
+        path: &str,
+        request: &Value,
+    ) -> Result<Vec<String>, (u16, String)> {
         let is_gateway_resource = (request["kind"]["group"] == "gateway.networking.k8s.io"
             && matches!(
                 request["kind"]["kind"].as_str(),
@@ -65,7 +69,8 @@ impl Admission {
                 && request["kind"]["kind"] == crate::gateway::route_policy::POLICY_KIND
                 && request["kind"]["version"]
                     .as_str()
-                    .is_none_or(crate::gateway::route_policy::is_supported_version));
+                    .is_none_or(crate::gateway::route_policy::is_supported_version))
+            || (request["kind"]["group"] == "" && request["kind"]["kind"] == "ConfigMap");
         let is_ingress_resource =
             request["kind"]["group"] == "networking.k8s.io" && request["kind"]["kind"] == "Ingress";
         let gateway = match path {
@@ -167,7 +172,7 @@ mod tests {
         Arc::new(serde_json::from_value(value).unwrap())
     }
 
-    fn setup_gateway_shared() -> Arc<Shared> {
+    fn setup_gateway_parts() -> (Arc<Shared>, Resources, Options) {
         let listeners = vec![
             Listener {
                 address: "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
@@ -276,8 +281,13 @@ mod tests {
             upload_temp_dir: None,
             artifact_policy: Default::default(),
         };
-        *shared.gateway_preview.lock().unwrap() = Some(PreviewInput::for_test(options, resources));
-        shared
+        *shared.gateway_preview.lock().unwrap() =
+            Some(PreviewInput::for_test(options.clone(), resources.clone()));
+        (shared, resources, options)
+    }
+
+    fn setup_gateway_shared() -> Arc<Shared> {
+        setup_gateway_parts().0
     }
 
     #[tokio::test]
@@ -407,5 +417,165 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(wrong_ep.0, 400);
+    }
+
+    #[tokio::test]
+    async fn gateway_configmap_admission_service_tags_weight0_and_kill_switch() {
+        let (shared, mut resources, options) = setup_gateway_parts();
+        let svc = |name: &str, uid: &str, labels: Value| {
+            dyn_obj(json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": name, "namespace": "app", "uid": uid, "labels": labels},
+                "spec": {"ports": [{"port": 8080, "targetPort": 8080}]}
+            }))
+        };
+        let ep = |name: &str, uid: &str, ip: &str| {
+            dyn_obj(json!({
+                "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+                "metadata": {"name": format!("{name}-ep"), "namespace": "app",
+                    "labels": {"kubernetes.io/service-name": name},
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": uid}]},
+                "addressType": "IPv4", "ports": [{"port": 8080}],
+                "endpoints": [{"addresses": [ip], "conditions": {"ready": true}}]
+            }))
+        };
+        resources.insert("Service".into(), vec![
+            svc("query-v1", "svc-v1", json!({"app.kubernetes.io/version": "v1.59.1", "rgnix.io/variant": "baseline", "rgnix.io/git-sha": "4f38c28"})),
+            svc("query-v2", "svc-v2", json!({"app.kubernetes.io/version": "v1.59.2", "rgnix.io/variant": "candidate-v2"})),
+        ]);
+        resources.insert(
+            "EndpointSlice".into(),
+            vec![
+                ep("query-v1", "svc-v1", "10.0.0.11"),
+                ep("query-v2", "svc-v2", "10.0.0.12"),
+            ],
+        );
+        resources.insert("HTTPRoute".into(), vec![dyn_obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+            "metadata": {"name": "query-node", "namespace": "app", "uid": "rt-query"},
+            "spec": {"parentRefs": [{"name": "edge", "namespace": "edge"}],
+                "rules": [{"backendRefs": [{"name": "query-v1", "port": 8080, "weight": 100}, {"name": "query-v2", "port": 8080, "weight": 0}]}]}
+        }))]);
+        resources.insert("RoutePolicy".into(), vec![dyn_obj(json!({
+            "apiVersion": "rgnix.io/v1beta1", "kind": "RoutePolicy",
+            "metadata": {"name": "query-policy", "namespace": "app", "uid": "rp-query"},
+            "spec": {
+                "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "query-node"}],
+                "traffic": {"revision": "exp-001", "maxExperimentTtl": "2h",
+                    "backends": [{"service": "query-v1:8080", "weight": 100}, {"service": "query-v2:8080", "weight": 0}]},
+                "script": {
+                    "configMapRef": "query-rgl", "key": "route.rgl",
+                    "configRef": {"configMapRef": "query-rgl", "key": "params.json"},
+                    "strictNullCheck": true, "onError": "failOpen",
+                    "capabilities": {"allowReply": false, "allowPathRewrite": false, "allowMirror": true, "maxMirrorsPerRequest": 2, "protectedHeaders": ["authorization"]}
+                }
+            }
+        }))]);
+        let exp_1h = (chrono::Utc::now() + chrono::Duration::seconds(3600)).to_rfc3339();
+        let valid_cm = json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "query-rgl", "namespace": "app", "uid": "cm-1"},
+            "data": {
+                "route.rgl": "function on_request()\n if backend.healthy(\"query-v2:8080\") then route.add_mirror(\"query-v2:8080\") end\n return route.pass()\nend\n",
+                "params.json": format!("{{\"enabled\": true, \"mode\": \"shadow\", \"expires_at\": \"{exp_1h}\"}}")
+            }
+        });
+        resources.insert("ConfigMap".into(), vec![dyn_obj(valid_cm.clone())]);
+
+        let preview_input = PreviewInput::for_test(options.clone(), resources.clone());
+        let mut build_history = crate::gateway::build::History::default();
+        build_history.strict.insert("rt-query".into());
+        let (built, _) = crate::gateway::build::build(&resources, &options, &shared, build_history);
+        let route = built
+            .snapshot
+            .hosts
+            .iter()
+            .flat_map(|h| &h.routes)
+            .find(|r| r.id.starts_with("app/query-node:"))
+            .expect("route built");
+        assert!(
+            route.allowed_backends.contains_key("query-v1:8080")
+                && route.allowed_backends.contains_key("query-v2:8080")
+        );
+        let v1_tags = &built.snapshot.backends[&route.allowed_backends["query-v1:8080"]].tags;
+        assert_eq!(
+            (
+                v1_tags.variant.as_deref(),
+                v1_tags.version.as_deref(),
+                v1_tags.commit.as_deref()
+            ),
+            (Some("baseline"), Some("v1.59.1"), Some("4f38c28"))
+        );
+        assert_eq!(
+            built.snapshot.backends[&route.allowed_backends["query-v2:8080"]]
+                .tags
+                .variant
+                .as_deref(),
+            Some("candidate-v2")
+        );
+        assert!(!route.settings.experiment.experiments_disabled);
+
+        // Gateway Kill Switch
+        let mut kill_res = resources.clone();
+        kill_res.upsert("Gateway", dyn_obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1", "annotations": {"rgnix.io/experiments-disabled": "true"}},
+            "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
+        })));
+        let mut kill_hist = crate::gateway::build::History::default();
+        kill_hist.strict.insert("rt-query".into());
+        let (killed, _) = crate::gateway::build::build(&kill_res, &options, &shared, kill_hist);
+        assert!(
+            killed
+                .snapshot
+                .hosts
+                .iter()
+                .flat_map(|h| &h.routes)
+                .find(|r| r.id.starts_with("app/query-node:"))
+                .unwrap()
+                .settings
+                .experiment
+                .experiments_disabled
+        );
+
+        // ConfigMap Admission Webhook
+        *shared.gateway_preview.lock().unwrap() = Some(preview_input);
+        let admission = Admission {
+            shared: shared.clone(),
+            controller_user: None,
+        };
+        let cm_review = |uid: &str, obj: Value| json!({"uid": uid, "kind": {"group": "", "version": "v1", "kind": "ConfigMap"}, "operation": "UPDATE", "namespace": "app", "object": obj});
+
+        assert!(
+            admission
+                .validate("/admission/gateway", &cm_review("cm-ok", valid_cm))
+                .await
+                .is_ok()
+        );
+
+        let bad_rgl = admission.validate("/admission/gateway", &cm_review("cm-bad-rgl", json!({
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "query-rgl", "namespace": "app"},
+            "data": {"route.rgl": "function on_request()\n local h = req.header(\"x\")\n if str.starts_with(h, \"a\") then return route.pass() end\n return route.pass()\nend", "params.json": format!("{{\"enabled\": true, \"expires_at\": \"{exp_1h}\"}}")}
+        }))).await.unwrap_err();
+        assert_eq!(bad_rgl.0, 422);
+        assert!(bad_rgl.1.contains("RGL_NULLABLE_USE"));
+
+        let missing_ttl = admission.validate("/admission/gateway", &cm_review("cm-no-ttl", json!({
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "query-rgl", "namespace": "app"},
+            "data": {"route.rgl": "function on_request() return route.pass() end", "params.json": "{\"enabled\": true}"}
+        }))).await.unwrap_err();
+        assert_eq!(missing_ttl.0, 422);
+        assert!(missing_ttl.1.contains("maxExperimentTtl"));
+
+        let over_ttl = admission.validate("/admission/gateway", &cm_review("cm-over-ttl", json!({
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "query-rgl", "namespace": "app"},
+            "data": {"route.rgl": "function on_request() return route.pass() end", "params.json": "{\"enabled\": true, \"expires_at\": \"2099-01-01T00:00:00Z\"}"}
+        }))).await.unwrap_err();
+        assert_eq!(over_ttl.0, 422);
+        assert!(over_ttl.1.contains("maxExperimentTtl"));
+
+        assert!(admission.validate("/admission/gateway", &cm_review("cm-unrelated", json!({
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "other-app-config", "namespace": "app"}, "data": {"foo": "bar"}
+        }))).await.is_ok());
     }
 }

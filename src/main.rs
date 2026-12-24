@@ -222,6 +222,13 @@ enum Command {
     },
     /// Start the built-in RGL Language Server (JSON-RPC over stdio) for editors such as VS Code.
     Lsp,
+    /// Agent-oriented RGL contract inspection and unified verification gate.
+    Rgl {
+        #[command(subcommand)]
+        command: RglCommand,
+    },
+    /// Start the built-in MCP (Model Context Protocol) JSON-RPC server over stdio.
+    Mcp,
     Ingress {
         #[arg(long, default_value = "rgnix")]
         ingress_class: String,
@@ -229,6 +236,68 @@ enum Command {
         common: ControllerArgs,
     },
 }
+#[derive(Subcommand)]
+enum RglCommand {
+    /// Inspect a Kubernetes Gateway route contract (allowed backends, Service version tags, RGL API, guardrails, live status).
+    Inspect {
+        #[arg(long)]
+        route: Option<String>,
+        #[arg(long)]
+        k8s_namespace: Option<String>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        admin_url: Option<String>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+    },
+    /// Unified verification gate for RGL scripts or scriptless declarative params.json rules.
+    Verify {
+        source: Option<PathBuf>,
+        #[arg(long)]
+        params: Option<PathBuf>,
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        strict: bool,
+        #[arg(long)]
+        tests: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        fuzz: usize,
+        #[arg(long, default_value_t = 50.0)]
+        max_fuel_pct: f64,
+        #[arg(long)]
+        before: Option<PathBuf>,
+        #[arg(long)]
+        before_params: Option<PathBuf>,
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        #[arg(long)]
+        validate_admin_url: Option<String>,
+        #[arg(long)]
+        validate_token_file: Option<PathBuf>,
+        #[arg(long)]
+        validate_ca_file: Option<PathBuf>,
+        #[arg(long)]
+        validate_manifest: Option<PathBuf>,
+    },
+    /// Wait for Gateway convergence purely via Kubernetes RoutePolicy.status (no admin HTTP access needed).
+    Wait {
+        #[arg(long)]
+        k8s_namespace: String,
+        #[arg(long)]
+        route_policy: String,
+        #[arg(long)]
+        expected_sha256: String,
+        #[arg(long, default_value_t = 1)]
+        replicas: usize,
+        #[arg(long, default_value_t = 60)]
+        timeout_seconds: u64,
+    },
+}
+
 fn main() -> Result<()> {
     rgnix::tls_policy::init_crypto_provider();
     rgnix::logging::init()?;
@@ -453,6 +522,121 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Lsp => script::tools::run_lsp(),
+        Command::Mcp => script::agent::run_mcp(),
+        Command::Rgl { command } => match command {
+            RglCommand::Inspect {
+                route,
+                k8s_namespace,
+                manifest,
+                admin_url,
+                token_file,
+                ca_file,
+            } => {
+                let contract = if let Some(path) = manifest {
+                    script::agent::inspect_route_from_manifest(&path, route.as_deref())?
+                } else if let Some(ns) = k8s_namespace {
+                    let route = route.context("--route is required with --k8s-namespace")?;
+                    script::agent::inspect_route_from_k8s(&ns, &route)?
+                } else if let Some(url) = admin_url {
+                    let route = route.context("--route is required with --admin-url")?;
+                    script::agent::inspect_route_from_admin(
+                        &url,
+                        token_file.as_deref(),
+                        ca_file.as_deref(),
+                        &route,
+                    )?
+                } else {
+                    anyhow::bail!("provide --k8s-namespace, --manifest, or --admin-url");
+                };
+                println!("{}", serde_json::to_string_pretty(&contract)?);
+                Ok(())
+            }
+            RglCommand::Verify {
+                source,
+                params,
+                contract,
+                strict,
+                tests,
+                fuzz,
+                max_fuel_pct,
+                before,
+                before_params,
+                corpus,
+                validate_admin_url,
+                validate_token_file,
+                validate_ca_file,
+                validate_manifest,
+            } => {
+                fn read_json<T: serde::de::DeserializeOwned>(
+                    path: Option<&std::path::Path>,
+                    limit: usize,
+                ) -> Result<Option<T>> {
+                    path.map(|p| {
+                        Ok(serde_json::from_slice(&script::agent::read_bounded(
+                            p, limit,
+                        )?)?)
+                    })
+                    .transpose()
+                }
+                let src = source
+                    .as_deref()
+                    .map(script::read_source)
+                    .transpose()?
+                    .unwrap_or_default();
+                let report = script::agent::verify_rgl(script::agent::VerifyInput {
+                    source: src,
+                    params: read_json(params.as_deref(), 256 * 1024)?,
+                    contract: read_json(contract.as_deref(), 4 * 1024 * 1024)?,
+                    strict,
+                    tests: read_json(tests.as_deref(), 4 * 1024 * 1024)?,
+                    fuzz_cases: fuzz,
+                    max_fuel_pct,
+                    before_source: before.as_deref().map(script::read_source).transpose()?,
+                    before_params: read_json(before_params.as_deref(), 256 * 1024)?,
+                    corpus: corpus
+                        .as_deref()
+                        .map(|p| {
+                            script::agent::parse_corpus_bytes(&script::agent::read_bounded(
+                                p,
+                                16 * 1024 * 1024,
+                            )?)
+                        })
+                        .transpose()?,
+                    validate_admin_url,
+                    validate_token_file,
+                    validate_ca_file,
+                    validate_manifest_yaml: validate_manifest
+                        .as_deref()
+                        .map(|p| {
+                            Ok::<_, anyhow::Error>(String::from_utf8(script::agent::read_bounded(
+                                p,
+                                4 * 1024 * 1024,
+                            )?)?)
+                        })
+                        .transpose()?,
+                })?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                anyhow::ensure!(report.ok, "RGL verification failed");
+                Ok(())
+            }
+            RglCommand::Wait {
+                k8s_namespace,
+                route_policy,
+                expected_sha256,
+                replicas,
+                timeout_seconds,
+            } => {
+                let res = script::agent::wait_ready_from_k8s(
+                    &k8s_namespace,
+                    &route_policy,
+                    &expected_sha256,
+                    replicas,
+                    timeout_seconds,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                Ok(())
+            }
+        },
         Command::Check {
             config: path,
             engine,

@@ -54,6 +54,7 @@ fn test_req(host: &str, path: &str, query: &str, headers: BTreeMap<String, Strin
         headers: RequestHeaders::from(headers),
         claims: BTreeMap::new(),
         body: None,
+        backend_health: BTreeMap::new(),
     }
 }
 

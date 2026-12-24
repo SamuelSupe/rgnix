@@ -200,13 +200,18 @@ impl Action {
         // Only policy-free routes can omit the original request view. A later
         // snapshot must re-evaluate this gate before publishing its execution plan.
         if route.script.as_ref().is_some_and(|s| {
-            (s.abi != crate::script::PluginAbi::V2 && s.fast_request.is_none())
+            (s.abi != crate::script::PluginAbi::V2
+                && !s
+                    .fast_request
+                    .as_deref()
+                    .is_some_and(|f| f.is_plain_eligible()))
                 || s.has_response_hook
         }) || (route.script.is_some() && s.proxy.cache.is_some())
             || s.body_policy.inspection != crate::body::Inspection::Off
             || route.tenant.is_some()
             || route.rollout.is_some()
             || s.gateway.is_some()
+            || s.experiment.declarative.is_some()
             || s.access_log.is_some()
             || !s.identity.trusted.is_empty()
             || !s.identity.access.is_empty()
@@ -1139,6 +1144,7 @@ fn eval_plain_script<'a>(
         now_ms,
         headers: crate::script::RequestHeaders::from_http(request.headers()),
         body: None,
+        backend_health: Default::default(),
     });
     listener.shared.telemetry.plugin_calls.inc();
     let outcome = {

@@ -1,6 +1,6 @@
 # 发行流程与签名
 
-当前稳定版为 [v1.1.0](releases/v1.1.0.md)。可以[下载 Linux 安装包、Helm Chart 和校验文件](https://github.com/SamuelSupe/rgnix/releases/tag/v1.1.0)，也可以查看[该标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.1.0+event%3Apush)。可选的上传限制见 [v1.0.2 版本说明](releases/v1.0.2.md)。
+当前稳定版为 [v2.0.0](releases/v2.0.0.md)。可以[下载 Linux 安装包、Helm Chart 和校验文件](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0)，也可以查看[该标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush)。可选的上传限制见 [v1.0.2 版本说明](releases/v1.0.2.md)。
 
 从 v0.3.0 起，`Release` 工作流会构建 Linux amd64 和 arm64 原生安装包、多平台镜像及 OCI Helm Chart。v0.2.0 的现有产物保持不变。所有 0.x 版本在 GitHub 上均标为预览版。
 

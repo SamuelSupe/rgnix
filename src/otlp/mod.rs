@@ -1,5 +1,5 @@
 mod config;
-mod propagation;
+pub(crate) mod propagation;
 mod record;
 pub mod trace;
 pub use config::Options;

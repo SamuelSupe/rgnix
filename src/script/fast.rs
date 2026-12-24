@@ -1,28 +1,24 @@
-//! Zero-Wasmtime native evaluator for pure deterministic RGL `on_request` policies.
-//!
-//! Compiles side-effect-bounded RGL request scripts (header/method/path/query/host checks,
-//! local variables, `if/elseif/else`, header/path/query edits, and `route.pass`/`route.proxy`/`resp.reply`)
-//! directly into pre-validated HTTP primitives (`HeaderName`, `HeaderValue`, `StatusCode`, `Bytes`)
-//! when `on_response` is absent. Complex RGL scripts (loops, regex, claims, body inspection, logging,
-//! metrics, config lookup) return `None` from `compile()` and execute through Wasmtime unchanged.
+//! Zero-Wasmtime, zero-copy native evaluator for deterministic RGL `on_request` policies.
 
 use super::{
+    PluginConfig, RequestData, RequestHeaders, RequestOutcome, json,
     syntax::{self, Expr, Stmt},
     validate_header_edit, validate_header_edit_for, validate_rewrite_uri,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug)]
-pub enum FastValue {
+enum FastValue<'a> {
     Int(i64),
     Bool(bool),
-    Str(Option<String>),
+    Str(Option<Cow<'a, str>>),
     Nil,
 }
 
-impl FastValue {
+impl<'a> FastValue<'a> {
     #[inline]
     fn truthy(&self) -> bool {
         match self {
@@ -32,50 +28,109 @@ impl FastValue {
             Self::Str(None) | Self::Nil => false,
         }
     }
-
     #[inline]
     fn as_str(&self) -> Option<&str> {
         match self {
-            Self::Str(s) => s.as_deref(),
+            Self::Str(Some(s)) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ReqField {
+    Method,
+    Path,
+    Query,
+    Host,
+    RemoteAddr,
+    BodyComplete,
+    BodyTruncated,
+    BodyLen,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LookupKind {
+    Arg,
+    Cookie,
+    Claim,
+    JsonString,
+    ConfigGet,
+    BackendHealthy,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TypedKind {
+    JsonInt,
+    JsonBool,
+    ConfigInt,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnOp {
+    Not,
+    Neg,
+    StrLen,
+    StrLower,
+    StrTrim,
+    StrHash,
+    StrIntToStr,
+    BodyContains,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BinOp {
+    Eq,
+    Ne,
+    And,
+    Or,
+    Concat,
+    StartsWith,
+    EndsWith,
+    Contains,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 #[derive(Clone, Debug)]
-pub enum FastExpr {
+enum FastExpr {
     Int(i64),
     Bool(bool),
     Str(String),
     Nil,
     Local(usize),
-    Method,
-    Path,
-    Query,
-    Host,
+    Field(ReqField),
     Header(HeaderName),
-    Not(Box<FastExpr>),
-    Eq(Box<FastExpr>, Box<FastExpr>),
-    Ne(Box<FastExpr>, Box<FastExpr>),
-    And(Box<FastExpr>, Box<FastExpr>),
-    Or(Box<FastExpr>, Box<FastExpr>),
-    Concat(Box<FastExpr>, Box<FastExpr>),
-    StartsWith(Box<FastExpr>, Box<FastExpr>),
-    EndsWith(Box<FastExpr>, Box<FastExpr>),
-    Contains(Box<FastExpr>, Box<FastExpr>),
-    StrLen(Box<FastExpr>),
-    StrLower(Box<FastExpr>),
-    StrTrim(Box<FastExpr>),
+    Lookup(LookupKind, String),
+    OrDefault(Box<FastExpr>, Box<FastExpr>),
+    TypedDefault(TypedKind, String, Box<FastExpr>),
+    CohortBucket(Box<FastExpr>, Box<FastExpr>, Box<FastExpr>),
+    Un(UnOp, Box<FastExpr>),
+    Bin(BinOp, Box<FastExpr>, Box<FastExpr>),
 }
 
 #[derive(Clone, Debug)]
-pub enum HeaderValSpec {
+enum HeaderValSpec {
     Const(HeaderValue),
     Dynamic(FastExpr),
 }
 
 #[derive(Clone, Debug)]
-pub enum FastDecision {
+enum FastDecision {
     Pass,
     Proxy(Box<str>),
     Reply { status: StatusCode, body: Bytes },
@@ -102,7 +157,7 @@ pub struct FastEvalResult<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub enum FastStmt {
+enum FastStmt {
     Local(usize, FastExpr),
     If(Vec<(FastExpr, Vec<FastStmt>)>, Vec<FastStmt>),
     SetHeader {
@@ -112,6 +167,8 @@ pub enum FastStmt {
     RemoveHeader(HeaderName),
     SetPath(FastExpr),
     SetQuery(FastExpr),
+    AddMirror(FastExpr),
+    SetReason(FastExpr),
     Return(Option<FastDecision>),
 }
 
@@ -122,6 +179,8 @@ pub struct FastRequestPlan {
     uses_path: bool,
     uses_query: bool,
     mutates_uri: bool,
+    mutates_headers: bool,
+    uses_extended: bool,
     body: Vec<FastStmt>,
 }
 
@@ -131,24 +190,29 @@ pub enum FastEvalError {
     BadHeaderEdit(String),
     NilString,
     StringTooLong,
+    InvalidArg(&'static str),
+    Arithmetic,
 }
 
 impl std::fmt::Display for FastEvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BadPathRewrite(msg) => write!(f, "invalid rewrite URI: {msg}"),
-            Self::BadHeaderEdit(msg) => write!(f, "invalid header edit: {msg}"),
+            Self::BadPathRewrite(m) => write!(f, "invalid rewrite URI: {m}"),
+            Self::BadHeaderEdit(m) => write!(f, "invalid header edit: {m}"),
             Self::NilString => f.write_str("nil string"),
             Self::StringTooLong => f.write_str("string exceeds 64 KiB"),
+            Self::InvalidArg(m) => f.write_str(m),
+            Self::Arithmetic => f.write_str("integer division or overflow"),
         }
     }
 }
 
-const MAX_FAST_NODES: usize = 128;
+const MAX_FAST_NODES: usize = 256;
 const MAX_FAST_HEADER_OPS: usize = 32;
 const MAX_FAST_LITERAL_BYTES: usize = 16 * 1024;
 const MAX_FAST_EVAL_BYTES: usize = super::HOST_LIMIT;
-const MAX_FAST_EVAL_OPS: usize = 256;
+const MAX_FAST_EVAL_OPS: usize = 512;
+const MAX_FAST_LOCALS: usize = 32;
 
 #[derive(Default)]
 struct LowerCtx {
@@ -161,6 +225,8 @@ struct LowerCtx {
     uses_path: bool,
     uses_query: bool,
     mutates_uri: bool,
+    mutates_headers: bool,
+    uses_extended: bool,
 }
 
 impl LowerCtx {
@@ -174,20 +240,25 @@ impl LowerCtx {
     }
     fn bump_header_op(&mut self) -> Option<()> {
         self.header_ops += 1;
+        self.mutates_headers = true;
         (self.header_ops <= MAX_FAST_HEADER_OPS).then_some(())
     }
-    fn resolve_local(&self, name: &str) -> Option<usize> {
-        self.locals.get(name).copied()
-    }
     fn declare_local(&mut self, name: &str) -> Option<usize> {
-        if self.next_slot >= 16 {
-            return None;
-        }
-        let idx = self.next_slot;
-        self.next_slot += 1;
-        self.locals.insert(name.to_owned(), idx);
-        Some(idx)
+        (self.next_slot < MAX_FAST_LOCALS).then(|| {
+            let idx = self.next_slot;
+            self.next_slot += 1;
+            self.locals.insert(name.to_owned(), idx);
+            idx
+        })
     }
+    fn ext<T>(&mut self, val: T) -> Option<T> {
+        self.uses_extended = true;
+        Some(val)
+    }
+}
+
+fn valid_json_ptr(ptr: &str) -> bool {
+    ptr.len() <= 1024 && ptr.bytes().filter(|b| *b == b'/').count() <= 32
 }
 
 fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Option<FastExpr> {
@@ -200,77 +271,187 @@ fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Option<FastExpr> {
             Some(FastExpr::Str(s.clone()))
         }
         Expr::Nil => Some(FastExpr::Nil),
-        Expr::Var(name) => ctx.resolve_local(name).map(FastExpr::Local),
-        Expr::Unary(op, inner) if op == "not" || op == "!" => {
-            Some(FastExpr::Not(Box::new(lower_expr(inner, ctx)?)))
+        Expr::Var(name) => ctx.locals.get(name).copied().map(FastExpr::Local),
+        Expr::Unary(op, inner) => {
+            let u = match op.as_str() {
+                "not" | "!" => UnOp::Not,
+                "-" => UnOp::Neg,
+                _ => return None,
+            };
+            Some(FastExpr::Un(u, Box::new(lower_expr(inner, ctx)?)))
         }
-        Expr::Binary(op, a, b) => match op.as_str() {
-            "==" => Some(FastExpr::Eq(
+        Expr::Binary(op, a, b) => {
+            let bin = match op.as_str() {
+                "==" => BinOp::Eq,
+                "~=" | "!=" => BinOp::Ne,
+                "and" | "&&" => BinOp::And,
+                "or" | "||" => BinOp::Or,
+                ".." => BinOp::Concat,
+                "+" => BinOp::Add,
+                "-" => BinOp::Sub,
+                "*" => BinOp::Mul,
+                "/" => BinOp::Div,
+                "%" => BinOp::Mod,
+                "<" => BinOp::Lt,
+                "<=" => BinOp::Le,
+                ">" => BinOp::Gt,
+                ">=" => BinOp::Ge,
+                _ => return None,
+            };
+            Some(FastExpr::Bin(
+                bin,
                 Box::new(lower_expr(a, ctx)?),
                 Box::new(lower_expr(b, ctx)?),
-            )),
-            "~=" | "!=" => Some(FastExpr::Ne(
-                Box::new(lower_expr(a, ctx)?),
-                Box::new(lower_expr(b, ctx)?),
-            )),
-            "and" | "&&" => Some(FastExpr::And(
-                Box::new(lower_expr(a, ctx)?),
-                Box::new(lower_expr(b, ctx)?),
-            )),
-            "or" | "||" => Some(FastExpr::Or(
-                Box::new(lower_expr(a, ctx)?),
-                Box::new(lower_expr(b, ctx)?),
-            )),
-            ".." => Some(FastExpr::Concat(
-                Box::new(lower_expr(a, ctx)?),
-                Box::new(lower_expr(b, ctx)?),
-            )),
-            _ => None,
-        },
+            ))
+        }
         Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
-            ("req.method", []) => Some(FastExpr::Method),
+            ("req.method", []) => Some(FastExpr::Field(ReqField::Method)),
             ("req.path", []) => {
                 ctx.uses_path = true;
-                Some(FastExpr::Path)
+                Some(FastExpr::Field(ReqField::Path))
             }
             ("req.query", []) => {
                 ctx.uses_query = true;
-                Some(FastExpr::Query)
+                Some(FastExpr::Field(ReqField::Query))
             }
             ("req.host", []) => {
                 ctx.uses_host = true;
-                Some(FastExpr::Host)
+                Some(FastExpr::Field(ReqField::Host))
             }
+            ("req.remote_addr", []) => ctx.ext(FastExpr::Field(ReqField::RemoteAddr)),
+            ("req.body_complete", []) => ctx.ext(FastExpr::Field(ReqField::BodyComplete)),
+            ("req.body_truncated", []) => ctx.ext(FastExpr::Field(ReqField::BodyTruncated)),
+            ("req.body_len", []) => ctx.ext(FastExpr::Field(ReqField::BodyLen)),
             ("req.header", [Expr::Str(k)]) => {
-                let hn = HeaderName::from_bytes(k.as_bytes()).ok()?;
-                Some(FastExpr::Header(hn))
+                Some(FastExpr::Header(HeaderName::from_bytes(k.as_bytes()).ok()?))
             }
-            ("str.eq", [a, b]) => Some(FastExpr::Eq(
+            ("req.header_or", [Expr::Str(k), def]) => {
+                let hn = HeaderName::from_bytes(k.as_bytes()).ok()?;
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::OrDefault(
+                    Box::new(FastExpr::Header(hn)),
+                    Box::new(d),
+                ))
+            }
+            ("req.arg", [Expr::Str(k)]) if k.len() <= 256 => {
+                ctx.uses_query = true;
+                ctx.ext(FastExpr::Lookup(LookupKind::Arg, k.clone()))
+            }
+            ("req.arg_or", [Expr::Str(k), def]) if k.len() <= 256 => {
+                ctx.uses_query = true;
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::OrDefault(
+                    Box::new(FastExpr::Lookup(LookupKind::Arg, k.clone())),
+                    Box::new(d),
+                ))
+            }
+            ("req.cookie", [Expr::Str(k)]) if k.len() <= 256 => {
+                ctx.ext(FastExpr::Lookup(LookupKind::Cookie, k.clone()))
+            }
+            ("req.claim", [Expr::Str(k)]) => {
+                ctx.ext(FastExpr::Lookup(LookupKind::Claim, k.clone()))
+            }
+            ("req.json_string", [Expr::Str(p)]) if valid_json_ptr(p) => {
+                ctx.ext(FastExpr::Lookup(LookupKind::JsonString, p.clone()))
+            }
+            ("req.json_string_or", [Expr::Str(p), def]) if valid_json_ptr(p) => {
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::OrDefault(
+                    Box::new(FastExpr::Lookup(LookupKind::JsonString, p.clone())),
+                    Box::new(d),
+                ))
+            }
+            ("req.json_int", [Expr::Str(p), def]) if valid_json_ptr(p) => {
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::TypedDefault(
+                    TypedKind::JsonInt,
+                    p.clone(),
+                    Box::new(d),
+                ))
+            }
+            ("req.json_bool", [Expr::Str(p), def]) if valid_json_ptr(p) => {
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::TypedDefault(
+                    TypedKind::JsonBool,
+                    p.clone(),
+                    Box::new(d),
+                ))
+            }
+            ("config.get", [Expr::Str(k)]) if k.len() <= 512 => {
+                ctx.ext(FastExpr::Lookup(LookupKind::ConfigGet, k.clone()))
+            }
+            ("config.get_or", [Expr::Str(k), def]) if k.len() <= 512 => {
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::OrDefault(
+                    Box::new(FastExpr::Lookup(LookupKind::ConfigGet, k.clone())),
+                    Box::new(d),
+                ))
+            }
+            ("config.int", [Expr::Str(k), def]) if k.len() <= 512 => {
+                let d = lower_expr(def, ctx)?;
+                ctx.ext(FastExpr::TypedDefault(
+                    TypedKind::ConfigInt,
+                    k.clone(),
+                    Box::new(d),
+                ))
+            }
+            ("backend.healthy", [Expr::Str(b)]) if b.len() <= 512 => {
+                ctx.ext(FastExpr::Lookup(LookupKind::BackendHealthy, b.clone()))
+            }
+            ("cohort.bucket", [k, s, b]) => {
+                let (lk, ls, lb) = (
+                    lower_expr(k, ctx)?,
+                    lower_expr(s, ctx)?,
+                    lower_expr(b, ctx)?,
+                );
+                ctx.ext(FastExpr::CohortBucket(
+                    Box::new(lk),
+                    Box::new(ls),
+                    Box::new(lb),
+                ))
+            }
+            ("str.eq", [a, b]) => Some(FastExpr::Bin(
+                BinOp::Eq,
                 Box::new(lower_expr(a, ctx)?),
                 Box::new(lower_expr(b, ctx)?),
             )),
-            ("str.concat", [a, b]) => Some(FastExpr::Concat(
+            ("str.concat", [a, b]) => Some(FastExpr::Bin(
+                BinOp::Concat,
                 Box::new(lower_expr(a, ctx)?),
                 Box::new(lower_expr(b, ctx)?),
             )),
-            ("str.starts_with", [a, b]) => Some(FastExpr::StartsWith(
+            ("str.starts_with", [a, b]) => Some(FastExpr::Bin(
+                BinOp::StartsWith,
                 Box::new(lower_expr(a, ctx)?),
                 Box::new(lower_expr(b, ctx)?),
             )),
-            ("str.ends_with", [a, b]) => Some(FastExpr::EndsWith(
+            ("str.ends_with", [a, b]) => Some(FastExpr::Bin(
+                BinOp::EndsWith,
                 Box::new(lower_expr(a, ctx)?),
                 Box::new(lower_expr(b, ctx)?),
             )),
-            ("str.contains", [a, b]) => Some(FastExpr::Contains(
+            ("str.contains", [a, b]) => Some(FastExpr::Bin(
+                BinOp::Contains,
                 Box::new(lower_expr(a, ctx)?),
                 Box::new(lower_expr(b, ctx)?),
             )),
-            ("str.len", [a]) => Some(FastExpr::StrLen(Box::new(lower_expr(a, ctx)?))),
-            ("str.lower", [a]) => Some(FastExpr::StrLower(Box::new(lower_expr(a, ctx)?))),
-            ("str.trim", [a]) => Some(FastExpr::StrTrim(Box::new(lower_expr(a, ctx)?))),
+            ("str.len", [a]) => Some(FastExpr::Un(UnOp::StrLen, Box::new(lower_expr(a, ctx)?))),
+            ("str.lower", [a]) => Some(FastExpr::Un(UnOp::StrLower, Box::new(lower_expr(a, ctx)?))),
+            ("str.trim", [a]) => Some(FastExpr::Un(UnOp::StrTrim, Box::new(lower_expr(a, ctx)?))),
+            ("str.hash", [a]) => {
+                let la = lower_expr(a, ctx)?;
+                ctx.ext(FastExpr::Un(UnOp::StrHash, Box::new(la)))
+            }
+            ("str.int_to_str", [a]) => {
+                let la = lower_expr(a, ctx)?;
+                ctx.ext(FastExpr::Un(UnOp::StrIntToStr, Box::new(la)))
+            }
+            ("req.body_contains", [a]) => {
+                let la = lower_expr(a, ctx)?;
+                ctx.ext(FastExpr::Un(UnOp::BodyContains, Box::new(la)))
+            }
             _ => None,
         },
-        _ => None,
     }
 }
 
@@ -282,76 +463,74 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
         match stmt {
             Stmt::Local(name, expr) => {
                 let val = lower_expr(expr, ctx)?;
-                let idx = ctx.declare_local(name)?;
-                out.push(FastStmt::Local(idx, val));
+                out.push(FastStmt::Local(ctx.declare_local(name)?, val));
             }
             Stmt::Assign(name, expr) => {
-                let idx = ctx.resolve_local(name)?;
-                let val = lower_expr(expr, ctx)?;
-                out.push(FastStmt::Local(idx, val));
+                let idx = ctx.locals.get(name).copied()?;
+                out.push(FastStmt::Local(idx, lower_expr(expr, ctx)?));
             }
             Stmt::If(branches, else_body) => {
-                let mut fast_branches = Vec::with_capacity(branches.len());
-                for (cond, body) in branches {
-                    fast_branches.push((lower_expr(cond, ctx)?, lower_block(body, ctx)?));
-                }
-                let fast_else = lower_block(else_body, ctx)?;
-                out.push(FastStmt::If(fast_branches, fast_else));
+                let fb = branches
+                    .iter()
+                    .map(|(c, b)| Some((lower_expr(c, ctx)?, lower_block(b, ctx)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                out.push(FastStmt::If(fb, lower_block(else_body, ctx)?));
             }
             Stmt::Call(Expr::Call(name, args)) => match (name.as_str(), args.as_slice()) {
                 ("req.set_header", [Expr::Str(k), val_expr]) => {
                     ctx.bump_header_op()?;
                     let hn = HeaderName::from_bytes(k.as_bytes()).ok()?;
-                    let spec = if let Expr::Str(v) = val_expr {
+                    let val = if let Expr::Str(v) = val_expr {
                         ctx.bump_literal(v.len())?;
                         let (_, cleaned) =
                             validate_header_edit_for(k, Some(v.clone()), false).ok()?;
-                        let hv = HeaderValue::from_str(&cleaned?).ok()?;
-                        HeaderValSpec::Const(hv)
+                        HeaderValSpec::Const(HeaderValue::from_str(&cleaned?).ok()?)
                     } else {
                         validate_header_edit(k, Some(String::new())).ok()?;
                         HeaderValSpec::Dynamic(lower_expr(val_expr, ctx)?)
                     };
-                    out.push(FastStmt::SetHeader {
-                        name: hn,
-                        val: spec,
-                    });
+                    out.push(FastStmt::SetHeader { name: hn, val });
                 }
                 ("req.remove_header", [Expr::Str(k)]) => {
                     ctx.bump_header_op()?;
-                    let (cleaned_k, _) = validate_header_edit(k, None).ok()?;
-                    let hn = HeaderName::from_bytes(cleaned_k.as_bytes()).ok()?;
-                    out.push(FastStmt::RemoveHeader(hn));
+                    let (ck, _) = validate_header_edit(k, None).ok()?;
+                    out.push(FastStmt::RemoveHeader(
+                        HeaderName::from_bytes(ck.as_bytes()).ok()?,
+                    ));
                 }
-                ("req.set_path", [expr]) => {
+                ("req.set_path", [e]) => {
                     ctx.mutates_uri = true;
-                    out.push(FastStmt::SetPath(lower_expr(expr, ctx)?));
+                    out.push(FastStmt::SetPath(lower_expr(e, ctx)?));
                 }
-                ("req.set_query", [expr]) => {
+                ("req.set_query", [e]) => {
                     ctx.mutates_uri = true;
-                    out.push(FastStmt::SetQuery(lower_expr(expr, ctx)?));
+                    out.push(FastStmt::SetQuery(lower_expr(e, ctx)?));
+                }
+                ("route.add_mirror", [e]) => {
+                    ctx.uses_extended = true;
+                    out.push(FastStmt::AddMirror(lower_expr(e, ctx)?));
+                }
+                ("exp.set_reason", [e]) => {
+                    ctx.uses_extended = true;
+                    out.push(FastStmt::SetReason(lower_expr(e, ctx)?));
                 }
                 _ => return None,
             },
             Stmt::Return(None) => out.push(FastStmt::Return(None)),
             Stmt::Return(Some(Expr::Call(name, args))) => match (name.as_str(), args.as_slice()) {
                 ("route.pass", []) => out.push(FastStmt::Return(Some(FastDecision::Pass))),
-                ("route.proxy", [Expr::Str(backend)]) => {
-                    if backend.is_empty() || backend.len() > 512 {
-                        return None;
-                    }
+                ("route.proxy", [Expr::Str(b)]) if !b.is_empty() && b.len() <= 512 => {
                     out.push(FastStmt::Return(Some(FastDecision::Proxy(
-                        backend.as_str().into(),
+                        b.as_str().into(),
                     ))));
                 }
-                ("resp.reply", [Expr::Int(status), Expr::Str(body)]) => {
-                    let code = u16::try_from(*status).ok()?;
+                ("resp.reply", [Expr::Int(st), Expr::Str(body)]) => {
+                    let code = u16::try_from(*st).ok()?;
                     if !(200..=599).contains(&code) || body.len() > 65536 {
                         return None;
                     }
-                    let status = StatusCode::from_u16(code).ok()?;
                     out.push(FastStmt::Return(Some(FastDecision::Reply {
-                        status,
+                        status: StatusCode::from_u16(code).ok()?,
                         body: Bytes::copy_from_slice(body.as_bytes()),
                     })));
                 }
@@ -365,47 +544,34 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
 }
 
 impl FastRequestPlan {
-    /// Deep-clone this plan with fresh `HeaderName`, `HeaderValue`, and `Bytes`
-    /// allocations so worker threads never contend on shared atomic refcounts.
+    #[inline]
+    pub fn is_plain_eligible(&self) -> bool {
+        !self.uses_extended
+    }
+
     pub fn clone_isolated(&self) -> Arc<Self> {
         fn iso_name(n: &HeaderName) -> HeaderName {
             HeaderName::from_bytes(n.as_str().as_bytes()).expect("validated header name")
         }
-        fn iso_val(v: &HeaderValue) -> HeaderValue {
-            HeaderValue::from_bytes(v.as_bytes()).expect("validated header value")
-        }
         fn iso_expr(e: &FastExpr) -> FastExpr {
             match e {
-                FastExpr::Int(n) => FastExpr::Int(*n),
-                FastExpr::Bool(b) => FastExpr::Bool(*b),
-                FastExpr::Str(s) => FastExpr::Str(s.clone()),
-                FastExpr::Nil => FastExpr::Nil,
-                FastExpr::Local(i) => FastExpr::Local(*i),
-                FastExpr::Method => FastExpr::Method,
-                FastExpr::Path => FastExpr::Path,
-                FastExpr::Query => FastExpr::Query,
-                FastExpr::Host => FastExpr::Host,
                 FastExpr::Header(hn) => FastExpr::Header(iso_name(hn)),
-                FastExpr::Not(a) => FastExpr::Not(Box::new(iso_expr(a))),
-                FastExpr::Eq(a, b) => FastExpr::Eq(Box::new(iso_expr(a)), Box::new(iso_expr(b))),
-                FastExpr::Ne(a, b) => FastExpr::Ne(Box::new(iso_expr(a)), Box::new(iso_expr(b))),
-                FastExpr::And(a, b) => FastExpr::And(Box::new(iso_expr(a)), Box::new(iso_expr(b))),
-                FastExpr::Or(a, b) => FastExpr::Or(Box::new(iso_expr(a)), Box::new(iso_expr(b))),
-                FastExpr::Concat(a, b) => {
-                    FastExpr::Concat(Box::new(iso_expr(a)), Box::new(iso_expr(b)))
+                FastExpr::OrDefault(a, b) => {
+                    FastExpr::OrDefault(Box::new(iso_expr(a)), Box::new(iso_expr(b)))
                 }
-                FastExpr::StartsWith(a, b) => {
-                    FastExpr::StartsWith(Box::new(iso_expr(a)), Box::new(iso_expr(b)))
+                FastExpr::TypedDefault(k, s, d) => {
+                    FastExpr::TypedDefault(*k, s.clone(), Box::new(iso_expr(d)))
                 }
-                FastExpr::EndsWith(a, b) => {
-                    FastExpr::EndsWith(Box::new(iso_expr(a)), Box::new(iso_expr(b)))
+                FastExpr::CohortBucket(a, b, c) => FastExpr::CohortBucket(
+                    Box::new(iso_expr(a)),
+                    Box::new(iso_expr(b)),
+                    Box::new(iso_expr(c)),
+                ),
+                FastExpr::Un(op, a) => FastExpr::Un(*op, Box::new(iso_expr(a))),
+                FastExpr::Bin(op, a, b) => {
+                    FastExpr::Bin(*op, Box::new(iso_expr(a)), Box::new(iso_expr(b)))
                 }
-                FastExpr::Contains(a, b) => {
-                    FastExpr::Contains(Box::new(iso_expr(a)), Box::new(iso_expr(b)))
-                }
-                FastExpr::StrLen(a) => FastExpr::StrLen(Box::new(iso_expr(a))),
-                FastExpr::StrLower(a) => FastExpr::StrLower(Box::new(iso_expr(a))),
-                FastExpr::StrTrim(a) => FastExpr::StrTrim(Box::new(iso_expr(a))),
+                other => other.clone(),
             }
         }
         fn iso_block(stmts: &[FastStmt]) -> Vec<FastStmt> {
@@ -413,23 +579,26 @@ impl FastRequestPlan {
                 .iter()
                 .map(|s| match s {
                     FastStmt::Local(i, e) => FastStmt::Local(*i, iso_expr(e)),
-                    FastStmt::If(branches, else_body) => FastStmt::If(
-                        branches
-                            .iter()
+                    FastStmt::If(bs, el) => FastStmt::If(
+                        bs.iter()
                             .map(|(c, b)| (iso_expr(c), iso_block(b)))
                             .collect(),
-                        iso_block(else_body),
+                        iso_block(el),
                     ),
                     FastStmt::SetHeader { name, val } => FastStmt::SetHeader {
                         name: iso_name(name),
                         val: match val {
-                            HeaderValSpec::Const(hv) => HeaderValSpec::Const(iso_val(hv)),
+                            HeaderValSpec::Const(hv) => HeaderValSpec::Const(
+                                HeaderValue::from_bytes(hv.as_bytes()).expect("validated"),
+                            ),
                             HeaderValSpec::Dynamic(e) => HeaderValSpec::Dynamic(iso_expr(e)),
                         },
                     },
                     FastStmt::RemoveHeader(hn) => FastStmt::RemoveHeader(iso_name(hn)),
                     FastStmt::SetPath(e) => FastStmt::SetPath(iso_expr(e)),
                     FastStmt::SetQuery(e) => FastStmt::SetQuery(iso_expr(e)),
+                    FastStmt::AddMirror(e) => FastStmt::AddMirror(iso_expr(e)),
+                    FastStmt::SetReason(e) => FastStmt::SetReason(iso_expr(e)),
                     FastStmt::Return(d) => FastStmt::Return(d.as_ref().map(|d| match d {
                         FastDecision::Pass => FastDecision::Pass,
                         FastDecision::Proxy(b) => FastDecision::Proxy(b.as_ref().into()),
@@ -438,7 +607,7 @@ impl FastRequestPlan {
                             body: if body.is_empty() {
                                 Bytes::new()
                             } else {
-                                Bytes::copy_from_slice(body.as_ref())
+                                Bytes::copy_from_slice(body)
                             },
                         },
                     })),
@@ -451,6 +620,8 @@ impl FastRequestPlan {
             uses_path: self.uses_path,
             uses_query: self.uses_query,
             mutates_uri: self.mutates_uri,
+            mutates_headers: self.mutates_headers,
+            uses_extended: self.uses_extended,
             body: iso_block(&self.body),
         })
     }
@@ -475,21 +646,22 @@ impl FastRequestPlan {
 
     pub fn compile(source: &str) -> Option<Arc<Self>> {
         let parsed = syntax::parse_located(source, "on_request").ok()?;
-        if parsed.functions.len() != 1 {
-            return None;
-        }
-        let func = &parsed.functions[0];
-        if func.name != "on_request" || !func.params.is_empty() {
+        if parsed.functions.len() != 1
+            || parsed.functions[0].name != "on_request"
+            || !parsed.functions[0].params.is_empty()
+        {
             return None;
         }
         let mut ctx = LowerCtx::default();
-        let body = lower_block(&func.body, &mut ctx)?;
+        let body = lower_block(&parsed.functions[0].body, &mut ctx)?;
         Some(Arc::new(Self {
             locals_count: ctx.next_slot,
             uses_host: ctx.uses_host,
             uses_path: ctx.uses_path,
             uses_query: ctx.uses_query,
             mutates_uri: ctx.mutates_uri,
+            mutates_headers: ctx.mutates_headers,
+            uses_extended: ctx.uses_extended,
             body,
         }))
     }
@@ -516,11 +688,9 @@ impl FastRequestPlan {
         } else {
             String::new()
         };
-        let raw_query = if self.uses_query || self.mutates_uri {
-            request.uri().query().map(str::to_owned)
-        } else {
-            None
-        };
+        let raw_query = (self.uses_query || self.mutates_uri)
+            .then(|| request.uri().query().map(str::to_owned))
+            .flatten();
         let orig_path = if self.mutates_uri {
             request.uri().path().to_owned()
         } else {
@@ -533,154 +703,129 @@ impl FastRequestPlan {
         } else {
             String::new()
         };
-        let (result, rewritten_uri) = self.eval_parts_detailed(
-            method.as_str(),
-            &norm_path,
-            &orig_path,
-            raw_query.as_deref(),
-            &host,
-            request.headers_mut(),
+        let mut locals = [const { FastValue::Nil }; MAX_FAST_LOCALS];
+        let mut state = EvalState::default();
+        let view = EvalContext {
+            method: method.as_str(),
+            raw_path: &norm_path,
+            raw_query: raw_query.as_deref().unwrap_or(""),
+            host: &host,
+            remote_addr: "",
+            req_headers: None,
+            claims: None,
+            body: None,
+            config: None,
+            backend_health: None,
+            health_fn: None,
+            mutates_headers: self.mutates_headers,
+        };
+        let decision = eval_block(
+            &self.body,
+            &view,
+            Some(request.headers_mut()),
+            &mut state,
+            &mut locals[..self.locals_count],
         )?;
-        if let Some(new_uri) = rewritten_uri {
-            *request.uri_mut() = new_uri;
+        if state.path_buf.is_some() || state.query_buf.is_some() {
+            let encoded = state
+                .path_buf
+                .as_deref()
+                .map_or(Cow::Borrowed(orig_path.as_str()), |raw| {
+                    Cow::Owned(crate::proxy::encode_path(raw))
+                });
+            let target = match state.query_buf.as_deref().or(raw_query.as_deref()) {
+                Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
+                _ => encoded.into_owned(),
+            };
+            *request.uri_mut() = target
+                .parse()
+                .map_err(|_| FastEvalError::BadPathRewrite(target))?;
         }
-        Ok(result)
+        Ok(FastEvalResult {
+            decision: decision.unwrap_or(FastDecisionRef::Pass),
+            header_ops: state.header_ops,
+            rewritten_path: state.path_buf,
+        })
     }
 
-    /// Evaluate a `FastRequestPlan` directly against `RequestData` (for `serve_full`
-    /// routes that run RGL without `on_response`), avoiding Wasmtime instantiation.
-    pub fn eval_request_data(
+    #[cfg(test)]
+    pub fn eval_request_data(&self, req: &RequestData) -> anyhow::Result<RequestOutcome> {
+        self.eval_request_with_config(req, None, None)
+    }
+
+    /// Native zero-Wasmtime, zero-`HeaderMap`-clone evaluation against `RequestData`,
+    /// optional `PluginConfig`, and optional lock-free backend health callback.
+    pub fn eval_request_with_config(
         &self,
-        req: &crate::script::RequestData,
-    ) -> anyhow::Result<crate::script::RequestOutcome> {
-        let mut locals = [const { FastValue::Nil }; 16];
-        let mut path_buf: Option<String> = None;
-        let mut query_buf: Option<String> = None;
-        let mut header_ops = Vec::new();
-        let mut headers = req.headers.http_headers().into_owned();
-        let mut budget = EvalBudget::default();
+        req: &RequestData,
+        config: Option<&PluginConfig>,
+        health_fn: Option<&dyn Fn(&str) -> bool>,
+    ) -> anyhow::Result<RequestOutcome> {
+        let mut locals = [const { FastValue::Nil }; MAX_FAST_LOCALS];
+        let mut state = EvalState::default();
         let view = EvalContext {
             method: &req.method,
             raw_path: &req.path,
             raw_query: &req.query,
             host: &req.host,
-            first_value: req.headers.is_first_value(),
-            gateway_fallback: req.headers.is_first_value().then_some(&req.headers),
+            remote_addr: &req.remote_addr,
+            req_headers: Some(&req.headers),
+            claims: Some(&req.claims),
+            body: req.body.as_ref(),
+            config,
+            backend_health: Some(&req.backend_health),
+            health_fn,
+            mutates_headers: self.mutates_headers,
         };
         let decision_ref = eval_block(
             &self.body,
             &view,
-            &mut headers,
-            &mut header_ops,
-            &mut path_buf,
-            &mut query_buf,
+            None,
+            &mut state,
             &mut locals[..self.locals_count],
-            &mut budget,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let decision = match decision_ref.unwrap_or(FastDecisionRef::Pass) {
-            FastDecisionRef::Pass => crate::script::Decision::Pass,
-            FastDecisionRef::Proxy(target) => crate::script::Decision::Proxy(target.to_owned()),
+            FastDecisionRef::Pass => super::Decision::Pass,
+            FastDecisionRef::Proxy(target) => super::Decision::Proxy(target.to_owned()),
             FastDecisionRef::Reply { status, body } => {
-                crate::script::Decision::reply(status.as_u16(), body.as_ref())
+                super::Decision::reply(status.as_u16(), body.as_ref())
             }
         };
-        let mut edits = crate::script::Edits {
-            path: path_buf,
-            query: query_buf,
+        let mut edits = super::Edits {
+            path: state.path_buf,
+            query: state.query_buf,
             ..Default::default()
         };
-        for op in header_ops {
-            match op {
-                FastHeaderOp::Set(name, val) => {
-                    edits.headers.push(crate::script::HeaderOp::Set(
-                        name.as_str().to_owned(),
-                        val.to_str().unwrap_or("").to_owned(),
-                    ));
+        for op in state.header_ops {
+            edits.headers.push(match op {
+                FastHeaderOp::Set(n, v) => {
+                    super::HeaderOp::Set(n.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())
                 }
-                FastHeaderOp::Remove(name) => {
-                    edits
-                        .headers
-                        .push(crate::script::HeaderOp::Remove(name.as_str().to_owned()));
-                }
-            }
+                FastHeaderOp::Remove(n) => super::HeaderOp::Remove(n.as_str().to_owned()),
+            });
         }
-        Ok(crate::script::RequestOutcome {
+        Ok(RequestOutcome {
             decision,
             edits,
+            mirrors: state.mirrors,
+            trace_attrs: state.trace_attrs,
             ..Default::default()
         })
-    }
-
-    #[inline]
-    fn eval_parts_detailed<'a>(
-        &'a self,
-        method: &str,
-        norm_path: &str,
-        orig_uri_path: &str,
-        raw_query: Option<&str>,
-        host: &str,
-        headers: &mut HeaderMap,
-    ) -> Result<(FastEvalResult<'a>, Option<http::Uri>), FastEvalError> {
-        let mut locals = [const { FastValue::Nil }; 16];
-        let mut path_buf: Option<String> = None;
-        let mut query_buf: Option<String> = None;
-        let mut header_ops = Vec::new();
-        let mut budget = EvalBudget::default();
-        let view = EvalContext {
-            method,
-            raw_path: norm_path,
-            raw_query: raw_query.unwrap_or(""),
-            host,
-            first_value: false,
-            gateway_fallback: None,
-        };
-        let decision = eval_block(
-            &self.body,
-            &view,
-            headers,
-            &mut header_ops,
-            &mut path_buf,
-            &mut query_buf,
-            &mut locals[..self.locals_count],
-            &mut budget,
-        )?;
-        let rewritten = if path_buf.is_some() || query_buf.is_some() {
-            let encoded = match path_buf.as_deref() {
-                Some(raw) => Cow::Owned(crate::proxy::encode_path(raw)),
-                // Untouched `orig_uri_path` is already percent-encoded.
-                None => Cow::Borrowed(orig_uri_path),
-            };
-            let q = query_buf.as_deref().or(raw_query);
-            let target = match q {
-                Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
-                _ => encoded.into_owned(),
-            };
-            Some(
-                target
-                    .parse::<http::Uri>()
-                    .map_err(|_| FastEvalError::BadPathRewrite(target))?,
-            )
-        } else {
-            None
-        };
-        Ok((
-            FastEvalResult {
-                decision: decision.unwrap_or(FastDecisionRef::Pass),
-                header_ops,
-                rewritten_path: path_buf,
-            },
-            rewritten,
-        ))
     }
 }
 
 #[derive(Default)]
-struct EvalBudget {
+struct EvalState {
+    path_buf: Option<String>,
+    query_buf: Option<String>,
+    header_ops: Vec<FastHeaderOp>,
+    mirrors: Vec<String>,
+    trace_attrs: Vec<(String, String)>,
     ops: usize,
     bytes: usize,
 }
-impl EvalBudget {
+impl EvalState {
     #[inline]
     fn charge(&mut self, ops: usize, bytes: usize) -> Result<(), FastEvalError> {
         self.ops = self.ops.saturating_add(ops);
@@ -697,380 +842,627 @@ struct EvalContext<'a> {
     raw_path: &'a str,
     raw_query: &'a str,
     host: &'a str,
-    first_value: bool,
-    gateway_fallback: Option<&'a crate::script::RequestHeaders>,
+    remote_addr: &'a str,
+    req_headers: Option<&'a RequestHeaders>,
+    claims: Option<&'a std::collections::BTreeMap<String, String>>,
+    body: Option<&'a crate::body::BodyView>,
+    config: Option<&'a PluginConfig>,
+    backend_health: Option<&'a std::collections::BTreeMap<String, bool>>,
+    health_fn: Option<&'a dyn Fn(&str) -> bool>,
+    mutates_headers: bool,
 }
 
 #[inline]
 fn header_lookup<'a>(
     ctx: &EvalContext<'a>,
-    headers: &'a HeaderMap,
+    headers: Option<&HeaderMap>,
     header_ops: &[FastHeaderOp],
     name: &HeaderName,
-) -> Option<std::borrow::Cow<'a, str>> {
-    let val_to_cow = |v: &'a http::HeaderValue| match v.to_str() {
-        Ok(s) => std::borrow::Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(v.as_bytes()),
-    };
-    if ctx.first_value {
-        let mutated = header_ops.iter().any(|op| match op {
-            FastHeaderOp::Set(n, _) | FastHeaderOp::Remove(n) => n == name,
-        });
-        if !mutated && let Some(gw) = ctx.gateway_fallback {
-            return gw.get(name.as_str()).map(std::borrow::Cow::Borrowed);
+) -> Option<Cow<'a, str>> {
+    if ctx.mutates_headers && !header_ops.is_empty() {
+        for op in header_ops.iter().rev() {
+            match op {
+                FastHeaderOp::Set(n, v) if n == name => {
+                    return Some(Cow::Owned(v.to_str().map(str::to_owned).unwrap_or_else(
+                        |_| String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    )));
+                }
+                FastHeaderOp::Remove(n) if n == name => return None,
+                _ => {}
+            }
         }
-        headers.get(name).map(val_to_cow)
-    } else {
-        let all = headers.get_all(name);
-        all.iter()
-            .rev()
-            .find_map(|v| v.to_str().ok().map(std::borrow::Cow::Borrowed))
-            .or_else(|| all.iter().next_back().map(val_to_cow))
     }
+    if let Some(rh) = ctx.req_headers {
+        return rh.get(name.as_str()).map(Cow::Borrowed);
+    }
+    let all = headers?.get_all(name);
+    all.iter()
+        .rev()
+        .find_map(|v| v.to_str().ok().map(|s| Cow::Owned(s.to_owned())))
+        .or_else(|| {
+            all.iter()
+                .next_back()
+                .map(|v| Cow::Owned(String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        })
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn eval_eq(
-    a: &FastExpr,
-    b: &FastExpr,
-    ctx: &EvalContext<'_>,
-    headers: &HeaderMap,
-    header_ops: &[FastHeaderOp],
-    path_buf: &Option<String>,
-    query_buf: &Option<String>,
-    locals: &[FastValue],
-    budget: &mut EvalBudget,
+fn query_arg_fast<'a>(query: &'a str, key: &str) -> Option<Cow<'a, str>> {
+    if !query.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        for part in query.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            if k == key {
+                return Some(Cow::Borrowed(v));
+            }
+        }
+        return None;
+    }
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(ak, _)| ak == key)
+        .map(|(_, v)| Cow::Owned(v.into_owned()))
+}
+
+#[inline]
+fn json_raw<'a>(
+    ctx: &EvalContext<'a>,
+    ptr: &str,
+    state: &mut EvalState,
+) -> Result<Option<&'a serde_json::value::RawValue>, FastEvalError> {
+    let Some(body) = ctx.body.filter(|b| b.complete) else {
+        return Ok(None);
+    };
+    state.charge(1, body.bytes.len() * 2 + 1024)?;
+    Ok(json::value_at(&body.bytes, ptr))
+}
+
+#[inline]
+fn json_str_fast<'a>(raw: &'a str) -> Option<Cow<'a, str>> {
+    let b = raw.as_bytes();
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        let inner = &raw[1..raw.len() - 1];
+        if memchr::memchr(b'\\', inner.as_bytes()).is_none() {
+            return Some(Cow::Borrowed(inner));
+        }
+        return serde_json::from_str::<String>(raw).ok().map(Cow::Owned);
+    }
+    None
+}
+
+#[inline]
+fn eval_eq<'a>(
+    a: &'a FastExpr,
+    b: &'a FastExpr,
+    ctx: &EvalContext<'a>,
+    headers: Option<&HeaderMap>,
+    state: &mut EvalState,
+    locals: &[FastValue<'a>],
 ) -> Result<bool, FastEvalError> {
-    budget.charge(1, 0)?;
-    // Fast zero-allocation specialization when comparing a header directly against a literal string.
+    state.charge(1, 0)?;
     match (a, b) {
         (FastExpr::Header(hn), FastExpr::Str(lit)) | (FastExpr::Str(lit), FastExpr::Header(hn)) => {
-            return Ok(header_lookup(ctx, headers, header_ops, hn).as_deref() == Some(lit.as_str()));
+            return Ok(
+                header_lookup(ctx, headers, &state.header_ops, hn).as_deref() == Some(lit.as_str()),
+            );
         }
         (FastExpr::Header(hn), FastExpr::Nil) | (FastExpr::Nil, FastExpr::Header(hn)) => {
-            return Ok(header_lookup(ctx, headers, header_ops, hn).is_none());
+            return Ok(header_lookup(ctx, headers, &state.header_ops, hn).is_none());
         }
-        (FastExpr::Host, FastExpr::Str(lit)) | (FastExpr::Str(lit), FastExpr::Host) => {
-            return Ok(ctx.host == lit.as_str());
+        (FastExpr::Field(ReqField::Host), FastExpr::Str(l))
+        | (FastExpr::Str(l), FastExpr::Field(ReqField::Host)) => return Ok(ctx.host == l),
+        (FastExpr::Field(ReqField::Method), FastExpr::Str(l))
+        | (FastExpr::Str(l), FastExpr::Field(ReqField::Method)) => return Ok(ctx.method == l),
+        (FastExpr::Field(ReqField::Path), FastExpr::Str(l))
+        | (FastExpr::Str(l), FastExpr::Field(ReqField::Path)) => {
+            return Ok(state.path_buf.as_deref().unwrap_or(ctx.raw_path) == l);
         }
-        (FastExpr::Method, FastExpr::Str(lit)) | (FastExpr::Str(lit), FastExpr::Method) => {
-            return Ok(ctx.method == lit.as_str());
+        (FastExpr::Lookup(LookupKind::ConfigGet, k), FastExpr::Str(l))
+        | (FastExpr::Str(l), FastExpr::Lookup(LookupKind::ConfigGet, k)) => {
+            return Ok(ctx.config.and_then(|c| c.lookup(k)) == Some(l.as_str()));
         }
-        (FastExpr::Path, FastExpr::Str(lit)) | (FastExpr::Str(lit), FastExpr::Path) => {
-            let p = path_buf.as_deref().unwrap_or(ctx.raw_path);
-            return Ok(p == lit.as_str());
+        (FastExpr::Local(i), FastExpr::Str(l)) | (FastExpr::Str(l), FastExpr::Local(i)) => {
+            return Ok(locals[*i].as_str() == Some(l.as_str()));
+        }
+        (FastExpr::Local(i), FastExpr::Nil) | (FastExpr::Nil, FastExpr::Local(i)) => {
+            return Ok(matches!(locals[*i], FastValue::Nil | FastValue::Str(None)));
+        }
+        (FastExpr::OrDefault(inner, def), FastExpr::Str(lit))
+        | (FastExpr::Str(lit), FastExpr::OrDefault(inner, def))
+            if matches!(def.as_ref(), FastExpr::Str(_)) =>
+        {
+            let FastExpr::Str(def_s) = def.as_ref() else {
+                unreachable!()
+            };
+            let v = eval_expr(inner, ctx, headers, state, locals)?;
+            return Ok(v.as_str().unwrap_or(def_s.as_str()) == lit.as_str());
         }
         _ => {}
     }
-    let va = eval_expr(
-        a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-    )?;
-    let vb = eval_expr(
-        b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-    )?;
+    let va = eval_expr(a, ctx, headers, state, locals)?;
+    let vb = eval_expr(b, ctx, headers, state, locals)?;
     Ok(match (va, vb) {
         (FastValue::Nil, FastValue::Nil) => true,
         (FastValue::Int(x), FastValue::Int(y)) => x == y,
         (FastValue::Bool(x), FastValue::Bool(y)) => x == y,
-        (FastValue::Str(x), FastValue::Str(y)) => x == y,
+        (FastValue::Str(x), FastValue::Str(y)) => x.as_deref() == y.as_deref(),
         (FastValue::Str(None), FastValue::Nil) | (FastValue::Nil, FastValue::Str(None)) => true,
         _ => false,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_expr(
-    expr: &FastExpr,
-    ctx: &EvalContext<'_>,
-    headers: &HeaderMap,
-    header_ops: &[FastHeaderOp],
-    path_buf: &Option<String>,
-    query_buf: &Option<String>,
-    locals: &[FastValue],
-    budget: &mut EvalBudget,
-) -> Result<FastValue, FastEvalError> {
-    budget.charge(1, 0)?;
+fn eval_expr<'a>(
+    expr: &'a FastExpr,
+    ctx: &EvalContext<'a>,
+    headers: Option<&HeaderMap>,
+    state: &mut EvalState,
+    locals: &[FastValue<'a>],
+) -> Result<FastValue<'a>, FastEvalError> {
+    state.charge(1, 0)?;
     Ok(match expr {
         FastExpr::Int(n) => FastValue::Int(*n),
         FastExpr::Bool(b) => FastValue::Bool(*b),
         FastExpr::Str(s) => {
-            budget.charge(0, s.len())?;
-            FastValue::Str(Some(s.clone()))
+            state.charge(0, s.len())?;
+            FastValue::Str(Some(Cow::Borrowed(s.as_str())))
         }
         FastExpr::Nil => FastValue::Nil,
         FastExpr::Local(idx) => {
             let val = locals[*idx].clone();
-            if let FastValue::Str(Some(s)) = &val {
-                budget.charge(0, s.len())?;
+            if let Some(s) = val.as_str() {
+                state.charge(0, s.len())?;
             }
             val
         }
-        FastExpr::Method => FastValue::Str(Some(ctx.method.to_owned())),
-        FastExpr::Path => {
-            let p = path_buf.as_deref().unwrap_or(ctx.raw_path);
-            budget.charge(0, p.len())?;
-            FastValue::Str(Some(p.to_owned()))
-        }
-        FastExpr::Query => {
-            let q = query_buf.as_deref().unwrap_or(ctx.raw_query);
-            budget.charge(0, q.len())?;
-            FastValue::Str(Some(q.to_owned()))
-        }
-        FastExpr::Host => {
-            budget.charge(0, ctx.host.len())?;
-            FastValue::Str(Some(ctx.host.to_owned()))
-        }
+        FastExpr::Field(f) => match f {
+            ReqField::Method => FastValue::Str(Some(Cow::Borrowed(ctx.method))),
+            ReqField::Path => {
+                let p = match state.path_buf.as_deref() {
+                    Some(b) => Cow::Owned(b.to_owned()),
+                    None => Cow::Borrowed(ctx.raw_path),
+                };
+                state.charge(0, p.len())?;
+                FastValue::Str(Some(p))
+            }
+            ReqField::Query => {
+                let q = match state.query_buf.as_deref() {
+                    Some(b) => Cow::Owned(b.to_owned()),
+                    None => Cow::Borrowed(ctx.raw_query),
+                };
+                state.charge(0, q.len())?;
+                FastValue::Str(Some(q))
+            }
+            ReqField::Host => {
+                state.charge(0, ctx.host.len())?;
+                FastValue::Str(Some(Cow::Borrowed(ctx.host)))
+            }
+            ReqField::RemoteAddr => {
+                state.charge(0, ctx.remote_addr.len())?;
+                FastValue::Str(Some(Cow::Borrowed(ctx.remote_addr)))
+            }
+            ReqField::BodyComplete => FastValue::Bool(ctx.body.is_some_and(|b| b.complete)),
+            ReqField::BodyTruncated => FastValue::Bool(ctx.body.is_some_and(|b| !b.complete)),
+            ReqField::BodyLen => FastValue::Int(ctx.body.map_or(0, |b| b.bytes.len() as i64)),
+        },
         FastExpr::Header(hn) => {
-            let val = header_lookup(ctx, headers, header_ops, hn);
+            let val = header_lookup(ctx, headers, &state.header_ops, hn);
             if let Some(s) = &val {
-                budget.charge(0, s.len())?;
+                state.charge(0, s.len())?;
             }
-            FastValue::Str(val.map(|s| s.into_owned()))
+            FastValue::Str(val)
         }
-        FastExpr::Not(e) => FastValue::Bool(
-            !eval_expr(
-                e, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?
-            .truthy(),
-        ),
-        FastExpr::Eq(a, b) => FastValue::Bool(eval_eq(
-            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?),
-        FastExpr::Ne(a, b) => FastValue::Bool(!eval_eq(
-            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?),
-        FastExpr::And(a, b) => FastValue::Bool(
-            eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?
-            .truthy()
-                && eval_expr(
-                    b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                )?
-                .truthy(),
-        ),
-        FastExpr::Or(a, b) => FastValue::Bool(
-            eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?
-            .truthy()
-                || eval_expr(
-                    b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                )?
-                .truthy(),
-        ),
-        FastExpr::Concat(a, b) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let vb = eval_expr(
-                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
-            if sa.len() + sb.len() > 65536 {
-                return Err(FastEvalError::StringTooLong);
+        FastExpr::Lookup(kind, k) => match kind {
+            LookupKind::Arg => {
+                let v = match state.query_buf.as_deref() {
+                    Some(q) => query_arg_fast(q, k).map(|c| Cow::Owned(c.into_owned())),
+                    None => query_arg_fast(ctx.raw_query, k),
+                };
+                if let Some(s) = &v {
+                    state.charge(0, s.len())?;
+                }
+                FastValue::Str(v)
             }
-            budget.charge(0, sa.len() + sb.len())?;
-            let mut out = String::with_capacity(sa.len() + sb.len());
-            out.push_str(sa);
-            out.push_str(sb);
-            FastValue::Str(Some(out))
+            LookupKind::Cookie => {
+                let edited = if ctx.mutates_headers {
+                    state.header_ops.iter().rev().find_map(|op| match op {
+                        FastHeaderOp::Set(n, v) if *n == http::header::COOKIE => {
+                            Some(Some(v.to_str().unwrap_or("")))
+                        }
+                        FastHeaderOp::Remove(n) if *n == http::header::COOKIE => Some(None),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                let v = if let Some(ed) = edited {
+                    ed.and_then(|v| {
+                        v.split(';')
+                            .filter_map(|p| p.trim().split_once('='))
+                            .find(|(ck, _)| *ck == k)
+                            .map(|(_, cv)| Cow::Owned(cv.to_owned()))
+                    })
+                } else {
+                    ctx.req_headers.and_then(|h| h.cookie(k).map(Cow::Borrowed))
+                };
+                if let Some(s) = &v {
+                    state.charge(0, s.len())?;
+                }
+                FastValue::Str(v)
+            }
+            LookupKind::Claim => {
+                let v = ctx
+                    .claims
+                    .and_then(|c| c.get(k).map(|s| Cow::Borrowed(s.as_str())));
+                if let Some(s) = &v {
+                    state.charge(0, s.len())?;
+                }
+                FastValue::Str(v)
+            }
+            LookupKind::JsonString => {
+                let v = json_raw(ctx, k, state)?.and_then(|raw| json_str_fast(raw.get()));
+                if let Some(s) = &v {
+                    state.charge(0, s.len())?;
+                }
+                FastValue::Str(v)
+            }
+            LookupKind::ConfigGet => {
+                let v = ctx.config.and_then(|c| c.lookup(k)).map(Cow::Borrowed);
+                if let Some(s) = &v {
+                    state.charge(0, s.len())?;
+                }
+                FastValue::Str(v)
+            }
+            LookupKind::BackendHealthy => FastValue::Bool(if let Some(f) = ctx.health_fn {
+                f(k)
+            } else {
+                ctx.backend_health
+                    .and_then(|m| m.get(k).copied())
+                    .unwrap_or(false)
+            }),
+        },
+        FastExpr::OrDefault(inner, def) => {
+            let def_v = if matches!(def.as_ref(), FastExpr::Str(_)) {
+                None
+            } else {
+                let v = eval_expr(def, ctx, headers, state, locals)?;
+                let _ = v.as_str().ok_or(FastEvalError::NilString)?;
+                Some(v)
+            };
+            let v = eval_expr(inner, ctx, headers, state, locals)?;
+            if v.as_str().is_some() {
+                v
+            } else if let Some(dv) = def_v {
+                dv
+            } else {
+                eval_expr(def, ctx, headers, state, locals)?
+            }
         }
-        FastExpr::StartsWith(a, b) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let vb = eval_expr(
-                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
-            FastValue::Bool(sa.starts_with(sb))
+        FastExpr::TypedDefault(kind, k, def) => match kind {
+            TypedKind::JsonInt => {
+                let fb = eval_expr(def, ctx, headers, state, locals)?
+                    .as_int()
+                    .ok_or(FastEvalError::InvalidArg("expected int"))?;
+                FastValue::Int(
+                    json_raw(ctx, k, state)?
+                        .and_then(|r| serde_json::from_str::<i64>(r.get()).ok())
+                        .unwrap_or(fb),
+                )
+            }
+            TypedKind::JsonBool => {
+                let fb = eval_expr(def, ctx, headers, state, locals)?.truthy();
+                FastValue::Bool(
+                    json_raw(ctx, k, state)?
+                        .and_then(|r| serde_json::from_str::<bool>(r.get()).ok())
+                        .unwrap_or(fb),
+                )
+            }
+            TypedKind::ConfigInt => {
+                let fb = eval_expr(def, ctx, headers, state, locals)?
+                    .as_int()
+                    .ok_or(FastEvalError::InvalidArg("expected int"))?;
+                FastValue::Int(
+                    ctx.config
+                        .and_then(|c| c.lookup(k))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(fb),
+                )
+            }
+        },
+        FastExpr::CohortBucket(k, s, b) => {
+            let (kv, sv, bv) = (
+                eval_expr(k, ctx, headers, state, locals)?,
+                eval_expr(s, ctx, headers, state, locals)?,
+                eval_expr(b, ctx, headers, state, locals)?,
+            );
+            let (ks, ss) = (
+                kv.as_str().ok_or(FastEvalError::NilString)?,
+                sv.as_str().ok_or(FastEvalError::NilString)?,
+            );
+            let buckets = bv
+                .as_int()
+                .ok_or(FastEvalError::InvalidArg("expected int buckets"))?;
+            if !(1..=1_000_000).contains(&buckets) {
+                return Err(FastEvalError::InvalidArg(
+                    "cohort.bucket buckets must be 1..=1000000",
+                ));
+            }
+            let mut d = Sha256::new();
+            d.update(ss.as_bytes());
+            d.update([0]);
+            d.update(ks.as_bytes());
+            let hash: [u8; 32] = d.finalize().into();
+            let raw = u64::from_be_bytes(hash[..8].try_into().unwrap());
+            FastValue::Int(crate::rollout::cohort_bucket(
+                raw,
+                buckets as u64,
+                crate::rollout::CohortHash::Full64,
+            ) as i64)
         }
-        FastExpr::EndsWith(a, b) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let vb = eval_expr(
-                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
-            FastValue::Bool(sa.ends_with(sb))
+        FastExpr::Un(op, a) => {
+            let va = eval_expr(a, ctx, headers, state, locals)?;
+            match op {
+                UnOp::Not => FastValue::Bool(!va.truthy()),
+                UnOp::Neg => {
+                    FastValue::Int(0i64.wrapping_sub(va.as_int().ok_or(FastEvalError::Arithmetic)?))
+                }
+                UnOp::StrLen => {
+                    FastValue::Int(va.as_str().ok_or(FastEvalError::NilString)?.len() as i64)
+                }
+                UnOp::StrLower => {
+                    let s = va.as_str().ok_or(FastEvalError::NilString)?;
+                    state.charge(0, s.len())?;
+                    FastValue::Str(Some(Cow::Owned(s.to_ascii_lowercase())))
+                }
+                UnOp::StrTrim => {
+                    let s = va.as_str().ok_or(FastEvalError::NilString)?;
+                    state.charge(0, s.len())?;
+                    FastValue::Str(Some(Cow::Owned(s.trim().to_owned())))
+                }
+                UnOp::StrHash => {
+                    let h = Sha256::digest(va.as_str().ok_or(FastEvalError::NilString)?.as_bytes());
+                    FastValue::Int(
+                        (u64::from_be_bytes(h[..8].try_into().unwrap()) & i64::MAX as u64) as i64,
+                    )
+                }
+                UnOp::StrIntToStr => {
+                    let s = va.as_int().ok_or(FastEvalError::Arithmetic)?.to_string();
+                    state.charge(0, s.len())?;
+                    FastValue::Str(Some(Cow::Owned(s)))
+                }
+                UnOp::BodyContains => {
+                    let ns = va.as_str().ok_or(FastEvalError::NilString)?;
+                    if ns.len() > 8192 {
+                        return Err(FastEvalError::InvalidArg(
+                            "body search pattern exceeds 8 KiB",
+                        ));
+                    }
+                    FastValue::Bool(
+                        ctx.body.is_some_and(|b| {
+                            memchr::memmem::find(&b.bytes, ns.as_bytes()).is_some()
+                        }),
+                    )
+                }
+            }
         }
-        FastExpr::Contains(a, b) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let vb = eval_expr(
-                b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            let sb = vb.as_str().ok_or(FastEvalError::NilString)?;
-            budget.charge(0, sa.len())?;
-            FastValue::Bool(sa.contains(sb))
-        }
-        FastExpr::StrLen(a) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            FastValue::Int(sa.len() as i64)
-        }
-        FastExpr::StrLower(a) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            budget.charge(0, sa.len())?;
-            FastValue::Str(Some(sa.to_ascii_lowercase()))
-        }
-        FastExpr::StrTrim(a) => {
-            let va = eval_expr(
-                a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-            )?;
-            let sa = va.as_str().ok_or(FastEvalError::NilString)?;
-            budget.charge(0, sa.len())?;
-            FastValue::Str(Some(sa.trim().to_owned()))
-        }
+        FastExpr::Bin(op, a, b) => match op {
+            BinOp::Eq => FastValue::Bool(eval_eq(a, b, ctx, headers, state, locals)?),
+            BinOp::Ne => FastValue::Bool(!eval_eq(a, b, ctx, headers, state, locals)?),
+            BinOp::And => FastValue::Bool(
+                eval_expr(a, ctx, headers, state, locals)?.truthy()
+                    && eval_expr(b, ctx, headers, state, locals)?.truthy(),
+            ),
+            BinOp::Or => FastValue::Bool(
+                eval_expr(a, ctx, headers, state, locals)?.truthy()
+                    || eval_expr(b, ctx, headers, state, locals)?.truthy(),
+            ),
+            BinOp::Concat | BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => {
+                let (va, vb) = (
+                    eval_expr(a, ctx, headers, state, locals)?,
+                    eval_expr(b, ctx, headers, state, locals)?,
+                );
+                let (sa, sb) = (
+                    va.as_str().ok_or(FastEvalError::NilString)?,
+                    vb.as_str().ok_or(FastEvalError::NilString)?,
+                );
+                match op {
+                    BinOp::Concat => {
+                        if sa.len() + sb.len() > 65536 {
+                            return Err(FastEvalError::StringTooLong);
+                        }
+                        state.charge(0, sa.len() + sb.len())?;
+                        FastValue::Str(Some(Cow::Owned(format!("{sa}{sb}"))))
+                    }
+                    BinOp::StartsWith => FastValue::Bool(sa.starts_with(sb)),
+                    BinOp::EndsWith => FastValue::Bool(sa.ends_with(sb)),
+                    BinOp::Contains => {
+                        state.charge(0, sa.len())?;
+                        FastValue::Bool(sa.contains(sb))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                let x = eval_expr(a, ctx, headers, state, locals)?
+                    .as_int()
+                    .ok_or(FastEvalError::Arithmetic)?;
+                let y = eval_expr(b, ctx, headers, state, locals)?
+                    .as_int()
+                    .ok_or(FastEvalError::Arithmetic)?;
+                match op {
+                    BinOp::Add => FastValue::Int(x.wrapping_add(y)),
+                    BinOp::Sub => FastValue::Int(x.wrapping_sub(y)),
+                    BinOp::Mul => FastValue::Int(x.wrapping_mul(y)),
+                    BinOp::Div => {
+                        if y == 0 || (x == i64::MIN && y == -1) {
+                            return Err(FastEvalError::Arithmetic);
+                        }
+                        FastValue::Int(x / y)
+                    }
+                    BinOp::Mod => {
+                        if y == 0 {
+                            return Err(FastEvalError::Arithmetic);
+                        }
+                        FastValue::Int(if x == i64::MIN && y == -1 { 0 } else { x % y })
+                    }
+                    BinOp::Lt => FastValue::Bool(x < y),
+                    BinOp::Le => FastValue::Bool(x <= y),
+                    BinOp::Gt => FastValue::Bool(x > y),
+                    BinOp::Ge => FastValue::Bool(x >= y),
+                    _ => unreachable!(),
+                }
+            }
+        },
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_cond(
-    cond: &FastExpr,
-    ctx: &EvalContext<'_>,
-    headers: &HeaderMap,
-    header_ops: &[FastHeaderOp],
-    path_buf: &Option<String>,
-    query_buf: &Option<String>,
-    locals: &[FastValue],
-    budget: &mut EvalBudget,
+fn eval_cond<'a>(
+    cond: &'a FastExpr,
+    ctx: &EvalContext<'a>,
+    headers: Option<&HeaderMap>,
+    state: &mut EvalState,
+    locals: &[FastValue<'a>],
 ) -> Result<bool, FastEvalError> {
     match cond {
-        FastExpr::Eq(a, b) => eval_eq(
-            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        ),
-        FastExpr::Ne(a, b) => Ok(!eval_eq(
-            a, b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?),
-        FastExpr::Not(inner) => Ok(!eval_cond(
-            inner, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?),
-        FastExpr::And(a, b) => Ok(eval_cond(
-            a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )? && eval_cond(
-            b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?),
-        FastExpr::Or(a, b) => Ok(eval_cond(
-            a, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )? || eval_cond(
-            b, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?),
-        _ => Ok(eval_expr(
-            cond, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-        )?
-        .truthy()),
+        FastExpr::Bin(BinOp::Eq, a, b) => eval_eq(a, b, ctx, headers, state, locals),
+        FastExpr::Bin(BinOp::Ne, a, b) => Ok(!eval_eq(a, b, ctx, headers, state, locals)?),
+        FastExpr::Un(UnOp::Not, inner) => Ok(!eval_cond(inner, ctx, headers, state, locals)?),
+        FastExpr::Bin(BinOp::And, a, b) => Ok(eval_cond(a, ctx, headers, state, locals)?
+            && eval_cond(b, ctx, headers, state, locals)?),
+        FastExpr::Bin(BinOp::Or, a, b) => Ok(eval_cond(a, ctx, headers, state, locals)?
+            || eval_cond(b, ctx, headers, state, locals)?),
+        _ => Ok(eval_expr(cond, ctx, headers, state, locals)?.truthy()),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_block<'a>(
+fn eval_block<'a, 'b>(
     stmts: &'a [FastStmt],
-    ctx: &EvalContext<'_>,
-    headers: &mut HeaderMap,
-    header_ops: &mut Vec<FastHeaderOp>,
-    path_buf: &mut Option<String>,
-    query_buf: &mut Option<String>,
-    locals: &mut [FastValue],
-    budget: &mut EvalBudget,
-) -> Result<Option<FastDecisionRef<'a>>, FastEvalError> {
+    ctx: &EvalContext<'b>,
+    mut headers: Option<&mut HeaderMap>,
+    state: &mut EvalState,
+    locals: &mut [FastValue<'b>],
+) -> Result<Option<FastDecisionRef<'a>>, FastEvalError>
+where
+    'a: 'b,
+{
     for stmt in stmts {
-        budget.charge(1, 0)?;
+        state.charge(1, 0)?;
         match stmt {
             FastStmt::Local(idx, expr) => {
-                locals[*idx] = eval_expr(
-                    expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                )?;
+                locals[*idx] = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
             }
             FastStmt::If(branches, else_body) => {
                 let mut matched = false;
                 for (cond, body) in branches {
-                    if eval_cond(
-                        cond, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                    )? {
+                    if eval_cond(cond, ctx, headers.as_deref(), state, locals)? {
                         matched = true;
-                        if let Some(d) = eval_block(
-                            body, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                        )? {
+                        if let Some(d) =
+                            eval_block(body, ctx, headers.as_deref_mut(), state, locals)?
+                        {
                             return Ok(Some(d));
                         }
                         break;
                     }
                 }
                 if !matched
-                    && let Some(d) = eval_block(
-                        else_body, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                    )?
+                    && let Some(d) =
+                        eval_block(else_body, ctx, headers.as_deref_mut(), state, locals)?
                 {
                     return Ok(Some(d));
                 }
             }
-            FastStmt::SetHeader { name, val } => match val {
-                HeaderValSpec::Const(hv) => {
-                    budget.charge(1, name.as_str().len() + hv.len())?;
-                    headers.insert(name.clone(), hv.clone());
-                    header_ops.push(FastHeaderOp::Set(name.clone(), hv.clone()));
+            FastStmt::SetHeader { name, val } => {
+                let hv = match val {
+                    HeaderValSpec::Const(hv) => {
+                        state.charge(1, name.as_str().len() + hv.len())?;
+                        hv.clone()
+                    }
+                    HeaderValSpec::Dynamic(expr) => {
+                        let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                        let s = v.as_str().ok_or(FastEvalError::NilString)?;
+                        let (_, cleaned) =
+                            validate_header_edit_for(name.as_str(), Some(s.to_owned()), false)
+                                .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
+                        let val_str = cleaned.as_deref().unwrap_or("");
+                        state.charge(1, name.as_str().len() + val_str.len())?;
+                        HeaderValue::from_str(val_str)
+                            .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?
+                    }
+                };
+                if let Some(h) = headers.as_deref_mut() {
+                    h.insert(name.clone(), hv.clone());
                 }
-                HeaderValSpec::Dynamic(expr) => {
-                    let v = eval_expr(
-                        expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                    )?;
-                    let s = v.as_str().ok_or(FastEvalError::NilString)?;
-                    let (_, cleaned) =
-                        validate_header_edit_for(name.as_str(), Some(s.to_owned()), false)
-                            .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
-                    let val_str = cleaned.as_deref().unwrap_or("");
-                    budget.charge(1, name.as_str().len() + val_str.len())?;
-                    let hv = HeaderValue::from_str(val_str)
-                        .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
-                    headers.insert(name.clone(), hv.clone());
-                    header_ops.push(FastHeaderOp::Set(name.clone(), hv));
-                }
-            },
+                state.header_ops.push(FastHeaderOp::Set(name.clone(), hv));
+            }
             FastStmt::RemoveHeader(hn) => {
-                budget.charge(1, hn.as_str().len())?;
-                headers.remove(hn);
-                header_ops.push(FastHeaderOp::Remove(hn.clone()));
+                state.charge(1, hn.as_str().len())?;
+                if let Some(h) = headers.as_deref_mut() {
+                    h.remove(hn);
+                }
+                state.header_ops.push(FastHeaderOp::Remove(hn.clone()));
             }
             FastStmt::SetPath(expr) => {
-                let v = eval_expr(
-                    expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                )?;
+                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
                 validate_rewrite_uri(raw, true)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
                 let norm = crate::proxy::normalized_decoded_path(raw)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
-                budget.charge(1, norm.len())?;
-                *path_buf = Some(norm);
+                state.charge(1, norm.len())?;
+                state.path_buf = Some(norm);
             }
             FastStmt::SetQuery(expr) => {
-                let v = eval_expr(
-                    expr, ctx, headers, header_ops, path_buf, query_buf, locals, budget,
-                )?;
+                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
                 validate_rewrite_uri(raw, false)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
-                budget.charge(1, raw.len())?;
-                *query_buf = Some(raw.to_owned());
+                state.charge(1, raw.len())?;
+                state.query_buf = Some(raw.to_owned());
+            }
+            FastStmt::AddMirror(expr) => {
+                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                let backend = v.as_str().ok_or(FastEvalError::NilString)?;
+                if backend.is_empty() || backend.len() > 512 {
+                    return Err(FastEvalError::InvalidArg("invalid mirror backend name"));
+                }
+                state.charge(1, backend.len() + 32)?;
+                if !state.mirrors.iter().any(|m| m == backend) {
+                    if state.mirrors.len() >= 4 {
+                        return Err(FastEvalError::InvalidArg(
+                            "at most 4 mirror targets may be staged per request",
+                        ));
+                    }
+                    state.mirrors.push(backend.to_owned());
+                }
+            }
+            FastStmt::SetReason(expr) => {
+                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                let reason = v.as_str().ok_or(FastEvalError::NilString)?;
+                if reason.is_empty()
+                    || reason.len() > 128
+                    || !reason
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err(FastEvalError::InvalidArg("invalid experiment reason"));
+                }
+                state.charge(1, reason.len() + 32)?;
+                if let Some((_, val)) = state
+                    .trace_attrs
+                    .iter_mut()
+                    .find(|(k, _)| k == "rgnix.plugin.reason")
+                {
+                    *val = reason.to_owned();
+                } else if state.trace_attrs.len() < 8 {
+                    state
+                        .trace_attrs
+                        .push(("rgnix.plugin.reason".into(), reason.to_owned()));
+                }
             }
             FastStmt::Return(dec) => {
                 return Ok(Some(match dec {
                     None | Some(FastDecision::Pass) => FastDecisionRef::Pass,
-                    Some(FastDecision::Proxy(name)) => FastDecisionRef::Proxy(name.as_ref()),
+                    Some(FastDecision::Proxy(n)) => FastDecisionRef::Proxy(n.as_ref()),
                     Some(FastDecision::Reply { status, body }) => FastDecisionRef::Reply {
                         status: *status,
                         body,

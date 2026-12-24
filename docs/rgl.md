@@ -63,8 +63,17 @@ end
 | `req.json_int(pointer, fallback)` | 完整 JSON 中可表示为 i64 的整数；缺失、非整数或无效/截断 JSON 返回 fallback，不自动转换字符串或浮点数 |
 | `req.json_bool(pointer, fallback)` | 完整 JSON 布尔字段，否则返回布尔 fallback |
 | `req.arg(name)` | 首个匹配的 query 参数，按 form 规则解码（含 `+`）；缺失为 nil，读取插件修改后的 query |
+| `req.arg_or(name, default)` | 同 `req.arg(name)`，缺失时返回非空 `default` |
+| `req.header_or(name, default)` | 同 `req.header(name)`，缺失时返回非空 `default` |
+| `req.json_string_or(pointer, default)` | 同 `req.json_string(pointer)`，缺失/非字符串/截断时返回非空 `default` |
 | `req.cookie(name)` | 首个同名 Cookie 的原始值，缺失为 nil；读取插件修改后的 Cookie 头 |
 | `req.claim(name)` | JWT 认证后已验证的标量 claim，缺失为 nil；数值/布尔转字符串，对象/数组不暴露 |
+| `config.get(key)` / `config.get_or(key, default)` | 读取 `RoutePolicy` 挂载的 `params.json` / `script.config` 标量参数（代码与参数分离，调参免重编译） |
+| `config.int(key, fallback)` | 读取整型参数，缺失或非法时返回 `fallback` |
+| `backend.healthy(backend)` | 查询声明后端是否存在健康且未满并发上限的节点（避免盲选已熔断后端） |
+| `cohort.bucket(key, salt, buckets)` | 基于 SHA-256 的 `Full64` 确定性分桶，返回 `[0, buckets)` 整数 |
+| `route.add_mirror(backend)` | 暂存附加异步镜像目标（单请求最多 4 个），可与 `route.pass()` / `route.proxy()` 叠加组合 |
+| `exp.set_reason(reason)` | 写入低基数调度原因标签到 OTLP Trace 与 Access Log |
 | `req.set_path(path)` | 已解码的绝对路径，最多 8 KiB，不带 query；字面 `%` 保留，转发和目录重定向时按路径编码；不重新匹配 location |
 | `req.set_query(query)` | 原始 query，最多 8 KiB；调用者负责 query 转义，空字符串清空；未改写路径且 proxy_pass 不带 URI 时，保留原始路径字节，不重新规范化 |
 | `req.set_header(name, value)` | 修改请求头，值最多 8 KiB，要求合法 HTTP 头 |
@@ -99,6 +108,10 @@ end
 v0.7.0 开始，Rust SDK 提供独立的 [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2)，支持插件配置、阶段上下文和宿主遥测。RGL 继续编译到 `rgnix_v1`。
 
 - **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`**：离线单元测试运行器，支持同时测试 `.rgl` 与标准 `.wasm` 插件。
+- **`rgnix rgl inspect --k8s-namespace <ns> --route <name> | --manifest <yaml>`**：通过单通道 K8s API 或本地清单输出目标路由的机器可读契约（含 `weight: 0` 候选后端、Service 版本标签、能力护栏、`body_mode`、`max_experiment_ttl_secs`、RGL 内置函数表与实时 `RoutePolicy.status`）。
+- **`rgnix rgl verify [route.rgl] [--contract <json>] [--params <json>] [--fuzz 100]`**：面向 Agent 的统一门禁校验，同时支持无脚本声明式 `params.json` 与 RGL 脚本（`--strict` 静态空安全 `RGL_NULLABLE_USE`、能力/受保护头/后端名检查 `RGL_CAPABILITY_FORBIDDEN`/`RGL_PROTECTED_HEADER`/`RGL_UNKNOWN_BACKEND`、TTL/预热校验、精确 `line:col` JSON 诊断、单测、100 组边界 Fuzz + Fuel 统计及语料决策 Diff）。
+- **`rgnix rgl wait --k8s-namespace <ns> --route-policy <name> --expected-sha256 <sha>`**：直接通过 `RoutePolicy.status` 等待多副本收敛，遇策略拒绝或自动回滚立即快速失败。
+- **`rgnix mcp`**：内置零依赖 stdio JSON-RPC 2.0 MCP Server，暴露 `rgnix_inspect_route`、`rgnix_verify_rgl`、`rgnix_wait_ready` 三个原子工具。
 - **`rgnix fmt <file.rgl> [--check]`**：规范化 RGL 代码格式。
 - **`rgnix lsp` + [VS Code 插件](../editors/vscode-rgl/)**：内置 JSON-RPC Language Server，提供实时编译诊断、内置 API 自动补全、悬停文档与格式化。
 - **[官方 Rust Wasm SDK](../sdk/rust/README.md)**：`#![no_std]` `rgnix-sdk` crate，可用 Rust 编写并编译 v1 或 v2 插件。v1 的 `str.read(handle, ptr, cap)` 将字符串句柄指向的数据复制到插件的线性内存。

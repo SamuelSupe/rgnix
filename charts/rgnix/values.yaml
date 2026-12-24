@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "1.1.0"
+  tag: "2.0.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress

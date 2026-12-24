@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#0891B2" />
+    </linearGradient>
+    <linearGradient id="shadowFlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A78BFA" />
+      <stop offset="100%" stop-color="#C4B5FD" />
+    </linearGradient>
+  </defs>
+  <!-- 10% empty margin baked in (13..115 = 102x102) -->
+  <rect x="13" y="13" width="102" height="102" rx="22" fill="url(#bg)" />
+  <!-- Primary traffic line -->
+  <path d="M 30 64 L 62 64 L 94 44" fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+  <polygon points="99,41 85,41 92,52" fill="#FFFFFF" />
+  <!-- Shadow mirror split -->
+  <path d="M 58 64 L 94 84" fill="none" stroke="url(#shadowFlow)" stroke-width="5.5" stroke-linecap="round" stroke-dasharray="7 6" />
+  <polygon points="99,87 92,76 85,87" fill="#DDD6FE" />
+  <!-- Gateway decision node -->
+  <circle cx="58" cy="64" r="9" fill="#FFFFFF" />
+  <circle cx="58" cy="64" r="4" fill="#2563EB" />
+</svg>

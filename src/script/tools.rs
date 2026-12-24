@@ -34,23 +34,14 @@ pub struct TestCase {
     pub expect: TestExpect,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum HeaderValueSpec {
     One(String),
     Many(Vec<String>),
 }
 
-impl HeaderValueSpec {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(s) => vec![s],
-            Self::Many(v) => v,
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestRequest {
     #[serde(default = "default_get")]
@@ -79,6 +70,8 @@ pub struct TestRequest {
     pub body: Option<String>,
     #[serde(default = "default_true")]
     pub body_complete: bool,
+    #[serde(default)]
+    pub healthy_backends: Vec<String>,
 }
 
 fn default_get() -> String {
@@ -134,24 +127,73 @@ pub struct TestExpect {
     pub response_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub removed_response_headers: Vec<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaseReport {
     pub name: String,
     pub passed: bool,
     pub decision: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SuiteReport {
     pub plugin: String,
     pub total: usize,
     pub passed: usize,
     pub failed: usize,
     pub cases: Vec<CaseReport>,
+}
+
+pub(crate) fn test_request_to_data(
+    req: &TestRequest,
+    default_healthy: Option<&std::collections::BTreeSet<String>>,
+) -> RequestData {
+    let mut headers = BTreeMap::new();
+    for (k, v) in &req.headers {
+        let vals = match v {
+            HeaderValueSpec::One(s) => vec![s.clone()],
+            HeaderValueSpec::Many(list) => list.clone(),
+        };
+        headers.insert(k.to_ascii_lowercase(), vals);
+    }
+    let body = req.body.as_ref().map(|b| crate::body::BodyView {
+        bytes: bytes::Bytes::from(b.clone()),
+        complete: req.body_complete,
+    });
+    let mut backend_health = BTreeMap::new();
+    if req.healthy_backends.is_empty() {
+        if let Some(allowed) = default_healthy {
+            for b in allowed {
+                backend_health.insert(b.clone(), true);
+            }
+        }
+    } else {
+        for b in &req.healthy_backends {
+            backend_health.insert(b.clone(), true);
+        }
+    }
+    RequestData {
+        claims: req.claims.clone(),
+        method: req.method.clone(),
+        path: req.path.clone(),
+        query: req.query.clone(),
+        host: req.host.clone(),
+        remote_addr: req.remote_addr.clone(),
+        scheme: if req.scheme.is_empty() {
+            "http".into()
+        } else {
+            req.scheme.clone()
+        },
+        now_ms: req.now_ms,
+        headers: super::RequestHeaders::from_multi(headers),
+        body,
+        backend_health,
+    }
 }
 
 pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
@@ -162,6 +204,15 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
     let bytes = crate::controls::read_bounded(suite_path, 4 * 1024 * 1024)?;
     let suite: TestSuite = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse test suite {}", suite_path.display()))?;
+    run_tests_compiled(&plugin.display().to_string(), &script, suite, None)
+}
+
+pub(crate) fn run_tests_compiled(
+    plugin_label: &str,
+    script: &super::CompiledScript,
+    suite: TestSuite,
+    default_config: Option<std::sync::Arc<PluginConfig>>,
+) -> Result<SuiteReport> {
     ensure!(
         !suite.cases.is_empty() && suite.cases.len() <= 1000,
         "test suite must contain 1..=1000 cases"
@@ -169,40 +220,21 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
 
     let mut reports = Vec::with_capacity(suite.cases.len());
     for case in suite.cases {
-        let mut headers = BTreeMap::new();
-        for (k, v) in case.request.headers {
-            headers.insert(k.to_ascii_lowercase(), v.into_vec());
-        }
-        let body = case.request.body.map(|b| crate::body::BodyView {
-            bytes: b.into(),
-            complete: case.request.body_complete,
-        });
         let plugin_config =
             if case.request.plugin_config.is_some() || !case.request.allowed_metrics.is_empty() {
-                let val = case.request.plugin_config.unwrap_or_else(|| json!({}));
+                let val = case
+                    .request
+                    .plugin_config
+                    .clone()
+                    .unwrap_or_else(|| json!({}));
                 Some(std::sync::Arc::new(
                     PluginConfig::from_value(&val, None)?
                         .with_policy(&case.request.allowed_metrics, None)?,
                 ))
             } else {
-                None
+                default_config.clone()
             };
-        let req = std::sync::Arc::new(RequestData {
-            claims: case.request.claims,
-            method: case.request.method,
-            path: case.request.path,
-            query: case.request.query,
-            host: case.request.host,
-            remote_addr: case.request.remote_addr,
-            scheme: if case.request.scheme.is_empty() {
-                "http".into()
-            } else {
-                case.request.scheme
-            },
-            now_ms: case.request.now_ms,
-            headers: super::RequestHeaders::from_multi(headers),
-            body,
-        });
+        let req = std::sync::Arc::new(test_request_to_data(&case.request, None));
         let mut failures = Vec::new();
         let decision_label;
         match script.request_with_config(req, plugin_config) {
@@ -337,6 +369,15 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
                         failures.push(format!("expected request header {key} to be removed"));
                     }
                 }
+                if !case.expect.mirrors.is_empty() {
+                    let mut got = outcome.mirrors.clone();
+                    got.sort();
+                    let mut expected = case.expect.mirrors.clone();
+                    expected.sort();
+                    if got != expected {
+                        failures.push(format!("mirrors: expected {expected:?}, got {got:?}"));
+                    }
+                }
                 if let Some(resp) = case.response {
                     let mut resp_headers = BTreeMap::new();
                     for (k, v) in resp.headers {
@@ -403,7 +444,7 @@ pub fn run_tests(plugin: &Path, suite_path: &Path) -> Result<SuiteReport> {
     let passed = reports.iter().filter(|r| r.passed).count();
     let total = reports.len();
     Ok(SuiteReport {
-        plugin: plugin.display().to_string(),
+        plugin: plugin_label.to_owned(),
         total,
         passed,
         failed: total - passed,
@@ -850,7 +891,64 @@ const API_DOCS: &[ApiDoc] = api_docs![
         "tc.pace_bps(bps: int)",
         "TC egress only: pace packet via EDT skb->tstamp."
     ),
+    (
+        "config.get",
+        "config.get(key: string) -> string?",
+        "Read scalar value from RoutePolicy script config / params.json; nil if absent."
+    ),
+    (
+        "config.get_or",
+        "config.get_or(key: string, default: string) -> string",
+        "Read scalar value from script config / params.json, returning `default` if absent."
+    ),
+    (
+        "config.int",
+        "config.int(key: string, fallback: int) -> int",
+        "Read integer parameter from script config / params.json, returning `fallback` if missing or non-integer."
+    ),
+    (
+        "route.add_mirror",
+        "route.add_mirror(backend: string)",
+        "Stage an asynchronous shadow mirror target (up to 4 per request); composes with route.pass() or route.proxy()."
+    ),
+    (
+        "backend.healthy",
+        "backend.healthy(backend: string) -> bool",
+        "Return true when the declared backend has at least one eligible endpoint and is below max_inflight."
+    ),
+    (
+        "cohort.bucket",
+        "cohort.bucket(key: string, salt: string, buckets: int) -> int",
+        "Deterministic Full64 SHA-256 cohort bucketing in [0, buckets) matching RoutePolicy cohortHash: full64."
+    ),
+    (
+        "req.header_or",
+        "req.header_or(name: string, default: string) -> string",
+        "Case-insensitive request header lookup returning `default` when absent."
+    ),
+    (
+        "req.arg_or",
+        "req.arg_or(name: string, default: string) -> string",
+        "Form-decoded query parameter lookup returning `default` when absent."
+    ),
+    (
+        "req.json_string_or",
+        "req.json_string_or(pointer: string, default: string) -> string",
+        "JSON Pointer string lookup on complete request body returning `default` when missing or non-string."
+    ),
+    (
+        "exp.set_reason",
+        "exp.set_reason(reason: string)",
+        "Attach a low-cardinality scheduling reason tag to OTel trace and access log."
+    ),
 ];
+
+pub(crate) fn find_api_doc(name: &str) -> Option<(&'static str, &'static str)> {
+    API_DOCS
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| (d.signature, d.doc))
+}
 
 pub fn run_lsp() -> Result<()> {
     let stdin = std::io::stdin();

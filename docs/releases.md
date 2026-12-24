@@ -1,6 +1,6 @@
 # Release engineering
 
-The current stable release is [v1.1.0](releases/v1.1.0.md). [Download the Linux archives, Helm chart and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v1.1.0) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av1.1.0+event%3Apush). The [v1.0.2 release notes](releases/v1.0.2.md) describe the opt-in upload limits.
+The current stable release is [v2.0.0](releases/v2.0.0.md). [Download the Linux archives, Helm chart and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush). The [v1.0.2 release notes](releases/v1.0.2.md) describe the opt-in upload limits.
 
 Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
 

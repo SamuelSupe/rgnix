@@ -48,6 +48,8 @@ pub struct Policy {
     pub revision: String,
     pub backends: Vec<Target>,
     pub mirror: Option<Mirror>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<Mirror>,
     pub rollback: Option<Rollback>,
     #[serde(default)]
     pub steps: Vec<Step>,
@@ -58,6 +60,14 @@ pub struct Policy {
     pub metric_gates: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_rollback: Option<metrics::Rollback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub force_trace_sample: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_task_id: Option<String>,
 }
 impl Policy {
     pub fn parse(value: &str) -> Result<Self> {
@@ -82,6 +92,50 @@ impl Policy {
                     && m.max_body_bytes <= 1024 * 1024
                     && (1..=10000).contains(&m.timeout_ms),
                 "invalid mirror percentage/body/timeout"
+            );
+        }
+        ensure!(
+            policy.mirrors.len() <= 4,
+            "at most 4 traffic mirror targets are supported"
+        );
+        let mut mirror_services = std::collections::BTreeSet::new();
+        if let Some(m) = &policy.mirror {
+            mirror_services.insert(&m.service);
+        }
+        for m in &policy.mirrors {
+            ensure!(
+                mirror_services.insert(&m.service),
+                "duplicate traffic mirror service {}",
+                m.service
+            );
+            ensure!(
+                m.percent <= 100
+                    && m.max_body_bytes <= 1024 * 1024
+                    && (1..=10000).contains(&m.timeout_ms),
+                "invalid mirror percentage/body/timeout"
+            );
+        }
+        if let Some(exp) = &policy.expires_at {
+            crate::model::parse_rfc3339_unix(exp)?;
+        }
+        if let Some(id) = &policy.experiment_id {
+            ensure!(
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "invalid experiment_id"
+            );
+        }
+        if let Some(task) = &policy.agent_task_id {
+            ensure!(
+                !task.is_empty()
+                    && task.len() <= 128
+                    && task
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "invalid agent_task_id"
             );
         }
         if let Some(r) = &policy.rollback {
@@ -189,6 +243,13 @@ impl Policy {
             .iter()
             .map(|b| b.service.as_str())
             .chain(self.mirror.iter().map(|m| m.service.as_str()))
+            .chain(self.mirrors.iter().map(|m| m.service.as_str()))
+    }
+    pub fn all_mirrors(&self) -> Vec<&Mirror> {
+        self.mirror.iter().chain(self.mirrors.iter()).collect()
+    }
+    pub fn has_mirrors(&self) -> bool {
+        self.mirror.is_some() || !self.mirrors.is_empty()
     }
 }
 #[derive(Default)]
@@ -329,6 +390,7 @@ pub struct State {
     pub backends: BTreeMap<String, String>,
     cohort_key: Option<crate::traffic::Key>,
     fallback_backend: Option<String>,
+    expires_at_unix: Option<i64>,
     default_table: StageTable,
     step_tables: Vec<StageTable>,
     rolled_back_flag: AtomicBool,
@@ -373,6 +435,29 @@ impl Rollouts {
         states.retain(|_, v| Arc::strong_count(v) > 1);
         states.values().cloned().collect()
     }
+    /// Returns the rollback reason if any live rollout for `(kind, owner)` has auto-rolled back.
+    pub fn rollback_status_for(&self, kind: &str, owner: &str) -> Option<String> {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        for state in states.values() {
+            if state.kind == kind
+                && state.owner == owner
+                && state.rolled_back_flag.load(Ordering::Acquire)
+            {
+                let reason = state
+                    .window
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reason
+                    .clone();
+                return Some(if reason.is_empty() {
+                    "automatic rollback triggered".into()
+                } else {
+                    reason
+                });
+            }
+        }
+        None
+    }
     pub fn get(
         &self,
         owner: &str,
@@ -407,7 +492,18 @@ impl Rollouts {
                 let fallback_backend = policy
                     .rollback
                     .as_ref()
-                    .and_then(|r| backends.get(&r.fallback).cloned());
+                    .and_then(|r| backends.get(&r.fallback).cloned())
+                    .or_else(|| {
+                        policy
+                            .backends
+                            .iter()
+                            .max_by_key(|b| b.weight)
+                            .and_then(|b| backends.get(&b.service).cloned())
+                    });
+                let expires_at_unix = policy
+                    .expires_at
+                    .as_deref()
+                    .and_then(|ts| crate::model::parse_rfc3339_unix(ts).ok());
                 let default_entries: Vec<(String, u32)> = policy
                     .backends
                     .iter()
@@ -438,6 +534,7 @@ impl Rollouts {
                     backends,
                     cohort_key,
                     fallback_backend,
+                    expires_at_unix,
                     default_table,
                     step_tables,
                     rolled_back_flag: AtomicBool::new(false),
@@ -456,8 +553,20 @@ impl State {
     pub(crate) fn rolled_back(&self) -> bool {
         self.rolled_back_flag.load(Ordering::Acquire)
     }
+    pub fn is_expired(&self) -> bool {
+        let Some(exp) = self.expires_at_unix else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        now >= exp
+    }
+    pub fn fallback_backend(&self) -> Option<&str> {
+        self.fallback_backend.as_deref()
+    }
     pub fn enforce(&self, backend: String) -> String {
-        if self.rolled_back_flag.load(Ordering::Acquire)
+        if (self.rolled_back_flag.load(Ordering::Acquire) || self.is_expired())
             && let Some(fallback) = &self.fallback_backend
         {
             return fallback.clone();
@@ -478,7 +587,7 @@ impl State {
     pub fn select_at(&self, request: &crate::script::RequestData, cursor: u64) -> String {
         // P21a: Lock-free, zero-parse rollout selection using atomic rollback/stage
         // flags, pre-parsed cohort Key, and pre-resolved stage weight tables.
-        if self.rolled_back_flag.load(Ordering::Acquire)
+        if (self.rolled_back_flag.load(Ordering::Acquire) || self.is_expired())
             && let Some(fallback) = &self.fallback_backend
         {
             return fallback.clone();

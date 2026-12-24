@@ -61,7 +61,7 @@ fn convert_cached<T: serde::de::DeserializeOwned>(
 pub(crate) struct History {
     scripts: BTreeMap<String, GoodScript>,
     pending_restores: BTreeSet<String>,
-    pub(super) strict: Option<String>,
+    pub(crate) strict: BTreeSet<String>,
     typed: TypedCache,
 }
 #[derive(Clone)]
@@ -289,7 +289,7 @@ fn script(
             inline_signature_b64,
         };
         let reference = format!("artifact:{sha_hex}");
-        if history.strict.as_ref() != Some(&uid)
+        if !history.strict.contains(&uid)
             && !history.scripts.contains_key(&uid)
             && let Some(accepted) = super::checkpoint::restore(resources, owner.0, object, owner.1)
             && accepted.artifact_url == artifact.url
@@ -305,7 +305,7 @@ fn script(
                 &cached_bytes,
                 crate::script::PluginFormat::Wasm,
                 quota.map_or(60, |q| q.max_compilations_per_minute),
-                history.strict.is_some(),
+                !history.strict.is_empty(),
             ) {
                 Ok(script) => {
                     history.scripts.insert(
@@ -339,7 +339,7 @@ fn script(
                     &bytes,
                     crate::script::PluginFormat::Wasm,
                     quota.map_or(60, |q| q.max_compilations_per_minute),
-                    history.strict.is_some(),
+                    !history.strict.is_empty(),
                 )?;
                 Ok((bytes.len(), compiled))
             });
@@ -393,7 +393,7 @@ fn script(
             }
             Err(error) => {
                 ensure!(
-                    history.strict.as_ref() != Some(&uid),
+                    !history.strict.contains(&uid),
                     "plugin artifact resolution failed: {error:#}"
                 );
                 let previous = history
@@ -441,7 +441,7 @@ fn script(
         "script exceeds namespace size limit"
     );
     let map_uid = map.uid().unwrap_or_default();
-    if history.strict.as_ref() != Some(&uid)
+    if !history.strict.contains(&uid)
         && !history.scripts.contains_key(&uid)
         && let Some(accepted) = super::checkpoint::restore(resources, owner.0, object, owner.1)
         && accepted.reference == reference
@@ -454,7 +454,7 @@ fn script(
             &accepted_bytes,
             accepted.format,
             quota.map_or(60, |q| q.max_compilations_per_minute),
-            history.strict.is_some(),
+            !history.strict.is_empty(),
         ) {
             Ok(script) => {
                 history.scripts.insert(
@@ -479,13 +479,43 @@ fn script(
             Err(_) => {}
         }
     }
-    match shared.compiler.for_tenant(
-        &ns,
-        &source_bytes,
-        format,
-        quota.map_or(60, |q| q.max_compilations_per_minute),
-        history.strict.is_some(),
-    ) {
+    let static_check = if !format.is_wasm()
+        && let Some(ps) = owner.2
+    {
+        let mut allowed = BTreeSet::new();
+        for rule in &spec.rules {
+            for b in &rule.backend_refs {
+                if let Some(port) = b.port {
+                    let b_ns = b.namespace.as_deref().unwrap_or(&ns);
+                    allowed.insert(format!("{b_ns}/{}:{port}", b.name));
+                    if b_ns == ns {
+                        allowed.insert(format!("{}:{port}", b.name));
+                    }
+                }
+            }
+        }
+        let capabilities = ps.capabilities.clone().unwrap_or_default();
+        let opts = crate::script::CompileOptions {
+            strict_null_check: ps.strict_null_check,
+            allowed_backends: (!allowed.is_empty()).then_some(allowed),
+            capabilities: Some(capabilities),
+        };
+        std::str::from_utf8(&source_bytes)
+            .map_err(anyhow::Error::from)
+            .and_then(|src| crate::script::compile_with_options(src, &opts).map(|_| ()))
+    } else {
+        Ok(())
+    };
+    let compiled_result = static_check.and_then(|()| {
+        shared.compiler.for_tenant(
+            &ns,
+            &source_bytes,
+            format,
+            quota.map_or(60, |q| q.max_compilations_per_minute),
+            !history.strict.is_empty(),
+        )
+    });
+    match compiled_result {
         Ok(script) => {
             history.pending_restores.remove(&uid);
             let (source_text, source_b64) = if format.is_wasm() {
@@ -540,7 +570,7 @@ fn script(
         }
         Err(error) => {
             ensure!(
-                history.strict.as_ref() != Some(&uid),
+                !history.strict.contains(&uid),
                 "plugin compilation failed: {error:#}"
             );
             let previous = history
@@ -674,6 +704,10 @@ pub(crate) fn build(
         .get("parametersRef")
         .is_none_or(Value::is_null);
     let spec = &gateway.data["spec"];
+    let experiments_disabled = gateway
+        .annotations()
+        .get("rgnix.io/experiments-disabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let gateway_tls_policy = crate::ingress::policy::parse_listener_tls_policy(
         &crate::ingress::policy::annotations(gateway.annotations()),
     );
@@ -823,6 +857,12 @@ pub(crate) fn build(
             .with_secrets(&dependencies.secrets);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
     let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
+    let ready_replicas = ready_gateway_replicas(
+        &dependencies.slices,
+        &options.publish_namespace,
+        &options.publish_service,
+    );
+    let mut policy_observations = PolicyObservations::new();
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
     let domain_grants = tenants.and_then(|p| p.domains.as_ref());
@@ -1033,7 +1073,7 @@ pub(crate) fn build(
             if initial_within_quota && initial_rules_valid && has_policy_or_auth {
                 rejected_spec = Some(spec.clone());
             }
-            let plugin_config = if let Some(ps) = policy_script {
+            let (plugin_config, raw_params_val) = if let Some(ps) = policy_script {
                 let inline_val = ps.config.clone().unwrap_or_else(|| json!({}));
                 let ref_val = if let Some(cfg_ref) = &ps.config_ref {
                     let cm = find(resources, "ConfigMap", &ns, &cfg_ref.config_map_ref)
@@ -1064,12 +1104,13 @@ pub(crate) fn build(
                     let cfg =
                         crate::script::PluginConfig::from_value(&inline_val, ref_val.as_ref())?
                             .with_policy(&ps.metrics, ps.fuel)?;
-                    Some(Arc::new(cfg))
+                    let effective_val = ref_val.or_else(|| ps.config.clone());
+                    (Some(Arc::new(cfg)), effective_val)
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
             let (spec, script, retained) = script(
                 resources,
@@ -1185,14 +1226,94 @@ pub(crate) fn build(
             if let Some(quota) = quota {
                 quota.constrain(&mut settings);
             }
+            settings.experiment.experiments_disabled |= experiments_disabled;
+            if let Some(guard) = settings.experiment.mirror_guard.as_mut() {
+                guard.scale_for_replicas(ready_replicas);
+            }
+            let mut declared_backends = BTreeSet::new();
+            for rule in &spec.rules {
+                for b in &rule.backend_refs {
+                    if let Some(port) = b.port {
+                        let b_ns = b.namespace.as_deref().unwrap_or(&ns);
+                        declared_backends.insert(format!("{b_ns}/{}:{port}", b.name));
+                        if b_ns == ns {
+                            declared_backends.insert(format!("{}:{port}", b.name));
+                        }
+                    }
+                }
+            }
+            if let Some(fb) = settings.script_policy.fallback_backend.as_deref() {
+                ensure!(
+                    declared_backends.contains(fb),
+                    "RoutePolicy script.fallbackBackend {fb:?} is not a declared backendRef in this route"
+                );
+            }
+            if let Some(params_val) = &raw_params_val
+                && let Some(decl) =
+                    crate::model::DeclarativeExperiment::from_params_value(params_val)?
+            {
+                decl.validate_against(&settings.script_policy.capabilities, |b| {
+                    declared_backends.contains(b)
+                })?;
+                if decl.needs_body {
+                    ensure!(
+                        settings.body_policy.inspection != crate::body::Inspection::Off,
+                        "declarative params.json json_eq requires RoutePolicy body.mode=full or prefix"
+                    );
+                }
+                settings.experiment.declarative = Some(Arc::new(decl));
+            }
+            if let Some(cfg) = &plugin_config
+                && let Some(exp_str) = cfg.lookup("expires_at")
+            {
+                let exp_unix = crate::model::ExperimentPolicy::validate_expires_at(
+                    exp_str,
+                    settings.experiment.max_experiment_ttl_secs,
+                )
+                .context("invalid params.json expires_at")?;
+                settings.experiment.expires_at_unix = Some(
+                    settings
+                        .experiment
+                        .expires_at_unix
+                        .map_or(exp_unix, |p| p.min(exp_unix)),
+                );
+            }
+            if let Some(cfg) = &plugin_config
+                && let Some(warmup_str) = cfg.lookup("warmup_until")
+            {
+                let warmup_unix = crate::model::parse_rfc3339_unix(warmup_str)
+                    .context("invalid params.json warmup_until")?;
+                if let Some(exp_unix) = settings.experiment.expires_at_unix {
+                    ensure!(
+                        warmup_unix <= exp_unix,
+                        "params.json warmup_until ({warmup_str}) must not exceed expires_at"
+                    );
+                }
+                settings.experiment.warmup_until_unix = Some(warmup_unix);
+            }
+            let disabled_by_params = plugin_config
+                .as_ref()
+                .is_some_and(|c| c.lookup("enabled") == Some("false"));
+            if settings.experiment.max_experiment_ttl_secs.is_some()
+                && !settings.experiment.experiments_disabled
+                && !disabled_by_params
+                && (script.is_some()
+                    || settings.experiment.declarative.is_some()
+                    || traffic.is_some())
+            {
+                ensure!(
+                    settings.experiment.expires_at_unix.is_some(),
+                    "RoutePolicy maxExperimentTtl requires expires_at in params.json or traffic.expiresAt"
+                );
+            }
             let settings = (settings, backend_opts, backend_tls, plugin_config);
             if let Some(traffic) = &traffic {
                 ensure!(
-                    traffic.mirror.is_none() || spec.rules.iter().all(|r| r.mirror().is_none()),
+                    !traffic.has_mirrors() || spec.rules.iter().all(|r| r.mirror().is_none()),
                     "standard RequestMirror and traffic-policy mirror cannot be combined"
                 );
                 ensure!(
-                    traffic.mirror.is_none() || quota.is_none_or(|q| q.allow_mirroring),
+                    !traffic.has_mirrors() || quota.is_none_or(|q| q.allow_mirroring),
                     "administrator policy forbids mirroring"
                 );
                 for rule in &spec.rules {
@@ -1363,7 +1484,12 @@ pub(crate) fn build(
                             .filter(|_| !failed_policy)
                         {
                             let weight = backend.weight.unwrap_or(1);
-                            if weight == 0 && traffic.is_none() && !mirrored {
+                            if weight == 0
+                                && traffic.is_none()
+                                && script.is_none()
+                                && settings.experiment.declarative.is_none()
+                                && !mirrored
+                            {
                                 continue;
                             }
                             let backend_ns = backend.namespace.as_deref().unwrap_or(&ns);
@@ -1422,8 +1548,23 @@ pub(crate) fn build(
                             if let Some(name) = &settings.upstream.server_name {
                                 backend_value.hostname = name.clone();
                             }
-                            let service_port = backend_index
-                                .service(backend_ns, &backend.name)
+                            let svc_obj = backend_index.service(backend_ns, &backend.name);
+                            let svc_labels = svc_obj.and_then(|s| s.metadata.labels.as_ref());
+                            backend_value.tags = crate::backend::BackendTags {
+                                variant: Some(
+                                    svc_labels
+                                        .and_then(|l| l.get("rgnix.io/variant"))
+                                        .cloned()
+                                        .unwrap_or_else(|| backend.name.clone()),
+                                ),
+                                version: svc_labels.and_then(|l| {
+                                    l.get("app.kubernetes.io/version")
+                                        .or_else(|| l.get("version"))
+                                        .cloned()
+                                }),
+                                commit: svc_labels.and_then(|l| l.get("rgnix.io/git-sha")).cloned(),
+                            };
+                            let service_port = svc_obj
                                 .and_then(|s| s.spec.as_ref())
                                 .and_then(|s| s.ports.as_ref())
                                 .and_then(|ports| {
@@ -1634,12 +1775,47 @@ pub(crate) fn build(
             }
             parent_statuses.push(json!({"parentRef":parent,"controllerName":CONTROLLER,"conditions":route_conditions}));
         }
+        if let Ok((_, script, (settings, _, _, plugin_config), _)) = &prepared {
+            let script_digest = script.as_ref().map(|s| s.digest.clone()).or_else(|| {
+                settings
+                    .experiment
+                    .declarative
+                    .as_ref()
+                    .map(|d| d.digest.clone())
+            });
+            let params_digest = settings
+                .experiment
+                .declarative
+                .as_ref()
+                .map(|d| d.digest.clone())
+                .or_else(|| {
+                    plugin_config.as_ref().map(|c| {
+                        let mut hex = String::with_capacity(64);
+                        for b in c.digest {
+                            use std::fmt::Write;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        hex
+                    })
+                });
+            let owner = format!("{ns}/{}", object.name_any());
+            let rollback_reason = shared.rollouts.rollback_status_for(kind, &owner);
+            policy_observations.insert(
+                (ns.clone(), kind.to_owned(), object.name_any()),
+                PolicyObservation {
+                    script_digest,
+                    params_digest,
+                    rollback_reason,
+                },
+            );
+        }
         updates.push(Update::new(
             kind,
             object,
             json!({"parents": parent_statuses}),
         ));
     }
+    enrich_route_policy_statuses(&mut updates, &policy_observations, ready_replicas);
     history.scripts.retain(|uid, _| live_scripts.contains(uid));
     shared.tenants.retain(&counts.into_keys().collect());
     for (index, status) in listener_statuses.iter_mut().enumerate() {
@@ -1682,6 +1858,127 @@ pub(crate) fn build(
         }),
     ));
     (Built { snapshot, updates }, history)
+}
+
+fn ready_gateway_replicas(
+    slices: &[Arc<k8s_openapi::api::discovery::v1::EndpointSlice>],
+    namespace: &str,
+    service: &str,
+) -> usize {
+    let mut ready_addrs = BTreeSet::new();
+    for slice in slices {
+        let same_ns = slice.metadata.namespace.as_deref() == Some(namespace);
+        let same_svc = slice
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("kubernetes.io/service-name"))
+            .is_some_and(|s| s == service);
+        if !same_ns || !same_svc {
+            continue;
+        }
+        for ep in &slice.endpoints {
+            let ready = ep.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true);
+            if ready {
+                for addr in &ep.addresses {
+                    ready_addrs.insert(addr.as_str());
+                }
+            }
+        }
+    }
+    ready_addrs.len().max(1)
+}
+
+struct PolicyObservation {
+    script_digest: Option<String>,
+    params_digest: Option<String>,
+    rollback_reason: Option<String>,
+}
+
+type PolicyObservations = BTreeMap<(String, String, String), PolicyObservation>;
+
+fn enrich_route_policy_statuses(
+    updates: &mut [Update],
+    observations: &PolicyObservations,
+    ready_replicas: usize,
+) {
+    for update in updates.iter_mut() {
+        if update.kind != super::route_policy::POLICY_KIND {
+            continue;
+        }
+        // Only enrich Accepted RoutePolicies so Conflicted/Invalid policies never falsely
+        // report `rgnix.io/Converged=True` or another policy's `observedScriptDigest`.
+        let accepted = update.status["ancestors"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|a| a["conditions"].as_array())
+            .is_some_and(|cs| {
+                cs.iter().any(|c| {
+                    c["type"].as_str() == Some("Accepted") && c["status"].as_str() == Some("True")
+                })
+            });
+        if !accepted {
+            continue;
+        }
+        let ns = update.object.namespace().unwrap_or_default();
+        let target_key = update.object.data["spec"]["targetRefs"]
+            .as_array()
+            .and_then(|refs| refs.first())
+            .and_then(|t| {
+                let kind = t["kind"].as_str()?;
+                let name = t["name"].as_str()?;
+                Some((ns.clone(), kind.to_owned(), name.to_owned()))
+            });
+        let Some(PolicyObservation {
+            script_digest,
+            params_digest,
+            rollback_reason,
+        }) = target_key.as_ref().and_then(|k| observations.get(k))
+        else {
+            continue;
+        };
+        if let Some(obj) = update.status.as_object_mut() {
+            obj.insert("readyReplicas".into(), json!(ready_replicas));
+            if let Some(d) = script_digest {
+                obj.insert("observedScriptDigest".into(), json!(d));
+            }
+            if let Some(d) = params_digest {
+                obj.insert("observedParamsDigest".into(), json!(d));
+            }
+            obj.insert("rollbackActive".into(), json!(rollback_reason.is_some()));
+            if let Some(reason) = rollback_reason {
+                obj.insert("rollbackReason".into(), json!(reason));
+            }
+            if let Some(conds) = obj
+                .get_mut("ancestors")
+                .and_then(Value::as_array_mut)
+                .and_then(|a| a.first_mut())
+                .and_then(|a| a.get_mut("conditions"))
+                .and_then(Value::as_array_mut)
+            {
+                let digest_label = script_digest
+                    .as_deref()
+                    .or(params_digest.as_deref())
+                    .unwrap_or("none");
+                conds.push(condition(
+                    &update.object,
+                    "rgnix.io/Converged",
+                    true,
+                    "Converged",
+                    &format!("digest={digest_label} replicas={ready_replicas}"),
+                ));
+                if let Some(reason) = rollback_reason {
+                    conds.push(condition(
+                        &update.object,
+                        "rgnix.io/AutoRollback",
+                        true,
+                        "AutoRollbackTriggered",
+                        reason,
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn validate_gateway_retry(retry: &super::spec::Retry) -> Result<()> {
@@ -2026,7 +2323,7 @@ mod tests {
             crate::script::compile("function on_request() return route.pass() end").unwrap();
 
         let mut history = History {
-            strict: Some("rt-1".into()),
+            strict: BTreeSet::from(["rt-1".into()]),
             ..Default::default()
         };
         let res1 = gw_resources(&good_wasm, true, None);
@@ -2048,7 +2345,7 @@ mod tests {
         // Corrupt the .wasm binary AND remove endpoints simultaneously:
         // previous valid .wasm must be retained, while backend endpoints must be emptied immediately.
         history = hist1;
-        history.strict = None;
+        history.strict.clear();
         let bad_wasm = b"\0asm\x01\x00\x00\x00corrupt";
         let res2 = gw_resources(bad_wasm, false, None);
         let (built2, hist2) = build(&res2, &opts, &shared, history);
@@ -2074,12 +2371,12 @@ mod tests {
         .unwrap();
         let res_restart = gw_resources(bad_wasm, true, Some(cp_cm));
         let restart_hist = History {
-            strict: Some("rt-1".into()),
+            strict: BTreeSet::from(["rt-1".into()]),
             ..Default::default()
         };
         // Non-strict controller restore recovers the valid checkpointed .wasm while bad live binaryData stays rejected.
         let mut controller_hist = restart_hist;
-        controller_hist.strict = None;
+        controller_hist.strict.clear();
         let (built3, _hist3) = build(&res_restart, &opts, &shared, controller_hist);
         let route3 = &built3.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
         assert!(route3.script.is_some());
@@ -2147,7 +2444,7 @@ mod tests {
             )],
         );
         let hist = History {
-            strict: Some("rt-1".into()),
+            strict: BTreeSet::from(["rt-1".into()]),
             ..Default::default()
         };
         let (built, next_hist) = build(&res, &opts, &shared, hist);
@@ -2172,7 +2469,7 @@ mod tests {
             &denied_opts,
             &shared,
             History {
-                strict: Some("rt-1".into()),
+                strict: BTreeSet::from(["rt-1".into()]),
                 ..Default::default()
             },
         );

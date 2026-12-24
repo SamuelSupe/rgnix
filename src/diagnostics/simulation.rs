@@ -284,6 +284,13 @@ pub async fn simulate(
             let mut backend = None;
             let mut forwarded = true;
             if let Some(script) = &route.script {
+                for (alias, key) in &route.allowed_backends {
+                    let healthy = snapshot
+                        .backends
+                        .get(key)
+                        .is_some_and(|b| b.is_healthy_for_routing());
+                    run.backend_health.insert(alias.clone(), healthy);
+                }
                 match script.request_with_config(Arc::new(run.clone()), route.plugin_config.clone())
                 {
                     Ok((_, outcome)) => {
@@ -309,7 +316,14 @@ pub async fn simulate(
                                 json!({"status":status,"headers":headers,"body":body_str,"reason":reason})
                             }
                         };
-                        result["plugin"] = json!({"decision":decision,"path":outcome.edits.path,"query":outcome.edits.query,"headers":outcome.edits.headers});
+                        result["plugin"] = json!({
+                            "decision": decision,
+                            "mirrors": outcome.mirrors,
+                            "fuel_used": outcome.fuel_used,
+                            "path": outcome.edits.path,
+                            "query": outcome.edits.query,
+                            "headers": outcome.edits.headers
+                        });
                         if let Some(path) = outcome.edits.path {
                             edits.path = Some(path);
                         }

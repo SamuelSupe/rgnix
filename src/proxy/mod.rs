@@ -17,6 +17,62 @@ pub struct Proxy {
     pub listener: SocketAddr,
     pub tls: bool,
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StainingContext {
+    pub traffic_type: &'static str,
+    pub variant: Option<String>,
+    pub version: Option<String>,
+    pub commit: Option<String>,
+    pub experiment_id: Option<String>,
+    pub agent_task_id: Option<String>,
+    pub pair_id: Option<String>,
+    pub warmup: bool,
+    pub script_digest: Option<String>,
+    pub script_decision: Option<&'static str>,
+    pub script_reason: Option<String>,
+}
+
+impl StainingContext {
+    pub(crate) fn otlp_attrs(&self) -> Vec<(String, String)> {
+        [
+            (
+                "rgnix.traffic_type",
+                (!self.traffic_type.is_empty()).then_some(self.traffic_type),
+            ),
+            ("rgnix.variant", self.variant.as_deref()),
+            ("rgnix.service.version", self.version.as_deref()),
+            ("rgnix.git.commit", self.commit.as_deref()),
+            ("rgnix.exp.id", self.experiment_id.as_deref()),
+            ("rgnix.agent.task_id", self.agent_task_id.as_deref()),
+            ("rgnix.pair_id", self.pair_id.as_deref()),
+            ("rgnix.warmup", self.warmup.then_some("true")),
+            ("rgnix.script.digest", self.script_digest.as_deref()),
+            ("rgnix.script.decision", self.script_decision),
+            ("rgnix.script.reason", self.script_reason.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k.into(), v.into())))
+        .collect()
+    }
+
+    pub(crate) fn baggage_entries(&self) -> Vec<(&str, &str)> {
+        [
+            (
+                "rgnix.traffic_type",
+                (!self.traffic_type.is_empty()).then_some(self.traffic_type),
+            ),
+            ("rgnix.variant", self.variant.as_deref()),
+            ("rgnix.service_version", self.version.as_deref()),
+            ("rgnix.exp_id", self.experiment_id.as_deref()),
+            ("rgnix.pair_id", self.pair_id.as_deref()),
+            ("rgnix.warmup", self.warmup.then_some("true")),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect()
+    }
+}
+
 pub struct Context {
     pub(crate) snapshot: Option<Arc<RuntimeSnapshot>>,
     pub(crate) route: Option<Arc<Route>>,
@@ -58,6 +114,8 @@ pub struct Context {
     rollout_stage: usize,
     rollout_epoch: u64,
     mirror: Option<Box<mirror::MirrorRequest>>,
+    script_mirrors: Vec<String>,
+    staining: StainingContext,
     tls_protocol: Option<&'static str>,
     tls_cipher: Option<&'static str>,
     tls_group: Option<&'static str>,
@@ -241,6 +299,8 @@ impl Proxy {
             rollout_stage: 0,
             rollout_epoch: 0,
             mirror: None,
+            script_mirrors: Vec::new(),
+            staining: StainingContext::default(),
             tls_protocol: None,
             tls_cipher: None,
             tls_group: None,

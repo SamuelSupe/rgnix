@@ -5,6 +5,7 @@
 //! - `RGNIX_PROP_SEED`: u64 seed (default `0x7267_6e69_785f_7072`)
 //! - `RGNIX_PROP_CASES`: iterations per property (default `256`)
 
+pub mod agent_gateway_invariants;
 pub mod bugfixes_invariants;
 pub mod cache_buffering_upload;
 pub mod config_script_xdp;

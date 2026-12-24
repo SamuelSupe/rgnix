@@ -434,7 +434,7 @@ impl Prepared {
                 let fast_scripts: Box<[Arc<crate::script::fast::FastRequestPlan>]> = route
                     .script
                     .as_ref()
-                    .and_then(|s| s.fast_request.as_deref())
+                    .and_then(|s| s.fast_request.as_deref().filter(|f| f.is_plain_eligible()))
                     .map(|plan| {
                         (0..workers.max(1))
                             .map(|_| plan.clone_isolated())
@@ -584,6 +584,7 @@ fn original_headers(route: &Route, backend: Option<&PreparedBackend>) -> Option<
         || route.tenant.is_some()
         || route.rollout.is_some()
         || settings.gateway.is_some()
+        || settings.experiment.declarative.is_some()
         || settings.security.jwt.is_some()
         || settings.security.external.is_some()
         || settings.compression.gzip > 0

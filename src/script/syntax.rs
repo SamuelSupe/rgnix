@@ -25,6 +25,9 @@ pub struct Function {
     pub name: String,
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
+    pub line: usize,
+    pub col: usize,
+    pub stmt_locations: Vec<(usize, usize)>,
 }
 #[derive(Clone, Debug)]
 struct Token {
@@ -58,18 +61,26 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
     let mut functions = vec![];
     let mut seen_functions = std::collections::HashSet::new();
     while !parser.at("<eof>") {
+        let fn_tok = parser.tokens[parser.pos].clone();
         parser.expect("function")?;
         let name = parser.ident()?;
         ensure!(
             seen_functions.insert(name.clone()),
-            "duplicate function {name}"
+            "{}:{}: duplicate function {name}",
+            fn_tok.line,
+            fn_tok.col
         );
         parser.expect("(")?;
         let mut params = vec![];
         if !parser.at(")") {
             loop {
                 let p = parser.ident()?;
-                ensure!(!params.contains(&p), "duplicate parameter {p}");
+                ensure!(
+                    !params.contains(&p),
+                    "{}:{}: duplicate parameter {p}",
+                    fn_tok.line,
+                    fn_tok.col
+                );
                 params.push(p);
                 if !parser.eat(",") {
                     break;
@@ -77,9 +88,18 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
             }
         }
         parser.expect(")")?;
+        let start_loc = parser.locations.len();
         let body = parser.block()?;
         parser.expect("end")?;
-        functions.push(Function { name, params, body });
+        let stmt_locations = parser.locations[start_loc..].to_vec();
+        functions.push(Function {
+            name,
+            params,
+            body,
+            line: fn_tok.line,
+            col: fn_tok.col,
+            stmt_locations,
+        });
     }
     ensure!(
         functions.iter().any(|f| f.name == entry),

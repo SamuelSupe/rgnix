@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(crate) struct PreviewInput {
     pub(super) options: Options,
     pub(super) resources: Resources,
-    pub(super) history: Arc<build::History>,
+    pub(crate) history: Arc<build::History>,
 }
 
 #[cfg(test)]
@@ -38,10 +38,13 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
     {
         return Ok(&types.kind);
     }
+    if types.api_version == "v1" && types.kind == "ConfigMap" {
+        return Ok(&types.kind);
+    }
     ensure!(
         types.api_version == "gateway.networking.k8s.io/v1"
             && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()),
-        "expected a v1 Gateway, HTTPRoute, GRPCRoute or rgnix.io/v1beta1 (or deprecated v1alpha1) RoutePolicy"
+        "expected a v1 Gateway, HTTPRoute, GRPCRoute, ConfigMap or rgnix.io/v1beta1 (or deprecated v1alpha1) RoutePolicy"
     );
     Ok(&types.kind)
 }
@@ -72,6 +75,28 @@ fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
     }
 }
 
+fn referencing_policies_for_configmap(
+    resources: &Resources,
+    namespace: &str,
+    cm_name: &str,
+) -> Vec<(String, String, String)> {
+    let mut targets = Vec::new();
+    for obj in super::references::objects(resources, super::route_policy::POLICY_KIND) {
+        if obj.namespace().as_deref() != Some(namespace) {
+            continue;
+        }
+        let script = &obj.data["spec"]["script"];
+        let refs_script = script["configMapRef"].as_str() == Some(cm_name);
+        let refs_cfg = script["configRef"]["configMapRef"].as_str() == Some(cm_name);
+        if (refs_script || refs_cfg)
+            && let Some((t_kind, t_name)) = policy_target(obj)
+        {
+            targets.push((obj.name_any(), t_kind, t_name));
+        }
+    }
+    targets
+}
+
 pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool> {
     let kind = kind(candidate)?;
     let input = shared
@@ -87,6 +112,20 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
     }
     if !input.options.namespaces.is_empty() && !input.options.namespaces.contains(&namespace) {
         return Ok(false);
+    }
+    if kind == "ConfigMap" {
+        let cm_name = candidate.name_any();
+        let refs = referencing_policies_for_configmap(&input.resources, &namespace, &cm_name);
+        return Ok(refs.iter().any(|(_, t_kind, t_name)| {
+            find(&input.resources, t_kind, &namespace, t_name).is_some_and(|route_obj| {
+                let parents: Vec<super::spec::Reference> =
+                    serde_json::from_value(route_obj.data["spec"]["parentRefs"].clone())
+                        .unwrap_or_default();
+                parents
+                    .iter()
+                    .any(|p| build::parent_targets(p, &namespace, &input.options))
+            })
+        }));
     }
     if kind == super::route_policy::POLICY_KIND {
         // If the referenced route exists in cache and explicitly targets a different
@@ -147,7 +186,7 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
     );
     if kind == super::route_policy::POLICY_KIND {
         serde_json::from_value::<super::route_policy::Spec>(candidate.data["spec"].clone())?;
-    } else if kind != "Gateway" {
+    } else if kind != "Gateway" && kind != "ConfigMap" {
         serde_json::from_value::<RouteSpec>(candidate.data["spec"].clone())?;
     }
     if let Some(previous) = find(&input.resources, &kind, &namespace, &name) {
@@ -159,17 +198,38 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
             k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::chrono::Utc::now()),
         );
     }
+    let cm_targets = if kind == "ConfigMap" {
+        referencing_policies_for_configmap(&input.resources, &namespace, &name)
+    } else {
+        Vec::new()
+    };
     let target_route = if kind == super::route_policy::POLICY_KIND {
         policy_target(&candidate)
+    } else if kind == "ConfigMap" {
+        cm_targets
+            .first()
+            .map(|(_, t_kind, t_name)| (t_kind.clone(), t_name.clone()))
     } else {
         None
     };
     let mut history = Arc::unwrap_or_clone(input.history);
-    history.strict = target_route
+    history.strict.clear();
+    if kind == "ConfigMap" {
+        for (_, t_kind, t_name) in &cm_targets {
+            if let Some(uid) =
+                find(&input.resources, t_kind, &namespace, t_name).and_then(|obj| obj.uid())
+            {
+                history.strict.insert(uid);
+            }
+        }
+    } else if let Some(uid) = target_route
         .as_ref()
         .and_then(|(t_kind, t_name)| find(&input.resources, t_kind, &namespace, t_name))
         .and_then(|obj| obj.uid())
-        .or_else(|| candidate.uid());
+        .or_else(|| candidate.uid())
+    {
+        history.strict.insert(uid);
+    }
     input.resources.upsert(&kind, Arc::new(candidate));
     let isolated = shared.preview();
     let (built, _) = build::build(&input.resources, &input.options, &isolated, history);
@@ -187,6 +247,18 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
             && update.object.namespace().as_deref() == Some(&namespace)
             && update.object.name_any() == *t_name
         {
+            if kind == "ConfigMap" {
+                reported = true;
+            }
+            collect_errors(&update.status, &mut errors);
+        } else if kind == "ConfigMap"
+            && cm_targets.iter().any(|(_, t_kind, t_name)| {
+                update.kind == t_kind.as_str()
+                    && update.object.namespace().as_deref() == Some(&namespace)
+                    && update.object.name_any() == *t_name
+            })
+        {
+            reported = true;
             collect_errors(&update.status, &mut errors);
         }
     }
