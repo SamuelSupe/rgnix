@@ -825,9 +825,10 @@ pub(crate) fn build(
     let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
+    let domain_grants = tenants.and_then(|p| p.domains.as_ref());
+    let empty_domain_owners = BTreeMap::<String, String>::new();
     let mut counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
     let mut domains = BTreeMap::new();
-    let mut domain_owners = BTreeMap::<String, String>::new();
     let mut live_scripts = BTreeSet::new();
     let mut route_objects: Vec<_> = ["HTTPRoute", "GRPCRoute"]
         .into_iter()
@@ -974,16 +975,17 @@ pub(crate) fn build(
                 spec.hostnames.iter().all(|h| routes::valid_hostname(h)),
                 "invalid route hostname"
             );
-            // Read-only domain validation on live spec (never mutates `domain_owners` yet so
-            // rejected/over-quota routes cannot squat domains).
-            if let Some(policy) = tenants {
+            // Enforce explicit administrator domain grants on live spec (including multi-label
+            // wildcards). Without explicit grants, Gateway `allowedRoutes` governs cross-namespace
+            // attachment and multiple authorized namespaces may share a hostname on disjoint matches.
+            if let Some(grants) = domain_grants {
                 let hosts_vec = effective_hosts_for(&spec);
                 if !hosts_vec.is_empty() {
                     crate::tenancy::domains::check_gateway(
                         &ns,
                         &hosts_vec,
-                        policy.domains.as_ref(),
-                        &domain_owners,
+                        Some(grants),
+                        &empty_domain_owners,
                     )?;
                 }
             }
@@ -1079,17 +1081,17 @@ pub(crate) fn build(
                 (options, kind, policy_script),
             )?;
             stale = retained;
-            // Re-validate tenant domain ownership/grants on the EFFECTIVE spec (including any
-            // retained checkpointed `previous.spec`) so a revoked/reassigned domain cannot be
-            // hijacked via script retention.
-            if retained && let Some(policy) = tenants {
+            // Re-validate explicit administrator domain grants on the EFFECTIVE spec (including any
+            // retained checkpointed `previous.spec`) so a revoked domain grant cannot be hijacked
+            // via script retention.
+            if retained && let Some(grants) = domain_grants {
                 let hosts_vec = effective_hosts_for(&spec);
                 if !hosts_vec.is_empty()
                     && let Err(err) = crate::tenancy::domains::check_gateway(
                         &ns,
                         &hosts_vec,
-                        policy.domains.as_ref(),
-                        &domain_owners,
+                        Some(grants),
+                        &empty_domain_owners,
                     )
                 {
                     evict_retained_script = true;
@@ -1233,14 +1235,14 @@ pub(crate) fn build(
             rejected_spec
                 .filter(|spec| {
                     within_quota(spec, &counts)
-                        && tenants.is_none_or(|policy| {
+                        && domain_grants.is_none_or(|grants| {
                             let hosts_vec = effective_hosts_for(spec);
                             hosts_vec.is_empty()
                                 || crate::tenancy::domains::check_gateway(
                                     &ns,
                                     &hosts_vec,
-                                    policy.domains.as_ref(),
-                                    &domain_owners,
+                                    Some(grants),
+                                    &empty_domain_owners,
                                 )
                                 .is_ok()
                         })
@@ -1263,30 +1265,14 @@ pub(crate) fn build(
         };
         let failed_policy = rejected.is_some();
         let plan = prepared.as_ref().ok().or(rejected.as_ref());
-        // Charge namespace quotas and commit domain ownership ONLY when a route is actually
-        // programmed (either active or fail-closed `rejected`), preventing zero-quota domain
-        // squatting and unbounded fail-closed entry injection.
+        // Charge namespace quotas ONLY when a route is actually programmed (either active or
+        // fail-closed `rejected`), preventing unbounded fail-closed entry injection.
         if let Some((spec, _, _, _)) = plan {
             let (matches, backends) = quota_metrics_for(spec);
             let count = counts.entry(ns.clone()).or_default();
             count.0 += 1;
             count.1 += matches;
             count.2.extend(backends);
-            if let Some(policy) = tenants
-                && policy.domains.is_none()
-            {
-                let hosts_vec = effective_hosts_for(spec);
-                if !hosts_vec.is_empty()
-                    && let Ok(names) = crate::tenancy::domains::check_gateway(
-                        &ns,
-                        &hosts_vec,
-                        None,
-                        &domain_owners,
-                    )
-                {
-                    crate::tenancy::domains::commit_gateway(&ns, names, &mut domain_owners);
-                }
-            }
         }
         let mut parent_statuses = vec![];
         let mut programmed_listeners: BTreeSet<usize> = BTreeSet::new();

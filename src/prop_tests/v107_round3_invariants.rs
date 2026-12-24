@@ -849,6 +849,76 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
             "R3-D3: fail-closed rejected routes must be charged against max_ingresses=1"
         );
     }
+
+    // Cross-namespace shared hostname routing when `tenant_policy.domains` is None:
+    // Gateway `allowedRoutes` governs cross-namespace attachment, so `ns-a` (GET) and
+    // `ns-b` (POST) may share `scope.example.test`.
+    {
+        let shared = Shared::for_test(empty_snap());
+        shared
+            .controls
+            .active
+            .store(Arc::new(crate::controls::State {
+                credentials: Default::default(),
+                tenant_policy: Some(TenantPolicy {
+                    default: Some(Quota::default()),
+                    namespaces: BTreeMap::new(),
+                    domains: None,
+                }),
+                digest: String::new(),
+                metrics: Default::default(),
+            }));
+        let (mut resources, opts) = base_gw_resources(addr, &["ns-a", "ns-b"]);
+        resources.insert(
+            "HTTPRoute".into(),
+            vec![
+                obj(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"namespace": "ns-a", "name": "scoped-get", "uid": "rt-get"},
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "hostnames": ["scope.example.test"],
+                        "rules": [{
+                            "matches": [{"method": "GET"}],
+                            "backendRefs": [{"name": "api", "port": 80}]
+                        }]
+                    }
+                })),
+                obj(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"namespace": "ns-b", "name": "scoped-post", "uid": "rt-post"},
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "hostnames": ["scope.example.test"],
+                        "rules": [{
+                            "matches": [{"method": "POST"}],
+                            "backendRefs": [{"name": "api", "port": 80}]
+                        }]
+                    }
+                })),
+            ],
+        );
+        let (mut built, _) = gateway::build::build(&resources, &opts, &shared, Default::default());
+        built.snapshot.reindex();
+        let routing = built.snapshot.gateway.as_ref().unwrap();
+        let get_req = test_req("scope.example.test", "/", "", BTreeMap::new());
+        let mut post_req = test_req("scope.example.test", "/", "", BTreeMap::new());
+        post_req.method = "POST".into();
+        assert!(
+            routing
+                .route(addr, &get_req)
+                .is_some_and(|r| r.id.starts_with("ns-a/scoped-get")),
+            "GET on shared Gateway host must route to ns-a"
+        );
+        assert!(
+            routing
+                .route(addr, &post_req)
+                .is_some_and(|r| r.id.starts_with("ns-b/scoped-post")),
+            "POST on shared Gateway host must route to ns-b when allowedRoutes admits both namespaces"
+        );
+    }
 }
 
 #[test]
