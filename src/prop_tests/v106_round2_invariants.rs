@@ -785,16 +785,44 @@ fn r2_c6_gateway_script_configref_failure_installs_fail_closed_unavailable() {
                     }]
                 }
             })),
+            // Plain annotation-scripted `/script` route with invalid replacement ConfigMap (no RoutePolicy/auth):
+            // must be rejected (Accepted=False) and fall through to `/` without shadowing `public-root`.
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {
+                    "namespace": "app",
+                    "name": "script-broken",
+                    "uid": "rt-script",
+                    "annotations": {"rgnix.io/script": "broken-script/main.rgl"}
+                },
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                    "hostnames": ["app.example.com"],
+                    "rules": [{
+                        "matches": [{"path": {"type": "PathPrefix", "value": "/script"}}],
+                        "backendRefs": [{"name": "api", "port": 80}]
+                    }]
+                }
+            })),
         ],
     );
     resources.insert(
         "ConfigMap".into(),
-        vec![obj(json!({
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {"namespace": "app", "name": "auth-script", "uid": "cm-auth"},
-            "data": {"auth.rgl": "function on_request() return route.pass() end"}
-        }))],
+        vec![
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"namespace": "app", "name": "auth-script", "uid": "cm-auth"},
+                "data": {"auth.rgl": "function on_request() return route.pass() end"}
+            })),
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"namespace": "app", "name": "broken-script", "uid": "cm-broken-new"},
+                "data": {"main.rgl": "invalid replacement"}
+            })),
+        ],
     );
     resources.insert(
         "RoutePolicy".into(),
@@ -847,6 +875,15 @@ fn r2_c6_gateway_script_configref_failure_installs_fail_closed_unavailable() {
                 .is_some_and(|g| g.backends.is_empty())
             && selected.script.is_none(),
         "C6: broken script configRef on /admin MUST fail closed (503, empty backends) instead of falling through to /!"
+    );
+    let script_req = test_req("app.example.com", "/script", "", BTreeMap::new());
+    let script_selected = routing
+        .route(addr, &script_req)
+        .expect("/script must fall through to public-root when unrecoverable script has no auth/RoutePolicy");
+    assert!(
+        script_selected.id.contains("public-root"),
+        "plain broken rgnix.io/script route without checkpoint/auth must not shadow `/` fallback, got {}",
+        script_selected.id
     );
 }
 

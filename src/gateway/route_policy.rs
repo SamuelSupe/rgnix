@@ -803,10 +803,6 @@ fn apply_spec_fields(
                 crate::tls_policy::TlsPolicy::parse_groups_list(groups)?;
         }
         settings.upstream.tls_policy.validate(false)?;
-        settings
-            .upstream
-            .tls_policy
-            .openssl_groups(true, crate::tls_policy::CryptoCapabilities::detect())?;
         upstream.validate()?;
     }
 

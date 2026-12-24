@@ -34,7 +34,6 @@ pub(crate) fn parse_listener_tls_policy(
         policy.groups = crate::tls_policy::TlsPolicy::parse_groups_list(raw)?;
     }
     policy.validate(false)?;
-    policy.openssl_groups(false, crate::tls_policy::CryptoCapabilities::detect())?;
     Ok(Some(policy))
 }
 
@@ -440,10 +439,6 @@ pub(crate) fn parse(
         settings.https_redirect_port = Some(port);
     }
     settings.upstream.tls_policy.validate(false)?;
-    settings
-        .upstream
-        .tls_policy
-        .openssl_groups(true, crate::tls_policy::CryptoCapabilities::detect())?;
     let _ = parse_listener_tls_policy(values)?;
     settings.traffic.validate()?;
     settings.identity.validate()?;

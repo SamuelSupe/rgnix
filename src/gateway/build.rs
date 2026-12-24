@@ -1013,12 +1013,24 @@ pub(crate) fn build(
                         })
                     })
             });
-            // Fail closed on any subsequent script/configRef/artifact/auth/policy dependency
-            // error so a broken protected route never exposes a broader unauthenticated route.
-            if initial_within_quota && initial_rules_valid {
+            let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
+            // Fail closed before `script()` ONLY when the route carries a RoutePolicy script
+            // dependency or explicit auth annotations; an ordinary `rgnix.io/script` route
+            // whose ConfigMap was deleted/recreated with invalid code and no valid checkpoint
+            // must be rejected (`Accepted=False`) without shadowing broader routes.
+            let has_policy_or_auth = policy_script.is_some()
+                || object.annotations().keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "rgnix.io/auth-service"
+                            | "rgnix.io/jwt-secret"
+                            | "rgnix.io/jwt-jwks-configmap"
+                            | "rgnix.io/jwt-jwks-url"
+                    )
+                });
+            if initial_within_quota && initial_rules_valid && has_policy_or_auth {
                 rejected_spec = Some(spec.clone());
             }
-            let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
             let plugin_config = if let Some(ps) = policy_script {
                 let inline_val = ps.config.clone().unwrap_or_else(|| json!({}));
                 let ref_val = if let Some(cfg_ref) = &ps.config_ref {

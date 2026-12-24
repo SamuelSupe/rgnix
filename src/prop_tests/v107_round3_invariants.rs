@@ -797,7 +797,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
                         }]
                     }
                 })),
-                // Attacker submits 3 broken-script routes (fail-closed) when max_ingresses = 1:
+                // Attacker submits 2 fail-closed auth-missing routes when max_ingresses = 1:
                 // at most 1 may be programmed!
                 obj(json!({
                     "apiVersion": "gateway.networking.k8s.io/v1",
@@ -806,7 +806,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
                         "namespace": "attacker",
                         "name": "fc-1",
                         "uid": "rt-fc-1",
-                        "annotations": {"rgnix.io/script": "missing/a.rgl"}
+                        "annotations": {"rgnix.io/jwt-secret": "missing-a/key"}
                     },
                     "spec": {
                         "parentRefs": [{"name": "edge", "namespace": "edge"}],
@@ -821,7 +821,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
                         "namespace": "attacker",
                         "name": "fc-2",
                         "uid": "rt-fc-2",
-                        "annotations": {"rgnix.io/script": "missing/b.rgl"}
+                        "annotations": {"rgnix.io/jwt-secret": "missing-b/key"}
                     },
                     "spec": {
                         "parentRefs": [{"name": "edge", "namespace": "edge"}],

@@ -1054,14 +1054,7 @@ fn build(
                                 reason: "InvalidTLSPolicy",
                                 message: "tenant Ingress cannot override cluster-wide listener TLS/PQC policy".into(),
                             });
-                        } else if let Err(error) = tls_policy.validate(false).and_then(|()| {
-                            tls_policy
-                                .openssl_groups(
-                                    false,
-                                    crate::tls_policy::CryptoCapabilities::detect(),
-                                )
-                                .map(|_| ())
-                        }) {
+                        } else if let Err(error) = tls_policy.validate(false) {
                             invalid = true;
                             diagnostics.push(Diagnostic {
                                 ingress: ingress.clone(),
