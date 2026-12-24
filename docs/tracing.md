@@ -2,7 +2,7 @@
 
 `serve`、`ingress` 和 `gateway` 均可通过 OTLP 同时导出访问日志和链路 span。请求产生 server span，实际后端调用产生 client span；外部鉴权和已发出的流量镜像各有独立 client span。接收的 W3C `traceparent` 决定 trace ID 和父 span，转发请求携带本次 client span 的 `traceparent`，有效的 `tracestate` 同时传递。
 
-v0.7.0 的外置 Envoy 限流调用也会产生独立的 `rate_limit` client span。
+外置 Envoy 限流调用也会产生独立的 `rate_limit` client span。
 
 ## 同时开启日志与 span
 
@@ -128,4 +128,8 @@ otlpTraces:
 
 Secret/ConfigMap 位于控制器命名空间。使用系统信任的证书或不需要认证时，省略对应条目。两个信号共用 `otlpLogs.serviceName/resourceAttributes`，并自动附带 Pod 和 namespace 资源属性。两个副本独立导出，与 Lease 是否当选无关。JSON stdout 访问日志可设置 Ingress 注解 `rgnix.io/log-format: json`。
 
-协议参考：[W3C Trace Context](https://www.w3.org/TR/trace-context/)、[OTLP](https://opentelemetry.io/docs/specs/otlp/)、[HTTP span 状态约定](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)。实际验证见[链路验证记录](archive/validations/validation-tracing-2026-09-25.md)。
+## 实验 Baggage 透传与成对强制采样（v2.0）
+
+当 Gateway 路由启用 `RoutePolicy.spec.experiment` 时，rgnix 会在入口剥离客户端伪造的 `x-rgnix-*` 头与 `rgnix.*` baggage 项，向上游注入可信的 W3C `baggage`（`rgnix.exp.id`、`rgnix.variant`、`rgnix.traffic_type`、`rgnix.pair_id`、`rgnix.warmup` 等）与 `x-rgnix-*` 请求头，并让基线请求和影子镜像请求共享同一个 `rgnix.pair_id`。当命中镜像且启用 `forceTraceSample: true` 时，rgnix 会将 W3C `traceparent` 的采样位设为 `01`，确保主备链路成对完整采集。详见 [Agent 原生流量实验网关](agent-gateway.md)。
+
+协议参考：[W3C Trace Context](https://www.w3.org/TR/trace-context/)、[OTLP](https://opentelemetry.io/docs/specs/otlp/)、[HTTP span 状态约定](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)。

@@ -1,8 +1,8 @@
 # 发行流程与签名
 
-当前稳定版为 [v2.0.0](releases/v2.0.0.md)。可以[下载 Linux 安装包、Helm Chart 和校验文件](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0)，也可以查看[该标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush)。可选的上传限制见 [v1.0.2 版本说明](releases/v1.0.2.md)。
+当前稳定版为 [v2.0.0](releases/v2.0.0.md)。可以[下载 Linux 安装包、Helm Chart、AI Agent 插件包和校验文件](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0)，也可以查看[该标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush)。
 
-从 v0.3.0 起，`Release` 工作流会构建 Linux amd64 和 arm64 原生安装包、多平台镜像及 OCI Helm Chart。v0.2.0 的现有产物保持不变。所有 0.x 版本在 GitHub 上均标为预览版。
+`Release` 工作流会构建 Linux amd64 和 arm64 原生安装包、多平台容器镜像、OCI Helm Chart 以及可移植的 `rgnix-traffic-experiment-plugin.tar.gz` AI Agent 插件包。
 
 ## 发布门禁与产物
 
@@ -42,6 +42,6 @@ helm pull oci://ghcr.io/samuelsupe/rgnix/charts/rgnix --version VERSION
 
 升级独立服务前，执行 `check`、迁移评估和请求对比，备份持久化历史、策略文件、证书及插件依赖。在 Kubernetes 中，检查 `helm diff` 或渲染出的清单，保持两个副本和 maxUnavailable=0，观察就绪状态、拒绝和错误指标及资源状态。Gateway 从控制器命名空间中的 ConfigMap 检查点恢复上次可用的插件。检查点绑定 Gateway、Route 和源 ConfigMap 的 UID。由于写入是异步的，崩溃后只能恢复已持久化的更新。恢复时始终重新校验当前权限、Secret 和端点。升级时请保留控制器的检查点 ConfigMap。变更监听器或工作线程需要重启。
 
-使用 v0.4.0 及以上镜像时，请启用 `reportReplicas`，并在继续发布前用 [rgnix wait](publication.md) 核对预期配置摘要和最小副本数。开启 `shutdown.enabled` 可使用排空标记并配置关闭时限。[生产验收](production-readiness.md)列出了仍需在目标环境中执行的检查。
+建议启用 `reportReplicas` 并使用 [rgnix rgl wait / rgnix wait](publication.md) 确认全部副本收敛后再继续放量；开启 `shutdown.enabled` 启用排空标记与停机预算。升级步骤与目标环境验收清单见[升级至 2.0 指南](upgrade-2.0.md)与[生产验收](production-readiness.md)。
 
 回滚时，使用上一版镜像和 Chart 及其对应的源配置。回滚应用时，切勿用旧版 Gateway CRD 覆盖集群中的新版 CRD。恢复较新二进制生成的持久化历史目录前，请先阅读对应版本的兼容性说明。

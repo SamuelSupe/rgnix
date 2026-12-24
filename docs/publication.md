@@ -1,8 +1,21 @@
 # 多副本配置发布状态
 
-此能力从 **v0.4.0 Preview** 提供。适用于 Ingress 和 Gateway；独立模式不启用。
+适用于 Kubernetes Ingress 和 Gateway 模式；独立模式不启用。
 
-## 启用与观测
+## Gateway `RoutePolicy.status` 状态收敛（v2.0 推荐）
+
+在 Kubernetes Gateway 模式下，`rgnix gateway` 会自动将每个策略的收敛状态与摘要回写到 `RoutePolicy.status`（包括 `readyReplicas`、`observedScriptDigest`、`observedParamsDigest`、`rollbackActive`、`rollbackReason` 以及 `rgnix.io/Converged` 条件）。
+
+AI Agent 与 CI 流水线只需通过 **Kubernetes API 单通道** 即可等待全部副本收敛，无需暴露或访问 `rgnix-admin` 端口：
+
+```sh
+rgnix rgl wait --k8s-namespace prod --route-policy query-exp \
+  --expected-params-digest sha256:... --timeout-seconds 60
+```
+
+也可以通过 `rgnix mcp` 调用等效的 `rgnix_wait_ready` 工具，完整闭环见 [Agent 原生流量实验网关](agent-gateway.md)。
+
+## 副本 Lease 上报与 `/v1/fleet`
 
 使用 Helm 时设置 `reportReplicas: true`。直接启动控制器时使用 `--report-replicas`。分阶段灰度也复用该报告，并按需自动启用。Chart 始终提供控制器 namespace 的 Pod get/list 和 Lease get/list/create/update 权限，无需 Pod 写权限。
 

@@ -1,8 +1,21 @@
 # Configuration publication across replicas
 
-Available since **v0.4.0 Preview** in Ingress and Gateway modes. Standalone mode does not report replicas.
+Applies to Kubernetes Ingress and Gateway modes. Standalone mode does not report replicas.
 
-## Enable and monitor reporting
+## Gateway `RoutePolicy.status` convergence (recommended in v2.0)
+
+In Kubernetes Gateway mode, `rgnix gateway` automatically publishes per-policy convergence and digest state directly into `RoutePolicy.status` (`readyReplicas`, `observedScriptDigest`, `observedParamsDigest`, `rollbackActive`, `rollbackReason`, and the `rgnix.io/Converged` condition).
+
+AI Agents and CI pipelines can wait for multi-replica convergence over the **Kubernetes API alone** — with no `rgnix-admin` port or bearer token required:
+
+```sh
+rgnix rgl wait --k8s-namespace prod --route-policy query-exp \
+  --expected-params-digest sha256:... --timeout-seconds 60
+```
+
+Or invoke the equivalent `rgnix_wait_ready` tool via `rgnix mcp`. See [Agent-Native Traffic Gateway](agent-gateway.md) for the full workflow.
+
+## Fleet Lease reporting & `/v1/fleet`
 
 Set `reportReplicas: true` in Helm or pass `--report-replicas` directly to the controller. Staged rollouts use these reports and enable them automatically as needed. The chart always grants Pod get/list and Lease get/list/create/update in the controller namespace. It requires no Pod write access.
 

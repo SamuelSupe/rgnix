@@ -1,6 +1,6 @@
 # RoutePolicy CRD (`rgnix.io/v1beta1`) & External Rate Limiting
 
-`RoutePolicy` is a Gateway API direct Policy Attachment CRD (`charts/rgnix/crds/rgnix.io_routepolicies.yaml`) for declaring supported routing policies in typed YAML on `HTTPRoute` and `GRPCRoute`. From v0.9 / 1.0-rc onward, `rgnix.io/v1beta1` is the primary storage version while `rgnix.io/v1alpha1` remains served with a deprecation warning for zero-downtime upgrades (see [Upgrade to 1.0](upgrade-1.0.md)). The Kubernetes API validates the OpenAPI schema and CEL rules, and rgnix validates the referenced route and policy settings during reconciliation.
+`RoutePolicy` is a Gateway API direct Policy Attachment CRD (`charts/rgnix/crds/rgnix.io_routepolicies.yaml`) for declaring supported routing policies in typed YAML on `HTTPRoute` and `GRPCRoute`. `rgnix.io/v1beta1` is the primary storage version while `rgnix.io/v1alpha1` remains served with a deprecation warning for zero-downtime upgrades (see [Upgrade to 2.0](upgrade-2.0.md)). The Kubernetes API validates the OpenAPI schema and CEL rules, and rgnix validates the referenced route and policy settings during reconciliation.
 
 ## Installing the CRD
 
@@ -47,7 +47,7 @@ Routes that do not enable caching or retries retain the existing zero-buffering 
 
 ## Wasm plugin delivery
 
-From v0.7.0, use `spec.script.configMapRef` and `spec.script.key` to reference same-namespace plugin content. Put RGL text in ConfigMap `data` or compiled Wasm in `binaryData`. Alternatively set `spec.script.artifact` with an `https://` URL or a digest-pinned OCI reference and the SHA-256 digest of the Wasm bytes.
+Use `spec.script.configMapRef` and `spec.script.key` to reference same-namespace plugin content. Put RGL text in ConfigMap `data` or compiled Wasm in `binaryData`. Alternatively set `spec.script.artifact` with an `https://` URL or a digest-pinned OCI reference and the SHA-256 digest of the Wasm bytes.
 
 The Gateway operator must allow artifact origins with `--allowed-artifact-registry` or `--allowed-artifact-host` (or Helm `artifacts.allowedRegistries` / `artifacts.allowedHosts`). Artifact policies may reference a same-namespace pull Secret (`kubernetes.io/dockerconfigjson`, `token`, or `username`/`password`) and an optional signing public key through `pullSecretRef` and `signature.publicKeyRef`. OCI blob redirects to external HTTPS storage follow up to three hops without forwarding registry credentials. Use `--plugin-cache-dir` / `--plugin-cache-max-bytes` (Helm `artifacts.cache.*`) for a bounded LRU content-addressed disk cache and `--artifact-ca-file` (Helm `artifacts.caConfigMap`) for private registry CAs.
 

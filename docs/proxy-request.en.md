@@ -79,8 +79,6 @@ Configuration differences include a portable 16 KiB memory default, a 1,024-atte
 
 ## Validation
 
-See the [historical validation report](archive/validations/validation-request-buffering-retry-2026-10-26.md) for the original OrbStack builds, regression results and coverage.
-
 ```sh
 cargo test --locked --features http3 --lib
 cargo build --locked --features http3 --example gateway_deadlines

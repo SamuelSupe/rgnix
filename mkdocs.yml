@@ -69,19 +69,13 @@ exclude_docs: |
   /requirements.txt
   /validation/
   !/validation/rgnix-1.0-nginx-2026-12-08/*.png
-  /archive/validations/
-  /validation-*.json
-  /validation-*.md
-  !/validation-release-0.6.0.md
-  !/validation-rgnix-1.0-nginx-2026-12-08.md
-  /hyper-performance-plan-*.md
 nav:
   - Home: index.md
   - Get started:
       - Installation: install-binary.md
       - Deployment: deployment.md
       - NGINX compatibility: compatibility.md
-      - Upgrade to 1.0: upgrade-1.0.md
+      - Upgrade to 2.0: upgrade-2.0.md
       - Migration: migration.md
   - Kubernetes:
       - Agent-Native Gateway: agent-gateway.md
@@ -100,7 +94,6 @@ nav:
       - Request buffering and retries: proxy-request.md
       - Response caching: proxy-cache.md
       - Hyper data plane: hyper-experimental.md
-      - Migrating to Hyper: hyper-only.md
       - XDP packet policies: xdp.md
   - Observability:
       - Prometheus metrics: metrics.md
@@ -110,11 +103,8 @@ nav:
   - Performance & validation:
       - Production readiness: production-readiness.md
       - v1.0.0 vs. NGINX: validation-rgnix-1.0-nginx-2026-12-08.md
-      - Performance history: performance.md
+      - Performance & reproduction: performance.md
       - PGO builds: pgo.md
-      - v0.6.0 validation: validation-release-0.6.0.md
-      - Validation archive: archive/README.md
-      - Original PQC design: pqc-design.md
   - Releases:
       - v2.0.0: releases/v2.0.0.md
       - v1.1.0: releases/v1.1.0.md
@@ -123,9 +113,4 @@ nav:
       - v1.0.2: releases/v1.0.2.md
       - v1.0.1: releases/v1.0.1.md
       - v1.0.0: releases/v1.0.0.md
-      - v0.7.0 Preview: releases/v0.7.0.md
-      - v0.6.0 Preview: releases/v0.6.0.md
-      - v0.5.0 Preview: releases/v0.5.0.md
-      - v0.4.0 Preview: releases/v0.4.0.md
-      - v0.3.0 Preview: releases/v0.3.0.md
       - Release engineering: releases.md

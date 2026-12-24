@@ -1,6 +1,6 @@
 # OTLP access logs
 
-Since v0.2.0, `serve`, `ingress` and `gateway` can send access logs to an OpenTelemetry Collector or third-party platform supporting **OTLP/HTTP protobuf**. Export is off by default. Existing file and stdout logging continues.
+`serve`, `ingress` and `gateway` can send access logs to an OpenTelemetry Collector or third-party platform supporting **OTLP/HTTP protobuf**. Export is off by default. Existing file and stdout logging continues.
 
 ## Standalone service
 
@@ -108,8 +108,12 @@ When enabled, `/metrics` exposes these metrics without request path labels.
 | `rgnix_otlp_logs_partial_success_total` | Partial-success responses or responses with warnings |
 | `rgnix_otlp_logs_pending` | Records queued or being sent |
 
+## Agent-Native Experiment Attributes (v2.0)
+
+On Kubernetes Gateway routes configured with `RoutePolicy.spec.experiment`, every request (both baseline and shadow) automatically attaches trusted `rgnix.*` attributes to OTLP log records (`rgnix.exp.id`, `rgnix.variant`, `rgnix.traffic_type`, `rgnix.pair_id`, `rgnix.service.version`, `rgnix.warmup`, and optional `rgnix.agent_task_id` / `rgnix.git.commit.sha`). High-cardinality fields such as `rgnix.pair_id` are emitted only on OTLP logs and spans—never on Prometheus metrics. See [Agent-Native Traffic Gateway](agent-gateway.md).
+
 ## Checking the integration
 
 The platform endpoint must accept OTLP **logs**. A traces or metrics URL or ordinary JSON log API will not work. Check that `rgnix_otlp_logs_exported_total` increases, then search by `service.name` on the platform. The count confirms receiver acceptance. The platform controls subsequent processing, retention and indexing.
 
-See [OTLP HTTP requests and responses](https://opentelemetry.io/docs/specs/otlp/#otlphttp) and [exporter environment variables and URL rules](https://opentelemetry.io/docs/specs/otel/protocol/exporter/). For results and limits, see the [OTLP validation record](archive/validations/validation-otlp.md).
+See [OTLP HTTP requests and responses](https://opentelemetry.io/docs/specs/otlp/#otlphttp) and [exporter environment variables and URL rules](https://opentelemetry.io/docs/specs/otel/protocol/exporter/).

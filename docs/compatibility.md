@@ -134,7 +134,7 @@ ETag 包含长度和高精度修改时间，与 NGINX ETag 的文字格式不同
 
 可信代理指令 `set_real_ip_from`、`real_ip_header`、`real_ip_recursive`、CIDR `allow/deny` 支持 H/S/L；JWT、外部认证、限流也在 H/S/L 覆盖继承。`least_conn`、`ip_hash`、`rgnix_balance`、`rgnix_max_inflight`、`rgnix_health_check` 在 upstream。各参数范围、默认值、组继承规则、NGINX 差异及 Ingress 对应注解详见[入口策略、认证、调度与诊断](product-features.md)。
 
-参考：[NGINX proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)、[HTTP core](https://nginx.org/en/docs/http/ngx_http_core_module.html)。行为对照固定 NGINX 1.28.0；具体证据见 [最新验证记录](archive/validations/validation-semantics.md)。
+参考：[NGINX proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)、[HTTP core](https://nginx.org/en/docs/http/ngx_http_core_module.html)。行为对照基线为 NGINX 1.28.0。
 
 ## 平台策略增量
 

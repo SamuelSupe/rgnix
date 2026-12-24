@@ -2,9 +2,7 @@
 
 The [v2.0.0 release notes](releases/v2.0.0.md) list new capabilities, security hardening and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
 
-The [v0.6.0 validation record](validation-release-0.6.0.md) covers configuration publication retries, Gateway address retention, isolation of Ingress canary status writes and HTTP/3 certificate selection. Interpret older results in the context of their builds, hardware and workloads. See [Performance history](performance.md).
-
-The [October 25, 2026 OrbStack run](archive/validations/validation-kubernetes-soak-capacity-2026-10-25.md) tested a development snapshot with three nodes, two replicas, one hour of mixed traffic and three rounds of capacity measurements. It passed 995 runtime checks. The soak completed 613,597 requests with no failures and a full-run P99 upper bound of 45.5 ms. The 24 measured capacity windows completed 54,706,014 requests with no wrk errors and met the provisional SLO. Only one of eight load levels passed the repeatability gate, and local access logs dropped under high load. Stable production capacity remains unverified. The report records initial fixture failures, activation of the default handshake limits and all measured windows.
+See [Performance status and reproduction](performance.md) and the [v1.0.0 vs. NGINX 1.28.0 benchmark report](validation-rgnix-1.0-nginx-2026-12-08.md) for measured throughput, Cachegrind instruction counts, and Kubernetes soak baselines. Always interpret historical measurements in the context of their builds, hardware and workloads.
 
 ## Repeatable behavior checks
 
@@ -14,9 +12,10 @@ Run backend validation on Linux. You can use OrbStack on a development machine.
 bash scripts/check.sh
 cargo clippy --locked --all-targets -j 2 -- -D warnings
 cargo build --release --locked -j 2
+python3 scripts/agent_gateway_e2e.py --binary target/release/rgnix
 ```
 
-`check.sh` covers HTTP/HTTPS, HTTP/2, WebSocket/SSE, streaming bodies, client cancellation, disconnects without replay, configuration recovery, logging/OTLP, access policies, migration and local rate limits. Also verify Kubernetes watches, RBAC, admission and multiple replicas in a real cluster.
+`check.sh` covers HTTP/HTTPS, HTTP/2, WebSocket/SSE, streaming bodies, client cancellation, disconnects without replay, configuration recovery, logging/OTLP, access policies, migration and local rate limits. `scripts/agent_gateway_e2e.py` adds a 50-assertion live Agent-Native Gateway suite verifying automatic version staining, spoofing stripping, declarative `params.json` precedence over `route.rgl`, `MirrorGuard` QPS/concurrency/header allowlist enforcement, anti-loop protection, `enabled: false` / `expires_at` bypass, `rgnix rgl` CLI, and `rgnix mcp` JSON-RPC framing. Also verify Kubernetes watches, RBAC, admission and multiple replicas in a real cluster.
 
 A separate real-socket suite tests total response delivery deadlines. It covers blocked final TCP/TLS flushes, insufficient QUIC send capacity, the earlier of the request and backendRequest deadlines, and explicit disabling. It verifies complete 504 responses and sibling stream isolation across HTTP/1, HTTP/2 and HTTP/3, error delivery budgets, HTTP/3 informational headers and cancellation of CONNECT/WebSocket sends. Expired tunnel data must stay unsent after flow control recovers. The fixture attaches Gateway policies to file-based routes through the public API and runs the production data plane. Kubernetes watches need separate validation.
 

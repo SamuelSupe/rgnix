@@ -98,7 +98,7 @@ Content-Type: application/json
 }}}
 ```
 
-支持 HTTP(S) JSON 数值或数值字符串，JSON pointer 定位数据，`min`/`max` 为包含边界。上限 128 个 provider、每发布 8 个 gate。后台每约 5 秒检查，单次 2 秒、响应 64 KiB、并发 8；HTTPS 使用系统信任，不跟随重定向、不使用环境代理。缺失、超时、解析失败或超过 60 秒的旧结果均阻止阶段推进，不当成通过。指标通过时仍需满足副本汇总健康、时间与审批条件。默认外部门禁只阻止推进。当前源码可在 traffic-policy 中显式配置 `metric_rollback`，让业务指标连续失败触发稳定后端回退，即使候选请求持续返回 HTTP 200。该扩展包含在 v0.3.0 预览版中。
+支持 HTTP(S) JSON 数值或数值字符串，JSON pointer 定位数据，`min`/`max` 为包含边界。上限 128 个 provider、每发布 8 个 gate。后台每约 5 秒检查，单次 2 秒、响应 64 KiB、并发 8；HTTPS 使用系统信任，不跟随重定向、不使用环境代理。缺失、超时、解析失败或超过 60 秒的旧结果均阻止阶段推进，不当成通过。指标通过时仍需满足副本汇总健康、时间与审批条件。默认外部门禁只阻止推进；在 traffic-policy 中显式配置 `metric_rollback` 后，业务指标连续失败即可触发稳定后端回退，即使候选请求持续返回 HTTP 200。
 
 ```json
 {
@@ -115,7 +115,7 @@ Content-Type: application/json
 
 `POST /v1/validate` 接受 `{"config_path":"/etc/rgnix/candidate.conf","expected_version":12}`，在独立模式编译候选，不发布。文件由全局 writer 指定本机路径；基准版本发生变化返回 409，应重试预检。`POST /v1/validate-ingress` 接受完整 Ingress JSON，用当前 Service、端点、Secret、插件、配额与域名策略构建隔离候选，返回 valid/errors/warnings/diff，不改写任何资源。
 
-v0.4.0 提供 [Gateway 预检与准入](gateway-api.md#gateway-preflight-and-admission)、[多副本发布状态与等待门禁](publication.md)。
+另见 [Gateway 预检与准入](gateway-api.md#gateway-preflight-and-admission)与[多副本发布状态与等待门禁](publication.md)。
 
 模拟器的 `outbound` 展示最终 Service/后端、URI、脱敏转发头、当前灰度状态、镜像资格与确定性的样本选择；`io_executed:false` 表明未调用业务上游。它不模拟网络成功率或远端响应，也不改变真实轮询游标、限流计数与灰度样本。
 

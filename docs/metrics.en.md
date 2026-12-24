@@ -62,8 +62,8 @@ Counters reset on process restart. Use `rate()` or `increase()`. Gauges show cur
 
 | Scope | Metric | Meaning and labels |
 |---|---|---|
-| Replica publication (v0.4.0) | `rgnix_fleet_reporting_active`, `rgnix_fleet_converged`, `rgnix_fleet_observation_healthy`, `rgnix_fleet_observed_timestamp_seconds`, `rgnix_fleet_errors_total` | Automatic with reportReplicas or staged rollouts. Use reporting_active and the timestamp to distinguish observation errors from stale data. |
-| Replica distribution (v0.4.0) | `rgnix_fleet_replicas{state}` | Seven states only, converged/drifted/rejected/reconciling/unready/stale/missing. No Pod names, raw paths or configuration digests as labels. |
+| Replica publication | `rgnix_fleet_reporting_active`, `rgnix_fleet_converged`, `rgnix_fleet_observation_healthy`, `rgnix_fleet_observed_timestamp_seconds`, `rgnix_fleet_errors_total` | Automatic with reportReplicas or staged rollouts. Use reporting_active and the timestamp to distinguish observation errors from stale data. |
+| Replica distribution | `rgnix_fleet_replicas{state}` | Seven states only, converged/drifted/rejected/reconciling/unready/stale/missing. No Pod names, raw paths or configuration digests as labels. |
 | Instance | `rgnix_build_info{version,mode,arch,os}` | Always 1. `mode` is standalone/ingress/gateway. |
 | Engine | `rgnix_engine_info{engine}` | Active engine hyper, always 1 |
 | Availability | `rgnix_healthy`, `rgnix_ready` | Correspond to `/healthz` and `/readyz`. 1 means healthy or ready. Use Prometheus `up` for unreachable scrape targets. |
@@ -187,6 +187,20 @@ scrape work with the number of listeners and runtime threads. No hardware HITM o
 For ordinary Hyper H1 requests, rgnix records when final headers arrive. This timestamp determines
 response header duration and idle expiry for completed connections. Header latency excludes subsequent pool return work.
 Streaming responses start the idle timer when the body actually completes. All precise timeout rules stay the same.
+
+## Agent-Native Experiment & MirrorGuard telemetry (v2.0)
+
+Prometheus metrics on experiment-enabled Gateway routes remain strictly low-cardinality: high-cardinality experiment fields (`rgnix.exp.id`, `rgnix.pair_id`, `rgnix.agent_task_id`, `rgnix.git.commit.sha`) are emitted **only** on OTLP traces/logs and upstream `X-Rgnix-*` / W3C `baggage` headers — never as Prometheus labels. Use the existing bounded operational counters to monitor shadow safety and guardrails:
+
+| Metric | Meaning |
+|---|---|
+| `rgnix_mirror_requests_total{result}` | Shadow mirror outcomes (`succeeded`, `failed`, `timeout`, `budget_dropped`, `body_limit`, `loop_blocked`, `policy_blocked`, etc.) |
+| `rgnix_budget_in_use{budget="mirror"}` / `rgnix_budget_limit{budget="mirror"}` | Active in-flight shadow requests versus process mirror concurrency cap |
+| `rgnix_namespace_budget_in_use{resource="mirror"}` / `rgnix_namespace_rejections_total{resource="mirror"}` | Per-namespace mirror concurrency usage and quota rejections |
+| `rgnix_plugin_calls_total`, `rgnix_plugin_errors_total`, `rgnix_plugin_seconds` | RGL hook evaluations, traps/capability violations, and execution latency (zero Wasm calls when using scriptless declarative `params.json` or `enabled: false`) |
+| `rgnix_traffic_rollbacks_total` | Automatic metric-triggered traffic rollbacks surfaced in `RoutePolicy.status.rollbackActive` |
+
+See [Agent-Native Traffic Gateway](agent-gateway.md) for querying paired baseline vs. shadow telemetry via OTLP.
 
 ## Linux `io_uring` metrics { #linux-io-uring-metrics }
 

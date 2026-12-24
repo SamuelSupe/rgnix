@@ -104,6 +104,4 @@ python3 scripts/cache_buffering.py /usr/sbin/nginx --nginx --output nginx-result
 
 See `scripts/requirements-protocols.txt` for HTTP/3 dependencies. The NGINX comparison covers the shared HTTP/1 and HTTP/2 subset. rgnix-specific conservative bypasses, configuration checks and HTTP/3 tests are recorded separately. These checks do not establish performance parity, 24-hour stability or multi-Pod cache qualification.
 
-For implementation checks, see the [OrbStack validation record](archive/validations/validation-cache-buffering-2026-10-25.md). For performance and resource changes, see [first cache optimization](archive/validations/validation-cache-optimization-2026-10-25.md) and [second fixes and optimizations](archive/validations/validation-cache-optimization-2026-10-26.md).
-
 See the [NGINX proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html).

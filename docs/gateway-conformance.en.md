@@ -24,7 +24,7 @@ Other unsupported features include automatic Gateway infrastructure provisioning
 
 ## Behavioral checks and upstream conformance { #running-the-behavioral-gateway-harness }
 
-1. **Multi-node behavior checks.** The [v1.0.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/runs/48023519503) runs `scripts/gateway_e2e.py` on a multi-node kind cluster. See [Production readiness](production-readiness.md) for images, namespaces and checks.
+1. **Multi-node behavior checks.** The [v2.0.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/runs/51630713408) runs `scripts/gateway_e2e.py` on a multi-node kind cluster. See [Production readiness](production-readiness.md) for images, namespaces and checks.
 2. **Gateway API v1.6.1 conformance suite.** The repository includes a [Go test suite](../tests/gateway-conformance/conformance_test.go) pinned to `sigs.k8s.io/gateway-api/conformance v1.6.1` and a [wrapper script](../scripts/gateway_conformance.py). They support the `GATEWAY-HTTP` and `GATEWAY-GRPC` profiles and generate a standard YAML `ConformanceReport`.
 
 ```sh

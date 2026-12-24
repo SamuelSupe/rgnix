@@ -134,7 +134,7 @@ The `${...}` syntax, variable assignment and dynamic proxy_pass are unsupported.
 
 The trusted proxy directives `set_real_ip_from`, `real_ip_header` and `real_ip_recursive` and CIDR `allow/deny` work in H/S/L. JWT, external authentication and limits also inherit with overrides in H/S/L. Configure `least_conn`, `ip_hash`, `rgnix_balance`, `rgnix_max_inflight` and `rgnix_health_check` in upstream. For ranges, defaults, group inheritance, NGINX differences and corresponding Ingress annotations, see [Traffic policies, authentication, scheduling and diagnostics](product-features.md).
 
-References include [NGINX proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) and [HTTP core](https://nginx.org/en/docs/http/ngx_http_core_module.html). Behavior comparisons use NGINX 1.28.0. See the [validation record](archive/validations/validation-semantics.md) for evidence.
+References include [NGINX proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) and [HTTP core](https://nginx.org/en/docs/http/ngx_http_core_module.html). Behavior comparisons target NGINX 1.28.0.
 
 ## Platform policy additions
 

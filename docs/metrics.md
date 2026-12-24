@@ -62,8 +62,8 @@ Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是�
 
 | 范围 | 指标 | 含义与标签 |
 |---|---|---|
-| 副本发布（v0.4.0） | `rgnix_fleet_reporting_active`、`rgnix_fleet_converged`、`rgnix_fleet_observation_healthy`、`rgnix_fleet_observed_timestamp_seconds`、`rgnix_fleet_errors_total` | 启用 reportReplicas 或存在分阶段发布时自动上报；结合 reporting_active 与时间判断观测故障和陈旧数据 |
-| 副本分布（v0.4.0） | `rgnix_fleet_replicas{state}` | converged/drifted/rejected/reconciling/unready/stale/missing，固定七种状态，不含 Pod 名、原始路径或配置摘要标签 |
+| 副本发布 | `rgnix_fleet_reporting_active`、`rgnix_fleet_converged`、`rgnix_fleet_observation_healthy`、`rgnix_fleet_observed_timestamp_seconds`、`rgnix_fleet_errors_total` | 启用 reportReplicas 或存在分阶段发布时自动上报；结合 reporting_active 与时间判断观测故障和陈旧数据 |
+| 副本分布 | `rgnix_fleet_replicas{state}` | converged/drifted/rejected/reconciling/unready/stale/missing，固定七种状态，不含 Pod 名、原始路径或配置摘要标签 |
 | 实例 | `rgnix_build_info{version,mode,arch,os}` | 恒为 1；`mode` 为 standalone/ingress/gateway |
 | 运行内核 | `rgnix_engine_info{engine}` | 当前运行内核 hyper，恒为 1 |
 | 可用性 | `rgnix_healthy`、`rgnix_ready` | 与 `/healthz`、`/readyz` 对应，1 正常/就绪；目标无法抓取请使用 Prometheus 的 `up` |
@@ -187,6 +187,20 @@ curl -fsS http://127.0.0.1:9090/metrics | promtool check metrics
 普通 Hyper H1 在取得最终响应头时记录接收时间，同时用于响应头耗时与
 已完成连接的闲置过期计算；响应头耗时不再包含随后归还连接池的工作。
 流式响应仍以实际 body 完成时刻开始计算闲置过期，所有精确超时保持原规则。
+
+## Agent 原生流量实验与 MirrorGuard 遥测（v2.0）
+
+启用流量实验的 Gateway 路由严格遵守 Prometheus 低基数原则：高基数实验字段（`rgnix.exp.id`、`rgnix.pair_id`、`rgnix.agent_task_id`、`rgnix.git.commit.sha`）**仅写入** OTLP 链路/日志及上游 `X-Rgnix-*` / W3C `baggage` 头，绝不进入 Prometheus 标签。影子镜像健康度与安全护栏可通过以下有界指标观测：
+
+| 指标 | 含义 |
+|---|---|
+| `rgnix_mirror_requests_total{result}` | 影子镜像结果分类（`succeeded`、`failed`、`timeout`、`budget_dropped`、`body_limit`、`loop_blocked`、`policy_blocked` 等） |
+| `rgnix_budget_in_use{budget="mirror"}` / `rgnix_budget_limit{budget="mirror"}` | 当前在途镜像请求数与进程级镜像并发上限 |
+| `rgnix_namespace_budget_in_use{resource="mirror"}` / `rgnix_namespace_rejections_total{resource="mirror"}` | 按命名空间统计的镜像并发占用与配额拒绝次数 |
+| `rgnix_plugin_calls_total`、`rgnix_plugin_errors_total`、`rgnix_plugin_seconds` | RGL 钩子调用、trap/越权拦截与执行耗时（使用无脚本声明式 `params.json` 或 `enabled: false` 时零 Wasm 调用） |
+| `rgnix_traffic_rollbacks_total` | 触发自动流量回滚次数（同步回写 `RoutePolicy.status.rollbackActive`） |
+
+通过 OTLP 成对查询基线与候选流量效果的方式见 [Agent 原生流量实验网关](agent-gateway.md)。
 
 ## Linux `io_uring` 指标 { #linux-io-uring-metrics }
 

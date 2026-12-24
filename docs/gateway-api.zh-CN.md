@@ -174,6 +174,6 @@ python3 scripts/gateway_e2e.py --context orbstack \
 
 测试独占显式指定的命名空间及带 `-peer` 后缀的命名空间，运行后保留以便检查。请使用专用名称。发布 CI 在分发前于 kind 执行同样的行为检查。此工具不等同于上游 Gateway API 一致性套件。
 
-[v0.7.0 发布记录](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175)包含标签构建的 146 项 Gateway 门禁检查。[2026 年 9 月加固报告](archive/validations/validation-gateway-hardening-2026-09-26.md)另有 115 项检查，涵盖替换 Pod 时维持长连接、排空 gRPC 和轮换准入证书。
+针对 Agent 原生流量实验能力（全流量自动染色、声明式 `params.json` 镜像规则、`MirrorGuard`、`RoutePolicy.status` 收敛与准入护栏），可同时运行 `python3 scripts/agent_gateway_e2e.py`。发布 CI 会在分发前执行 Gateway 与 Agent Gateway 全套验证，详见 [Agent 原生流量实验网关](agent-gateway.md)与 [v2.0.0 发布说明](releases/v2.0.0.md)。
 
 相关规范见 [Gateway API v1.6.1](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.6.1) 和[实现指南](https://gateway-api.sigs.k8s.io/guides/implementers-guide/)。

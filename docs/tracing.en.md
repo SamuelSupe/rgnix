@@ -2,7 +2,7 @@
 
 `serve`, `ingress` and `gateway` can export access logs and trace spans together over OTLP. A request creates a server span, and each actual backend call creates a client span. External authentication and dispatched traffic mirrors have separate client spans. The incoming W3C `traceparent` determines the trace ID and parent span. Forwarded requests carry the current client span's `traceparent` and any valid `tracestate`.
 
-Since v0.7.0, external Envoy rate-limit calls also produce a separate `rate_limit` client span.
+External Envoy rate-limit calls also produce a separate `rate_limit` client span.
 
 ## Enabling logs and spans together
 
@@ -128,4 +128,8 @@ otlpTraces:
 
 Keep the Secret and ConfigMap in the controller namespace. Omit the relevant entries for system-trusted certificates or when authentication is unnecessary. Both signals share `otlpLogs.serviceName/resourceAttributes` and automatically include Pod and namespace resource attributes. Both replicas export independently of Lease leadership. Set the Ingress annotation `rgnix.io/log-format: json` for JSON access logs on stdout.
 
-See [W3C Trace Context](https://www.w3.org/TR/trace-context/), [OTLP](https://opentelemetry.io/docs/specs/otlp/) and [HTTP span status conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/). For test results, see the [tracing validation record](archive/validations/validation-tracing-2026-09-25.md).
+## Experiment Baggage & Paired Sampling (v2.0)
+
+When `RoutePolicy.spec.experiment` is active on a Gateway route, rgnix strips any client-supplied `x-rgnix-*` headers and `rgnix.*` baggage entries, injects trusted W3C `baggage` (`rgnix.exp.id`, `rgnix.variant`, `rgnix.traffic_type`, `rgnix.pair_id`, `rgnix.warmup`, etc.) alongside upstream `x-rgnix-*` headers, and propagates a shared `rgnix.pair_id` across both the baseline and shadow requests. When `forceTraceSample: true` is enabled on a shadowed request, rgnix sets the W3C `traceparent` sampled flag (`01`) so baseline and shadow spans are captured together for paired comparison. See [Agent-Native Traffic Gateway](agent-gateway.md).
+
+See [W3C Trace Context](https://www.w3.org/TR/trace-context/), [OTLP](https://opentelemetry.io/docs/specs/otlp/) and [HTTP span status conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/).

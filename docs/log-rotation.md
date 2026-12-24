@@ -1,6 +1,6 @@
 # 本地日志与轮转
 
-v0.2.0 起提供此能力。独立服务通过 `access_log`、`error_log` 指定本地文件，通过 `rgnix_log_rotation` 开启内置轮转；也支持外部 logrotate 重命名后发送 **SIGUSR1** 重开文件。本地访问日志可以与 [OTLP 导出](otlp.md) 同时启用。
+独立服务通过 `access_log`、`error_log` 指定本地文件，通过 `rgnix_log_rotation` 开启内置轮转；也支持外部 logrotate 重命名后发送 **SIGUSR1** 重开文件。本地访问日志可以与 [OTLP 导出](otlp.md) 同时启用。
 
 ## 内置轮转
 
@@ -89,6 +89,4 @@ rgnix_log_rotation off;
 
 指标没有日志路径标签。文件 I/O 错误会限频写到进程 stderr，避免把故障日志递归写回同一队列。OTLP 使用独立队列和指标，本地文件故障不停止 OTLP 导出。
 
-Ingress 模式及 Helm 仍默认输出 stdout/stderr，由容器运行时负责轮转；本次未添加 Ingress 文件路径参数或日志 PVC。独立模式在容器内写文件时，需要挂载可写目录，镜像运行用户为 UID/GID 10101。
-
-实际测试和未验证边界见[轮转验证记录](archive/validations/validation-log-rotation.md)。
+Ingress 模式及 Helm 仍默认输出 stdout/stderr，由容器运行时负责轮转；未添加 Ingress 文件路径参数或日志 PVC。独立模式在容器内写文件时，需要挂载可写目录，镜像运行用户为 UID/GID 10101。

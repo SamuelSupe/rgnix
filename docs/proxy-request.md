@@ -79,8 +79,6 @@ Ingress/Gateway 可用注解 `rgnix.io/client-body-total-timeout: "30s"`；Gatew
 
 ## 验证
 
-初次实现的 OrbStack 构建、回归结果和测试范围见[历史验证报告](archive/validations/validation-request-buffering-retry-2026-10-26.md)。
-
 ```sh
 cargo test --locked --features http3 --lib
 cargo build --locked --features http3 --example gateway_deadlines

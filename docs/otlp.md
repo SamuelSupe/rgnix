@@ -1,6 +1,6 @@
 # OTLP 访问日志
 
-v0.2.0 起提供此能力。`serve`、`ingress` 和 `gateway` 均可将访问日志发送到支持 **OTLP/HTTP protobuf** 的第三方平台或 OpenTelemetry Collector。默认关闭；原有文件/stdout 日志继续输出。
+`serve`、`ingress` 和 `gateway` 均可将访问日志发送到支持 **OTLP/HTTP protobuf** 的第三方平台或 OpenTelemetry Collector。默认关闭；原有文件/stdout 日志继续输出。
 
 ## 独立服务
 
@@ -108,8 +108,12 @@ OTLP 日志不导出请求/响应 Body、query、任意 HTTP headers、Cookie、
 | `rgnix_otlp_logs_partial_success_total` | 部分成功或带警告的响应数 |
 | `rgnix_otlp_logs_pending` | 队列与正在发送的记录总数 |
 
+## Agent 原生实验染色属性（v2.0）
+
+在配置了 `RoutePolicy.spec.experiment` 的 Kubernetes Gateway 路由上，所有请求（包括基线主流量与影子镜像流量）都会自动在 OTLP 日志中附加可信的 `rgnix.*` 属性（`rgnix.exp.id`、`rgnix.variant`、`rgnix.traffic_type`、`rgnix.pair_id`、`rgnix.service.version`、`rgnix.warmup`，以及可选的 `rgnix.agent_task_id` / `rgnix.git.commit.sha`）。`rgnix.pair_id` 等高基数字段仅写入 OTLP 日志与 Span，绝不进入 Prometheus 指标标签。详见 [Agent 原生流量实验网关](agent-gateway.md)。
+
 ## 接入检查
 
 平台 endpoint 必须接收 OTLP **logs**，不能用 traces/metrics URL 或普通 JSON 日志接口代替。先确认 `rgnix_otlp_logs_exported_total` 增长，再在平台按 `service.name` 搜索。这个计数表示接收方确认接受；平台的后续处理、保留和索引仍由平台决定。
 
-协议依据：[OTLP HTTP 请求与响应](https://opentelemetry.io/docs/specs/otlp/#otlphttp)、[Exporter 环境变量和 URL 规则](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)。实际验证与边界见 [OTLP 验证记录](archive/validations/validation-otlp.md)。
+协议依据：[OTLP HTTP 请求与响应](https://opentelemetry.io/docs/specs/otlp/#otlphttp)、[Exporter 环境变量和 URL 规则](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)。

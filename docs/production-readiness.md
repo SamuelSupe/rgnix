@@ -2,9 +2,7 @@
 
 [v2.0.0 发布说明](releases/v2.0.0.md)列出本次新增能力、安全加固与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
-[v0.6.0 验证记录](validation-release-0.6.0.md)覆盖配置发布重试、Gateway 地址保留、Ingress 灰度状态写入隔离与 HTTP/3 证书选择。旧版测试结果按各自的构建、硬件和负载条件解读，详见[历史性能记录](performance.md)。
-
-[2026-10-25 OrbStack 实测](archive/validations/validation-kubernetes-soak-capacity-2026-10-25.md)针对当时的开发快照执行了三节点两副本、1 小时混合负载及三轮容量矩阵：995 项运行检查通过，长测 613,597 次请求零失败、全程 P99 上界 45.5ms；24 个正式容量窗口的 54,706,014 次完成请求零 wrk 错误、全部满足暂定 SLO。仅 1/8 档位通过重复性门槛，高负载还有本地访问日志丢弃，因此仍未认证稳定生产容量。报告保留初始夹具失败、默认握手保护触发及全部正式窗口。
+吞吐量实测、Cachegrind 指令数基线与 Kubernetes 长测摘要见[性能记录与复现](performance.md)以及 [v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)；历史测试结果请结合对应构建、硬件与负载条件解读。
 
 ## 可重复的行为门禁
 
@@ -14,9 +12,10 @@
 bash scripts/check.sh
 cargo clippy --locked --all-targets -j 2 -- -D warnings
 cargo build --release --locked -j 2
+python3 scripts/agent_gateway_e2e.py --binary target/release/rgnix
 ```
 
-`check.sh` 集中覆盖 HTTP/HTTPS、HTTP/2、WebSocket/SSE、流式 body、客户端取消、断连与无重放、配置恢复、日志/OTLP、访问策略、迁移和本地限流。其结果不能替代真实 Kubernetes watch、RBAC、准入及多副本验证。
+`check.sh` 集中覆盖 HTTP/HTTPS、HTTP/2、WebSocket/SSE、流式 body、客户端取消、断连与无重放、配置恢复、日志/OTLP、访问策略、迁移和本地限流。`scripts/agent_gateway_e2e.py` 额外运行 50 项 Agent 原生网关实时端到端检查，覆盖全流量自动染色、伪造头/baggage 剥离、声明式 `params.json` 优先于 `route.rgl`、`MirrorGuard` 限速/并发/请求头白名单、防循环镜像、`enabled: false` 与 `expires_at` 旁路、`rgnix rgl` CLI 及 `rgnix mcp` JSON-RPC 帧交互。其结果不能替代真实 Kubernetes watch、RBAC、准入及多副本验证。
 
 响应交付总期限另有真实 socket 回归，覆盖 TCP/TLS 最终 flush 阻塞、QUIC 发送容量不足、request/backendRequest 的较早期限及显式关闭；同时检查 HTTP/1/2/3 完整 504 与兄弟流隔离、错误响应交付预算、HTTP/3 提示首部和 CONNECT/WebSocket 发送取消，要求恢复流控后不能继续发送过期隧道数据。夹具通过公开 API 给文件路由附加 Gateway 策略，运行正式数据面，不替代 Kubernetes watch 验收：
 

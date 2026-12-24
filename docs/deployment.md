@@ -12,7 +12,7 @@ kill -HUP PID
 kill -TERM PID
 ```
 
-SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；保持监听地址、TLS 开关、HTTP/2、HTTP/3 和 PROXY protocol 监听设置不变时，可以热更新 TLS 密钥交换策略。变更监听设置需要重启。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。持久连接负载和 gRPC 流跨 Pod 终止完成的实测见[验证记录](archive/validations/validation-gateway-hardening-2026-09-26.md)。超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
+SIGHUP 在控制线程重读 include、证书和脚本，全部完成后发布快照。坏配置增加失败计数并保留原版本；保持监听地址、TLS 开关、HTTP/2、HTTP/3 和 PROXY protocol 监听设置不变时，可以热更新 TLS 密钥交换策略。变更监听设置需要重启。混合后量子密钥交换策略见 [TLS 配置](tls-pqc.md)。线程数来自 CLI，需要重启。SIGTERM 触发优雅退出，默认 5 秒宽限期之后在最长 25 秒预算内等待活跃请求结束，再关闭运行时。Pod 终止期间，持久连接负载与 gRPC 流会在停机预算内完成排空；超过预算的连接会关闭；Pod 终止后的重连与幂等仍由客户端负责；文件模式 Hyper 可按[请求策略](proxy-request.md)切换未尝试的上游。
 
 相对 root、include、证书、脚本和日志路径均基于主配置文件目录。挂载示例目录只读时无需其他数据卷；日志默认写 stdout/stderr。使用文件日志时预先创建可写目录；显式错误日志在加载配置时检查可打开，访问日志按需打开，两者通过有界后台队列写入。`rgnix_log_rotation` 提供大小/UTC 时间轮转、保留份数及 gzip；SIGUSR1 重开文件，可配合外部 logrotate。独立模式成功的 SIGHUP 也应用轮转策略并重开文件，失败保留旧配置。见[本地日志与轮转](log-rotation.md)。
 
@@ -55,7 +55,7 @@ helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
 
-Chart 与镜像应使用同一版本。升级时将连接限额与 HTTP/3 设置移到 `hyper.*`，清除旧的 `experimentalHyper` 段。两套字段同时存在时，旧字段会覆盖对应的新字段。完整步骤见 [Hyper 单引擎迁移](hyper-only.md)。
+Chart 与镜像应使用同一版本。连接限额、HTTP/3 以及可选 Linux `io_uring` 设置统一配置在 `hyper.*` 下（参见 [Hyper 数据面](hyper-experimental.md)与[升级至 2.0 指南](upgrade-2.0.md)）。
 
 Chart 默认：2 个副本、LoadBalancer Service 的 80→8080 / 443→8443、管理端口 9090 不由业务 Service 暴露；只读 rootfs、drop ALL capabilities、seccomp RuntimeDefault；请求 100m CPU/128Mi、限制 2 CPU/512Mi。滚动更新 maxUnavailable=0、maxSurge=1、minReadySeconds=2。PDB 要求至少保留 1 个可用副本。Ingress 使用 Kubernetes 内置 API 和 Ingress 注解。Chart 附带的 `RoutePolicy` CRD 用于 Gateway 路由策略。
 

@@ -174,6 +174,6 @@ python3 scripts/gateway_e2e.py --context orbstack \
 
 The test owns the explicitly named namespace and a `-peer` namespace, and retains them for inspection. Use dedicated names. Release CI runs the same behavioral checks on Kind before distribution. This harness is not the upstream Gateway API conformance suite.
 
-The [v0.7.0 release run](https://github.com/SamuelSupe/rgnix/actions/runs/47884499175) records the 146-check Gateway gate on the tagged build. The [September 2026 hardening report](archive/validations/validation-gateway-hardening-2026-09-26.md) records a separate 115-check run with persistent connections during Pod replacement, gRPC draining and admission certificate rotation.
+For Agent-Native traffic experimentation checks (auto-staining, declarative `params.json` shadow rules, `MirrorGuard`, `RoutePolicy.status` convergence, and admission guardrails), also run `python3 scripts/agent_gateway_e2e.py`. Release CI runs the Gateway and Agent Gateway suites before publishing. See [Agent-Native Traffic Gateway](agent-gateway.md) and [v2.0.0 release notes](releases/v2.0.0.md).
 
 Specification: [Gateway API v1.6.1](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.6.1), [implementer guidance](https://gateway-api.sigs.k8s.io/guides/implementers-guide/).

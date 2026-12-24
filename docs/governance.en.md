@@ -98,7 +98,7 @@ Administrators define named providers via `--rollout-metrics-file` or Helm `roll
 }}}
 ```
 
-A JSON pointer selects a number or numeric string in an HTTP(S) response. Both `min` and `max` are inclusive. Configure up to 128 providers and 8 gates per rollout. Background checks run roughly every 5 seconds with a 2-second timeout, 64 KiB response limit and concurrency of 8. HTTPS uses system trust. Checks follow neither redirects nor environment proxy settings. Missing, timed-out, unparseable or more than 60-second-old results block advancement. Passing metrics still require aggregate replica health, sufficient observation time and approval. By default a failed gate only blocks advancement. Since the v0.3.0 preview, setting `metric_rollback` in the traffic policy can direct traffic to the stable backend after repeated business metric failures, even if candidate responses remain HTTP 200.
+A JSON pointer selects a number or numeric string in an HTTP(S) response. Both `min` and `max` are inclusive. Configure up to 128 providers and 8 gates per rollout. Background checks run roughly every 5 seconds with a 2-second timeout, 64 KiB response limit and concurrency of 8. HTTPS uses system trust. Checks follow neither redirects nor environment proxy settings. Missing, timed-out, unparseable or more than 60-second-old results block advancement. Passing metrics still require aggregate replica health, sufficient observation time and approval. By default a failed gate only blocks advancement. Setting `metric_rollback` in the traffic policy directs traffic back to the stable backend after repeated business metric failures, even if candidate responses remain HTTP 200.
 
 ```json
 {
@@ -115,7 +115,7 @@ Configure a rollback fallback first. Metric rollback works with staged or ordina
 
 In standalone mode, `POST /v1/validate` accepts `{"config_path":"/etc/rgnix/candidate.conf","expected_version":12}` and compiles the candidate without publishing it. A global writer specifies the local path. A changed base version returns 409. Retry the preflight against the new baseline. `POST /v1/validate-ingress` accepts a complete Ingress JSON object, builds an isolated candidate using current Services, endpoints, Secrets, plugins, quotas and domain policies, and returns valid/errors/warnings/diff without modifying any resource.
 
-v0.4.0 added [Gateway preflight and admission](gateway-api.md#gateway-preflight-and-admission) and [replica publication status and wait checks](publication.md).
+See also [Gateway preflight and admission](gateway-api.md#gateway-preflight-and-admission) and [replica publication status and wait checks](publication.md).
 
 The simulator's `outbound` shows the final Service or backend, URI, redacted forwarding headers, canary status, mirror eligibility and deterministic sample selection. `io_executed:false` confirms that no application upstream was called. Simulation cannot predict network success or remote responses. It leaves live round-robin cursors, rate-limit counters and canary samples unchanged.
 

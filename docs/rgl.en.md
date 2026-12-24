@@ -105,7 +105,7 @@ String functions include `str.concat(a,b)`, `str.eq(a,b)` (allows nil comparison
 
 ### Developer tools and Rust Wasm SDK
 
-Since v0.7.0, the Rust SDK offers a separate [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2) with plugin configuration, phase context and host telemetry. RGL still compiles to `rgnix_v1`.
+The Rust SDK offers a separate [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2) with plugin configuration, phase context and host telemetry. RGL compiles to `rgnix_v1`.
 
 - **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`** runs offline unit tests for both `.rgl` and standard `.wasm` plugins.
 - **`rgnix rgl inspect --k8s-namespace <ns> --route <name> | --manifest <yaml>`** exports the machine-readable route contract (allowed backends including `weight: 0` candidates, Service labels, capabilities, `body_mode`, `max_experiment_ttl_secs`, RGL builtin table, and live `RoutePolicy.status`).

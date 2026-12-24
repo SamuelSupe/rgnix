@@ -161,7 +161,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## 回放与验证
 
-[ABI 2 验证与性能记录](archive/validations/validation-xdp-enhancements-2026-09-26.md)仅供历史参考。在目标节点启用策略前，使用 ABI 3 目标文件及 v2.0.0 可执行文件完成以下检查。
+在目标节点启用策略前，使用 ABI 3 目标文件及 v2.0.0 可执行文件完成以下检查。
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000
@@ -178,6 +178,6 @@ sudo python3 scripts/xdp_kernel_benchmark.py ./rgnix-before --compare target/rel
 
 集成测试仅使用专用 veth 和网络命名空间。基准比较无 XDP、仅放行和执行过滤三种配置，分别测量有无 UDP 高负载时 rgnix 的实际 HTTP 吞吐量、P99、进程 CPU/RSS、系统软中断时间、发送 PPS 及 XDP 计数。虚拟接口结果仅作为可复现的本地基线，不能代表物理网卡容量或保证性能提升。物理网卡、amd64 内核、生产 CNI 和多节点发布均需单独验收。
 
-使用测试虚拟机可用的 CPU 列表，选择原生客户端前安装 `wrk`。内核对比交替运行两个二进制，每轮校验判定、规则包数及字节数。纳秒数据测量每轮创建新映射后重复处理同一预热帧的耗时，不代表线路延迟。优化测量及其局限见[发行构建性能对比](archive/validations/validation-performance-2026-09-26.md)。
+使用测试虚拟机可用的 CPU 列表，选择原生客户端前安装 `wrk`。内核对比交替运行两个二进制，每轮校验判定、规则包数及字节数。纳秒数据测量每轮创建新映射后重复处理同一预热帧的耗时，不代表线路延迟。
 
 参考 [Linux BPF 映射](https://docs.kernel.org/bpf/map_hash.html)、[Aya 0.14](https://docs.rs/aya/0.14.0/aya/) 和 [libxdp 分发器契约](https://github.com/xdp-project/xdp-tools/blob/main/lib/libxdp/README.org)。

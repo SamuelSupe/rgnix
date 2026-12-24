@@ -104,6 +104,4 @@ python3 scripts/cache_buffering.py /usr/sbin/nginx --nginx --output nginx-result
 
 HTTP/3 脚本依赖见 `scripts/requirements-protocols.txt`。NGINX 对照覆盖两者共同的 HTTP/1/2 子集；rgnix 的额外保守旁路、配置检查与 HTTP/3 检查单独记录。该验证不构成性能对等、24 小时长测或多 Pod 缓存资格证明。
 
-实现验收见[OrbStack 验证记录](archive/validations/validation-cache-buffering-2026-10-25.md)，性能与资源调整见[第一轮缓存优化](archive/validations/validation-cache-optimization-2026-10-25.md)及[第二轮缺陷与性能优化](archive/validations/validation-cache-optimization-2026-10-26.md)。
-
 参考：[NGINX proxy 模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。

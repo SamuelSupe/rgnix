@@ -1,6 +1,6 @@
 # Local logging and rotation
 
-Available since v0.2.0. In standalone mode, set local file paths with `access_log` and `error_log`. Enable built-in rotation with `rgnix_log_rotation`, or use external logrotate and send **SIGUSR1** after renaming files to reopen them. Local access logging can run alongside [OTLP export](otlp.md).
+In standalone mode, set local file paths with `access_log` and `error_log`. Enable built-in rotation with `rgnix_log_rotation`, or use external logrotate and send **SIGUSR1** after renaming files to reopen them. Local access logging can run alongside [OTLP export](otlp.md).
 
 ## Built-in rotation
 
@@ -90,5 +90,3 @@ Graceful shutdown drains requests and OTLP first, then allows up to **5 seconds*
 Metrics omit log path labels. File I/O errors go to the process's stderr at a limited rate to avoid sending failures back through the same queue. OTLP has a separate queue and metrics. Local file errors do not stop OTLP export.
 
 Ingress and Helm still default to stdout/stderr, with rotation handled by the container runtime. There is no Ingress file path option or log PVC. If a standalone container writes files, mount a writable directory for the image's UID/GID 10101.
-
-See the [rotation validation record](archive/validations/validation-log-rotation.md) for results and untested cases.

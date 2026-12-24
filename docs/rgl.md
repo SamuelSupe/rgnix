@@ -105,7 +105,7 @@ end
 
 ### 开发者工具链与 Rust Wasm SDK
 
-v0.7.0 开始，Rust SDK 提供独立的 [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2)，支持插件配置、阶段上下文和宿主遥测。RGL 继续编译到 `rgnix_v1`。
+Rust SDK 提供独立的 [Wasm ABI v2](../sdk/rust/README.md#wasm-abi-v2)，支持插件配置、阶段上下文和宿主遥测。RGL 编译到 `rgnix_v1`。
 
 - **`rgnix test <plugin.rgl|plugin.wasm> -s <tests.json> [--json]`**：离线单元测试运行器，支持同时测试 `.rgl` 与标准 `.wasm` 插件。
 - **`rgnix rgl inspect --k8s-namespace <ns> --route <name> | --manifest <yaml>`**：通过单通道 K8s API 或本地清单输出目标路由的机器可读契约（含 `weight: 0` 候选后端、Service 版本标签、能力护栏、`body_mode`、`max_experiment_ttl_secs`、RGL 内置函数表与实时 `RoutePolicy.status`）。

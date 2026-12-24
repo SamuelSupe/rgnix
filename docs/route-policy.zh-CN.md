@@ -1,6 +1,6 @@
 # RoutePolicy CRD（`rgnix.io/v1beta1`）与外部限流
 
-`RoutePolicy` 是 Gateway API 的直接策略挂接 CRD（`charts/rgnix/crds/rgnix.io_routepolicies.yaml`），可在 `HTTPRoute` 和 `GRPCRoute` 上用类型化 YAML 声明路由策略。从 v0.9 / 1.0-rc 起，主要存储版本为 `rgnix.io/v1beta1`。为支持无停机升级，仍提供 `rgnix.io/v1alpha1` 并发出弃用警告，详见[升级至 1.0](upgrade-1.0.md)。Kubernetes API 校验 OpenAPI 模式与 CEL 规则，rgnix 在协调时校验路由引用及策略配置。
+`RoutePolicy` 是 Gateway API 的直接策略挂接 CRD（`charts/rgnix/crds/rgnix.io_routepolicies.yaml`），可在 `HTTPRoute` 和 `GRPCRoute` 上用类型化 YAML 声明路由策略。主要存储版本为 `rgnix.io/v1beta1`；为支持无停机升级，仍同时提供 `rgnix.io/v1alpha1` 并发出弃用警告，详见[升级至 2.0 指南](upgrade-2.0.md)。Kubernetes API 校验 OpenAPI 模式与 CEL 规则，rgnix 在协调时校验路由引用及策略配置。
 
 ## 安装 CRD
 
@@ -47,7 +47,7 @@ rgnix gateway --gateway edge/edge --publish-service edge/edge \
 
 ## Wasm 插件交付 { #wasm-plugin-delivery }
 
-从 v0.7.0 起，可用 `spec.script.configMapRef` 和 `spec.script.key` 引用同命名空间的插件。RGL 文本放入 ConfigMap 的 `data`，编译后的 Wasm 放入 `binaryData`。也可设置 `spec.script.artifact`，指定 `https://` 地址或固定摘要的 OCI 引用，并提供 Wasm 字节的 SHA-256 摘要。
+使用 `spec.script.configMapRef` 和 `spec.script.key` 引用同命名空间的插件。RGL 文本放入 ConfigMap 的 `data`，编译后的 Wasm 放入 `binaryData`。也可设置 `spec.script.artifact`，指定 `https://` 地址或固定摘要的 OCI 引用，并提供 Wasm 字节的 SHA-256 摘要。
 
 Gateway 管理员必须通过 `--allowed-artifact-registry` 或 `--allowed-artifact-host`（Helm `artifacts.allowedRegistries` 或 `artifacts.allowedHosts`）允许相应产物来源。产物策略可通过 `pullSecretRef` 和 `signature.publicKeyRef` 引用同命名空间的拉取 Secret（`kubernetes.io/dockerconfigjson`、`token` 或 `username`/`password`）及可选的签名公钥。OCI 数据块跳转至外部 HTTPS 存储时最多跟随 3 次重定向，且不转发仓库凭据。用 `--plugin-cache-dir` 和 `--plugin-cache-max-bytes`（Helm `artifacts.cache.*`）配置有容量上限、按内容寻址的磁盘 LRU 缓存。用 `--artifact-ca-file`（Helm `artifacts.caConfigMap`）指定私有仓库 CA。
 

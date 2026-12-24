@@ -1,6 +1,0 @@
-{
-  "passed": 1,
-  "checks": [
-    "configured upstream idle capacity controls eviction and connection reuse"
-  ]
-}

@@ -1,8 +1,8 @@
 # Release engineering
 
-The current stable release is [v2.0.0](releases/v2.0.0.md). [Download the Linux archives, Helm chart and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush). The [v1.0.2 release notes](releases/v1.0.2.md) describe the opt-in upload limits.
+The current stable release is [v2.0.0](releases/v2.0.0.md). [Download the Linux archives, Helm chart, AI Agent plugin bundle and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.0.0+event%3Apush).
 
-Starting with v0.3.0, the `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform image and an OCI Helm chart. The existing v0.2.0 assets remain unchanged. All 0.x releases are marked as GitHub previews.
+The `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform container image, an OCI Helm chart, and the portable `rgnix-traffic-experiment-plugin.tar.gz` AI Agent plugin bundle.
 
 ## Gates and artifacts
 
@@ -42,6 +42,6 @@ Verify the SHA256 or attestation of the chart archive as well. The OCI chart is 
 
 Run `check`, migration assessment and request comparisons before standalone upgrades. Back up durable history, policy files and certificate/plugin dependencies. For Kubernetes, review `helm diff` or rendered manifests, keep two replicas and maxUnavailable=0, and watch readiness, rejection/error metrics and resource status. Gateway restores last-good plugins from controller-namespace ConfigMap checkpoints bound to Gateway, Route and source ConfigMap UIDs. Writes are asynchronous: only persisted updates are crash-durable, and live permissions, Secrets and endpoints are always rechecked. Preserve the controller's checkpoint ConfigMaps during upgrades. Upgrades requiring listener/worker changes require a restart.
 
-With v0.4.0+ images, enable `reportReplicas` and use [rgnix wait](publication.md) with the expected configuration digest and minimum replica count before continuing a release. Enable `shutdown.enabled` for the drain marker and configurable shutdown budget. The [production gate](production-readiness.md) lists environment-specific qualification still required.
+Enable `reportReplicas` and use [rgnix rgl wait / rgnix wait](publication.md) to verify replica convergence before continuing a release. Enable `shutdown.enabled` for the drain marker and configurable shutdown budget. See [Upgrade to 2.0](upgrade-2.0.md) and [Production readiness](production-readiness.md) for upgrade and environment-specific qualification steps.
 
 Rollback uses the previous image/chart version and matching source configuration. Never apply older Gateway CRDs over a newer cluster installation as an application rollback step. Read the release-specific compatibility notes before restoring a durable history directory produced by a newer binary.

@@ -27,7 +27,7 @@ nav:
       - 安装 Linux 二进制: install-binary.md
       - 部署与运维: deployment.md
       - NGINX 兼容矩阵: compatibility.md
-      - 升级至 1.0: upgrade-1.0.md
+      - 升级至 2.0: upgrade-2.0.md
       - 迁移指南: migration.md
   - Kubernetes:
       - Agent 原生流量实验网关: agent-gateway.md
@@ -46,7 +46,6 @@ nav:
       - 请求缓冲与重试: proxy-request.md
       - 响应缓存与缓冲: proxy-cache.md
       - Hyper 数据面: hyper-experimental.md
-      - Hyper 单引擎迁移: hyper-only.md
       - XDP 报文策略: xdp.md
   - 可观测性:
       - Prometheus 指标: metrics.md
@@ -56,11 +55,8 @@ nav:
   - 性能与验证:
       - 生产验收: production-readiness.md
       - v1.0.0 与 NGINX 对比: validation-rgnix-1.0-nginx-2026-12-08.md
-      - 性能记录: performance.md
+      - 性能与复现: performance.md
       - PGO 构建: pgo.md
-      - v0.6.0 验证范围: validation-release-0.6.0.md
-      - 历史验证索引: archive/README.md
-      - PQC 初始设计: pqc-design.md
   - 版本发布:
       - v2.0.0: releases/v2.0.0.md
       - v1.1.0: releases/v1.1.0.md
@@ -69,9 +65,4 @@ nav:
       - v1.0.2: releases/v1.0.2.md
       - v1.0.1: releases/v1.0.1.md
       - v1.0.0: releases/v1.0.0.md
-      - v0.7.0 预览版: releases/v0.7.0.md
-      - v0.6.0 预览版: releases/v0.6.0.md
-      - v0.5.0 预览版: releases/v0.5.0.md
-      - v0.4.0 预览版: releases/v0.4.0.md
-      - v0.3.0 预览版: releases/v0.3.0.md
       - 发行流程与签名: releases.md
