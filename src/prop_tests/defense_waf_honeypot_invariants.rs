@@ -5843,3 +5843,58 @@ fn prop_inv_oversized_padding_boundary_and_multipart_fields_never_bypass() {
         },
     );
 }
+
+#[test]
+fn crd_openapi_v3_has_no_yaml11_boolean_traps() {
+    // Kubernetes `sigs.k8s.io/yaml` uses YAML 1.1 where unquoted `off`/`on`/`yes`/`no`/`y`/`n`
+    // deserialize as booleans rather than strings, causing CRD installation to fail on
+    // `type: string` fields (or corrupting string `enum:` lists). Guard all shipped CRDs.
+    const YAML11_BOOL_WORDS: &[&str] = &["off", "on", "yes", "no", "y", "n"];
+    let crd_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("charts/rgnix/crds");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&crd_dir).expect("read charts/rgnix/crds") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("yaml") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&raw).expect("valid CRD YAML");
+        assert_eq!(doc["apiVersion"], "apiextensions.k8s.io/v1");
+        assert_eq!(doc["kind"], "CustomResourceDefinition");
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("default:") {
+                let val = rest.trim().split('#').next().unwrap_or("").trim();
+                assert!(
+                    !YAML11_BOOL_WORDS
+                        .iter()
+                        .any(|w| val.eq_ignore_ascii_case(w)),
+                    "{}:{} unquoted YAML 1.1 boolean `{val}` in `default:` (must quote as string)",
+                    path.display(),
+                    idx + 1
+                );
+            }
+            if let Some(pos) = trimmed.find("enum:") {
+                let rest = trimmed[pos + 5..].trim();
+                if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.split(']').next()) {
+                    for item in inner.split(',') {
+                        let tok = item.trim();
+                        assert!(
+                            !YAML11_BOOL_WORDS
+                                .iter()
+                                .any(|w| tok.eq_ignore_ascii_case(w)),
+                            "{}:{} unquoted YAML 1.1 boolean `{tok}` in `enum:` (must quote as string)",
+                            path.display(),
+                            idx + 1
+                        );
+                    }
+                }
+            }
+        }
+        checked += 1;
+    }
+    assert!(
+        checked >= 2,
+        "expected both RoutePolicy and SecurityPolicy CRDs"
+    );
+}

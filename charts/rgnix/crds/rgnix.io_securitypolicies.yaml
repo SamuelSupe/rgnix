@@ -78,8 +78,8 @@ spec:
                         minLength: 1
                 mode:
                   type: string
-                  enum: [off, observe, enforce]
-                  default: off
+                  enum: ["off", "observe", "enforce"]
+                  default: "off"
                 locked:
                   type: boolean
                   default: false
@@ -179,7 +179,7 @@ spec:
                       properties:
                         mode:
                           type: string
-                          enum: [off, prefix, full]
+                          enum: ["off", "prefix", "full"]
                           default: prefix
                         maxBytes:
                           type: integer
@@ -200,7 +200,7 @@ spec:
                       type: object
                       additionalProperties:
                         type: string
-                        enum: [off, observe, enforce]
+                        enum: ["off", "observe", "enforce"]
                     extraHeaders:
                       type: array
                       maxItems: 16
@@ -243,7 +243,7 @@ spec:
                             enum: [block, honeypot, tarpit, observe]
                           mode:
                             type: string
-                            enum: [off, observe, enforce]
+                            enum: ["off", "observe", "enforce"]
                           samplePercent:
                             type: integer
                             minimum: 0

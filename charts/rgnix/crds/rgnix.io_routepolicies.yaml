@@ -289,13 +289,13 @@ spec:
                     serverName: { type: string }
                     caSecret: { type: string }
                     clientSecret: { type: string }
-                    sslPqc: { type: string, enum: [on, off, required] }
+                    sslPqc: { type: string, enum: ["on", "off", "required"] }
                     sslGroups: { type: string }
                 body:
                   type: object
                   required: [mode]
                   properties:
-                    mode: { type: string, enum: [off, full, prefix] }
+                    mode: { type: string, enum: ["off", "full", "prefix"] }
                     maxSize: { type: string }
                     timeout: { type: string }
                 script:
@@ -654,13 +654,13 @@ spec:
                     serverName: { type: string }
                     caSecret: { type: string }
                     clientSecret: { type: string }
-                    sslPqc: { type: string, enum: [on, off, required] }
+                    sslPqc: { type: string, enum: ["on", "off", "required"] }
                     sslGroups: { type: string }
                 body:
                   type: object
                   required: [mode]
                   properties:
-                    mode: { type: string, enum: [off, full, prefix] }
+                    mode: { type: string, enum: ["off", "full", "prefix"] }
                     maxSize: { type: string }
                     timeout: { type: string }
                 script:
