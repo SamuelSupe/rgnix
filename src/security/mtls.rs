@@ -167,7 +167,7 @@ impl Policy {
         let now_ns = monotonic_ns();
         let now_ms = now_ns / 1_000_000;
         if self.store_id != 0 {
-            if self.store_id <= FAST_STORE_ID_MAX && now_ms <= FAST_UNTIL_MS_MASK {
+            if self.store_id <= FAST_STORE_ID_MAX && now_ms < FAST_UNTIL_MS_MASK {
                 let packed = peer.verified_fast.load(Ordering::Acquire);
                 let cached_store = packed >> 40;
                 let cached_until_ms = packed & FAST_UNTIL_MS_MASK;
@@ -193,9 +193,13 @@ impl Policy {
             if ttl > 1 {
                 let delta_ms = ((ttl - 1) as u64).saturating_mul(1_000);
                 let until_ms = now_ms.saturating_add(delta_ms);
-                if self.store_id <= FAST_STORE_ID_MAX && until_ms <= FAST_UNTIL_MS_MASK {
-                    peer.verified_fast
-                        .store((self.store_id << 40) | until_ms, Ordering::Release);
+                if self.store_id <= FAST_STORE_ID_MAX && now_ms < FAST_UNTIL_MS_MASK {
+                    // Cap until_ms to FAST_UNTIL_MS_MASK so reads and writes stay consistent on
+                    // the lock-free AtomicU64 fast path near the 40-bit boundary or long TTLs.
+                    peer.verified_fast.store(
+                        pack_verified_fast(self.store_id, until_ms),
+                        Ordering::Release,
+                    );
                 } else {
                     let delta_ns = ((ttl - 1) as u64).saturating_mul(1_000_000_000);
                     let mut cache = peer.verified.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,6 +210,10 @@ impl Policy {
         ok
     }
 }
+fn pack_verified_fast(store_id: u64, until_ms: u64) -> u64 {
+    (store_id << 40) | until_ms.min(FAST_UNTIL_MS_MASK)
+}
+
 fn build_store(pem: &str) -> Result<(X509Store, Vec<X509>)> {
     ensure!(pem.len() <= 1024 * 1024, "client CA exceeds 1 MiB");
     let certs = X509::stack_from_pem(pem.as_bytes())?;
@@ -230,4 +238,110 @@ pub fn peer(ssl: &SslRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         }
     }
     Some(Arc::new(Peer::new(leaf, chain)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{
+            X509Builder, X509NameBuilder,
+            extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage},
+        },
+    };
+
+    fn make_long_lived_cert_pair(days: u32) -> (String, X509) {
+        let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut ca_name = X509NameBuilder::new().unwrap();
+        ca_name
+            .append_entry_by_text("CN", "LongLivedTestCA")
+            .unwrap();
+        let ca_name = ca_name.build();
+        let mut ca_b = X509Builder::new().unwrap();
+        ca_b.set_version(2).unwrap();
+        ca_b.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        ca_b.set_subject_name(&ca_name).unwrap();
+        ca_b.set_issuer_name(&ca_name).unwrap();
+        ca_b.set_pubkey(&ca_key).unwrap();
+        ca_b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        ca_b.set_not_after(&Asn1Time::days_from_now(days).unwrap())
+            .unwrap();
+        ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        ca_b.append_extension(KeyUsage::new().key_cert_sign().crl_sign().build().unwrap())
+            .unwrap();
+        ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        let ca = ca_b.build();
+
+        let leaf_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut leaf_name = X509NameBuilder::new().unwrap();
+        leaf_name
+            .append_entry_by_text("CN", "long-lived-client")
+            .unwrap();
+        let leaf_name = leaf_name.build();
+        let mut leaf_b = X509Builder::new().unwrap();
+        leaf_b.set_version(2).unwrap();
+        leaf_b
+            .set_serial_number(&BigNum::from_u32(2).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        leaf_b.set_subject_name(&leaf_name).unwrap();
+        leaf_b.set_issuer_name(&ca_name).unwrap();
+        leaf_b.set_pubkey(&leaf_key).unwrap();
+        leaf_b
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        leaf_b
+            .set_not_after(&Asn1Time::days_from_now(days).unwrap())
+            .unwrap();
+        leaf_b
+            .append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
+            .unwrap();
+        leaf_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        let leaf = leaf_b.build();
+        (String::from_utf8(ca.to_pem().unwrap()).unwrap(), leaf)
+    }
+
+    #[test]
+    fn mtls_lockfree_cache_handles_long_lived_certs_and_40bit_boundary() {
+        // 50-year validity cert must populate lock-free verified_fast cache and hit on repeat calls.
+        let (ca_pem, leaf) = make_long_lived_cert_pair(365 * 50);
+        let mut policy = Policy {
+            mode: Mode::Required,
+            ..Default::default()
+        };
+        policy.set_ca(ca_pem).unwrap();
+        let peer = Peer::new(leaf, Stack::new().unwrap());
+        assert_eq!(peer.verified_fast.load(Ordering::Acquire), 0);
+        assert!(policy.authorize(Some(&peer)));
+        let packed = peer.verified_fast.load(Ordering::Acquire);
+        assert_ne!(
+            packed, 0,
+            "long-lived cert must populate lock-free verified_fast cache"
+        );
+        assert_eq!(packed >> 40, policy.store_id);
+        assert!((packed & FAST_UNTIL_MS_MASK) > 0);
+        // Second authorize hits the lock-free cache.
+        assert!(policy.authorize(Some(&peer)));
+
+        // Boundary check: until_ms > FAST_UNTIL_MS_MASK clamps cleanly without overflowing store_id bits.
+        let near_edge_packed = pack_verified_fast(policy.store_id, FAST_UNTIL_MS_MASK + 60_000);
+        assert_eq!(near_edge_packed >> 40, policy.store_id);
+        assert_eq!(near_edge_packed & FAST_UNTIL_MS_MASK, FAST_UNTIL_MS_MASK);
+
+        // Different CA produces a new store_id and rejects the peer cleanly.
+        let (other_ca_pem, _) = make_long_lived_cert_pair(365 * 50);
+        let mut other_policy = Policy {
+            mode: Mode::Required,
+            ..Default::default()
+        };
+        other_policy.set_ca(other_ca_pem).unwrap();
+        assert!(!other_policy.authorize(Some(&peer)));
+    }
 }

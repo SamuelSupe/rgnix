@@ -2534,21 +2534,32 @@ struct CustomFastPrefilter {
 impl CustomFastPrefilter {
     fn has_anchor_or_boundary(pat: &str) -> bool {
         let b = pat.as_bytes();
-        let (mut i, mut in_class) = (0usize, false);
+        let (mut i, mut class_depth) = (0usize, 0usize);
         while i < b.len() {
             match b[i] {
                 b'\\' => {
                     if let Some(&next) = b.get(i + 1) {
-                        if !in_class && matches!(next, b'A' | b'z' | b'Z' | b'b' | b'B') {
+                        if class_depth == 0 && matches!(next, b'A' | b'z' | b'Z' | b'b' | b'B') {
                             return true;
                         }
                         i += 2;
                         continue;
                     }
                 }
-                b'[' if !in_class => in_class = true,
-                b']' if in_class => in_class = false,
-                b'^' | b'$' if !in_class => return true,
+                b'(' if class_depth == 0 && b.get(i + 1) == Some(&b'?') => {
+                    // Conservatively treat any verbose-mode (`(?x)`, `(?ix)`, `(?x:...)`) flag
+                    // group as anchored/boundary so `# ... [` comments can never confuse class tracking.
+                    let mut j = i + 2;
+                    while j < b.len() && !matches!(b[j], b':' | b')') {
+                        if b[j] == b'x' {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                }
+                b'[' => class_depth += 1,
+                b']' if class_depth > 0 => class_depth -= 1,
+                b'^' | b'$' if class_depth == 0 => return true,
                 _ => {}
             }
             i += 1;
@@ -3498,6 +3509,53 @@ mod audit_regression_tests {
         );
         assert_eq!(v_q.effective_action, DefenseAction::Block);
         assert!(v_q.hits.iter().any(|h| h.id == "CR-ARG"));
+
+        // Verbose-mode `(?x)` regex containing `# ... [` comment before `^magic$` must still
+        // fall back on compound fields (query args & JSON) and catch the match.
+        let mut p_x = owasp_policy();
+        p_x.waf.custom_rules = vec![waf::CustomRuleSpec {
+            id: "CR-VERBOSE-X".into(),
+            targets: vec!["arg:token".into(), "json:/token".into()],
+            pattern: "(?x) # match [admin\n^magic$".into(),
+            score: 10,
+            action: Some("block".into()),
+            ..Default::default()
+        }];
+        let c_x = p_x.compile(None, None).unwrap();
+        let v_xq = evaluate(
+            &c_x,
+            "r1",
+            &make_req(
+                "GET",
+                "/api/v1/items",
+                "a=1&token=magic",
+                http::HeaderMap::new(),
+                None,
+            ),
+            None,
+            &tt,
+            now,
+        );
+        assert_eq!(v_xq.effective_action, DefenseAction::Block);
+        assert!(v_xq.hits.iter().any(|h| h.id == "CR-VERBOSE-X"));
+        let mut h_json = http::HeaderMap::new();
+        h_json.insert("content-type", "application/json".parse().unwrap());
+        let v_xj = evaluate(
+            &c_x,
+            "r1",
+            &make_req(
+                "POST",
+                "/api/v1/items",
+                "",
+                h_json,
+                Some(br#"{"token":"magic"}"#),
+            ),
+            None,
+            &tt,
+            now,
+        );
+        assert_eq!(v_xj.effective_action, DefenseAction::Block);
+        assert!(v_xj.hits.iter().any(|h| h.id == "CR-VERBOSE-X"));
     }
 
     #[test]

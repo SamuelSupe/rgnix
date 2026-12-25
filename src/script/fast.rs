@@ -804,6 +804,21 @@ impl FastRequestPlan {
             };
             (decision, state, rewritten_uri)
         };
+        // Reject ReplyWith before committing header/URI edits so eval_request_detailed never
+        // silently drops custom Content-Type or leaks partial mutations on extended plans.
+        let decision_ref = match decision {
+            None | Some(FastDecision::Pass) => FastDecisionRef::Pass,
+            Some(FastDecision::Proxy(n)) => FastDecisionRef::Proxy(n.as_ref()),
+            Some(FastDecision::Reply { status, body }) => FastDecisionRef::Reply {
+                status: *status,
+                body,
+            },
+            Some(FastDecision::ReplyWith { .. }) => {
+                return Err(FastEvalError::InvalidArg(
+                    "resp.reply_with requires full request evaluation",
+                ));
+            }
+        };
         // Commit header and URI edits transactionally only after evaluation succeeds.
         if !state.header_ops.is_empty() {
             let hdrs = request.headers_mut();
@@ -821,15 +836,6 @@ impl FastRequestPlan {
         if let Some(uri) = rewritten_uri {
             *request.uri_mut() = uri;
         }
-        let decision_ref = match decision {
-            None | Some(FastDecision::Pass) => FastDecisionRef::Pass,
-            Some(FastDecision::Proxy(n)) => FastDecisionRef::Proxy(n.as_ref()),
-            Some(FastDecision::Reply { status, body })
-            | Some(FastDecision::ReplyWith { status, body, .. }) => FastDecisionRef::Reply {
-                status: *status,
-                body,
-            },
-        };
         Ok(FastEvalResult {
             decision: decision_ref,
             header_ops: state.header_ops,
@@ -1710,6 +1716,24 @@ end
             "failed fast evaluation must not leak partial header edits"
         );
         assert_eq!(req.headers().get("x-orig").unwrap(), "keep");
+
+        // ReplyWith must fail cleanly on eval_request_detailed without dropping Content-Type or
+        // leaking partial header edits.
+        let reply_with_src = r#"
+function on_request()
+    req.set_header("x-should-not-leak", "1")
+    return resp.reply_with(403, "application/json", "{\"blocked\":true}")
+end
+"#;
+        let rw_plan = FastRequestPlan::compile(reply_with_src).unwrap();
+        let mut rw_req = http::Request::builder()
+            .uri("/test")
+            .header("x-orig", "keep")
+            .body(())
+            .unwrap();
+        assert!(rw_plan.eval_request_detailed(&mut rw_req).is_err());
+        assert!(rw_req.headers().get("x-should-not-leak").is_none());
+        assert_eq!(rw_req.headers().get("x-orig").unwrap(), "keep");
     }
 
     #[test]
