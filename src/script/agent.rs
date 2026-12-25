@@ -749,8 +749,8 @@ pub fn wait_ready_from_k8s(
         .await
         .context("timed out connecting to Kubernetes API")?
         .context("connect to Kubernetes API")?;
+        let mut last_status = Value::Null;
         loop {
-            let mut last_status = Value::Null;
             for ver in [
                 crate::gateway::route_policy::POLICY_VERSION,
                 crate::gateway::route_policy::LEGACY_POLICY_VERSION,

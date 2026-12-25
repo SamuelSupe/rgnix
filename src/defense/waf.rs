@@ -389,6 +389,7 @@ pub fn fast_scan_request(
     true
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u16, q_long: bool) -> bool {
     for (fi, &(raw, mode)) in fields.iter().enumerate() {
@@ -411,6 +412,7 @@ fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u16, q_long: bool) 
     true
 }
 
+#[cfg(target_arch = "aarch64")]
 #[cold]
 #[inline(never)]
 fn verify_kw_cold(fields: &[(&[u8], CleanMode)], eng: &BuiltinEngine) -> bool {
@@ -434,49 +436,52 @@ pub fn fast_scan_request(
 
 #[inline(never)]
 pub fn ua_might_be_scanner(ua: &[u8]) -> bool {
-    if ua.len() < 4 {
-        return false;
-    }
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let (m20, ma, z) = (vdupq_n_u8(0x20), vdupq_n_u8(b'a'), vdupq_n_u8(0));
-        let ld32 = |a: &[u8; 32]| uint8x16x2_t(vld1q_u8(a.as_ptr()), vld1q_u8(a.as_ptr().add(16)));
-        let (u0, u1, u2) = (
-            ld32(&SCAN_TABLES.ua3[0]),
-            ld32(&SCAN_TABLES.ua3[1]),
-            ld32(&SCAN_TABLES.ua3[2]),
-        );
-        let (mut acc, mut p0, mut p1) = (z, z, z);
-        macro_rules! ustep {
-            ($v:expr, $q0:expr, $q1:expr $(, $sv:ident)?) => {{
-                let idx = vsubq_u8(vorrq_u8($v, m20), ma);
-                let (m0, m1, m2) = (vqtbl2q_u8(u0, idx), vqtbl2q_u8(u1, idx), vqtbl2q_u8(u2, idx));
-                acc = vorrq_u8(acc, vandq_u8(vandq_u8(vextq_u8::<14>($q0, m0), vextq_u8::<15>($q1, m1)), m2));
-                $(let _ = stringify!($sv); p0 = m0; p1 = m1;)?
-            }};
+    {
+        if ua.len() < 4 {
+            return false;
         }
-        let (len, ptr, mut i) = (ua.len(), ua.as_ptr(), 0usize);
-        while i + 16 <= len {
-            ustep!(vld1q_u8(ptr.add(i)), p0, p1, save);
-            i += 16;
-        }
-        let rem = len - i;
-        if rem > 0 {
-            if len >= 16 {
-                if rem > 14 {
-                    ustep!(vld1q_u8(ptr.add(i - 2)), z, z);
-                }
-                ustep!(vld1q_u8(ptr.add(len - 16)), z, z);
-            } else {
-                ustep!(load_short_neon(ua), z, z);
+        unsafe {
+            use std::arch::aarch64::*;
+            let (m20, ma, z) = (vdupq_n_u8(0x20), vdupq_n_u8(b'a'), vdupq_n_u8(0));
+            let ld32 =
+                |a: &[u8; 32]| uint8x16x2_t(vld1q_u8(a.as_ptr()), vld1q_u8(a.as_ptr().add(16)));
+            let (u0, u1, u2) = (
+                ld32(&SCAN_TABLES.ua3[0]),
+                ld32(&SCAN_TABLES.ua3[1]),
+                ld32(&SCAN_TABLES.ua3[2]),
+            );
+            let (mut acc, mut p0, mut p1) = (z, z, z);
+            macro_rules! ustep {
+                ($v:expr, $q0:expr, $q1:expr $(, $sv:ident)?) => {{
+                    let idx = vsubq_u8(vorrq_u8($v, m20), ma);
+                    let (m0, m1, m2) = (vqtbl2q_u8(u0, idx), vqtbl2q_u8(u1, idx), vqtbl2q_u8(u2, idx));
+                    acc = vorrq_u8(acc, vandq_u8(vandq_u8(vextq_u8::<14>($q0, m0), vextq_u8::<15>($q1, m1)), m2));
+                    $(let _ = stringify!($sv); p0 = m0; p1 = m1;)?
+                }};
             }
+            let (len, ptr, mut i) = (ua.len(), ua.as_ptr(), 0usize);
+            while i + 16 <= len {
+                ustep!(vld1q_u8(ptr.add(i)), p0, p1, save);
+                i += 16;
+            }
+            let rem = len - i;
+            if rem > 0 {
+                if len >= 16 {
+                    if rem > 14 {
+                        ustep!(vld1q_u8(ptr.add(i - 2)), z, z);
+                    }
+                    ustep!(vld1q_u8(ptr.add(len - 16)), z, z);
+                } else {
+                    ustep!(load_short_neon(ua), z, z);
+                }
+            }
+            vmaxvq_u8(acc) != 0
         }
-        vmaxvq_u8(acc) != 0
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        true
+        ua.len() >= 4
     }
 }
 

@@ -1326,7 +1326,17 @@ end
         wait_for(stop_effective, timeout=10.0, label="Gateway annotation kill switch")
         check("platform_kill_switch_overrides_enabled_true", True)
 
-        # Scenario 6: Verify `rgnix_wait_ready` fails fast when RoutePolicy.status reports AutoRollbackActive
+        # Scenario 6: Verify `rgnix_wait_ready` fails fast when RoutePolicy.status reports AutoRollbackActive.
+        # Stop the live gateway first so async status reconciliation from Scenario 5b (or periodic lease ticks)
+        # cannot race with and overwrite the synthetic rollback status injected below.
+        gw_proc.terminate()
+        try:
+            gw_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            gw_proc.kill()
+            gw_proc.wait(timeout=3)
+        gw_proc = None
+
         k8s.update_status(
             "routepolicies",
             "query-node-policy",
