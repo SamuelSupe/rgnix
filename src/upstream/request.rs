@@ -29,8 +29,15 @@ impl Default for RequestPolicy {
 }
 impl RequestPolicy {
     pub(crate) fn failed_status(&self, status: u16) -> bool {
-        matches!(status, 500 | 502 | 503 | 504 | 429)
-            && self.next.contains(&format!("http_{status}"))
+        let code = match status {
+            429 => "http_429",
+            500 => "http_500",
+            502 => "http_502",
+            503 => "http_503",
+            504 => "http_504",
+            _ => return false,
+        };
+        self.next.contains(code)
     }
     pub fn retries(&self) -> bool {
         self.tries != 1 && !self.next.is_empty()

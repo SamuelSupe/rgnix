@@ -10,11 +10,12 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, RwLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(unix))]
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 const META_LIMIT: u64 = 64 * 1024;
@@ -302,7 +303,7 @@ pub(crate) struct Zone {
     max_size: AtomicU64,
     keys_size: AtomicU64,
     inactive_ms: AtomicU64,
-    index: Mutex<Index>,
+    index: RwLock<Index>,
     generation: AtomicU64,
     order: AtomicU64,
     _owner: File,
@@ -314,7 +315,7 @@ pub(crate) struct FillToken {
 }
 impl Drop for FillToken {
     fn drop(&mut self) {
-        let mut index = self.zone.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = self.zone.index.write().unwrap_or_else(|e| e.into_inner());
         let was_min = index.active_fills.first().copied() == Some(self.order);
         index.active_fills.remove(&self.order);
         if !was_min {
@@ -365,7 +366,7 @@ impl Drop for Zone {
     fn drop(&mut self) {
         let mut unlink = Vec::new();
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             for entries in index.entries.values_mut() {
                 for entry in entries {
                     if entry.retired && !entry.unlinked {
@@ -452,7 +453,7 @@ impl Zone {
             max_size: AtomicU64::new(config.max_size),
             keys_size: AtomicU64::new(config.keys_size),
             inactive_ms: AtomicU64::new(config.inactive.as_millis().min(u64::MAX as u128) as u64),
-            index: Mutex::new(Index::default()),
+            index: RwLock::new(Index::default()),
             generation: AtomicU64::new(1),
             order: AtomicU64::new(1),
             _owner: owner,
@@ -462,7 +463,7 @@ impl Zone {
         if !batch.is_empty() {
             let mut unlink = Vec::new();
             {
-                let mut index = zone.index.lock().unwrap_or_else(|e| e.into_inner());
+                let mut index = zone.index.write().unwrap_or_else(|e| e.into_inner());
                 for entry in batch {
                     if index
                         .entries
@@ -525,7 +526,7 @@ impl Zone {
         }
         let mut unlink = Vec::new();
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             if new_max < prev_max || new_keys < prev_keys {
                 self.evict(&mut index, 0, 0, &mut unlink);
             }
@@ -632,39 +633,70 @@ impl Zone {
     }
 
     fn evict(&self, index: &mut Index, disk: u64, memory: u64, unlink: &mut Vec<PathBuf>) -> bool {
+        self.evict_with_replacement(index, disk, memory, 0, 0, None, unlink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evict_with_replacement(
+        &self,
+        index: &mut Index,
+        disk: u64,
+        memory: u64,
+        replaced_disk: u64,
+        replaced_memory: u64,
+        replacing: Option<&Metadata>,
+        unlink: &mut Vec<PathBuf>,
+    ) -> bool {
         let max_size = self.max_size();
         let keys_size = self.keys_size();
         // Never wipe existing entries for a request that cannot fit even an empty zone.
         if index.reserved.saturating_add(disk) > max_size || memory > keys_size {
             return false;
         }
-        if index
-            .used
-            .saturating_add(index.reserved)
-            .saturating_add(disk)
-            <= max_size
-            && index.index_used.saturating_add(memory) <= keys_size
-        {
+        let fits = |index: &Index| {
+            index
+                .used
+                .saturating_sub(replaced_disk)
+                .saturating_add(index.reserved)
+                .saturating_add(disk)
+                <= max_size
+                && index
+                    .index_used
+                    .saturating_sub(replaced_memory)
+                    .saturating_add(memory)
+                    <= keys_size
+        };
+        if fits(index) {
             return true;
         }
+        let is_replaced = |key: &str, entry: &Entry| {
+            replacing.is_some_and(|meta| {
+                meta.key == key
+                    && meta.replaces(&entry.metadata)
+                    && !(entry.unlinked && entry.access.readers.load(Ordering::Relaxed) > 0)
+            })
+        };
         // Pre-check whether evicting all unpinned entries can satisfy the request
         // (except when shrinking a zone with disk == 0 && memory == 0, where partial
         // eviction is still desirable to bring usage back down).
         if disk > 0 || memory > 0 {
             let need_disk = index
                 .used
+                .saturating_sub(replaced_disk)
                 .saturating_add(index.reserved)
                 .saturating_add(disk)
                 .saturating_sub(max_size);
             let need_mem = index
                 .index_used
+                .saturating_sub(replaced_memory)
                 .saturating_add(memory)
                 .saturating_sub(keys_size);
             let mut avail_disk = 0u64;
             let mut avail_mem = 0u64;
-            for list in index.entries.values() {
+            for (key, list) in &index.entries {
                 for entry in list {
-                    if entry.access.readers.load(Ordering::Relaxed) == 0 {
+                    if entry.access.readers.load(Ordering::Relaxed) == 0 && !is_replaced(key, entry)
+                    {
                         avail_disk = avail_disk.saturating_add(entry.size);
                         avail_mem = avail_mem.saturating_add(entry.index_size);
                         if avail_disk >= need_disk && avail_mem >= need_mem {
@@ -683,13 +715,7 @@ impl Zone {
         let mut to_remove = Vec::new();
         let mut dropped_resources = Vec::new();
         for lru_key in &index.lru {
-            if index
-                .used
-                .saturating_add(index.reserved)
-                .saturating_add(disk)
-                <= max_size
-                && index.index_used.saturating_add(memory) <= keys_size
-            {
+            if fits(index) {
                 break;
             }
             let (_, _, seq, ref key) = *lru_key;
@@ -701,7 +727,9 @@ impl Zone {
                 to_remove.push(lru_key.clone());
                 continue;
             };
-            if entries[pos].access.readers.load(Ordering::Relaxed) > 0 {
+            if entries[pos].access.readers.load(Ordering::Relaxed) > 0
+                || is_replaced(key, &entries[pos])
+            {
                 continue;
             }
             let entry = entries.swap_remove(pos);
@@ -732,18 +760,13 @@ impl Zone {
             // the newer entry that established the fill order was evicted.
             self.invalidate_before(index, &metadata.key, order);
         }
-        index
-            .used
-            .saturating_add(index.reserved)
-            .saturating_add(disk)
-            <= max_size
-            && index.index_used.saturating_add(memory) <= keys_size
+        fits(index)
     }
 
     fn reap_retired(&self, key: &str, seq: u64) {
         let mut unlink = Vec::new();
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             let mut dropped_resources = Vec::new();
             {
                 let Index {
@@ -785,46 +808,77 @@ impl Zone {
     }
 
     pub async fn lookup(self: &Arc<Self>, key: &str, headers: &HeaderMap) -> Option<Hit> {
-        let (metadata, cached_headers, path, lease) = {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            let now_ms = now();
-            let inactive_ms = self.inactive_ms();
-            let (old_lru, new_lru, result) = {
-                let entry = index
-                    .entries
-                    .get_mut(key)?
-                    .iter_mut()
-                    .find(|e| !e.retired && e.metadata.matches(headers))?;
-                if !entry.access.touch(now_ms, inactive_ms) {
-                    return None;
-                }
-                let old_accessed = entry.accessed;
-                let update_lru = old_accessed / 1000 != now_ms / 1000;
-                if update_lru {
-                    entry.accessed = now_ms;
-                }
-                entry.access.readers.fetch_add(1, Ordering::AcqRel);
-                (
-                    update_lru.then(|| (!entry.retired, old_accessed, entry.seq, key.to_owned())),
-                    update_lru.then(|| (!entry.retired, now_ms, entry.seq, key.to_owned())),
-                    (
-                        entry.metadata.clone(),
-                        entry.headers.clone(),
-                        entry.path.clone(),
-                        ReaderLease {
-                            access: entry.access.clone(),
-                            zone: Arc::downgrade(self),
-                            key: key.to_owned(),
-                            seq: entry.seq,
-                        },
-                    ),
-                )
-            };
-            if let (Some(old), Some(new)) = (old_lru, new_lru) {
-                index.lru.remove(&old);
-                index.lru.insert(new);
+        let now_ms = now();
+        let inactive_ms = self.inactive_ms();
+        let fast = {
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let entry = index
+                .entries
+                .get(key)?
+                .iter()
+                .find(|e| !e.retired && e.metadata.matches(headers))?;
+            if !entry.access.touch(now_ms, inactive_ms) {
+                return None;
             }
-            result
+            if entry.accessed / 1000 == now_ms / 1000 {
+                entry.access.readers.fetch_add(1, Ordering::AcqRel);
+                Some((
+                    entry.metadata.clone(),
+                    entry.headers.clone(),
+                    entry.path.clone(),
+                    ReaderLease {
+                        access: entry.access.clone(),
+                        zone: Arc::downgrade(self),
+                        key: key.to_owned(),
+                        seq: entry.seq,
+                    },
+                ))
+            } else {
+                None
+            }
+        };
+        let (metadata, cached_headers, path, lease) = match fast {
+            Some(hit) => hit,
+            None => {
+                let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+                let (old_lru, new_lru, result) = {
+                    let entry = index
+                        .entries
+                        .get_mut(key)?
+                        .iter_mut()
+                        .find(|e| !e.retired && e.metadata.matches(headers))?;
+                    if !entry.access.touch(now_ms, inactive_ms) {
+                        return None;
+                    }
+                    let old_accessed = entry.accessed;
+                    let update_lru = old_accessed / 1000 != now_ms / 1000;
+                    if update_lru {
+                        entry.accessed = now_ms;
+                    }
+                    entry.access.readers.fetch_add(1, Ordering::AcqRel);
+                    (
+                        update_lru
+                            .then(|| (!entry.retired, old_accessed, entry.seq, key.to_owned())),
+                        update_lru.then(|| (!entry.retired, now_ms, entry.seq, key.to_owned())),
+                        (
+                            entry.metadata.clone(),
+                            entry.headers.clone(),
+                            entry.path.clone(),
+                            ReaderLease {
+                                access: entry.access.clone(),
+                                zone: Arc::downgrade(self),
+                                key: key.to_owned(),
+                                seq: entry.seq,
+                            },
+                        ),
+                    )
+                };
+                if let (Some(old), Some(new)) = (old_lru, new_lru) {
+                    index.lru.remove(&old);
+                    index.lru.insert(new);
+                }
+                result
+            }
         };
         let file = tokio::fs::File::from_std(crate::io_uring::fs::open_read_only(path).await.ok()?);
         let fresh = now() < metadata.expires;
@@ -842,9 +896,33 @@ impl Zone {
     }
 
     pub fn lookup_in_memory(&self, key: &str, headers: &HeaderMap) -> Option<(u64, MemoryHit)> {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = now();
         let inactive_ms = self.inactive_ms();
+        {
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let epoch = self.generation.load(Ordering::Acquire);
+            let entry = index
+                .entries
+                .get(key)?
+                .iter()
+                .find(|e| !e.retired && e.metadata.matches(headers))?;
+            let body = entry.body.as_ref()?;
+            if now_ms >= entry.metadata.expires || !entry.access.touch(now_ms, inactive_ms) {
+                return None;
+            }
+            if entry.accessed / 1000 == now_ms / 1000 {
+                return Some((
+                    epoch,
+                    MemoryHit {
+                        access: entry.access.clone(),
+                        headers: entry.headers.clone(),
+                        metadata: entry.metadata.clone(),
+                        body: body.clone(),
+                    },
+                ));
+            }
+        }
+        let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
         let epoch = self.generation.load(Ordering::Acquire);
         let (old_lru, new_lru, result) = {
             let entry = index
@@ -887,9 +965,25 @@ impl Zone {
     /// Returns `false` if the entry is missing, retired, expired, or already past
     /// `inactive` TTL (preventing worker hot-caches from resurrecting inactive entries).
     pub fn touch_in_memory(&self, key: &str, headers: &HeaderMap) -> bool {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = now();
         let inactive_ms = self.inactive_ms();
+        {
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = index
+                .entries
+                .get(key)
+                .and_then(|v| v.iter().find(|e| !e.retired && e.metadata.matches(headers)))
+            else {
+                return false;
+            };
+            if now_ms >= entry.metadata.expires || !entry.access.touch(now_ms, inactive_ms) {
+                return false;
+            }
+            if entry.accessed / 5000 == now_ms / 5000 {
+                return true;
+            }
+        }
+        let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
         let update = {
             let Some(entry) = index.entries.get_mut(key).and_then(|v| {
                 v.iter_mut()
@@ -916,7 +1010,17 @@ impl Zone {
     }
 
     pub fn key_lock(&self, key: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .locks
+            .get(key)
+            .and_then(Weak::upgrade)
+        {
+            return Some(lock);
+        }
+        let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
         if let Some(lock) = index.locks.get(key).and_then(Weak::upgrade) {
             return Some(lock);
         }
@@ -937,7 +1041,7 @@ impl Zone {
     }
 
     pub fn begin_fill(self: &Arc<Self>) -> FillToken {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
         let order = self.next_order();
         index.active_fills.insert(order);
         FillToken {
@@ -973,7 +1077,7 @@ impl Zone {
     pub fn invalidate(&self, key: &str) {
         let mut unlink = Vec::new();
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             let changed = index.invalidate_key_entries(key, &mut unlink);
             self.invalidate_before(&mut index, key, self.next_order());
             if changed {
@@ -986,7 +1090,7 @@ impl Zone {
     pub fn invalidate_resource(&self, resource: &str) {
         let mut unlink = Vec::new();
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<String> = index
                 .by_resource
                 .get(resource)
@@ -1040,13 +1144,17 @@ impl Zone {
         let fill = fill.unwrap_or_else(|| self.begin_fill());
         let mut unlink = Vec::new();
         let reserved_ok = {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             let ok = self.evict(&mut index, META_LIMIT + 8, 0, &mut unlink);
             if ok {
                 index.reserved += META_LIMIT + 8;
             }
             ok
         };
+        let reservation = Arc::new(FillReservation {
+            zone: self.clone(),
+            bytes: AtomicU64::new(if reserved_ok { META_LIMIT + 8 } else { 0 }),
+        });
         // A cancelled unlink must drop the owner of every byte already reserved.
         let mut writer = Writer {
             zone: self.clone(),
@@ -1054,7 +1162,7 @@ impl Zone {
             temporary: None,
             file: None,
             body: Some(Vec::new()),
-            reserved: if reserved_ok { META_LIMIT + 8 } else { 0 },
+            reservation: reservation.clone(),
             headroom: 0,
             lock,
             fill: Some(fill),
@@ -1074,29 +1182,35 @@ impl Zone {
         // Small upstream frames share a bounded write buffer; publication still
         // waits for the body, metadata and footer to reach the underlying file.
         let reopened = temporary.reopen()?;
-        writer.file = Some(if crate::io_uring::is_active() {
-            WriterSink::Uring {
-                file: Arc::new(reopened),
+        #[cfg(unix)]
+        {
+            writer.file = Some(WriterSink::Positional {
+                file: Arc::new(FillFile {
+                    file: reopened,
+                    _reservation: reservation,
+                }),
                 offset: 0,
                 buf: Vec::with_capacity(64 * 1024),
-            }
-        } else {
-            WriterSink::Tokio(BufWriter::with_capacity(
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            writer.file = Some(WriterSink::Tokio(BufWriter::with_capacity(
                 64 * 1024,
                 tokio::fs::File::from_std(reopened),
-            ))
-        });
+            )));
+        }
         writer.temporary = Some(temporary);
         Ok(writer)
     }
     #[cfg(test)]
     pub(crate) fn test_budget(&self) -> (u64, u64) {
-        let index = self.index.lock().unwrap();
+        let index = self.index.read().unwrap();
         (index.used, index.reserved)
     }
     #[cfg(test)]
     pub(crate) fn test_entry_paths(&self, key: &str) -> Vec<PathBuf> {
-        let index = self.index.lock().unwrap();
+        let index = self.index.read().unwrap();
         index
             .entries
             .get(key)
@@ -1105,7 +1219,7 @@ impl Zone {
     }
     #[cfg(test)]
     pub(crate) fn test_age_entries(&self, key: &str, delta_ms: u64) {
-        let mut index = self.index.lock().unwrap();
+        let mut index = self.index.write().unwrap();
         let Index { entries, lru, .. } = &mut *index;
         if let Some(list) = entries.get_mut(key) {
             for e in list {
@@ -1121,7 +1235,7 @@ impl Zone {
     }
     #[cfg(test)]
     pub(crate) fn test_accessed_times(&self, key: &str) -> Vec<u64> {
-        let index = self.index.lock().unwrap();
+        let index = self.index.read().unwrap();
         index
             .entries
             .get(key)
@@ -1130,10 +1244,50 @@ impl Zone {
     }
 }
 
+struct FillReservation {
+    zone: Arc<Zone>,
+    bytes: AtomicU64,
+}
+impl FillReservation {
+    fn grow(&self, additional: u64) {
+        self.bytes.fetch_add(additional, Ordering::Relaxed);
+    }
+    fn take(&self) -> u64 {
+        self.bytes.swap(0, Ordering::Relaxed)
+    }
+}
+impl Drop for FillReservation {
+    fn drop(&mut self) {
+        let held = *self.bytes.get_mut();
+        if held > 0 {
+            self.zone
+                .index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserved -= held;
+        }
+    }
+}
+
+#[cfg(unix)]
+struct FillFile {
+    file: std::fs::File,
+    // Close the file descriptor before releasing reserved disk bytes on cancelled writes.
+    _reservation: Arc<FillReservation>,
+}
+#[cfg(unix)]
+impl std::borrow::Borrow<std::fs::File> for FillFile {
+    fn borrow(&self) -> &std::fs::File {
+        &self.file
+    }
+}
+
 enum WriterSink {
+    #[cfg(not(unix))]
     Tokio(BufWriter<tokio::fs::File>),
-    Uring {
-        file: Arc<std::fs::File>,
+    #[cfg(unix)]
+    Positional {
+        file: Arc<FillFile>,
         offset: u64,
         buf: Vec<u8>,
     },
@@ -1142,8 +1296,10 @@ enum WriterSink {
 impl WriterSink {
     async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self {
+            #[cfg(not(unix))]
             Self::Tokio(writer) => writer.write_all(bytes).await,
-            Self::Uring { file, offset, buf } => {
+            #[cfg(unix)]
+            Self::Positional { file, offset, buf } => {
                 const CHUNK: usize = 64 * 1024;
                 if !buf.is_empty() && buf.len().saturating_add(bytes.len()) >= CHUNK {
                     let flushed = Bytes::from(std::mem::replace(buf, Vec::with_capacity(CHUNK)));
@@ -1166,8 +1322,10 @@ impl WriterSink {
 
     async fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(not(unix))]
             Self::Tokio(writer) => writer.flush().await,
-            Self::Uring { file, offset, buf } => {
+            #[cfg(unix)]
+            Self::Positional { file, offset, buf } => {
                 if !buf.is_empty() {
                     let flushed = Bytes::from(std::mem::take(buf));
                     let len = flushed.len() as u64;
@@ -1186,7 +1344,7 @@ pub(crate) struct Writer {
     temporary: Option<tempfile::NamedTempFile>,
     file: Option<WriterSink>,
     body: Option<Vec<u8>>,
-    reserved: u64,
+    reservation: Arc<FillReservation>,
     headroom: u64,
     lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     fill: Option<FillToken>,
@@ -1202,7 +1360,7 @@ impl Writer {
             let batch_want = extra.max((64 * 1024).min(self.zone.max_size() / 4).max(extra));
             let mut unlink = Vec::new();
             let granted = {
-                let mut index = self.zone.index.lock().unwrap_or_else(|e| e.into_inner());
+                let mut index = self.zone.index.write().unwrap_or_else(|e| e.into_inner());
                 let granted = if batch_want > extra
                     && self.zone.evict(&mut index, batch_want, 0, &mut unlink)
                 {
@@ -1214,7 +1372,7 @@ impl Writer {
                 };
                 if let Some(granted) = granted {
                     index.reserved += granted;
-                    self.reserved += granted;
+                    self.reservation.grow(granted);
                     self.headroom = granted - extra;
                 }
                 granted
@@ -1255,6 +1413,7 @@ impl Writer {
             path.push(&id[end - level..end]);
             end -= level;
         }
+        let has_levels = !self.zone.config.levels.is_empty();
         let zone = self.zone.clone();
         let meta = Arc::new(self.metadata.clone());
         let headers = Arc::new(meta.headers()?);
@@ -1262,16 +1421,19 @@ impl Writer {
         let body = self.body.take();
         let fill = self.fill.take();
         let fill_order = fill.as_ref().map_or(0, |f| f.order);
-        let reserved = self.reserved;
-        self.reserved = 0;
+        let reservation = self.reservation.clone();
         let index_size = bytes.len() as u64 + 256;
         let size = meta.length + bytes.len() as u64 + 8;
         // The blocking job owns the reservation even if its caller is cancelled during publication.
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _fill = fill;
+            if has_levels {
+                std::fs::create_dir_all(&path)?;
+            }
             let mut unlink = Vec::new();
             let result = (|| -> Result<()> {
-                let mut index = zone.index.lock().unwrap_or_else(|e| e.into_inner());
+                let mut index = zone.index.write().unwrap_or_else(|e| e.into_inner());
+                let reserved = reservation.take();
                 index.reserved -= reserved;
                 let superseded = index.global_invalidated > fill_order
                     || index
@@ -1375,10 +1537,31 @@ impl Writer {
                             && entry.access.readers.load(Ordering::Acquire) > 0)),
                     "cache variant is still being read"
                 );
-                std::fs::create_dir_all(&path)?;
+                let (replaced_disk, replaced_index) =
+                    index
+                        .entries
+                        .get(&meta.key)
+                        .map_or((0u64, 0u64), |entries| {
+                            entries
+                                .iter()
+                                .filter(|entry| {
+                                    meta.replaces(&entry.metadata)
+                                        && !(entry.unlinked
+                                            && entry.access.readers.load(Ordering::Relaxed) > 0)
+                                })
+                                .fold((0u64, 0u64), |(d, i), e| (d + e.size, i + e.index_size))
+                        });
                 path.push(format!("{id}{SUFFIX}"));
                 ensure!(
-                    zone.evict(&mut index, size, index_size, &mut unlink),
+                    zone.evict_with_replacement(
+                        &mut index,
+                        size,
+                        index_size,
+                        replaced_disk,
+                        replaced_index,
+                        Some(&meta),
+                        &mut unlink,
+                    ),
                     "cache budget exhausted"
                 );
                 temporary.persist(&path).map_err(|e| e.error)?;
@@ -1425,17 +1608,6 @@ impl Writer {
         .await??;
         self.lock.take();
         Ok(())
-    }
-}
-impl Drop for Writer {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.zone
-                .index
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reserved -= self.reserved;
-        }
     }
 }
 
@@ -1766,7 +1938,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert_eq!(restored.index.lock().unwrap().reserved, 0);
+        assert_eq!(restored.index.read().unwrap().reserved, 0);
     }
     #[tokio::test]
     async fn changed_vary_fields_retire_conflicting_variants_without_unpinning_readers() {
@@ -1803,7 +1975,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&old_body, b"generic");
-        assert!(zone.index.lock().unwrap().used > 0);
+        assert!(zone.index.read().unwrap().used > 0);
         drop(pinned);
         for language in ["en", "fr"] {
             request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(language));
@@ -1817,7 +1989,7 @@ mod tests {
             writer.write(language.as_bytes()).await.unwrap();
             writer.finish().await.unwrap();
         }
-        assert_eq!(zone.index.lock().unwrap().entries[&key].len(), 2);
+        assert_eq!(zone.index.read().unwrap().entries[&key].len(), 2);
         request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("de"));
         assert!(zone.lookup(&key, &request).await.is_none());
         drop(zone);
@@ -1835,7 +2007,7 @@ mod tests {
         writer.finish().await.unwrap();
         drop(zone);
         let zone = Zone::open(&config).unwrap();
-        assert_eq!(zone.index.lock().unwrap().entries[&key].len(), 1);
+        assert_eq!(zone.index.read().unwrap().entries[&key].len(), 1);
         for language in ["en", "fr", "de"] {
             request.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(language));
             let mut hit = zone.lookup(&key, &request).await.unwrap();
@@ -1845,7 +2017,7 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes, b"generic-again");
         }
-        assert_eq!(zone.index.lock().unwrap().reserved, 0);
+        assert_eq!(zone.index.read().unwrap().reserved, 0);
     }
     #[tokio::test]
     async fn small_frame_fills_flush_body_and_footer_before_publication() {
@@ -1920,7 +2092,7 @@ mod tests {
         let mut bytes = vec![0; current.metadata.length as usize];
         current.file.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"new");
-        assert_eq!(zone.index.lock().unwrap().entries[&key].len(), 1);
+        assert_eq!(zone.index.read().unwrap().entries[&key].len(), 1);
     }
     #[tokio::test]
     async fn concurrent_fills_share_a_disk_budget_and_release_it_on_cancellation() {
@@ -1935,7 +2107,7 @@ mod tests {
         drop(first);
         second.write(&vec![0; 96 * 1024]).await.unwrap();
         drop(second);
-        assert_eq!(zone.index.lock().unwrap().reserved, 0);
+        assert_eq!(zone.index.read().unwrap().reserved, 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
     #[test]
@@ -2272,6 +2444,174 @@ mod tests {
         assert!(
             restarted.lookup(&key, &req_de).await.is_none(),
             "retired pre-Vary entry must never be resurrected after restart"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_during_write_keeps_reservation_until_pending_write_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let zone = Zone::open(&config(directory.path())).unwrap();
+            let headers = HeaderMap::new();
+            let meta = metadata(&policy(), digest("/cancel-fill"), &headers, 200, &headers).unwrap();
+            let mut writer = zone.writer(meta, None).await.unwrap();
+            let reserved_before = zone.test_budget().1;
+            assert!(reserved_before >= META_LIMIT + 8);
+
+            // Occupy the single blocking worker so the 64 KiB positional write queues
+            // deterministically and races with dropping the write future.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, busy) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).ok();
+            });
+            busy.await.unwrap();
+
+            let payload = vec![b'z'; 64 * 1024];
+            let mut write_fut = Box::pin(writer.write(&payload));
+            assert!(futures::poll!(&mut write_fut).is_pending());
+            let reserved_during = zone.test_budget().1;
+            assert!(reserved_during >= reserved_before + 64 * 1024);
+
+            // Cancel the write and drop the Writer while the queued disk write is still pending.
+            drop(write_fut);
+            drop(writer);
+            assert_eq!(
+                zone.test_budget().1,
+                reserved_during,
+                "disk reservation must stay held until the queued positional write finishes and closes its fd"
+            );
+
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            // Drain the single blocking worker to guarantee the queued write has dropped FillFile.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(zone.test_budget(), (0, 0));
+        });
+    }
+
+    #[tokio::test]
+    async fn refreshing_existing_entry_does_not_evict_unrelated_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let headers = HeaderMap::new();
+        let key_a = digest("/a");
+        let key_b = digest("/b");
+        let sample_meta = metadata(&policy(), key_a.clone(), &headers, 200, &headers).unwrap();
+        let entry_index_size = serde_json::to_vec(&sample_meta).unwrap().len() as u64 + 256;
+
+        // Allow exactly 2 entries in the index budget (`keys_size`). Refreshing `/b`
+        // replaces its own index entry and must NOT evict older `/a`.
+        let mut cfg = config(directory.path());
+        cfg.keys_size = entry_index_size * 2 + 32;
+        let zone = Zone::open(&cfg).unwrap();
+
+        let mut wa = zone
+            .writer(
+                metadata(&policy(), key_a.clone(), &headers, 200, &headers).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        wa.write(b"alpha").await.unwrap();
+        wa.finish().await.unwrap();
+
+        let mut wb1 = zone
+            .writer(
+                metadata(&policy(), key_b.clone(), &headers, 200, &headers).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        wb1.write(b"beta-v1").await.unwrap();
+        wb1.finish().await.unwrap();
+
+        // Age `/a` so it would be the LRU victim if refresh over-counted index_used.
+        zone.test_age_entries(&key_a, 10_000);
+
+        let mut wb2 = zone
+            .writer(
+                metadata(&policy(), key_b.clone(), &headers, 200, &headers).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        wb2.write(b"beta-v2").await.unwrap();
+        wb2.finish().await.unwrap();
+
+        assert_eq!(
+            zone.lookup_in_memory(&key_a, &headers)
+                .expect("unrelated entry /a must survive refresh of /b")
+                .1
+                .body
+                .as_ref(),
+            b"alpha"
+        );
+        assert_eq!(
+            zone.lookup_in_memory(&key_b, &headers)
+                .unwrap()
+                .1
+                .body
+                .as_ref(),
+            b"beta-v2"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_cache_concurrent_memory_hits() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let zone = Zone::open(&config(dir.path())).unwrap();
+        let headers = HeaderMap::new();
+        let keys: Vec<String> = (0..64).map(|i| digest(&format!("/hot/{i}"))).collect();
+        rt.block_on(async {
+            for k in &keys {
+                let meta = metadata(&policy(), k.clone(), &headers, 200, &headers).unwrap();
+                let mut w = zone.writer(meta, None).await.unwrap();
+                w.write(b"cached-response-payload-bytes").await.unwrap();
+                w.finish().await.unwrap();
+            }
+        });
+        let keys = Arc::new(keys);
+        let threads = 8usize;
+        let ops_per_thread = 50_000usize;
+        let start = std::time::Instant::now();
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let zone = zone.clone();
+                let keys = keys.clone();
+                std::thread::spawn(move || {
+                    let req = HeaderMap::new();
+                    let mut hits = 0usize;
+                    for i in 0..ops_per_thread {
+                        let k = &keys[(t * 7 + i) & 63];
+                        if zone.lookup_in_memory(k, &req).is_some() {
+                            hits += 1;
+                        }
+                    }
+                    hits
+                })
+            })
+            .collect();
+        let total_hits: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let elapsed = start.elapsed();
+        assert_eq!(total_hits, threads * ops_per_thread);
+        let ops = (threads * ops_per_thread) as f64;
+        println!(
+            "BENCH cache_concurrent_memory_hits_8t: total={:.3} ms ({:.4} us/op, {:.2} Mops/s)",
+            elapsed.as_secs_f64() * 1e3,
+            elapsed.as_secs_f64() * 1e6 / ops,
+            ops / elapsed.as_secs_f64() / 1e6
         );
     }
 }

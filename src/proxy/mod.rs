@@ -33,8 +33,8 @@ pub(crate) struct StainingContext {
 }
 
 impl StainingContext {
-    pub(crate) fn otlp_attrs(&self) -> Vec<(String, String)> {
-        [
+    pub(crate) fn for_each_otlp_attr(&self, mut f: impl FnMut(&'static str, &str)) {
+        for (k, v) in [
             (
                 "rgnix.traffic_type",
                 (!self.traffic_type.is_empty()).then_some(self.traffic_type),
@@ -49,10 +49,17 @@ impl StainingContext {
             ("rgnix.script.digest", self.script_digest.as_deref()),
             ("rgnix.script.decision", self.script_decision),
             ("rgnix.script.reason", self.script_reason.as_deref()),
-        ]
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|v| (k.into(), v.into())))
-        .collect()
+        ] {
+            if let Some(v) = v {
+                f(k, v);
+            }
+        }
+    }
+
+    pub(crate) fn otlp_attrs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        self.for_each_otlp_attr(|k, v| out.push((k.into(), v.into())));
+        out
     }
 
     pub(crate) fn baggage_entries(&self) -> Vec<(&str, &str)> {
@@ -96,7 +103,6 @@ pub struct Context {
     upstream_started: Option<Instant>,
     upstream_attempt_started: Option<Instant>,
     upstream_attempt_failed: bool,
-    upstream_label: Option<String>,
     original_peer: String,
     scheme: String,
     claims: BTreeMap<String, String>,
@@ -284,7 +290,6 @@ impl Proxy {
             upstream_started: None,
             upstream_attempt_started: None,
             upstream_attempt_failed: false,
-            upstream_label: None,
             original_peer: String::new(),
             scheme: if self.tls { "https" } else { "http" }.into(),
             claims: BTreeMap::new(),

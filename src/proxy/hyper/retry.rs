@@ -15,6 +15,15 @@ use std::{
     time::Instant,
 };
 
+#[inline]
+fn status_condition(status: u16, buf: &mut [u8; 8]) -> &str {
+    let s = status.min(999);
+    buf[5] = b'0' + (s / 100) as u8;
+    buf[6] = b'0' + ((s / 10) % 10) as u8;
+    buf[7] = b'0' + (s % 10) as u8;
+    std::str::from_utf8(buf).unwrap()
+}
+
 pub(super) async fn send(
     request: Request<RequestBody>,
     replay: &Replay,
@@ -47,33 +56,13 @@ pub(super) async fn send(
     };
     let upgrade = request.method() == http::Method::CONNECT
         || request.headers().contains_key(http::header::UPGRADE);
-    let non_idempotent = !matches!(
-        request.method().as_str(),
-        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
-    );
-    let (parts, body) = request.into_parts();
-    let template = Request::from_parts(parts, ());
-    let mut next_body = Some(body);
-    let mut attempted = vec![guard.ctx.upstream_address.unwrap()];
-    loop {
-        let mut request = Request::new(next_body.take().unwrap());
-        *request.method_mut() = template.method().clone();
-        *request.uri_mut() = template.uri().clone();
-        *request.version_mut() = template.version();
-        *request.headers_mut() = template.headers().clone();
-        *request.extensions_mut() = template.extensions().clone();
-        let address = guard.ctx.upstream_address.unwrap();
-        *request.uri_mut() = http::Uri::builder()
-            .scheme(template.uri().scheme().cloned().unwrap())
-            .authority(
-                target
-                    .backend
-                    .authority(address)
-                    .map_err(|_| error(500, "invalid retry authority"))?,
-            )
-            .path_and_query(template.uri().path_and_query().cloned().unwrap())
-            .build()
-            .map_err(|_| error(500, "invalid retry URI"))?;
+    let may_retry = !upgrade
+        && policy.retries()
+        && maximum > 1
+        && replay.can_retry()
+        && !informational.load(Ordering::Relaxed);
+    if !may_retry {
+        // Fast path: send the request directly without cloning HeaderMap/Extensions/URI.
         let future = if upgrade {
             target.websocket_client(listener.worker)
         } else {
@@ -86,11 +75,73 @@ pub(super) async fn send(
                 .map_err(|_| error(504, "backend request deadline exceeded"))?,
             None => future.await,
         };
+        match result {
+            Ok(response) => {
+                guard.ctx.upstream_attempt_failed =
+                    !gateway_retry && policy.failed_status(response.status().as_u16());
+                return Ok(response);
+            }
+            Err(failure) => {
+                if let Some(error) = guard.counts.upstream_request_error() {
+                    return Err(error);
+                }
+                guard.ctx.upstream_attempt_failed = true;
+                return Err(upstream_error(
+                    &failure,
+                    if failure.is_connect() {
+                        FailurePhase::Connect
+                    } else {
+                        FailurePhase::Request
+                    },
+                ));
+            }
+        }
+    }
+    let non_idempotent = !matches!(
+        request.method().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+    );
+    let (parts, body) = request.into_parts();
+    let template = Request::from_parts(parts, ());
+    let mut next_body = Some(body);
+    let mut attempted = vec![guard.ctx.upstream_address.unwrap()];
+    let mut first_attempt = true;
+    loop {
+        let mut request = Request::new(next_body.take().unwrap());
+        *request.method_mut() = template.method().clone();
+        *request.uri_mut() = template.uri().clone();
+        *request.version_mut() = template.version();
+        *request.headers_mut() = template.headers().clone();
+        *request.extensions_mut() = template.extensions().clone();
+        if !first_attempt {
+            let address = guard.ctx.upstream_address.unwrap();
+            *request.uri_mut() = http::Uri::builder()
+                .scheme(template.uri().scheme().cloned().unwrap())
+                .authority(
+                    target
+                        .backend
+                        .authority(address)
+                        .map_err(|_| error(500, "invalid retry authority"))?,
+                )
+                .path_and_query(template.uri().path_and_query().cloned().unwrap())
+                .build()
+                .map_err(|_| error(500, "invalid retry URI"))?;
+        }
+        first_attempt = false;
+        let future = target.client(listener.worker).request(request);
+        let result = match deadline {
+            Some(at) => tokio::time::timeout_at(at.into(), future)
+                .await
+                .map_err(|_| error(504, "backend request deadline exceeded"))?,
+            None => future.await,
+        };
+        let mut status_buf = *b"http_000";
         let (condition, sent, failed) = match &result {
             Ok(response) => {
-                let condition = format!("http_{}", response.status().as_u16());
+                let code = response.status().as_u16();
+                let condition = status_condition(code, &mut status_buf);
                 // Gateway retry codes select responses to replay without sidelining a reachable peer.
-                let failed = !gateway_retry && policy.failed_status(response.status().as_u16());
+                let failed = !gateway_retry && policy.failed_status(code);
                 (condition, true, failed)
             }
             Err(failure) => {
@@ -125,8 +176,7 @@ pub(super) async fn send(
                         "invalid_header"
                     } else {
                         "error"
-                    }
-                    .into(),
+                    },
                     !failure.is_connect(),
                     true,
                 )
@@ -135,9 +185,8 @@ pub(super) async fn send(
         guard.ctx.upstream_attempt_failed = failed;
         let now = Instant::now();
         let next_attempt_at = now.checked_add(policy.backoff);
-        let eligible = !upgrade
-            && policy.retries()
-            && policy.next.contains(&condition)
+        let eligible = policy.retries()
+            && policy.next.contains(condition)
             && (!non_idempotent || !sent || policy.next.contains("non_idempotent"))
             && !informational.load(Ordering::Relaxed)
             && attempted.len() < maximum
@@ -168,16 +217,27 @@ pub(super) async fn send(
                 ) {
                     listener.shared.telemetry.upstream_ejections.inc();
                 }
-                if let Some(at) = previous_started {
-                    listener
-                        .shared
-                        .telemetry
-                        .traffic
-                        .upstream_duration
-                        .observe_with_label_values(
-                            &[guard.ctx.upstream_label.as_deref().unwrap()],
-                            at.elapsed().as_secs_f64(),
-                        );
+                if let Some(at) = previous_started
+                    && let Some(backend_name) = guard.ctx.backend.as_deref()
+                {
+                    let elapsed = at.elapsed();
+                    match target
+                        .backend
+                        .metrics(&listener.shared.telemetry, backend_name)
+                    {
+                        Some(metrics) => metrics
+                            .duration
+                            .observe_duration_at(listener.worker, elapsed),
+                        None => {
+                            let label = listener.shared.telemetry.label("backend", backend_name);
+                            listener
+                                .shared
+                                .telemetry
+                                .traffic
+                                .upstream_duration
+                                .observe_with_label_values(&[label], elapsed.as_secs_f64());
+                        }
+                    }
                 }
                 if result.is_err() {
                     listener.shared.telemetry.upstream_errors.inc();

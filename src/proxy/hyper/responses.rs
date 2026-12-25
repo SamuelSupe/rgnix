@@ -20,7 +20,8 @@ pub(super) fn reply(status: u16, text: String, location: Option<String>) -> Resp
     };
     let length = text.len();
     let mut response = Response::new(Payload::Full(Full::new(Bytes::from(text))));
-    *response.status_mut() = http::StatusCode::from_u16(status).unwrap();
+    *response.status_mut() =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/plain; charset=utf-8"),

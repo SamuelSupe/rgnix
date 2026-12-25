@@ -34,7 +34,169 @@ struct Idle {
     _permit: IdlePermit,
 }
 
-type IdleBuckets = Vec<(SocketAddr, Vec<Idle>)>;
+const SMALL_IDLE_BUCKETS: usize = 8;
+
+enum IdleBuckets {
+    Small(Vec<(SocketAddr, Vec<Idle>)>),
+    Large(std::collections::HashMap<SocketAddr, Vec<Idle>>),
+}
+
+impl Default for IdleBuckets {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl IdleBuckets {
+    #[cfg(test)]
+    fn len_for(&self, address: SocketAddr) -> usize {
+        match self {
+            Self::Small(v) => v
+                .iter()
+                .find(|(addr, _)| *addr == address)
+                .map_or(0, |(_, e)| e.len()),
+            Self::Large(m) => m.get(&address).map_or(0, Vec::len),
+        }
+    }
+
+    #[inline]
+    fn pop_for(&mut self, address: SocketAddr) -> Option<Idle> {
+        match self {
+            Self::Small(v) => {
+                if v.len() == 1 && v[0].0 == address {
+                    v[0].1.pop()
+                } else {
+                    v.iter()
+                        .position(|(k, _)| *k == address)
+                        .and_then(|i| v[i].1.pop())
+                }
+            }
+            Self::Large(m) => m.get_mut(&address).and_then(Vec::pop),
+        }
+    }
+
+    #[inline]
+    fn count_for(&self, address: SocketAddr) -> usize {
+        match self {
+            Self::Small(v) => {
+                if v.len() == 1 && v[0].0 == address {
+                    v[0].1.len()
+                } else {
+                    v.iter()
+                        .find(|(k, _)| *k == address)
+                        .map_or(0, |(_, e)| e.len())
+                }
+            }
+            Self::Large(m) => m.get(&address).map_or(0, Vec::len),
+        }
+    }
+
+    fn push_for(&mut self, address: SocketAddr, idle: Idle) {
+        if let Self::Small(v) = self {
+            if v.len() == 1 && v[0].0 == address {
+                v[0].1.push(idle);
+                return;
+            }
+            if let Some(pos) = v.iter().position(|(k, _)| *k == address) {
+                v[pos].1.push(idle);
+                return;
+            }
+            if let Some(pos) = v.iter().position(|(_, e)| e.is_empty()) {
+                v[pos].0 = address;
+                v[pos].1.push(idle);
+                return;
+            }
+            if v.len() < SMALL_IDLE_BUCKETS {
+                v.push((address, vec![idle]));
+                return;
+            }
+            let mut map = std::collections::HashMap::with_capacity(v.len() + 1);
+            for (k, entries) in std::mem::take(v) {
+                if !entries.is_empty() {
+                    map.insert(k, entries);
+                }
+            }
+            map.entry(address).or_default().push(idle);
+            *self = Self::Large(map);
+            return;
+        }
+        if let Self::Large(m) = self {
+            m.entry(address).or_default().push(idle);
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        match self {
+            Self::Small(v) => {
+                for (_, entries) in v.iter_mut() {
+                    entries.retain(|e| e.expires > now);
+                }
+                v.retain(|(_, entries)| !entries.is_empty());
+            }
+            Self::Large(m) => {
+                for entries in m.values_mut() {
+                    entries.retain(|e| e.expires > now);
+                }
+                m.retain(|_, entries| !entries.is_empty());
+            }
+        }
+    }
+
+    fn oldest_expiry(&self) -> Option<Instant> {
+        match self {
+            Self::Small(v) => v
+                .iter()
+                .flat_map(|(_, entries)| entries.iter().map(|e| e.expires))
+                .min(),
+            Self::Large(m) => m
+                .values()
+                .flat_map(|entries| entries.iter().map(|e| e.expires))
+                .min(),
+        }
+    }
+
+    fn evict_one_oldest(&mut self) -> Option<Instant> {
+        match self {
+            Self::Small(v) => {
+                let oldest = v
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(bucket, (_, entries))| {
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(move |(entry, value)| (bucket, entry, value.expires))
+                    })
+                    .min_by_key(|(_, _, time)| *time);
+                if let Some((bucket, entry, exp)) = oldest {
+                    v[bucket].1.swap_remove(entry);
+                    Some(exp)
+                } else {
+                    None
+                }
+            }
+            Self::Large(m) => {
+                let oldest = m
+                    .iter()
+                    .flat_map(|(&addr, entries)| {
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(move |(entry, value)| (addr, entry, value.expires))
+                    })
+                    .min_by_key(|(_, _, time)| *time);
+                if let Some((addr, entry, exp)) = oldest {
+                    if let Some(entries) = m.get_mut(&addr) {
+                        entries.swap_remove(entry);
+                    }
+                    Some(exp)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<(Exchange, Duration), Failure>> + Send>>;
 
@@ -52,12 +214,7 @@ pub(crate) struct Client {
 impl Client {
     #[cfg(test)]
     pub(crate) fn idle_count(&self, address: SocketAddr) -> usize {
-        self.idle
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(addr, _)| *addr == address)
-            .map_or(0, |(_, entries)| entries.len())
+        self.idle.lock().unwrap().len_for(address)
     }
 
     #[cfg(test)]
@@ -86,7 +243,7 @@ impl Client {
             siblings: siblings.clone(),
             maximum,
             keepalive,
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::new(IdleBuckets::default()),
             cleanup: OnceLock::new(),
         });
         if let Some(siblings) = siblings {
@@ -104,10 +261,7 @@ impl Client {
                     };
                     let now = client.expiry_now();
                     let mut idle = client.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    for (_, entries) in idle.iter_mut() {
-                        entries.retain(|e| e.expires > now);
-                    }
-                    idle.retain(|(_, entries)| !entries.is_empty());
+                    idle.prune_expired(now);
                 }
             });
             let _ = client.cleanup.set(task.abort_handle());
@@ -128,13 +282,7 @@ impl Client {
         loop {
             let entry = {
                 let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                if idle.len() == 1 && idle[0].0 == address {
-                    idle[0].1.pop()
-                } else {
-                    idle.iter()
-                        .position(|(key, _)| *key == address)
-                        .and_then(|i| idle[i].1.pop())
-                }
+                idle.pop_for(address)
             }?;
             if entry.expires > now {
                 return Some(entry.exchange);
@@ -167,23 +315,10 @@ impl Client {
     #[cold]
     #[inline(never)]
     fn evict_one_oldest_local(&self) -> Option<Instant> {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let oldest = idle
-            .iter()
-            .enumerate()
-            .flat_map(|(bucket, (_, entries))| {
-                entries
-                    .iter()
-                    .enumerate()
-                    .map(move |(entry, value)| (bucket, entry, value.expires))
-            })
-            .min_by_key(|(_, _, time)| *time);
-        if let Some((bucket, entry, exp)) = oldest {
-            idle[bucket].1.swap_remove(entry);
-            Some(exp)
-        } else {
-            None
-        }
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_one_oldest()
     }
 
     #[cold]
@@ -203,10 +338,7 @@ impl Client {
         let mut best: Option<(usize, Instant)> = None;
         for (idx, peer) in peers.iter().enumerate() {
             if let Ok(idle) = peer.idle.try_lock()
-                && let Some(oldest) = idle
-                    .iter()
-                    .flat_map(|(_, entries)| entries.iter().map(|e| e.expires))
-                    .min()
+                && let Some(oldest) = idle.oldest_expiry()
                 && best.is_none_or(|(_, t)| oldest < t)
             {
                 best = Some((idx, oldest));
@@ -227,31 +359,13 @@ impl Client {
         };
         let address = exchange.address;
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let existing_slot = if idle.len() == 1 && idle[0].0 == address {
-            Some(0)
-        } else {
-            idle.iter().position(|(key, _)| *key == address)
-        };
-        if let Some(pos) = existing_slot
-            && idle[pos].1.len() >= self.maximum
-        {
+        if idle.count_for(address) >= self.maximum {
             return;
         }
         let mut permit = self.budget.acquire();
         if permit.is_none() {
             // Evict this client's oldest idle entry first before consulting sibling clients.
-            let oldest = idle
-                .iter()
-                .enumerate()
-                .flat_map(|(bucket, (_, entries))| {
-                    entries
-                        .iter()
-                        .enumerate()
-                        .map(move |(entry, value)| (bucket, entry, value.expires))
-                })
-                .min_by_key(|(_, _, time)| *time);
-            if let Some((bucket, entry, _)) = oldest {
-                idle[bucket].1.swap_remove(entry);
+            if idle.evict_one_oldest().is_some() {
                 permit = self.budget.acquire();
             }
         }
@@ -266,59 +380,30 @@ impl Client {
                 return;
             };
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-            let existing_slot = if idle.len() == 1 && idle[0].0 == address {
-                Some(0)
-            } else {
-                idle.iter().position(|(key, _)| *key == address)
-            };
-            if let Some(pos) = existing_slot
-                && idle[pos].1.len() >= self.maximum
-            {
+            if idle.count_for(address) >= self.maximum {
                 return;
             }
-            let slot =
-                existing_slot.or_else(|| idle.iter().position(|(_, entries)| entries.is_empty()));
-            let entries = match slot {
-                Some(i) => {
-                    idle[i].0 = address;
-                    &mut idle[i].1
-                }
-                None => {
-                    idle.push((address, Vec::new()));
-                    &mut idle.last_mut().unwrap().1
-                }
-            };
-            if entries.len() < self.maximum {
-                entries.push(Idle {
+            idle.push_for(
+                address,
+                Idle {
                     exchange,
                     expires,
                     _permit: permit,
-                });
-            }
+                },
+            );
             return;
         }
         let Some(permit) = permit else {
             return;
         };
-        let slot =
-            existing_slot.or_else(|| idle.iter().position(|(_, entries)| entries.is_empty()));
-        let entries = match slot {
-            Some(i) => {
-                idle[i].0 = address;
-                &mut idle[i].1
-            }
-            None => {
-                idle.push((address, Vec::new()));
-                &mut idle.last_mut().unwrap().1
-            }
-        };
-        if entries.len() < self.maximum {
-            entries.push(Idle {
+        idle.push_for(
+            address,
+            Idle {
                 exchange,
                 expires,
                 _permit: permit,
-            });
-        }
+            },
+        );
     }
 
     fn finish_response(

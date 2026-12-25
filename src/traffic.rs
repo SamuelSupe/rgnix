@@ -5,10 +5,10 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
-    hash::{Hash, Hasher},
+    collections::{BTreeSet, HashMap, hash_map::RandomState},
+    hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -400,7 +400,30 @@ impl Policy {
 
 type BucketKey = (u64, u64);
 
+#[derive(Default)]
+struct BucketKeyHasher(u64);
+impl Hasher for BucketKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 ^= i;
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type BucketMap = HashMap<BucketKey, Bucket, BuildHasherDefault<BucketKeyHasher>>;
+
 fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> BucketKey {
+    static STATES: OnceLock<(RandomState, RandomState)> = OnceLock::new();
+    let (s1, s2) = STATES.get_or_init(|| (RandomState::new(), RandomState::new()));
     fn feed<H: Hasher>(h: &mut H, route: &str, kind: u8, policy: &Policy, value: &str) {
         route.hash(h);
         0u8.hash(h);
@@ -448,32 +471,21 @@ fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> Bucke
             }
         }
     }
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    0x517c_c1b7_2722_0a95u64.hash(&mut h1);
+    let mut h1 = s1.build_hasher();
     feed(&mut h1, route, kind, policy, value);
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+    let mut h2 = s2.build_hasher();
     feed(&mut h2, route, kind, policy, value);
     (h1.finish(), h2.finish())
 }
 
 #[derive(Default)]
 struct Table {
-    buckets: HashMap<BucketKey, Bucket>,
+    buckets: BucketMap,
     // Ordered idle-bucket expiry index: only buckets with `active == 0` live here.
     idle: BTreeSet<(Instant, u64, BucketKey)>,
     next_seq: u64,
 }
 impl Table {
-    fn touch_idle(&mut self, key: BucketKey, old: Option<(Instant, u64)>, now: Instant) -> u64 {
-        if let Some((prev_t, prev_seq)) = old {
-            self.idle.remove(&(prev_t, prev_seq, key));
-        }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.idle.insert((now, seq, key));
-        seq
-    }
     fn evict_expired(&mut self, now: Instant) -> usize {
         let mut removed = 0;
         while let Some(&(touched, seq, key)) = self.idle.first() {
@@ -528,16 +540,18 @@ impl Drop for Permit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let became_idle = if let Some(bucket) = table.buckets.get_mut(&self.key) {
+        let Table {
+            buckets,
+            idle,
+            next_seq,
+        } = &mut *table;
+        if let Some(bucket) = buckets.get_mut(&self.key) {
             bucket.active = bucket.active.saturating_sub(1);
             bucket.touched = now;
-            bucket.active == 0
-        } else {
-            false
-        };
-        if became_idle {
-            let seq = table.touch_idle(self.key, None, now);
-            if let Some(bucket) = table.buckets.get_mut(&self.key) {
+            if bucket.active == 0 {
+                let seq = *next_seq;
+                *next_seq = seq.wrapping_add(1);
+                idle.insert((now, seq, self.key));
                 bucket.idle_touched = now;
                 bucket.seq = seq;
             }
@@ -735,76 +749,81 @@ impl Limiter {
             return Err(503);
         }
         if let (Some(r), Some(id)) = (&policy.rate, rate_id) {
-            let table = guards.table_mut(id);
-            let existed = table.buckets.contains_key(&id);
-            if !existed {
-                reserved.remaining -= 1;
-            }
-            let old = if existed {
-                let b = &table.buckets[&id];
-                (b.active == 0).then_some((b.idle_touched, b.seq))
-            } else {
-                None
+            let Table {
+                buckets,
+                idle,
+                next_seq,
+            } = guards.table_mut(id);
+            let (bucket, existed, old) = match buckets.entry(id) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let b = entry.into_mut();
+                    let old = (b.active == 0).then_some((b.idle_touched, b.seq));
+                    (b, true, old)
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    reserved.remaining -= 1;
+                    let b = entry.insert(Bucket {
+                        tokens: r.burst as f64,
+                        active: 0,
+                        touched: now,
+                        idle_touched: now,
+                        seq: 0,
+                    });
+                    (b, false, None)
+                }
             };
-            let bucket = table.buckets.entry(id).or_insert(Bucket {
-                tokens: r.burst as f64,
-                active: 0,
-                touched: now,
-                idle_touched: now,
-                seq: 0,
-            });
             bucket.tokens = (bucket.tokens
                 + now.duration_since(bucket.touched).as_secs_f64() * r.per_second as f64)
                 .min(r.burst as f64);
             let should_retrack = bucket.active == 0
                 && (!existed || now.duration_since(bucket.idle_touched) >= Duration::from_secs(1));
             let active_zero = bucket.active == 0;
+            let retrack = |b: &mut Bucket,
+                           idle: &mut BTreeSet<(Instant, u64, BucketKey)>,
+                           next_seq: &mut u64| {
+                if let Some((prev_t, prev_seq)) = old {
+                    idle.remove(&(prev_t, prev_seq, id));
+                }
+                let seq = *next_seq;
+                *next_seq = seq.wrapping_add(1);
+                idle.insert((now, seq, id));
+                b.idle_touched = now;
+                b.seq = seq;
+            };
             if bucket.tokens < 1.0 {
-                if !existed {
-                    let seq = table.touch_idle(id, None, now);
-                    let b = table.buckets.get_mut(&id).unwrap();
-                    b.touched = now;
-                    b.idle_touched = now;
-                    b.seq = seq;
-                } else {
-                    table.buckets.get_mut(&id).unwrap().touched = now;
-                    if should_retrack {
-                        let seq = table.touch_idle(id, old, now);
-                        let b = table.buckets.get_mut(&id).unwrap();
-                        b.idle_touched = now;
-                        b.seq = seq;
-                    }
+                bucket.touched = now;
+                if !existed || should_retrack {
+                    retrack(bucket, idle, next_seq);
                 }
                 return Err(429);
             }
             bucket.tokens -= 1.0;
             bucket.touched = now;
             if active_zero && should_retrack {
-                let seq = table.touch_idle(id, old, now);
-                let b = table.buckets.get_mut(&id).unwrap();
-                b.idle_touched = now;
-                b.seq = seq;
+                retrack(bucket, idle, next_seq);
             }
         }
         Ok(conc_id.map(|key| {
-            let table = guards.table_mut(key);
-            if !table.buckets.contains_key(&key) {
-                reserved.remaining -= 1;
-            }
-            let old = table
-                .buckets
-                .get(&key)
-                .and_then(|b| (b.active == 0).then_some((b.idle_touched, b.seq)));
-            if let Some((t, s)) = old {
-                table.idle.remove(&(t, s, key));
-            }
-            let bucket = table.buckets.entry(key).or_insert(Bucket {
-                tokens: 0.0,
-                active: 0,
-                touched: now,
-                idle_touched: now,
-                seq: 0,
-            });
+            let Table { buckets, idle, .. } = guards.table_mut(key);
+            let bucket = match buckets.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let b = entry.into_mut();
+                    if b.active == 0 {
+                        idle.remove(&(b.idle_touched, b.seq, key));
+                    }
+                    b
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    reserved.remaining -= 1;
+                    entry.insert(Bucket {
+                        tokens: 0.0,
+                        active: 0,
+                        touched: now,
+                        idle_touched: now,
+                        seq: 0,
+                    })
+                }
+            };
             bucket.active += 1;
             bucket.touched = now;
             Permit {

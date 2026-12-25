@@ -11,8 +11,10 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+#[cfg(not(unix))]
+use tokio::io::AsyncWriteExt;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
 };
 
@@ -74,14 +76,31 @@ impl Drop for SpoolReservation {
     }
 }
 
+#[cfg(unix)]
+struct SpoolFile {
+    file: std::fs::File,
+    // Drop order: close the file descriptor before returning global spool quota.
+    _reservation: Arc<SpoolReservation>,
+}
+#[cfg(unix)]
+impl std::borrow::Borrow<std::fs::File> for SpoolFile {
+    fn borrow(&self) -> &std::fs::File {
+        &self.file
+    }
+}
+
 enum SpoolWriterFile {
+    #[cfg(not(unix))]
     Tokio(tokio::fs::File),
-    Uring(Arc<std::fs::File>),
+    #[cfg(unix)]
+    Positional(Arc<SpoolFile>),
 }
 
 enum SpoolReaderFile {
+    #[cfg(not(unix))]
     Tokio(tokio::fs::File),
-    Uring(Arc<std::fs::File>),
+    #[cfg(unix)]
+    Positional(Arc<SpoolFile>),
 }
 
 enum Chunk {
@@ -145,10 +164,11 @@ fn spawn_buffered_response(
     length: Option<u64>,
 ) -> Response<Payload> {
     let response_buf_policy = policy.clone();
+    let buffer_size = policy.buffer_size.max(1);
     // Queue metadata is bounded independently of disk bytes and upstream frame sizes.
     let slots = if enabled {
-        (policy.max_temp_file_size / policy.buffer_size as u64 + policy.buffers as u64)
-            .clamp(2, 16384) as usize
+        (policy.max_temp_file_size / buffer_size as u64 + policy.buffers as u64).clamp(2, 16384)
+            as usize
     } else {
         1
     };
@@ -204,9 +224,11 @@ fn spawn_buffered_response(
                     reader.reservation = Some(reservation);
                 }
                 let bytes = match reader.file.as_mut().ok_or("missing response spool")? {
-                    SpoolReaderFile::Uring(file) => {
+                    #[cfg(unix)]
+                    SpoolReaderFile::Positional(file) => {
                         crate::io_uring::fs::read_exact_at(file.clone(), offset, length).await?
                     }
+                    #[cfg(not(unix))]
                     SpoolReaderFile::Tokio(file) => {
                         let mut bytes = vec![0; length];
                         file.read_exact(&mut bytes).await?;
@@ -692,8 +714,9 @@ impl Queue {
         buffering: bool,
         send: &mpsc::Sender<Chunk>,
     ) -> Result<(), BoxError> {
+        let buffer_size = policy.buffer_size.max(1);
         while !bytes.is_empty() {
-            let length = bytes.len().min(policy.buffer_size);
+            let length = bytes.len().min(buffer_size);
             if !buffering {
                 let bytes = bytes.split_to(length);
                 send.send(Chunk::Memory(bytes, None))
@@ -770,17 +793,22 @@ impl Queue {
                             (file, reader, reservation, ok)
                         };
                         if reserved {
-                            let (writer_file, reader_file) = if crate::io_uring::is_active() {
-                                (
-                                    SpoolWriterFile::Uring(Arc::new(file)),
-                                    SpoolReaderFile::Uring(Arc::new(reader)),
-                                )
-                            } else {
-                                (
-                                    SpoolWriterFile::Tokio(tokio::fs::File::from_std(file)),
-                                    SpoolReaderFile::Tokio(tokio::fs::File::from_std(reader)),
-                                )
-                            };
+                            #[cfg(unix)]
+                            let (writer_file, reader_file) = (
+                                SpoolWriterFile::Positional(Arc::new(SpoolFile {
+                                    file,
+                                    _reservation: reservation.clone(),
+                                })),
+                                SpoolReaderFile::Positional(Arc::new(SpoolFile {
+                                    file: reader,
+                                    _reservation: reservation.clone(),
+                                })),
+                            );
+                            #[cfg(not(unix))]
+                            let (writer_file, reader_file) = (
+                                SpoolWriterFile::Tokio(tokio::fs::File::from_std(file)),
+                                SpoolReaderFile::Tokio(tokio::fs::File::from_std(reader)),
+                            );
                             first = Some((reader_file, reservation.clone()));
                             self.spool = Some((writer_file, reservation));
                             true
@@ -793,9 +821,11 @@ impl Queue {
                     let bytes = bytes.split_to(disk_len);
                     let offset = self.disk_written;
                     match &mut self.spool.as_mut().unwrap().0 {
-                        SpoolWriterFile::Uring(file) => {
+                        #[cfg(unix)]
+                        SpoolWriterFile::Positional(file) => {
                             crate::io_uring::fs::write_all_at(file.clone(), offset, bytes).await?;
                         }
+                        #[cfg(not(unix))]
                         SpoolWriterFile::Tokio(file) => {
                             file.write_all(&bytes).await?;
                             file.flush().await?;
@@ -964,5 +994,88 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_response_spool_keeps_global_quota_until_pending_write_finishes() {
+        use futures::StreamExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let policy = crate::cache::Policy {
+                buffers: 1,
+                buffer_size: 1024,
+                max_temp_file_size: 16 * 1024,
+                temp_path: directory.path().into(),
+                ..Default::default()
+            };
+            let (first_spooled, first_spooled_rx) = tokio::sync::oneshot::channel();
+            let (send_second, second_rx) = tokio::sync::oneshot::channel();
+            let frames = futures::stream::iter(vec![
+                // Chunk 0 fills the 1024-byte memory semaphore; Chunk 1 creates and spools 4096 bytes.
+                Ok::<_, BoxError>(Frame::data(Bytes::from(vec![b'a'; 1024]))),
+                Ok::<_, BoxError>(Frame::data(Bytes::from(vec![b'b'; 4096]))),
+            ])
+            .chain(futures::stream::once(async move {
+                let _ = first_spooled.send(());
+                second_rx.await.unwrap();
+                Ok(Frame::data(Bytes::from(vec![b'c'; 4096])))
+            }));
+            let before = global_spool_used_for_test();
+            let response = wrap(
+                Response::new(Payload::Stream(Box::pin(StreamBody::new(frames)))),
+                &policy,
+                Duration::from_secs(10),
+                None,
+                None,
+            );
+            first_spooled_rx.await.unwrap();
+            // Wait until the first 4096-byte spool write completes and reserves global spool bytes.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while global_spool_used_for_test() < before + 4096 && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+            let after_first = global_spool_used_for_test();
+            assert!(after_first >= before + 4096);
+
+            // Occupy the single blocking worker so the second spool write queues behind it.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, busy) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).ok();
+            });
+            busy.await.unwrap();
+
+            send_second.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while global_spool_used_for_test() < after_first + 4096 && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+            let after_second = global_spool_used_for_test();
+            assert!(after_second >= after_first + 4096);
+
+            // Dropping the downstream response aborts the pump task immediately, but the
+            // queued write still owns `Arc<SpoolFile>` so global quota must stay reserved.
+            drop(response);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                global_spool_used_for_test() >= after_first + 4096,
+                "global spool quota released while positional disk write was still queued"
+            );
+
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(global_spool_used_for_test() <= before);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        });
     }
 }

@@ -539,6 +539,10 @@ pub(crate) fn conditions(
     })
 }
 impl Session {
+    pub(super) fn will_store(&self) -> bool {
+        !self.invalidate && self.store && self.zone.is_some()
+    }
+
     // Hyper fills a missing Host from the final upstream URI. HTTP/1 omits
     // the default port, while HTTP/2 keeps the URI authority including its port.
     pub(super) fn set_transport_host(
@@ -575,11 +579,16 @@ impl Session {
         timeout: bool,
         failure: bool,
     ) -> Option<Hit> {
-        let status = format!("http_{status}");
+        let mut status_buf = *b"http_000";
+        let s = status.min(999);
+        status_buf[5] = b'0' + (s / 100) as u8;
+        status_buf[6] = b'0' + ((s / 10) % 10) as u8;
+        status_buf[7] = b'0' + (s % 10) as u8;
+        let status = std::str::from_utf8(&status_buf).unwrap();
         let allowed = policy
             .stale
             .iter()
-            .any(|s| s == &status || (failure && s == if timeout { "timeout" } else { "error" }));
+            .any(|s| s == status || (failure && s == if timeout { "timeout" } else { "error" }));
         if !allowed || !self.expired {
             return None;
         }

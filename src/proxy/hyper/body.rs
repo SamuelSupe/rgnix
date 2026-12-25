@@ -396,6 +396,22 @@ impl Upload {
             let mut total = 0usize;
             let mut complete = self.inner.is_end_stream();
             let mut ended_with_data = false;
+            // Include any frames already buffered in `self.replay` (e.g. from `probe_empty`).
+            for (idx, frame) in self.replay.iter().enumerate() {
+                if let Some(data) = frame.data_ref() {
+                    if !data.is_empty() {
+                        ended_with_data = complete && idx + 1 == self.replay.len();
+                    }
+                    total = total.saturating_add(data.len());
+                    if full && total > limit {
+                        return Err(super::super::error(
+                            413,
+                            "request body exceeds full inspection limit",
+                        ));
+                    }
+                    visible.extend_from_slice(&data[..data.len().min(limit - visible.len())]);
+                }
+            }
             while !complete && (full || total < limit) {
                 let frame = futures::future::poll_fn(|cx| self.poll_inner(cx)).await;
                 let Some(frame) = frame else {
@@ -841,5 +857,61 @@ impl Drop for ResponseBody {
                 guard.finish(false, failure);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, StreamBody};
+
+    #[tokio::test]
+    async fn inspect_includes_frames_already_buffered_by_probe_empty() {
+        let frames = vec![
+            Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"hello"))),
+            Ok::<_, BoxError>(Frame::data(Bytes::from_static(b" world"))),
+        ];
+        let counts = Arc::new(Counters::default());
+        let mut body = RequestBody::new(
+            Payload::Stream(Box::pin(StreamBody::new(futures::stream::iter(frames)))),
+            counts,
+            1024,
+            Duration::from_secs(1),
+        );
+        // `probe_empty` pulls the first non-empty frame into `self.replay`.
+        assert!(!body.probe_empty().await.unwrap());
+        let inspected = body
+            .inspect(crate::body::BodyPolicy {
+                inspection: crate::body::Inspection::Prefix(8),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("inspected body view");
+        assert_eq!(inspected.bytes.as_ref(), b"hello wo");
+        assert!(!inspected.complete);
+        let replayed = body.collect().await.unwrap().to_bytes();
+        assert_eq!(replayed.as_ref(), b"hello world");
+
+        // Full inspection must also enforce its limit against frames already in `self.replay`.
+        let frames = vec![Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"12345")))];
+        let mut small = RequestBody::new(
+            Payload::Stream(Box::pin(StreamBody::new(futures::stream::iter(frames)))),
+            Arc::new(Counters::default()),
+            1024,
+            Duration::from_secs(1),
+        );
+        assert!(!small.probe_empty().await.unwrap());
+        let err = small
+            .inspect(crate::body::BodyPolicy {
+                inspection: crate::body::Inspection::Full(4),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.etype(),
+            crate::error::ErrorType::HTTPStatus(413)
+        ));
     }
 }

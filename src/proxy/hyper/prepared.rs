@@ -26,6 +26,7 @@ pub(crate) struct Prepared {
     pub http3_all: bool,
     pub has_plain: bool,
     pub slash_redirects: bool,
+    pub(super) slash_redirect_paths: std::collections::HashSet<String>,
     pub pool_size: usize,
     pub workers: usize,
     pub idle_budget: hyper_util::client::legacy::IdlePoolBudget,
@@ -49,6 +50,8 @@ pub(super) struct PreparedRoute {
     pub targets: HashMap<String, PreparedTarget>,
     pub request_headers: Vec<(HeaderName, Value)>,
     pub response_headers: Vec<(HeaderName, Value, bool)>,
+    pub plain_blocked_trailers: Arc<Vec<HeaderName>>,
+    pub full_blocked_trailers: Arc<Vec<HeaderName>>,
     // Dynamic templates retain the complete original view; fixed routes capture
     // only fields read by policy and completion, before outbound header edits.
     pub original_headers: Option<Vec<HeaderName>>,
@@ -212,6 +215,7 @@ impl Prepared {
         #[cfg(feature = "http3")] http3_all: bool,
     ) -> Result<Self> {
         let mut clients: HashMap<ClientKey, Arc<Clients>> = HashMap::new();
+        let mut backend_transport_digests: HashMap<usize, [u8; 32]> = HashMap::new();
         let backends: HashMap<_, _> = snapshot
             .backends
             .iter()
@@ -293,7 +297,15 @@ impl Prepared {
                     };
                     let (transport, transport_digest) = if settings.gateway.is_some() {
                         let t = &backend.backend.profile;
-                        let d: [u8; 32] = Sha256::digest(serde_json::to_vec(t)?).into();
+                        let ptr = Arc::as_ptr(&backend.backend) as usize;
+                        let d = match backend_transport_digests.get(&ptr) {
+                            Some(&d) => d,
+                            None => {
+                                let d: [u8; 32] = Sha256::digest(serde_json::to_vec(t)?).into();
+                                backend_transport_digests.insert(ptr, d);
+                                d
+                            }
+                        };
                         (t, d)
                     } else {
                         let t = &settings.upstream;
@@ -408,11 +420,59 @@ impl Prepared {
                         },
                     );
                 }
-                let request_headers = settings
+                let request_headers: Vec<(HeaderName, Value)> = settings
                     .request_headers
                     .iter()
                     .map(|(name, value)| Ok((name.parse()?, Value::new(value)?)))
                     .collect::<Result<_>>()?;
+                let plain_blocked_trailers = Arc::new(
+                    request_headers
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect::<Vec<_>>(),
+                );
+                let mut full_blocked = Vec::new();
+                for h in crate::defense::DEFENSE_PROTECTED_HEADERS {
+                    full_blocked.push(HeaderName::from_static(h));
+                }
+                if let Some(ext) = &settings.security.external {
+                    for h in &ext.response_headers {
+                        if let Ok(name) = HeaderName::from_bytes(h.as_bytes()) {
+                            full_blocked.push(name);
+                        }
+                    }
+                }
+                for (name, _) in &request_headers {
+                    full_blocked.push(name.clone());
+                }
+                if let Some(gw) = &settings.gateway {
+                    for h in [
+                        "x-rgnix-traffic-type",
+                        "x-rgnix-variant",
+                        "x-rgnix-service-version",
+                        "x-rgnix-exp-id",
+                        "x-rgnix-pair-id",
+                        "x-rgnix-warmup",
+                        "x-rgnix-mirror-readonly",
+                        "x-rgnix-mirror",
+                        "baggage",
+                    ] {
+                        full_blocked.push(HeaderName::from_static(h));
+                    }
+                    for h in gw
+                        .request_headers
+                        .set
+                        .iter()
+                        .chain(&gw.request_headers.add)
+                        .map(|h| h.name.as_str())
+                        .chain(gw.request_headers.remove.iter().map(String::as_str))
+                    {
+                        if let Ok(name) = HeaderName::from_bytes(h.as_bytes()) {
+                            full_blocked.push(name);
+                        }
+                    }
+                }
+                let full_blocked_trailers = Arc::new(full_blocked);
                 let response_headers = settings
                     .response_headers
                     .iter()
@@ -464,6 +524,8 @@ impl Prepared {
                     targets,
                     request_headers,
                     response_headers,
+                    plain_blocked_trailers,
+                    full_blocked_trailers,
                     original_headers,
                 });
             }
@@ -516,6 +578,22 @@ impl Prepared {
             .map(|(zone, _)| zone.clone())
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let slash_redirect_paths: std::collections::HashSet<String> = snapshot
+            .hosts
+            .iter()
+            .flat_map(|h| &h.routes)
+            .filter_map(|r| match &r.matcher {
+                crate::model::PathMatch::NginxPrefix(p)
+                    if p.len() > 1
+                        && p.ends_with('/')
+                        && matches!(r.action, Action::Proxy { .. }) =>
+                {
+                    Some(p[..p.len() - 1].to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        let slash_redirects = !slash_redirect_paths.is_empty();
         Ok(Self {
             zones,
             all_zones,
@@ -525,10 +603,8 @@ impl Prepared {
             #[cfg(feature = "http3")]
             http3_all,
             has_plain: routes.iter().any(|r| r.plain.is_some()),
-            slash_redirects: snapshot.hosts.iter().flat_map(|h| &h.routes).any(|r| {
-                matches!(&r.matcher, crate::model::PathMatch::NginxPrefix(p) if p.len() > 1 && p.ends_with('/'))
-                    && matches!(r.action, Action::Proxy { .. })
-            }),
+            slash_redirects,
+            slash_redirect_paths,
             pool_size,
             workers,
             routes,
@@ -554,6 +630,24 @@ impl Prepared {
             worker % self.worker_caches.len()
         };
         &self.worker_caches[idx]
+    }
+
+    pub(in crate::proxy) fn backend_metrics(
+        &self,
+        listener: SocketAddr,
+        route: &Arc<Route>,
+        backend: &str,
+        telemetry: &crate::telemetry::Telemetry,
+    ) -> Option<&crate::telemetry::BackendMetrics> {
+        let idx = *self
+            .route_ids
+            .get(&(listener, Arc::as_ptr(route) as usize))?;
+        self.routes
+            .get(idx)?
+            .targets
+            .get(backend)?
+            .backend
+            .metrics(telemetry, backend)
     }
 
     pub(super) fn route(&self, listener: SocketAddr, route: &Arc<Route>) -> &PreparedRoute {

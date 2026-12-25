@@ -69,10 +69,8 @@ impl Listener {
         let config = snapshot
             .hyper
             .as_ref()
-            .unwrap()
-            .quic
-            .get(&self.listener.address)
-            .unwrap()
+            .and_then(|h| h.quic.get(&self.listener.address))
+            .ok_or_else(|| anyhow::anyhow!("missing HTTP/3 config for {}", self.listener.address))?
             .clone();
         drop(snapshot);
         let socket = self
@@ -96,7 +94,15 @@ impl Listener {
                     let Some(incoming) = incoming else { break; };
                     let Ok(lease) = self.listener.shared.hyper_admission.acquire(self.listener.address, incoming.remote_address().ip()) else { incoming.refuse(); continue; };
                     let snapshot = self.listener.shared.snapshot.load_full();
-                    let config = snapshot.hyper.as_ref().unwrap().quic.get(&self.listener.address).unwrap().clone();
+                    let Some(config) = snapshot
+                        .hyper
+                        .as_ref()
+                        .and_then(|h| h.quic.get(&self.listener.address))
+                        .cloned()
+                    else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let header_timeout = snapshot.header_timeout(self.listener.address);
                     drop(snapshot);
                     let connecting = match incoming.accept_with(Arc::new(config)) {

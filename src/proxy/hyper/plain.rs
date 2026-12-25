@@ -30,7 +30,7 @@ use std::{
 
 static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
 const STATIC_CACHE_MAX_BYTES: u64 = 128 * 1024;
-const WORKER_CACHE_LIMIT: usize = 256;
+const WORKER_CACHE_LIMIT: usize = 4096;
 
 struct CachedDir {
     dir: Dir,
@@ -103,12 +103,74 @@ impl CachedDir {
     }
 }
 
+struct BoundedMap<V> {
+    map: HashMap<Box<str>, V>,
+    order: std::collections::VecDeque<Box<str>>,
+}
+
+impl<V> Default for BoundedMap<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<V> BoundedMap<V> {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        self.map.get_mut(key)
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &str) -> Option<V> {
+        self.map.remove(key)
+    }
+
+    fn retain(&mut self, f: impl FnMut(&Box<str>, &mut V) -> bool) {
+        self.map.retain(f);
+        if self.map.is_empty() {
+            self.order.clear();
+        }
+    }
+
+    fn insert_bounded(&mut self, key: Box<str>, value: V, limit: usize) {
+        if let Some(existing) = self.map.get_mut(key.as_ref()) {
+            *existing = value;
+            return;
+        }
+        while self.map.len() >= limit {
+            let Some(oldest) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            self.map.remove(oldest.as_ref());
+        }
+        if self.order.len() >= limit * 2 {
+            self.order.retain(|k| self.map.contains_key(k.as_ref()));
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+struct CachedDigest {
+    tls: bool,
+    digest: Box<str>,
+}
+
 #[derive(Default)]
 pub(super) struct WorkerCache {
     static_dirs: HashMap<PathBuf, Arc<CachedDir>>,
-    static_files: Vec<Option<HashMap<Box<str>, StaticEntry>>>,
-    cache_digests: Vec<Option<HashMap<Box<str>, Box<str>>>>,
-    cache_hits: HashMap<usize, HashMap<Box<str>, HotCacheHit>>,
+    static_files: Vec<Option<BoundedMap<StaticEntry>>>,
+    cache_digests: Vec<Option<BoundedMap<CachedDigest>>>,
+    route_cache_hits: Vec<Option<BoundedMap<HotCacheHit>>>,
 }
 
 struct StaticEntry {
@@ -130,18 +192,17 @@ struct StaticEntry {
 }
 
 #[inline]
-fn route_slot<V>(
-    slots: &mut Vec<Option<HashMap<Box<str>, V>>>,
-    route: usize,
-) -> &mut HashMap<Box<str>, V> {
+fn route_slot<V>(slots: &mut Vec<Option<BoundedMap<V>>>, route: usize) -> &mut BoundedMap<V> {
     if slots.len() <= route {
         slots.resize_with(route + 1, || None);
     }
-    slots[route].get_or_insert_with(HashMap::new)
+    slots[route].get_or_insert_with(BoundedMap::default)
 }
 
 #[derive(Clone)]
 struct HotCacheHit {
+    digest: Box<str>,
+    tls: bool,
     generation: u64,
     headers: http::HeaderMap,
     initial_age: u64,
@@ -213,7 +274,7 @@ impl Action {
             || s.gateway.is_some()
             || s.experiment.declarative.is_some()
             || s.defense.as_ref().is_some_and(|d| d.is_active())
-            || s.access_log.is_some()
+            || (route.script.is_some() && s.access_log.is_some())
             || !s.identity.trusted.is_empty()
             || !s.identity.access.is_empty()
             || s.traffic.rate.is_some()
@@ -418,35 +479,17 @@ fn try_cache_hit(
     if orig_uri.len() > 8000 {
         return None;
     }
-    let zone_ptr = Arc::as_ptr(zone) as usize;
+    let now_ms = crate::cache::now();
     let mut cache = prepared
         .worker_cache(listener.worker)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let digest: Box<str> = if let Some(existing) = cache
-        .cache_digests
-        .get(prepared_route)
-        .and_then(|o| o.as_ref())
-        .and_then(|m| m.get(orig_uri))
-    {
-        existing.clone()
-    } else {
-        let scheme = if tls { "https" } else { "http" };
-        let key = format!("{scheme}\0{}{orig_uri}", target.backend.backend.host_header);
-        if key.is_empty() || key.len() > 8192 {
-            return None;
-        }
-        let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
-        let map = route_slot(&mut cache.cache_digests, prepared_route);
-        if map.len() >= WORKER_CACHE_LIMIT {
-            map.clear();
-        }
-        map.insert(orig_uri.into(), d.clone());
-        d
-    };
-    let now_ms = crate::cache::now();
-    if let Some(zmap) = cache.cache_hits.get_mut(&zone_ptr)
-        && let Some(hit) = zmap.get_mut(digest.as_ref())
+    if let Some(rmap) = cache
+        .route_cache_hits
+        .get_mut(prepared_route)
+        .and_then(|o| o.as_mut())
+        && let Some(hit) = rmap.get_mut(orig_uri)
+        && hit.tls == tls
         && hit.generation == zone.generation()
         && now_ms < hit.expires
         && vary_matches(&hit.vary, request.headers())
@@ -455,7 +498,7 @@ fn try_cache_hit(
         let bucket = now_ms / 5000;
         let still_live = if hit.last_touch_bucket != bucket {
             hit.last_touch_bucket = bucket;
-            zone.touch_in_memory(&digest, request.headers())
+            zone.touch_in_memory(&hit.digest, request.headers())
         } else {
             true
         };
@@ -468,8 +511,43 @@ fn try_cache_hit(
                 body: hit.body.clone(),
             });
         }
-        zmap.remove(digest.as_ref());
+        rmap.remove(orig_uri);
     }
+    let route = &prepared.routes[prepared_route].route;
+    let digest: Box<str> = if let Some(entry) = cache
+        .cache_digests
+        .get(prepared_route)
+        .and_then(|o| o.as_ref())
+        .and_then(|m| m.get(orig_uri))
+        && entry.tls == tls
+    {
+        entry.digest.clone()
+    } else {
+        let scheme = if tls { "https" } else { "http" };
+        // Mirror `cache::scope_cache_key` so namespaced Ingress routes never share
+        // unscoped cache entries across namespaces.
+        let key = match route.namespace.as_deref() {
+            Some(ns) => format!(
+                "tenant\0{ns}\0{scheme}\0{}{orig_uri}",
+                target.backend.backend.host_header
+            ),
+            None => format!("{scheme}\0{}{orig_uri}", target.backend.backend.host_header),
+        };
+        if key.is_empty() || key.len() > 8192 {
+            return None;
+        }
+        let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
+        let map = route_slot(&mut cache.cache_digests, prepared_route);
+        map.insert_bounded(
+            orig_uri.into(),
+            CachedDigest {
+                tls,
+                digest: d.clone(),
+            },
+            WORKER_CACHE_LIMIT,
+        );
+        d
+    };
     drop(cache);
     let (mem_gen, mem_hit) = zone.lookup_in_memory(&digest, request.headers())?;
     let status = http::StatusCode::from_u16(mem_hit.metadata.status).ok()?;
@@ -480,6 +558,8 @@ fn try_cache_hit(
         mem_hit.metadata.stored,
     );
     let hot = HotCacheHit {
+        digest,
+        tls,
         generation: mem_gen,
         headers: clean_headers.clone(),
         initial_age,
@@ -495,11 +575,8 @@ fn try_cache_hit(
         .worker_cache(listener.worker)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let zmap = cache.cache_hits.entry(zone_ptr).or_default();
-    if zmap.len() >= WORKER_CACHE_LIMIT {
-        zmap.clear();
-    }
-    zmap.insert(digest, hot);
+    let rmap = route_slot(&mut cache.route_cache_hits, prepared_route);
+    rmap.insert_bounded(orig_uri.into(), hot, WORKER_CACHE_LIMIT);
     Some(CacheHitData {
         status,
         headers: clean_headers,
@@ -622,6 +699,9 @@ pub(super) fn select(
     }
     let prepared_route = prepared.route_positions[h][r];
     let route = &prepared.routes[prepared_route].route;
+    if route.settings.access_log.is_some() && listener.shared.telemetry.otlp.is_some() {
+        return None;
+    }
     if (matches!(route.action, RouteAction::Proxy { .. }) || route.script.is_some())
         && (route.settings.proxy_request.buffering
             || !route.settings.client_body_total_timeout.is_zero())
@@ -670,6 +750,7 @@ pub(super) fn select(
         && !path.ends_with('/')
         && !matches!(route.matcher, PathMatch::Exact(_))
         && !route.matcher.is_regex()
+        && prepared.slash_redirect_paths.contains(path.as_ref())
     {
         let slash = format!("{path}/");
         if snapshot
@@ -712,6 +793,7 @@ pub(crate) struct Guard {
     pub selected_backend: Option<Box<str>>,
     pub lease: Option<crate::backend::Lease>,
     pub error: Option<Box<crate::error::Error>>,
+    access: Option<Box<crate::proxy::completion::PlainAccessInfo>>,
     pub status: u16,
     finished: bool,
 }
@@ -828,6 +910,20 @@ impl Guard {
                 backend.unwrap_or("-"),
                 self.lease.as_ref().map(|l| l.address),
                 self.snapshot.version
+            );
+        }
+        if let (Some(access), Some(path)) = (&self.access, route.settings.access_log.as_deref()) {
+            crate::proxy::completion::log_plain_access(
+                telemetry,
+                path,
+                &route.settings.log_policy,
+                access,
+                &route.id,
+                backend.unwrap_or("-"),
+                self.lease.as_ref().map(|l| l.address),
+                &self.snapshot.content_hash,
+                self.status,
+                self.response_bytes as usize,
             );
         }
     }
@@ -1269,6 +1365,42 @@ pub(super) fn serve_h1(
     let cache_hit = selected.cache_hit.take();
     let static_hit = selected.static_hit.take();
     let static_path = std::mem::take(&mut selected.path);
+    let access = {
+        let route =
+            &selected.snapshot.hyper.as_ref().unwrap().routes[selected.prepared_route].route;
+        route.settings.access_log.is_some().then(|| {
+            let policy = &route.settings.log_policy;
+            let uri: Box<str> = request
+                .uri()
+                .path_and_query()
+                .map_or("/", |p| p.as_str())
+                .into();
+            let referer = if policy.referer {
+                request
+                    .headers()
+                    .get(header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(Box::<str>::from)
+            } else {
+                None
+            };
+            let user_agent = request
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(Box::<str>::from);
+            Box::new(crate::proxy::completion::PlainAccessInfo {
+                peer: crate::identity::canonical_ip(peer.ip()),
+                method: request.method().clone(),
+                uri,
+                referer,
+                user_agent,
+                tls_protocol: connection.tls_protocol,
+                tls_cipher: connection.tls_cipher,
+                tls_group: connection.tls_group,
+            })
+        })
+    };
     let mut guard = Guard {
         worker_shared: listener.worker_shared.clone(),
         response_bytes: 0,
@@ -1284,6 +1416,7 @@ pub(super) fn serve_h1(
         selected_backend: None,
         lease: None,
         error: None,
+        access,
         status: 499,
         finished: false,
     };
@@ -1518,39 +1651,8 @@ pub(super) fn serve_h1(
             _ => None,
         }
     };
-    let mut blocked_trailers: Vec<header::HeaderName> = {
-        let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
-        prepared
-            .request_headers
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect()
-    };
-    match &script_header_ops {
-        PlainScriptHeaderOps::Fast(ops) => {
-            for op in ops {
-                match op {
-                    crate::script::fast::FastHeaderOp::Set(n, _)
-                    | crate::script::fast::FastHeaderOp::Remove(n) => {
-                        blocked_trailers.push(n.clone());
-                    }
-                }
-            }
-        }
-        PlainScriptHeaderOps::Wasm(ops) => {
-            for op in ops {
-                if let Ok(n) = header::HeaderName::from_bytes(op.name().as_bytes()) {
-                    blocked_trailers.push(n);
-                }
-            }
-        }
-        PlainScriptHeaderOps::None => {}
-    }
-    let blocked_trailers = Arc::new(blocked_trailers);
-    let filtered_trailer =
-        crate::proxy::filter_trailer_header_values(request.headers(), &blocked_trailers);
     let mut skip_request_headers = false;
-    let te = if small_req_headers {
+    let (te, has_trailer, hop_mask) = if small_req_headers {
         let mut te = false;
         let mut hop_mask = 0u16;
         let mut host_matches = 0u8;
@@ -1574,18 +1676,61 @@ pub(super) fn serve_h1(
         if host_matches == 1 {
             skip_request_headers = true;
         }
-        if hop_mask != 0 {
-            crate::proxy::strip_hop_headers_mask(request.headers_mut(), hop_mask);
-        }
-        te
+        (te, (hop_mask & (1 << 6)) != 0, hop_mask)
     } else {
         let te = request
             .headers()
             .get(header::TE)
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
-        strip_hop_headers(request.headers_mut());
-        te
+        let has_trailer = request.headers().contains_key(header::TRAILER);
+        (te, has_trailer, 0)
     };
+    let body_has_stream = !request.body().is_end_stream();
+    let blocked_trailers = if has_trailer || body_has_stream {
+        let base = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route]
+            .plain_blocked_trailers;
+        match &script_header_ops {
+            PlainScriptHeaderOps::None => Some(base.clone()),
+            PlainScriptHeaderOps::Fast(ops) => {
+                let mut merged = Vec::with_capacity(base.len() + ops.len());
+                merged.extend_from_slice(base);
+                for op in ops {
+                    match op {
+                        crate::script::fast::FastHeaderOp::Set(n, _)
+                        | crate::script::fast::FastHeaderOp::Remove(n) => merged.push(n.clone()),
+                    }
+                }
+                Some(Arc::new(merged))
+            }
+            PlainScriptHeaderOps::Wasm(ops) => {
+                let mut merged = Vec::with_capacity(base.len() + ops.len());
+                merged.extend_from_slice(base);
+                for op in ops {
+                    if let Ok(n) = header::HeaderName::from_bytes(op.name().as_bytes()) {
+                        merged.push(n);
+                    }
+                }
+                Some(Arc::new(merged))
+            }
+        }
+    } else {
+        None
+    };
+    let filtered_trailer = if has_trailer {
+        crate::proxy::filter_trailer_header_values(
+            request.headers(),
+            blocked_trailers.as_deref().map_or(&[], Vec::as_slice),
+        )
+    } else {
+        None
+    };
+    if small_req_headers {
+        if hop_mask != 0 {
+            crate::proxy::strip_hop_headers_mask(request.headers_mut(), hop_mask);
+        }
+    } else {
+        strip_hop_headers(request.headers_mut());
+    }
     let mut touched_host = skip_request_headers;
     if !skip_request_headers {
         let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
@@ -1641,7 +1786,9 @@ pub(super) fn serve_h1(
         let counts = Arc::new(Counters::default());
         guard.upload_counts = Some(counts.clone());
         let mut body = RequestBody::new(body, counts, max_body, client_body_timeout);
-        body.set_blocked_trailers(blocked_trailers);
+        if let Some(blocked) = blocked_trailers {
+            body.set_blocked_trailers(blocked);
+        }
         body
     });
     let future = inline_client.request_with_informational(request, address, informational);
@@ -2012,10 +2159,7 @@ fn serve_static_plain<'a>(
                 .then(|| std::ffi::CString::new(rel.as_str()).ok())
                 .flatten();
             let rmap = route_slot(&mut cache.static_files, prepared_route);
-            if rmap.len() >= WORKER_CACHE_LIMIT {
-                rmap.clear();
-            }
-            rmap.insert(
+            rmap.insert_bounded(
                 path.into(),
                 StaticEntry {
                     dir,
@@ -2034,6 +2178,7 @@ fn serve_static_plain<'a>(
                     headers: headers.clone(),
                     body: bytes,
                 },
+                WORKER_CACHE_LIMIT,
             );
         }
 
@@ -2153,11 +2298,7 @@ fn finish_upstream_response(
     if hop_mask == 1 && conn_count == 1 && conn_simple {
         headers.remove(header::CONNECTION);
     } else if hop_mask != 0 {
-        if headers.len() <= 16 {
-            crate::proxy::strip_hop_headers_mask(headers, hop_mask);
-        } else {
-            strip_hop_headers(headers);
-        }
+        crate::proxy::strip_hop_headers_mask(headers, hop_mask);
     }
     if let Some(trailer) = filtered_trailer {
         headers.insert(header::TRAILER, trailer);

@@ -532,14 +532,11 @@ impl Proxy {
                 })
                 .is_some_and(|b| b.is_healthy_for_routing())
             };
-            let outcome = {
-                let _timer = self.shared.telemetry.plugin_duration.start_timer();
-                fast_plan.eval_request_with_config(
-                    &ctx.request,
-                    route.plugin_config.as_deref(),
-                    Some(&health_lookup),
-                )
-            };
+            let outcome = fast_plan.eval_request_with_config(
+                &ctx.request,
+                route.plugin_config.as_deref(),
+                Some(&health_lookup),
+            );
             ctx.request.body = None;
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
@@ -610,6 +607,7 @@ impl Proxy {
             .is_some_and(|b| b.is_healthy_for_routing())
         };
         let outcome = decl.evaluate(&ctx.request, health_lookup, rand::random::<u32>);
+        ctx.request.body = None;
         ctx.staining.script_digest = Some(decl.digest.clone());
         self.finish_request_plugin(ctx, &route, Ok(outcome))
     }
@@ -873,10 +871,6 @@ impl Proxy {
         let now = Instant::now();
         ctx.upstream_started.get_or_insert(now);
         ctx.upstream_attempt_started = Some(now);
-        ctx.upstream_label = ctx
-            .backend
-            .as_ref()
-            .map(|b| self.shared.telemetry.label("backend", b).to_owned());
         Ok(backend.clone())
     }
     pub(super) fn upstream_headers(
@@ -962,89 +956,98 @@ impl Proxy {
                 }
             }
         }
-        if route.settings.gateway.is_some() {
-            let active_experiment = !route.settings.experiment.experiments_disabled
-                && !route.settings.experiment.is_expired_now()
-                && !route
+        if let Some(gw) = route.settings.gateway.as_ref() {
+            let has_experiment_context = route.rollout.is_some()
+                || route.script.is_some()
+                || route.settings.experiment.declarative.is_some()
+                || route.settings.experiment.experiment_id.is_some()
+                || backend.tags.variant.is_some()
+                || backend.tags.version.is_some()
+                || backend.tags.commit.is_some()
+                || gw.backends.len() > 1
+                || gw.mirror.is_some();
+            if has_experiment_context {
+                let active_experiment = !route.settings.experiment.experiments_disabled
+                    && !route.settings.experiment.is_expired_now()
+                    && !route
+                        .rollout
+                        .as_ref()
+                        .is_some_and(|r| r.is_expired() || r.rolled_back())
+                    && route.plugin_config.as_ref().is_none_or(|c| {
+                        !c.lookup("enabled")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+                    });
+                let primary_backend = route
                     .rollout
                     .as_ref()
-                    .is_some_and(|r| r.is_expired() || r.rolled_back())
-                && route.plugin_config.as_ref().is_none_or(|c| {
-                    !c.lookup("enabled")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-                });
-            let primary_backend = route
-                .rollout
-                .as_ref()
-                .and_then(|r| r.fallback_backend())
-                .or_else(|| {
-                    route.settings.gateway.as_ref().and_then(|g| {
-                        g.backends
+                    .and_then(|r| r.fallback_backend())
+                    .or_else(|| {
+                        gw.backends
                             .iter()
                             .filter_map(|(b, w)| b.as_deref().map(|k| (k, *w)))
                             .max_by_key(|(_, w)| *w)
                             .map(|(k, _)| k)
-                    })
-                });
-            let selected_key = ctx.backend.as_deref().unwrap_or("");
-            let is_canary = !ctx.defense_exempt
-                && active_experiment
-                && primary_backend.is_some_and(|base| !base.is_empty() && base != selected_key);
-            if !ctx.defense_exempt {
-                ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
-            }
-            ctx.staining.variant = backend
-                .tags
-                .variant
-                .clone()
-                .or_else(|| Some(backend.hostname.clone()));
-            ctx.staining.version = backend.tags.version.clone();
-            ctx.staining.commit = backend.tags.commit.clone();
-            if active_experiment {
-                ctx.staining.warmup = route.settings.experiment.is_warming_up_now();
-                ctx.staining.experiment_id = route
-                    .plugin_config
-                    .as_ref()
-                    .and_then(|c| c.lookup("experiment_id").map(str::to_owned))
-                    .or_else(|| route.settings.experiment.experiment_id.clone())
-                    .or_else(|| {
-                        route
-                            .rollout
-                            .as_ref()
-                            .and_then(|r| r.policy.experiment_id.clone())
                     });
-                ctx.staining.agent_task_id = route
-                    .plugin_config
-                    .as_ref()
-                    .and_then(|c| c.lookup("agent_task_id").map(str::to_owned))
-                    .or_else(|| route.settings.experiment.agent_task_id.clone())
-                    .or_else(|| {
-                        route
-                            .rollout
-                            .as_ref()
-                            .and_then(|r| r.policy.agent_task_id.clone())
-                    });
-            }
-            if is_canary
-                && (route.settings.experiment.force_trace_sample
-                    || route
-                        .rollout
-                        .as_ref()
-                        .is_some_and(|r| r.policy.force_trace_sample))
-            {
-                let trace = ctx.trace.get_or_insert_with(|| {
-                    Box::new(crate::otlp::trace::Trace::new_forced_sample())
-                });
-                if trace.upstream.is_none() {
-                    trace.upstream = Some(trace.client(
-                        &ctx.request.method,
-                        ctx.backend.as_deref().unwrap_or("-"),
-                        "proxy",
-                    ));
+                let selected_key = ctx.backend.as_deref().unwrap_or("");
+                let is_canary = !ctx.defense_exempt
+                    && active_experiment
+                    && primary_backend.is_some_and(|base| !base.is_empty() && base != selected_key);
+                if !ctx.defense_exempt {
+                    ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
                 }
-                trace.force_sample();
+                ctx.staining.variant = backend
+                    .tags
+                    .variant
+                    .clone()
+                    .or_else(|| Some(backend.hostname.clone()));
+                ctx.staining.version = backend.tags.version.clone();
+                ctx.staining.commit = backend.tags.commit.clone();
+                if active_experiment {
+                    ctx.staining.warmup = route.settings.experiment.is_warming_up_now();
+                    ctx.staining.experiment_id = route
+                        .plugin_config
+                        .as_ref()
+                        .and_then(|c| c.lookup("experiment_id").map(str::to_owned))
+                        .or_else(|| route.settings.experiment.experiment_id.clone())
+                        .or_else(|| {
+                            route
+                                .rollout
+                                .as_ref()
+                                .and_then(|r| r.policy.experiment_id.clone())
+                        });
+                    ctx.staining.agent_task_id = route
+                        .plugin_config
+                        .as_ref()
+                        .and_then(|c| c.lookup("agent_task_id").map(str::to_owned))
+                        .or_else(|| route.settings.experiment.agent_task_id.clone())
+                        .or_else(|| {
+                            route
+                                .rollout
+                                .as_ref()
+                                .and_then(|r| r.policy.agent_task_id.clone())
+                        });
+                }
+                if is_canary
+                    && (route.settings.experiment.force_trace_sample
+                        || route
+                            .rollout
+                            .as_ref()
+                            .is_some_and(|r| r.policy.force_trace_sample))
+                {
+                    let trace = ctx.trace.get_or_insert_with(|| {
+                        Box::new(crate::otlp::trace::Trace::new_forced_sample())
+                    });
+                    if trace.upstream.is_none() {
+                        trace.upstream = Some(trace.client(
+                            &ctx.request.method,
+                            ctx.backend.as_deref().unwrap_or("-"),
+                            "proxy",
+                        ));
+                    }
+                    trace.force_sample();
+                }
+                apply_staining_headers(&mut request.headers, &ctx.staining)?;
             }
-            apply_staining_headers(&mut request.headers, &ctx.staining)?;
         }
         for (k, v) in &ctx.defense_headers {
             request.insert_header(k.clone(), v.as_str())?;
@@ -1159,9 +1162,11 @@ impl Proxy {
             ctx.execution = None;
             ctx.plugin_permit.take();
             ctx.tenant_plugin.take();
+            ctx.response_plugin_ran = true;
             return Ok(Vec::new());
         }
         let resp_outcome = if let Some(mut execution) = ctx.execution.take() {
+            ctx.response_plugin_ran = true;
             self.shared.telemetry.plugin_calls.inc();
             let result = {
                 let _timer = self.shared.telemetry.plugin_duration.start_timer();
@@ -1175,6 +1180,7 @@ impl Proxy {
             && plugin.abi == script::PluginAbi::V2
             && plugin.has_response_hook
         {
+            ctx.response_plugin_ran = true;
             if let Err(err) = self.acquire_plugin(ctx) {
                 self.apply_script_error_mode(ctx, &route, "budget", err, false)?;
                 return Ok(Vec::new());

@@ -95,18 +95,27 @@ fn distinct_addresses(addresses: impl Iterator<Item = SocketAddr>) -> Vec<Socket
     addresses.filter(|address| seen.insert(*address)).collect()
 }
 
-const ACTIVE_SHARDS: usize = 8;
+const COUNTER_SHARDS: usize = 64;
+const STATE_SHARDS: usize = 16;
 
 #[repr(align(128))]
 #[derive(Debug, Default)]
 struct ActiveShard(std::sync::atomic::AtomicIsize);
 
-#[derive(Debug, Default)]
-struct ActiveCounter {
-    shards: [ActiveShard; ACTIVE_SHARDS],
+#[derive(Debug)]
+struct ActiveCounter<const N: usize> {
+    shards: [ActiveShard; N],
 }
 
-impl ActiveCounter {
+impl<const N: usize> Default for ActiveCounter<N> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| ActiveShard::default()),
+        }
+    }
+}
+
+impl<const N: usize> ActiveCounter<N> {
     #[inline]
     fn inc(&self) -> usize {
         self.inc_slot(crate::telemetry::sharded::worker_slot())
@@ -114,14 +123,16 @@ impl ActiveCounter {
 
     #[inline]
     fn inc_slot(&self, slot: usize) -> usize {
-        let slot = slot % ACTIVE_SHARDS;
+        let slot = slot & (N - 1);
         self.shards[slot].0.fetch_add(1, Ordering::Relaxed);
         slot
     }
 
     #[inline]
     fn dec(&self, slot: usize) {
-        self.shards[slot].0.fetch_sub(1, Ordering::Relaxed);
+        self.shards[slot & (N - 1)]
+            .0
+            .fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -137,7 +148,7 @@ impl ActiveCounter {
 
 #[derive(Debug, Default)]
 struct BackendCounters {
-    active: ActiveCounter,
+    active: ActiveCounter<COUNTER_SHARDS>,
     inflight_gate: Mutex<()>,
     health_revision: AtomicU64,
 }
@@ -153,7 +164,7 @@ struct WorkerLeaseHandle {
 struct FixedEndpoint {
     endpoint: Endpoint,
     state: Arc<State>,
-    handles: [Arc<WorkerLeaseHandle>; ACTIVE_SHARDS],
+    handles: [Arc<WorkerLeaseHandle>; COUNTER_SHARDS],
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,7 +214,7 @@ struct Pool {
 #[derive(Debug)]
 struct State {
     hash_address: String,
-    active: ActiveCounter,
+    active: ActiveCounter<STATE_SHARDS>,
     // False implies no passive failures or cooldown; transitions hold the health lock.
     has_failures: AtomicBool,
     health: Mutex<Health>,
@@ -374,7 +385,7 @@ impl Backend {
                     endpoints.push(Endpoint { address, weight: 0 });
                     endpoints.len() - 1
                 });
-                endpoints[*pos].weight += origin.weight;
+                endpoints[*pos].weight = endpoints[*pos].weight.saturating_add(origin.weight);
             }
             if origin.host.parse::<std::net::IpAddr>().is_err() {
                 dns_origins.insert(idx, (addresses, Instant::now()));

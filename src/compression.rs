@@ -165,14 +165,22 @@ impl Encoder {
                 Writer::Brotli(w, _permit) => w.into_inner(),
             }
         } else {
+            let take_preserving_cap = |buf: &mut Vec<u8>| -> Vec<u8> {
+                if buf.is_empty() {
+                    Vec::new()
+                } else {
+                    let next_cap = buf.capacity().min(64 * 1024);
+                    std::mem::replace(buf, Vec::with_capacity(next_cap))
+                }
+            };
             match writer {
                 Writer::Gzip(w) => {
                     w.flush()?;
-                    std::mem::take(w.get_mut())
+                    take_preserving_cap(w.get_mut())
                 }
                 Writer::Brotli(w, _) => {
                     w.flush()?;
-                    std::mem::take(w.get_mut())
+                    take_preserving_cap(w.get_mut())
                 }
             }
         };

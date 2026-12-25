@@ -12,9 +12,15 @@ use std::{
 
 const STRONG_ETAG_HASH_LIMIT: u64 = 16 * 1024 * 1024;
 #[cfg(unix)]
-const ETAG_CACHE_MIN_BYTES: u64 = 4096;
+const ETAG_CACHE_IMMEDIATE_BYTES: u64 = 4096;
 #[cfg(unix)]
-const ETAG_CACHE_CAPACITY: usize = 4096;
+const ETAG_CACHE_SMALL_SETTLE_MS: u64 = 50;
+#[cfg(unix)]
+const ETAG_CACHE_SHARDS: usize = 64;
+#[cfg(unix)]
+const ETAG_CACHE_SHARD_CAPACITY: usize = 64;
+#[cfg(unix)]
+const ROOT_DIR_CACHE_CAPACITY: usize = 256;
 
 #[cfg(test)]
 thread_local! {
@@ -56,18 +62,59 @@ struct EtagCache {
 }
 
 #[cfg(unix)]
-static ETAG_CACHE: std::sync::LazyLock<std::sync::Mutex<EtagCache>> =
+#[repr(align(64))]
+struct EtagCacheShard(std::sync::RwLock<EtagCache>);
+
+#[cfg(unix)]
+static ETAG_CACHE: std::sync::LazyLock<Box<[EtagCacheShard; ETAG_CACHE_SHARDS]>> =
     std::sync::LazyLock::new(|| {
-        std::sync::Mutex::new(EtagCache {
-            map: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
-        })
+        Box::new(std::array::from_fn(|_| {
+            EtagCacheShard(std::sync::RwLock::new(EtagCache {
+                map: std::collections::HashMap::new(),
+                order: std::collections::VecDeque::new(),
+            }))
+        }))
     });
 
 #[cfg(unix)]
+#[inline]
+fn etag_shard_idx(key: &EtagCacheKey) -> usize {
+    let mut x = key
+        .ino
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(key.dev);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    (x as usize) & (ETAG_CACHE_SHARDS - 1)
+}
+
+#[cfg(unix)]
+#[inline]
+fn etag_cache_eligible(metadata: &Metadata) -> bool {
+    if metadata.len() > ETAG_CACHE_IMMEDIATE_BYTES {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let ctime_sec = metadata.ctime();
+    let ctime_nsec = metadata.ctime_nsec();
+    if ctime_sec < 0 || ctime_nsec < 0 {
+        return false;
+    }
+    let ctime_ms = (ctime_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((ctime_nsec as u64) / 1_000_000);
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+    now_ms.saturating_sub(ctime_ms) >= ETAG_CACHE_SMALL_SETTLE_MS
+}
+
+#[cfg(unix)]
 fn cached_strong_etag(key: EtagCacheKey) -> Option<String> {
-    ETAG_CACHE
-        .lock()
+    ETAG_CACHE[etag_shard_idx(&key)]
+        .0
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .map
         .get(&key)
@@ -76,9 +123,12 @@ fn cached_strong_etag(key: EtagCacheKey) -> Option<String> {
 
 #[cfg(unix)]
 fn store_strong_etag(key: EtagCacheKey, etag: String) {
-    let mut cache = ETAG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = ETAG_CACHE[etag_shard_idx(&key)]
+        .0
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if !cache.map.contains_key(&key) {
-        while cache.map.len() >= ETAG_CACHE_CAPACITY {
+        while cache.map.len() >= ETAG_CACHE_SHARD_CAPACITY {
             let Some(oldest) = cache.order.pop_front() else {
                 cache.map.clear();
                 break;
@@ -88,6 +138,83 @@ fn store_strong_etag(key: EtagCacheKey, etag: String) {
         cache.order.push_back(key);
     }
     cache.map.insert(key, etag);
+}
+
+#[cfg(unix)]
+struct CachedRootDir {
+    dir: Dir,
+    root: std::path::PathBuf,
+    root_cstr: Option<std::ffi::CString>,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl CachedRootDir {
+    fn open(root: &Path) -> io::Result<std::sync::Arc<Self>> {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let st = unsafe { st.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
+        let root_cstr = std::ffi::CString::new(root.as_os_str().as_bytes()).ok();
+        #[allow(clippy::unnecessary_cast)]
+        Ok(std::sync::Arc::new(Self {
+            dir,
+            root: root.to_path_buf(),
+            root_cstr,
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        }))
+    }
+
+    fn is_current(&self) -> bool {
+        if let Some(cstr) = &self.root_cstr {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe { libc::stat(cstr.as_ptr(), st.as_mut_ptr()) } != 0 {
+                return false;
+            }
+            let st = unsafe { st.assume_init() };
+            #[allow(clippy::unnecessary_cast)]
+            return (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                && st.st_dev as u64 == self.dev
+                && st.st_ino as u64 == self.ino;
+        }
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&self.root)
+            .is_ok_and(|meta| meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino)
+    }
+}
+
+#[cfg(unix)]
+static ROOT_DIR_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<CachedRootDir>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+#[cfg(unix)]
+fn open_root_dir(root_path: &Path) -> io::Result<std::sync::Arc<CachedRootDir>> {
+    if let Some(cached) = ROOT_DIR_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root_path)
+        .cloned()
+        && cached.is_current()
+    {
+        return Ok(cached);
+    }
+    let opened = CachedRootDir::open(root_path)?;
+    let mut cache = ROOT_DIR_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= ROOT_DIR_CACHE_CAPACITY && !cache.contains_key(root_path) {
+        cache.clear();
+    }
+    cache.insert(root_path.to_path_buf(), opened.clone());
+    Ok(opened)
 }
 
 pub struct StaticFile {
@@ -116,8 +243,14 @@ pub fn open_route(settings: &Settings, path: &str, prefix: &str) -> io::Result<O
             if !suffix.is_empty() {
                 return Ok(Opened::NotFound);
             }
-            root = alias.parent().unwrap_or(Path::new("."));
-            mapped = Cow::Owned(format!("/{}", alias.file_name().unwrap().to_string_lossy()));
+            let Some(file_name) = alias.file_name() else {
+                return Ok(Opened::NotFound);
+            };
+            root = alias
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            mapped = Cow::Owned(format!("/{}", file_name.to_string_lossy()));
         } else {
             root = alias;
             mapped = Cow::Owned(format!("/{}", suffix.trim_start_matches('/')));
@@ -148,13 +281,23 @@ pub fn open_route(settings: &Settings, path: &str, prefix: &str) -> io::Result<O
 }
 
 fn open_at(root_path: &Path, settings: &Settings, path: &str) -> io::Result<Opened> {
-    let root = match Dir::open_ambient_dir(root_path, cap_std::ambient_authority()) {
+    #[cfg(unix)]
+    let cached_root = match open_root_dir(root_path) {
         Ok(root) => root,
         Err(e) => return classify(e),
     };
+    #[cfg(unix)]
+    let root = &cached_root.dir;
+    #[cfg(not(unix))]
+    let owned_root = match Dir::open_ambient_dir(root_path, cap_std::ambient_authority()) {
+        Ok(root) => root,
+        Err(e) => return classify(e),
+    };
+    #[cfg(not(unix))]
+    let root = &owned_root;
     let relative = path.trim_start_matches('/');
     let relative = if relative.is_empty() { "." } else { relative };
-    let file = match open_readonly(&root, Path::new(relative)) {
+    let file = match open_readonly(root, Path::new(relative)) {
         Ok(file) => file,
         Err(e) => return classify(e),
     };
@@ -165,7 +308,7 @@ fn open_at(root_path: &Path, settings: &Settings, path: &str) -> io::Result<Open
         }
         for index in &settings.index {
             let name = Path::new(relative).join(index);
-            match open_readonly(&root, &name) {
+            match open_readonly(root, &name) {
                 Ok(file) => {
                     let metadata = file.metadata()?;
                     if metadata.is_file() {
@@ -248,7 +391,7 @@ fn describe(
     let etag = if len <= STRONG_ETAG_HASH_LIMIT {
         #[cfg(unix)]
         let cache_key =
-            (len > ETAG_CACHE_MIN_BYTES).then(|| EtagCacheKey::from_metadata(&metadata));
+            etag_cache_eligible(&metadata).then(|| EtagCacheKey::from_metadata(&metadata));
         #[cfg(unix)]
         if let Some(key) = cache_key
             && let Some(cached) = cached_strong_etag(key)
@@ -878,6 +1021,37 @@ mod tests {
         )?;
         assert_eq!(by_new_etag.response.status, 206);
         assert_eq!((by_new_etag.start, by_new_etag.length), (4, 4));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn small_static_file_caches_etag_after_ctime_settles() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("small.css");
+        std::fs::write(&target, vec![b'x'; 2048])?;
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let settings = Settings {
+            root: dir.path().into(),
+            ..Settings::default()
+        };
+        let hashes = || ETAG_HASH_OPS.with(std::cell::Cell::get);
+        let start = hashes();
+        let Opened::File(f1) = open_route(&settings, "/small.css", "/")? else {
+            panic!("expected file");
+        };
+        assert_eq!(hashes() - start, 1);
+        for _ in 0..4 {
+            let Opened::File(fi) = open_route(&settings, "/small.css", "/")? else {
+                panic!("expected file");
+            };
+            assert_eq!(fi.etag, f1.etag);
+        }
+        assert_eq!(
+            hashes() - start,
+            1,
+            "small <=4KiB static files must reuse cached strong ETag after ctime settles"
+        );
         Ok(())
     }
 }

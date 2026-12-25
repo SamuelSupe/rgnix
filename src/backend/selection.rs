@@ -1,18 +1,22 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::RwLock};
 
-const HASH_CACHE_SHARDS: usize = 16;
-const HASH_CACHE_SHARD_CAP: usize = 512;
+const HASH_CACHE_SHARDS: usize = 64;
+const HASH_CACHE_SHARD_CAP: usize = 256;
 const SWRR_SUBSET_CACHE_CAP: usize = 64;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct HashCacheShard(RwLock<HashMap<String, usize>>);
 
 #[derive(Debug)]
 pub(super) struct Selection {
     endpoints: Vec<(Endpoint, Arc<State>)>,
     equal_weights: bool,
-    // Sharded exact-assignment cache per Selection generation; cleared automatically
-    // whenever `health_revision` or endpoint membership rebuilds `Selection`.
-    hash_cache: [Mutex<HashMap<String, usize>>; HASH_CACHE_SHARDS],
+    // Cache-line-padded sharded RwLock assignment cache per Selection generation; cleared
+    // automatically whenever `health_revision` or endpoint membership rebuilds `Selection`.
+    hash_cache: [HashCacheShard; HASH_CACHE_SHARDS],
     revision: u64,
     expires: Option<Instant>,
 }
@@ -32,7 +36,7 @@ impl Selection {
         Self {
             endpoints: ready,
             equal_weights,
-            hash_cache: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            hash_cache: std::array::from_fn(|_| HashCacheShard::default()),
             revision,
             expires,
         }
@@ -145,9 +149,7 @@ impl Backend {
         let Some(chosen) = chosen else {
             return Err(current);
         };
-        chosen.1.active.shards[current.slot]
-            .0
-            .fetch_add(1, Ordering::Relaxed);
+        chosen.1.active.inc_slot(current.slot);
         match &mut current.inner {
             super::LeaseInner::Fixed(h) => {
                 h.state.active.dec(current.slot);
@@ -232,11 +234,13 @@ impl Backend {
             }
             return self.lease_fixed(fixed, worker_slot);
         }
-        // P24: Lock-free O(1) equal-weight RoundRobin & lock-free Hash/Sticky selection.
+        // P24: Lock-free O(1) equal-weight RoundRobin, Hash/Sticky, and unbounded LeastConnections.
         if matches!(
             self.options.balance,
             Balance::RoundRobin | Balance::Hash(_) | Balance::Sticky(_)
-        ) {
+        ) || (matches!(self.options.balance, Balance::LeastConnections)
+            && self.options.max_inflight == 0)
+        {
             let revision = self.counters.health_revision.load(Ordering::Acquire);
             let guard = self.fast_selection.load();
             if let Some(selection) = guard.as_ref()
@@ -295,11 +299,13 @@ impl Backend {
             }
             let chosen = swrr_choose_vec(&mut pool.swrr_primary, &selection.endpoints)?;
             self.lease_slot(chosen, worker_slot)
-        } else if matches!(self.options.balance, Balance::Hash(_) | Balance::Sticky(_)) {
+        } else if matches!(self.options.balance, Balance::Hash(_) | Balance::Sticky(_))
+            || self.options.max_inflight == 0
+        {
             drop(pool);
             self.select_from_slot(&selection, key, worker_slot)
         } else {
-            // Least-connections selection and reservation stay under the same lock.
+            // Bounded max_inflight LeastConnections stays under pool lock for exact distribution.
             self.select_from_slot(&selection, key, worker_slot)
         }
     }
@@ -326,7 +332,9 @@ impl Backend {
                     let entry = &eligible[(i + offset) % eligible.len()];
                     let load = entry.1.active.load() as u64;
                     let weight = u64::from(entry.0.weight);
-                    if load * best_weight < best_load * weight {
+                    if u128::from(load) * u128::from(best_weight)
+                        < u128::from(best_load) * u128::from(weight)
+                    {
                         best_entry = entry;
                         best_load = load;
                         best_weight = weight;
@@ -339,7 +347,8 @@ impl Backend {
                 if eligible.len() > 1
                     && key.len() <= 256
                     && let Some(&idx) = selection.hash_cache[shard]
-                        .lock()
+                        .0
+                        .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(key)
                 {
@@ -348,15 +357,27 @@ impl Backend {
                 let mut prefix = Sha256::new();
                 prefix.update(key.as_bytes());
                 prefix.update([0]);
-                let chosen_idx = eligible
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, entry)| (idx, hash_score(&prefix, entry)))
-                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map(|(idx, _)| idx)?;
+                let chosen_idx = if selection.equal_weights {
+                    // For equal positive weights, -ln((u + 1) / (2^64 + 1)) / w is strictly
+                    // decreasing in u, so minimizing score is identical to maximizing u.
+                    eligible
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (_, state))| (idx, hash_u64(&prefix, state)))
+                        .max_by(|(idx_a, a), (idx_b, b)| a.cmp(b).then_with(|| idx_b.cmp(idx_a)))
+                        .map(|(idx, _)| idx)?
+                } else {
+                    eligible
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, entry)| (idx, hash_score(&prefix, entry)))
+                        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(idx, _)| idx)?
+                };
                 if eligible.len() > 1 && key.len() <= 256 {
                     let mut cache = selection.hash_cache[shard]
-                        .lock()
+                        .0
+                        .write()
                         .unwrap_or_else(|e| e.into_inner());
                     if cache.len() >= HASH_CACHE_SHARD_CAP {
                         cache.clear();
@@ -448,9 +469,7 @@ impl Backend {
         worker_slot: Option<usize>,
     ) -> Option<Lease> {
         let slot = self.acquire_slot(worker_slot)?;
-        fixed.state.active.shards[slot]
-            .0
-            .fetch_add(1, Ordering::Relaxed);
+        fixed.state.active.inc_slot(slot);
         Some(Lease {
             address: fixed.endpoint.address,
             slot,
@@ -470,9 +489,7 @@ impl Backend {
         worker_slot: Option<usize>,
     ) -> Option<Lease> {
         let slot = self.acquire_slot(worker_slot)?;
-        chosen.1.active.shards[slot]
-            .0
-            .fetch_add(1, Ordering::Relaxed);
+        chosen.1.active.inc_slot(slot);
         Some(Lease {
             address: chosen.0.address,
             slot,
@@ -484,12 +501,17 @@ impl Backend {
     }
 }
 
-fn hash_score(prefix: &Sha256, (endpoint, state): &(Endpoint, Arc<State>)) -> f64 {
+#[inline]
+fn hash_u64(prefix: &Sha256, state: &State) -> u64 {
     // Preserve the key\0textual-address digest so existing sticky sessions keep their backend.
     let mut hash = prefix.clone();
     hash.update(state.hash_address.as_bytes());
     let bytes = hash.finalize();
-    let value = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+    u64::from_be_bytes(bytes[..8].try_into().unwrap())
+}
+
+fn hash_score(prefix: &Sha256, (endpoint, state): &(Endpoint, Arc<State>)) -> f64 {
+    let value = hash_u64(prefix, state);
     let uniform = (value as f64 + 1.0) / (u64::MAX as f64 + 2.0);
     -uniform.ln() / f64::from(endpoint.weight)
 }

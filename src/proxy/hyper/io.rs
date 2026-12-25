@@ -334,37 +334,41 @@ impl Connection {
         if !self.delivery_active.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = &mut *pending;
-        if pending
-            .deadline
-            .as_mut()
-            .is_some_and(|d| d.as_mut().poll(cx).is_ready())
-        {
-            // These bytes have entered the shared TCP/TLS output queue. Closing
-            // the transport is the only way to stop an overdue final flush.
-            self.failure.store(DELIVERY_TIMEOUT, Ordering::Relaxed);
-            let now = std::time::Instant::now();
-            for request in pending.single.iter_mut().chain(pending.requests.iter_mut()) {
-                if request.deadline().is_some_and(|d| d <= now) {
-                    request.set_error(super::super::error(
-                        504,
-                        "response delivery deadline exceeded",
-                    ));
-                }
-            }
-            let failure = self.failure.load(Ordering::Relaxed);
-            for mut request in pending
-                .single
-                .take()
-                .into_iter()
-                .chain(pending.requests.drain(..))
+        let timed_out = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = &mut *pending;
+            if pending
+                .deadline
+                .as_mut()
+                .is_some_and(|d| d.as_mut().poll(cx).is_ready())
             {
+                // These bytes have entered the shared TCP/TLS output queue. Closing
+                // the transport is the only way to stop an overdue final flush.
+                self.failure.store(DELIVERY_TIMEOUT, Ordering::Relaxed);
+                let now = std::time::Instant::now();
+                for request in pending.single.iter_mut().chain(pending.requests.iter_mut()) {
+                    if request.deadline().is_some_and(|d| d <= now) {
+                        request.set_error(super::super::error(
+                            504,
+                            "response delivery deadline exceeded",
+                        ));
+                    }
+                }
+                let single = pending.single.take();
+                let requests = std::mem::take(&mut pending.requests);
+                pending.deadline = None;
+                self.has_pending.store(false, Ordering::Release);
+                self.delivery_active.store(false, Ordering::Release);
+                Some((single, requests))
+            } else {
+                None
+            }
+        };
+        if let Some((single, requests)) = timed_out {
+            let failure = self.failure.load(Ordering::Relaxed);
+            for mut request in single.into_iter().chain(requests) {
                 request.finish(false, failure);
             }
-            pending.deadline = None;
-            self.has_pending.store(false, Ordering::Release);
-            self.delivery_active.store(false, Ordering::Release);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "response delivery deadline exceeded",
@@ -394,17 +398,20 @@ impl Connection {
         if !self.has_pending.load(Ordering::Acquire) {
             return;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = &mut *pending;
-        pending.deadline = None;
-        self.has_pending.store(false, Ordering::Release);
-        if self.delivery_active.load(Ordering::Relaxed) {
-            self.delivery_active.store(false, Ordering::Release);
-        }
-        if let Some(request) = pending.single.take() {
+        let (single, requests) = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = &mut *pending;
+            pending.deadline = None;
+            self.has_pending.store(false, Ordering::Release);
+            if self.delivery_active.load(Ordering::Relaxed) {
+                self.delivery_active.store(false, Ordering::Release);
+            }
+            (pending.single.take(), std::mem::take(&mut pending.requests))
+        };
+        if let Some(request) = single {
             self.finish_pending_request(request);
         }
-        while let Some(request) = pending.requests.pop_front() {
+        for request in requests {
             self.finish_pending_request(request);
         }
     }
@@ -414,18 +421,23 @@ impl Connection {
         {
             return;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = &mut *pending;
-        let failure = self.failure.load(Ordering::Relaxed);
-        if let Some(mut request) = pending.single.take() {
+        let (single, requests, failure) = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = &mut *pending;
+            let failure = self.failure.load(Ordering::Relaxed);
+            let single = pending.single.take();
+            let requests = std::mem::take(&mut pending.requests);
+            pending.deadline = None;
+            self.has_pending.store(false, Ordering::Release);
+            self.delivery_active.store(false, Ordering::Release);
+            (single, requests, failure)
+        };
+        if let Some(mut request) = single {
             request.finish(false, failure);
         }
-        while let Some(mut request) = pending.requests.pop_front() {
+        for mut request in requests {
             request.finish(false, failure);
         }
-        pending.deadline = None;
-        self.has_pending.store(false, Ordering::Release);
-        self.delivery_active.store(false, Ordering::Release);
     }
     #[cfg(target_os = "linux")]
     fn file_bytes(&self, length: usize) {

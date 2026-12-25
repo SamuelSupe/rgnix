@@ -203,7 +203,7 @@ fn serve_full<'a>(
             ctx.started = started;
         }
         ctx.snapshot =
-            Some(snapshot_override.unwrap_or_else(|| listener.shared.snapshot.load_full()));
+            Some(snapshot_override.unwrap_or_else(|| listener.shared.worker_snapshot().0.clone()));
         ctx.tls_protocol = connection.tls_protocol;
         ctx.tls_cipher = connection.tls_cipher;
         ctx.tls_group = connection.tls_group;
@@ -497,8 +497,9 @@ async fn forward(
         crate::model::ResolvedRoute::Matched(route) => route,
     };
     let mut redirect = false;
-    if snapshot.hyper.as_ref().is_some_and(|p| p.slash_redirects)
-        && ctx.edits.path.is_none()
+    if snapshot.hyper.as_ref().is_some_and(|p| {
+        p.slash_redirects && p.slash_redirect_paths.contains(ctx.request.path.as_str())
+    }) && ctx.edits.path.is_none()
         && !ctx.request.path.ends_with('/')
         && !matches!(route.matcher, PathMatch::Exact(_))
         && !route.matcher.is_regex()
@@ -585,7 +586,9 @@ async fn route_request(
             connection.proxy_address.map(|a| a.ip()),
         )
         .map_err(|_| error(400, "invalid forwarding header"))?;
-    ctx.request.remote_addr = client.to_string();
+    if client != peer.ip() {
+        ctx.request.remote_addr = client.to_string();
+    }
     ctx.scheme = settings
         .identity
         .scheme_with_proxy(
@@ -1113,11 +1116,18 @@ async fn dispatch_request(
                 .with_label_values(&[route_label, "bypassed"])
                 .inc();
         } else {
-            let acquired = match guard.proxy.acquire_plugin(ctx) {
-                Ok(()) => true,
-                Err(err) => {
-                    guard.proxy.handle_plugin_budget_error(ctx, &route, err)?;
-                    false
+            let native_fast_plan = plugin.abi == script::PluginAbi::V1
+                && !plugin.has_response_hook
+                && plugin.fast_request.is_some();
+            let acquired = if native_fast_plan {
+                true
+            } else {
+                match guard.proxy.acquire_plugin(ctx) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        guard.proxy.handle_plugin_budget_error(ctx, &route, err)?;
+                        false
+                    }
                 }
             };
             if acquired {
@@ -1174,60 +1184,36 @@ async fn dispatch_request(
         .get(&name)
         .ok_or_else(|| error(503, "backend unavailable"))?;
     request.headers_mut().remove(header::EXPECT);
-    let mut blocked_trailers: Vec<header::HeaderName> = Vec::new();
-    for h in crate::defense::DEFENSE_PROTECTED_HEADERS {
-        blocked_trailers.push(header::HeaderName::from_static(h));
-    }
-    if let Some(ext) = &settings.security.external {
-        for h in &ext.response_headers {
-            if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
-                blocked_trailers.push(name);
+    let has_trailer_header = request.headers().contains_key(header::TRAILER);
+    let body_has_stream = !request.body().is_end_stream();
+    let blocked_trailers = if has_trailer_header || body_has_stream {
+        if ctx.edits.headers.is_empty() {
+            Some(prepared.full_blocked_trailers.clone())
+        } else {
+            let mut merged =
+                Vec::with_capacity(prepared.full_blocked_trailers.len() + ctx.edits.headers.len());
+            merged.extend_from_slice(&prepared.full_blocked_trailers);
+            for op in &ctx.edits.headers {
+                if let Ok(name) = header::HeaderName::from_bytes(op.name().as_bytes()) {
+                    merged.push(name);
+                }
             }
+            Some(Arc::new(merged))
         }
+    } else {
+        None
+    };
+    let mut trailer = if has_trailer_header {
+        crate::proxy::filter_trailer_header_values(
+            request.headers(),
+            blocked_trailers.as_deref().map_or(&[], Vec::as_slice),
+        )
+    } else {
+        None
+    };
+    if let Some(blocked) = &blocked_trailers {
+        request.body_mut().set_blocked_trailers(blocked.clone());
     }
-    for (h, _) in &settings.request_headers {
-        if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
-            blocked_trailers.push(name);
-        }
-    }
-    if let Some(gw) = &settings.gateway {
-        for h in [
-            "x-rgnix-traffic-type",
-            "x-rgnix-variant",
-            "x-rgnix-service-version",
-            "x-rgnix-exp-id",
-            "x-rgnix-pair-id",
-            "x-rgnix-warmup",
-            "x-rgnix-mirror-readonly",
-            "x-rgnix-mirror",
-            "baggage",
-        ] {
-            blocked_trailers.push(header::HeaderName::from_static(h));
-        }
-        for h in gw
-            .request_headers
-            .set
-            .iter()
-            .chain(&gw.request_headers.add)
-            .map(|h| h.name.as_str())
-            .chain(gw.request_headers.remove.iter().map(String::as_str))
-        {
-            if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
-                blocked_trailers.push(name);
-            }
-        }
-    }
-    for op in &ctx.edits.headers {
-        if let Ok(name) = header::HeaderName::from_bytes(op.name().as_bytes()) {
-            blocked_trailers.push(name);
-        }
-    }
-    let blocked_trailers = Arc::new(blocked_trailers);
-    let mut trailer =
-        crate::proxy::filter_trailer_header_values(request.headers(), &blocked_trailers);
-    request
-        .body_mut()
-        .set_blocked_trailers(blocked_trailers.clone());
     let buffered = settings.proxy_request.buffering
         && !websocket
         && !raw_connect
@@ -1258,9 +1244,10 @@ async fn dispatch_request(
     })?;
     if let super::upload::Replay::Buffered(stored) = &upload {
         if let Some(trailers) = &stored.trailers {
+            let blocked_slice = blocked_trailers.as_deref().map_or(&[][..], Vec::as_slice);
             let names = trailers
                 .keys()
-                .filter(|n| !crate::proxy::is_forbidden_trailer(n) && !blocked_trailers.contains(n))
+                .filter(|n| !crate::proxy::is_forbidden_trailer(n) && !blocked_slice.contains(n))
                 .map(|n| n.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -1516,12 +1503,16 @@ async fn dispatch_request(
         upstream
             .set_nodelay(true)
             .map_err(|e| error(502, e.to_string()))?;
+        let connect_label = listener
+            .shared
+            .telemetry
+            .label("backend", ctx.backend.as_deref().unwrap_or("-"));
         listener
             .shared
             .telemetry
             .traffic
             .upstream_connect
-            .with_label_values(&[ctx.upstream_label.as_deref().unwrap(), "false"])
+            .with_label_values(&[connect_label, "false"])
             .observe(started.elapsed().as_secs_f64());
         guard.upgrade = Some(super::tunnel::Tunnel {
             downstream: downstream_upgrade.unwrap(),
@@ -1541,14 +1532,7 @@ async fn dispatch_request(
         guard.proxy.upstream_headers(&mut header, ctx)?;
         request = Request::from_parts(header, body);
     } else {
-        if ctx.uri.is_some() || ctx.edits.path.is_some() || ctx.edits.query.is_some() {
-            let path = planning::outbound_uri(
-                &ctx.original_uri,
-                &ctx.request,
-                &ctx.edits,
-                &route.matcher,
-                ctx.uri.as_deref(),
-            );
+        if let Some(path) = rewritten_uri.as_deref() {
             *request.uri_mut() = path
                 .parse()
                 .map_err(|_| error(500, "invalid upstream path"))?;
@@ -1566,9 +1550,10 @@ async fn dispatch_request(
             }
         }
         if let Some(trace) = &ctx.trace
-            && trace.enabled
+            && trace.should_inject()
             && let Some(span) = &trace.upstream
         {
+            request.headers_mut().remove("tracestate");
             span.inject(request.headers_mut());
         }
     }
@@ -1747,15 +1732,21 @@ async fn dispatch_request(
     if let Some(span) = ctx.trace.as_mut().and_then(|t| t.upstream.as_mut()) {
         span.status = Some(response.status().as_u16());
     }
-    listener
-        .shared
-        .telemetry
-        .traffic
-        .upstream_headers
-        .observe_with_label_values(
-            &[ctx.upstream_label.as_deref().unwrap()],
-            ctx.upstream_started.unwrap().elapsed().as_secs_f64(),
-        );
+    let headers_elapsed = ctx.upstream_started.unwrap().elapsed();
+    match selected.backend.metrics(&listener.shared.telemetry, &name) {
+        Some(metrics) => metrics
+            .headers
+            .observe_duration_at(listener.worker, headers_elapsed),
+        None => {
+            let label = listener.shared.telemetry.label("backend", &name);
+            listener
+                .shared
+                .telemetry
+                .traffic
+                .upstream_headers
+                .observe_with_label_values(&[label], headers_elapsed.as_secs_f64());
+        }
+    }
     if let Some(session) = cache.as_mut()
         && let Some(stale) = session
             .stale(&settings.proxy, response.status().as_u16(), false, false)
@@ -1799,11 +1790,15 @@ async fn dispatch_request(
     }
     let writer = match cache {
         Some(mut session) => {
-            let preview = guard.proxy.preview_cache_policy_headers(
-                response.status().as_u16(),
-                response.headers(),
-                &mut guard.ctx,
-            )?;
+            let preview = if session.will_store() {
+                guard.proxy.preview_cache_policy_headers(
+                    response.status().as_u16(),
+                    response.headers(),
+                    &mut guard.ctx,
+                )?
+            } else {
+                None
+            };
             let ctx = &guard.ctx;
             if transport_supplies_host && let Some(address) = ctx.upstream_address {
                 session.set_transport_host(
@@ -5317,5 +5312,383 @@ http {{
         );
 
         conn_task.abort();
+    }
+
+    #[tokio::test]
+    async fn plain_cache_fast_path_isolates_namespaced_routes() {
+        let up_addr = spawn_http_mock(|idx, _| {
+            http_resp(
+                "200 OK",
+                "Cache-Control: max-age=60\r\n",
+                &format!("resp-{}", idx + 1),
+            )
+        })
+        .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let zone = test_cache_zone("ns-plain-iso", &cache_dir);
+        let listen_addr = addr("127.0.0.1:18283");
+        let backend = test_backend_with_origins(
+            &[up_addr],
+            "shared-up",
+            "shared-up",
+            crate::backend::Balance::RoundRobin,
+        );
+
+        let make_ns_route = |id: &str, ns: Option<&str>| {
+            let mut settings = test_cache_settings(zone.clone(), |_| {});
+            settings.access_log = None;
+            Arc::new(crate::model::Route {
+                id: id.into(),
+                metrics: Default::default(),
+                namespace: ns.map(str::to_owned),
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::NginxPrefix("/item".into()),
+                action: proxy_action("shared-up"),
+                settings,
+                script: None,
+                plugin_config: None,
+                allowed_backends: Default::default(),
+            })
+        };
+
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![test_listener(listen_addr)]);
+        snapshot.backends.insert("shared-up".into(), backend);
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec!["a.test".into()],
+            ingress: false,
+            default: false,
+            rewrites: vec![],
+            routes: vec![make_ns_route("r-a", Some("ns-a"))],
+        });
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec!["b.test".into()],
+            ingress: false,
+            default: false,
+            rewrites: vec![],
+            routes: vec![make_ns_route("r-b", Some("ns-b"))],
+        });
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec!["plain.test".into()],
+            ingress: false,
+            default: true,
+            rewrites: vec![],
+            routes: vec![make_ns_route("r-plain", None)],
+        });
+        snapshot.reindex();
+
+        let (proxy_addr, listener) =
+            start_test_proxy(crate::runtime::Shared::for_test(snapshot), listen_addr).await;
+
+        // Warm ns-a and confirm plain fast path hits for ns-a.
+        let a1 = test_get(proxy_addr, "/item", "a.test").await;
+        assert!(
+            a1.contains("x-cache: MISS") && a1.ends_with("resp-1"),
+            "{a1}"
+        );
+        assert!(
+            is_plain_fast_path(&listener, "/item", "a.test"),
+            "warm namespaced cache route must hit plain fast path"
+        );
+        let a2 = test_get(proxy_addr, "/item", "a.test").await;
+        assert!(
+            a2.contains("x-cache: HIT") && a2.ends_with("resp-1"),
+            "{a2}"
+        );
+
+        // ns-b shares the cache zone, backend, and URI, so it must NOT see ns-a's cached body.
+        assert!(
+            !is_plain_fast_path(&listener, "/item", "b.test"),
+            "unwarmed ns-b must miss plain fast path instead of leaking ns-a"
+        );
+        let b1 = test_get(proxy_addr, "/item", "b.test").await;
+        assert!(
+            b1.contains("x-cache: MISS") && b1.ends_with("resp-2"),
+            "{b1}"
+        );
+        assert!(is_plain_fast_path(&listener, "/item", "b.test"));
+        let b2 = test_get(proxy_addr, "/item", "b.test").await;
+        assert!(
+            b2.contains("x-cache: HIT") && b2.ends_with("resp-2"),
+            "{b2}"
+        );
+
+        // Unscoped route (namespace: None) must also remain isolated from ns-a and ns-b.
+        let p1 = test_get(proxy_addr, "/item", "plain.test").await;
+        assert!(
+            p1.contains("x-cache: MISS") && p1.ends_with("resp-3"),
+            "{p1}"
+        );
+        assert!(is_plain_fast_path(&listener, "/item", "plain.test"));
+        let p2 = test_get(proxy_addr, "/item", "plain.test").await;
+        assert!(
+            p2.contains("x-cache: HIT") && p2.ends_with("resp-3"),
+            "{p2}"
+        );
+
+        // Re-verify ns-a still serves its own cached entry.
+        let a3 = test_get(proxy_addr, "/item", "a.test").await;
+        assert!(
+            a3.contains("x-cache: HIT") && a3.ends_with("resp-1"),
+            "{a3}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_v2_response_plugin_runs_once_per_request_with_and_without_cache() {
+        use wasm_encoder::{
+            CodeSection, CustomSection, ExportKind, ExportSection, Function, FunctionSection,
+            ImportSection, Instruction as I, MemorySection, MemoryType, Module, TypeSection,
+            ValType,
+        };
+
+        let up_addr = spawn_http_mock(|_, _| {
+            http_resp("200 OK", "Cache-Control: max-age=60\r\n", "origin-ok")
+        })
+        .await;
+
+        let mut wm = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I32]);
+        wm.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "rgnix_v2",
+            "decide_pass",
+            wasm_encoder::EntityType::Function(0),
+        );
+        wm.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0); // on_request
+        funcs.function(0); // on_response
+        wm.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        wm.section(&mems);
+
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("on_request", ExportKind::Func, 1);
+        exports.export("on_response", ExportKind::Func, 2);
+        wm.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut on_req = Function::new([]);
+        on_req.instruction(&I::Call(0));
+        on_req.instruction(&I::End);
+        code.function(&on_req);
+
+        let mut on_resp = Function::new([]);
+        on_resp.instruction(&I::Unreachable);
+        on_resp.instruction(&I::End);
+        code.function(&on_resp);
+        wm.section(&code);
+
+        wm.section(&CustomSection {
+            name: "rgnix.abi".into(),
+            data: b"2".as_slice().into(),
+        });
+        let wasm_bytes = wm.finish();
+
+        let listen_addr = addr("127.0.0.1:18284");
+        let cache_dir = tempfile::tempdir().unwrap();
+        let zone = test_cache_zone("v2-fail-once", &cache_dir);
+
+        let mut snapshot = test_snapshot(
+            listen_addr,
+            vec![(
+                "up",
+                test_backend_with_origins(
+                    &[up_addr],
+                    "up",
+                    "up",
+                    crate::backend::Balance::RoundRobin,
+                ),
+            )],
+            vec![],
+        );
+        let shared = crate::runtime::Shared::for_test_plugins(snapshot.clone(), 4);
+        let trap_script = shared.compiler.from_bytes(&wasm_bytes, true).unwrap();
+
+        let mut plain_settings = crate::model::Settings::default();
+        plain_settings.script_policy.on_error = crate::model::ScriptErrorMode::FailClosed;
+        let mut cached_settings = test_cache_settings(zone, |_| {});
+        cached_settings.script_policy.on_error = crate::model::ScriptErrorMode::FailClosed;
+
+        snapshot.hosts[0].routes = vec![
+            Arc::new(crate::model::Route {
+                id: "v2-trap-plain".into(),
+                metrics: Default::default(),
+                namespace: None,
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::NginxPrefix("/plain".into()),
+                action: proxy_action("up"),
+                settings: plain_settings,
+                script: Some(trap_script.clone()),
+                plugin_config: None,
+                allowed_backends: Default::default(),
+            }),
+            Arc::new(crate::model::Route {
+                id: "v2-trap-cached".into(),
+                metrics: Default::default(),
+                namespace: None,
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::NginxPrefix("/cached".into()),
+                action: proxy_action("up"),
+                settings: cached_settings,
+                script: Some(trap_script),
+                plugin_config: None,
+                allowed_backends: Default::default(),
+            }),
+        ];
+        snapshot.reindex();
+        shared.publish(snapshot).unwrap();
+
+        let (proxy_addr, _listener) = start_test_proxy(shared.clone(), listen_addr).await;
+
+        let r_plain = test_get(proxy_addr, "/plain", "test").await;
+        assert!(r_plain.starts_with("HTTP/1.1 500"), "{r_plain}");
+        let plain_errors = shared
+            .telemetry
+            .plugin_evaluations
+            .with_label_values(&["v2-trap-plain", "error"])
+            .get();
+        assert_eq!(
+            plain_errors, 1,
+            "FailClosed on_response trap without cache must run once, not again on the 500 error"
+        );
+
+        let r_cached = test_get(proxy_addr, "/cached", "test").await;
+        assert!(r_cached.starts_with("HTTP/1.1 500"), "{r_cached}");
+        let cached_errors = shared
+            .telemetry
+            .plugin_evaluations
+            .with_label_values(&["v2-trap-cached", "error"])
+            .get();
+        assert_eq!(
+            cached_errors, 1,
+            "FailClosed on_response trap during cache preview must run once, not again on the 500 error"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_fast_path_emits_combined_and_json_access_logs() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let combined_path = log_dir.path().join("combined.log");
+        let json_path = log_dir.path().join("json.log");
+        let listen_addr = addr("127.0.0.1:18285");
+
+        let mut combined_settings = crate::model::Settings {
+            access_log: Some(combined_path.clone()),
+            ..Default::default()
+        };
+        combined_settings.log_policy.json = false;
+        let mut json_settings = crate::model::Settings {
+            access_log: Some(json_path.clone()),
+            ..Default::default()
+        };
+        json_settings.log_policy.json = true;
+
+        let routes = vec![
+            test_route(
+                "r-combined",
+                PathMatch::Exact("/combined".into()),
+                Action::Return {
+                    status: 200,
+                    text: "ok-combined".into(),
+                },
+                combined_settings,
+            ),
+            test_route(
+                "r-json",
+                PathMatch::Exact("/json".into()),
+                Action::Return {
+                    status: 201,
+                    text: "ok-json".into(),
+                },
+                json_settings,
+            ),
+        ];
+        let (proxy_addr, listener) = start_routes_proxy(listen_addr, vec![], routes).await;
+
+        assert!(
+            is_plain_fast_path(&listener, "/combined", "log.test"),
+            "access_log combined route without script must stay on plain fast path"
+        );
+        assert!(
+            is_plain_fast_path(&listener, "/json", "log.test"),
+            "access_log json route without script must stay on plain fast path"
+        );
+
+        let r1 = test_get_headers(
+            proxy_addr,
+            "/combined?token=secret123&x=1",
+            "log.test",
+            "User-Agent: plain-ua\r\nReferer: https://ref.test/?api_key=k\r\n",
+        )
+        .await;
+        assert!(
+            r1.starts_with("HTTP/1.1 200 OK") && r1.ends_with("ok-combined"),
+            "{r1}"
+        );
+
+        let r2 = test_get_headers(
+            proxy_addr,
+            "/json?token=secret456",
+            "log.test",
+            "User-Agent: plain-json-ua\r\n",
+        )
+        .await;
+        assert!(
+            r2.starts_with("HTTP/1.1 201") && r2.ends_with("ok-json"),
+            "{r2}"
+        );
+
+        let wait_log = |p: std::path::PathBuf| async move {
+            for _ in 0..40 {
+                if let Ok(s) = std::fs::read_to_string(&p)
+                    && !s.trim().is_empty()
+                {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            std::fs::read_to_string(&p).unwrap_or_default()
+        };
+        let combined_line = wait_log(combined_path).await;
+        assert!(
+            combined_line.contains("\"GET /combined?token=[REDACTED]&x=1 HTTP/1.1\" 200 11")
+                && combined_line.contains("\"https://ref.test/?api_key=[REDACTED]\"")
+                && combined_line.contains("\"plain-ua\"")
+                && combined_line.contains("route=\"r-combined\""),
+            "unexpected combined log line: {combined_line}"
+        );
+        let json_line = wait_log(json_path).await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_line.trim()).expect("valid JSON access log");
+        assert_eq!(parsed["method"], "GET");
+        assert_eq!(parsed["uri"], "/json?token=[REDACTED]");
+        assert_eq!(parsed["protocol"], "HTTP/1.1");
+        assert_eq!(parsed["status"], 201);
+        assert_eq!(parsed["bytes"], 7);
+        assert_eq!(parsed["route"], "r-json");
+        assert_eq!(parsed["user_agent"], "plain-json-ua");
+        assert_eq!(parsed["trace_sampled"], false);
+        assert!(parsed["grpc_status"].is_null());
     }
 }

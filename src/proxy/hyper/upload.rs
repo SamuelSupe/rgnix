@@ -100,13 +100,18 @@ impl Replay {
         let mut trailers = None;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| counts.request_error(true, "incomplete request body"))?;
-            if let Some(values) = frame.trailers_ref() {
-                trailers = Some(values.clone());
+            if frame.is_trailers() {
+                if let Ok(values) = frame.into_trailers() {
+                    trailers = Some(values);
+                }
                 continue;
             }
             let Ok(bytes) = frame.into_data() else {
                 continue;
             };
+            if bytes.is_empty() {
+                continue;
+            }
             length += bytes.len() as u64;
             if disk.is_none() && memory.len().saturating_add(bytes.len()) <= policy.buffer_size {
                 memory.extend_from_slice(&bytes);
@@ -169,8 +174,7 @@ impl Replay {
             counts,
         })))
     }
-    #[cfg(test)]
-    pub fn can_retry(&self) -> bool {
+    pub(crate) fn can_retry(&self) -> bool {
         match self {
             Self::Empty => true,
             Self::Buffered(_) => true,
@@ -258,7 +262,10 @@ impl Replay {
                 )
             }
             Self::Streaming(state) => {
-                return Self::streaming_body(state, state.lock().unwrap());
+                return Self::streaming_body(
+                    state,
+                    state.lock().unwrap_or_else(|e| e.into_inner()),
+                );
             }
         };
         // Client accounting and upload deadlines belong to the original body;
@@ -275,7 +282,7 @@ struct Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == self.generation {
             state.waiting = None;
             if !state.started {
@@ -294,7 +301,7 @@ impl Body for Stream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation != self.generation {
             return Poll::Ready(None);
         }
@@ -314,7 +321,7 @@ impl Body for Stream {
         Poll::Ready(frame)
     }
     fn size_hint(&self) -> SizeHint {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == self.generation {
             state.body.size_hint()
         } else {
@@ -322,7 +329,7 @@ impl Body for Stream {
         }
     }
     fn is_end_stream(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation != self.generation || state.body.is_end_stream()
     }
 }

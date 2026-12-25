@@ -3,6 +3,7 @@ use crate::{
     script::{Edits, RequestData},
 };
 
+#[cfg(test)]
 pub(crate) fn outbound_uri(
     original: &str,
     request: &RequestData,

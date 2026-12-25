@@ -963,3 +963,77 @@ fn retry_excluding_failed_primary_distributes_smoothly_across_101_to_100_backups
     }
     assert_eq!((post_primary_a, post_primary_b), (4, 4));
 }
+
+#[test]
+fn equal_weight_hash_matches_weighted_log_formula_exactly() {
+    for weight in [1u32, 7] {
+        let endpoints: Vec<Endpoint> = (1..=50)
+            .map(|i| Endpoint {
+                address: format!("10.0.0.{i}:8080").parse().unwrap(),
+                weight,
+            })
+            .collect();
+        for balance in [
+            Balance::Hash(Key::Header("x-user".into())),
+            Balance::Sticky("session".into()),
+        ] {
+            let mut backend = Backend::new(endpoints.clone(), false, "eq".into(), "eq".into());
+            backend.options.balance = balance;
+            let backend = Arc::new(backend);
+            for i in 0..1000 {
+                let key = format!("user-session-{i}");
+                assert_eq!(
+                    backend.select(&key).map(|l| l.address),
+                    legacy_choice(&key, &endpoints),
+                    "weight={weight} key={key}"
+                );
+            }
+            assert_eq!(backend.counters.active.load(), 0);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_sticky_hash_concurrent_8t() {
+    let endpoints: Vec<Endpoint> = (1..=20)
+        .map(|i| Endpoint {
+            address: format!("10.0.0.{i}:8080").parse().unwrap(),
+            weight: 1,
+        })
+        .collect();
+    let mut backend = Backend::new(endpoints, false, "sticky".into(), "sticky".into());
+    backend.options.balance = Balance::Sticky("session".into());
+    let backend = Arc::new(backend);
+    let keys: Arc<Vec<String>> = Arc::new((0..64).map(|i| format!("sess-hot-{i:03}")).collect());
+    let threads = 8usize;
+    let ops_per_thread = 50_000usize;
+    let start = std::time::Instant::now();
+    let handles: Vec<_> = (0..threads)
+        .map(|t| {
+            let backend = backend.clone();
+            let keys = keys.clone();
+            std::thread::spawn(move || {
+                let mut ok = 0usize;
+                for i in 0..ops_per_thread {
+                    let key = &keys[(t * 13 + i) & 63];
+                    if let Some(lease) = backend.select(key) {
+                        ok += 1;
+                        drop(lease);
+                    }
+                }
+                ok
+            })
+        })
+        .collect();
+    let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let elapsed = start.elapsed();
+    assert_eq!(total, threads * ops_per_thread);
+    let ops = (threads * ops_per_thread) as f64;
+    println!(
+        "BENCH sticky_hash_concurrent_8t: total={:.3} ms ({:.4} us/op, {:.2} Mops/s)",
+        elapsed.as_secs_f64() * 1e3,
+        elapsed.as_secs_f64() * 1e6 / ops,
+        ops / elapsed.as_secs_f64() / 1e6
+    );
+}
