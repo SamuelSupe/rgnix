@@ -1,13 +1,44 @@
 use super::{
     Decision, HeaderOp, Host, MAX_HOST_BYTES_V2, ReplySpec, effective_cookie_find,
     effective_header_count, effective_header_nth_bytes, effective_resp_header_count,
-    effective_resp_header_nth_bytes, validate_header_edit_for, validate_rewrite_uri,
+    effective_resp_header_nth_bytes, fast::query_arg_fast, validate_header_edit_for,
+    validate_rewrite_uri,
 };
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use wasmtime::{Caller, Engine, Linker, Memory};
+
+/// General arbitrary-key-length RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero heap allocation,
+/// avoids OpenSSL EVP `PKey::hmac` + `Signer::new` heap allocations on every v2 host call).
+#[inline]
+fn hmac_sha256_any_key(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
 
 pub const MODULE: &str = "rgnix_v2";
 const BASE_HOST_FUEL: u64 = 20;
@@ -517,9 +548,8 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             let cap = oc as usize;
             let d = caller.data();
             let query = d.outcome.edits.query.as_deref().unwrap_or(&d.request.query);
-            let found = url::form_urlencoded::parse(query.as_bytes())
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| CopyOrTooSmall::from_slice(v.as_bytes(), cap));
+            let found =
+                query_arg_fast(query, name).map(|v| CopyOrTooSmall::from_slice(v.as_bytes(), cap));
             write_optional_capped(&mut caller, op, oc, found)
         },
     )?;
@@ -591,27 +621,23 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
                 offset >= 0 && out_ptr >= 0 && out_cap >= 0,
                 "negative req_body_read argument"
             );
-            let slice = {
-                let Some(body) = caller.data().request.body.as_ref() else {
-                    charge_fuel(&mut caller, 0, 0)?;
-                    return Ok(-1);
-                };
-                let off = offset as usize;
-                if off >= body.bytes.len() {
-                    Vec::new()
-                } else {
-                    let end = off.saturating_add(out_cap as usize).min(body.bytes.len());
-                    body.bytes[off..end].to_vec()
-                }
+            let Some(body_bytes) = caller.data().request.body.as_ref().map(|b| b.bytes.clone())
+            else {
+                charge_fuel(&mut caller, 0, 0)?;
+                return Ok(-1);
+            };
+            let off = offset as usize;
+            let slice = if off >= body_bytes.len() {
+                &[][..]
+            } else {
+                let end = off.saturating_add(out_cap as usize).min(body_bytes.len());
+                &body_bytes[off..end]
             };
             charge_fuel(&mut caller, slice.len(), 0)?;
             if !slice.is_empty() {
-                let memory = caller
-                    .get_export("memory")
-                    .and_then(|e| e.into_memory())
-                    .context("rgnix_v2 import requires an exported memory")?;
+                let memory = guest_memory(&mut caller)?;
                 memory
-                    .write(&mut caller, out_ptr as usize, &slice)
+                    .write(&mut caller, out_ptr as usize, slice)
                     .context("guest memory write out of bounds")?;
             }
             Ok(slice.len() as i64)
@@ -669,14 +695,14 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
                 return write_guest_buf(&mut caller, out_ptr, out_cap, &json_cfg);
             }
             let slice = if off >= json_cfg.len() {
-                Vec::new()
+                &[][..]
             } else {
                 let end = off.saturating_add(out_cap as usize).min(json_cfg.len());
-                json_cfg[off..end].to_vec()
+                &json_cfg[off..end]
             };
             charge_fuel(&mut caller, slice.len(), 0)?;
             if !slice.is_empty() {
-                write_guest_fixed(&mut caller, out_ptr, &slice)?;
+                write_guest_fixed(&mut caller, out_ptr, slice)?;
             }
             Ok(slice.len() as i64)
         },
@@ -866,8 +892,6 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             let work_bytes = {
                 let text_bytes = guest_slice(mem, &caller, text_ptr, text_len, 65536)?;
                 let pat_bytes = guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?;
-                std::str::from_utf8(text_bytes).context("guest string is not valid UTF-8")?;
-                std::str::from_utf8(pat_bytes).context("guest string is not valid UTF-8")?;
                 text_bytes
                     .len()
                     .saturating_add(pat_bytes.len().saturating_mul(4))
@@ -875,9 +899,11 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             charge_fuel(&mut caller, work_bytes, 500)?;
             let (compiled_fresh, matched) = {
                 let text =
-                    std::str::from_utf8(guest_slice(mem, &caller, text_ptr, text_len, 65536)?)?;
+                    std::str::from_utf8(guest_slice(mem, &caller, text_ptr, text_len, 65536)?)
+                        .context("guest string is not valid UTF-8")?;
                 let pattern =
-                    std::str::from_utf8(guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?)?;
+                    std::str::from_utf8(guest_slice(mem, &caller, pat_ptr, pat_len, 4096)?)
+                        .context("guest string is not valid UTF-8")?;
                 let (re, fresh) = crate::regex_util::cached_arc_with_status(pattern, false)?;
                 (fresh, re.is_match(text))
             };
@@ -908,13 +934,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             let mac = {
                 let key = guest_slice(mem, &caller, key_ptr, key_len, 8192)?;
                 let msg = guest_slice(mem, &caller, msg_ptr, msg_len, 65536)?;
-                let pkey = PKey::hmac(key)?;
-                let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
-                signer.update(msg)?;
-                let mut out = [0u8; 32];
-                let written = signer.sign(&mut out)?;
-                ensure!(written == 32, "unexpected HMAC-SHA256 digest size");
-                out
+                hmac_sha256_any_key(key, msg)
             };
             write_guest_fixed(&mut caller, out32_ptr, &mac)?;
             Ok(0)
@@ -1057,6 +1077,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
     Ok(linker)
 }
 
+#[cfg(test)]
 pub fn make_legacy_response_map(headers: &http::HeaderMap) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in headers {
@@ -1716,6 +1737,34 @@ mod tests {
             script.eval_request_fast(Arc::default(), None)?.decision,
             Decision::Pass
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn hmac_sha256_any_key_matches_openssl_across_key_lengths() -> Result<()> {
+        let msg = b"the quick brown fox jumps over the lazy dog";
+        for key_len in [1usize, 6, 32, 64, 65, 128, 200] {
+            let key: Vec<u8> = (0..key_len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            let got = hmac_sha256_any_key(&key, msg);
+            let pkey = PKey::hmac(&key)?;
+            let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
+            signer.update(msg)?;
+            let expected = signer.sign_to_vec()?;
+            assert_eq!(
+                got.as_slice(),
+                expected.as_slice(),
+                "mismatch at key_len={key_len}"
+            );
+        }
+        // RFC 2104 empty-key HMAC-SHA256("", "") == b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad
+        let empty = hmac_sha256_any_key(b"", b"");
+        let empty_hex: String = empty.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            empty_hex,
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        );
         Ok(())
     }
 }

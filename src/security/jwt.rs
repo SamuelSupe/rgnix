@@ -6,9 +6,10 @@ use jsonwebtoken::{
 };
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -16,12 +17,28 @@ use std::{
 
 const JWT_CACHE_SHARDS: usize = 16;
 const JWT_CACHE_SHARD_CAP: usize = 256;
+const TLS_JWT_CACHE_CAP: usize = 4;
+
+static NEXT_JWT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct CachedJwt {
     jwks_gen: u64,
     exp: i64,
     nbf: Option<i64>,
-    claims: BTreeMap<String, String>,
+    claims: Arc<BTreeMap<String, String>>,
+}
+
+struct TlsJwtEntry {
+    jwt_id: u64,
+    jwks_gen: u64,
+    exp: i64,
+    nbf: Option<i64>,
+    token: String,
+    claims: Arc<BTreeMap<String, String>>,
+}
+
+thread_local! {
+    static TLS_JWT_CACHE: RefCell<Vec<TlsJwtEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -48,11 +65,12 @@ pub struct Spec {
     pub algorithm: String,
 }
 pub struct Jwt {
+    id: u64,
     pub spec: Spec,
     digest: String,
     keys: ArcSwap<Keys>,
     jwks_generation: AtomicU64,
-    verified_cache: [Mutex<HashMap<[u8; 32], CachedJwt>>; JWT_CACHE_SHARDS],
+    verified_cache: [RwLock<HashMap<[u8; 32], CachedJwt>>; JWT_CACHE_SHARDS],
     next_refresh_ns: AtomicU64,
     last_refreshed_ns: AtomicU64,
 }
@@ -123,16 +141,21 @@ impl Jwt {
         let now_ns = monotonic_ns();
         use sha2::Digest;
         Ok(Arc::new(Self {
+            id: NEXT_JWT_ID.fetch_add(1, Ordering::Relaxed),
             spec,
             digest: format!("{:x}", sha2::Sha256::digest(bytes)),
             keys: ArcSwap::from_pointee(keys),
             jwks_generation: AtomicU64::new(1),
-            verified_cache: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            verified_cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             next_refresh_ns: AtomicU64::new(now_ns.saturating_add(30_000_000_000)),
             last_refreshed_ns: AtomicU64::new(now_ns),
         }))
     }
     pub fn verify(&self, token: &str) -> Result<BTreeMap<String, String>> {
+        self.verify_arc(token).map(|claims| (*claims).clone())
+    }
+
+    pub fn verify_arc(&self, token: &str) -> Result<Arc<BTreeMap<String, String>>> {
         ensure!(token.len() <= 16384, "JWT exceeds 16 KiB");
         if self.spec.source.starts_with("https://") {
             let last_ns = self.last_refreshed_ns.load(Ordering::Acquire);
@@ -141,20 +164,43 @@ impl Jwt {
                 "JWKS is stale"
             );
         }
-        // P30: Sharded verified-token cache avoids repeating asymmetric RS256/ES256
-        // signature verification on identical valid Bearer tokens before expiry.
+        let jwks_gen = self.jwks_generation.load(Ordering::Acquire);
+        let now = now_unix_secs();
+        // L1 thread-local exact-token cache: skips SHA-256 and cross-core lock contention
+        // on hot valid Bearer tokens while respecting jwks_gen, exp, nbf, and staleness.
+        let tls_hit = TLS_JWT_CACHE.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            if let Some(pos) = entries
+                .iter()
+                .position(|e| e.jwt_id == self.id && e.token == token)
+            {
+                let e = &entries[pos];
+                if e.jwks_gen == jwks_gen && now < e.exp && e.nbf.is_none_or(|n| now >= n) {
+                    let claims = Arc::clone(&e.claims);
+                    if pos > 0 {
+                        entries.swap(0, pos);
+                    }
+                    return Some(claims);
+                }
+                entries.swap_remove(pos);
+            }
+            None
+        });
+        if let Some(claims) = tls_hit {
+            return Ok(claims);
+        }
+        // L2 sharded verified-token cache (RwLock allows concurrent readers across workers).
         use sha2::Digest;
         let token_hash: [u8; 32] = sha2::Sha256::digest(token.as_bytes()).into();
         let shard = (token_hash[0] as usize) & (JWT_CACHE_SHARDS - 1);
-        let jwks_gen = self.jwks_generation.load(Ordering::Acquire);
-        let now = now_unix_secs();
-        if let Some(claims) = self.verified_cache[shard]
-            .lock()
+        let l2_hit = self.verified_cache[shard]
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&token_hash)
             .filter(|c| c.jwks_gen == jwks_gen && now < c.exp && c.nbf.is_none_or(|n| now >= n))
-            .map(|c| c.claims.clone())
-        {
+            .map(|c| (c.exp, c.nbf, Arc::clone(&c.claims)));
+        if let Some((exp, nbf, claims)) = l2_hit {
+            Self::insert_tls(self.id, jwks_gen, exp, nbf, token, &claims);
             return Ok(claims);
         }
         let header = decode_header(token)?;
@@ -190,12 +236,14 @@ impl Jwt {
             );
             claims.insert(key, value);
         }
+        let claims = Arc::new(claims);
         if let Some(exp) = exp
             && now < exp
             && nbf.is_none_or(|n| now >= n)
         {
+            Self::insert_tls(self.id, jwks_gen, exp, nbf, token, &claims);
             let mut cache = self.verified_cache[shard]
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             if cache.len() >= JWT_CACHE_SHARD_CAP {
                 cache.retain(|_, v| v.jwks_gen == jwks_gen && now < v.exp);
@@ -209,11 +257,39 @@ impl Jwt {
                     jwks_gen,
                     exp,
                     nbf,
-                    claims: claims.clone(),
+                    claims: Arc::clone(&claims),
                 },
             );
         }
         Ok(claims)
+    }
+
+    #[inline]
+    fn insert_tls(
+        jwt_id: u64,
+        jwks_gen: u64,
+        exp: i64,
+        nbf: Option<i64>,
+        token: &str,
+        claims: &Arc<BTreeMap<String, String>>,
+    ) {
+        TLS_JWT_CACHE.with(|cell| {
+            let mut entries = cell.borrow_mut();
+            if entries.len() >= TLS_JWT_CACHE_CAP {
+                entries.pop();
+            }
+            entries.insert(
+                0,
+                TlsJwtEntry {
+                    jwt_id,
+                    jwks_gen,
+                    exp,
+                    nbf,
+                    token: token.to_owned(),
+                    claims: Arc::clone(claims),
+                },
+            );
+        });
     }
     pub async fn refresh(&self) {
         if !self.spec.source.starts_with("https://") {
@@ -359,3 +435,68 @@ impl Keys {
 }
 
 use std::io::Read;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_tls_cache_isolates_distinct_instances_and_respects_jwks_generation() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let priv_pem = rsa.private_key_to_pem().unwrap();
+        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).unwrap();
+        let b64 = |b: &[u8]| {
+            openssl::base64::encode_block(b)
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_owned()
+        };
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "k1",
+                "alg": "RS256",
+                "n": b64(&rsa.n().to_vec()),
+                "e": b64(&rsa.e().to_vec()),
+            }]
+        });
+        let jwks_bytes = serde_json::to_vec(&jwks).unwrap();
+        let make_spec = |aud: &str| Spec {
+            source: "inline.json".into(),
+            issuer: "https://iss.test".into(),
+            audience: aud.into(),
+            algorithm: "RS256".into(),
+        };
+        let jwt_a = Jwt::from_bytes(make_spec("aud-a"), &jwks_bytes).unwrap();
+        let jwt_b = Jwt::from_bytes(make_spec("aud-b"), &jwks_bytes).unwrap();
+        let exp = now_unix_secs() + 300;
+        let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+        hdr.kid = Some("k1".into());
+        let tok = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://iss.test",
+                "aud": "aud-a",
+                "sub": "user-1",
+                "exp": exp,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+
+        // First call populates L2 & TLS L1; second call hits TLS L1 via `verify_arc`.
+        let c1 = jwt_a.verify_arc(&tok).unwrap();
+        let c2 = jwt_a.verify_arc(&tok).unwrap();
+        assert!(Arc::ptr_eq(&c1, &c2));
+        assert_eq!(c1.get("sub").map(String::as_str), Some("user-1"));
+
+        // Distinct Jwt instance with different audience MUST NOT hit jwt_a's TLS L1 cache.
+        assert!(jwt_b.verify_arc(&tok).is_err());
+
+        // Bumping jwks_generation invalidates TLS L1 cache entry cleanly.
+        jwt_a.jwks_generation.fetch_add(1, Ordering::AcqRel);
+        let c3 = jwt_a.verify_arc(&tok).unwrap();
+        assert_eq!(c3.get("sub").map(String::as_str), Some("user-1"));
+    }
+}

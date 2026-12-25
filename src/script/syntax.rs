@@ -1,4 +1,5 @@
 use anyhow::{Result, bail, ensure};
+use std::borrow::Cow;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -30,8 +31,8 @@ pub struct Function {
     pub stmt_locations: Vec<(usize, usize)>,
 }
 #[derive(Clone, Debug)]
-struct Token {
-    value: String,
+struct Token<'a> {
+    value: Cow<'a, str>,
     string: bool,
     line: usize,
     col: usize,
@@ -61,14 +62,15 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
     let mut functions = vec![];
     let mut seen_functions = std::collections::HashSet::new();
     while !parser.at("<eof>") {
-        let fn_tok = parser.tokens[parser.pos].clone();
+        let (fn_line, fn_col) = (
+            parser.tokens[parser.pos].line,
+            parser.tokens[parser.pos].col,
+        );
         parser.expect("function")?;
         let name = parser.ident()?;
         ensure!(
             seen_functions.insert(name.clone()),
-            "{}:{}: duplicate function {name}",
-            fn_tok.line,
-            fn_tok.col
+            "{fn_line}:{fn_col}: duplicate function {name}",
         );
         parser.expect("(")?;
         let mut params = vec![];
@@ -77,9 +79,7 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
                 let p = parser.ident()?;
                 ensure!(
                     !params.contains(&p),
-                    "{}:{}: duplicate parameter {p}",
-                    fn_tok.line,
-                    fn_tok.col
+                    "{fn_line}:{fn_col}: duplicate parameter {p}",
                 );
                 params.push(p);
                 if !parser.eat(",") {
@@ -96,8 +96,8 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
             name,
             params,
             body,
-            line: fn_tok.line,
-            col: fn_tok.col,
+            line: fn_line,
+            col: fn_col,
             stmt_locations,
         });
     }
@@ -111,37 +111,76 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
     })
 }
 
-fn lex(source: &str) -> Result<Vec<Token>> {
-    let mut it = source.chars().peekable();
-    let (mut line, mut col) = (1, 1);
-    let mut out = vec![];
-    while let Some(c) = it.next() {
-        let (start_line, start_col) = (line, col);
-        col += 1;
-        if c == '\n' {
+fn lex(source: &str) -> Result<Vec<Token<'_>>> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let (mut line, mut col) = (1usize, 1usize);
+    let mut out = Vec::with_capacity((len / 4).clamp(16, 4096));
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            i += 1;
             line += 1;
             col = 1;
             continue;
         }
-        if c.is_whitespace() {
+        if matches!(b, b' ' | b'\t' | b'\r' | 0x0B | 0x0C) {
+            i += 1;
+            col += 1;
             continue;
         }
-        if c == '-' && it.peek() == Some(&'-') {
-            it.next();
-            col += 1;
-            while it.peek().is_some_and(|c| *c != '\n') {
-                it.next();
-                col += 1;
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            col += 2;
+            if let Some(nl) = memchr::memchr(b'\n', &bytes[i..]) {
+                i += nl;
+                // Next loop iteration will consume '\n' and reset col = 1.
+            } else {
+                col += source[i..].chars().count();
+                i = len;
             }
             continue;
         }
-        let string = c == '\'' || c == '"';
-        let mut value = String::new();
-        if string {
+        let (start_line, start_col) = (line, col);
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            col += 1;
+            let content_start = i;
+            if let Some(rel) = memchr::memchr3(quote, b'\\', b'\n', &bytes[i..]) {
+                let hit = bytes[i + rel];
+                if hit == quote {
+                    let s = &source[content_start..i + rel];
+                    col += if s.is_ascii() {
+                        s.len() + 1
+                    } else {
+                        s.chars().count() + 1
+                    };
+                    i += rel + 1;
+                    out.push(Token {
+                        value: Cow::Borrowed(s),
+                        string: true,
+                        line: start_line,
+                        col: start_col,
+                    });
+                    ensure!(out.len() <= 65536, "too many tokens");
+                    continue;
+                }
+                if hit == b'\n' {
+                    bail!("{start_line}:{start_col}: string must not span lines");
+                }
+            } else {
+                bail!("{start_line}:{start_col}: unterminated string");
+            }
+            // Escaped string slow path.
+            let mut value = String::new();
             let mut closed = false;
-            while let Some(next) = it.next() {
+            let mut it = source[content_start..].char_indices();
+            while let Some((off, next)) = it.next() {
                 col += 1;
-                if next == c {
+                if next as u32 == quote as u32 {
+                    i = content_start + off + 1;
                     closed = true;
                     break;
                 }
@@ -149,7 +188,7 @@ fn lex(source: &str) -> Result<Vec<Token>> {
                     bail!("{start_line}:{start_col}: string must not span lines");
                 }
                 if next == '\\' {
-                    let escaped = it
+                    let (_, escaped) = it
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("{line}:{col}: incomplete escape"))?;
                     col += 1;
@@ -167,38 +206,79 @@ fn lex(source: &str) -> Result<Vec<Token>> {
                 }
             }
             ensure!(closed, "{start_line}:{start_col}: unterminated string");
-        } else {
-            value.push(c);
-            if c.is_ascii_alphanumeric() || c == '_' {
-                while it
-                    .peek()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-                {
-                    value.push(it.next().unwrap());
-                    col += 1;
-                }
-            } else if let Some(next) = it.peek() {
-                let pair = format!("{c}{next}");
-                if ["==", "~=", "<=", ">=", ".."].contains(&pair.as_str()) {
-                    value.push(it.next().unwrap());
-                    col += 1;
-                }
-            }
-            ensure!(
-                c.is_ascii_alphanumeric() || c == '_' || "()+-*/%=~<>.,;".contains(c),
-                "{line}:{col}: unexpected character {c}"
-            );
+            out.push(Token {
+                value: Cow::Owned(value),
+                string: true,
+                line: start_line,
+                col: start_col,
+            });
+            ensure!(out.len() <= 65536, "too many tokens");
+            continue;
         }
-        out.push(Token {
-            value,
-            string,
-            line: start_line,
-            col: start_col,
-        });
-        ensure!(out.len() <= 65536, "too many tokens");
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            col += i - start;
+            out.push(Token {
+                value: Cow::Borrowed(&source[start..i]),
+                string: false,
+                line: start_line,
+                col: start_col,
+            });
+            ensure!(out.len() <= 65536, "too many tokens");
+            continue;
+        }
+        if matches!(
+            b,
+            b'(' | b')'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'='
+                | b'~'
+                | b'<'
+                | b'>'
+                | b'.'
+                | b','
+                | b';'
+        ) {
+            let start = i;
+            i += 1;
+            col += 1;
+            if let Some(&next) = bytes.get(i)
+                && matches!(
+                    (b, next),
+                    (b'=', b'=') | (b'~', b'=') | (b'<', b'=') | (b'>', b'=') | (b'.', b'.')
+                )
+            {
+                i += 1;
+                col += 1;
+            }
+            out.push(Token {
+                value: Cow::Borrowed(&source[start..i]),
+                string: false,
+                line: start_line,
+                col: start_col,
+            });
+            ensure!(out.len() <= 65536, "too many tokens");
+            continue;
+        }
+        // Non-ASCII or unexpected character.
+        let c = source[i..].chars().next().unwrap();
+        i += c.len_utf8();
+        col += 1;
+        if c.is_whitespace() {
+            continue;
+        }
+        bail!("{line}:{col}: unexpected character {c}");
     }
     out.push(Token {
-        value: "<eof>".into(),
+        value: Cow::Borrowed("<eof>"),
         string: false,
         line,
         col,
@@ -206,16 +286,19 @@ fn lex(source: &str) -> Result<Vec<Token>> {
     Ok(out)
 }
 
-struct Parser {
-    tokens: Vec<Token>,
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
     pos: usize,
     depth: usize,
     locations: Vec<(usize, usize)>,
 }
-impl Parser {
+impl Parser<'_> {
+    #[inline]
     fn at(&self, value: &str) -> bool {
-        !self.tokens[self.pos].string && self.tokens[self.pos].value == value
+        let t = &self.tokens[self.pos];
+        !t.string && t.value.as_ref() == value
     }
+    #[inline]
     fn eat(&mut self, value: &str) -> bool {
         if self.at(value) {
             self.pos += 1;
@@ -233,22 +316,35 @@ impl Parser {
     }
     fn ident(&mut self) -> Result<String> {
         let t = &self.tokens[self.pos];
+        let v = t.value.as_ref();
         ensure!(
             !t.string
-                && t.value
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && ![
-                    "if", "then", "else", "elseif", "end", "while", "do", "return", "function",
-                    "local", "true", "false", "nil", "and", "or", "not"
-                ]
-                .contains(&t.value.as_str()),
+                && v.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && !matches!(
+                    v,
+                    "if" | "then"
+                        | "else"
+                        | "elseif"
+                        | "end"
+                        | "while"
+                        | "do"
+                        | "return"
+                        | "function"
+                        | "local"
+                        | "true"
+                        | "false"
+                        | "nil"
+                        | "and"
+                        | "or"
+                        | "not"
+                ),
             "{}:{}: expected identifier",
             t.line,
             t.col
         );
-        let value = t.value.clone();
+        let value = v.to_owned();
         self.pos += 1;
         Ok(value)
     }
@@ -256,10 +352,13 @@ impl Parser {
         self.depth += 1;
         ensure!(self.depth <= 64, "block nesting exceeds 64");
         let mut statements = vec![];
-        while !["end", "else", "elseif", "<eof>"]
-            .iter()
-            .any(|x| self.at(x))
-        {
+        while !matches!(
+            (
+                !self.tokens[self.pos].string,
+                self.tokens[self.pos].value.as_ref()
+            ),
+            (true, "end" | "else" | "elseif" | "<eof>")
+        ) {
             statements.push(self.statement()?);
             self.eat(";");
         }
@@ -275,9 +374,13 @@ impl Parser {
             return Ok(Stmt::Local(name, self.expr(0)?));
         }
         if self.eat("return") {
-            let empty = ["end", "else", "elseif", ";", "<eof>"]
-                .iter()
-                .any(|v| self.at(v));
+            let empty = matches!(
+                (
+                    !self.tokens[self.pos].string,
+                    self.tokens[self.pos].value.as_ref()
+                ),
+                (true, "end" | "else" | "elseif" | ";" | "<eof>")
+            );
             return Ok(Stmt::Return(if empty { None } else { Some(self.expr(0)?) }));
         }
         if self.eat("if") {
@@ -336,52 +439,57 @@ impl Parser {
             let pair = self.expr_with_depth(0)?;
             self.expect(")")?;
             pair
+        } else if self.tokens[self.pos].string {
+            let s = self.tokens[self.pos].value.as_ref().to_owned();
+            self.pos += 1;
+            (Expr::Str(s), 1)
+        } else if self.tokens[self.pos]
+            .value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+            && let Ok(n) = self.tokens[self.pos].value.parse::<i64>()
+        {
+            self.pos += 1;
+            (Expr::Int(n), 1)
+        } else if self.eat("true") {
+            (Expr::Bool(true), 1)
+        } else if self.eat("false") {
+            (Expr::Bool(false), 1)
+        } else if self.eat("nil") {
+            (Expr::Nil, 1)
         } else {
-            let t = self.tokens[self.pos].clone();
-            if t.string {
-                self.pos += 1;
-                (Expr::Str(t.value), 1)
-            } else if let Ok(n) = t.value.parse::<i64>() {
-                self.pos += 1;
-                (Expr::Int(n), 1)
-            } else if self.eat("true") {
-                (Expr::Bool(true), 1)
-            } else if self.eat("false") {
-                (Expr::Bool(false), 1)
-            } else if self.eat("nil") {
-                (Expr::Nil, 1)
-            } else {
-                let mut name = self.ident()?;
-                if self.eat(".") {
-                    name.push('.');
-                    name.push_str(&self.ident()?);
-                }
-                if self.eat("(") {
-                    let mut args = vec![];
-                    let mut max_arg_depth = 0usize;
-                    if !self.at(")") {
-                        loop {
-                            let (arg, d) = self.expr_with_depth(0)?;
-                            max_arg_depth = max_arg_depth.max(d);
-                            args.push(arg);
-                            if !self.eat(",") {
-                                break;
-                            }
+            let mut name = self.ident()?;
+            if self.eat(".") {
+                name.push('.');
+                name.push_str(&self.ident()?);
+            }
+            if self.eat("(") {
+                let mut args = vec![];
+                let mut max_arg_depth = 0usize;
+                if !self.at(")") {
+                    loop {
+                        let (arg, d) = self.expr_with_depth(0)?;
+                        max_arg_depth = max_arg_depth.max(d);
+                        args.push(arg);
+                        if !self.eat(",") {
+                            break;
                         }
                     }
-                    self.expect(")")?;
-                    (Expr::Call(name, args), 1 + max_arg_depth)
-                } else {
-                    (Expr::Var(name), 1)
                 }
+                self.expect(")")?;
+                (Expr::Call(name, args), 1 + max_arg_depth)
+            } else {
+                (Expr::Var(name), 1)
             }
         };
         self.check_depth(left_depth)?;
         loop {
-            let precedence = if self.tokens[self.pos].string {
+            let tok = &self.tokens[self.pos];
+            let precedence = if tok.string {
                 0
             } else {
-                match self.tokens[self.pos].value.as_str() {
+                match tok.value.as_ref() {
                     "or" => 1,
                     "and" => 2,
                     "==" | "~=" | "<" | ">" | "<=" | ">=" => 3,
@@ -394,7 +502,7 @@ impl Parser {
             if precedence == 0 || precedence < min {
                 break;
             }
-            let op = self.tokens[self.pos].value.clone();
+            let op = tok.value.as_ref().to_owned();
             self.pos += 1;
             let (right, right_depth) = self.expr_with_depth(precedence + 1)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
@@ -414,5 +522,24 @@ impl Parser {
             token.col
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_alloc_lexer_handles_escapes_comments_operators_and_errors() {
+        let src = "-- header comment\nfunction on_request()\n  local a = \"hello\\nworld\"\n  local b = 'plain'\n  if a ~= b and (1 <= 2) and (3 >= 3) then\n    return route.proxy(\"b\" .. \"1\") -- trailing comment\n  end\n  return route.pass()\nend";
+        let fns = parse(src).unwrap();
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "on_request");
+
+        // Unterminated string, multiline string, and invalid escape must still report errors.
+        assert!(parse("function on_request() local x = \"abc\ndef\" end").is_err());
+        assert!(parse("function on_request() local x = \"abc\\q\" end").is_err());
+        assert!(parse("function on_request() local x = \"abc").is_err());
+        assert!(parse("function on_request() local x = @ end").is_err());
     }
 }

@@ -447,6 +447,13 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         |p, n| {
             let p_mode = p.mode.unwrap_or(DefenseMode::Enforce);
             let n_mode = n.mode.unwrap_or(DefenseMode::Enforce);
+            let act_rank = |a: Option<&str>| match a {
+                Some("block") => 4u8,
+                Some("honeypot") => 3,
+                Some("tarpit") => 2,
+                Some("observe") => 1,
+                _ => 0,
+            };
             let exp_shortened = match (&p.expires_at, &n.expires_at) {
                 (None, Some(_)) => true,
                 (Some(pe), Some(ne)) => super::waf::parse_rfc3339_unix(pe)
@@ -457,6 +464,7 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
             };
             n.score < p.score
                 || n_mode < p_mode
+                || act_rank(n.action.as_deref()) < act_rank(p.action.as_deref())
                 || n.sample_percent < p.sample_percent
                 || exp_shortened
         },
@@ -1798,4 +1806,35 @@ pub fn admin_defense_events(
     }
     let q = format!("/v1/defense/events?{}", ser.finish());
     admin_http_json(reqwest::Method::GET, admin_url, &q, token_file, ca_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defense::waf::CustomRuleSpec;
+
+    #[test]
+    fn diff_policies_flags_custom_rule_action_weakening_as_downgrade() {
+        let mut before = DefensePolicy {
+            mode: DefenseMode::Enforce,
+            ..Default::default()
+        };
+        before.waf.custom_rules.push(CustomRuleSpec {
+            id: "CVE-2026-0001".into(),
+            targets: vec!["path".into()],
+            pattern: "exploit".into(),
+            score: 10,
+            action: Some("block".into()),
+            ..Default::default()
+        });
+        for weaker in [Some("honeypot"), Some("tarpit"), Some("observe"), None] {
+            let mut after = before.clone();
+            after.waf.custom_rules[0].action = weaker.map(str::to_owned);
+            let diff = diff_policies(&before, &after);
+            assert!(
+                diff.is_downgrade,
+                "weakening custom rule action block -> {weaker:?} must be flagged as downgrade"
+            );
+        }
+    }
 }

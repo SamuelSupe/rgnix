@@ -14,8 +14,9 @@ use std::{
 };
 
 const SHARDS: usize = 64;
-const FILTER_WORDS: usize = 4;
+const FILTER_WORDS: usize = 8;
 const XDP_BAN_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_TAINT_TTL: Duration = Duration::from_secs(30 * 86_400);
 pub const DEFAULT_TAINT_CAPACITY: usize = 65_536;
 pub const MIN_TAINT_CAPACITY: usize = 16;
 pub const MAX_TAINT_CAPACITY: usize = 1_048_576;
@@ -312,6 +313,7 @@ pub struct TaintEntryView {
     pub ttl_remaining_secs: u64,
 }
 
+#[repr(align(64))]
 struct ShardFilter([AtomicU64; FILTER_WORDS]);
 impl ShardFilter {
     fn new() -> Self {
@@ -320,7 +322,7 @@ impl ShardFilter {
     #[inline]
     fn wm(h: u64) -> (usize, u64) {
         let w = ((h >> 6) as usize) & (FILTER_WORDS - 1);
-        let m = (1u64 << ((h >> 8) & 63)) | (1u64 << ((h >> 14) & 63));
+        let m = (1u64 << ((h >> 9) & 63)) | (1u64 << ((h >> 15) & 63));
         (w, m)
     }
     #[inline]
@@ -691,6 +693,7 @@ impl TaintTable {
         if ttl.is_zero() {
             return TaintUpdate::default();
         }
+        let ttl = ttl.min(MAX_TAINT_TTL);
         let Some(ipk) = (if cookie_only && disc != 0 {
             Some(IpKey::COOKIE_SENTINEL)
         } else {
@@ -784,7 +787,7 @@ impl TaintTable {
         if ttl.is_zero() || level == TaintLevel::None || !Self::is_valid_remote_key(ipk, disc) {
             return;
         }
-        let ttl = ttl.min(Duration::from_secs(30 * 86_400));
+        let ttl = ttl.min(MAX_TAINT_TTL);
         let key = TaintKey::from_parts(scope, route_hash, ipk, disc);
         let h = key.mix();
         let idx = (h as usize) & (SHARDS - 1);
@@ -1121,5 +1124,33 @@ impl ResponseFeedbackTracker {
             map.clear();
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_composite_clamps_extreme_ttl_without_instant_overflow() {
+        let tt = TaintTable::new(64);
+        let now = Instant::now();
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let upd = tt.record_composite(
+            Some(ip),
+            0,
+            false,
+            0,
+            TaintScope::Gateway,
+            20,
+            TaintLevel::Trapped,
+            15,
+            30,
+            Duration::MAX,
+            "test",
+            now,
+        );
+        assert_eq!(upd.level, TaintLevel::Trapped);
+        assert!(tt.lookup(ip, 0, TaintScope::Gateway, true, now).is_some());
     }
 }

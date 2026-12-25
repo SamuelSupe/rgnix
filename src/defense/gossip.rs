@@ -5,7 +5,7 @@ use super::taint::{IpKey, TaintLevel, TaintScope, TaintTable};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, RwLock},
@@ -18,6 +18,8 @@ pub const GOSSIP_PACKET_LEN: usize = 88;
 const GOSSIP_BODY_LEN: usize = 56;
 const GOSSIP_MAGIC: [u8; 4] = *b"RGT1";
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
+const REPLAY_WINDOW_SECS: u64 = MAX_CLOCK_SKEW_SECS * 2 + 5;
+const MAX_REPLAY_ENTRIES: usize = 4096;
 const GOSSIP_CHANNEL_CAP: usize = 2048;
 const MAX_INVALID_PER_SRC_PER_SEC: u32 = 200;
 const MAX_GLOBAL_INVALID_PER_SEC: u32 = 2_000;
@@ -25,6 +27,11 @@ const MAX_TRACKED_INVALID_SRCS: usize = 128;
 
 /// RFC 2104 HMAC-SHA256 built directly over `sha2::Sha256` (zero extra dependencies).
 pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    hmac_sha256_slices(key, &[msg])
+}
+
+/// Multi-slice RFC 2104 HMAC-SHA256 (avoids temporary heap `format!` allocations).
+fn hmac_sha256_slices(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
     for (i, &k) in key.iter().enumerate() {
@@ -33,7 +40,9 @@ pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(ipad);
-    inner.update(msg);
+    for p in parts {
+        inner.update(p);
+    }
     let inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
@@ -106,6 +115,16 @@ pub fn sign_canary_token(secret: &[u8; 32], cookie_name: &str, now_unix: u64) ->
     sign_canary_token_with_nonce(secret, cookie_name, now_unix, nonce)
 }
 
+#[inline]
+fn fmt_hex_lower(val: u64, out: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let n = out.len();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let shift = (n - 1 - i) * 4;
+        *slot = HEX[((val >> shift) & 0xf) as usize];
+    }
+}
+
 pub fn sign_canary_token_with_nonce(
     secret: &[u8; 32],
     cookie_name: &str,
@@ -113,10 +132,25 @@ pub fn sign_canary_token_with_nonce(
     nonce: u64,
 ) -> String {
     let ts = now_unix.min(MAX_CANARY_TS);
-    let payload = format!("{cookie_name}:{ts:012x}:{nonce:016x}");
-    let mac = hmac_sha256(secret, payload.as_bytes());
+    let mut ts_buf = [0u8; 12];
+    let mut nonce_buf = [0u8; 16];
+    fmt_hex_lower(ts, &mut ts_buf);
+    fmt_hex_lower(nonce, &mut nonce_buf);
+    let mac = hmac_sha256_slices(
+        secret,
+        &[cookie_name.as_bytes(), b":", &ts_buf, b":", &nonce_buf],
+    );
     let mac_u64 = u64::from_be_bytes(mac[..8].try_into().unwrap());
-    format!("{CANARY_PREFIX}{ts:012x}_{nonce:016x}_{mac_u64:016x}")
+    let mut mac_buf = [0u8; 16];
+    fmt_hex_lower(mac_u64, &mut mac_buf);
+    let mut out = String::with_capacity(CANARY_PREFIX.len() + 12 + 1 + 16 + 1 + 16);
+    out.push_str(CANARY_PREFIX);
+    out.push_str(std::str::from_utf8(&ts_buf).unwrap());
+    out.push('_');
+    out.push_str(std::str::from_utf8(&nonce_buf).unwrap());
+    out.push('_');
+    out.push_str(std::str::from_utf8(&mac_buf).unwrap());
+    out
 }
 
 /// Verifies a stateless HMAC-SHA256 canary cookie value within `max_age_secs` (60s future skew tolerance).
@@ -136,7 +170,13 @@ pub fn verify_canary_token(
     else {
         return false;
     };
-    if ts_hex.len() != 12 || nonce_hex.len() != 16 || mac_hex.len() != 16 {
+    if ts_hex.len() != 12
+        || nonce_hex.len() != 16
+        || mac_hex.len() != 16
+        || !ts_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !mac_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return false;
     }
     let (Ok(ts), Ok(nonce), Ok(got_mac)) = (
@@ -152,8 +192,14 @@ pub fn verify_canary_token(
     if now_unix.saturating_sub(ts) > max_age_secs.max(1) {
         return false;
     }
-    let payload = format!("{cookie_name}:{ts:012x}:{nonce:016x}");
-    let expected = hmac_sha256(secret, payload.as_bytes());
+    let mut ts_buf = [0u8; 12];
+    let mut nonce_buf = [0u8; 16];
+    fmt_hex_lower(ts, &mut ts_buf);
+    fmt_hex_lower(nonce, &mut nonce_buf);
+    let expected = hmac_sha256_slices(
+        secret,
+        &[cookie_name.as_bytes(), b":", &ts_buf, b":", &nonce_buf],
+    );
     ct_eq(&got_mac.to_be_bytes(), &expected[..8])
 }
 
@@ -433,6 +479,69 @@ impl TaintGossip {
     }
 }
 
+/// Bounded time-windowed MAC replay filter preventing captured `ClearAll`/`ClearIp`/`Record`
+/// gossip datagrams from being replayed within the `MAX_CLOCK_SKEW_SECS` acceptance window.
+pub struct GossipReplayCache {
+    seen: HashMap<[u8; 16], Instant>,
+    order: VecDeque<([u8; 16], Instant)>,
+    window: Duration,
+    capacity: usize,
+}
+impl Default for GossipReplayCache {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(REPLAY_WINDOW_SECS), MAX_REPLAY_ENTRIES)
+    }
+}
+impl GossipReplayCache {
+    pub fn new(window: Duration, capacity: usize) -> Self {
+        let cap = capacity.max(16);
+        Self {
+            seen: HashMap::with_capacity(cap.min(256)),
+            order: VecDeque::with_capacity(cap.min(256)),
+            window,
+            capacity: cap,
+        }
+    }
+
+    /// Returns `true` if `packet` has not been observed within the replay window (and records it),
+    /// or `false` if it is a replay.
+    pub fn check_and_insert(&mut self, raw_packet: &[u8], now: Instant) -> bool {
+        if raw_packet.len() != GOSSIP_PACKET_LEN {
+            return false;
+        }
+        let mac_prefix: [u8; 16] = raw_packet[GOSSIP_BODY_LEN..GOSSIP_BODY_LEN + 16]
+            .try_into()
+            .unwrap();
+        while let Some(&(old_mac, at)) = self.order.front() {
+            if now.saturating_duration_since(at) >= self.window {
+                self.order.pop_front();
+                if self.seen.get(&old_mac).copied() == Some(at) {
+                    self.seen.remove(&old_mac);
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(&at) = self.seen.get(&mac_prefix)
+            && now.saturating_duration_since(at) < self.window
+        {
+            return false;
+        }
+        while self.seen.len() >= self.capacity {
+            let Some((old_mac, at)) = self.order.pop_front() else {
+                self.seen.clear();
+                break;
+            };
+            if self.seen.get(&old_mac).copied() == Some(at) {
+                self.seen.remove(&old_mac);
+            }
+        }
+        self.seen.insert(mac_prefix, now);
+        self.order.push_back((mac_prefix, now));
+        true
+    }
+}
+
 /// Runs the authenticated UDP taint gossip send/receive loop until `shutdown` fires.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gossip_loop(
@@ -445,7 +554,11 @@ pub async fn run_gossip_loop(
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    if *shutdown.borrow() {
+        return;
+    }
     let mut recv_buf = [0u8; 256];
+    let mut replay_cache = GossipReplayCache::default();
     let mut invalid_window_start = Instant::now();
     let mut invalid_total = 0u32;
     let mut invalid_by_src: HashMap<IpAddr, u32> = HashMap::new();
@@ -507,21 +620,39 @@ pub async fn run_gossip_loop(
                     continue;
                 }
                 match decode_packet(&secret, origin_id, now_unix_secs(), &recv_buf[..n]) {
-                    Ok(GossipEvent::Record { scope, route_hash, ip, disc, level, score, ttl_secs }) => {
-                        let ttl = Duration::from_secs(u64::from(ttl_secs).clamp(1, 86_400));
-                        taint.apply_remote_record(scope, route_hash, ip, disc, level, score, ttl, now_inst);
-                        sync_gauges();
-                        inc("received", "ok");
-                    }
-                    Ok(GossipEvent::ClearIp { ip, route_hash }) => {
-                        taint.clear_ip_key_local(ip, route_hash);
-                        sync_gauges();
-                        inc("received", "ok");
-                    }
-                    Ok(GossipEvent::ClearAll) => {
-                        taint.clear_all_local();
-                        sync_gauges();
-                        inc("received", "ok");
+                    Ok(ev) => {
+                        if !replay_cache.check_and_insert(&recv_buf[..n], now_inst) {
+                            inc("received", "replay");
+                            continue;
+                        }
+                        match ev {
+                            GossipEvent::Record {
+                                scope,
+                                route_hash,
+                                ip,
+                                disc,
+                                level,
+                                score,
+                                ttl_secs,
+                            } => {
+                                let ttl = Duration::from_secs(u64::from(ttl_secs).clamp(1, 86_400));
+                                taint.apply_remote_record(
+                                    scope, route_hash, ip, disc, level, score, ttl, now_inst,
+                                );
+                                sync_gauges();
+                                inc("received", "ok");
+                            }
+                            GossipEvent::ClearIp { ip, route_hash } => {
+                                taint.clear_ip_key_local(ip, route_hash);
+                                sync_gauges();
+                                inc("received", "ok");
+                            }
+                            GossipEvent::ClearAll => {
+                                taint.clear_all_local();
+                                sync_gauges();
+                                inc("received", "ok");
+                            }
+                        }
                     }
                     Err(DecodeError::SelfOrigin) => {}
                     Err(_) => {
@@ -536,5 +667,53 @@ pub async fn run_gossip_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gossip_replay_cache_blocks_replayed_packets_until_window_expires() {
+        let secret = [0x42u8; 32];
+        let pkt = encode_packet(&secret, 1, 1_700_000_000, GossipEvent::ClearAll);
+        let mut cache = GossipReplayCache::new(Duration::from_secs(60), 16);
+        let t0 = Instant::now();
+        assert!(cache.check_and_insert(&pkt, t0));
+        assert!(!cache.check_and_insert(&pkt, t0 + Duration::from_secs(5)));
+        assert!(cache.check_and_insert(&pkt, t0 + Duration::from_secs(61)));
+
+        // Capacity bound evicts oldest entries cleanly.
+        for i in 1..=32u64 {
+            let p = encode_packet(&secret, 1, 1_700_000_000 + i, GossipEvent::ClearAll);
+            assert!(cache.check_and_insert(&p, t0 + Duration::from_secs(62)));
+        }
+        assert!(cache.seen.len() <= 16);
+    }
+
+    #[test]
+    fn canary_token_rejects_plus_sign_hex_malleability() {
+        let key = derive_canary_key(&[0x11u8; 32]);
+        let now = 1_700_000_100;
+        let tok = sign_canary_token(&key, "rgnix_canary", now);
+        assert!(verify_canary_token(
+            &key,
+            "rgnix_canary",
+            &tok,
+            now + 5,
+            3600
+        ));
+        // Mutating hex segment with leading `+` (accepted by `u64::from_str_radix`) must fail.
+        let body = tok.strip_prefix(CANARY_PREFIX).unwrap();
+        let parts: Vec<&str> = body.split('_').collect();
+        let plus_ts = format!("{CANARY_PREFIX}+{}_{}_{}", parts[0], parts[1], parts[2]);
+        assert!(!verify_canary_token(
+            &key,
+            "rgnix_canary",
+            &plus_ts,
+            now + 5,
+            3600
+        ));
     }
 }

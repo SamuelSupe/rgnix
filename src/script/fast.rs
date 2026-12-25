@@ -5,6 +5,7 @@ use super::{
     syntax::{self, Expr, Stmt},
     validate_header_edit, validate_header_edit_for, validate_rewrite_uri,
 };
+use crate::{defense::DefenseContext, regex_util::BoundedRegex};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use sha2::{Digest, Sha256};
@@ -54,6 +55,8 @@ enum ReqField {
     BodyComplete,
     BodyTruncated,
     BodyLen,
+    SecWafScore,
+    SecIsTrapped,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +119,9 @@ enum FastExpr {
     Field(ReqField),
     Header(HeaderName),
     Lookup(LookupKind, String),
+    SecHasTag(Box<FastExpr>),
+    SecHasTagConst(String),
+    RegexMatch(Box<FastExpr>, BoundedRegex),
     OrDefault(Box<FastExpr>, Box<FastExpr>),
     TypedDefault(TypedKind, String, Box<FastExpr>),
     CohortBucket(Box<FastExpr>, Box<FastExpr>, Box<FastExpr>),
@@ -133,7 +139,15 @@ enum HeaderValSpec {
 enum FastDecision {
     Pass,
     Proxy(Box<str>),
-    Reply { status: StatusCode, body: Bytes },
+    Reply {
+        status: StatusCode,
+        body: Bytes,
+    },
+    ReplyWith {
+        status: StatusCode,
+        content_type: Box<str>,
+        body: Bytes,
+    },
 }
 
 #[derive(Debug)]
@@ -450,6 +464,20 @@ fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Option<FastExpr> {
                 let la = lower_expr(a, ctx)?;
                 ctx.ext(FastExpr::Un(UnOp::BodyContains, Box::new(la)))
             }
+            ("sec.waf_score", []) => ctx.ext(FastExpr::Field(ReqField::SecWafScore)),
+            ("sec.is_trapped", []) => ctx.ext(FastExpr::Field(ReqField::SecIsTrapped)),
+            ("sec.has_tag", [Expr::Str(tag)]) if tag.len() <= 64 => {
+                ctx.ext(FastExpr::SecHasTagConst(tag.clone()))
+            }
+            ("sec.has_tag", [a]) => {
+                let la = lower_expr(a, ctx)?;
+                ctx.ext(FastExpr::SecHasTag(Box::new(la)))
+            }
+            ("str.regex_match", [a, Expr::Str(pat)]) => {
+                let re = BoundedRegex::compile(pat, false).ok()?;
+                let la = lower_expr(a, ctx)?;
+                ctx.ext(FastExpr::RegexMatch(Box::new(la), re))
+            }
             _ => None,
         },
     }
@@ -534,6 +562,23 @@ fn lower_block(stmts: &[Stmt], ctx: &mut LowerCtx) -> Option<Vec<FastStmt>> {
                         body: Bytes::copy_from_slice(body.as_bytes()),
                     })));
                 }
+                ("resp.reply_with", [Expr::Int(st), Expr::Str(ct), Expr::Str(body)]) => {
+                    let code = u16::try_from(*st).ok()?;
+                    if !(200..=599).contains(&code)
+                        || ct.is_empty()
+                        || ct.len() > 256
+                        || body.len() > 65536
+                        || HeaderValue::from_str(ct).is_err()
+                    {
+                        return None;
+                    }
+                    ctx.uses_extended = true;
+                    out.push(FastStmt::Return(Some(FastDecision::ReplyWith {
+                        status: StatusCode::from_u16(code).ok()?,
+                        content_type: ct.as_str().into(),
+                        body: Bytes::copy_from_slice(body.as_bytes()),
+                    })));
+                }
                 _ => return None,
             },
             Stmt::While(_, _) | Stmt::Return(Some(_)) | Stmt::Call(_) => return None,
@@ -556,6 +601,10 @@ impl FastRequestPlan {
         fn iso_expr(e: &FastExpr) -> FastExpr {
             match e {
                 FastExpr::Header(hn) => FastExpr::Header(iso_name(hn)),
+                FastExpr::SecHasTag(a) => FastExpr::SecHasTag(Box::new(iso_expr(a))),
+                FastExpr::RegexMatch(a, re) => {
+                    FastExpr::RegexMatch(Box::new(iso_expr(a)), re.clone())
+                }
                 FastExpr::OrDefault(a, b) => {
                     FastExpr::OrDefault(Box::new(iso_expr(a)), Box::new(iso_expr(b)))
                 }
@@ -604,6 +653,19 @@ impl FastRequestPlan {
                         FastDecision::Proxy(b) => FastDecision::Proxy(b.as_ref().into()),
                         FastDecision::Reply { status, body } => FastDecision::Reply {
                             status: *status,
+                            body: if body.is_empty() {
+                                Bytes::new()
+                            } else {
+                                Bytes::copy_from_slice(body)
+                            },
+                        },
+                        FastDecision::ReplyWith {
+                            status,
+                            content_type,
+                            body,
+                        } => FastDecision::ReplyWith {
+                            status: *status,
+                            content_type: content_type.as_ref().into(),
                             body: if body.is_empty() {
                                 Bytes::new()
                             } else {
@@ -680,69 +742,96 @@ impl FastRequestPlan {
         &'a self,
         request: &mut http::Request<B>,
     ) -> Result<FastEvalResult<'a>, FastEvalError> {
-        let method = request.method().clone();
-        let norm_path = if self.uses_path {
-            crate::proxy::normalized_path_view(request.uri().path())
-                .map(Cow::into_owned)
-                .unwrap_or_else(|_| request.uri().path().to_owned())
-        } else {
-            String::new()
-        };
-        let raw_query = (self.uses_query || self.mutates_uri)
-            .then(|| request.uri().query().map(str::to_owned))
-            .flatten();
-        let orig_path = if self.mutates_uri {
-            request.uri().path().to_owned()
-        } else {
-            String::new()
-        };
-        let host = if self.uses_host {
-            crate::proxy::request_host_parts(request.headers(), request.uri(), request.version())
-                .map(Cow::into_owned)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let mut locals = [const { FastValue::Nil }; MAX_FAST_LOCALS];
-        let mut state = EvalState::default();
-        let view = EvalContext {
-            method: method.as_str(),
-            raw_path: &norm_path,
-            raw_query: raw_query.as_deref().unwrap_or(""),
-            host: &host,
-            remote_addr: "",
-            req_headers: None,
-            claims: None,
-            body: None,
-            config: None,
-            backend_health: None,
-            health_fn: None,
-            mutates_headers: self.mutates_headers,
-        };
-        let decision = eval_block(
-            &self.body,
-            &view,
-            Some(request.headers_mut()),
-            &mut state,
-            &mut locals[..self.locals_count],
-        )?;
-        if state.path_buf.is_some() || state.query_buf.is_some() {
-            let encoded = state
-                .path_buf
-                .as_deref()
-                .map_or(Cow::Borrowed(orig_path.as_str()), |raw| {
-                    Cow::Owned(crate::proxy::encode_path(raw))
-                });
-            let target = match state.query_buf.as_deref().or(raw_query.as_deref()) {
-                Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
-                _ => encoded.into_owned(),
+        let (decision, state, rewritten_uri) = {
+            let norm_path = if self.uses_path {
+                crate::proxy::normalized_path_view(request.uri().path())
+                    .unwrap_or_else(|_| Cow::Borrowed(request.uri().path()))
+            } else {
+                Cow::Borrowed("")
             };
-            *request.uri_mut() = target
-                .parse()
-                .map_err(|_| FastEvalError::BadPathRewrite(target))?;
+            let raw_query = request.uri().query().unwrap_or("");
+            let host = if self.uses_host {
+                crate::proxy::request_host_parts(
+                    request.headers(),
+                    request.uri(),
+                    request.version(),
+                )
+                .unwrap_or(Cow::Borrowed(""))
+            } else {
+                Cow::Borrowed("")
+            };
+            let mut state = EvalState::default();
+            let view = EvalContext {
+                method: request.method().as_str(),
+                raw_path: norm_path.as_ref(),
+                raw_query,
+                host: host.as_ref(),
+                remote_addr: "",
+                req_headers: None,
+                claims: None,
+                body: None,
+                config: None,
+                backend_health: None,
+                health_fn: None,
+                defense: None,
+                mutates_headers: self.mutates_headers,
+            };
+            let decision = eval_with_locals(
+                &self.body,
+                self.locals_count,
+                &view,
+                Some(request.headers()),
+                &mut state,
+            )?;
+            let rewritten_uri = if state.path_buf.is_some() || state.query_buf.is_some() {
+                let encoded = state
+                    .path_buf
+                    .as_deref()
+                    .map_or(Cow::Borrowed(request.uri().path()), |raw| {
+                        Cow::Owned(crate::proxy::encode_path(raw))
+                    });
+                let q_opt = state.query_buf.as_deref().or_else(|| request.uri().query());
+                let target = match q_opt {
+                    Some(q) if !q.is_empty() => format!("{encoded}?{q}"),
+                    _ => encoded.into_owned(),
+                };
+                let parsed: http::Uri = target
+                    .parse()
+                    .map_err(|_| FastEvalError::BadPathRewrite(target))?;
+                Some(parsed)
+            } else {
+                None
+            };
+            (decision, state, rewritten_uri)
+        };
+        // Commit header and URI edits transactionally only after evaluation succeeds.
+        if !state.header_ops.is_empty() {
+            let hdrs = request.headers_mut();
+            for op in &state.header_ops {
+                match op {
+                    FastHeaderOp::Set(n, v) => {
+                        hdrs.insert(n.clone(), v.clone());
+                    }
+                    FastHeaderOp::Remove(n) => {
+                        hdrs.remove(n);
+                    }
+                }
+            }
         }
+        if let Some(uri) = rewritten_uri {
+            *request.uri_mut() = uri;
+        }
+        let decision_ref = match decision {
+            None | Some(FastDecision::Pass) => FastDecisionRef::Pass,
+            Some(FastDecision::Proxy(n)) => FastDecisionRef::Proxy(n.as_ref()),
+            Some(FastDecision::Reply { status, body })
+            | Some(FastDecision::ReplyWith { status, body, .. }) => FastDecisionRef::Reply {
+                status: *status,
+                body,
+            },
+        };
         Ok(FastEvalResult {
-            decision: decision.unwrap_or(FastDecisionRef::Pass),
+            decision: decision_ref,
             header_ops: state.header_ops,
             rewritten_path: state.path_buf,
         })
@@ -761,7 +850,6 @@ impl FastRequestPlan {
         config: Option<&PluginConfig>,
         health_fn: Option<&dyn Fn(&str) -> bool>,
     ) -> anyhow::Result<RequestOutcome> {
-        let mut locals = [const { FastValue::Nil }; MAX_FAST_LOCALS];
         let mut state = EvalState::default();
         let view = EvalContext {
             method: &req.method,
@@ -775,22 +863,31 @@ impl FastRequestPlan {
             config,
             backend_health: Some(&req.backend_health),
             health_fn,
+            defense: Some(&req.defense),
             mutates_headers: self.mutates_headers,
         };
-        let decision_ref = eval_block(
-            &self.body,
-            &view,
-            None,
-            &mut state,
-            &mut locals[..self.locals_count],
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let decision = match decision_ref.unwrap_or(FastDecisionRef::Pass) {
-            FastDecisionRef::Pass => super::Decision::Pass,
-            FastDecisionRef::Proxy(target) => super::Decision::Proxy(target.to_owned()),
-            FastDecisionRef::Reply { status, body } => {
+        let decision_opt = eval_with_locals(&self.body, self.locals_count, &view, None, &mut state)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let decision = match decision_opt {
+            None | Some(FastDecision::Pass) => super::Decision::Pass,
+            Some(FastDecision::Proxy(target)) => super::Decision::Proxy(target.as_ref().to_owned()),
+            Some(FastDecision::Reply { status, body }) => {
                 super::Decision::reply(status.as_u16(), body.as_ref())
             }
+            Some(FastDecision::ReplyWith {
+                status,
+                content_type,
+                body,
+            }) => super::Decision::Reply {
+                status: status.as_u16(),
+                headers: vec![(
+                    "content-type".into(),
+                    content_type.as_ref().to_owned(),
+                    false,
+                )],
+                body: body.to_vec(),
+                reason: None,
+            },
         };
         let mut edits = super::Edits {
             path: state.path_buf,
@@ -849,13 +946,14 @@ struct EvalContext<'a> {
     config: Option<&'a PluginConfig>,
     backend_health: Option<&'a std::collections::BTreeMap<String, bool>>,
     health_fn: Option<&'a dyn Fn(&str) -> bool>,
+    defense: Option<&'a DefenseContext>,
     mutates_headers: bool,
 }
 
 #[inline]
 fn header_lookup<'a>(
     ctx: &EvalContext<'a>,
-    headers: Option<&HeaderMap>,
+    headers: Option<&'a HeaderMap>,
     header_ops: &[FastHeaderOp],
     name: &HeaderName,
 ) -> Option<Cow<'a, str>> {
@@ -878,7 +976,7 @@ fn header_lookup<'a>(
     let all = headers?.get_all(name);
     all.iter()
         .rev()
-        .find_map(|v| v.to_str().ok().map(|s| Cow::Owned(s.to_owned())))
+        .find_map(|v| v.to_str().ok().map(Cow::Borrowed))
         .or_else(|| {
             all.iter()
                 .next_back()
@@ -887,8 +985,8 @@ fn header_lookup<'a>(
 }
 
 #[inline]
-fn query_arg_fast<'a>(query: &'a str, key: &str) -> Option<Cow<'a, str>> {
-    if !query.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+pub(crate) fn query_arg_fast<'a>(query: &'a str, key: &str) -> Option<Cow<'a, str>> {
+    if memchr::memchr2(b'%', b'+', query.as_bytes()).is_none() {
         for part in query.split('&') {
             if part.is_empty() {
                 continue;
@@ -936,7 +1034,7 @@ fn eval_eq<'a>(
     a: &'a FastExpr,
     b: &'a FastExpr,
     ctx: &EvalContext<'a>,
-    headers: Option<&HeaderMap>,
+    headers: Option<&'a HeaderMap>,
     state: &mut EvalState,
     locals: &[FastValue<'a>],
 ) -> Result<bool, FastEvalError> {
@@ -995,7 +1093,7 @@ fn eval_eq<'a>(
 fn eval_expr<'a>(
     expr: &'a FastExpr,
     ctx: &EvalContext<'a>,
-    headers: Option<&HeaderMap>,
+    headers: Option<&'a HeaderMap>,
     state: &mut EvalState,
     locals: &[FastValue<'a>],
 ) -> Result<FastValue<'a>, FastEvalError> {
@@ -1044,6 +1142,8 @@ fn eval_expr<'a>(
             ReqField::BodyComplete => FastValue::Bool(ctx.body.is_some_and(|b| b.complete)),
             ReqField::BodyTruncated => FastValue::Bool(ctx.body.is_some_and(|b| !b.complete)),
             ReqField::BodyLen => FastValue::Int(ctx.body.map_or(0, |b| b.bytes.len() as i64)),
+            ReqField::SecWafScore => FastValue::Int(ctx.defense.map_or(0, |d| i64::from(d.score))),
+            ReqField::SecIsTrapped => FastValue::Bool(ctx.defense.is_some_and(|d| d.trapped)),
         },
         FastExpr::Header(hn) => {
             let val = header_lookup(ctx, headers, &state.header_ops, hn);
@@ -1121,6 +1221,20 @@ fn eval_expr<'a>(
                     .unwrap_or(false)
             }),
         },
+        FastExpr::SecHasTagConst(tag) => {
+            FastValue::Bool(ctx.defense.is_some_and(|d| d.tags.contains(tag)))
+        }
+        FastExpr::SecHasTag(inner) => {
+            let v = eval_expr(inner, ctx, headers, state, locals)?;
+            let tag = v.as_str().ok_or(FastEvalError::NilString)?;
+            FastValue::Bool(ctx.defense.is_some_and(|d| d.tags.contains(tag)))
+        }
+        FastExpr::RegexMatch(inner, re) => {
+            let v = eval_expr(inner, ctx, headers, state, locals)?;
+            let s = v.as_str().ok_or(FastEvalError::NilString)?;
+            state.charge(4, s.len())?;
+            FastValue::Bool(re.is_match(s))
+        }
         FastExpr::OrDefault(inner, def) => {
             let def_v = if matches!(def.as_ref(), FastExpr::Str(_)) {
                 None
@@ -1209,16 +1323,38 @@ fn eval_expr<'a>(
                 UnOp::StrLen => {
                     FastValue::Int(va.as_str().ok_or(FastEvalError::NilString)?.len() as i64)
                 }
-                UnOp::StrLower => {
-                    let s = va.as_str().ok_or(FastEvalError::NilString)?;
-                    state.charge(0, s.len())?;
-                    FastValue::Str(Some(Cow::Owned(s.to_ascii_lowercase())))
-                }
-                UnOp::StrTrim => {
-                    let s = va.as_str().ok_or(FastEvalError::NilString)?;
-                    state.charge(0, s.len())?;
-                    FastValue::Str(Some(Cow::Owned(s.trim().to_owned())))
-                }
+                UnOp::StrLower => match va {
+                    FastValue::Str(Some(Cow::Borrowed(s))) => {
+                        state.charge(0, s.len())?;
+                        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                            FastValue::Str(Some(Cow::Owned(s.to_ascii_lowercase())))
+                        } else {
+                            FastValue::Str(Some(Cow::Borrowed(s)))
+                        }
+                    }
+                    FastValue::Str(Some(Cow::Owned(mut s))) => {
+                        state.charge(0, s.len())?;
+                        s.make_ascii_lowercase();
+                        FastValue::Str(Some(Cow::Owned(s)))
+                    }
+                    _ => return Err(FastEvalError::NilString),
+                },
+                UnOp::StrTrim => match va {
+                    FastValue::Str(Some(Cow::Borrowed(s))) => {
+                        state.charge(0, s.len())?;
+                        FastValue::Str(Some(Cow::Borrowed(s.trim())))
+                    }
+                    FastValue::Str(Some(Cow::Owned(s))) => {
+                        state.charge(0, s.len())?;
+                        let trimmed = s.trim();
+                        if trimmed.len() == s.len() {
+                            FastValue::Str(Some(Cow::Owned(s)))
+                        } else {
+                            FastValue::Str(Some(Cow::Owned(trimmed.to_owned())))
+                        }
+                    }
+                    _ => return Err(FastEvalError::NilString),
+                },
                 UnOp::StrHash => {
                     let h = Sha256::digest(va.as_str().ok_or(FastEvalError::NilString)?.as_bytes());
                     FastValue::Int(
@@ -1319,7 +1455,7 @@ fn eval_expr<'a>(
 fn eval_cond<'a>(
     cond: &'a FastExpr,
     ctx: &EvalContext<'a>,
-    headers: Option<&HeaderMap>,
+    headers: Option<&'a HeaderMap>,
     state: &mut EvalState,
     locals: &[FastValue<'a>],
 ) -> Result<bool, FastEvalError> {
@@ -1335,13 +1471,36 @@ fn eval_cond<'a>(
     }
 }
 
+/// Avoids initializing and dropping 32 `FastValue` stack slots (~1 KiB) on plans with 0..=8 locals.
+#[inline]
+fn eval_with_locals<'a, 'b>(
+    stmts: &'a [FastStmt],
+    locals_count: usize,
+    ctx: &EvalContext<'b>,
+    headers: Option<&'b HeaderMap>,
+    state: &mut EvalState,
+) -> Result<Option<&'a FastDecision>, FastEvalError>
+where
+    'a: 'b,
+{
+    if locals_count == 0 {
+        eval_block(stmts, ctx, headers, state, &mut [])
+    } else if locals_count <= 8 {
+        let mut locals = [const { FastValue::Nil }; 8];
+        eval_block(stmts, ctx, headers, state, &mut locals[..locals_count])
+    } else {
+        let mut locals = [const { FastValue::Nil }; MAX_FAST_LOCALS];
+        eval_block(stmts, ctx, headers, state, &mut locals[..locals_count])
+    }
+}
+
 fn eval_block<'a, 'b>(
     stmts: &'a [FastStmt],
     ctx: &EvalContext<'b>,
-    mut headers: Option<&mut HeaderMap>,
+    headers: Option<&'b HeaderMap>,
     state: &mut EvalState,
     locals: &mut [FastValue<'b>],
-) -> Result<Option<FastDecisionRef<'a>>, FastEvalError>
+) -> Result<Option<&'a FastDecision>, FastEvalError>
 where
     'a: 'b,
 {
@@ -1349,25 +1508,20 @@ where
         state.charge(1, 0)?;
         match stmt {
             FastStmt::Local(idx, expr) => {
-                locals[*idx] = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                locals[*idx] = eval_expr(expr, ctx, headers, state, locals)?;
             }
             FastStmt::If(branches, else_body) => {
                 let mut matched = false;
                 for (cond, body) in branches {
-                    if eval_cond(cond, ctx, headers.as_deref(), state, locals)? {
+                    if eval_cond(cond, ctx, headers, state, locals)? {
                         matched = true;
-                        if let Some(d) =
-                            eval_block(body, ctx, headers.as_deref_mut(), state, locals)?
-                        {
+                        if let Some(d) = eval_block(body, ctx, headers, state, locals)? {
                             return Ok(Some(d));
                         }
                         break;
                     }
                 }
-                if !matched
-                    && let Some(d) =
-                        eval_block(else_body, ctx, headers.as_deref_mut(), state, locals)?
-                {
+                if !matched && let Some(d) = eval_block(else_body, ctx, headers, state, locals)? {
                     return Ok(Some(d));
                 }
             }
@@ -1378,7 +1532,7 @@ where
                         hv.clone()
                     }
                     HeaderValSpec::Dynamic(expr) => {
-                        let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                        let v = eval_expr(expr, ctx, headers, state, locals)?;
                         let s = v.as_str().ok_or(FastEvalError::NilString)?;
                         let (_, cleaned) =
                             validate_header_edit_for(name.as_str(), Some(s.to_owned()), false)
@@ -1389,20 +1543,14 @@ where
                             .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?
                     }
                 };
-                if let Some(h) = headers.as_deref_mut() {
-                    h.insert(name.clone(), hv.clone());
-                }
                 state.header_ops.push(FastHeaderOp::Set(name.clone(), hv));
             }
             FastStmt::RemoveHeader(hn) => {
                 state.charge(1, hn.as_str().len())?;
-                if let Some(h) = headers.as_deref_mut() {
-                    h.remove(hn);
-                }
                 state.header_ops.push(FastHeaderOp::Remove(hn.clone()));
             }
             FastStmt::SetPath(expr) => {
-                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                let v = eval_expr(expr, ctx, headers, state, locals)?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
                 validate_rewrite_uri(raw, true)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
@@ -1412,7 +1560,7 @@ where
                 state.path_buf = Some(norm);
             }
             FastStmt::SetQuery(expr) => {
-                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                let v = eval_expr(expr, ctx, headers, state, locals)?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
                 validate_rewrite_uri(raw, false)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
@@ -1420,7 +1568,7 @@ where
                 state.query_buf = Some(raw.to_owned());
             }
             FastStmt::AddMirror(expr) => {
-                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                let v = eval_expr(expr, ctx, headers, state, locals)?;
                 let backend = v.as_str().ok_or(FastEvalError::NilString)?;
                 if backend.is_empty() || backend.len() > 512 {
                     return Err(FastEvalError::InvalidArg("invalid mirror backend name"));
@@ -1436,7 +1584,7 @@ where
                 }
             }
             FastStmt::SetReason(expr) => {
-                let v = eval_expr(expr, ctx, headers.as_deref(), state, locals)?;
+                let v = eval_expr(expr, ctx, headers, state, locals)?;
                 let reason = v.as_str().ok_or(FastEvalError::NilString)?;
                 if reason.is_empty()
                     || reason.len() > 128
@@ -1460,16 +1608,152 @@ where
                 }
             }
             FastStmt::Return(dec) => {
-                return Ok(Some(match dec {
-                    None | Some(FastDecision::Pass) => FastDecisionRef::Pass,
-                    Some(FastDecision::Proxy(n)) => FastDecisionRef::Proxy(n.as_ref()),
-                    Some(FastDecision::Reply { status, body }) => FastDecisionRef::Reply {
-                        status: *status,
-                        body,
-                    },
-                }));
+                return Ok(Some(dec.as_ref().unwrap_or(&FastDecision::Pass)));
             }
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        defense::{DefenseAction, DefenseContext, TagMask},
+        script::{Compiler, RequestData},
+    };
+
+    #[test]
+    fn fast_plan_lowers_defense_builtins_and_regex_match_with_wasm_parity() {
+        let src = r#"
+function on_request()
+    if sec.is_trapped() or (sec.waf_score() >= 10 and sec.has_tag("sqli")) then
+        return resp.reply_with(403, "application/json", "{\"blocked\":true}")
+    end
+    if str.regex_match(req.path(), "^/api/v[0-9]+/admin") then
+        req.set_header("x-matched", str.lower(str.trim("  ADMIN  ")))
+        return route.proxy("admin")
+    end
+    return route.pass()
+end
+"#;
+        let plan = FastRequestPlan::compile(src).expect("L2 defense + regex_match must lower");
+        assert!(plan.uses_extended);
+        assert!(!plan.is_plain_eligible());
+
+        let compiler = Compiler::new().unwrap();
+        let wasm = crate::script::compile(src).unwrap();
+        let compiled = compiler.from_bytes(&wasm, true).unwrap();
+
+        let mut sqli_tags = TagMask::default();
+        sqli_tags.insert("sqli");
+        let cases = [
+            RequestData {
+                path: "/api/v1/items".into(),
+                ..Default::default()
+            },
+            RequestData {
+                path: "/api/v2/admin/panel".into(),
+                ..Default::default()
+            },
+            RequestData {
+                path: "/api/v1/items".into(),
+                defense: DefenseContext {
+                    score: 12,
+                    trapped: false,
+                    tags: sqli_tags,
+                    action: DefenseAction::Block,
+                },
+                ..Default::default()
+            },
+            RequestData {
+                path: "/api/v1/items".into(),
+                defense: DefenseContext {
+                    score: 0,
+                    trapped: true,
+                    tags: TagMask::default(),
+                    action: DefenseAction::Honeypot,
+                },
+                ..Default::default()
+            },
+        ];
+
+        for req in cases {
+            let fast_out = plan.eval_request_with_config(&req, None, None).unwrap();
+            let (_, wasm_out) = compiled.request(req).unwrap();
+            assert_eq!(fast_out.decision, wasm_out.decision);
+            assert_eq!(fast_out.edits, wasm_out.edits);
+        }
+    }
+
+    #[test]
+    fn eval_request_detailed_is_transactional_on_error() {
+        let src = r#"
+function on_request()
+    req.set_header("x-should-not-leak", "1")
+    local h = req.header("x-missing")
+    -- Concatenating nil triggers NilString error after set_header.
+    req.set_header("x-after", h .. "-suffix")
+    return route.pass()
+end
+"#;
+        let plan = FastRequestPlan::compile(src).expect("plan lowers");
+        let mut req = http::Request::builder()
+            .uri("/test")
+            .header("x-orig", "keep")
+            .body(())
+            .unwrap();
+        let err = plan.eval_request_detailed(&mut req);
+        assert!(err.is_err());
+        assert!(
+            req.headers().get("x-should-not-leak").is_none(),
+            "failed fast evaluation must not leak partial header edits"
+        );
+        assert_eq!(req.headers().get("x-orig").unwrap(), "keep");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_l2_defense_rgl_fast_plan_vs_wasm() {
+        let src = r#"
+function on_request()
+    if sec.is_trapped() or (sec.waf_score() >= 10 and sec.has_tag("sqli")) then
+        return resp.reply_with(403, "application/json", "{\"blocked\":true}")
+    end
+    if str.regex_match(req.path(), "^/api/v[0-9]+/items") then
+        return route.proxy("items")
+    end
+    return route.pass()
+end
+"#;
+        let plan = FastRequestPlan::compile(src).unwrap();
+        let compiler = Compiler::new().unwrap();
+        let wasm = crate::script::compile(src).unwrap();
+        let compiled = compiler.from_bytes(&wasm, true).unwrap();
+        let req = Arc::new(RequestData {
+            path: "/api/v2/items".into(),
+            ..Default::default()
+        });
+        let iters = 20_000usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let out = compiled.eval_request_fast(Arc::clone(&req), None).unwrap();
+            std::hint::black_box(out);
+        }
+        let wasm_dt = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let out = plan.eval_request_with_config(&req, None, None).unwrap();
+            std::hint::black_box(out);
+        }
+        let fast_dt = t1.elapsed();
+        println!(
+            "l2_defense_rgl ({iters} calls): wasm={:.3}ms ({:.3}us/op) fast={:.3}ms ({:.3}us/op) speedup={:.1}x",
+            wasm_dt.as_secs_f64() * 1e3,
+            wasm_dt.as_secs_f64() * 1e6 / iters as f64,
+            fast_dt.as_secs_f64() * 1e3,
+            fast_dt.as_secs_f64() * 1e6 / iters as f64,
+            wasm_dt.as_secs_f64() / fast_dt.as_secs_f64()
+        );
+    }
 }

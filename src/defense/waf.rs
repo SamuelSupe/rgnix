@@ -23,6 +23,7 @@ pub const ALL_RULESETS: &[&str] = &[
     "xxe-ssti",
     "scanner",
 ];
+#[cfg(test)]
 const DEFAULT_HEADERS: &[&str] = &[
     "cookie",
     "origin",
@@ -73,7 +74,21 @@ impl RulesetMask {
 
 #[inline]
 pub fn is_default_inspected_header(n: &str) -> bool {
-    DEFAULT_HEADERS.contains(&n)
+    let b = n.as_bytes();
+    match (b.len(), b.first().copied().unwrap_or(0)) {
+        (6, b'c') => n == "cookie",
+        (6, b'o') => n == "origin",
+        (7, b'r') => n == "referer",
+        (9, b'x') => n == "x-scanner",
+        (10, b'u') => n == "user-agent",
+        (12, b'c') => n == "content-type",
+        (13, b'x') => n == "x-rewrite-url",
+        (14, b'x') => n == "x-original-url",
+        (15, b'x') => n == "x-forwarded-for",
+        (16, b'x') => n == "x-forwarded-host",
+        (16, b'a') => n == "acunetix-product",
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,7 +173,7 @@ const fn set_nib(p: &mut NibPair, b: u8, bit: u8) {
 
 const fn build_scan_tables() -> ScanTables {
     const HI_BIT: [u8; 16] = [1, 2, 4, 8, 64, 16, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64];
-    const MODE_BAD: [&[u8]; 5] = [b"\"()=;&", b"\"();+", b"()=;&", b"", b"\"()&"];
+    const MODE_BAD: [&[u8]; 5] = [b"\"()=;&", b"\"();+", b"()=;&", b"\"", b"\"()&"];
     const MODE_AUX: [&[u8]; 5] = [b"", b"", b"", b"();", b";"];
     const DIG: [&[u8]; 8] = [b"..", b"--", b"/*", b"{{", b"t:T:a:A:", b" :", b"", b"&&"];
     const KW4: [&[u8]; 8] = [
@@ -303,7 +318,7 @@ pub fn fast_scan_request(
 ) -> bool {
     use std::arch::aarch64::*;
     let tbl = &SCAN_TABLES;
-    let (mut q_long, mut aux_mask) = (false, 0u16);
+    let (mut q_long, mut aux_mask) = (false, 0u64);
     unsafe {
         let ld32 = |a: &[u8; 32]| uint8x16x2_t(vld1q_u8(a.as_ptr()), vld1q_u8(a.as_ptr().add(16)));
         let (m0f, m9f, z) = (vdupq_n_u8(0x0f), vdupq_n_u8(0x9f), vdupq_n_u8(0));
@@ -366,7 +381,7 @@ pub fn fast_scan_request(
             }
             acc_trig = vorrq_u8(acc_trig, acc_f);
             if matches!(mode, CleanMode::Header | CleanMode::Cookie) && vmaxvq_u8(acc_f) >= 0x80 {
-                aux_mask |= 1u16 << fi;
+                aux_mask |= 1u64 << fi.min(63);
             }
         }
         if vmaxvq_u8(vandq_u8(acc_trig, vdupq_n_u8(0x7f))) != 0 {
@@ -391,18 +406,19 @@ pub fn fast_scan_request(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u16, q_long: bool) -> bool {
+fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u64, q_long: bool) -> bool {
     for (fi, &(raw, mode)) in fields.iter().enumerate() {
         if raw.is_empty() {
             continue;
         }
         let b = &raw[..raw.len().min(MAX_FIELD_BYTES)];
+        let aux_flagged = (aux_mask & (1u64 << fi.min(63))) != 0;
         let hit = match mode {
             CleanMode::Query if q_long && b.len() >= MAX_EXTRACTED_FIELDS => {
                 b.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS
             }
-            CleanMode::Header if (aux_mask & (1 << fi)) != 0 => aux_suspicious::<true>(b),
-            CleanMode::Cookie if (aux_mask & (1 << fi)) != 0 => aux_suspicious::<false>(b),
+            CleanMode::Header if aux_flagged => aux_suspicious::<true>(b),
+            CleanMode::Cookie if aux_flagged => aux_suspicious::<false>(b),
             _ => false,
         };
         if hit {
@@ -486,7 +502,7 @@ pub fn ua_might_be_scanner(ua: &[u8]) -> bool {
 }
 
 #[inline(always)]
-fn semi_at_suspicious(bytes: &[u8], semi_idx: usize) -> bool {
+fn semi_at_suspicious<const HEADER: bool>(bytes: &[u8], semi_idx: usize) -> bool {
     let mut j = semi_idx + 1;
     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
         j += 1;
@@ -497,7 +513,7 @@ fn semi_at_suspicious(bytes: &[u8], semi_idx: usize) -> bool {
     }
     let sw = |p: &[u8]| r.len() >= p.len() && r[..p.len()].eq_ignore_ascii_case(p);
     let cmd = |p: &[u8]| sw(p) && r.get(p.len()).is_some_and(u8::is_ascii_whitespace);
-    match r[0].to_ascii_lowercase() {
+    let hit = match r[0].to_ascii_lowercase() {
         b'/' => sw(b"/bin/") || sw(b"/usr/bin/"),
         b'a' => sw(b"alter"),
         b'b' => sw(b"bash"),
@@ -519,6 +535,88 @@ fn semi_at_suspicious(bytes: &[u8], semi_idx: usize) -> bool {
         b't' => sw(b"truncate"),
         b'u' => sw(b"update"),
         b'w' => cmd(b"wget") || sw(b"whoami") || sw(b"waitfor"),
+        _ => false,
+    };
+    if hit {
+        return true;
+    }
+    // In Header mode, the full header string enters detect_sqli(), where `;k` matches any SQL
+    // keyword/union/func token (e.g. `; where 1`, `; from users`, `; limit 1`). Check directly
+    // by (first_byte, len) without OnceLock / binary_search overhead on benign browser headers.
+    if HEADER && (r[0].is_ascii_alphabetic() || matches!(r[0], b'_' | b'@')) {
+        let mut end = 1usize;
+        while end < r.len() && (r[end].is_ascii_alphanumeric() || matches!(r[end], b'_' | b'$')) {
+            end += 1;
+        }
+        return is_sql_kw_union_or_func(&r[..end]);
+    }
+    false
+}
+
+#[inline(always)]
+fn is_sql_kw_union_or_func(w: &[u8]) -> bool {
+    let eq = |p: &[u8]| w.len() == p.len() && w.eq_ignore_ascii_case(p);
+    match (w[0].to_ascii_lowercase(), w.len()) {
+        (b'a', 3) => eq(b"all"),
+        (b'a', 5) => eq(b"alter") || eq(b"ascii"),
+        (b'b', 2) => eq(b"by"),
+        (b'b', 9) => eq(b"benchmark"),
+        (b'c', 3) => eq(b"chr"),
+        (b'c', 4) => eq(b"char") || eq(b"case") || eq(b"cast"),
+        (b'c', 5) => eq(b"count"),
+        (b'c', 6) => eq(b"concat") || eq(b"create"),
+        (b'c', 7) => eq(b"convert"),
+        (b'c', 12) => eq(b"current_user"),
+        (b'd', 3) => eq(b"div"),
+        (b'd', 4) => eq(b"drop") || eq(b"dual"),
+        (b'd', 5) => eq(b"delay"),
+        (b'd', 6) => eq(b"delete"),
+        (b'd', 7) => eq(b"declare"),
+        (b'd', 8) => eq(b"database") || eq(b"dumpfile") || eq(b"distinct"),
+        (b'd', 9) => eq(b"dbms_pipe"),
+        (b'e', 3) => eq(b"end"),
+        (b'e', 4) => eq(b"exec") || eq(b"else"),
+        (b'e', 7) => eq(b"execute"),
+        (b'e', 12) => eq(b"extractvalue"),
+        (b'f', 4) => eq(b"from"),
+        (b'g', 5) => eq(b"group"),
+        (b'g', 12) => eq(b"group_concat"),
+        (b'h', 3) => eq(b"hex"),
+        (b'h', 6) => eq(b"having"),
+        (b'i', 2) => eq(b"is"),
+        (b'i', 4) => eq(b"into"),
+        (b'i', 6) => eq(b"insert"),
+        (b'i', 18) => eq(b"information_schema"),
+        (b'l', 5) => eq(b"limit"),
+        (b'l', 9) => eq(b"load_file"),
+        (b'm', 3) => eq(b"md5") || eq(b"mod"),
+        (b'n', 3) => eq(b"not"),
+        (b'o', 5) => eq(b"order"),
+        (b'o', 6) => eq(b"offset"),
+        (b'o', 7) => eq(b"outfile"),
+        (b'p', 8) => eq(b"pg_sleep"),
+        (b's', 4) => eq(b"sha1"),
+        (b's', 5) => eq(b"sleep"),
+        (b's', 6) => eq(b"select") || eq(b"substr") || eq(b"schema"),
+        (b's', 8) => eq(b"schemata") || eq(b"shutdown"),
+        (b's', 9) => eq(b"substring"),
+        (b's', 10) => eq(b"sysobjects") || eq(b"syscolumns"),
+        (b's', 11) => eq(b"system_user"),
+        (b's', 12) => eq(b"session_user"),
+        (b't', 4) => eq(b"then"),
+        (b't', 5) => eq(b"table"),
+        (b't', 6) => eq(b"tables"),
+        (b't', 8) => eq(b"truncate"),
+        (b'u', 5) => eq(b"union") || eq(b"unhex"),
+        (b'u', 6) => eq(b"update"),
+        (b'u', 8) => eq(b"utl_http"),
+        (b'u', 9) => eq(b"updatexml"),
+        (b'u', 10) => eq(b"utl_inaddr"),
+        (b'v', 7) => eq(b"version"),
+        (b'w', 4) => eq(b"when"),
+        (b'w', 5) => eq(b"where"),
+        (b'w', 7) => eq(b"waitfor"),
+        (b'x', 11) => eq(b"xp_cmdshell"),
         _ => false,
     }
 }
@@ -557,7 +655,7 @@ fn check_aux_at(bytes: &[u8], i: usize) -> bool {
             (r.len() >= 2 && r[..2].eq_ignore_ascii_case(b"or"))
                 || (r.len() >= 3 && r[..3].eq_ignore_ascii_case(b"and"))
         }
-        _ => semi_at_suspicious(bytes, i),
+        _ => semi_at_suspicious::<true>(bytes, i),
     }
 }
 
@@ -567,7 +665,7 @@ fn aux_suspicious<const HEADER: bool>(bytes: &[u8]) -> bool {
         if HEADER {
             check_aux_at(bytes, k)
         } else {
-            semi_at_suspicious(bytes, k)
+            semi_at_suspicious::<false>(bytes, k)
         }
     };
     #[cfg(target_arch = "aarch64")]
@@ -706,9 +804,15 @@ pub fn decode_html_entities(input: &str) -> Cow<'_, str> {
             if b[i + 1] == b'#' {
                 let hex = matches!(b.get(i + 2), Some(b'x' | b'X'));
                 let st = i + 2 + usize::from(hex);
-                let en = (st + 32).min(b.len());
                 let mut j = st;
-                while j < en
+                // Skip arbitrary leading zeros (valid in HTML5 numeric character references)
+                // so attackers cannot push payload digits past a fixed 32-digit window.
+                while j < b.len() && b[j] == b'0' {
+                    j += 1;
+                }
+                let nz_start = j;
+                let nz_lim = (nz_start + 9).min(b.len());
+                while j < nz_lim
                     && if hex {
                         b[j].is_ascii_hexdigit()
                     } else {
@@ -717,10 +821,21 @@ pub fn decode_html_entities(input: &str) -> Cow<'_, str> {
                 {
                     j += 1;
                 }
-                let d = input[st..j].trim_start_matches('0');
-                let s = if d.is_empty() { "0" } else { d };
-                let ch = (j > st)
+                let any_digits = j > st;
+                let too_many_nz = j == nz_lim
+                    && j < b.len()
+                    && if hex {
+                        b[j].is_ascii_hexdigit()
+                    } else {
+                        b[j].is_ascii_digit()
+                    };
+                let ch = (any_digits && !too_many_nz)
                     .then(|| {
+                        let s = if j == nz_start {
+                            "0"
+                        } else {
+                            &input[nz_start..j]
+                        };
                         u32::from_str_radix(s, if hex { 16 } else { 10 })
                             .ok()
                             .and_then(char::from_u32)
@@ -778,7 +893,21 @@ fn fold_sql_comments(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub fn normalize_bounded<'a>(raw: &'a str, plus_as_space: bool) -> NormalizedValue<'a> {
+pub(crate) struct NormalizedFast<'a> {
+    pub decoded: Cow<'a, str>,
+    sql_folded_override: Option<String>,
+    pub double_encoded: bool,
+}
+impl NormalizedFast<'_> {
+    #[inline]
+    pub fn sql_folded(&self) -> &str {
+        self.sql_folded_override
+            .as_deref()
+            .unwrap_or(self.decoded.as_ref())
+    }
+}
+
+pub(crate) fn normalize_bounded_fast<'a>(raw: &'a str, plus_as_space: bool) -> NormalizedFast<'a> {
     let (mut cur, mut dbl) = (Cow::Borrowed(truncate_utf8(raw, MAX_FIELD_BYTES)), false);
     for pass in 0..2 {
         let plus = plus_as_space && pass == 0;
@@ -805,14 +934,27 @@ pub fn normalize_bounded<'a>(raw: &'a str, plus_as_space: bool) -> NormalizedVal
     if cur.as_bytes().contains(&0) {
         cur = Cow::Owned(cur.replace('\0', ""));
     }
-    let sql_folded = match fold_sql_comments(&cur) {
-        Cow::Borrowed(_) => cur.clone(),
-        Cow::Owned(s) => Cow::Owned(s),
+    let sql_folded_override = match fold_sql_comments(&cur) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(s) => Some(s),
+    };
+    NormalizedFast {
+        decoded: cur,
+        sql_folded_override,
+        double_encoded: dbl,
+    }
+}
+
+pub fn normalize_bounded<'a>(raw: &'a str, plus_as_space: bool) -> NormalizedValue<'a> {
+    let fast = normalize_bounded_fast(raw, plus_as_space);
+    let sql_folded = match fast.sql_folded_override {
+        Some(s) => Cow::Owned(s),
+        None => fast.decoded.clone(),
     };
     NormalizedValue {
-        decoded: cur,
+        decoded: fast.decoded,
         sql_folded,
-        double_encoded: dbl,
+        double_encoded: fast.double_encoded,
     }
 }
 
@@ -1090,28 +1232,79 @@ fn is_html_ws(c: u8) -> bool {
     c.is_ascii_whitespace() || c == 0x0b
 }
 
-fn contains_ci_skip_ws(b: &[u8], needle: &[u8]) -> bool {
+#[inline]
+fn matches_before_ci_skip_ws(b: &[u8], end: usize, needle: &[u8]) -> bool {
+    let mut i = end;
+    let mut k = needle.len();
+    while k > 0 {
+        while i > 0 && (b[i - 1].is_ascii_whitespace() || b[i - 1].is_ascii_control()) {
+            i -= 1;
+        }
+        if i == 0 || b[i - 1].to_ascii_lowercase() != needle[k - 1] {
+            return false;
+        }
+        i -= 1;
+        k -= 1;
+    }
+    true
+}
+
+#[inline]
+fn matches_after_ci_skip_ws(b: &[u8], start: usize, needle: &[u8]) -> bool {
+    let mut i = start;
+    let mut k = 0;
+    while k < needle.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i].is_ascii_control()) {
+            i += 1;
+        }
+        if i >= b.len() || b[i].to_ascii_lowercase() != needle[k] {
+            return false;
+        }
+        i += 1;
+        k += 1;
+    }
+    true
+}
+
+#[inline]
+fn detect_xss_scheme(b: &[u8]) -> Option<&'static str> {
     let lim = b.len().min(MAX_FIELD_BYTES);
-    for i in 0..lim {
-        if b[i].to_ascii_lowercase() != needle[0] {
+    let sub = &b[..lim];
+    for colon in memchr::memchr_iter(b':', sub) {
+        let mut p = colon;
+        while p > 0 && (sub[p - 1].is_ascii_whitespace() || sub[p - 1].is_ascii_control()) {
+            p -= 1;
+        }
+        if p == 0 {
             continue;
         }
-        let (mut j, mut k) = (i + 1, 1);
-        while k < needle.len() && j < lim {
-            if b[j].is_ascii_whitespace() || b[j].is_ascii_control() {
-                j += 1;
-            } else if b[j].to_ascii_lowercase() == needle[k] {
-                j += 1;
-                k += 1;
-            } else {
-                break;
+        match sub[p - 1].to_ascii_lowercase() {
+            b't' => {
+                if matches_before_ci_skip_ws(sub, p, b"javascript") {
+                    return Some("xss_js_scheme");
+                }
+                if matches_before_ci_skip_ws(sub, p, b"vbscript")
+                    || matches_before_ci_skip_ws(sub, p, b"livescript")
+                {
+                    return Some("xss_vbs_scheme");
+                }
             }
-        }
-        if k == needle.len() {
-            return true;
+            b'a' if matches_before_ci_skip_ws(sub, p, b"data") => {
+                for mime in [
+                    &b"text/html"[..],
+                    b"image/svg+xml",
+                    b"text/javascript",
+                    b"application/javascript",
+                ] {
+                    if matches_after_ci_skip_ws(sub, colon + 1, mime) {
+                        return Some("xss_data_uri");
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    false
+    None
 }
 
 fn has_event_handler(b: &[u8], events: &[&[u8]]) -> bool {
@@ -1143,23 +1336,11 @@ pub fn detect_xss(input: &str) -> Option<XssHit> {
     if b.len() < 4 {
         return None;
     }
-    if memchr::memchr(b':', b).is_some() {
-        for (pat, kind) in [
-            (&b"javascript:"[..], "xss_js_scheme"),
-            (b"vbscript:", "xss_vbs_scheme"),
-            (b"livescript:", "xss_vbs_scheme"),
-            (b"data:text/html", "xss_data_uri"),
-            (b"data:image/svg+xml", "xss_data_uri"),
-            (b"data:text/javascript", "xss_data_uri"),
-            (b"data:application/javascript", "xss_data_uri"),
-        ] {
-            if contains_ci_skip_ws(b, pat) {
-                return Some(XssHit {
-                    kind,
-                    severity_score: 8,
-                });
-            }
-        }
+    if let Some(kind) = detect_xss_scheme(b) {
+        return Some(XssHit {
+            kind,
+            severity_score: 8,
+        });
     }
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'<', &b[pos..]) {
@@ -1378,16 +1559,80 @@ const DANGEROUS_UPLOAD_EXTS: &[&str] = &[
     "cer", "asa", "sh", "bash", "exe", "dll", "bat", "cmd", "ps1", "cgi", "htaccess",
 ];
 
+/// Quote-aware `;` parameter splitter for `Content-Type` / `Content-Disposition` headers
+/// (prevents `filename="safe;.php"` from splitting inside a quoted string and bypassing WAF).
+pub(crate) fn split_header_params(line: &str) -> Vec<&str> {
+    let b = line.as_bytes();
+    let (mut out, mut start, mut i) = (Vec::new(), 0usize, 0usize);
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b';' {
+            out.push(&line[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= line.len() {
+        out.push(&line[start..]);
+    }
+    out
+}
+
 /// Inspects ALL `filename=` and RFC 5987 `filename*=` parameters on a `Content-Disposition:` line
 /// for percent-encoded path traversal, null bytes, trailing dot/space tricks, or executable/double extensions.
 pub fn detect_dangerous_multipart_filename(line: &str) -> Option<(String, &'static str)> {
     let inspect_candidate = |raw_val: &str, rfc5987: bool| -> Option<(String, &'static str)> {
-        let mut s = raw_val.trim();
-        if let Some(q) = s.strip_prefix('"') {
-            s = q.split('"').next().unwrap_or("");
-        } else if let Some(q) = s.strip_prefix('\'') {
-            s = q.split('\'').next().unwrap_or("");
-        }
+        let trimmed = raw_val.trim();
+        let unquoted: Cow<'_, str> = if let Some(rest) = trimmed.strip_prefix('"') {
+            // Unescape quoted-pair `\"` / `\\` up to unescaped closing `"`.
+            let rb = rest.as_bytes();
+            let mut i = 0;
+            let mut has_esc = false;
+            while i < rb.len() {
+                if rb[i] == b'\\' && i + 1 < rb.len() {
+                    has_esc = true;
+                    i += 2;
+                } else if rb[i] == b'"' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !has_esc {
+                Cow::Borrowed(&rest[..i])
+            } else {
+                let mut u = String::with_capacity(i);
+                let mut j = 0;
+                while j < i {
+                    if rb[j] == b'\\' && j + 1 < i {
+                        let ch = rest[j + 1..].chars().next().unwrap();
+                        u.push(ch);
+                        j += 1 + ch.len_utf8();
+                    } else {
+                        let ch = rest[j..].chars().next().unwrap();
+                        u.push(ch);
+                        j += ch.len_utf8();
+                    }
+                }
+                Cow::Owned(u)
+            }
+        } else if let Some(rest) = trimmed.strip_prefix('\'') {
+            Cow::Borrowed(rest.split('\'').next().unwrap_or(""))
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        let mut s = unquoted.as_ref();
         if rfc5987 {
             // RFC 5987 syntax: charset'language'value (e.g. UTF-8''shell%2Ephp)
             if let Some(idx) = s.find("''") {
@@ -1436,7 +1681,7 @@ pub fn detect_dangerous_multipart_filename(line: &str) -> Option<(String, &'stat
         None
     };
 
-    for seg in line.split(';') {
+    for seg in split_header_params(line) {
         let seg = seg.trim();
         if let Some((k, v)) = seg.split_once('=') {
             let k = k.trim();
@@ -1594,12 +1839,27 @@ impl CompiledCustomRule {
     }
     #[inline]
     pub fn matches_target(&self, kind: FieldKind, target: &str) -> bool {
+        self.matches_target_parts(kind, "", target)
+    }
+    #[inline]
+    pub(crate) fn matches_target_parts(&self, kind: FieldKind, prefix: &str, key: &str) -> bool {
         self.spec.targets.is_empty()
             || self
                 .spec
                 .targets
                 .iter()
-                .any(|t| t == "all" || t == kind.category() || t.eq_ignore_ascii_case(target))
+                .any(|t| t == "all" || t == kind.category() || target_eq_parts(t, prefix, key))
+    }
+}
+
+#[inline]
+pub(crate) fn target_eq_parts(spec: &str, prefix: &str, key: &str) -> bool {
+    if prefix.is_empty() {
+        spec.eq_ignore_ascii_case(key)
+    } else {
+        spec.len() == prefix.len() + key.len()
+            && spec.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            && spec.as_bytes()[prefix.len()..].eq_ignore_ascii_case(key.as_bytes())
     }
 }
 
@@ -1653,8 +1913,18 @@ impl ExclusionSpec {
     }
     #[inline]
     pub fn matches_field(&self, path: &str, kind: FieldKind, target: &str) -> bool {
+        self.matches_field_parts(path, kind, "", target)
+    }
+    #[inline]
+    pub(crate) fn matches_field_parts(
+        &self,
+        path: &str,
+        kind: FieldKind,
+        prefix: &str,
+        key: &str,
+    ) -> bool {
         let t_ok = self.target.as_deref().is_none_or(|t| {
-            t == "*" || t.eq_ignore_ascii_case(target) || t.eq_ignore_ascii_case(kind.category())
+            t == "*" || target_eq_parts(t, prefix, key) || t.eq_ignore_ascii_case(kind.category())
         });
         self.matches_path(path) && t_ok
     }
@@ -1687,5 +1957,146 @@ impl CompiledExclusion {
     #[inline]
     pub fn is_active_at(&self, now_unix: u64) -> bool {
         self.expires_at_unix.is_none_or(|exp| now_unix < exp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_inspected_header_o1_matches_canonical_list() {
+        for &h in DEFAULT_HEADERS {
+            assert!(
+                is_default_inspected_header(h),
+                "expected default header {h}"
+            );
+        }
+        for other in [
+            "host",
+            "accept",
+            "authorization",
+            "x-custom",
+            "content-length",
+            "cache-control",
+            "user-agents",
+            "cookies",
+        ] {
+            assert!(
+                !is_default_inspected_header(other),
+                "unexpected default header {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_scan_request_handles_over_16_and_64_fields_without_shift_overflow() {
+        let e = BuiltinEngine::global();
+        let mut fields: Vec<(&[u8], CleanMode)> =
+            vec![(b"safe-header-value", CleanMode::Header); 70];
+        assert!(fast_scan_request(&fields, None, e));
+        // Attack placed at index 19 (past old u16 aux_mask limit) with Header aux char `;`.
+        fields[19] = (b"x; where 1=1", CleanMode::Header);
+        assert!(!fast_scan_request(&fields, None, e));
+        fields[19] = (b"safe-header-value", CleanMode::Header);
+        // Attack placed at index 68 (past u64 aux_mask limit) with Header aux char `;`.
+        fields[68] = (b"foo; from users", CleanMode::Header);
+        assert!(!fast_scan_request(&fields, None, e));
+    }
+
+    #[test]
+    fn header_fast_path_parity_catches_quote_xss_and_semicolon_sqli_without_fp() {
+        let e = BuiltinEngine::global();
+        // Benign browser UA & Content-Type & Cookie remain strictly clean.
+        assert!(is_strictly_clean(
+            b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0.0.0",
+            CleanMode::Header,
+            e
+        ));
+        assert!(is_strictly_clean(
+            b"application/json; charset=utf-8",
+            CleanMode::Header,
+            e
+        ));
+        // Attribute breakout XSS with `"` in Header must NOT bypass fast path.
+        assert!(!is_strictly_clean(
+            b"https://example.com/\" onerror=alert(1)",
+            CleanMode::Header,
+            e
+        ));
+        // Semicolon SQLi `v;k` in Header must NOT bypass fast path.
+        assert!(!is_strictly_clean(
+            b"https://example.com/; where 1=1",
+            CleanMode::Header,
+            e
+        ));
+        assert!(!is_strictly_clean(
+            b"https://example.com/; from users",
+            CleanMode::Header,
+            e
+        ));
+    }
+
+    #[test]
+    fn html_entities_with_arbitrary_leading_zeros_decode_properly() {
+        let dec = decode_html_entities(
+            "&#000000000000000000000000000000000000000060;script&#000000000000000000000000000000000000000062;",
+        );
+        assert_eq!(dec.as_ref(), "<script>");
+        let hex = decode_html_entities(
+            "&#x00000000000000000000000000000000000000003c;img onerror=x&#x00000000000000000000000000000000000000003e;",
+        );
+        assert_eq!(hex.as_ref(), "<img onerror=x>");
+    }
+
+    #[test]
+    fn multipart_filename_quote_aware_blocks_semicolon_smuggling() {
+        assert!(
+            detect_dangerous_multipart_filename(r#"form-data; name="f"; filename="safe;.php""#)
+                .is_some()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(
+                r#"form-data; name="f"; filename="foo;../../etc/passwd""#
+            )
+            .is_some()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(r#"form-data; name="f"; filename="a\";.jsp""#)
+                .is_some()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(
+                r#"form-data; name="f"; filename="report_2026.pdf""#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn xss_scheme_detection_catches_obfuscated_schemes() {
+        assert!(detect_xss("javascript:alert(1)").is_some());
+        assert!(detect_xss("java\tscript:alert(1)").is_some());
+        assert!(detect_xss("vbscript:msgbox(1)").is_some());
+        assert!(detect_xss("data:text/html,<svg onload=1>").is_some());
+        assert!(detect_xss("data: image/svg+xml;base64,PHN2Zz4=").is_some());
+        assert!(detect_xss("https://example.com/path:with:colons").is_none());
+    }
+
+    #[test]
+    fn fast_sql_word_matcher_matches_sql_words_init_exactly() {
+        for &(words, tok) in SQL_WORDS_INIT {
+            let expected = matches!(tok, Tok::Kw | Tok::Union | Tok::Func);
+            for w in words.split_ascii_whitespace() {
+                assert_eq!(
+                    is_sql_kw_union_or_func(w.as_bytes()),
+                    expected,
+                    "parity mismatch for SQL word {w}"
+                );
+            }
+        }
+        for benign in ["Intel", "Linux", "charset", "Mozilla", "AppleWebKit"] {
+            assert!(!is_sql_kw_union_or_func(benign.as_bytes()));
+        }
     }
 }

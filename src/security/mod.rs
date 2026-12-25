@@ -39,10 +39,12 @@ impl External {
         );
         for header in &self.response_headers {
             http::header::HeaderName::from_bytes(header.as_bytes())?;
+            let lower = header.to_ascii_lowercase();
             ensure!(
                 header.starts_with("x-")
-                    && !header.starts_with("x-forwarded-")
-                    && header != "x-real-ip",
+                    && !lower.starts_with("x-forwarded-")
+                    && lower != "x-real-ip"
+                    && !lower.starts_with(crate::defense::DEFENSE_HEADER_PREFIX),
                 "auth identity headers must use a non-forwarding x- prefix"
             );
         }
@@ -163,5 +165,32 @@ impl External {
             return Ok(headers);
         }
         Err(503)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_validate_blocks_mixed_case_forwarded_and_defense_headers() {
+        for forbidden in [
+            "x-Forwarded-For",
+            "X-FORWARDED-PROTO",
+            "x-Real-Ip",
+            "X-Rgnix-Defense-Action",
+            "X-RGNIX-DEFENSE-SCORE",
+        ] {
+            let ext = External {
+                url: "https://auth.internal/verify".into(),
+                timeout: Duration::from_secs(1),
+                response_headers: vec![forbidden.into()],
+                ..Default::default()
+            };
+            assert!(
+                ext.validate().is_err(),
+                "expected forbidden mixed-case response_header {forbidden} to be rejected"
+            );
+        }
     }
 }

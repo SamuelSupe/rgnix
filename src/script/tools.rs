@@ -1250,23 +1250,39 @@ pub(crate) fn word_at(text: &str, line: usize, character: usize) -> String {
 }
 
 fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    use std::io::Read;
+    const MAX_LSP_HEADER_LINE: usize = 8192;
+    const MAX_LSP_HEADER_LINES: usize = 32;
     let mut content_length: Option<usize> = None;
-    let mut line = String::new();
+    let mut raw = Vec::new();
+    let mut header_lines = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        raw.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_LSP_HEADER_LINE + 1) as u64)
+            .read_until(b'\n', &mut raw)?;
         if n == 0 {
             return Ok(None);
         }
+        ensure!(
+            raw.len() <= MAX_LSP_HEADER_LINE,
+            "LSP header line exceeds {MAX_LSP_HEADER_LINE} bytes"
+        );
+        let line = std::str::from_utf8(&raw).context("LSP header is not valid UTF-8")?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
-        if let Some(len) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
+        header_lines += 1;
+        ensure!(
+            header_lines <= MAX_LSP_HEADER_LINES,
+            "LSP frame exceeds {MAX_LSP_HEADER_LINES} header lines"
+        );
+        if let Some((hdr, val)) = trimmed.split_once(':')
+            && hdr.trim().eq_ignore_ascii_case("content-length")
         {
-            content_length = Some(len.trim().parse().context("invalid Content-Length")?);
+            content_length = Some(val.trim().parse().context("invalid Content-Length")?);
         }
     }
     let Some(len) = content_length else {
@@ -1371,5 +1387,24 @@ end
         // Line 1: `local ok = str.regex_match(...)` -> UTF-16 col 16 points inside `str.regex_match`.
         assert_eq!(word_at(src, 1, 16), "str.regex_match");
         assert_eq!(word_at(src, 1, 4), "local");
+    }
+
+    #[test]
+    fn lsp_reader_handles_case_insensitive_content_length_and_bounds_headers() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let frame = format!("content-length: {}\r\n\r\n{}", body.len(), body);
+        let mut cursor = std::io::Cursor::new(frame.as_bytes());
+        let msg = read_lsp_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(msg["method"], "ping");
+
+        // Oversized header line (> 8 KiB) must be rejected without unbounded allocation.
+        let huge_hdr = format!("X-Junk: {}\r\n\r\n", "a".repeat(10_000));
+        let mut cursor_huge = std::io::Cursor::new(huge_hdr.as_bytes());
+        assert!(read_lsp_message(&mut cursor_huge).is_err());
+
+        // Excess header lines (> 32) must be rejected.
+        let many_hdrs = "X-A: 1\r\n".repeat(40) + "\r\n";
+        let mut cursor_many = std::io::Cursor::new(many_hdrs.as_bytes());
+        assert!(read_lsp_message(&mut cursor_many).is_err());
     }
 }

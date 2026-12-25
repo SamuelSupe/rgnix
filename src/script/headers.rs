@@ -10,61 +10,72 @@ pub struct RequestHeaders {
     source: Option<http::HeaderMap>,
     values: BTreeMap<String, String>,
     first_value: bool,
+    has_non_utf8: bool,
 }
 
 impl RequestHeaders {
     pub fn from_http(headers: &http::HeaderMap) -> Self {
-        // Populate lossy fallbacks ONLY when a header is present but has NO valid UTF-8
-        // value (only `obs-text` bytes) so security scripts never see `nil` for a present
-        // header while preserving last-valid-UTF-8 semantics when valid values exist.
+        // Fast single-pass linear scan: avoids N hash lookups when all values are valid UTF-8.
+        let has_non_utf8 = headers.iter().any(|(_, v)| v.to_str().is_err());
         let mut values = BTreeMap::new();
-        for name in headers.keys() {
-            let mut last_raw = None;
-            let mut has_utf8 = false;
-            for v in headers.get_all(name) {
-                last_raw = Some(v);
-                if v.to_str().is_ok() {
-                    has_utf8 = true;
+        if has_non_utf8 {
+            // Populate lossy fallbacks ONLY when a header is present but has NO valid UTF-8
+            // value (only `obs-text` bytes) so security scripts never see `nil` for a present
+            // header while preserving last-valid-UTF-8 semantics when valid values exist.
+            for name in headers.keys() {
+                let mut last_raw = None;
+                let mut has_utf8 = false;
+                for v in headers.get_all(name) {
+                    last_raw = Some(v);
+                    if v.to_str().is_ok() {
+                        has_utf8 = true;
+                    }
                 }
-            }
-            if !has_utf8 && let Some(v) = last_raw {
-                values.insert(
-                    name.as_str().into(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                );
+                if !has_utf8 && let Some(v) = last_raw {
+                    values.insert(
+                        name.as_str().into(),
+                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    );
+                }
             }
         }
         Self {
             source: Some(headers.clone()),
             values,
             first_value: false,
+            has_non_utf8,
         }
     }
 
     pub(crate) fn from_gateway(headers: &http::HeaderMap) -> Self {
-        // Avoid eager BTreeMap/String allocations for standard UTF-8 headers; only
-        // materialize lossy fallbacks for rare non-UTF-8 first values.
+        // Single-pass scan avoids N hash lookups and eager BTreeMap/String allocations for
+        // standard UTF-8 headers; only materialize lossy fallbacks for rare non-UTF-8 values.
+        let has_non_utf8 = headers.iter().any(|(_, v)| v.to_str().is_err());
         let mut values = BTreeMap::new();
-        for name in headers.keys() {
-            if let Some(v) = headers.get(name)
-                && v.to_str().is_err()
-            {
-                values.insert(
-                    name.as_str().into(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                );
+        if has_non_utf8 {
+            for name in headers.keys() {
+                if let Some(v) = headers.get(name)
+                    && v.to_str().is_err()
+                {
+                    values.insert(
+                        name.as_str().into(),
+                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    );
+                }
             }
         }
         Self {
             source: Some(headers.clone()),
             values,
             first_value: true,
+            has_non_utf8,
         }
     }
 
     pub(crate) fn from_selected(headers: &http::HeaderMap, names: &[http::HeaderName]) -> Self {
         let mut selected = http::HeaderMap::new();
         let mut values = BTreeMap::new();
+        let mut has_non_utf8 = false;
         for name in names {
             let mut last_raw = None;
             let mut has_utf8 = false;
@@ -73,6 +84,8 @@ impl RequestHeaders {
                 last_raw = Some(value);
                 if value.to_str().is_ok() {
                     has_utf8 = true;
+                } else {
+                    has_non_utf8 = true;
                 }
             }
             if !has_utf8 && let Some(v) = last_raw {
@@ -86,6 +99,7 @@ impl RequestHeaders {
             source: Some(selected),
             values,
             first_value: false,
+            has_non_utf8,
         }
     }
 
@@ -128,6 +142,11 @@ impl RequestHeaders {
     }
 
     #[inline]
+    pub fn has_any_non_utf8(&self) -> bool {
+        self.has_non_utf8
+    }
+
+    #[inline]
     pub fn cookie(&self, name: &str) -> Option<&str> {
         let needle = name.as_bytes();
         if let Some(headers) = &self.source {
@@ -161,8 +180,8 @@ impl RequestHeaders {
                 for part in h.as_bytes().split(|&b| b == b';') {
                     let trimmed = part.trim_ascii();
                     if let Some(eq) = trimmed.iter().position(|&b| b == b'=')
-                        && &trimmed[..eq] == needle
-                        && let Ok(val) = std::str::from_utf8(&trimmed[eq + 1..])
+                        && trimmed[..eq].trim_ascii_end() == needle
+                        && let Ok(val) = std::str::from_utf8(trimmed[eq + 1..].trim_ascii_start())
                         && pred(val)
                     {
                         return true;
@@ -174,7 +193,7 @@ impl RequestHeaders {
         self.values.get("cookie").is_some_and(|h| {
             h.split(';')
                 .filter_map(|p| p.trim().split_once('='))
-                .any(|(k, v)| k == name && pred(v))
+                .any(|(k, v)| k.trim_end() == name && pred(v.trim_start()))
         })
     }
 
@@ -213,6 +232,7 @@ impl RequestHeaders {
             source: Some(map),
             values: BTreeMap::new(),
             first_value: false,
+            has_non_utf8: false,
         }
     }
 
@@ -287,6 +307,24 @@ impl RequestHeaders {
         }
     }
 
+    /// Visits every header value without dropping non-UTF-8 `obs-text` entries (even when
+    /// another header with the same name is valid UTF-8), avoiding duplicate-header WAF bypasses.
+    #[inline]
+    pub fn visit_all_lossy<'a>(&'a self, mut f: impl FnMut(&'a str, std::borrow::Cow<'a, str>)) {
+        if let Some(headers) = &self.source {
+            for (k, v) in headers.iter() {
+                match v.to_str() {
+                    Ok(s) => f(k.as_str(), std::borrow::Cow::Borrowed(s)),
+                    Err(_) => f(k.as_str(), String::from_utf8_lossy(v.as_bytes())),
+                }
+            }
+            return;
+        }
+        for (k, v) in &self.values {
+            f(k.as_str(), std::borrow::Cow::Borrowed(v.as_str()));
+        }
+    }
+
     pub fn get_all<'a>(&'a self, name: &str) -> Vec<&'a str> {
         self.iter_all(name).collect()
     }
@@ -336,6 +374,7 @@ impl RequestHeaders {
             self.values = self.to_map();
             self.source = None;
             self.first_value = false;
+            self.has_non_utf8 = false;
         }
     }
 
@@ -370,6 +409,7 @@ impl FromIterator<(String, String)> for RequestHeaders {
             source: None,
             values: iter.into_iter().collect(),
             first_value: false,
+            has_non_utf8: false,
         }
     }
 }
@@ -380,6 +420,7 @@ impl From<BTreeMap<String, String>> for RequestHeaders {
             source: None,
             values,
             first_value: false,
+            has_non_utf8: false,
         }
     }
 }
@@ -388,5 +429,44 @@ impl Extend<(String, String)> for RequestHeaders {
     fn extend<T: IntoIterator<Item = (String, String)>>(&mut self, iter: T) {
         self.materialize();
         self.values.extend(iter);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_single_pass_non_utf8_and_lossy_visit_cover_duplicates() {
+        let mut hm = http::HeaderMap::new();
+        hm.insert("x-clean", "ok".parse().unwrap());
+        let clean = RequestHeaders::from_http(&hm);
+        assert!(!clean.has_any_non_utf8());
+        assert_eq!(clean.get("x-clean"), Some("ok"));
+
+        hm.append(
+            "user-agent",
+            http::HeaderValue::from_bytes(b"sqlmap\xff").unwrap(),
+        );
+        hm.append("user-agent", "Mozilla/5.0".parse().unwrap());
+        let mixed = RequestHeaders::from_http(&hm);
+        assert!(mixed.has_any_non_utf8());
+        // Standard `get` keeps last valid UTF-8, while `visit_all_lossy` exposes both values.
+        assert_eq!(mixed.get("user-agent"), Some("Mozilla/5.0"));
+        let mut seen = Vec::new();
+        mixed.visit_all_lossy(|k, v| {
+            if k == "user-agent" {
+                seen.push(v.into_owned());
+            }
+        });
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("sqlmap"));
+        assert_eq!(seen[1], "Mozilla/5.0");
+
+        // `any_cookie` trims whitespace around `=`.
+        let mut cm = http::HeaderMap::new();
+        cm.insert("cookie", "a=1; canary = \"tok123\"".parse().unwrap());
+        let ch = RequestHeaders::from_http(&cm);
+        assert!(ch.any_cookie("canary", |v| v.trim_matches('"') == "tok123"));
     }
 }

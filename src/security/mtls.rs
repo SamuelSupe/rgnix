@@ -54,9 +54,13 @@ impl std::fmt::Debug for Policy {
             .finish_non_exhaustive()
     }
 }
+const FAST_STORE_ID_MAX: u64 = (1u64 << 24) - 1;
+const FAST_UNTIL_MS_MASK: u64 = (1u64 << 40) - 1;
+
 pub struct Peer {
     pub leaf: X509,
     pub chain: Stack<X509>,
+    verified_fast: AtomicU64,
     verified: std::sync::Mutex<(u64, u64)>,
 }
 impl Peer {
@@ -64,6 +68,7 @@ impl Peer {
         Self {
             leaf,
             chain,
+            verified_fast: AtomicU64::new(0),
             verified: std::sync::Mutex::new((0, 0)),
         }
     }
@@ -157,14 +162,24 @@ impl Policy {
             return false;
         };
         // Per-connection verification cache keyed by monotonic store_id and bounded by both
-        // peer chain and CA trust-anchor not_after; paired under a tiny Mutex to prevent torn
-        // (store_id, verified_until_ns) reads across multiplexed H2/H3 streams.
+        // peer chain and CA trust-anchor not_after. Lock-free AtomicU64 packs (store_id:24, until_ms:40)
+        // for multiplexed H2/H3 streams, with Mutex fallback if store_id or uptime ever exceed bounds.
         let now_ns = monotonic_ns();
+        let now_ms = now_ns / 1_000_000;
         if self.store_id != 0 {
-            let (cached_store, cached_until) =
-                *peer.verified.lock().unwrap_or_else(|e| e.into_inner());
-            if cached_store == self.store_id && now_ns < cached_until {
-                return true;
+            if self.store_id <= FAST_STORE_ID_MAX && now_ms <= FAST_UNTIL_MS_MASK {
+                let packed = peer.verified_fast.load(Ordering::Acquire);
+                let cached_store = packed >> 40;
+                let cached_until_ms = packed & FAST_UNTIL_MS_MASK;
+                if cached_store == self.store_id && now_ms < cached_until_ms {
+                    return true;
+                }
+            } else {
+                let (cached_store, cached_until) =
+                    *peer.verified.lock().unwrap_or_else(|e| e.into_inner());
+                if cached_store == self.store_id && now_ns < cached_until {
+                    return true;
+                }
             }
         }
         let Ok(mut context) = X509StoreContext::new() else {
@@ -176,9 +191,16 @@ impl Policy {
         if ok && self.store_id != 0 {
             let ttl = min_remaining_secs(peer, self.ca_certs.as_deref().map(Vec::as_slice));
             if ttl > 1 {
-                let delta_ns = ((ttl - 1) as u64).saturating_mul(1_000_000_000);
-                let mut cache = peer.verified.lock().unwrap_or_else(|e| e.into_inner());
-                *cache = (self.store_id, now_ns.saturating_add(delta_ns));
+                let delta_ms = ((ttl - 1) as u64).saturating_mul(1_000);
+                let until_ms = now_ms.saturating_add(delta_ms);
+                if self.store_id <= FAST_STORE_ID_MAX && until_ms <= FAST_UNTIL_MS_MASK {
+                    peer.verified_fast
+                        .store((self.store_id << 40) | until_ms, Ordering::Release);
+                } else {
+                    let delta_ns = ((ttl - 1) as u64).saturating_mul(1_000_000_000);
+                    let mut cache = peer.verified.lock().unwrap_or_else(|e| e.into_inner());
+                    *cache = (self.store_id, now_ns.saturating_add(delta_ns));
+                }
             }
         }
         ok

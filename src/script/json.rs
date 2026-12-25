@@ -12,13 +12,14 @@ pub fn value_at<'a>(bytes: &'a [u8], pointer: &str) -> Option<&'a RawValue> {
     if pointer.is_empty() {
         return serde_json::from_slice::<&RawValue>(bytes).ok();
     }
-    let mut components: Vec<Cow<'_, str>> = Vec::new();
+    let mut components: [Cow<'_, str>; 32] = [const { Cow::Borrowed("") }; 32];
+    let mut len = 0usize;
     for component in pointer[1..].split('/') {
-        if components.len() >= 32 {
+        if len >= 32 {
             return None;
         }
-        if !component.as_bytes().contains(&b'~') {
-            components.push(Cow::Borrowed(component));
+        if memchr::memchr(b'~', component.as_bytes()).is_none() {
+            components[len] = Cow::Borrowed(component);
         } else {
             let mut key = String::with_capacity(component.len());
             let mut chars = component.chars();
@@ -33,11 +34,12 @@ pub fn value_at<'a>(bytes: &'a [u8], pointer: &str) -> Option<&'a RawValue> {
                     c
                 });
             }
-            components.push(Cow::Owned(key));
+            components[len] = Cow::Owned(key);
         }
+        len += 1;
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let found = PointerSeed(&components)
+    let found = PointerSeed(&components[..len])
         .deserialize(&mut deserializer)
         .ok()?;
     deserializer.end().ok()?;

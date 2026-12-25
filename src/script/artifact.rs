@@ -1163,10 +1163,11 @@ async fn exchange_oci_bearer(
     let Some(www_auth) = www_auth else {
         return Ok(None);
     };
-    let rest = www_auth
-        .strip_prefix("Bearer ")
-        .or_else(|| www_auth.strip_prefix("bearer "))
-        .unwrap_or("");
+    let rest = if www_auth.len() >= 7 && www_auth[..7].eq_ignore_ascii_case("bearer ") {
+        &www_auth[7..]
+    } else {
+        ""
+    };
     if rest.is_empty() {
         return Ok(None);
     }
@@ -1174,11 +1175,12 @@ async fn exchange_oci_bearer(
     let mut service = None;
     let mut scope = None;
     for (k, v) in parse_www_authenticate_params(rest) {
-        match k {
-            "realm" => realm = Some(v),
-            "service" => service = Some(v),
-            "scope" => scope = Some(v),
-            _ => {}
+        if k.eq_ignore_ascii_case("realm") {
+            realm = Some(v);
+        } else if k.eq_ignore_ascii_case("service") {
+            service = Some(v);
+        } else if k.eq_ignore_ascii_case("scope") {
+            scope = Some(v);
         }
     }
     let Some(realm) = realm else {

@@ -426,22 +426,27 @@ pub fn cached_arc_with_status(
     case_insensitive: bool,
 ) -> Result<(Arc<BoundedRegex>, bool)> {
     const TLS_CACHE_CAP: usize = 16;
-    struct TlsLru {
-        map: HashMap<(String, bool), Arc<BoundedRegex>>,
-        order: VecDeque<(String, bool)>,
+    struct TlsEntry {
+        pattern: Arc<str>,
+        case_insensitive: bool,
+        regex: Arc<BoundedRegex>,
     }
     thread_local! {
-        static TLS_CACHE: std::cell::RefCell<TlsLru> = std::cell::RefCell::new(TlsLru {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        });
+        static TLS_CACHE: std::cell::RefCell<Vec<TlsEntry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     if let Some(hit) = TLS_CACHE.with(|cell| {
-        let lru = cell.borrow();
-        lru.map
+        let mut entries = cell.borrow_mut();
+        if let Some(pos) = entries
             .iter()
-            .find(|((p, ci), _)| *ci == case_insensitive && p.as_str() == pattern)
-            .map(|(_, re)| Arc::clone(re))
+            .position(|e| e.case_insensitive == case_insensitive && e.pattern.as_ref() == pattern)
+        {
+            let re = Arc::clone(&entries[pos].regex);
+            if pos > 0 {
+                entries.swap(0, pos);
+            }
+            return Some(re);
+        }
+        None
     }) {
         return Ok((hit, false));
     }
@@ -463,20 +468,18 @@ pub fn cached_arc_with_status(
         (re, true)
     };
     TLS_CACHE.with(|cell| {
-        let mut lru = cell.borrow_mut();
-        let key = (pattern.to_owned(), case_insensitive);
-        if !lru.map.contains_key(&key) {
-            while lru.map.len() >= TLS_CACHE_CAP {
-                if let Some(oldest) = lru.order.pop_front() {
-                    lru.map.remove(&oldest);
-                } else {
-                    lru.map.clear();
-                    break;
-                }
-            }
-            lru.order.push_back(key.clone());
+        let mut entries = cell.borrow_mut();
+        if entries.len() >= TLS_CACHE_CAP {
+            entries.pop();
         }
-        lru.map.insert(key, Arc::clone(&compiled));
+        entries.insert(
+            0,
+            TlsEntry {
+                pattern: Arc::from(pattern),
+                case_insensitive,
+                regex: Arc::clone(&compiled),
+            },
+        );
     });
     Ok((compiled, fresh))
 }

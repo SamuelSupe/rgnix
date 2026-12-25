@@ -144,13 +144,11 @@ impl DecoySpec {
         query: &str,
         headers: &crate::script::RequestHeaders,
     ) -> bool {
-        let p_hit = self.match_paths.iter().any(|p| decoy_path_matches(p, path));
-        let a_hit = !self.match_args.is_empty()
-            && !query.is_empty()
-            && url::form_urlencoded::parse(query.as_bytes())
-                .any(|(k, _)| self.match_args.iter().any(|m| m.eq_ignore_ascii_case(&k)));
-        p_hit
-            || a_hit
+        self.match_paths.iter().any(|p| decoy_path_matches(p, path))
+            || (!self.match_args.is_empty()
+                && !query.is_empty()
+                && url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(k, _)| self.match_args.iter().any(|m| m.eq_ignore_ascii_case(&k))))
             || self
                 .match_cookies
                 .iter()
@@ -193,13 +191,16 @@ pub fn decoy_path_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DecoyIndex {
     pub any: bool,
     pub path_first_mask: u128,
     pub path_any_first: bool,
     pub has_args: bool,
     pub has_cookies: bool,
+    /// Exact/prefix path patterns paired with their lowercase 2nd byte (0 for `/` or `/*`),
+    /// eliminating the 1st-byte false-positive cliff (e.g. `/api/v1/items` vs `k8s-secrets`).
+    path_patterns: Vec<(u8, Box<str>)>,
 }
 impl DecoyIndex {
     pub fn build(decoys: &[DecoySpec]) -> Self {
@@ -211,27 +212,60 @@ impl DecoyIndex {
             idx.has_args |= !d.match_args.is_empty();
             idx.has_cookies |= !d.match_cookies.is_empty();
             for p in &d.match_paths {
-                match p.as_bytes().get(1).copied() {
+                let first = match p.as_bytes().get(1).copied() {
                     Some(b) if b != b'*' && b.is_ascii() => {
-                        idx.path_first_mask |= 1u128 << b.to_ascii_lowercase()
+                        let lb = b.to_ascii_lowercase();
+                        idx.path_first_mask |= 1u128 << lb;
+                        lb
                     }
-                    _ => idx.path_any_first = true,
+                    _ => {
+                        idx.path_any_first = true;
+                        0
+                    }
+                };
+                if !idx
+                    .path_patterns
+                    .iter()
+                    .any(|(_, existing)| existing.eq_ignore_ascii_case(p))
+                {
+                    idx.path_patterns.push((first, Box::from(p.as_str())));
                 }
             }
         }
         idx
     }
     #[inline]
-    pub fn might_match(&self, path: &str, query: &str) -> bool {
+    fn matches_any_path(&self, path: &str) -> bool {
         let b1 = path.as_bytes().get(1).copied();
-        let hit_p = b1.is_some_and(|b| {
-            b.is_ascii() && (self.path_first_mask & (1u128 << b.to_ascii_lowercase())) != 0
-        });
+        let lb = b1.filter(u8::is_ascii).map(|b| b.to_ascii_lowercase());
+        let hit_mask =
+            self.path_any_first || lb.is_some_and(|b| (self.path_first_mask & (1u128 << b)) != 0);
+        if !hit_mask {
+            return false;
+        }
+        let target_b = lb.unwrap_or(0);
+        self.path_patterns
+            .iter()
+            .any(|(fb, pat)| (*fb == 0 || *fb == target_b) && decoy_path_matches(pat, path))
+    }
+    #[inline]
+    pub fn might_match(&self, path: &str, query: &str) -> bool {
         self.any
             && (self.has_cookies
                 || (self.has_args && !query.is_empty())
-                || self.path_any_first
-                || hit_p)
+                || self.matches_any_path(path))
+    }
+    #[inline]
+    pub(crate) fn might_match_req(
+        &self,
+        path: &str,
+        query: &str,
+        headers: &crate::script::RequestHeaders,
+    ) -> bool {
+        self.any
+            && ((self.has_cookies && headers.contains_key("cookie"))
+                || (self.has_args && !query.is_empty())
+                || self.matches_any_path(path))
     }
 }
 
@@ -598,5 +632,56 @@ impl Body for TarpitBody {
     }
     fn is_end_stream(&self) -> bool {
         self.offset >= self.data.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoy_index_eliminates_first_byte_false_positives_for_all_packs() {
+        let policy = DeceptionPolicy {
+            decoy_packs: ALL_DECOY_PACKS.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        let decoys = policy.effective_decoys();
+        let idx = DecoyIndex::build(&decoys);
+        let hdrs = crate::script::RequestHeaders::default();
+
+        // Benign /api, /v1, /assets, /admin-info, /weather paths must NOT trigger slow path.
+        for benign in [
+            "/api/v1/items",
+            "/api/v1/users/42",
+            "/v1/healthz",
+            "/assets/app.js",
+            "/admin-docs",
+            "/weather/forecast",
+            "/dashboard/summary",
+        ] {
+            assert!(
+                !idx.might_match(benign, ""),
+                "benign path {benign} should not false-positive DecoyIndex"
+            );
+            assert!(!idx.might_match_req(benign, "", &hdrs));
+        }
+
+        // Real decoy pack paths (including case-insensitive and subpath/wildcard) MUST match.
+        for trap in [
+            "/.env",
+            "/.ENV.production",
+            "/api/v1/namespaces/default/secrets",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            "/wp-login.php",
+            "/phpMyAdmin/index.php",
+            "/actuator/env",
+            "/debug/pprof/heap",
+        ] {
+            assert!(
+                idx.might_match(trap, ""),
+                "trap path {trap} must match DecoyIndex"
+            );
+            assert!(idx.might_match_req(trap, "", &hdrs));
+        }
     }
 }

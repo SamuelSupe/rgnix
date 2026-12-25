@@ -129,6 +129,11 @@ impl Queue {
             if let Some(result) = compiler.cached(key)? {
                 return result;
             }
+            if !state.pending.contains_key(key) {
+                bail!(PendingCompilation(
+                    "compilation failed transiently; retry validation"
+                ));
+            }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 bail!(PendingCompilation("compilation pending; retry validation"));
             };

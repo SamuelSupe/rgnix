@@ -151,7 +151,9 @@ enum Cached {
 }
 struct ReuseTemplate {
     initial_pages: u64,
-    initial_memory: Arc<[u8]>,
+    initial_len: usize,
+    /// Prefix of initial linear memory up to the last non-zero byte; tail is all zeros.
+    initial_nonzero_prefix: Box<[u8]>,
     mutable_globals: Vec<(String, wasmtime::Val)>,
 }
 pub struct CompiledScript {
@@ -732,18 +734,21 @@ impl Compiler {
                 let mem_ok = if let Some(mem) = probe_inst.get_memory(&mut probe_store, "memory") {
                     let sz = mem.data_size(&probe_store);
                     (sz <= FAST_RESET_MEMORY_LIMIT).then(|| {
+                        let raw = mem.data(&probe_store);
+                        let nz_end = raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
                         (
                             mem.size(&probe_store),
-                            Arc::<[u8]>::from(mem.data(&probe_store)),
+                            raw.len(),
+                            Box::<[u8]>::from(&raw[..nz_end]),
                         )
                     })
                 } else if inspection.memories == 0 {
-                    Some((0, Arc::from([])))
+                    Some((0, 0, Box::from([])))
                 } else {
                     // Private unexported linear memory cannot be zeroed or restored across requests.
                     None
                 };
-                if let Some((initial_pages, initial_memory)) = mem_ok {
+                if let Some((initial_pages, initial_len, initial_nonzero_prefix)) = mem_ok {
                     let mut snap_globals = Vec::with_capacity(global_export_names.len());
                     let mut globals_ok = true;
                     for gname in global_export_names.drain(..) {
@@ -769,7 +774,8 @@ impl Compiler {
                     if globals_ok {
                         Some(ReuseTemplate {
                             initial_pages,
-                            initial_memory,
+                            initial_len,
+                            initial_nonzero_prefix,
                             mutable_globals: snap_globals,
                         })
                     } else {
@@ -1052,11 +1058,17 @@ impl CompiledScript {
             let data = mem.data_mut(&mut exec.store);
             if size != tmpl.initial_pages
                 || data.len() > FAST_RESET_MEMORY_LIMIT
-                || data.len() != tmpl.initial_memory.len()
+                || data.len() != tmpl.initial_len
             {
                 return;
             }
-            data.copy_from_slice(&tmpl.initial_memory);
+            let prefix_len = tmpl.initial_nonzero_prefix.len();
+            if prefix_len > 0 {
+                data[..prefix_len].copy_from_slice(&tmpl.initial_nonzero_prefix);
+            }
+            // Hardware-accelerated memset(0) on the zero-initialized tail avoids reading
+            // 64..256 KiB of mostly-zero template memory on every Wasm v2 request.
+            data[prefix_len..].fill(0);
         }
         if exec.cached_globals.len() != tmpl.mutable_globals.len() {
             return;
@@ -1271,12 +1283,9 @@ impl Execution {
         status: u16,
         headers: &http::HeaderMap,
     ) -> Result<ResponseOutcome> {
-        let legacy = if self.abi == PluginAbi::V1 {
-            v2::make_legacy_response_map(headers)
-        } else {
-            BTreeMap::new()
-        };
-        self.response_inner(status, legacy, Some(headers.clone()))
+        // `response_header_map` is authoritative for both V1 and V2 response lookups;
+        // skip allocating an unused legacy BTreeMap copy of all response headers.
+        self.response_inner(status, BTreeMap::new(), Some(headers.clone()))
     }
 
     fn response_inner(
@@ -1794,6 +1803,9 @@ impl Host {
         self.outcome.edits.path = None;
         self.outcome.edits.query = None;
         self.outcome.edits.headers.clear();
+        if self.outcome.edits.headers.capacity() > 256 {
+            self.outcome.edits.headers.shrink_to(64);
+        }
         self.outcome.phase_ctx = None;
         self.outcome.logs.clear();
         self.outcome.dropped_logs = 0;
@@ -1806,9 +1818,15 @@ impl Host {
         self.response_headers.clear();
         self.response_header_map = None;
         self.response_edits.clear();
+        if self.response_edits.capacity() > 256 {
+            self.response_edits.shrink_to(64);
+        }
         self.logs.clear();
         self.dropped_logs = 0;
         self.strings.clear();
+        if self.strings.capacity() > 256 {
+            self.strings.shrink_to(64);
+        }
     }
     fn decide(&mut self, decision: Decision) -> Result<i64> {
         self.request_phase()?;
@@ -2127,9 +2145,7 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                     .query
                     .as_ref()
                     .unwrap_or(&host.request.query);
-                url::form_urlencoded::parse(query.as_bytes())
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.into_owned())
+                fast::query_arg_fast(query, key).map(std::borrow::Cow::into_owned)
             } else if let Some(edited) = host.outcome.edits.get_last("cookie") {
                 edited.and_then(|v| {
                     v.split(';')
