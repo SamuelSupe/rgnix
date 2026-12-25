@@ -178,7 +178,7 @@ impl Replay {
         match self {
             Self::Empty => true,
             Self::Buffered(_) => true,
-            Self::Streaming(state) => state.lock().unwrap().can_retry(),
+            Self::Streaming(state) => state.lock().unwrap_or_else(|e| e.into_inner()).can_retry(),
         }
     }
 
@@ -188,7 +188,7 @@ impl Replay {
         };
         // An HTTP/2 upload may still be polled after its early response. Transfer
         // ownership with the endpoint lease, before that task can consume a frame.
-        let inner = state.lock().unwrap();
+        let inner = state.lock().unwrap_or_else(|e| e.into_inner());
         if !inner.can_retry() {
             return None;
         }

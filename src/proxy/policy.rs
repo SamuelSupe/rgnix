@@ -957,10 +957,15 @@ impl Proxy {
             }
         }
         if let Some(gw) = route.settings.gateway.as_ref() {
-            let has_experiment_context = route.rollout.is_some()
+            let has_experiment_context = ctx.defense_exempt
+                || !ctx.staining.traffic_type.is_empty()
+                || route.rollout.is_some()
                 || route.script.is_some()
+                || route.plugin_config.is_some()
                 || route.settings.experiment.declarative.is_some()
                 || route.settings.experiment.experiment_id.is_some()
+                || route.settings.experiment.agent_task_id.is_some()
+                || route.settings.experiment.warmup_until_unix.is_some()
                 || backend.tags.variant.is_some()
                 || backend.tags.version.is_some()
                 || backend.tags.commit.is_some()
@@ -1288,5 +1293,147 @@ impl Proxy {
             response.append_header("Set-Cookie", cookie)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn gateway_honeypot_diversion_injects_staining_headers_on_single_backend_route() {
+        let listen: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let primary_ep: SocketAddr = "127.0.0.1:19001".parse().unwrap();
+        let honeypot_ep: SocketAddr = "127.0.0.1:19002".parse().unwrap();
+        let primary = Arc::new(crate::backend::Backend::new(
+            vec![crate::model::Endpoint {
+                address: primary_ep,
+                weight: 1,
+            }],
+            false,
+            "app.svc".into(),
+            "app.svc".into(),
+        ));
+        let honeypot = Arc::new(crate::backend::Backend::new(
+            vec![crate::model::Endpoint {
+                address: honeypot_ep,
+                weight: 1,
+            }],
+            false,
+            "honeypot.svc".into(),
+            "honeypot.svc".into(),
+        ));
+        let gw = crate::gateway::Policy {
+            backends: vec![(Some("gw:app".into()), 1)],
+            listener_port: 80,
+            ..Default::default()
+        };
+        let route = Arc::new(Route {
+            id: "gw-single".into(),
+            metrics: Default::default(),
+            namespace: None,
+            tenant: None,
+            rollout: None,
+            matcher: crate::model::PathMatch::IngressPrefix("/api".into()),
+            action: Action::Proxy {
+                backend: "gw:app".into(),
+                uri: None,
+            },
+            settings: crate::model::Settings {
+                gateway: Some(gw),
+                ..Default::default()
+            },
+            script: None,
+            plugin_config: None,
+            allowed_backends: Default::default(),
+        });
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: Vec::new(),
+            tls_policy: Default::default(),
+        }]);
+        snapshot.backends.insert("gw:app".into(), primary);
+        snapshot.backends.insert("gw:honeypot".into(), honeypot);
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen,
+            names: vec!["api.test".into()],
+            ingress: false,
+            default: true,
+            rewrites: vec![],
+            routes: vec![route.clone()],
+        });
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let snap = shared.snapshot.load_full();
+        let proxy = Proxy {
+            shared,
+            listener: listen,
+            tls: false,
+        };
+
+        // Case 1: Honeypot diversion on a 1-backend Gateway route must still emit staining headers.
+        let mut hp_ctx = proxy.new_ctx();
+        hp_ctx.snapshot = Some(snap.clone());
+        hp_ctx.route = Some(route.clone());
+        hp_ctx.backend = Some("gw:honeypot".into());
+        hp_ctx.defense_exempt = true;
+        hp_ctx.staining.traffic_type = "honeypot";
+        hp_ctx.original_uri = "/api/login".into();
+        hp_ctx.request.path = "/api/login".into();
+        hp_ctx.request.host = "api.test".into();
+        let (mut hp_req, _) = http::Request::builder()
+            .uri("/api/login")
+            .header(http::header::HOST, "api.test")
+            .body(())
+            .unwrap()
+            .into_parts();
+        proxy.upstream_headers(&mut hp_req, &mut hp_ctx).unwrap();
+        assert_eq!(
+            hp_req
+                .headers
+                .get("x-rgnix-traffic-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("honeypot")
+        );
+        assert_eq!(
+            hp_req
+                .headers
+                .get("x-rgnix-variant")
+                .and_then(|v| v.to_str().ok()),
+            Some("honeypot.svc")
+        );
+        assert!(
+            hp_req
+                .headers
+                .get("baggage")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|b| b.contains("rgnix.traffic_type=honeypot")),
+            "missing honeypot baggage: {:?}",
+            hp_req.headers.get("baggage")
+        );
+
+        // Case 2: Normal single-backend Gateway route with no experiment/defense context skips staining.
+        let mut plain_ctx = proxy.new_ctx();
+        plain_ctx.snapshot = Some(snap);
+        plain_ctx.route = Some(route);
+        plain_ctx.backend = Some("gw:app".into());
+        plain_ctx.original_uri = "/api/items".into();
+        plain_ctx.request.path = "/api/items".into();
+        plain_ctx.request.host = "api.test".into();
+        let (mut plain_req, _) = http::Request::builder()
+            .uri("/api/items")
+            .header(http::header::HOST, "api.test")
+            .body(())
+            .unwrap()
+            .into_parts();
+        proxy
+            .upstream_headers(&mut plain_req, &mut plain_ctx)
+            .unwrap();
+        assert!(plain_ctx.staining.variant.is_none());
+        assert!(!plain_req.headers.contains_key("x-rgnix-variant"));
     }
 }
