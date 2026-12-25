@@ -1,6 +1,6 @@
 [package]
 name = "rgnix"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Agent-Native Traffic & Security Gateway for Kubernetes — guardrailed shadowing, fast-path OWASP WAF, active honeypot, and safe delivery"

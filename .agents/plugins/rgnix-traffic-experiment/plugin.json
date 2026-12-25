@@ -1,7 +1,7 @@
 {
   "name": "rgnix-traffic-experiment",
   "displayName": "rgnix Traffic Experiment",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Production traffic experimentation bundle for Kubernetes Gateways managed by rgnix: pairs the zero-dependency rgnix MCP server with a strict 6-step AutoLoop SOP skill for declarative params.json and RGL shadow mirroring.",
   "logo": "assets/logo.svg",
   "author": {

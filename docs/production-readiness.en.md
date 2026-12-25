@@ -1,6 +1,6 @@
 # Production readiness and release gates
 
-The [v2.1.0 release notes](releases/v2.1.0.md) list new capabilities (including the built-in Fast-Path OWASP WAF and Active Honeypot defense subsystem), security hardening and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.1.0+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
+The [v2.1.1 release notes](releases/v2.1.1.md) list the latest stability, security, and data-plane performance improvements (building on v2.1.0's Fast-Path OWASP WAF and Active Honeypot defense subsystem) and upgrade considerations. Check the [tagged release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.1.1+event%3Apush) for native Linux amd64 and arm64 builds, regression results and Gateway behavior checks. The workflow uses kind to verify Kubernetes behavior. Validate 24-hour stability, capacity in your environment and physical failure domains separately.
 
 See [Performance status and reproduction](performance.md) and the [v1.0.0 vs. NGINX 1.28.0 benchmark report](validation-rgnix-1.0-nginx-2026-12-08.md) for measured throughput, Cachegrind instruction counts, and Kubernetes soak baselines. Always interpret historical measurements in the context of their builds, hardware and workloads.
 

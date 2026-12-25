@@ -1,6 +1,6 @@
 # Install on Linux { #linux-amd64-and-arm64-binaries }
 
-rgnix v2.1.0 provides separate Linux packages for amd64 and arm64. Each package is built natively with locked dependencies, Rust 1.100.1 and Debian 13 (Trixie).
+rgnix v2.1.1 provides separate Linux packages for amd64 and arm64. Each package is built natively with locked dependencies, Rust 1.100.1 and Debian 13 (Trixie).
 
 ## Runtime requirements { #runtime-requirements }
 
@@ -10,14 +10,14 @@ rgnix v2.1.0 provides separate Linux packages for amd64 and arm64. Each package 
 
 ## Verify and run { #verify-and-run }
 
-Download your archive and `SHA256SUMS` from the same [v2.1.0 release](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.0). In the download directory, verify the selected archive and start the example server. Set `arch=arm64` on AArch64.
+Download your archive and `SHA256SUMS` from the same [v2.1.1 release](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.1). In the download directory, verify the selected archive and start the example server. Set `arch=arm64` on AArch64.
 
 ```sh
 arch=amd64
-archive="rgnix-2.1.0-linux-$arch.tar.gz"
+archive="rgnix-2.1.1-linux-$arch.tar.gz"
 awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --strict -c -
 tar -xzf "$archive"
-cd "rgnix-2.1.0-linux-$arch"
+cd "rgnix-2.1.1-linux-$arch"
 
 ./rgnix --version
 ./rgnix check -c examples/nginx.conf

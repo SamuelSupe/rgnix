@@ -10,11 +10,12 @@ rgnix 采用单引擎 Hyper + Tokio 数据面（支持 HTTP/1.1、HTTP/2、HTTP/
 
 rgnix 在 10 种负载中的 6 种取得了更高的吞吐量中位数：16 KiB 静态文件 +60.4%、16 KiB 流式代理 64 并发 +49.3%、1 KiB 热缓存命中 +26.0%、1 KiB 流式代理 256 并发 +21.4%、16 KiB 流式代理 256 并发 +16.0%、16 KiB 缓冲代理 +7.0%；2 B 直接响应（-1.9%）与 RGL `FastRequestPlan` 对比 NGINX `map` 头路由（-1.6%）接近持平；NGINX 1.28.0 在 TLS 1.3 1 KiB（-16.9%）、1 KiB 流式代理 64 并发（-15.2%）、静态文件 P99 及全场景峰值 PSS 上保持领先。10 种 wrk 负载均未通过严格的共享主机重复性门禁。详见[完整 v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)。
 
-### v1.1.0、v2.0.0 与 v2.1.0 数据面演进
+### v1.1.0、v2.0.0 与 v2.1.x 数据面演进
 
 - **Linux `io_uring`（v1.1.0）：** 官方 Linux 发行包内置 `--features io-uring`，为每个单线程 worker 提供独立 `io_uring` 环用于异步文件/缓存/日志 I/O（默认 `--io-uring auto`），并支持可选的 multishot `accept`/`recv`/provided buffer ring/`IORING_OP_SEND_ZC` 网络 I/O（`--io-uring-net auto|on`、`--io-uring-send-zc`），同时保留明文 HTTP/1.1 静态文件 `sendfile` 零拷贝路径。详见 [Hyper 数据面 — Linux `io_uring`](hyper-experimental.md#linux-io-uring)。
 - **无脚本声明式实验与零开销旁路（v2.0.0）：** 采用声明式 `params.json` `rules` 的 Agent 原生流量实验直接在 Rust 原生热路径求值，**零 Wasmtime 实例化与 fuel 开销**；当 `"enabled": false` 或超过 `expires_at` 时，立即跳过请求体预读与策略执行，不对主流量增加额外延迟。详见 [Agent 原生流量实验网关](agent-gateway.md)。
 - **零分配 NEON/SIMD 高速 WAF 热路径（v2.1.0）：** 内建 OWASP Top 10 WAF 与主动蜜罐引擎采用零溢出 aarch64 NEON（及通用 x86-64）清洁流量预过滤器与无锁原子污点分片过滤器，清洁 API `GET` 耗时仅 **~59–61 ns/op**（~1,670 万次/秒，污点表非空场景 **~72–74 ns/op**），512 B JSON `POST` 仅 **~131 ns/op**（~760 万次/秒），清洁路径零堆分配。详见 [内建高速 WAF 与主动蜜罐防御](waf-honeypot.md)。
+- **全链路热路径与分片性能重塑（v2.1.1）：** 消除了多项真实生产吞吐断崖：访问日志直通 `plain.rs` 热路径、8 分片缓存行对齐 `FileLogs` 与零 DOM 流式 JSON 序列化（Combined 提升 **2.27×**、JSON 提升 **2.61×**、反向代理 + JSON 日志提升 **3.88×**）；多请求头及诱饵包 WAF 执法提升 **1.52×–1.91×**；`serve_full` 静态别名服务经 64 分片 ETag 缓存与 `RootDirCache` 提升 **1.95×**；`RwLock` 读路径与 `4096` 容量 FIFO worker 缓存使 512 键并发缓存命中提升 **1.38×**；JWT TLS L1 + `RwLock` L2 缓存与 `verify_arc` 零拷贝直连使单核缓存验证提速 **17.36×**（8 线程 **7.70×**）；Wasm v2 与 RGL 解析提速 **2.67×–3.30×**；Gateway 类型化调谐与 4k 路由查找提速 **2.25×–3.13×**。详见 [v2.1.1 发布说明](releases/v2.1.1.md)。
 - **Kubernetes 长测基线：** 在专用三节点 kind 集群（2 个 Hyper 副本，每副本限 2 CPU / 512 MiB）中，1 小时混合负载（HTTP/TLS/RGL/OTLP）完成 613,597 次请求零失败（全程 P99 上界 45.5 ms），24 个明文 HTTP/1 容量窗口完成 54,706,014 次响应零 wrk 错误（窗口 P99 1.327–24.983 ms）。生产上线前仍须在目标硬件与业务流量下独立验收容量、尾延迟和日志丢弃边界。
 
 ## 已落地的核心数据面优化
