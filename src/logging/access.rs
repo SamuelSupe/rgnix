@@ -337,7 +337,17 @@ impl Policy {
         str_field!("ssl_cipher", ssl_cipher);
         str_field!("ssl_curve", ssl_curve);
         for &(k, v) in extra {
-            str_field!(k, v);
+            if include(k) {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('"');
+                write_json_str_escaped(&mut out, k);
+                out.push_str("\":\"");
+                write_json_str_escaped(&mut out, v);
+                out.push('"');
+            }
         }
         out.push('}');
         out
@@ -672,7 +682,11 @@ mod tests {
                 "TLSv1.3",
                 "TLS_AES_128_GCM_SHA256",
                 "X25519MLKEM768",
-                &[("traffic_type", "primary"), ("variant", "v2")],
+                &[
+                    ("traffic_type", "primary"),
+                    ("variant", "v2"),
+                    ("dyn\"k\\ey\n", "val\"1"),
+                ],
             );
             let via_value = policy.render(json!({
                 "timestamp": "25/Dec/2026:12:00:00 +0000",
@@ -699,6 +713,7 @@ mod tests {
                 "ssl_curve": "X25519MLKEM768",
                 "traffic_type": "primary",
                 "variant": "v2",
+                "dyn\"k\\ey\n": "val\"1",
             }));
             let lhs: Value = serde_json::from_str(&direct).unwrap();
             let rhs: Value = serde_json::from_str(&via_value).unwrap();

@@ -229,7 +229,9 @@ impl FileLogs {
         let shard = &self.queue.shards[idx];
         {
             let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.queue.open.load(Ordering::Acquire) || q.len() >= SHARD_CAPACITY {
+            if !self.queue.open.load(Ordering::Acquire)
+                || shard.pending.load(Ordering::Acquire) >= SHARD_CAPACITY
+            {
                 drop(q);
                 self.metrics.drop_record(kind);
                 return;
@@ -372,6 +374,10 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
         }
         let mut any = false;
         for shard in &queue.shards {
+            if queue.reopen.load(Ordering::Acquire) {
+                any = true;
+                break;
+            }
             if shard.pending.load(Ordering::Acquire) == 0 {
                 continue;
             }
@@ -476,5 +482,62 @@ mod tests {
         assert_eq!(content.lines().count(), 400);
         assert_eq!(dropped.get(), 0);
         assert_eq!(logs.queue.total_pending(), 0);
+    }
+
+    #[test]
+    fn sharded_file_logs_strictly_bounds_pending_when_writer_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("blocked.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        // Open O_RDWR so writer open() succeeds without blocking, then fill the pipe buffer.
+        let _keepalive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let registry = Registry::new();
+        let dropped = IntCounter::new("test_fifo_dropped", "dropped").unwrap();
+        let logs = FileLogs::start(&registry, dropped.clone()).unwrap();
+
+        // Flood all 8 shards with large lines so writer blocks on the full FIFO pipe buffer.
+        let big = "x".repeat(8192);
+        std::thread::scope(|s| {
+            for worker in 0..8 {
+                let logs = logs.clone();
+                let fifo = fifo.clone();
+                let big = big.clone();
+                s.spawn(move || {
+                    crate::telemetry::sharded::register_worker(worker);
+                    for _ in 0..800 {
+                        logs.access(fifo.clone(), big.clone());
+                    }
+                });
+            }
+        });
+        assert!(
+            logs.queue.total_pending() <= LOG_SHARDS * SHARD_CAPACITY,
+            "pending {} exceeded strict bound {}",
+            logs.queue.total_pending(),
+            LOG_SHARDS * SHARD_CAPACITY
+        );
+        assert!(
+            dropped.get() > 0,
+            "overflow must drop when writer is blocked"
+        );
+        // Open reader before shutdown so worker unblocks and drains cleanly, then close keepalive for EOF.
+        let mut drain_file = std::fs::File::open(&fifo).unwrap();
+        let drainer = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = drain_file.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        logs.shutdown();
+        drop(_keepalive);
+        let _ = drainer.join();
     }
 }
