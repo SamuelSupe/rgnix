@@ -702,7 +702,10 @@ data:
         vec![
             "rgnix_inspect_route",
             "rgnix_verify_rgl",
-            "rgnix_wait_ready"
+            "rgnix_wait_ready",
+            "rgnix_defense_inspect",
+            "rgnix_defense_verify",
+            "rgnix_defense_wait"
         ]
     );
     let inspected = handle_mcp_message(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rgnix_inspect_route","arguments":{"route":"guancedb/query-node","manifest_yaml":manifest}}})).unwrap();

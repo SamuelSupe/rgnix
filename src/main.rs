@@ -227,8 +227,32 @@ enum Command {
         #[command(subcommand)]
         command: RglCommand,
     },
+    /// Built-in Fast-Path WAF & active honeypot SecurityPolicy CLI (inspect, verify, apply, patch, wait, rollback).
+    Defense {
+        #[command(subcommand)]
+        command: DefenseCommand,
+    },
     /// Start the built-in MCP (Model Context Protocol) JSON-RPC server over stdio.
-    Mcp,
+    Mcp {
+        /// Opt-in flag enabling mutating WAF/SecurityPolicy MCP tools (disabled by default for Coding Agents).
+        #[arg(long, default_value_t = false)]
+        enable_defense_write: bool,
+        /// Kubernetes namespaces allowed for MCP SecurityPolicy writes (repeatable; required for K8s writes).
+        #[arg(long = "allowed-namespace")]
+        allowed_namespaces: Vec<String>,
+        /// Allow MCP writes targeting Gateway-level SecurityPolicy baselines (default false).
+        #[arg(long, default_value_t = false)]
+        allow_gateway_policy: bool,
+        /// Allow MCP writes that downgrade defense mode (e.g. enforce -> off/observe).
+        #[arg(long, default_value_t = false)]
+        allow_downgrade: bool,
+        /// Allowlisted Standalone defense policy file paths for MCP writes (repeatable).
+        #[arg(long = "allowed-defense-file")]
+        allowed_defense_files: Vec<PathBuf>,
+        /// Optional history directory for Standalone MCP defense file backups and rollbacks.
+        #[arg(long)]
+        defense_history_dir: Option<PathBuf>,
+    },
     Ingress {
         #[arg(long, default_value = "rgnix")]
         ingress_class: String,
@@ -295,6 +319,198 @@ enum RglCommand {
         replicas: usize,
         #[arg(long, default_value_t = 60)]
         timeout_seconds: u64,
+    },
+}
+
+#[derive(clap::Args)]
+struct DefenseTargetArgs {
+    #[arg(long)]
+    k8s_namespace: Option<String>,
+    #[arg(long)]
+    policy: Option<String>,
+    #[arg(long)]
+    target_file: Option<PathBuf>,
+    #[arg(long)]
+    history_dir: Option<PathBuf>,
+    #[arg(long)]
+    expected_sha256: Option<String>,
+    #[arg(long, default_value = "cli-defense-change")]
+    reason: String,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    allow_downgrade: bool,
+    #[arg(long)]
+    reload_pid: Option<u32>,
+}
+
+#[derive(Subcommand)]
+enum DefenseCommand {
+    Inspect {
+        #[arg(long)]
+        k8s_namespace: Option<String>,
+        #[arg(long)]
+        policy: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        gateway_baseline: Option<PathBuf>,
+    },
+    Diff {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        against: PathBuf,
+    },
+    Verify {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        gateway_policy: Option<PathBuf>,
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        #[arg(long)]
+        attacks: Option<PathBuf>,
+    },
+    Apply {
+        #[arg(long)]
+        file: PathBuf,
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 1)]
+        replicas: usize,
+        #[arg(long, default_value_t = 60)]
+        timeout_seconds: u64,
+    },
+    SetMode {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        mode: String,
+    },
+    AddRule {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "all")]
+        targets: String,
+        #[arg(long)]
+        pattern: String,
+        #[arg(long, default_value_t = 10)]
+        score: u32,
+        #[arg(long, default_value = "high")]
+        severity: String,
+        #[arg(long)]
+        case_insensitive: bool,
+        #[arg(long)]
+        action: Option<String>,
+    },
+    RemoveRule {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        id: String,
+    },
+    AddExclusion {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        path_prefix: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long = "ruleset")]
+        rulesets: Vec<String>,
+        #[arg(long = "rule-id")]
+        rule_ids: Vec<String>,
+        #[arg(long)]
+        skip_body: bool,
+    },
+    RemoveExclusion {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        path_prefix: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    AddDecoy {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        name: String,
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        #[arg(long = "cookie")]
+        cookies: Vec<String>,
+        #[arg(long, default_value = "decoy_and_taint")]
+        action: String,
+        #[arg(long, default_value_t = 15)]
+        taint_points: u32,
+        #[arg(long, default_value_t = 200)]
+        status: u16,
+        #[arg(long, default_value = "")]
+        body: String,
+    },
+    RemoveDecoy {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        name: String,
+    },
+    SetTaint {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        inherit_gateway_taint: Option<bool>,
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        trap_score: Option<u32>,
+        #[arg(long)]
+        ban_score: Option<u32>,
+        #[arg(long)]
+        xdp_ban_enabled: Option<bool>,
+        #[arg(long)]
+        xdp_ban_ttl: Option<String>,
+    },
+    SetThresholds {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        forensic: Option<u32>,
+        #[arg(long)]
+        honeypot: Option<u32>,
+        #[arg(long)]
+        block: Option<u32>,
+    },
+    Wait {
+        #[arg(long)]
+        k8s_namespace: String,
+        #[arg(long)]
+        policy: String,
+        #[arg(long)]
+        expected_sha256: String,
+        #[arg(long, default_value_t = 1)]
+        replicas: usize,
+        #[arg(long, default_value_t = 60)]
+        timeout_seconds: u64,
+    },
+    Rollback {
+        #[command(flatten)]
+        t: DefenseTargetArgs,
+        #[arg(long)]
+        to_sha256: Option<String>,
+        #[arg(long)]
+        emergency_observe: bool,
     },
 }
 
@@ -522,7 +738,27 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Lsp => script::tools::run_lsp(),
-        Command::Mcp => script::agent::run_mcp(),
+        Command::Mcp {
+            enable_defense_write,
+            allowed_namespaces,
+            allow_gateway_policy,
+            allow_downgrade,
+            allowed_defense_files,
+            defense_history_dir,
+        } => {
+            let guard = rgnix::defense::cli::WriteGuard {
+                enabled: enable_defense_write,
+                enforce_namespace_allowlist: true,
+                allowed_namespaces,
+                allow_gateway_policy,
+                allow_downgrade,
+                enforce_file_allowlist: true,
+                allowed_files: allowed_defense_files,
+                history_dir: defense_history_dir,
+            };
+            script::agent::run_mcp_with_guard(&guard)
+        }
+        Command::Defense { command } => run_defense_command(command),
         Command::Rgl { command } => match command {
             RglCommand::Inspect {
                 route,
@@ -730,4 +966,305 @@ fn main() -> Result<()> {
             )
         }
     }
+}
+
+fn parse_enum<T: serde::de::DeserializeOwned>(s: &str, lbl: &str) -> Result<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_ascii_lowercase()))
+        .with_context(|| format!("invalid {lbl}"))
+}
+
+fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
+    use rgnix::defense::{
+        DefenseMode,
+        cli::{self, PatchOp, WriteGuard},
+        deception::DecoySpec,
+        rules::{CustomRuleSpec, ExclusionSpec},
+    };
+    fn out(v: &impl serde::Serialize) -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(v)?);
+        Ok(())
+    }
+    let (t, op) = match cmd {
+        DefenseCommand::Inspect {
+            k8s_namespace,
+            policy,
+            file,
+            gateway_baseline,
+        } => {
+            let v = if let Some(p) = file {
+                cli::inspect_file(&p, gateway_baseline.as_deref())?
+            } else if let Some(ns) = k8s_namespace {
+                cli::inspect_k8s(&ns, &policy.context("--policy required")?)?
+            } else {
+                anyhow::bail!("provide --file or --k8s-namespace + --policy");
+            };
+            return out(&v);
+        }
+        DefenseCommand::Diff { file, against } => {
+            return out(&cli::diff_policies(
+                &cli::load_policy_file(&against)?.0,
+                &cli::load_policy_file(&file)?.0,
+            ));
+        }
+        DefenseCommand::Verify {
+            file,
+            gateway_policy,
+            corpus,
+            attacks,
+        } => {
+            let (cand, _) = cli::load_policy_file(&file)?;
+            let gw = gateway_policy
+                .as_deref()
+                .map(cli::load_policy_file)
+                .transpose()?
+                .map(|(p, _)| p);
+            let rd = |p: Option<&std::path::Path>| -> Result<Vec<cli::CorpusSample>> {
+                p.map(|p| {
+                    Ok(serde_json::from_slice(&script::agent::read_bounded(
+                        p,
+                        8 * 1024 * 1024,
+                    )?)?)
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+            };
+            let rep = cli::verify_policy(
+                &cand,
+                gw.as_ref(),
+                &rd(corpus.as_deref())?,
+                &rd(attacks.as_deref())?,
+            );
+            out(&rep)?;
+            anyhow::ensure!(rep.ok, "defense policy verification failed");
+            return Ok(());
+        }
+        DefenseCommand::Apply {
+            file,
+            t,
+            wait,
+            replicas,
+            timeout_seconds,
+        } => {
+            let (cand, doc) = cli::load_policy_file(&file)?;
+            let g = WriteGuard::cli_default(t.allow_downgrade, t.history_dir);
+            let (exp, dry, down, pid) = (
+                t.expected_sha256.as_deref(),
+                t.dry_run,
+                t.allow_downgrade,
+                t.reload_pid,
+            );
+            if let Some(dest) = t.target_file {
+                return out(&cli::apply_to_file(&dest, &cand, &g, exp, dry, down, pid)?);
+            }
+            let doc = doc.context("K8s apply requires a SecurityPolicy manifest file")?;
+            let meta = |k| doc["metadata"][k].as_str().map(str::to_owned);
+            let ns = t
+                .k8s_namespace
+                .or_else(|| meta("namespace"))
+                .context("namespace required")?;
+            let nm = t
+                .policy
+                .or_else(|| meta("name"))
+                .context("policy name required")?;
+            let spec: rgnix::gateway::security_policy::Spec =
+                serde_json::from_value(doc["spec"].clone())?;
+            let res = cli::apply_to_k8s(&ns, &nm, &spec, &g, exp, &t.reason, dry, down)?;
+            if wait && !dry {
+                let conv = cli::wait_k8s(&ns, &nm, &res.new_sha256, replicas, timeout_seconds)?;
+                return out(&serde_json::json!({"apply": res, "convergence": conv}));
+            }
+            return out(&res);
+        }
+        DefenseCommand::Wait {
+            k8s_namespace: ns,
+            policy: nm,
+            expected_sha256: sha,
+            replicas: r,
+            timeout_seconds: ts,
+        } => {
+            return out(&cli::wait_k8s(&ns, &nm, &sha, r, ts)?);
+        }
+        DefenseCommand::Rollback {
+            t,
+            to_sha256: sha,
+            emergency_observe: eo,
+        } => {
+            let g = WriteGuard::cli_default(true, t.history_dir.clone());
+            let sha = sha.as_deref();
+            let res = if let Some(dest) = t.target_file {
+                let hd = t.history_dir.context("--history-dir required")?;
+                cli::rollback_file(&dest, &hd, sha, &g, t.reload_pid)?
+            } else if let Some(ns) = t.k8s_namespace {
+                let nm = t.policy.context("--policy required")?;
+                cli::rollback_k8s(&ns, &nm, sha, eo, &t.reason, &g)?
+            } else {
+                anyhow::bail!(
+                    "provide --target-file + --history-dir or --k8s-namespace + --policy"
+                );
+            };
+            return out(&res);
+        }
+        DefenseCommand::SetMode { t, mode } => (
+            t,
+            PatchOp::SetMode {
+                mode: DefenseMode::parse(&mode)?,
+            },
+        ),
+        DefenseCommand::AddRule {
+            t,
+            id,
+            targets,
+            pattern,
+            score,
+            severity,
+            case_insensitive,
+            action,
+        } => {
+            let targets = targets
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (
+                t,
+                PatchOp::UpsertRule {
+                    rule: CustomRuleSpec {
+                        id,
+                        targets,
+                        pattern,
+                        score,
+                        severity: parse_enum(&severity, "severity")?,
+                        case_insensitive,
+                        action,
+                    },
+                },
+            )
+        }
+        DefenseCommand::RemoveRule { t, id } => (t, PatchOp::RemoveRule { id }),
+        DefenseCommand::AddExclusion {
+            t,
+            path_prefix,
+            target,
+            rulesets,
+            rule_ids,
+            skip_body,
+        } => (
+            t,
+            PatchOp::AddExclusion {
+                exclusion: ExclusionSpec {
+                    path_prefix,
+                    target,
+                    rulesets,
+                    rule_ids,
+                    skip_body,
+                },
+            },
+        ),
+        DefenseCommand::RemoveExclusion {
+            t,
+            path_prefix,
+            target,
+        } => (
+            t,
+            PatchOp::RemoveExclusion {
+                path_prefix,
+                target,
+            },
+        ),
+        DefenseCommand::AddDecoy {
+            t,
+            name,
+            paths,
+            args,
+            cookies,
+            action,
+            taint_points,
+            status,
+            body,
+        } => {
+            let decoy = DecoySpec {
+                name,
+                match_paths: paths,
+                match_args: args,
+                match_cookies: cookies,
+                action: parse_enum(&action, "decoy action")?,
+                taint_points,
+                status,
+                body,
+                ..Default::default()
+            };
+            (t, PatchOp::UpsertDecoy { decoy })
+        }
+        DefenseCommand::RemoveDecoy { t, name } => (t, PatchOp::RemoveDecoy { name }),
+        DefenseCommand::SetTaint {
+            t,
+            enabled,
+            scope,
+            inherit_gateway_taint,
+            ttl,
+            trap_score,
+            ban_score,
+            xdp_ban_enabled,
+            xdp_ban_ttl,
+        } => {
+            let scope = scope
+                .as_deref()
+                .map(|s| parse_enum(s, "taint scope"))
+                .transpose()?;
+            (
+                t,
+                PatchOp::SetTaint {
+                    enabled,
+                    scope,
+                    inherit_gateway_taint,
+                    ttl,
+                    trap_score,
+                    ban_score,
+                    xdp_ban_enabled,
+                    xdp_ban_ttl,
+                },
+            )
+        }
+        DefenseCommand::SetThresholds {
+            t,
+            forensic,
+            honeypot,
+            block,
+        } => (
+            t,
+            PatchOp::SetThresholds {
+                forensic_mirror: forensic,
+                honeypot,
+                block,
+            },
+        ),
+    };
+    let g = WriteGuard::cli_default(t.allow_downgrade, t.history_dir);
+    let (ops, exp) = ([op], t.expected_sha256.as_deref());
+    let res = if let Some(p) = t.target_file {
+        cli::patch_file(
+            &p,
+            &ops,
+            &g,
+            exp,
+            t.dry_run,
+            t.allow_downgrade,
+            t.reload_pid,
+        )?
+    } else if let Some(ns) = t.k8s_namespace {
+        cli::patch_k8s(
+            &ns,
+            &t.policy.context("--policy required with --k8s-namespace")?,
+            &ops,
+            &g,
+            exp,
+            &t.reason,
+            t.dry_run,
+            t.allow_downgrade,
+        )?
+    } else {
+        anyhow::bail!("provide --target-file or --k8s-namespace + --policy");
+    };
+    out(&res)
 }

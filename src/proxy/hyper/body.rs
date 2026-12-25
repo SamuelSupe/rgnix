@@ -19,6 +19,7 @@ pub(crate) enum Payload {
     Incoming(Incoming),
     Inline(super::inline::InlineBody),
     Full(Full<Bytes>),
+    Tarpit(crate::defense::deception::TarpitBody),
     Stream(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>),
     #[cfg(target_os = "linux")]
     SendFile(hyper::ext::SendFile),
@@ -40,6 +41,7 @@ impl Body for Payload {
             Self::Full(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|f| f.map(|r| r.map_err(|never| match never {}))),
+            Self::Tarpit(body) => Pin::new(body).poll_frame(cx),
             Self::Stream(body) => body.as_mut().poll_frame(cx),
         }
     }
@@ -50,6 +52,7 @@ impl Body for Payload {
             Self::Incoming(b) => b.size_hint(),
             Self::Inline(b) => b.size_hint(),
             Self::Full(b) => b.size_hint(),
+            Self::Tarpit(b) => b.size_hint(),
             Self::Stream(b) => b.size_hint(),
         }
     }
@@ -60,6 +63,7 @@ impl Body for Payload {
             Self::Incoming(b) => b.is_end_stream(),
             Self::Inline(b) => b.is_end_stream(),
             Self::Full(b) => b.is_end_stream(),
+            Self::Tarpit(b) => b.is_end_stream(),
             Self::Stream(b) => b.is_end_stream(),
         }
     }

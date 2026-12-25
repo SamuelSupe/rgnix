@@ -53,6 +53,18 @@ pub(crate) fn permitted(
     to_kind: &str,
     name: &str,
 ) -> bool {
+    permitted_from_group(resources, GROUP, from_ns, from_kind, to_ns, to_kind, name)
+}
+
+pub(crate) fn permitted_from_group(
+    resources: &Resources,
+    from_group: &str,
+    from_ns: &str,
+    from_kind: &str,
+    to_ns: &str,
+    to_kind: &str,
+    name: &str,
+) -> bool {
     if from_ns == to_ns {
         return true;
     }
@@ -60,7 +72,7 @@ pub(crate) fn permitted(
         let spec = &grant.data["spec"];
         spec["from"].as_array().is_some_and(|from| {
             from.iter().any(|f| {
-                text(f, "group", "") == GROUP
+                text(f, "group", "") == from_group
                     && text(f, "kind", "") == from_kind
                     && text(f, "namespace", "") == from_ns
             })

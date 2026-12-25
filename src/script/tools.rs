@@ -193,6 +193,7 @@ pub(crate) fn test_request_to_data(
         headers: super::RequestHeaders::from_multi(headers),
         body,
         backend_health,
+        defense: Default::default(),
     }
 }
 
@@ -940,6 +941,26 @@ const API_DOCS: &[ApiDoc] = api_docs![
         "exp.set_reason",
         "exp.set_reason(reason: string)",
         "Attach a low-cardinality scheduling reason tag to OTel trace and access log."
+    ),
+    (
+        "sec.waf_score",
+        "sec.waf_score() -> int",
+        "Return the effective L1 WAF anomaly score (including taint boost) computed for this request."
+    ),
+    (
+        "sec.is_trapped",
+        "sec.is_trapped() -> bool",
+        "Return true if the resolved client IP is currently marked Trapped or Banned in the taint table."
+    ),
+    (
+        "sec.has_tag",
+        "sec.has_tag(tag: string) -> bool",
+        "Return true if L1 defense recorded the given tag (e.g., `sqli`, `xss`, `scanner`, `decoy`, `trapped`)."
+    ),
+    (
+        "resp.reply_with",
+        "resp.reply_with(status: int, content_type: string, body: string) -> Action",
+        "Respond directly with custom Content-Type (up to 64 KiB body), useful for JSON/HTML decoys."
     ),
 ];
 

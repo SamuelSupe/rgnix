@@ -38,22 +38,17 @@ pub(super) fn reply(status: u16, text: String, location: Option<String>) -> Resp
     response
 }
 
-pub(super) fn reply_structured(
-    plugin_reply: crate::proxy::policy::PluginReply,
+fn finish_structured(
+    mut response: Response<Payload>,
+    status: u16,
+    headers: Vec<(String, String, bool)>,
+    length: usize,
 ) -> Response<Payload> {
-    let body = if [204, 304].contains(&plugin_reply.status) {
-        Vec::new()
-    } else {
-        plugin_reply.body
-    };
-    let length = body.len();
-    let mut response = Response::new(Payload::Full(Full::new(Bytes::from(body))));
-    *response.status_mut() = http::StatusCode::from_u16(plugin_reply.status).unwrap();
-    let mut has_content_type = false;
-    for (name, val, append) in plugin_reply.headers {
-        if name.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
+    *response.status_mut() =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::FORBIDDEN);
+    let mut has_ct = false;
+    for (name, val, append) in headers {
+        has_ct |= name.eq_ignore_ascii_case("content-type");
         if let (Ok(hn), Ok(hv)) = (
             http::header::HeaderName::from_bytes(name.as_bytes()),
             http::HeaderValue::from_str(&val),
@@ -65,18 +60,58 @@ pub(super) fn reply_structured(
             }
         }
     }
-    if !has_content_type {
+    if !has_ct {
         response.headers_mut().insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/plain; charset=utf-8"),
         );
     }
-    if ![204, 304].contains(&plugin_reply.status) {
+    if ![204, 304].contains(&status) {
         response
             .headers_mut()
             .insert(http::header::CONTENT_LENGTH, length.into());
     }
     response
+}
+
+pub(super) fn reply_structured(
+    plugin_reply: crate::proxy::policy::PluginReply,
+) -> Response<Payload> {
+    let body = if [204, 304].contains(&plugin_reply.status) {
+        Vec::new()
+    } else {
+        plugin_reply.body
+    };
+    let len = body.len();
+    finish_structured(
+        Response::new(Payload::Full(Full::new(Bytes::from(body)))),
+        plugin_reply.status,
+        plugin_reply.headers,
+        len,
+    )
+}
+
+pub(super) fn reply_tarpit(
+    status: u16,
+    headers: Vec<(String, String, bool)>,
+    body: Vec<u8>,
+    drip: std::time::Duration,
+    max_dur: std::time::Duration,
+    permit: crate::defense::deception::TarpitPermit,
+) -> Response<Payload> {
+    let body = if [204, 304].contains(&status) {
+        Vec::new()
+    } else {
+        body
+    };
+    let len = body.len();
+    let payload = Payload::Tarpit(crate::defense::deception::TarpitBody::new(
+        Bytes::from(body),
+        drip,
+        max_dur,
+        permit,
+    ));
+    finish_structured(Response::new(payload), status, headers, len)
 }
 
 #[cfg(test)]

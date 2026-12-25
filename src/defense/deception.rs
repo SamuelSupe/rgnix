@@ -1,0 +1,470 @@
+//! Active deception primitives: decoys, honeypot diversion, and independent-budget async tarpit.
+
+use super::taint::IpKey;
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use hyper::body::{Body, Frame, SizeHint};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    net::IpAddr,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub const DEFAULT_MAX_TARPIT_CONCURRENT: usize = 256;
+pub const MAX_DECOY_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_DECOYS_PER_POLICY: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoyAction {
+    Decoy = 0,
+    #[default]
+    DecoyAndTaint = 1,
+    TarpitAndTaint = 2,
+    HoneypotAndTaint = 3,
+    Ban = 4,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoneypotFallback {
+    #[default]
+    Block,
+    Decoy,
+    Tarpit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigMapBodyRef {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecoySpec {
+    pub name: String,
+    pub match_paths: Vec<String>,
+    pub match_args: Vec<String>,
+    pub match_cookies: Vec<String>,
+    pub action: DecoyAction,
+    pub taint_points: u32,
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_config_map_ref: Option<ConfigMapBodyRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canary_cookie: Option<String>,
+    pub capture_credentials: bool,
+}
+impl Default for DecoySpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            match_paths: vec![],
+            match_args: vec![],
+            match_cookies: vec![],
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: BTreeMap::new(),
+            body: String::new(),
+            body_config_map_ref: None,
+            canary_cookie: None,
+            capture_credentials: false,
+        }
+    }
+}
+
+impl DecoySpec {
+    pub fn validate(&self) -> Result<()> {
+        let id_ok = |s: &str, dot: bool| {
+            let valid =
+                |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || (dot && b == b'.');
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(valid)
+        };
+        let no_ctl = |s: &str| !s.chars().any(char::is_control);
+        let has_m = !self.match_paths.is_empty()
+            || !self.match_args.is_empty()
+            || !self.match_cookies.is_empty();
+        let lim = self.match_paths.len() <= 64
+            && self.match_args.len() <= 32
+            && self.match_cookies.len() <= 32;
+        let ok_b = (200..=599).contains(&self.status)
+            && self.headers.len() <= 16
+            && self.body.len() <= MAX_DECOY_BODY_BYTES;
+        let ok_p = self
+            .match_paths
+            .iter()
+            .all(|p| p.starts_with('/') && p.len() <= 512 && no_ctl(p));
+        let ok_a = self
+            .match_args
+            .iter()
+            .chain(&self.match_cookies)
+            .all(|a| !a.is_empty() && a.len() <= 128 && no_ctl(a));
+        let ok_c = self
+            .canary_cookie
+            .as_deref()
+            .is_none_or(|c| id_ok(c, false));
+        ensure!(
+            id_ok(&self.name, true) && has_m && lim && ok_b && ok_p && ok_a && ok_c,
+            "invalid decoy {:?}",
+            self.name
+        );
+        for (k, v) in &self.headers {
+            http::header::HeaderName::from_bytes(k.as_bytes())?;
+            http::header::HeaderValue::from_str(v)?;
+            let bad = crate::script::FORBIDDEN_TRANSPORT_HEADERS
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(k));
+            ensure!(!bad, "forbidden header {k}");
+        }
+        Ok(())
+    }
+    pub fn matches(
+        &self,
+        path: &str,
+        query: &str,
+        headers: &crate::script::RequestHeaders,
+    ) -> bool {
+        let p_hit = self.match_paths.iter().any(|p| decoy_path_matches(p, path));
+        let a_hit = !self.match_args.is_empty()
+            && !query.is_empty()
+            && url::form_urlencoded::parse(query.as_bytes())
+                .any(|(k, _)| self.match_args.iter().any(|m| m.eq_ignore_ascii_case(&k)));
+        p_hit
+            || a_hit
+            || self
+                .match_cookies
+                .iter()
+                .any(|c| headers.cookie(c).is_some())
+    }
+    pub fn build_reply(&self) -> DecoyReply {
+        let mut headers: Vec<_> = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone(), false))
+            .collect();
+        if let Some(c) = &self.canary_cookie {
+            let v = format!(
+                "{c}=cnry_{:016x}; Path=/; HttpOnly; SameSite=Lax",
+                rand::random::<u64>()
+            );
+            headers.push(("set-cookie".into(), v, true));
+        }
+        DecoyReply {
+            status: self.status,
+            headers,
+            body: self.body.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// Consistently ASCII case-insensitive decoy matcher across exact, subpath, and wildcard (BUG-6d).
+#[inline]
+pub fn decoy_path_matches(pattern: &str, path: &str) -> bool {
+    let (pb, hb) = (pattern.as_bytes(), path.as_bytes());
+    let ci_pfx = |p: &[u8]| hb.len() >= p.len() && hb[..p.len()].eq_ignore_ascii_case(p);
+    if let Some(p) = pb.strip_suffix(b"*") {
+        ci_pfx(p)
+    } else if pb.ends_with(b"/") {
+        ci_pfx(pb)
+    } else {
+        hb.eq_ignore_ascii_case(pb) || (hb.len() > pb.len() && ci_pfx(pb) && hb[pb.len()] == b'/')
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecoyIndex {
+    pub any: bool,
+    pub path_first_mask: u128,
+    pub path_any_first: bool,
+    pub has_args: bool,
+    pub has_cookies: bool,
+}
+impl DecoyIndex {
+    pub fn build(decoys: &[DecoySpec]) -> Self {
+        let mut idx = Self {
+            any: !decoys.is_empty(),
+            ..Default::default()
+        };
+        for d in decoys {
+            idx.has_args |= !d.match_args.is_empty();
+            idx.has_cookies |= !d.match_cookies.is_empty();
+            for p in &d.match_paths {
+                match p.as_bytes().get(1).copied() {
+                    Some(b) if b != b'*' && b.is_ascii() => {
+                        idx.path_first_mask |= 1u128 << b.to_ascii_lowercase()
+                    }
+                    _ => idx.path_any_first = true,
+                }
+            }
+        }
+        idx
+    }
+    #[inline]
+    pub fn might_match(&self, path: &str, query: &str) -> bool {
+        let b1 = path.as_bytes().get(1).copied();
+        let hit_p = b1.is_some_and(|b| {
+            b.is_ascii() && (self.path_first_mask & (1u128 << b.to_ascii_lowercase())) != 0
+        });
+        self.any
+            && (self.has_cookies
+                || (self.has_args && !query.is_empty())
+                || self.path_any_first
+                || hit_p)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecoyReply {
+    pub status: u16,
+    pub headers: Vec<(String, String, bool)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct TarpitConfig {
+    pub enabled: bool,
+    pub delay_ms: u64,
+    pub jitter_ms: u64,
+    pub drip_interval_ms: u64,
+    pub max_duration_ms: u64,
+    pub max_per_ip: usize,
+}
+impl Default for TarpitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            delay_ms: 2_500,
+            jitter_ms: 1_500,
+            drip_interval_ms: 0,
+            max_duration_ms: 12_000,
+            max_per_ip: 4,
+        }
+    }
+}
+impl TarpitConfig {
+    pub fn validate(&self) -> Result<()> {
+        let drip = self.drip_interval_ms == 0 || (10..=5_000).contains(&self.drip_interval_ms);
+        let ok = self.delay_ms <= 30_000
+            && self.jitter_ms <= 30_000
+            && drip
+            && (100..=60_000).contains(&self.max_duration_ms)
+            && (1..=64).contains(&self.max_per_ip);
+        ensure!(ok, "invalid tarpit configuration");
+        Ok(())
+    }
+    pub fn initial_delay(&self) -> Duration {
+        let j = if self.jitter_ms > 0 {
+            rand::random::<u64>() % (self.jitter_ms + 1)
+        } else {
+            0
+        };
+        Duration::from_millis(self.delay_ms.saturating_add(j).min(self.max_duration_ms))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackendObjectRef {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub port: u16,
+}
+impl BackendObjectRef {
+    pub fn validate(&self) -> Result<()> {
+        let ns_ok = self
+            .namespace
+            .as_deref()
+            .is_none_or(|n| !n.is_empty() && n.len() <= 63);
+        ensure!(
+            !self.name.is_empty() && self.name.len() <= 253 && self.port > 0 && ns_ok,
+            "invalid backendRef"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeceptionPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub honeypot_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub honeypot_backend_ref: Option<BackendObjectRef>,
+    pub on_honeypot_unavailable: HoneypotFallback,
+    pub tarpit: TarpitConfig,
+    pub decoys: Vec<DecoySpec>,
+}
+impl DeceptionPolicy {
+    pub fn validate(&self) -> Result<()> {
+        let hp = self.honeypot_backend.as_deref();
+        let hp_ok =
+            hp.is_none_or(|b| !b.is_empty() && b.len() <= 256 && !b.chars().any(char::is_control));
+        ensure!(
+            hp_ok && self.decoys.len() <= MAX_DECOYS_PER_POLICY,
+            "invalid deception policy"
+        );
+        if let Some(r) = &self.honeypot_backend_ref {
+            r.validate()?;
+        }
+        self.tarpit.validate()?;
+        let mut names = BTreeSet::new();
+        for d in &self.decoys {
+            d.validate()?;
+            ensure!(
+                names.insert(d.name.as_str()),
+                "duplicate decoy {:?}",
+                d.name
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Process-wide tarpit budget with RAII Prometheus gauge conservation (BUG-7a).
+pub struct TarpitBudget {
+    global: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpKey, usize>>>,
+    active: Arc<AtomicUsize>,
+    gauge: Option<prometheus::IntGauge>,
+}
+impl Default for TarpitBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_TARPIT_CONCURRENT)
+    }
+}
+impl TarpitBudget {
+    pub fn new(max: usize) -> Self {
+        Self::with_gauge(max, None)
+    }
+    pub fn with_gauge(max: usize, gauge: Option<prometheus::IntGauge>) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(max)),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            active: Arc::new(AtomicUsize::new(0)),
+            gauge,
+        }
+    }
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+    pub fn try_acquire(&self, ip: IpAddr, max_per_ip: usize) -> Option<TarpitPermit> {
+        let permit = self.global.clone().try_acquire_owned().ok()?;
+        let key = IpKey::from_ip(ip);
+        {
+            let mut m = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let c = m.entry(key).or_insert(0);
+            if *c >= max_per_ip.max(1) {
+                return None;
+            }
+            *c += 1;
+        }
+        self.active.fetch_add(1, Ordering::Relaxed);
+        if let Some(g) = &self.gauge {
+            g.inc();
+        }
+        Some(TarpitPermit {
+            _permit: permit,
+            key,
+            per_ip: self.per_ip.clone(),
+            active: self.active.clone(),
+            gauge: self.gauge.clone(),
+        })
+    }
+}
+
+pub struct TarpitPermit {
+    _permit: OwnedSemaphorePermit,
+    key: IpKey,
+    per_ip: Arc<Mutex<HashMap<IpKey, usize>>>,
+    active: Arc<AtomicUsize>,
+    gauge: Option<prometheus::IntGauge>,
+}
+impl Drop for TarpitPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(g) = &self.gauge {
+            g.dec();
+        }
+        let mut m = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = m.get_mut(&self.key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub struct TarpitBody {
+    data: Bytes,
+    offset: usize,
+    drip: Duration,
+    deadline: tokio::time::Instant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    _permit: TarpitPermit,
+}
+impl TarpitBody {
+    pub fn new(data: Bytes, drip: Duration, max_dur: Duration, _permit: TarpitPermit) -> Self {
+        Self {
+            data,
+            offset: 0,
+            drip,
+            deadline: tokio::time::Instant::now() + max_dur,
+            sleep: None,
+            _permit,
+        }
+    }
+}
+impl Body for TarpitBody {
+    type Data = Bytes;
+    type Error = crate::proxy::hyper::body::BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        if self.offset >= self.data.len() {
+            return Poll::Ready(None);
+        }
+        if let Some(s) = self.sleep.as_mut() {
+            if s.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.sleep = None;
+        }
+        let now = tokio::time::Instant::now();
+        let end = if now >= self.deadline {
+            self.data.len()
+        } else {
+            (self.offset + 32).min(self.data.len())
+        };
+        let chunk = self.data.slice(self.offset..end);
+        self.offset = end;
+        if self.offset < self.data.len() && !self.drip.is_zero() {
+            self.sleep = Some(Box::pin(tokio::time::sleep_until(
+                (now + self.drip).min(self.deadline),
+            )));
+        }
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact((self.data.len().saturating_sub(self.offset)) as u64)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.offset >= self.data.len()
+    }
+}

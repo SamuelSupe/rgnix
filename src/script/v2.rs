@@ -48,6 +48,8 @@ pub const APPROVED_IMPORTS: &[&str] = &[
     "host_log",
     "host_trace_attr",
     "host_metric_inc",
+    "sec_info",
+    "sec_has_tag",
 ];
 
 #[inline]
@@ -1005,6 +1007,27 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             }
             host.outcome.trace_attrs.push((k, v));
             Ok(0)
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "sec_info",
+        |mut caller: Caller<'_, Host>| -> Result<i64> {
+            charge_fuel(&mut caller, 0, 0)?;
+            let def = &caller.data().request.defense;
+            let encoded = u64::from(def.score) | (u64::from(def.trapped) << 32);
+            Ok(encoded as i64)
+        },
+    )?;
+
+    linker.func_wrap(
+        MODULE,
+        "sec_has_tag",
+        |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> Result<i32> {
+            let tag = read_guest_str(&mut caller, ptr, len, 64)?;
+            charge_fuel(&mut caller, tag.len(), 0)?;
+            Ok(i32::from(caller.data().request.defense.tags.contains(&tag)))
         },
     )?;
 

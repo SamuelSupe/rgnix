@@ -40,6 +40,10 @@ pub(crate) fn resource_with_policy_version(kind: &str, policy_version: &str) -> 
         "Service" | "Secret" | "ConfigMap" | "Namespace" => ("", "v1"),
         "EndpointSlice" => ("discovery.k8s.io", "v1"),
         super::route_policy::POLICY_KIND => (super::route_policy::POLICY_GROUP, policy_version),
+        super::security_policy::SECURITY_POLICY_KIND => (
+            super::security_policy::SECURITY_POLICY_GROUP,
+            super::security_policy::SECURITY_POLICY_VERSION,
+        ),
         _ => (GROUP, "v1"),
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
@@ -378,6 +382,35 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         discovered_policy_version.unwrap_or(super::route_policy::POLICY_VERSION);
     if discovered_policy_version.is_some() {
         kinds.push(super::route_policy::POLICY_KIND);
+    }
+    // Discover optional independent SecurityPolicy CRD (rgnix.io/v1beta1).
+    let sec_api: Api<DynamicObject> = Api::namespaced_with(
+        client.clone(),
+        &options.namespace,
+        &resource_with_policy_version(
+            super::security_policy::SECURITY_POLICY_KIND,
+            super::security_policy::SECURITY_POLICY_VERSION,
+        ),
+    );
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        sec_api.list(&kube::api::ListParams::default().limit(1)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            kinds.push(super::security_policy::SECURITY_POLICY_KIND);
+        }
+        Ok(Err(err)) => {
+            log::info!(
+                "SecurityPolicy CRD (rgnix.io/v1beta1) not installed or inaccessible ({err}); continuing without SecurityPolicy watch"
+            );
+        }
+        Err(_) => {
+            log::warn!(
+                "SecurityPolicy CRD discovery timed out; continuing without SecurityPolicy watch"
+            );
+        }
     }
     for kind in kinds {
         if options.namespaces.is_empty() {

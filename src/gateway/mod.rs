@@ -5,6 +5,7 @@ mod preflight;
 pub(crate) mod references;
 pub(crate) mod route_policy;
 pub(crate) mod routes;
+pub mod security_policy;
 pub(crate) mod spec;
 pub(crate) mod status;
 pub(crate) mod timeouts;

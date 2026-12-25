@@ -152,9 +152,11 @@ async fn publish(
     if update.kind.ends_with("Route")
         || update.kind == "BackendTLSPolicy"
         || update.kind == super::route_policy::POLICY_KIND
+        || update.kind == super::security_policy::SECURITY_POLICY_KIND
     {
         let (array, reference) = if update.kind == "BackendTLSPolicy"
             || update.kind == super::route_policy::POLICY_KIND
+            || update.kind == super::security_policy::SECURITY_POLICY_KIND
         {
             ("ancestors", "ancestorRef")
         } else {

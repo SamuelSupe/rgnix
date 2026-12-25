@@ -862,6 +862,8 @@ pub(crate) fn build(
         &options.publish_namespace,
         &options.publish_service,
     );
+    let security_policies =
+        super::security_policy::Policies::build(resources, options, ready_replicas, &mut updates);
     let mut policy_observations = PolicyObservations::new();
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
@@ -1669,6 +1671,27 @@ pub(crate) fn build(
                             weights = vec![(None, 1)];
                             bindings.clear();
                         }
+                        let mut route_defense = None;
+                        if !failed_policy {
+                            match security_policies.resolve_for_route(
+                                &ns,
+                                kind,
+                                &object.name_any(),
+                                &bindings,
+                                &backend_index,
+                                &mut snapshot.backends,
+                            ) {
+                                Ok(def) => route_defense = def,
+                                Err(err) => {
+                                    // Fail-closed: invalid SecurityPolicy blocks serving unprotected route.
+                                    resolved = false;
+                                    ref_reason = "InvalidSecurityPolicy";
+                                    message = format!("{err:#}");
+                                    weights = vec![(None, 1)];
+                                    bindings.clear();
+                                }
+                            }
+                        }
                         for (match_index, matcher) in rule
                             .matches
                             .iter()
@@ -1707,6 +1730,7 @@ pub(crate) fn build(
                                     policy.timeouts.backend_request.map(|v| v.min(ceiling));
                             }
                             let mut settings = settings.clone();
+                            settings.defense = route_defense.clone();
                             if let Some(retry) = &rule.retry {
                                 apply_gateway_retry(
                                     retry,

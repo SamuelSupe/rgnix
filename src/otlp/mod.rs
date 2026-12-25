@@ -169,6 +169,9 @@ impl Exporter {
     pub fn access(&self, record: AccessRecord<'_>) {
         self.record(Record::Log(record.into_log()));
     }
+    pub fn raw_log(&self, record: LogRecord) {
+        self.record(Record::Log(record));
+    }
     pub fn span(&self, span: Span) {
         self.record(Record::Span(span));
     }

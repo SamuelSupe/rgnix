@@ -78,6 +78,45 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                 s.settings.security.external = Some(auth);
             }
         }
+        "rgnix_defense_policy" => {
+            one(n)?;
+            if n.args[0] == "off" {
+                anyhow::ensure!(
+                    !s.defense_policy.as_ref().is_some_and(|p| p.locked),
+                    "PolicyLocked: cannot disable locked parent defense policy"
+                );
+                s.defense_policy = None;
+                s.defense_policy_path = None;
+            } else {
+                let path = base.join(&n.args[0]);
+                let (parsed, _) = crate::defense::cli::load_policy_file(&path)
+                    .with_context(|| format!("load rgnix_defense_policy {}", path.display()))?;
+                parsed
+                    .validate()
+                    .with_context(|| format!("validate {}", path.display()))?;
+                let effective = match &s.defense_policy {
+                    Some(parent) => {
+                        crate::defense::DefensePolicy::merge_gateway_and_route(parent, &parsed)?
+                    }
+                    None => parsed,
+                };
+                s.defense_policy = Some(effective);
+                s.defense_policy_path = Some(path);
+            }
+        }
+        "rgnix_defense_mode" => {
+            one(n)?;
+            let mode = crate::defense::DefenseMode::parse(&n.args[0])?;
+            anyhow::ensure!(
+                !s.defense_policy
+                    .as_ref()
+                    .is_some_and(|p| p.locked && mode < p.mode),
+                "PolicyLocked: cannot downgrade locked parent defense mode to {}",
+                mode.as_str()
+            );
+            let policy = s.defense_policy.get_or_insert_with(Default::default);
+            policy.mode = mode;
+        }
         _ => return Ok(false),
     }
     Ok(true)

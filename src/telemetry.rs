@@ -77,6 +77,15 @@ pub struct Telemetry {
     pub tls_handshakes: IntCounterVec,
     tls_handshakes_fast: [std::sync::OnceLock<IntCounter>; 60],
     pub tls_pqc_capable: IntGaugeVec,
+    pub defense_evaluations: IntCounterVec,
+    pub defense_rule_hits: IntCounterVec,
+    pub defense_eval_duration: Histogram,
+    pub defense_taint_entries: IntGaugeVec,
+    pub defense_taint_evictions: IntCounterVec,
+    pub defense_tarpit_active: IntGauge,
+    pub defense_tarpit_overflow: IntCounter,
+    pub defense_xdp_bans: IntCounterVec,
+    pub defense_forensic_dropped: IntCounter,
 }
 impl Telemetry {
     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
@@ -318,6 +327,43 @@ impl Telemetry {
             tls_handshakes,
             tls_handshakes_fast: std::array::from_fn(|_| std::sync::OnceLock::new()),
             tls_pqc_capable,
+            defense_evaluations: icv!(
+                "rgnix_defense_evaluations_total",
+                "L1 defense evaluations",
+                &["route", "mode", "action"]
+            ),
+            defense_rule_hits: icv!(
+                "rgnix_defense_rule_hits_total",
+                "L1 defense rule and decoy hits",
+                &["route", "ruleset", "severity"]
+            ),
+            defense_eval_duration: register_histogram_with_registry!(
+                "rgnix_defense_eval_seconds",
+                "L1 defense evaluation duration in seconds",
+                vec![5e-6, 1e-5, 2.5e-5, 5e-5, 1e-4, 2.5e-4, 1e-3, 5e-3],
+                registry
+            )?,
+            defense_taint_entries: igv!(
+                "rgnix_defense_taint_entries",
+                "Active taint entries",
+                &["scope"]
+            ),
+            defense_taint_evictions: icv!(
+                "rgnix_defense_taint_evictions_total",
+                "Taint evictions",
+                &["scope"]
+            ),
+            defense_tarpit_active: ig!("rgnix_defense_tarpit_active", "Active tarpit streams"),
+            defense_tarpit_overflow: ic!("rgnix_defense_tarpit_overflow_total", "Tarpit overflows"),
+            defense_xdp_bans: icv!(
+                "rgnix_defense_xdp_bans_total",
+                "L1 defense XDP bans",
+                &["reason"]
+            ),
+            defense_forensic_dropped: ic!(
+                "rgnix_defense_forensic_dropped_total",
+                "Dropped forensic logs"
+            ),
             registry,
         }))
     }

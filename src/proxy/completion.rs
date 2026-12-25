@@ -120,15 +120,19 @@ impl Proxy {
         let e = e.or(cache_error.as_deref());
         let duration = self.record_completion(
             ctx.started,
-            ctx.upstream_lease.as_ref().and_then(|lease| {
-                Some(UpstreamCompletion {
-                    failed: ctx.upstream_attempt_failed,
-                    lease,
-                    label: ctx.upstream_label.as_deref()?,
-                    duration_metric: None,
-                    started: ctx.upstream_attempt_started.or(ctx.upstream_started)?,
+            (!ctx.defense_exempt)
+                .then(|| {
+                    ctx.upstream_lease.as_ref().and_then(|lease| {
+                        Some(UpstreamCompletion {
+                            failed: ctx.upstream_attempt_failed,
+                            lease,
+                            label: ctx.upstream_label.as_deref()?,
+                            duration_metric: None,
+                            started: ctx.upstream_attempt_started.or(ctx.upstream_started)?,
+                        })
+                    })
                 })
-            }),
+                .flatten(),
             &Completion {
                 version,
                 status,
@@ -162,7 +166,8 @@ impl Proxy {
                 _ => 2,
             })
         });
-        if let Some(rollout) = ctx.route.as_ref().and_then(|r| r.rollout.as_ref())
+        if !ctx.defense_exempt
+            && let Some(rollout) = ctx.route.as_ref().and_then(|r| r.rollout.as_ref())
             && ctx.cache_status != Some("HIT")
             && let Some(backend) = &ctx.backend
             && (e.is_none() || backend_failed)

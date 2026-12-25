@@ -1,0 +1,154 @@
+# Example: Independent SecurityPolicy CRD (Fast-Path OWASP Top 10 WAF + Active Honeypot Deception)
+# Demonstrates:
+# 1. Gateway-level baseline SecurityPolicy (`locked: true`, `taint.scope: gateway` process-wide default)
+# 2. Cross-namespace isolated honeypot & forensic sink authorized via ReferenceGrant
+# 3. Route-level SecurityPolicy override with single-route taint isolation (`taint.scope: route`) and exclusions
+# 4. Separate SecOps RBAC Role (completely decoupled from Coding Agent experiment ConfigMap RBAC)
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-rgnix-security-policy
+  namespace: sec-honeypot
+spec:
+  from:
+    - group: rgnix.io
+      kind: SecurityPolicy
+      namespace: edge
+  to:
+    - group: ""
+      kind: Service
+      name: web-honeypot
+    - group: ""
+      kind: Service
+      name: forensic-collector
+---
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata:
+  name: edge-defense-baseline
+  namespace: edge
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: edge
+  locked: true
+  allowRouteExclusions: true
+  allowRouteTaintIsolation: true
+  mode: enforce
+  bypassCidrs:
+    - "10.0.0.0/8"
+  taint:
+    enabled: true
+    scope: gateway
+    ttl: 30m
+    trapScore: 10
+    banScore: 25
+    xdpBan:
+      enabled: true
+      ttl: 15m
+  waf:
+    paranoiaLevel: 1
+    bodyInspect:
+      mode: prefix
+      maxBytes: 65536
+      skipContentTypes:
+        - "image/"
+        - "video/"
+        - "audio/"
+        - "application/octet-stream"
+    rulesets:
+      - sqli
+      - xss
+      - path-traversal
+      - rce
+      - ssrf
+      - java-rce
+      - xxe-ssti
+      - scanner
+    thresholds:
+      forensicMirror: 5
+      honeypot: 10
+      block: 20
+  deception:
+    honeypotBackendRef:
+      name: web-honeypot
+      namespace: sec-honeypot
+      port: 8080
+    onHoneypotUnavailable: block
+    tarpit:
+      enabled: true
+      delayMs: 2500
+      jitterMs: 1500
+      dripIntervalMs: 250
+      maxDurationMs: 12000
+      maxPerIp: 4
+    decoys:
+      - name: dot-env-trap
+        matchPaths:
+          - "/.env"
+          - "/.git/config"
+          - "/actuator/env"
+        action: decoy_and_taint
+        taintPoints: 15
+        status: 200
+        headers:
+          Content-Type: "text/plain; charset=utf-8"
+          Server: "Apache/2.4.49"
+        canaryCookie: rgnix_canary
+        body: |
+          APP_ENV=production
+          DB_HOST=10.240.12.8
+          AWS_ACCESS_KEY_ID=AKIA_CANARY_TOKEN_001
+  forensic:
+    otlpEnabled: true
+    maxEventsPerSecond: 100
+    maxBodyPreviewBytes: 2048
+    mirrorBackendRef:
+      name: forensic-collector
+      namespace: sec-honeypot
+      port: 8080
+---
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata:
+  name: tenant-b-route-defense
+  namespace: tenant-b
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: tenant-b-api
+  mode: enforce
+  taint:
+    scope: route
+    inheritGatewayTaint: false
+    ttl: 30m
+    trapScore: 10
+  waf:
+    exclusions:
+      - pathPrefix: /api/v1/posts
+        target: "json:/body_html"
+        rulesets:
+          - xss
+  deception:
+    decoys:
+      - name: fake-admin-cookie
+        matchCookies:
+          - tenant_b_debug_admin
+        action: honeypot_and_taint
+        taintPoints: 15
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rgnix-secops-defense-writer
+  namespace: prod
+rules:
+  - apiGroups: ["rgnix.io"]
+    resources: ["securitypolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["rgnix.io"]
+    resources: ["securitypolicies/status"]
+    verbs: ["get", "list", "watch"]

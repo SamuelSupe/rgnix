@@ -42,6 +42,8 @@ struct Scope {
     log_rotation: crate::logging::Rotation,
     gzip_level: Option<u32>,
     brotli_level: Option<u32>,
+    defense_policy: Option<crate::defense::DefensePolicy>,
+    defense_policy_path: Option<PathBuf>,
 }
 
 pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
@@ -459,6 +461,33 @@ fn build_route(
         (None, None) => {}
         _ => {
             bail!("proxy_ssl_certificate and proxy_ssl_certificate_key must be configured together")
+        }
+    }
+    if let Some(defense_policy) = &scope.defense_policy {
+        let resolve_standalone = |target: Option<&str>, label: &str| -> Result<Option<String>> {
+            let Some(name) = target else {
+                return Ok(None);
+            };
+            if snapshot.backends.contains_key(name) {
+                return Ok(Some(name.to_owned()));
+            }
+            let http_key = format!("http://{name}");
+            if snapshot.backends.contains_key(&http_key) {
+                return Ok(Some(http_key));
+            }
+            bail!("{label} {name:?} must reference a declared upstream block");
+        };
+        let hp = resolve_standalone(
+            defense_policy.deception.honeypot_backend.as_deref(),
+            "deception.honeypotBackend",
+        )?;
+        let fm = resolve_standalone(
+            defense_policy.forensic.mirror_backend.as_deref(),
+            "forensic.mirrorBackend",
+        )?;
+        scope.settings.defense = Some(defense_policy.compile(hp, fm)?);
+        if let Some(path) = &scope.defense_policy_path {
+            snapshot.watched_defense_files.insert(path.clone());
         }
     }
     let mut action = scope.action.unwrap_or(Action::Static);

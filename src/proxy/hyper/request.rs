@@ -681,6 +681,241 @@ async fn route_request(
     dispatch.await
 }
 
+enum DefenseStep {
+    Continue,
+    DivertHoneypot,
+    Respond(Box<Response<Payload>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_defense(
+    listener: &Listener,
+    request: &mut Request<RequestBody>,
+    guard: &mut RequestGuard,
+    snapshot: &crate::model::RuntimeSnapshot,
+    route: &crate::model::Route,
+    defense: &crate::defense::CompiledDefense,
+    allow_body: bool,
+    shared_body: &mut Option<Option<crate::body::BodyView>>,
+) -> crate::error::Result<DefenseStep> {
+    use crate::defense::{DefenseAction as DA, DefenseMode as DM, deception::*, taint::TaintLevel};
+    let ctx = &mut guard.ctx;
+    if allow_body
+        && defense.body_inspection != crate::body::Inspection::Off
+        && !defense.skip_body_for_path(&ctx.request.path)
+    {
+        let inspection = crate::defense::merge_body_inspection(
+            route.settings.body_policy.inspection,
+            defense.body_inspection,
+        );
+        let t0 = Instant::now();
+        let res = request
+            .body_mut()
+            .inspect(crate::body::BodyPolicy {
+                inspection,
+                timeout: route.settings.body_policy.timeout,
+            })
+            .await;
+        guard.proxy.observe_inspection(ctx, t0, &res);
+        request.headers_mut().remove(header::EXPECT);
+        let view = res?;
+        ctx.request.body = view.clone();
+        *shared_body = Some(view);
+    }
+
+    let t0 = Instant::now();
+    let mut v = crate::defense::evaluate(
+        defense,
+        &route.id,
+        &ctx.request,
+        Some(&ctx.original_uri),
+        &listener.shared.taint,
+        t0,
+    );
+    ctx.request.body = None;
+
+    let (tel, rlbl) = (
+        &listener.shared.telemetry,
+        listener.shared.telemetry.label("route", &route.id),
+    );
+    let albl = match (v.mode, v.action) {
+        (DM::Observe, DA::Block) => "would_block",
+        (DM::Observe, DA::Honeypot) => "would_honeypot",
+        (DM::Observe, DA::Decoy) => "would_decoy",
+        (DM::Observe, DA::Tarpit) => "would_tarpit",
+        _ => v.effective_action.as_str(),
+    };
+    tel.defense_eval_duration
+        .observe(t0.elapsed().as_secs_f64());
+    tel.defense_evaluations
+        .with_label_values(&[rlbl, v.mode.as_str(), albl])
+        .inc();
+    for h in &v.hits {
+        tel.defense_rule_hits
+            .with_label_values(&[rlbl, &h.ruleset, h.severity.as_str()])
+            .inc();
+    }
+    if let Some(sc) = v.taint_evicted {
+        tel.defense_taint_evictions
+            .with_label_values(&[sc.as_str()])
+            .inc();
+    }
+    if v.request_score > 0 || v.decoy_name.is_some() {
+        let ts = listener.shared.taint.stats();
+        tel.defense_taint_entries
+            .with_label_values(&["gateway"])
+            .set(ts.gateway_entries as i64);
+        tel.defense_taint_entries
+            .with_label_values(&["route"])
+            .set(ts.route_entries as i64);
+    }
+    if v.should_emit_xdp_ban
+        && let Some(ip) = crate::defense::taint::parse_ip_fast(&ctx.request.remote_addr)
+    {
+        let rsn = v.xdp_ban_reason.as_deref().unwrap_or("defense:ban");
+        listener
+            .shared
+            .ban_client
+            .ban_ip(ip, defense.xdp_ban_ttl.as_secs(), rsn);
+        tel.defense_xdp_bans
+            .with_label_values(&[rsn.split(':').nth(1).unwrap_or("defense")])
+            .inc();
+    }
+    if v.forensic_triggered && defense.policy.forensic.otlp_enabled {
+        if defense
+            .forensic_limiter
+            .allow(defense.policy.forensic.max_events_per_second)
+        {
+            if let Some(exp) = &tel.otlp {
+                ctx.request.body = shared_body.as_ref().and_then(Clone::clone);
+                let rec = crate::defense::forensic::build_forensic_log(
+                    &route.id,
+                    &ctx.request,
+                    &v,
+                    &defense.policy.forensic,
+                    ctx.trace.as_deref(),
+                );
+                ctx.request.body = None;
+                exp.raw_log(rec);
+            }
+        } else {
+            tel.defense_forensic_dropped.inc();
+        }
+    }
+
+    ctx.request.defense = crate::defense::DefenseContext {
+        score: v.effective_score,
+        trapped: v.was_trapped || v.taint_level >= TaintLevel::Trapped,
+        tags: v.tags,
+        action: v.effective_action,
+    };
+    let mut act = v.effective_action;
+    if act == DA::Honeypot
+        && !defense
+            .honeypot_backend_key
+            .as_deref()
+            .and_then(|k| snapshot.backends.get(k))
+            .is_some_and(|b| b.is_healthy_for_routing())
+    {
+        act = match defense.policy.deception.on_honeypot_unavailable {
+            HoneypotFallback::Block => DA::Block,
+            HoneypotFallback::Decoy => DA::Decoy,
+            HoneypotFallback::Tarpit => DA::Tarpit,
+        };
+    }
+    let reply_decoy = |d: DecoyReply| {
+        responses::reply_structured(crate::proxy::policy::PluginReply {
+            status: d.status,
+            headers: d.headers,
+            body: d.body,
+        })
+    };
+    match act {
+        DA::Block => {
+            (ctx.defense_exempt, ctx.staining.traffic_type) = (true, "waf_blocked");
+            Ok(DefenseStep::Respond(Box::new(reply(
+                403,
+                "Forbidden".into(),
+                None,
+            ))))
+        }
+        DA::Decoy => {
+            (ctx.defense_exempt, ctx.staining.traffic_type) = (true, "decoy");
+            let d = v.take_decoy_reply().unwrap_or_else(|| DecoyReply {
+                status: 200,
+                headers: vec![],
+                body: b"OK\n".to_vec(),
+            });
+            Ok(DefenseStep::Respond(Box::new(reply_decoy(d))))
+        }
+        DA::Tarpit => {
+            (ctx.defense_exempt, ctx.staining.traffic_type) = (true, "decoy");
+            let tp = &defense.policy.deception.tarpit;
+            let ip = crate::defense::taint::parse_ip_fast(&ctx.request.remote_addr)
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            let Some(permit) = listener.shared.tarpits.try_acquire(ip, tp.max_per_ip) else {
+                tel.defense_tarpit_overflow.inc();
+                return Ok(DefenseStep::Respond(Box::new(reply(
+                    403,
+                    "Forbidden".into(),
+                    None,
+                ))));
+            };
+            let delay = tp.initial_delay();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let d = v.take_decoy_reply().unwrap_or_else(|| DecoyReply {
+                status: 200,
+                headers: vec![(
+                    "content-type".into(),
+                    "application/json; charset=utf-8".into(),
+                    false,
+                )],
+                body: br#"{"status":"processing","retry":true}"#.to_vec(),
+            });
+            let rem = tp.max_duration_ms.saturating_sub(delay.as_millis() as u64);
+            if tp.drip_interval_ms > 0 && rem > 0 && !d.body.is_empty() {
+                return Ok(DefenseStep::Respond(Box::new(responses::reply_tarpit(
+                    d.status,
+                    d.headers,
+                    d.body,
+                    Duration::from_millis(tp.drip_interval_ms),
+                    Duration::from_millis(rem),
+                    permit,
+                ))));
+            }
+            drop(permit);
+            Ok(DefenseStep::Respond(Box::new(reply_decoy(d))))
+        }
+        DA::Honeypot => {
+            if let Some(hp) = &defense.honeypot_backend_key {
+                (ctx.defense_exempt, ctx.staining.traffic_type, ctx.backend) =
+                    (true, "honeypot", Some(hp.clone()));
+                ctx.defense_headers = vec![
+                    ("x-rgnix-defense-action".into(), "honeypot".into()),
+                    (
+                        "x-rgnix-defense-score".into(),
+                        v.effective_score.to_string(),
+                    ),
+                    ("x-rgnix-defense-tags".into(), v.tags_csv()),
+                    (
+                        "x-rgnix-defense-trapped".into(),
+                        if v.was_trapped { "true" } else { "false" }.into(),
+                    ),
+                ];
+                return Ok(DefenseStep::DivertHoneypot);
+            }
+            Ok(DefenseStep::Continue)
+        }
+        DA::ForensicMirror | DA::Observe => {
+            ctx.defense_mirror = defense.forensic_mirror_key.clone();
+            Ok(DefenseStep::Continue)
+        }
+        DA::Allow => Ok(DefenseStep::Continue),
+    }
+}
+
 async fn dispatch_request(
     listener: &Listener,
     mut request: Request<RequestBody>,
@@ -762,8 +997,12 @@ async fn dispatch_request(
         .map_or((0, 0), |r| r.observation_window());
     ctx.rollout_stage = rollout_stage;
     ctx.rollout_epoch = rollout_epoch;
+    // Strip client-spoofed rgnix staining & defense headers before any L1/L2 engine runs.
+    for name in crate::defense::DEFENSE_PROTECTED_HEADERS {
+        ctx.request.headers.remove(name);
+        request.headers_mut().remove(*name);
+    }
     if settings.gateway.is_some() {
-        // Strip client-spoofed rgnix staining headers before any RGL script runs.
         for name in [
             "x-rgnix-traffic-type",
             "x-rgnix-variant",
@@ -777,7 +1016,35 @@ async fn dispatch_request(
             request.headers_mut().remove(name);
         }
     }
-    if let Some(decl) = route.settings.experiment.declarative.as_ref() {
+
+    // Shared single-pass request body inspection when L1 defense and/or L2 scripts need body access.
+    let active_defense = settings.defense.as_ref().filter(|d| d.is_active()).cloned();
+    let mut shared_inspected_body: Option<Option<crate::body::BodyView>> = None;
+    let mut defense_diverted_to_honeypot = false;
+
+    if let Some(defense) = active_defense {
+        match run_defense(
+            listener,
+            &mut request,
+            guard,
+            &snapshot,
+            &route,
+            &defense,
+            !raw_connect && !websocket,
+            &mut shared_inspected_body,
+        )
+        .await?
+        {
+            DefenseStep::Respond(resp) => return Ok(*resp),
+            DefenseStep::DivertHoneypot => defense_diverted_to_honeypot = true,
+            DefenseStep::Continue => {}
+        }
+    }
+    let ctx = &mut guard.ctx;
+
+    if !defense_diverted_to_honeypot
+        && let Some(decl) = route.settings.experiment.declarative.as_ref()
+    {
         if guard.proxy.should_bypass_script(&route) {
             ctx.staining.script_decision = Some("bypassed");
             let route_label = listener.shared.telemetry.label("route", &route.id);
@@ -789,13 +1056,17 @@ async fn dispatch_request(
                 .inc();
         } else {
             let inspected = if decl.needs_body {
-                let started = Instant::now();
-                let res = request.body_mut().inspect(settings.body_policy).await;
-                guard.proxy.observe_inspection(ctx, started, &res);
-                if settings.body_policy.inspection != crate::body::Inspection::Off {
-                    request.headers_mut().remove(header::EXPECT);
+                if let Some(pre) = shared_inspected_body.take() {
+                    pre
+                } else {
+                    let started = Instant::now();
+                    let res = request.body_mut().inspect(settings.body_policy).await;
+                    guard.proxy.observe_inspection(ctx, started, &res);
+                    if settings.body_policy.inspection != crate::body::Inspection::Off {
+                        request.headers_mut().remove(header::EXPECT);
+                    }
+                    res?
                 }
-                res?
             } else {
                 None
             };
@@ -803,7 +1074,7 @@ async fn dispatch_request(
                 return Ok(responses::reply_structured(plugin_reply));
             }
         }
-    } else if let Some(plugin) = route.script.as_ref() {
+    } else if !defense_diverted_to_honeypot && let Some(plugin) = route.script.as_ref() {
         if guard.proxy.should_bypass_script(&route) {
             ctx.staining.script_decision = Some("bypassed");
             let route_label = listener.shared.telemetry.label("route", &route.id);
@@ -839,9 +1110,14 @@ async fn dispatch_request(
                     }
                     ctx.request.backend_health = health;
                 }
-                let started = Instant::now();
-                let inspected = request.body_mut().inspect(settings.body_policy).await;
-                guard.proxy.observe_inspection(ctx, started, &inspected);
+                let inspected = if let Some(pre) = shared_inspected_body.take() {
+                    Ok(pre)
+                } else {
+                    let started = Instant::now();
+                    let res = request.body_mut().inspect(settings.body_policy).await;
+                    guard.proxy.observe_inspection(ctx, started, &res);
+                    res
+                };
                 if let Some(plugin_reply) = guard.proxy.request_plugin(ctx, inspected?)? {
                     return Ok(responses::reply_structured(plugin_reply));
                 }
@@ -871,6 +1147,9 @@ async fn dispatch_request(
         .ok_or_else(|| error(503, "backend unavailable"))?;
     request.headers_mut().remove(header::EXPECT);
     let mut blocked_trailers: Vec<header::HeaderName> = Vec::new();
+    for h in crate::defense::DEFENSE_PROTECTED_HEADERS {
+        blocked_trailers.push(header::HeaderName::from_static(h));
+    }
     if let Some(ext) = &settings.security.external {
         for h in &ext.response_headers {
             if let Ok(name) = header::HeaderName::from_bytes(h.as_bytes()) {
@@ -1219,6 +1498,7 @@ async fn dispatch_request(
         || settings.gateway.is_some()
         || settings.security.external.is_some()
         || !ctx.edits.headers.is_empty()
+        || !ctx.defense_headers.is_empty()
     {
         let (parts, body) = request.into_parts();
         let mut header = parts;

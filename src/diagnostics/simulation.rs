@@ -122,6 +122,7 @@ pub async fn simulate(
         })
         .transpose()?;
     let limiter = Arc::new(Limiter::default());
+    let taint_table = crate::defense::taint::TaintTable::new(128);
     let mut permits = Vec::new();
     let mut results = Vec::new();
     let auth_client = crate::upstream::Transport::default()
@@ -261,7 +262,12 @@ pub async fn simulate(
             }
         } else {
             result["admitted"] = json!(true);
-            run.body = match route.settings.body_policy.inspection {
+            let def = route.settings.defense.as_ref().filter(|d| d.is_active());
+            let effective_inspect = crate::defense::merge_body_inspection(
+                route.settings.body_policy.inspection,
+                def.map_or(crate::body::Inspection::Off, |d| d.body_inspection),
+            );
+            run.body = match effective_inspect {
                 crate::body::Inspection::Off => None,
                 crate::body::Inspection::Full(limit) => {
                     if input.body.len() > limit {
@@ -283,7 +289,55 @@ pub async fn simulate(
             let mut edits = rewrite_edits.clone();
             let mut backend = None;
             let mut forwarded = true;
-            if let Some(script) = &route.script {
+            let mut defense_diverted = false;
+            if let Some(d) = def {
+                use crate::defense::{DefenseAction as DA, DefenseContext, taint::TaintLevel};
+                let v = crate::defense::evaluate(
+                    d,
+                    &route.id,
+                    &run,
+                    Some(&input.path),
+                    &taint_table,
+                    std::time::Instant::now(),
+                );
+                run.defense = DefenseContext {
+                    score: v.effective_score,
+                    trapped: v.was_trapped || v.taint_level >= TaintLevel::Trapped,
+                    tags: v.tags,
+                    action: v.effective_action,
+                };
+                result["defense"] = json!({
+                    "mode": v.mode, "action": v.action, "effective_action": v.effective_action,
+                    "request_score": v.request_score, "taint_boost": v.taint_boost, "effective_score": v.effective_score,
+                    "taint_scope": v.taint_scope, "taint_level": v.taint_level, "was_trapped": v.was_trapped,
+                    "xdp_ban": v.should_emit_xdp_ban, "decoy": v.decoy_name, "hits": v.hits,
+                });
+                match v.effective_action {
+                    DA::Block => {
+                        (forwarded, defense_diverted) = (false, true);
+                        result["status"] = json!(403);
+                        result["outbound"] = json!({"kind": "defense_block", "status": 403});
+                    }
+                    DA::Decoy | DA::Tarpit => {
+                        (forwarded, defense_diverted) = (false, true);
+                        let st = v.decoy_reply.as_ref().map_or(200, |r| r.status);
+                        let k = if v.effective_action == DA::Tarpit {
+                            "defense_tarpit"
+                        } else {
+                            "defense_decoy"
+                        };
+                        result["status"] = json!(st);
+                        result["outbound"] =
+                            json!({"kind": k, "status": st, "decoy": v.decoy_name});
+                    }
+                    DA::Honeypot => {
+                        defense_diverted = true;
+                        backend = d.honeypot_backend_key.clone();
+                    }
+                    _ => {}
+                }
+            }
+            if !defense_diverted && let Some(script) = &route.script {
                 for (alias, key) in &route.allowed_backends {
                     let healthy = snapshot
                         .backends

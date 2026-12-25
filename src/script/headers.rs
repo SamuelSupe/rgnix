@@ -243,6 +243,23 @@ impl RequestHeaders {
         from_source.into_iter().flatten().chain(from_values)
     }
 
+    #[inline(always)]
+    pub fn visit_all<'a>(&'a self, mut f: impl FnMut(&'a str, &'a str)) {
+        if let Some(headers) = &self.source {
+            for (k, v) in headers.iter() {
+                if let Ok(s) = v.to_str() {
+                    f(k.as_str(), s);
+                }
+            }
+            if self.values.is_empty() {
+                return;
+            }
+        }
+        for (k, v) in &self.values {
+            f(k.as_str(), v.as_str());
+        }
+    }
+
     pub fn get_all<'a>(&'a self, name: &str) -> Vec<&'a str> {
         self.iter_all(name).collect()
     }

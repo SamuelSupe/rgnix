@@ -115,9 +115,13 @@ impl Proxy {
             }
         };
         if let Some(backend) = ctx.backend.take() {
-            ctx.backend = Some(match &route.rollout {
-                Some(r) => enforce_rollout(r, backend),
-                None => backend,
+            ctx.backend = Some(if ctx.defense_exempt {
+                backend
+            } else {
+                match &route.rollout {
+                    Some(r) => enforce_rollout(r, backend),
+                    None => backend,
+                }
             });
             return Ok(Dispatch::Proxy);
         }
@@ -983,9 +987,12 @@ impl Proxy {
                     })
                 });
             let selected_key = ctx.backend.as_deref().unwrap_or("");
-            let is_canary = active_experiment
+            let is_canary = !ctx.defense_exempt
+                && active_experiment
                 && primary_backend.is_some_and(|base| !base.is_empty() && base != selected_key);
-            ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
+            if !ctx.defense_exempt {
+                ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
+            }
             ctx.staining.variant = backend
                 .tags
                 .variant
@@ -1038,6 +1045,9 @@ impl Proxy {
                 trace.force_sample();
             }
             apply_staining_headers(&mut request.headers, &ctx.staining)?;
+        }
+        for (k, v) in &ctx.defense_headers {
+            request.insert_header(k.clone(), v.as_str())?;
         }
         if let Some(trace) = &ctx.trace
             && trace.should_inject()

@@ -1426,6 +1426,7 @@ fn run_fuzz_suite(
             headers: RequestHeaders::from_multi(headers),
             body: bodies[i % bodies.len()].clone(),
             backend_health,
+            defense: Default::default(),
         });
         let eval_res = if script.has_response_hook {
             script
@@ -1746,9 +1747,13 @@ fn run_gateway_preflight(
 // ---------------------------------------------------------------------------
 
 pub fn run_mcp() -> Result<()> {
+    run_mcp_with_guard(&crate::defense::cli::WriteGuard::default())
+}
+
+pub fn run_mcp_with_guard(guard: &crate::defense::cli::WriteGuard) -> Result<()> {
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
     let (mut reader, mut writer) = (BufReader::new(stdin.lock()), stdout.lock());
-    run_mcp_io(&mut reader, &mut writer)
+    run_mcp_io_with_guard(&mut reader, &mut writer, guard)
 }
 
 const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -1760,10 +1765,18 @@ enum McpReadError {
 }
 
 pub fn run_mcp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<()> {
+    run_mcp_io_with_guard(reader, writer, &crate::defense::cli::WriteGuard::default())
+}
+
+pub fn run_mcp_io_with_guard(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    guard: &crate::defense::cli::WriteGuard,
+) -> Result<()> {
     loop {
         match read_mcp_message(reader) {
             Ok(Some(msg)) => {
-                if let Some(reply) = handle_mcp_message(&msg) {
+                if let Some(reply) = handle_mcp_message_with_guard(&msg, guard) {
                     writer.write_all(serde_json::to_string(&reply)?.as_bytes())?;
                     writer.write_all(b"\n")?;
                     writer.flush()?;
@@ -1899,6 +1912,13 @@ fn read_mcp_message(reader: &mut impl BufRead) -> std::result::Result<Option<Val
 }
 
 pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
+    handle_mcp_message_with_guard(msg, &crate::defense::cli::WriteGuard::default())
+}
+
+pub fn handle_mcp_message_with_guard(
+    msg: &Value,
+    guard: &crate::defense::cli::WriteGuard,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
     match method {
@@ -1911,10 +1931,9 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
         })),
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-        "tools/list" => id.map(|id| json!({
-            "jsonrpc": "2.0", "id": id,
-            "result": { "tools": [
-                {
+        "tools/list" => id.map(|id| {
+            let mut tools = vec![
+                json!({
                     "name": "rgnix_inspect_route",
                     "description": "Inspect a K8s Gateway route contract (backends, Service labels, RGL API, capabilities, TTL, live status). Supports K8s API (k8s_namespace), local manifest, or admin_url.",
                     "inputSchema": { "type": "object", "properties": {
@@ -1923,8 +1942,8 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                         "admin_url": {"type": "string"}, "token_file": {"type": "string"},
                         "ca_file": {"type": "string"}
                     }}
-                },
-                {
+                }),
+                json!({
                     "name": "rgnix_verify_rgl",
                     "description": "Verify Agent RGL script or scriptless declarative params.json rules: strict null-safety, capabilities (incl. allowProxy), TTL/warmup, unit tests, fuzz + fuel, corpus diff & preflight.",
                     "inputSchema": { "type": "object", "properties": {
@@ -1938,8 +1957,8 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                         "validate_admin_url": {"type": "string"}, "validate_token_file": {"type": "string"},
                         "validate_manifest_yaml": {"type": "string"}
                     }}
-                },
-                {
+                }),
+                json!({
                     "name": "rgnix_wait_ready",
                     "description": "Wait for Gateway replicas to converge on expected_sha256 via K8s RoutePolicy.status (preferred single-channel) or legacy admin_url.",
                     "inputSchema": { "type": "object", "required": ["expected_sha256"], "properties": {
@@ -1949,13 +1968,33 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                         "replicas": {"type": "integer", "default": 1},
                         "timeout_seconds": {"type": "integer", "default": 60}, "ca_file": {"type": "string"}
                     }}
-                }
-            ]}
-        })),
+                }),
+                json!({"name": "rgnix_defense_inspect", "description": "Inspect a K8s SecurityPolicy (rgnix.io/v1beta1) or Standalone defense policy file, merged effective policy, sha256 digest, taint scope, and convergence status.",
+                    "inputSchema": {"type": "object", "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "file_path": {"type": "string"}, "gateway_baseline_path": {"type": "string"}}}}),
+                json!({"name": "rgnix_defense_verify", "description": "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.",
+                    "inputSchema": {"type": "object", "properties": {"policy_yaml": {"type": "string"}, "policy_json": {"type": "object"}, "file_path": {"type": "string"}, "gateway_policy_yaml": {"type": "string"}, "gateway_policy_json": {"type": "object"}, "corpus": {"type": "array"}, "attacks": {"type": "array"}}}}),
+                json!({"name": "rgnix_defense_wait", "description": "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.",
+                    "inputSchema": {"type": "object", "required": ["k8s_namespace", "policy", "expected_sha256"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "expected_sha256": {"type": "string"}, "replicas": {"type": "integer", "default": 1}, "timeout_seconds": {"type": "integer", "default": 60}}}}),
+            ];
+            if guard.enabled {
+                tools.extend([
+                    json!({"name": "rgnix_defense_apply", "description": "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.",
+                        "inputSchema": {"type": "object", "required": ["reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "manifest_yaml": {"type": "string"}, "spec": {"type": "object"}, "expected_sha256": {"type": "string"}, "reason": {"type": "string"}, "dry_run": {"type": "boolean", "default": false}, "allow_downgrade": {"type": "boolean", "default": false}}}}),
+                    json!({"name": "rgnix_defense_patch", "description": "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.",
+                        "inputSchema": {"type": "object", "required": ["ops", "reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "ops": {"type": "array"}, "expected_sha256": {"type": "string"}, "reason": {"type": "string"}, "dry_run": {"type": "boolean", "default": false}, "allow_downgrade": {"type": "boolean", "default": false}}}}),
+                    json!({"name": "rgnix_defense_rollback", "description": "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).",
+                        "inputSchema": {"type": "object", "required": ["reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "history_dir": {"type": "string"}, "to_sha256": {"type": "string"}, "emergency_observe": {"type": "boolean", "default": false}, "reason": {"type": "string"}}}}),
+                ]);
+            }
+            json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": { "tools": tools }
+            })
+        }),
         "tools/call" => id.map(|id| {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
             let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_mcp_tool(name, &args) {
+            match dispatch_mcp_tool(name, &args, guard) {
                 Ok((val, ok)) => json!({
                     "jsonrpc": "2.0", "id": id,
                     "result": { "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "isError": !ok }
@@ -1970,7 +2009,11 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
     }
 }
 
-fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<(Value, bool)> {
+fn dispatch_mcp_tool(
+    name: &str,
+    args: &Value,
+    guard: &crate::defense::cli::WriteGuard,
+) -> Result<(Value, bool)> {
     match name {
         "rgnix_inspect_route" => {
             let route = args["route"].as_str();
@@ -2069,6 +2112,177 @@ fn dispatch_mcp_tool(name: &str, args: &Value) -> Result<(Value, bool)> {
             .run()?;
             Ok((json!({"converged": true, "mode": "admin_url"}), true))
         }
+        "rgnix_defense_inspect"
+        | "rgnix_defense_verify"
+        | "rgnix_defense_wait"
+        | "rgnix_defense_apply"
+        | "rgnix_defense_patch"
+        | "rgnix_defense_rollback" => dispatch_defense_mcp_tool(name, args, guard),
         other => bail!("unknown MCP tool {other}"),
+    }
+}
+
+fn dispatch_defense_mcp_tool(
+    name: &str,
+    args: &Value,
+    guard: &crate::defense::cli::WriteGuard,
+) -> Result<(Value, bool)> {
+    use crate::defense::{DefensePolicy, cli};
+    use crate::gateway::security_policy::{SECURITY_POLICY_KIND, Spec as K8sSpec};
+    let req_s = |k: &str| args[k].as_str().with_context(|| format!("{k} required"));
+    let parse_json = |o: &Value| -> Result<DefensePolicy> {
+        if o.get("kind").and_then(Value::as_str) == Some(SECURITY_POLICY_KIND) {
+            Ok(serde_json::from_value::<K8sSpec>(o["spec"].clone())?.to_defense_policy())
+        } else {
+            Ok(serde_json::from_value(o.clone())?)
+        }
+    };
+    let samples = |k: &str| -> Result<Vec<cli::CorpusSample>> {
+        Ok(args
+            .get(k)
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
+    };
+    let req_write = || -> Result<&str> {
+        ensure!(
+            guard.enabled,
+            "DEFENSE_WRITE_DISABLED: start rgnix mcp with --enable-defense-write"
+        );
+        args["reason"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .context("non-empty audit reason required")
+    };
+    let (exp, dry, down) = (
+        args["expected_sha256"].as_str(),
+        args["dry_run"].as_bool().unwrap_or(false),
+        args["allow_downgrade"].as_bool().unwrap_or(false),
+    );
+    match name {
+        "rgnix_defense_inspect" => {
+            let v = if let Some(p) = args["file_path"].as_str() {
+                cli::inspect_file(
+                    Path::new(p),
+                    args["gateway_baseline_path"].as_str().map(Path::new),
+                )?
+            } else if let Some(ns) = args["k8s_namespace"].as_str() {
+                cli::inspect_k8s(ns, req_s("policy")?)?
+            } else {
+                bail!("provide file_path or k8s_namespace + policy");
+            };
+            Ok((v, true))
+        }
+        "rgnix_defense_verify" => {
+            let cand = if let Some(y) = args["policy_yaml"].as_str() {
+                cli::parse_policy_document(y)?.0
+            } else if let Some(o) = args.get("policy_json").filter(|v| !v.is_null()) {
+                parse_json(o)?
+            } else if let Some(p) = args["file_path"].as_str() {
+                cli::load_policy_file(Path::new(p))?.0
+            } else {
+                bail!("provide policy_yaml, policy_json, or file_path");
+            };
+            let gw = if let Some(y) = args["gateway_policy_yaml"].as_str() {
+                Some(cli::parse_policy_document(y)?.0)
+            } else if let Some(o) = args.get("gateway_policy_json").filter(|v| !v.is_null()) {
+                Some(parse_json(o)?)
+            } else {
+                None
+            };
+            let r = cli::verify_policy(
+                &cand,
+                gw.as_ref(),
+                &samples("corpus")?,
+                &samples("attacks")?,
+            );
+            let ok = r.ok;
+            Ok((serde_json::to_value(r)?, ok))
+        }
+        "rgnix_defense_wait" => Ok((
+            cli::wait_k8s(
+                req_s("k8s_namespace")?,
+                req_s("policy")?,
+                req_s("expected_sha256")?,
+                args["replicas"].as_u64().unwrap_or(1) as usize,
+                args["timeout_seconds"].as_u64().unwrap_or(60),
+            )?,
+            true,
+        )),
+        "rgnix_defense_apply" => {
+            let rsn = req_write()?;
+            let res = if let Some(f) = args["target_file"].as_str() {
+                let cand = if let Some(y) = args["manifest_yaml"].as_str() {
+                    cli::parse_policy_document(y)?.0
+                } else if let Some(v) = args.get("spec").filter(|v| !v.is_null()) {
+                    parse_json(v)?
+                } else {
+                    bail!("provide spec or manifest_yaml");
+                };
+                cli::apply_to_file(Path::new(f), &cand, guard, exp, dry, down, None)?
+            } else if let Some(ns) = args["k8s_namespace"].as_str() {
+                let (pn, spec) = if let Some(y) = args["manifest_yaml"].as_str() {
+                    let obj = cli::parse_policy_document(y)?
+                        .1
+                        .context("manifest_yaml must be SecurityPolicy")?;
+                    let pn = args["policy"]
+                        .as_str()
+                        .or_else(|| obj["metadata"]["name"].as_str())
+                        .context("policy name required")?
+                        .to_owned();
+                    (pn, serde_json::from_value(obj["spec"].clone())?)
+                } else {
+                    (
+                        req_s("policy")?.to_owned(),
+                        serde_json::from_value(
+                            args.get("spec").cloned().context("spec required")?,
+                        )?,
+                    )
+                };
+                cli::apply_to_k8s(ns, &pn, &spec, guard, exp, rsn, dry, down)?
+            } else {
+                bail!("provide target_file or k8s_namespace + policy");
+            };
+            Ok((serde_json::to_value(res)?, true))
+        }
+        "rgnix_defense_patch" => {
+            let rsn = req_write()?;
+            let ops: Vec<cli::PatchOp> =
+                serde_json::from_value(args.get("ops").cloned().context("ops required")?)?;
+            let res = if let Some(f) = args["target_file"].as_str() {
+                cli::patch_file(Path::new(f), &ops, guard, exp, dry, down, None)?
+            } else if let Some(ns) = args["k8s_namespace"].as_str() {
+                cli::patch_k8s(ns, req_s("policy")?, &ops, guard, exp, rsn, dry, down)?
+            } else {
+                bail!("provide target_file or k8s_namespace + policy");
+            };
+            Ok((serde_json::to_value(res)?, true))
+        }
+        "rgnix_defense_rollback" => {
+            let rsn = req_write()?;
+            let res = if let Some(f) = args["target_file"].as_str() {
+                let hist = args["history_dir"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .or_else(|| guard.history_dir.clone())
+                    .context("history_dir required")?;
+                cli::rollback_file(Path::new(f), &hist, args["to_sha256"].as_str(), guard, None)?
+            } else if let Some(ns) = args["k8s_namespace"].as_str() {
+                cli::rollback_k8s(
+                    ns,
+                    req_s("policy")?,
+                    args["to_sha256"].as_str(),
+                    args["emergency_observe"].as_bool().unwrap_or(false),
+                    rsn,
+                    guard,
+                )?
+            } else {
+                bail!("provide target_file or k8s_namespace + policy");
+            };
+            Ok((serde_json::to_value(res)?, true))
+        }
+        _ => unreachable!(),
     }
 }

@@ -201,6 +201,11 @@ pub const BUILTINS: &[Builtin] = builtins![
     ("req.arg_or", [String, String], String),
     ("req.json_string_or", [String, String], String),
     ("exp.set_reason", [String], Void),
+    // Built-in L1 defense read-only context & typed decoy reply helpers
+    ("sec.waf_score", [], Int),
+    ("sec.is_trapped", [], Bool),
+    ("sec.has_tag", [String], Bool),
+    ("resp.reply_with", [Int, String, String], Action),
 ];
 
 pub fn compile(source: &str) -> Result<Vec<u8>> {
@@ -762,10 +767,12 @@ impl FunctionCompiler<'_> {
     }
     fn check_static_call_guards(&self, name: &str, args: &[Expr]) -> Result<()> {
         if let Some(caps) = &self.builder.options.capabilities {
-            if name == "resp.reply" && !caps.allow_reply {
+            if matches!(name, "resp.reply" | "resp.reply_with") && !caps.allow_reply {
                 return Err(self.err(
                     "RGL_CAPABILITY_FORBIDDEN",
-                    "resp.reply is disabled by RoutePolicy script.capabilities.allowReply=false",
+                    format!(
+                        "{name} is disabled by RoutePolicy script.capabilities.allowReply=false"
+                    ),
                     Some("Return route.pass() or route.proxy(...) instead"),
                 ));
             }

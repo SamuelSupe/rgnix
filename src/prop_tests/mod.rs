@@ -11,6 +11,7 @@ pub mod cache_buffering_upload;
 pub mod config_script_xdp;
 pub mod counterexamples;
 pub mod deadlines_tls_observability;
+pub mod defense_waf_honeypot_invariants;
 pub mod http_validation;
 pub mod k8s_controllers;
 pub mod perf_benches;

@@ -1,0 +1,1474 @@
+//! Fast-Path WAF: zero-spill aarch64 NEON prefilter, bounded normalizer,
+//! stack-only SQLi lexer, zero-alloc XSS scanner, OWASP RegexSet, custom rules, exclusions.
+
+use crate::regex_util::BoundedRegex;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
+use anyhow::{Result, ensure};
+use regex::{RegexSet, RegexSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, sync::OnceLock};
+
+pub const MAX_FIELD_BYTES: usize = 8 * 1024;
+pub const MAX_EXTRACTED_FIELDS: usize = 128;
+pub const MAX_JSON_DEPTH: usize = 16;
+pub const MAX_CUSTOM_RULES: usize = 64;
+pub const MAX_EXCLUSIONS: usize = 64;
+pub const ALL_RULESETS: &[&str] = &[
+    "sqli",
+    "xss",
+    "path-traversal",
+    "rce",
+    "ssrf",
+    "java-rce",
+    "xxe-ssti",
+    "scanner",
+];
+const DEFAULT_HEADERS: &[&str] = &[
+    "cookie",
+    "origin",
+    "referer",
+    "x-scanner",
+    "user-agent",
+    "content-type",
+    "x-rewrite-url",
+    "x-original-url",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "acunetix-product",
+];
+
+#[inline]
+pub fn ruleset_index(name: &str) -> Option<usize> {
+    ALL_RULESETS.iter().position(|&r| r == name)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RulesetMask(u16);
+impl RulesetMask {
+    pub const SQLI: u16 = 1 << 0;
+    pub const XSS: u16 = 1 << 1;
+    pub const SCANNER: u16 = 1 << 7;
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    #[inline]
+    pub const fn has_bit(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+    #[inline]
+    pub fn contains(&self, n: &str) -> bool {
+        ruleset_index(n).is_some_and(|i| (self.0 & (1 << i)) != 0)
+    }
+    pub fn from_names(names: &[String]) -> Result<Self> {
+        ensure!(names.len() <= 16, "too many rulesets");
+        let mut bits = 0u16;
+        for rs in names {
+            let i = ruleset_index(rs).ok_or_else(|| anyhow::anyhow!("unknown ruleset {rs:?}"))?;
+            bits |= 1 << i;
+        }
+        Ok(Self(bits))
+    }
+}
+
+#[inline]
+pub fn is_default_inspected_header(n: &str) -> bool {
+    DEFAULT_HEADERS.contains(&n)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    RawUri,
+    Path,
+    QueryRaw,
+    QueryArg,
+    Header,
+    Cookie,
+    FormArg,
+    Json,
+    BodyRaw,
+}
+impl FieldKind {
+    #[inline]
+    pub const fn cat_idx(self) -> usize {
+        match self {
+            Self::RawUri | Self::Path => 0,
+            Self::QueryRaw | Self::QueryArg => 1,
+            Self::Header => 2,
+            Self::Cookie => 3,
+            Self::FormArg | Self::Json | Self::BodyRaw => 4,
+        }
+    }
+    #[inline]
+    pub const fn category(self) -> &'static str {
+        ["path", "query", "header", "cookie", "body"][self.cat_idx()]
+    }
+    /// `+` decodes as space ONLY in form-urlencoded query/form fields (BUG-6a).
+    #[inline]
+    pub const fn plus_as_space(self) -> bool {
+        matches!(self, Self::QueryRaw | Self::QueryArg | Self::FormArg)
+    }
+}
+
+#[inline]
+pub fn truncate_utf8(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+// ---------------------------------------------------------------------------
+// 1. Zero-Spill aarch64 NEON / Portable Clean-Traffic Prefilter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CleanMode {
+    Plain = 0,
+    Query = 1,
+    Json = 2,
+    Header = 3,
+    Cookie = 4,
+}
+
+#[derive(Clone, Copy)]
+struct NibPair {
+    lo: [u8; 16],
+    hi: [u8; 16],
+}
+const EMPTY_NIB: NibPair = NibPair {
+    lo: [0; 16],
+    hi: [0; 16],
+};
+
+#[repr(C, align(64))]
+struct ScanTables {
+    digram: [NibPair; 2],
+    k0: NibPair,
+    kw4: [[u8; 32]; 4],
+    mode_trig: [NibPair; 5],
+    ua3: [[u8; 32]; 3],
+}
+
+const fn set_nib(p: &mut NibPair, b: u8, bit: u8) {
+    p.lo[(b & 0xf) as usize] |= bit;
+    p.hi[(b >> 4) as usize] |= bit;
+}
+
+const fn build_scan_tables() -> ScanTables {
+    const HI_BIT: [u8; 16] = [1, 2, 4, 8, 64, 16, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64];
+    const MODE_BAD: [&[u8]; 5] = [b"\"()=;&", b"\"();+", b"()=;&", b"", b"\"()&"];
+    const MODE_AUX: [&[u8]; 5] = [b"", b"", b"", b"();", b";"];
+    const DIG: [&[u8]; 8] = [b"..", b"--", b"/*", b"{{", b"t:T:a:A:", b" :", b"", b"&&"];
+    const KW4: [&[u8]; 8] = [
+        b"hp:/ar:/ip:/er:/le:/ct:/",
+        b"etc/oc/s/tcpbin/0x7f",
+        b"n.int.ind.exw.loa.laa.go.200",
+        b" or  and xor lik69.27064::1]0:0:",
+        b"unioelecsleesloatfil",
+        b"d_fin_scb-initfochmactva",
+        b"texmrlikgexpttimevalcume",
+        b"rshehoamldapognltftpmpfi",
+    ];
+    const UA3: [&[u8]; 8] = [
+        b"lmanikjae",
+        b"nuccunrox",
+        b"ssusscffu",
+        b"zgrgob",
+        b"rbuwfu",
+        b"hydnma",
+        b"wpsurp",
+        b"tsppsc",
+    ];
+    let mut t = ScanTables {
+        digram: [EMPTY_NIB; 2],
+        k0: EMPTY_NIB,
+        kw4: [[0; 32]; 4],
+        mode_trig: [EMPTY_NIB; 5],
+        ua3: [[0; 32]; 3],
+    };
+    let mut m = 0;
+    while m < 5 {
+        let p = &mut t.mode_trig[m];
+        let mut c = 0u8;
+        while c < 32 {
+            set_nib(p, c, if c < 16 { 1 } else { 2 });
+            c += 1;
+        }
+        set_nib(p, 127, 64);
+        let mut i = 0;
+        while i < 10 {
+            let b = b"'<>|$`%\\#!"[i];
+            set_nib(p, b, HI_BIT[(b >> 4) as usize]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < MODE_BAD[m].len() {
+            let b = MODE_BAD[m][i];
+            set_nib(p, b, HI_BIT[(b >> 4) as usize]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < MODE_AUX[m].len() {
+            set_nib(p, MODE_AUX[m][i], 0x80);
+            i += 1;
+        }
+        m += 1;
+    }
+    let mut bi = 0;
+    while bi < 8 {
+        let bit = 1u8 << bi;
+        let mut i = 0;
+        while i < DIG[bi].len() {
+            set_nib(&mut t.digram[0], DIG[bi][i], bit);
+            set_nib(&mut t.digram[1], DIG[bi][i + 1], bit);
+            i += 2;
+        }
+        let mut i = 0;
+        while i < KW4[bi].len() {
+            let c0 = KW4[bi][i];
+            set_nib(&mut t.k0, c0, bit);
+            if c0.is_ascii_lowercase() {
+                set_nib(&mut t.k0, c0 - 32, bit);
+            }
+            let mut k = 0;
+            while k < 4 {
+                t.kw4[k][(KW4[bi][i + k] & 0x1f) as usize] |= bit;
+                k += 1;
+            }
+            i += 4;
+        }
+        let mut i = 0;
+        while i < UA3[bi].len() {
+            let mut k = 0;
+            while k < 3 {
+                t.ua3[k][(UA3[bi][i + k] - b'a') as usize] |= bit;
+                k += 1;
+            }
+            i += 3;
+        }
+        bi += 1;
+    }
+    t
+}
+static SCAN_TABLES: ScanTables = build_scan_tables();
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_short_neon(bytes: &[u8]) -> std::arch::aarch64::uint8x16_t {
+    let mut tail = [b','; 16];
+    let (n, s, d) = (bytes.len(), bytes.as_ptr(), tail.as_mut_ptr());
+    macro_rules! cp {
+        ($t:ty, $k:expr) => {
+            d.cast::<$t>()
+                .write_unaligned(s.cast::<$t>().read_unaligned());
+            d.add(n - $k)
+                .cast::<$t>()
+                .write_unaligned(s.add(n - $k).cast::<$t>().read_unaligned());
+        };
+    }
+    unsafe {
+        if n >= 8 {
+            cp!(u64, 8);
+        } else if n >= 4 {
+            cp!(u32, 4);
+        } else if n >= 2 {
+            cp!(u16, 2);
+        } else if n == 1 {
+            *d = *s;
+        }
+        std::arch::aarch64::vld1q_u8(d)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_mask64(v: std::arch::aarch64::uint8x16_t) -> u64 {
+    use std::arch::aarch64::*;
+    unsafe {
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+            v,
+        ))))
+    }
+}
+
+/// Zero-spill aarch64 NEON prefilter across all request fields.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub fn fast_scan_request(
+    fields: &[(&[u8], CleanMode)],
+    ua: Option<&[u8]>,
+    eng: &BuiltinEngine,
+) -> bool {
+    use std::arch::aarch64::*;
+    let tbl = &SCAN_TABLES;
+    let (mut q_long, mut aux_mask) = (false, 0u16);
+    unsafe {
+        let ld32 = |a: &[u8; 32]| uint8x16x2_t(vld1q_u8(a.as_ptr()), vld1q_u8(a.as_ptr().add(16)));
+        let (m0f, m9f, z) = (vdupq_n_u8(0x0f), vdupq_n_u8(0x9f), vdupq_n_u8(0));
+        let (mut acc_trig, mut acc_kw) = (z, z);
+        let (d0_lo, d0_hi) = (
+            vld1q_u8(tbl.digram[0].lo.as_ptr()),
+            vld1q_u8(tbl.digram[0].hi.as_ptr()),
+        );
+        let (d1_lo, d1_hi) = (
+            vld1q_u8(tbl.digram[1].lo.as_ptr()),
+            vld1q_u8(tbl.digram[1].hi.as_ptr()),
+        );
+        let (k0_lo, k0_hi) = (vld1q_u8(tbl.k0.lo.as_ptr()), vld1q_u8(tbl.k0.hi.as_ptr()));
+        let (k1_t, k2_t, k3_t) = (ld32(&tbl.kw4[1]), ld32(&tbl.kw4[2]), ld32(&tbl.kw4[3]));
+
+        for (fi, &(raw, mode)) in fields.iter().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
+            if mode == CleanMode::Json && raw.len() > MAX_FIELD_BYTES {
+                return false;
+            }
+            let bytes = &raw[..raw.len().min(MAX_FIELD_BYTES)];
+            if mode == CleanMode::Query && bytes.len() >= MAX_EXTRACTED_FIELDS {
+                q_long = true;
+            }
+            let mt = &tbl.mode_trig[mode as usize];
+            let (t_lo, t_hi) = (vld1q_u8(mt.lo.as_ptr()), vld1q_u8(mt.hi.as_ptr()));
+            let (mut acc_f, mut pd0, mut pk0, mut pk1, mut pk2) = (z, z, z, z, z);
+            macro_rules! step {
+                ($v:expr, $p0:expr, $q0:expr, $q1:expr, $q2:expr $(, $sv:ident)?) => {{
+                    let v = $v;
+                    let (lo, hi, idx) = (vandq_u8(v, m0f), vshrq_n_u8::<4>(v), vandq_u8(v, m9f));
+                    acc_f = vorrq_u8(acc_f, vandq_u8(vqtbl1q_u8(t_lo, lo), vqtbl1q_u8(t_hi, hi)));
+                    let d0 = vandq_u8(vqtbl1q_u8(d0_lo, lo), vqtbl1q_u8(d0_hi, hi));
+                    let d1 = vandq_u8(vqtbl1q_u8(d1_lo, lo), vqtbl1q_u8(d1_hi, hi));
+                    let dm = vandq_u8(vextq_u8::<15>($p0, d0), d1);
+                    let k0 = vandq_u8(vqtbl1q_u8(k0_lo, lo), vqtbl1q_u8(k0_hi, hi));
+                    let (k1, k2, k3) = (vqtbl2q_u8(k1_t, idx), vqtbl2q_u8(k2_t, idx), vqtbl2q_u8(k3_t, idx));
+                    let km = vandq_u8(vandq_u8(vextq_u8::<13>($q0, k0), vextq_u8::<14>($q1, k1)), vandq_u8(vextq_u8::<15>($q2, k2), k3));
+                    acc_kw = vorrq_u8(acc_kw, vorrq_u8(dm, km));
+                    $(let _ = stringify!($sv); pd0 = d0; pk0 = k0; pk1 = k1; pk2 = k2;)?
+                }};
+            }
+            let (len, ptr, mut i) = (bytes.len(), bytes.as_ptr(), 0usize);
+            while i + 16 <= len {
+                step!(vld1q_u8(ptr.add(i)), pd0, pk0, pk1, pk2, save);
+                i += 16;
+            }
+            let rem = len - i;
+            if rem > 0 {
+                if len >= 16 {
+                    if rem > 13 {
+                        step!(vld1q_u8(ptr.add(i - 3)), z, z, z, z);
+                    }
+                    step!(vld1q_u8(ptr.add(len - 16)), z, z, z, z);
+                } else {
+                    step!(load_short_neon(bytes), z, z, z, z);
+                }
+            }
+            acc_trig = vorrq_u8(acc_trig, acc_f);
+            if matches!(mode, CleanMode::Header | CleanMode::Cookie) && vmaxvq_u8(acc_f) >= 0x80 {
+                aux_mask |= 1u16 << fi;
+            }
+        }
+        if vmaxvq_u8(vandq_u8(acc_trig, vdupq_n_u8(0x7f))) != 0 {
+            return false;
+        }
+        let kw_any = vmaxvq_u8(acc_kw) != 0;
+        if let Some(u) = ua
+            && ua_might_be_scanner(u)
+            && eng.scanner_ua.is_match(u)
+        {
+            return false;
+        }
+        if (aux_mask != 0 || q_long) && !check_aux_fields(fields, aux_mask, q_long) {
+            return false;
+        }
+        if kw_any {
+            return verify_kw_cold(fields, eng);
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u16, q_long: bool) -> bool {
+    for (fi, &(raw, mode)) in fields.iter().enumerate() {
+        if raw.is_empty() {
+            continue;
+        }
+        let b = &raw[..raw.len().min(MAX_FIELD_BYTES)];
+        let hit = match mode {
+            CleanMode::Query if q_long && b.len() >= MAX_EXTRACTED_FIELDS => {
+                b.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS
+            }
+            CleanMode::Header if (aux_mask & (1 << fi)) != 0 => aux_suspicious::<true>(b),
+            CleanMode::Cookie if (aux_mask & (1 << fi)) != 0 => aux_suspicious::<false>(b),
+            _ => false,
+        };
+        if hit {
+            return false;
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn verify_kw_cold(fields: &[(&[u8], CleanMode)], eng: &BuiltinEngine) -> bool {
+    fields.iter().all(|&(r, _)| {
+        r.is_empty()
+            || !eng
+                .fast_prefilter
+                .is_match(&r[..r.len().min(MAX_FIELD_BYTES)])
+    })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn fast_scan_request(
+    fields: &[(&[u8], CleanMode)],
+    ua: Option<&[u8]>,
+    eng: &BuiltinEngine,
+) -> bool {
+    !ua.is_some_and(|u| eng.scanner_ua.is_match(u))
+        && fields.iter().all(|&(b, m)| is_strictly_clean(b, m, eng))
+}
+
+#[inline(never)]
+pub fn ua_might_be_scanner(ua: &[u8]) -> bool {
+    if ua.len() < 4 {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let (m20, ma, z) = (vdupq_n_u8(0x20), vdupq_n_u8(b'a'), vdupq_n_u8(0));
+        let ld32 = |a: &[u8; 32]| uint8x16x2_t(vld1q_u8(a.as_ptr()), vld1q_u8(a.as_ptr().add(16)));
+        let (u0, u1, u2) = (
+            ld32(&SCAN_TABLES.ua3[0]),
+            ld32(&SCAN_TABLES.ua3[1]),
+            ld32(&SCAN_TABLES.ua3[2]),
+        );
+        let (mut acc, mut p0, mut p1) = (z, z, z);
+        macro_rules! ustep {
+            ($v:expr, $q0:expr, $q1:expr $(, $sv:ident)?) => {{
+                let idx = vsubq_u8(vorrq_u8($v, m20), ma);
+                let (m0, m1, m2) = (vqtbl2q_u8(u0, idx), vqtbl2q_u8(u1, idx), vqtbl2q_u8(u2, idx));
+                acc = vorrq_u8(acc, vandq_u8(vandq_u8(vextq_u8::<14>($q0, m0), vextq_u8::<15>($q1, m1)), m2));
+                $(let _ = stringify!($sv); p0 = m0; p1 = m1;)?
+            }};
+        }
+        let (len, ptr, mut i) = (ua.len(), ua.as_ptr(), 0usize);
+        while i + 16 <= len {
+            ustep!(vld1q_u8(ptr.add(i)), p0, p1, save);
+            i += 16;
+        }
+        let rem = len - i;
+        if rem > 0 {
+            if len >= 16 {
+                if rem > 14 {
+                    ustep!(vld1q_u8(ptr.add(i - 2)), z, z);
+                }
+                ustep!(vld1q_u8(ptr.add(len - 16)), z, z);
+            } else {
+                ustep!(load_short_neon(ua), z, z);
+            }
+        }
+        vmaxvq_u8(acc) != 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        true
+    }
+}
+
+#[inline(always)]
+fn semi_at_suspicious(bytes: &[u8], semi_idx: usize) -> bool {
+    let mut j = semi_idx + 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let r = &bytes[j..];
+    if r.is_empty() {
+        return false;
+    }
+    let sw = |p: &[u8]| r.len() >= p.len() && r[..p.len()].eq_ignore_ascii_case(p);
+    let cmd = |p: &[u8]| sw(p) && r.get(p.len()).is_some_and(u8::is_ascii_whitespace);
+    match r[0].to_ascii_lowercase() {
+        b'/' => sw(b"/bin/") || sw(b"/usr/bin/"),
+        b'a' => sw(b"alter"),
+        b'b' => sw(b"bash"),
+        b'c' => cmd(b"cat") || cmd(b"curl") || sw(b"cmd.exe") || sw(b"create"),
+        b'd' => sw(b"drop") || sw(b"delete") || sw(b"declare"),
+        b'e' => sw(b"exec"),
+        b'g' => sw(b"group"),
+        b'h' => sw(b"having"),
+        b'i' => {
+            sw(b"insert")
+                || (sw(b"id")
+                    && r.get(2)
+                        .is_none_or(|&b| b.is_ascii_whitespace() || b == b';'))
+        }
+        b'n' => cmd(b"nc"),
+        b'o' => sw(b"order"),
+        b'p' => sw(b"python") || sw(b"perl") || sw(b"powershell"),
+        b's' => sw(b"select") || cmd(b"sh") || sw(b"shutdown"),
+        b't' => sw(b"truncate"),
+        b'u' => sw(b"update"),
+        b'w' => cmd(b"wget") || sw(b"whoami") || sw(b"waitfor"),
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn check_aux_at(bytes: &[u8], i: usize) -> bool {
+    match bytes[i] {
+        b'(' => {
+            if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+                return true;
+            }
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            let end = p;
+            while p > 0 && (bytes[p - 1].is_ascii_alphanumeric() || bytes[p - 1] == b'_') {
+                p -= 1;
+            }
+            let w = &bytes[p..end];
+            if w.len() < 3 {
+                return false;
+            }
+            classify_sql_word(w) == Tok::Func
+                || [
+                    b"eval"[..].as_ref(),
+                    b"settimeout",
+                    b"expression",
+                    b"fromcharcode",
+                ]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k))
+        }
+        b')' => {
+            let r = &bytes[(i + 1).min(bytes.len())..];
+            (r.len() >= 2 && r[..2].eq_ignore_ascii_case(b"or"))
+                || (r.len() >= 3 && r[..3].eq_ignore_ascii_case(b"and"))
+        }
+        _ => semi_at_suspicious(bytes, i),
+    }
+}
+
+#[inline(always)]
+fn aux_suspicious<const HEADER: bool>(bytes: &[u8]) -> bool {
+    let hit_at = |k: usize| {
+        if HEADER {
+            check_aux_at(bytes, k)
+        } else {
+            semi_at_suspicious(bytes, k)
+        }
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let (lp, rp, sc) = (vdupq_n_u8(b'('), vdupq_n_u8(b')'), vdupq_n_u8(b';'));
+        let (ptr, len, mut i) = (bytes.as_ptr(), bytes.len(), 0usize);
+        while i + 16 <= len {
+            let v = vld1q_u8(ptr.add(i));
+            let hit = if HEADER {
+                vorrq_u8(vorrq_u8(vceqq_u8(v, lp), vceqq_u8(v, rp)), vceqq_u8(v, sc))
+            } else {
+                vceqq_u8(v, sc)
+            };
+            let mut m = neon_mask64(hit);
+            while m != 0 {
+                let pos = (m.trailing_zeros() >> 2) as usize;
+                if hit_at(i + pos) {
+                    return true;
+                }
+                m &= !(0xfu64 << (pos << 2));
+            }
+            i += 16;
+        }
+        (i..len).any(|k| {
+            (if HEADER {
+                matches!(bytes[k], b'(' | b')' | b';')
+            } else {
+                bytes[k] == b';'
+            }) && hit_at(k)
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    bytes.iter().enumerate().any(|(k, &b)| {
+        (if HEADER {
+            matches!(b, b'(' | b')' | b';')
+        } else {
+            b == b';'
+        }) && hit_at(k)
+    })
+}
+
+#[inline]
+pub fn is_strictly_clean(bytes: &[u8], mode: CleanMode, engine: &BuiltinEngine) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if mode == CleanMode::Json && bytes.len() > MAX_FIELD_BYTES {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        fast_scan_request(&[(bytes, mode)], None, engine)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let b = &bytes[..bytes.len().min(MAX_FIELD_BYTES)];
+        let mt = &SCAN_TABLES.mode_trig[mode as usize];
+        let acc = b.iter().fold(0u8, |a, &c| {
+            a | (mt.lo[(c & 0xf) as usize] & mt.hi[(c >> 4) as usize])
+        });
+        if (acc & 0x7f) != 0 {
+            return false;
+        }
+        let q_ovf = mode == CleanMode::Query
+            && b.len() >= MAX_EXTRACTED_FIELDS
+            && b.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
+        let aux = (acc & 0x80) != 0
+            && if mode == CleanMode::Header {
+                aux_suspicious::<true>(b)
+            } else {
+                aux_suspicious::<false>(b)
+            };
+        !q_ovf && !aux && !engine.fast_prefilter.is_match(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bounded Anti-Evasion Normalization (BUG-6a & BUG-6b)
+// ---------------------------------------------------------------------------
+
+pub struct NormalizedValue<'a> {
+    pub decoded: Cow<'a, str>,
+    pub sql_folded: Cow<'a, str>,
+    pub double_encoded: bool,
+}
+
+fn percent_decode_once(input: &str, plus: bool) -> (String, bool) {
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let (b, mut out, mut chg, mut i) =
+        (input.as_bytes(), Vec::with_capacity(input.len()), false, 0);
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h1), Some(h2)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h1 << 4) | h2);
+            chg = true;
+            i += 3;
+        } else if plus && b[i] == b'+' {
+            out.push(b' ');
+            chg = true;
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), chg)
+}
+
+/// Decodes named HTML entities plus zero-padded & semicolon-less numeric entities (BUG-6b).
+pub fn decode_html_entities(input: &str) -> Cow<'_, str> {
+    const NAMED: &[(&[u8], char)] = &[
+        (b"lt", '<'),
+        (b"gt", '>'),
+        (b"quot", '"'),
+        (b"apos", '\''),
+        (b"amp", '&'),
+        (b"colon", ':'),
+        (b"tab", '\t'),
+        (b"newline", '\n'),
+    ];
+    let b = input.as_bytes();
+    if memchr::memchr(b'&', b).is_none() {
+        return Cow::Borrowed(input);
+    }
+    let (mut out, mut i, mut chg) = (String::with_capacity(input.len()), 0, false);
+    while i < b.len() {
+        if b[i] == b'&' && i + 2 < b.len() {
+            if b[i + 1] == b'#' {
+                let hex = matches!(b.get(i + 2), Some(b'x' | b'X'));
+                let st = i + 2 + usize::from(hex);
+                let en = (st + 32).min(b.len());
+                let mut j = st;
+                while j < en
+                    && if hex {
+                        b[j].is_ascii_hexdigit()
+                    } else {
+                        b[j].is_ascii_digit()
+                    }
+                {
+                    j += 1;
+                }
+                let d = input[st..j].trim_start_matches('0');
+                let s = if d.is_empty() { "0" } else { d };
+                let ch = (j > st)
+                    .then(|| {
+                        u32::from_str_radix(s, if hex { 16 } else { 10 })
+                            .ok()
+                            .and_then(char::from_u32)
+                    })
+                    .flatten();
+                if let Some(c) = ch {
+                    out.push(c);
+                    chg = true;
+                    i = j + usize::from(b.get(j) == Some(&b';'));
+                    continue;
+                }
+            } else if let Some(rel) = memchr::memchr(b';', &b[i + 1..(i + 10).min(b.len())])
+                && let Some(&(_, c)) = NAMED
+                    .iter()
+                    .find(|&&(n, _)| b[i + 1..i + 1 + rel].eq_ignore_ascii_case(n))
+            {
+                out.push(c);
+                chg = true;
+                i += rel + 2;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if chg {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn fold_sql_comments(input: &str) -> Cow<'_, str> {
+    if !input.contains("/*") {
+        return Cow::Borrowed(input);
+    }
+    let (b, mut out, mut i) = (input.as_bytes(), String::with_capacity(input.len()), 0);
+    while i < b.len() {
+        if b.get(i..i + 2) == Some(b"/*")
+            && let Some(cl) = input[i + 2..].find("*/")
+        {
+            out.push(' ');
+            if let Some(ab) = input[i + 2..i + 2 + cl].strip_prefix('!') {
+                out.push_str(ab.trim_start_matches(|c: char| c.is_ascii_digit()));
+                out.push(' ');
+            }
+            i += cl + 4;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub fn normalize_bounded<'a>(raw: &'a str, plus_as_space: bool) -> NormalizedValue<'a> {
+    let (mut cur, mut dbl) = (Cow::Borrowed(truncate_utf8(raw, MAX_FIELD_BYTES)), false);
+    for pass in 0..2 {
+        let plus = plus_as_space && pass == 0;
+        if memchr::memchr(b'%', cur.as_bytes()).is_none()
+            && (!plus || memchr::memchr(b'+', cur.as_bytes()).is_none())
+        {
+            break;
+        }
+        let (next, changed) = percent_decode_once(&cur, plus);
+        if !changed {
+            break;
+        }
+        if pass == 1 {
+            dbl = next
+                .as_bytes()
+                .iter()
+                .any(|&x| b"./\\'\"<>;|$()\0".contains(&x));
+        }
+        cur = Cow::Owned(next);
+    }
+    if let Cow::Owned(s) = decode_html_entities(&cur) {
+        cur = Cow::Owned(s);
+    }
+    if cur.as_bytes().contains(&0) {
+        cur = Cow::Owned(cur.replace('\0', ""));
+    }
+    let sql_folded = match fold_sql_comments(&cur) {
+        Cow::Borrowed(_) => cur.clone(),
+        Cow::Owned(s) => Cow::Owned(s),
+    };
+    NormalizedValue {
+        decoded: cur,
+        sql_folded,
+        double_encoded: dbl,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stack-Only Linear-Time SQLi Lexer (BUG-6c & BUG-6e)
+// ---------------------------------------------------------------------------
+
+const MAX_TOKENS: usize = 64;
+const SQLI_FP_STR: &str = "s&1o1 1&1o1 s&sos 1&sos s)o1 s)&1o1 1)&1o1 s)&sos s&1c 1&1c s&sc s&nc 1&nc sknc 1knc skknc 1kknc s&no s&(1o1 1&(1o1 s&(sos s)&( s&vo1 s&vos 1&vo1 s)c sc sUk 1Uk vUk s)Uk 1)Uk sUk1 1Uk1 Uk1 Ukk Ukf Ukv Uks Uk( U(k s;k 1;k s);k 1);k v;k ;k( ;kv ;kk s&f( 1&f( s)&f( 1)&f( s;f( 1;f( so1&f( 1o1&f( k(f( kf( 1of( sof( &f(1) &(k s&(k 1&(k s)kk1 skk1 1kk1c s&1o( 1&1o(";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Tok {
+    Str = b's',
+    Num = b'1',
+    Word = b'v',
+    Kw = b'k',
+    Union = b'U',
+    Logic = b'&',
+    Func = b'f',
+    Null = b'n',
+    Op = b'o',
+    LParen = b'(',
+    RParen = b')',
+    Comma = b',',
+    Semi = b';',
+    Comment = b'c',
+}
+
+#[inline]
+fn lower_buf<'a>(word: &[u8], buf: &'a mut [u8; 40]) -> Option<&'a [u8]> {
+    if word.len() > buf.len() {
+        return None;
+    }
+    for (d, &b) in buf.iter_mut().zip(word) {
+        *d = b.to_ascii_lowercase();
+    }
+    Some(&buf[..word.len()])
+}
+
+#[inline]
+fn classify_sql_word(word: &[u8]) -> Tok {
+    let mut buf = [0u8; 40];
+    let Some(w) = lower_buf(word, &mut buf) else {
+        return Tok::Word;
+    };
+    let tbl = &BuiltinEngine::global().sql_words;
+    tbl.binary_search_by_key(&w, |&(k, _)| k)
+        .map_or(Tok::Word, |i| tbl[i].1)
+}
+
+fn skip_quoted(b: &[u8], mut i: usize, q: u8) -> (usize, bool) {
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 2;
+        } else if b[i] == q {
+            if b.get(i + 1) == Some(&q) {
+                i += 2;
+            } else {
+                return (i + 1, true);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (i, false)
+}
+
+fn tokenize_sql_fold(input: &str, leading_q: Option<u8>, fp: &mut [u8; MAX_TOKENS]) -> usize {
+    let (b, mut i, mut len) = (input.as_bytes(), 0, 0);
+    macro_rules! push {
+        ($tok:expr) => {{
+            let tok = $tok;
+            let tb = tok as u8;
+            if len < MAX_TOKENS
+                && !(len > 0
+                    && fp[len - 1] == tb
+                    && matches!(tok, Tok::Logic | Tok::Op | Tok::Comment))
+            {
+                fp[len] = tb;
+                len += 1;
+            }
+        }};
+    }
+    if let Some(q) = leading_q {
+        let (ni, closed) = skip_quoted(b, 0, q);
+        if !closed {
+            return 0;
+        }
+        push!(Tok::Str);
+        i = ni;
+    }
+    while i < b.len() && len < MAX_TOKENS {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let tok = match c {
+            b'\'' | b'"' => {
+                i = skip_quoted(b, i + 1, c).0;
+                Tok::Str
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                push!(Tok::Comment);
+                break;
+            }
+            b'#' => {
+                push!(Tok::Comment);
+                break;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                Tok::Comment
+            }
+            b'(' => {
+                i += 1;
+                Tok::LParen
+            }
+            b')' => {
+                i += 1;
+                Tok::RParen
+            }
+            b',' => {
+                i += 1;
+                Tok::Comma
+            }
+            b';' => {
+                i += 1;
+                Tok::Semi
+            }
+            b'|' | b'&' if b.get(i + 1) == Some(&c) => {
+                i += 2;
+                Tok::Logic
+            }
+            b'|' | b'&' | b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'~' | b'^' => {
+                i += 1 + usize::from(matches!(b.get(i + 1), Some(b'=' | b'>' | b'<')));
+                Tok::Op
+            }
+            b'0'..=b'9' => {
+                i += 1;
+                if c == b'0' && matches!(b.get(i), Some(b'x' | b'X')) {
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                } else {
+                    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                        i += 1;
+                    }
+                }
+                Tok::Num
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'@' => {
+                let (st, mut dot) = (i, None);
+                i += 1;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$' | b'.'))
+                {
+                    if b[i] == b'.' && dot.is_none() {
+                        dot = Some(i);
+                    }
+                    i += 1;
+                }
+                classify_sql_word(&b[st..dot.unwrap_or(i)])
+            }
+            _ => {
+                i += 1;
+                Tok::Comma
+            }
+        };
+        push!(tok);
+    }
+    len
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqliHit {
+    pub fingerprint: &'static str,
+    pub severity_score: u32,
+}
+
+pub fn detect_sqli(input: &str) -> Option<SqliHit> {
+    if input.len() < 4 {
+        return None;
+    }
+    let (eng, mut fp) = (BuiltinEngine::global(), [0u8; MAX_TOKENS]);
+    for q in [None, Some(b'\''), Some(b'"')] {
+        if let Some(qb) = q
+            && memchr::memchr(qb, input.as_bytes()).is_none()
+        {
+            continue;
+        }
+        let n = tokenize_sql_fold(input, q, &mut fp);
+        for m in eng.sqli_fp.find_overlapping_iter(&fp[..n]) {
+            let pat = eng.sqli_fp_pats[m.pattern().as_usize()];
+            if q.is_none() && matches!(pat, "sc" | "s)c") {
+                continue;
+            }
+            let sc = if q.is_some() {
+                if matches!(pat, "sc" | "s)c") { 8 } else { 10 }
+            } else if pat.contains(['U', ';', 'f']) {
+                10
+            } else {
+                8
+            };
+            return Some(SqliHit {
+                fingerprint: pat,
+                severity_score: sc,
+            });
+        }
+    }
+    None
+}
+
+pub fn detect_sqli_with_comments(folded: &str, decoded: &str) -> Option<SqliHit> {
+    detect_sqli(folded).or_else(|| {
+        if !decoded.contains("/**/") {
+            return None;
+        }
+        let c = decoded.replace("/**/", "");
+        detect_sqli(&c).or_else(|| {
+            let l = c.to_ascii_lowercase();
+            let hit = l.contains("unionselect")
+                || l.contains("unionallselect")
+                || l.contains("selectfrom");
+            hit.then_some(SqliHit {
+                fingerprint: "comment_split_union",
+                severity_score: 10,
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Allocation Linear-Time XSS Scanner
+// ---------------------------------------------------------------------------
+
+const DANGEROUS_TAGS: &str = "applet audio base body details embed form frame frameset iframe link math marquee meta object script source style svg video";
+const EVENT_HOST_TAGS: &str = "a button div img input p select span table td textarea tr";
+const XSS_EVENTS: &str = "onanimationend onanimationstart onbeforetoggle onblur onchange onclick oncontentvisibilityautostatechange oncontextmenu oncopy oncut ondblclick ondrag ondragstart ondrop onerror onfocus onfocusin onhashchange oninput onkeydown onkeypress onkeyup onload onmousedown onmouseenter onmouseleave onmousemove onmouseover onmouseup onpageshow onpaste onpointerdown onpointerenter onpointerover onpopstate onreset onscroll onsubmit ontoggle ontransitionend onwheel";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XssHit {
+    pub kind: &'static str,
+    pub severity_score: u32,
+}
+
+fn contains_ci_skip_ws(b: &[u8], needle: &[u8]) -> bool {
+    let lim = b.len().min(4096);
+    for i in 0..lim {
+        if b[i].to_ascii_lowercase() != needle[0] {
+            continue;
+        }
+        let (mut j, mut k) = (i + 1, 1);
+        while k < needle.len() && j < lim {
+            if b[j].is_ascii_whitespace() || b[j].is_ascii_control() {
+                j += 1;
+            } else if b[j].to_ascii_lowercase() == needle[k] {
+                j += 1;
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if k == needle.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_event_handler(b: &[u8], events: &[&[u8]]) -> bool {
+    let mut buf = [0u8; 40];
+    for i in 0..b.len().saturating_sub(5) {
+        let prev = i == 0 || b[i - 1].is_ascii_whitespace() || b"/\"'<;".contains(&b[i - 1]);
+        if prev && b[i].eq_ignore_ascii_case(&b'o') && b[i + 1].eq_ignore_ascii_case(&b'n') {
+            let mut j = i + 2;
+            while j < b.len() && j - i < 36 && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if j - i >= 5
+                && b.get(k) == Some(&b'=')
+                && lower_buf(&b[i..j], &mut buf).is_some_and(|w| events.binary_search(&w).is_ok())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn detect_xss(input: &str) -> Option<XssHit> {
+    let (b, eng, mut buf) = (input.as_bytes(), BuiltinEngine::global(), [0u8; 40]);
+    if b.len() < 4 {
+        return None;
+    }
+    if memchr::memchr(b':', b).is_some() {
+        for (pat, kind) in [
+            (&b"javascript:"[..], "xss_js_scheme"),
+            (b"vbscript:", "xss_vbs_scheme"),
+            (b"livescript:", "xss_vbs_scheme"),
+            (b"data:text/html", "xss_data_uri"),
+            (b"data:image/svg+xml", "xss_data_uri"),
+        ] {
+            if contains_ci_skip_ws(b, pat) {
+                return Some(XssHit {
+                    kind,
+                    severity_score: 8,
+                });
+            }
+        }
+    }
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(b'<', &b[pos..]) {
+        let mut j = pos + rel + 1;
+        let closing = b.get(j) == Some(&b'/');
+        j += usize::from(closing);
+        let st = j;
+        while j < b.len() && j - st < 16 && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j > st
+            && b.get(j)
+                .is_some_and(|&c| c.is_ascii_whitespace() || b">/(".contains(&c))
+            && let Some(tag) = lower_buf(&b[st..j], &mut buf)
+        {
+            if eng.dangerous_tags.binary_search(&tag).is_ok() {
+                let sc = tag == b"script";
+                let kind = if sc {
+                    "xss_script_tag"
+                } else {
+                    "xss_dangerous_tag"
+                };
+                return Some(XssHit {
+                    kind,
+                    severity_score: if sc { 10 } else { 8 },
+                });
+            }
+            if !closing
+                && eng.event_hosts.binary_search(&tag).is_ok()
+                && has_event_handler(&b[j..], &eng.xss_events)
+            {
+                return Some(XssHit {
+                    kind: "xss_tag_event_handler",
+                    severity_score: 10,
+                });
+            }
+        }
+        pos += rel + 1;
+    }
+    if memchr::memchr(b'=', b).is_some()
+        && memchr::memchr2(b'"', b'\'', b).is_some()
+        && has_event_handler(b, &eng.xss_events)
+    {
+        return Some(XssHit {
+            kind: "xss_attr_event_breakout",
+            severity_score: 8,
+        });
+    }
+    if memchr::memchr2(b'(', b'.', b).is_some() && b.iter().any(|c| b"<>\"';".contains(c)) {
+        let sinks = [
+            b"expression("[..].as_ref(),
+            b"document.cookie",
+            b"document.domain",
+            b"fromcharcode(",
+        ];
+        if sinks
+            .iter()
+            .any(|p| b.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p)))
+        {
+            return Some(XssHit {
+                kind: "xss_dom_sink",
+                severity_score: 6,
+            });
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 5. Built-in OWASP Rules, Custom Virtual-Patch Rules, & Exclusions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Notice,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+impl Severity {
+    pub const fn as_str(self) -> &'static str {
+        ["notice", "low", "medium", "high", "critical"][self as usize]
+    }
+    pub const fn from_score(s: u32) -> Self {
+        if s >= 10 {
+            Self::Critical
+        } else if s >= 6 {
+            Self::High
+        } else if s >= 4 {
+            Self::Medium
+        } else {
+            Self::Low
+        }
+    }
+}
+
+pub struct BuiltinRule {
+    pub id: &'static str,
+    pub rs: usize,
+    pub score: u32,
+    pub pl: u8,
+    pub cm: u8,
+    pub pat: &'static str,
+}
+macro_rules! br {
+    ($($id:literal, $rs:expr, $sc:expr, $pl:expr, $cm:expr, $pat:literal;)*) => {
+        &[$(BuiltinRule { id: $id, rs: $rs, score: $sc, pl: $pl, cm: $cm, pat: $pat }),*]
+    };
+}
+pub const BUILTIN_REGEX_RULES: &[BuiltinRule] = br! {
+    "WAF-SQLI-101", 0, 10, 1, 0x1f, r"(?i)\b(union\s+(all\s+)?select|into\s+(outfile|dumpfile)|load_file\s*\()";
+    "WAF-SQLI-102", 0, 8, 1, 0x1f, r"(?i)\b(information_schema\.(tables|columns|schemata)|pg_sleep\s*\(|waitfor\s+delay\b|benchmark\s*\(\s*\d+|extractvalue\s*\(|updatexml\s*\()";
+    "WAF-LFI-201", 2, 10, 1, 0x1f, r"(?i)(\.\.[/\\]\.\.[/\\]|/etc/(passwd|shadow|hosts|issue)|/proc/self/(environ|cmdline|fd)|[\\/]win\.ini\b|[\\/]boot\.ini\b|web-inf[/\\]web\.xml)";
+    "WAF-LFI-202", 2, 6, 1, 0x1f, r"(?i)(^|[^a-z])(php://(filter|input|expect|data)|expect://|phar://|zip://)";
+    "WAF-LFI-203", 2, 4, 2, 0x13, r"(\.\./|\.\.\\)";
+    "WAF-RCE-301", 3, 10, 1, 0x1f, r"(?i)(;|\|\||&&|\||`|\$\()\s*(/bin/(ba)?sh|/usr/bin/|cmd\.exe|powershell(\.exe)?|whoami\b|id\s*;?\s*$|cat\s+/etc/|wget\s+http|curl\s+http|nc\s+-[a-z]*e\b|python[23]?\s+-c\b|perl\s+-e\b)";
+    "WAF-RCE-302", 3, 10, 1, 0x1f, r"(?i)(\$\{ifs\}|/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+|bash\s+-i\s+>&)";
+    "WAF-SSRF-401", 4, 10, 1, 0x16, r"(?i)(169\.254\.169\.254|169\.254\.170\.2|metadata\.google\.internal|metadata\.goog|100\.100\.100\.200/latest)";
+    "WAF-SSRF-402", 4, 8, 1, 0x12, r"(?i)\b(gopher://|dict://|file:///|ldap://|ldaps://|tftp://|https?://(0x7f[0-9a-f]{6}|2130706433|\[::1\]|\[0:0:0:0:0:0:0:1\]))";
+    "WAF-JAVA-501", 5, 10, 1, 0x1f, r"(?i)\$\{\s*(jndi\s*:|(lower|upper|env|sys|java|date)\s*:[^}]*\$\{)";
+    "WAF-JAVA-502", 5, 10, 1, 0x1f, r"(?i)(class\.module\.classloader|t\(java\.lang\.(runtime|processbuilder)\)|%\{#[^}]*runtime|ognl\.ognlcontext)";
+    "WAF-XXE-601", 6, 10, 1, 0x12, r"(?i)<!entity\s+\S+\s+(system|public)\b|<!doctype\s+\S+\s+\[";
+    "WAF-SSTI-602", 6, 10, 1, 0x1f, r"(?i)(\{\{[^}]{0,256}(__class__|__mro__|__subclasses__|__globals__|__builtins__|popen|lipsum|cycler)[^}]{0,128}\}\}|<#assign\s+[^>]*new\(|#set\s*\(\s*\$\w+\s*=)";
+    "WAF-XSS-701", 1, 4, 2, 0x1f, r"(?i)(document\.write\s*\(|window\.location\s*=|eval\s*\(|settimeout\s*\(\s*['\x22])";
+};
+
+const SCANNER_UAS: &str = "sqlmap|nikto|nuclei|acunetix|nessus|masscan|zgrab|gobuster|dirbuster|wfuzz|hydra|nmap scripting engine|wpscan|burpcollaborator|netsparker|appscan|jaeles|feroxbuster|ffuf";
+const FAST_KEYWORDS: &str = "..|--|/*|{{|t:|a:| :|&&|union|select|outfile|dumpfile|load_file|information_schema|waitfor|benchmark|extractvalue|updatexml|sleep| or | and | xor | like |rlike|regexp|document.|window.location|settimeout|eval |/etc/|/proc/self|win.ini|boot.ini|web-inf|php://|expect://|phar://|zip://|/dev/tcp/|/bin/|/usr/bin/|cmd.exe|powershell|whoami|169.254.|metadata.goog|100.100.100.200|gopher://|dict://|file:///|ldap|tftp://|0x7f|2130706433|[::1]|[0:0:|classloader|java.lang.|ognl";
+const SQL_WORDS_INIT: &[(&str, Tok)] = &[
+    ("union", Tok::Union),
+    ("and or xor like rlike regexp", Tok::Logic),
+    ("null true false", Tok::Null),
+    (
+        "sleep pg_sleep benchmark extractvalue updatexml load_file dbms_pipe utl_http utl_inaddr xp_cmdshell char chr concat group_concat version database current_user system_user session_user ascii substring substr hex unhex md5 sha1 count",
+        Tok::Func,
+    ),
+    (
+        "select insert update delete drop alter create truncate exec execute waitfor delay declare having group order where from into outfile dumpfile limit offset case when then else end cast convert information_schema sysobjects syscolumns dual table tables schema schemata shutdown all distinct by not is div mod",
+        Tok::Kw,
+    ),
+];
+
+pub struct BuiltinEngine {
+    pub scanner_ua: AhoCorasick,
+    pub fast_prefilter: AhoCorasick,
+    pub sqli_fp: AhoCorasick,
+    pub sqli_fp_pats: Vec<&'static str>,
+    pub regex_set: RegexSet,
+    sql_words: Vec<(&'static [u8], Tok)>,
+    dangerous_tags: Vec<&'static [u8]>,
+    event_hosts: Vec<&'static [u8]>,
+    xss_events: Vec<&'static [u8]>,
+}
+impl BuiltinEngine {
+    pub fn global() -> &'static Self {
+        static ENGINE: OnceLock<BuiltinEngine> = OnceLock::new();
+        ENGINE.get_or_init(|| {
+            let sqli_fp_pats: Vec<_> = SQLI_FP_STR.split_ascii_whitespace().collect();
+            let dfa = |ci, mk| {
+                AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(ci)
+                    .kind(Some(AhoCorasickKind::DFA))
+                    .match_kind(mk)
+                    .clone()
+            };
+            let mut sql_words: Vec<_> = SQL_WORDS_INIT
+                .iter()
+                .flat_map(|&(s, t)| s.split_ascii_whitespace().map(move |w| (w.as_bytes(), t)))
+                .collect();
+            sql_words.sort_unstable_by_key(|&(k, _)| k);
+            let sorted = |s: &'static str| {
+                let mut v: Vec<_> = s.split_ascii_whitespace().map(str::as_bytes).collect();
+                v.sort_unstable();
+                v
+            };
+            let pats = BUILTIN_REGEX_RULES.iter().map(|r| r.pat);
+            let regex_set = RegexSetBuilder::new(pats)
+                .size_limit(2 << 20)
+                .dfa_size_limit(2 << 20)
+                .build()
+                .expect("re");
+            BuiltinEngine {
+                scanner_ua: dfa(true, MatchKind::LeftmostFirst)
+                    .build(SCANNER_UAS.split('|'))
+                    .expect("ua"),
+                fast_prefilter: dfa(true, MatchKind::Standard)
+                    .build(FAST_KEYWORDS.split('|'))
+                    .expect("kw"),
+                sqli_fp: dfa(false, MatchKind::Standard)
+                    .build(&sqli_fp_pats)
+                    .expect("sqli"),
+                sqli_fp_pats,
+                regex_set,
+                sql_words,
+                dangerous_tags: sorted(DANGEROUS_TAGS),
+                event_hosts: sorted(EVENT_HOST_TAGS),
+                xss_events: sorted(XSS_EVENTS),
+            }
+        })
+    }
+}
+
+fn def_custom_score() -> u32 {
+    10
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CustomRuleSpec {
+    pub id: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    pub pattern: String,
+    #[serde(default = "def_custom_score")]
+    pub score: u32,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default)]
+    pub case_insensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+impl CustomRuleSpec {
+    pub fn validate(&self) -> Result<()> {
+        let id_ch = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        let ok_id = !self.id.is_empty() && self.id.len() <= 64 && self.id.bytes().all(id_ch);
+        let ok_t = |t: &String| {
+            matches!(
+                t.as_str(),
+                "path" | "query" | "header" | "cookie" | "body" | "all"
+            ) || t.starts_with("header:")
+                || t.starts_with("arg:")
+                || t.starts_with("json:")
+        };
+        let ok_a = self
+            .action
+            .as_deref()
+            .is_none_or(|a| matches!(a, "block" | "honeypot" | "tarpit" | "observe"));
+        ensure!(
+            ok_id
+                && self.targets.len() <= 16
+                && self.score <= 100
+                && self.targets.iter().all(ok_t)
+                && ok_a,
+            "invalid custom rule {:?}",
+            self.id
+        );
+        BoundedRegex::compile(&self.pattern, self.case_insensitive)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledCustomRule {
+    pub spec: CustomRuleSpec,
+    pub regex: BoundedRegex,
+    pub parsed_action: Option<super::DefenseAction>,
+}
+impl CompiledCustomRule {
+    pub fn compile(spec: CustomRuleSpec) -> Result<Self> {
+        spec.validate()?;
+        let regex = BoundedRegex::compile(&spec.pattern, spec.case_insensitive)?;
+        let parsed_action = match spec.action.as_deref() {
+            Some("block") => Some(super::DefenseAction::Block),
+            Some("honeypot") => Some(super::DefenseAction::Honeypot),
+            Some("tarpit") => Some(super::DefenseAction::Tarpit),
+            Some("observe") => Some(super::DefenseAction::Observe),
+            _ => None,
+        };
+        Ok(Self {
+            spec,
+            regex,
+            parsed_action,
+        })
+    }
+    #[inline]
+    pub fn matches_target(&self, kind: FieldKind, target: &str) -> bool {
+        self.spec.targets.is_empty()
+            || self
+                .spec
+                .targets
+                .iter()
+                .any(|t| t == "all" || t == kind.category() || t.eq_ignore_ascii_case(target))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExclusionSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub rulesets: Vec<String>,
+    pub rule_ids: Vec<String>,
+    pub skip_body: bool,
+}
+impl ExclusionSpec {
+    pub fn validate(&self) -> Result<()> {
+        let no_ctl = |s: &str| !s.chars().any(char::is_control);
+        let p_ok = self
+            .path_prefix
+            .as_deref()
+            .is_none_or(|p| p.starts_with('/') && p.len() <= 512 && no_ctl(p));
+        let t_ok = self
+            .target
+            .as_deref()
+            .is_none_or(|t| !t.is_empty() && t.len() <= 256 && no_ctl(t));
+        let r_ok = self.rulesets.len() <= 16
+            && self.rule_ids.len() <= 32
+            && self
+                .rulesets
+                .iter()
+                .all(|r| ALL_RULESETS.contains(&r.as_str()) || r == "*");
+        let any = self.path_prefix.is_some()
+            || self.target.is_some()
+            || !self.rulesets.is_empty()
+            || !self.rule_ids.is_empty()
+            || self.skip_body;
+        ensure!(p_ok && t_ok && r_ok && any, "invalid exclusion");
+        Ok(())
+    }
+    #[inline]
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.path_prefix
+            .as_deref()
+            .is_none_or(|p| crate::model::path_matches_prefix(path, p))
+    }
+    #[inline]
+    pub fn matches_field(&self, path: &str, kind: FieldKind, target: &str) -> bool {
+        let t_ok = self.target.as_deref().is_none_or(|t| {
+            t == "*" || t.eq_ignore_ascii_case(target) || t.eq_ignore_ascii_case(kind.category())
+        });
+        self.matches_path(path) && t_ok
+    }
+    #[inline]
+    pub fn excludes_rule(&self, rs: &str, id: &str) -> bool {
+        (self.rulesets.is_empty() && self.rule_ids.is_empty())
+            || self.rulesets.iter().any(|r| r == "*" || r == rs)
+            || self.rule_ids.iter().any(|x| x == id)
+    }
+}

@@ -212,6 +212,7 @@ impl Action {
             || route.rollout.is_some()
             || s.gateway.is_some()
             || s.experiment.declarative.is_some()
+            || s.defense.as_ref().is_some_and(|d| d.is_active())
             || s.access_log.is_some()
             || !s.identity.trusted.is_empty()
             || !s.identity.access.is_empty()
@@ -1145,6 +1146,7 @@ fn eval_plain_script<'a>(
         headers: crate::script::RequestHeaders::from_http(request.headers()),
         body: None,
         backend_health: Default::default(),
+        defense: Default::default(),
     });
     listener.shared.telemetry.plugin_calls.inc();
     let outcome = {

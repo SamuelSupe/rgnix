@@ -9,6 +9,7 @@ mod certificates;
 pub mod compression;
 pub mod config;
 pub(crate) mod controls;
+pub mod defense;
 pub mod diagnostics;
 pub mod error;
 pub mod fleet;

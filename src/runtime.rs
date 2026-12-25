@@ -81,6 +81,8 @@ pub struct Shared {
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
     pub(crate) ban_client: Arc<crate::xdp::handoff::BanClient>,
+    pub(crate) taint: Arc<crate::defense::taint::TaintTable>,
+    pub(crate) tarpits: Arc<crate::defense::deception::TarpitBudget>,
     pub(crate) io_uring: crate::io_uring::RuntimeConfig,
 }
 #[derive(Clone, clap::Args)]
@@ -162,6 +164,12 @@ pub struct Limits {
     /// Enable zero-copy TCP send (IORING_OP_SEND_ZC) for large writes (>= 16 KiB) when io_uring network I/O is active.
     #[arg(long, env = "RGNIX_IO_URING_SEND_ZC", default_value_t = false)]
     pub io_uring_send_zc: bool,
+    /// Maximum concurrent asynchronous deception tarpit streams process-wide.
+    #[arg(long, default_value_t = crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT)]
+    pub max_tarpit_concurrent: usize,
+    /// Maximum capacity of the dual-scope sharded TTL taint table.
+    #[arg(long, default_value_t = crate::defense::taint::DEFAULT_TAINT_CAPACITY)]
+    pub taint_table_capacity: usize,
     #[command(flatten)]
     pub ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
@@ -289,6 +297,8 @@ impl Shared {
             io_uring_net: crate::io_uring::Mode::Off,
             io_uring_buf_ring_entries: 256,
             io_uring_send_zc: false,
+            max_tarpit_concurrent: crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
+            taint_table_capacity: crate::defense::taint::DEFAULT_TAINT_CAPACITY,
             ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
         };
         let telemetry = Telemetry::with_workers(
@@ -348,7 +358,7 @@ impl Shared {
             compiler: Arc::new(crate::script::Compiler::for_runtime(max_plugins).unwrap()),
             artifacts: Arc::new(crate::script::artifact::ArtifactStore::new()),
             rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
-            telemetry,
+            telemetry: telemetry.clone(),
             requests: Arc::new(RequestBudget::new(64)),
             upload_temp_remaining: None,
             plugins: Arc::new(tokio::sync::Semaphore::new(max_plugins)),
@@ -376,6 +386,11 @@ impl Shared {
             upstream_fail_timeout: std::time::Duration::from_secs(60),
             controller_publication_failed: AtomicBool::new(false),
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            taint: Arc::new(crate::defense::taint::TaintTable::default()),
+            tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
+                crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
+                Some(telemetry.defense_tarpit_active.clone()),
+            )),
             io_uring: crate::io_uring::RuntimeConfig::disabled(),
         })
     }
@@ -416,6 +431,8 @@ impl Shared {
             upstream_max_fails: self.upstream_max_fails,
             upstream_fail_timeout: self.upstream_fail_timeout,
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            taint: self.taint.clone(),
+            tarpits: self.tarpits.clone(),
             io_uring: self.io_uring.clone(),
         }
     }
@@ -576,6 +593,52 @@ struct Control {
     shared: Arc<Shared>,
     source: Source,
 }
+
+fn defense_file_digests(
+    files: &std::collections::BTreeSet<PathBuf>,
+) -> std::collections::BTreeMap<PathBuf, [u8; 32]> {
+    use sha2::Digest;
+    files
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p.clone(),
+                sha2::Sha256::digest(crate::controls::read_bounded(p, 512 * 1024).ok()?).into(),
+            ))
+        })
+        .collect()
+}
+async fn reload_bundle(
+    shared: &Arc<Shared>,
+    path: &std::path::Path,
+    src: &str,
+    last: &mut std::collections::BTreeMap<PathBuf, [u8; 32]>,
+) {
+    let (p, c, st, t0) = (
+        path.to_path_buf(),
+        shared.compiler.clone(),
+        shared.clone(),
+        std::time::Instant::now(),
+    );
+    let res =
+        tokio::task::spawn_blocking(move || st.publish(config::bundle::Bundle::load(&p, &c, 0)?))
+            .await
+            .context("configuration task failed")
+            .and_then(|r| r);
+    shared
+        .telemetry
+        .config_update_seconds
+        .with_label_values(&[src, if res.is_ok() { "success" } else { "error" }])
+        .observe(t0.elapsed().as_secs_f64());
+    if let Err(e) = res {
+        shared.rejected_update(&format!("{e:#}"));
+        shared.telemetry.reload_errors.inc();
+        log::error!("{src} reload rejected; keeping active snapshot: {e:#}");
+    } else {
+        *last = defense_file_digests(&shared.snapshot.load().watched_defense_files);
+        log::info!("{src} reloaded");
+    }
+}
 #[async_trait]
 impl BackgroundService for Control {
     async fn start(&self, mut shutdown: ShutdownWatch) {
@@ -589,18 +652,23 @@ impl BackgroundService for Control {
                             return;
                         }
                     };
+                let mut watch = tokio::time::interval(std::time::Duration::from_secs(1));
+                watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last =
+                    defense_file_digests(&self.shared.snapshot.load().watched_defense_files);
                 loop {
                     tokio::select! {
-                        _=shutdown.changed()=>break,
-                        signal=hup.recv()=>{
-                            if signal.is_none(){break;}
-                            let path=path.clone();let compiler=self.shared.compiler.clone();
-                            let state=self.shared.clone();
-                            let started=std::time::Instant::now();
-                            let result=tokio::task::spawn_blocking(move||state.publish(config::bundle::Bundle::load(&path,&compiler,0)?)).await;
-                            let result=result.context("configuration task failed").and_then(|r|r);
-                            self.shared.telemetry.config_update_seconds.with_label_values(&["file",if result.is_ok(){"success"}else{"error"}]).observe(started.elapsed().as_secs_f64());
-                            if let Err(e)=result {self.shared.rejected_update(&format!("{e:#}"));self.shared.telemetry.reload_errors.inc();log::error!("configuration rejected; keeping active snapshot: {e:#}");}else{log::info!("configuration reloaded");}
+                        _ = shutdown.changed() => break,
+                        _ = watch.tick() => {
+                            let w = self.shared.snapshot.load().watched_defense_files.clone();
+                            if !w.is_empty() {
+                                let cur = defense_file_digests(&w);
+                                if cur != last { last = cur; reload_bundle(&self.shared, path, "defense_file", &mut last).await; }
+                            }
+                        }
+                        sig = hup.recv() => {
+                            if sig.is_none() { break; }
+                            reload_bundle(&self.shared, path, "file", &mut last).await;
                         }
                     }
                 }
@@ -930,6 +998,13 @@ pub fn serve(
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
         ban_client,
+        taint: Arc::new(crate::defense::taint::TaintTable::new(
+            limits.taint_table_capacity,
+        )),
+        tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
+            limits.max_tarpit_concurrent,
+            Some(telemetry.defense_tarpit_active.clone()),
+        )),
         io_uring,
     });
     Telemetry::observe_runtime(&shared, &limits)?;

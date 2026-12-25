@@ -272,6 +272,14 @@ impl Prepared {
                 if let Some(rollout) = &route.rollout {
                     names.extend(rollout.backends.values().cloned());
                 }
+                if let Some(defense) = &settings.defense {
+                    if let Some(hp) = &defense.honeypot_backend_key {
+                        names.insert(hp.clone());
+                    }
+                    if let Some(fm) = &defense.forensic_mirror_key {
+                        names.insert(fm.clone());
+                    }
+                }
                 let mut targets = HashMap::new();
                 let mut route_transport_digest: Option<[u8; 32]> = None;
                 for name in names {

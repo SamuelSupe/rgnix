@@ -181,6 +181,7 @@ pub struct RequestData {
     pub headers: RequestHeaders,
     pub body: Option<crate::body::BodyView>,
     pub backend_health: BTreeMap<String, bool>,
+    pub defense: crate::defense::DefenseContext,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum HeaderOp {
@@ -2365,6 +2366,32 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             ensure!(body.len() <= 65536, "reply exceeds 64 KiB");
             host.charge(body.len())?;
             host.decide(Decision::reply(status, body))
+        }
+        "resp.reply_with" => {
+            host.request_phase()?;
+            let status = u16::try_from(args[0])?;
+            ensure!((200..=599).contains(&status), "invalid response status");
+            let content_type = host.string(args[1])?.to_owned();
+            ensure!(
+                !content_type.is_empty() && content_type.len() <= 256,
+                "invalid content-type"
+            );
+            http::HeaderValue::from_str(&content_type).context("invalid content-type header")?;
+            let body = host.string(args[2])?.to_owned();
+            ensure!(body.len() <= 65536, "reply exceeds 64 KiB");
+            host.charge(content_type.len() + body.len())?;
+            host.decide(Decision::Reply {
+                status,
+                headers: vec![("content-type".into(), content_type, false)],
+                body: body.into_bytes(),
+                reason: None,
+            })
+        }
+        "sec.waf_score" => Ok(i64::from(host.request.defense.score)),
+        "sec.is_trapped" => Ok(i64::from(host.request.defense.trapped)),
+        "sec.has_tag" => {
+            let tag = host.string(args[0])?;
+            Ok(i64::from(host.request.defense.tags.contains(tag)))
         }
         "str.eq" => {
             if args[0] == 0 || args[1] == 0 {

@@ -38,13 +38,18 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
     {
         return Ok(&types.kind);
     }
+    if super::security_policy::is_supported_api_version(&types.api_version)
+        && types.kind == super::security_policy::SECURITY_POLICY_KIND
+    {
+        return Ok(&types.kind);
+    }
     if types.api_version == "v1" && types.kind == "ConfigMap" {
         return Ok(&types.kind);
     }
     ensure!(
         types.api_version == "gateway.networking.k8s.io/v1"
             && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()),
-        "expected a v1 Gateway, HTTPRoute, GRPCRoute, ConfigMap or rgnix.io/v1beta1 (or deprecated v1alpha1) RoutePolicy"
+        "expected a v1 Gateway, HTTPRoute, GRPCRoute, ConfigMap, rgnix.io/v1beta1 SecurityPolicy, or RoutePolicy"
     );
     Ok(&types.kind)
 }
@@ -59,7 +64,7 @@ fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
     let kind = target["kind"].as_str()?;
     let name = target["name"].as_str()?;
     if group == super::GROUP
-        && matches!(kind, "HTTPRoute" | "GRPCRoute")
+        && matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
         && !name.is_empty()
         && target
             .get("namespace")
@@ -127,21 +132,27 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
             })
         }));
     }
-    if kind == super::route_policy::POLICY_KIND {
-        // If the referenced route exists in cache and explicitly targets a different
-        // Gateway, leave validation to that Gateway controller rather than rejecting it.
-        if let Some((target_kind, target_name)) = policy_target(candidate)
-            && let Some(route_obj) = find(&input.resources, &target_kind, &namespace, &target_name)
-        {
-            let parents: Vec<super::spec::Reference> =
-                serde_json::from_value(route_obj.data["spec"]["parentRefs"].clone())
-                    .unwrap_or_default();
-            if !parents.is_empty()
-                && !parents
-                    .iter()
-                    .any(|p| build::parent_targets(p, &namespace, &input.options))
+    if kind == super::route_policy::POLICY_KIND
+        || kind == super::security_policy::SECURITY_POLICY_KIND
+    {
+        if let Some((target_kind, target_name)) = policy_target(candidate) {
+            if target_kind == "Gateway" {
+                return Ok(
+                    namespace == input.options.namespace && target_name == input.options.name
+                );
+            }
+            if let Some(route_obj) = find(&input.resources, &target_kind, &namespace, &target_name)
             {
-                return Ok(false);
+                let parents: Vec<super::spec::Reference> =
+                    serde_json::from_value(route_obj.data["spec"]["parentRefs"].clone())
+                        .unwrap_or_default();
+                if !parents.is_empty()
+                    && !parents
+                        .iter()
+                        .any(|p| build::parent_targets(p, &namespace, &input.options))
+                {
+                    return Ok(false);
+                }
             }
         }
         return Ok(true);
@@ -186,6 +197,8 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
     );
     if kind == super::route_policy::POLICY_KIND {
         serde_json::from_value::<super::route_policy::Spec>(candidate.data["spec"].clone())?;
+    } else if kind == super::security_policy::SECURITY_POLICY_KIND {
+        serde_json::from_value::<super::security_policy::Spec>(candidate.data["spec"].clone())?;
     } else if kind != "Gateway" && kind != "ConfigMap" {
         serde_json::from_value::<RouteSpec>(candidate.data["spec"].clone())?;
     }
@@ -203,8 +216,10 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
     } else {
         Vec::new()
     };
-    let target_route = if kind == super::route_policy::POLICY_KIND {
-        policy_target(&candidate)
+    let target_route = if kind == super::route_policy::POLICY_KIND
+        || kind == super::security_policy::SECURITY_POLICY_KIND
+    {
+        policy_target(&candidate).filter(|(k, _)| k != "Gateway")
     } else if kind == "ConfigMap" {
         cm_targets
             .first()

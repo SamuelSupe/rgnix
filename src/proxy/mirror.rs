@@ -134,6 +134,16 @@ impl Proxy {
                 }
             }
         }
+        // Forensic mirroring from L1 defense runs independently of experiment kill switches.
+        if let Some(backend_key) = ctx.defense_mirror.as_deref()
+            && selected.len() < 4
+            && !is_self_mirror(backend_key)
+            && seen.insert(backend_key.to_owned())
+        {
+            let limit = guard.map_or(256 * 1024, |g| g.max_body_bytes);
+            let timeout = std::time::Duration::from_millis(guard.map_or(5000, |g| g.timeout_ms));
+            selected.push((backend_key.to_owned(), limit, timeout, false));
+        }
         if selected.is_empty() {
             return;
         }

@@ -336,6 +336,9 @@ pub struct ScriptCapabilities {
     pub max_mirrors_per_request: usize,
     #[serde(default)]
     pub protected_headers: Vec<String>,
+    /// Default false: ordinary experiment scripts cannot mutate security defense state.
+    #[serde(default)]
+    pub allow_security_write: bool,
 }
 
 fn default_true() -> bool {
@@ -354,6 +357,7 @@ impl Default for ScriptCapabilities {
             allow_proxy: true,
             max_mirrors_per_request: default_max_mirrors(),
             protected_headers: Vec::new(),
+            allow_security_write: false,
         }
     }
 }
@@ -1023,6 +1027,25 @@ pub struct Settings {
     pub rewrites: Vec<RewriteRule>,
     pub script_policy: ScriptPolicy,
     pub experiment: ExperimentPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_compiled_defense"
+    )]
+    pub defense: Option<Arc<crate::defense::CompiledDefense>>,
+}
+
+fn serialize_compiled_defense<S: serde::Serializer>(
+    defense: &Option<Arc<crate::defense::CompiledDefense>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::Serialize;
+    match defense {
+        Some(d) => {
+            (&d.digest, &d.honeypot_backend_key, &d.forensic_mirror_key).serialize(serializer)
+        }
+        None => serializer.serialize_none(),
+    }
 }
 
 impl Default for Settings {
@@ -1072,6 +1095,7 @@ impl Default for Settings {
             rewrites: vec![],
             script_policy: Default::default(),
             experiment: Default::default(),
+            defense: None,
         }
     }
 }
@@ -1136,6 +1160,7 @@ pub struct RuntimeSnapshot {
     pub error_log: Option<Arc<crate::logging::ErrorOutput>>,
     pub log_rotation: crate::logging::Rotation,
     pub default_access_log: Option<PathBuf>,
+    pub watched_defense_files: std::collections::BTreeSet<PathBuf>,
 }
 
 impl RuntimeSnapshot {
@@ -1166,6 +1191,7 @@ impl RuntimeSnapshot {
             error_log: None,
             log_rotation: crate::logging::Rotation::default(),
             default_access_log: Some("/dev/stdout".into()),
+            watched_defense_files: std::collections::BTreeSet::new(),
         }
     }
     pub fn fingerprint(&self) -> Result<String> {
