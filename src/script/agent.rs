@@ -1975,6 +1975,10 @@ pub fn handle_mcp_message_with_guard(
                     "inputSchema": {"type": "object", "properties": {"policy_yaml": {"type": "string"}, "policy_json": {"type": "object"}, "file_path": {"type": "string"}, "gateway_policy_yaml": {"type": "string"}, "gateway_policy_json": {"type": "object"}, "corpus": {"type": "array"}, "attacks": {"type": "array"}}}}),
                 json!({"name": "rgnix_defense_wait", "description": "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.",
                     "inputSchema": {"type": "object", "required": ["k8s_namespace", "policy", "expected_sha256"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "expected_sha256": {"type": "string"}, "replicas": {"type": "integer", "default": 1}, "timeout_seconds": {"type": "integer", "default": 60}}}}),
+                json!({"name": "rgnix_defense_taint_list", "description": "Inspect live top tainted/trapped/banned sources and gossip peer status via the rgnix Admin API.",
+                    "inputSchema": {"type": "object", "required": ["admin_url"], "properties": {"admin_url": {"type": "string"}, "token_file": {"type": "string"}, "ca_file": {"type": "string"}, "limit": {"type": "integer", "default": 100}}}}),
+                json!({"name": "rgnix_defense_events", "description": "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the rgnix Admin API.",
+                    "inputSchema": {"type": "object", "required": ["admin_url"], "properties": {"admin_url": {"type": "string"}, "token_file": {"type": "string"}, "ca_file": {"type": "string"}, "limit": {"type": "integer", "default": 50}, "route": {"type": "string"}, "action": {"type": "string"}, "ip": {"type": "string"}}}}),
             ];
             if guard.enabled {
                 tools.extend([
@@ -1984,6 +1988,8 @@ pub fn handle_mcp_message_with_guard(
                         "inputSchema": {"type": "object", "required": ["ops", "reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "ops": {"type": "array"}, "expected_sha256": {"type": "string"}, "reason": {"type": "string"}, "dry_run": {"type": "boolean", "default": false}, "allow_downgrade": {"type": "boolean", "default": false}}}}),
                     json!({"name": "rgnix_defense_rollback", "description": "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).",
                         "inputSchema": {"type": "object", "required": ["reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "history_dir": {"type": "string"}, "to_sha256": {"type": "string"}, "emergency_observe": {"type": "boolean", "default": false}, "reason": {"type": "string"}}}}),
+                    json!({"name": "rgnix_defense_taint_clear", "description": "Emergency untaint/unban a false-positive source IP (or all entries) via the rgnix Admin API, propagating gossip clear and XDP unban.",
+                        "inputSchema": {"type": "object", "required": ["admin_url", "reason"], "properties": {"admin_url": {"type": "string"}, "token_file": {"type": "string"}, "ca_file": {"type": "string"}, "ip": {"type": "string"}, "route_hash": {"type": "integer"}, "all": {"type": "boolean", "default": false}, "reason": {"type": "string"}}}}),
                 ]);
             }
             json!({
@@ -2115,9 +2121,12 @@ fn dispatch_mcp_tool(
         "rgnix_defense_inspect"
         | "rgnix_defense_verify"
         | "rgnix_defense_wait"
+        | "rgnix_defense_taint_list"
+        | "rgnix_defense_events"
         | "rgnix_defense_apply"
         | "rgnix_defense_patch"
-        | "rgnix_defense_rollback" => dispatch_defense_mcp_tool(name, args, guard),
+        | "rgnix_defense_rollback"
+        | "rgnix_defense_taint_clear" => dispatch_defense_mcp_tool(name, args, guard),
         other => bail!("unknown MCP tool {other}"),
     }
 }
@@ -2176,15 +2185,6 @@ fn dispatch_defense_mcp_tool(
             Ok((v, true))
         }
         "rgnix_defense_verify" => {
-            let cand = if let Some(y) = args["policy_yaml"].as_str() {
-                cli::parse_policy_document(y)?.0
-            } else if let Some(o) = args.get("policy_json").filter(|v| !v.is_null()) {
-                parse_json(o)?
-            } else if let Some(p) = args["file_path"].as_str() {
-                cli::load_policy_file(Path::new(p))?.0
-            } else {
-                bail!("provide policy_yaml, policy_json, or file_path");
-            };
             let gw = if let Some(y) = args["gateway_policy_yaml"].as_str() {
                 Some(cli::parse_policy_document(y)?.0)
             } else if let Some(o) = args.get("gateway_policy_json").filter(|v| !v.is_null()) {
@@ -2192,14 +2192,56 @@ fn dispatch_defense_mcp_tool(
             } else {
                 None
             };
-            let r = cli::verify_policy(
-                &cand,
-                gw.as_ref(),
-                &samples("corpus")?,
-                &samples("attacks")?,
-            );
+            let corpus = samples("corpus")?;
+            let attacks = samples("attacks")?;
+            let r = if let Some(y) = args["policy_yaml"].as_str() {
+                let m = cli::parse_policy_documents(y)?;
+                cli::verify_manifest(&m, gw.as_ref(), &corpus, &attacks)
+            } else if let Some(p) = args["file_path"].as_str() {
+                let m = cli::load_policy_manifest(Path::new(p))?;
+                cli::verify_manifest(&m, gw.as_ref(), &corpus, &attacks)
+            } else if let Some(o) = args.get("policy_json").filter(|v| !v.is_null()) {
+                cli::verify_policy(&parse_json(o)?, gw.as_ref(), &corpus, &attacks)
+            } else {
+                bail!("provide policy_yaml, policy_json, or file_path");
+            };
             let ok = r.ok;
             Ok((serde_json::to_value(r)?, ok))
+        }
+        "rgnix_defense_taint_list" => Ok((
+            cli::admin_taint_list(
+                req_s("admin_url")?,
+                args["token_file"].as_str().map(Path::new),
+                args["ca_file"].as_str().map(Path::new),
+                args["limit"].as_u64().unwrap_or(100) as usize,
+            )?,
+            true,
+        )),
+        "rgnix_defense_events" => Ok((
+            cli::admin_defense_events(
+                req_s("admin_url")?,
+                args["token_file"].as_str().map(Path::new),
+                args["ca_file"].as_str().map(Path::new),
+                args["limit"].as_u64().unwrap_or(50) as usize,
+                args["route"].as_str(),
+                args["action"].as_str(),
+                args["ip"].as_str(),
+            )?,
+            true,
+        )),
+        "rgnix_defense_taint_clear" => {
+            let _rsn = req_write()?;
+            Ok((
+                cli::admin_taint_clear(
+                    req_s("admin_url")?,
+                    args["token_file"].as_str().map(Path::new),
+                    args["ca_file"].as_str().map(Path::new),
+                    args["ip"].as_str(),
+                    args["route_hash"].as_u64(),
+                    args["all"].as_bool().unwrap_or(false),
+                )?,
+                true,
+            ))
         }
         "rgnix_defense_wait" => Ok((
             cli::wait_k8s(
@@ -2263,11 +2305,30 @@ fn dispatch_defense_mcp_tool(
         "rgnix_defense_rollback" => {
             let rsn = req_write()?;
             let res = if let Some(f) = args["target_file"].as_str() {
-                let hist = args["history_dir"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .or_else(|| guard.history_dir.clone())
-                    .context("history_dir required")?;
+                let hist = if let Some(pinned) = &guard.history_dir {
+                    if let Some(req_h) = args["history_dir"].as_str() {
+                        let req_p = PathBuf::from(req_h);
+                        let same = req_p
+                            .canonicalize()
+                            .ok()
+                            .zip(pinned.canonicalize().ok())
+                            .map_or(req_p == *pinned, |(a, b)| a == b);
+                        anyhow::ensure!(
+                            same,
+                            "DEFENSE_HISTORY_FORBIDDEN: history_dir is pinned by server WriteGuard"
+                        );
+                    }
+                    pinned.clone()
+                } else {
+                    anyhow::ensure!(
+                        !guard.enforce_file_allowlist,
+                        "DEFENSE_HISTORY_FORBIDDEN: configure --defense-history-dir when file allowlist is enforced"
+                    );
+                    args["history_dir"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .context("history_dir required")?
+                };
                 cli::rollback_file(Path::new(f), &hist, args["to_sha256"].as_str(), guard, None)?
             } else if let Some(ns) = args["k8s_namespace"].as_str() {
                 cli::rollback_k8s(

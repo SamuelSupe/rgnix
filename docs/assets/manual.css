@@ -226,11 +226,11 @@ body[data-md-color-primary] {
 .guides {
   border-top: 1px solid var(--rule);
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   padding: clamp(24px, 2.2vw, 36px) 0;
 }
 .guides a {
-  padding: .3vw clamp(26px, 2.8vw, 44px);
+  padding: .3vw clamp(18px, 2vw, 30px);
   border-left: 1px solid var(--rule);
 }
 .guides a:first-child { border-left: 0; padding-left: 1vw; }
@@ -239,11 +239,11 @@ body[data-md-color-primary] {
   display: flex;
   align-items: center;
   margin: 0;
-  gap: .7em;
-  font-size: clamp(20px, 2.03vw, 31px);
+  gap: .55em;
+  font-size: clamp(18px, 1.58vw, 24px);
   line-height: 1.25;
   font-weight: 760;
-  letter-spacing: -.042em;
+  letter-spacing: -.038em;
 }
 .guides svg { flex: none; width: 1.45em; height: 1.45em; color: var(--green); }
 .guides svg:last-child {
@@ -431,8 +431,10 @@ body[data-md-color-primary] {
   .hero h1 { font-size: 6.28vw; }
   .intro { padding: 0; }
   .action { padding: 0 1em; font-size: 15px; }
-  .guides a { padding: 0 20px; }
-  .guides h2 { gap: .48em; font-size: 2.24vw; }
+  .guides { grid-template-columns: repeat(2, 1fr); gap: 20px 0; }
+  .guides a { padding: 8px 20px; }
+  .guides a:nth-child(odd) { border-left: 0; padding-left: 0; }
+  .guides h2 { gap: .48em; font-size: 2.4vw; }
   .guides p { font-size: 15px; }
 }
 @media (max-width: 47em) {

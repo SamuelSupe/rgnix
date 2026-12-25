@@ -781,26 +781,35 @@ async fn run_defense(
             .with_label_values(&[rsn.split(':').nth(1).unwrap_or("defense")])
             .inc();
     }
-    if v.forensic_triggered && defense.policy.forensic.otlp_enabled {
-        if defense
-            .forensic_limiter
-            .allow(defense.policy.forensic.max_events_per_second)
-        {
-            if let Some(exp) = &tel.otlp {
-                ctx.request.body = shared_body.as_ref().and_then(Clone::clone);
-                let rec = crate::defense::forensic::build_forensic_log(
-                    &route.id,
-                    &ctx.request,
-                    &v,
-                    &defense.policy.forensic,
-                    ctx.trace.as_deref(),
-                );
-                ctx.request.body = None;
-                exp.raw_log(rec);
+    if v.forensic_triggered {
+        ctx.request.body = shared_body.as_ref().and_then(Clone::clone);
+        let event = crate::defense::forensic::build_forensic_event(
+            &route.id,
+            &ctx.request,
+            &v,
+            &defense.policy.forensic,
+        );
+        listener.shared.forensic_ring.push(event);
+        if defense.policy.forensic.otlp_enabled {
+            if defense
+                .forensic_limiter
+                .allow(defense.policy.forensic.max_events_per_second)
+            {
+                if let Some(exp) = &tel.otlp {
+                    let rec = crate::defense::forensic::build_forensic_log(
+                        &route.id,
+                        &ctx.request,
+                        &v,
+                        &defense.policy.forensic,
+                        ctx.trace.as_deref(),
+                    );
+                    exp.raw_log(rec);
+                }
+            } else {
+                tel.defense_forensic_dropped.inc();
             }
-        } else {
-            tel.defense_forensic_dropped.inc();
         }
+        ctx.request.body = None;
     }
 
     ctx.request.defense = crate::defense::DefenseContext {
@@ -817,11 +826,15 @@ async fn run_defense(
             .and_then(|k| snapshot.backends.get(k))
             .is_some_and(|b| b.is_healthy_for_routing())
     {
-        act = match defense.policy.deception.on_honeypot_unavailable {
-            HoneypotFallback::Block => DA::Block,
-            HoneypotFallback::Decoy => DA::Decoy,
-            HoneypotFallback::Tarpit => DA::Tarpit,
+        let fb = match defense.policy.deception.on_honeypot_unavailable {
+            HoneypotFallback::Block => (DA::Block, "block"),
+            HoneypotFallback::Decoy => (DA::Decoy, "decoy"),
+            HoneypotFallback::Tarpit => (DA::Tarpit, "tarpit"),
         };
+        act = fb.0;
+        tel.defense_honeypot_fallback
+            .with_label_values(&[fb.1])
+            .inc();
     }
     let reply_decoy = |d: DecoyReply| {
         responses::reply_structured(crate::proxy::policy::PluginReply {
@@ -889,6 +902,15 @@ async fn run_defense(
             Ok(DefenseStep::Respond(Box::new(reply_decoy(d))))
         }
         DA::Honeypot => {
+            // Never open raw TCP CONNECT or WebSocket tunnels to a honeypot backend (R2-CRIT-1).
+            if !allow_body {
+                (ctx.defense_exempt, ctx.staining.traffic_type) = (true, "waf_blocked");
+                return Ok(DefenseStep::Respond(Box::new(reply(
+                    403,
+                    "Forbidden".into(),
+                    None,
+                ))));
+            }
             if let Some(hp) = &defense.honeypot_backend_key {
                 (ctx.defense_exempt, ctx.staining.traffic_type, ctx.backend) =
                     (true, "honeypot", Some(hp.clone()));
@@ -1264,7 +1286,8 @@ async fn dispatch_request(
         }
     }
     *request.body_mut() = upload.body();
-    let empty_for_cache = if prepared.cache.is_some()
+    let empty_for_cache = if !defense_diverted_to_honeypot
+        && prepared.cache.is_some()
         && !websocket
         && !raw_connect
         && ["GET", "HEAD"].contains(&ctx.request.method.as_str())
@@ -1412,26 +1435,31 @@ async fn dispatch_request(
         outbound_host,
         rewrite_path: gateway_rewrite_path.as_deref(),
     };
-    let mut cache = match super::cache::begin(
-        prepared.cache.as_ref(),
-        &hyper_prepared.all_zones,
-        &settings.proxy,
-        ctx,
-        &cache_target,
-        request.headers(),
-        &vary_headers,
-        empty_for_cache,
-        websocket || raw_connect,
-    )
-    .await
-    {
-        super::cache::Decision::Hit(hit) => {
-            return Ok(super::cache::response(hit, ctx, cache_sendfile).await);
+    // Honeypot-diverted requests must NEVER read, populate, or invalidate the shared production HTTP cache (R2-CRIT-1).
+    let mut cache = if defense_diverted_to_honeypot {
+        None
+    } else {
+        match super::cache::begin(
+            prepared.cache.as_ref(),
+            &hyper_prepared.all_zones,
+            &settings.proxy,
+            ctx,
+            &cache_target,
+            request.headers(),
+            &vary_headers,
+            empty_for_cache,
+            websocket || raw_connect,
+        )
+        .await
+        {
+            super::cache::Decision::Hit(hit) => {
+                return Ok(super::cache::response(hit, ctx, cache_sendfile).await);
+            }
+            super::cache::Decision::MemoryHit(hit) => {
+                return Ok(super::cache::memory_response(hit, &ctx.request.method));
+            }
+            super::cache::Decision::Forward(session) => session,
         }
-        super::cache::Decision::MemoryHit(hit) => {
-            return Ok(super::cache::memory_response(hit, &ctx.request.method));
-        }
-        super::cache::Decision::Forward(session) => session,
     };
     let backend = match guard.proxy.select_endpoint(ctx) {
         Ok(backend) => backend,
@@ -1606,6 +1634,7 @@ async fn dispatch_request(
             .as_ref()
             .is_some_and(|p| p.policy.has_mirrors())
         || !ctx.script_mirrors.is_empty()
+        || ctx.defense_mirror.is_some()
     {
         let empty = request.body().is_end_stream();
         let (parts, mut body) = request.into_parts();

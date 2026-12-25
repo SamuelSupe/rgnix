@@ -323,10 +323,10 @@ pub fn fast_scan_request(
             if raw.is_empty() {
                 continue;
             }
-            if mode == CleanMode::Json && raw.len() > MAX_FIELD_BYTES {
+            if raw.len() > MAX_FIELD_BYTES {
                 return false;
             }
-            let bytes = &raw[..raw.len().min(MAX_FIELD_BYTES)];
+            let bytes = raw;
             if mode == CleanMode::Query && bytes.len() >= MAX_EXTRACTED_FIELDS {
                 q_long = true;
             }
@@ -610,7 +610,7 @@ pub fn is_strictly_clean(bytes: &[u8], mode: CleanMode, engine: &BuiltinEngine) 
     if bytes.is_empty() {
         return true;
     }
-    if mode == CleanMode::Json && bytes.len() > MAX_FIELD_BYTES {
+    if bytes.len() > MAX_FIELD_BYTES {
         return false;
     }
     #[cfg(target_arch = "aarch64")]
@@ -1027,12 +1027,32 @@ pub fn detect_sqli(input: &str) -> Option<SqliHit> {
     None
 }
 
+fn strip_sql_comments_compact(input: &str) -> String {
+    let (b, mut out, mut i) = (input.as_bytes(), String::with_capacity(input.len()), 0);
+    while i < b.len() {
+        if b.get(i..i + 2) == Some(b"/*")
+            && let Some(cl) = input[i + 2..].find("*/")
+        {
+            if let Some(ab) = input[i + 2..i + 2 + cl].strip_prefix('!') {
+                out.push_str(ab.trim_start_matches(|c: char| c.is_ascii_digit()));
+            }
+            i += cl + 4;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub fn detect_sqli_with_comments(folded: &str, decoded: &str) -> Option<SqliHit> {
     detect_sqli(folded).or_else(|| {
-        if !decoded.contains("/**/") {
+        let open = decoded.find("/*")?;
+        if !decoded[open + 2..].contains("*/") {
             return None;
         }
-        let c = decoded.replace("/**/", "");
+        let c = strip_sql_comments_compact(decoded);
         detect_sqli(&c).or_else(|| {
             let l = c.to_ascii_lowercase();
             let hit = l.contains("unionselect")
@@ -1060,8 +1080,13 @@ pub struct XssHit {
     pub severity_score: u32,
 }
 
+#[inline]
+fn is_html_ws(c: u8) -> bool {
+    c.is_ascii_whitespace() || c == 0x0b
+}
+
 fn contains_ci_skip_ws(b: &[u8], needle: &[u8]) -> bool {
-    let lim = b.len().min(4096);
+    let lim = b.len().min(MAX_FIELD_BYTES);
     for i in 0..lim {
         if b[i].to_ascii_lowercase() != needle[0] {
             continue;
@@ -1087,14 +1112,14 @@ fn contains_ci_skip_ws(b: &[u8], needle: &[u8]) -> bool {
 fn has_event_handler(b: &[u8], events: &[&[u8]]) -> bool {
     let mut buf = [0u8; 40];
     for i in 0..b.len().saturating_sub(5) {
-        let prev = i == 0 || b[i - 1].is_ascii_whitespace() || b"/\"'<;".contains(&b[i - 1]);
+        let prev = i == 0 || is_html_ws(b[i - 1]) || b"/\"'`<;".contains(&b[i - 1]);
         if prev && b[i].eq_ignore_ascii_case(&b'o') && b[i + 1].eq_ignore_ascii_case(&b'n') {
             let mut j = i + 2;
             while j < b.len() && j - i < 36 && b[j].is_ascii_alphabetic() {
                 j += 1;
             }
             let mut k = j;
-            while k < b.len() && b[k].is_ascii_whitespace() {
+            while k < b.len() && is_html_ws(b[k]) {
                 k += 1;
             }
             if j - i >= 5
@@ -1120,6 +1145,8 @@ pub fn detect_xss(input: &str) -> Option<XssHit> {
             (b"livescript:", "xss_vbs_scheme"),
             (b"data:text/html", "xss_data_uri"),
             (b"data:image/svg+xml", "xss_data_uri"),
+            (b"data:text/javascript", "xss_data_uri"),
+            (b"data:application/javascript", "xss_data_uri"),
         ] {
             if contains_ci_skip_ws(b, pat) {
                 return Some(XssHit {
@@ -1140,7 +1167,7 @@ pub fn detect_xss(input: &str) -> Option<XssHit> {
         }
         if j > st
             && b.get(j)
-                .is_some_and(|&c| c.is_ascii_whitespace() || b">/(".contains(&c))
+                .is_some_and(|&c| is_html_ws(c) || b">/(`".contains(&c))
             && let Some(tag) = lower_buf(&b[st..j], &mut buf)
         {
             if eng.dangerous_tags.binary_search(&tag).is_ok() {
@@ -1168,7 +1195,7 @@ pub fn detect_xss(input: &str) -> Option<XssHit> {
         pos += rel + 1;
     }
     if memchr::memchr(b'=', b).is_some()
-        && memchr::memchr2(b'"', b'\'', b).is_some()
+        && memchr::memchr3(b'"', b'\'', b'`', b).is_some()
         && has_event_handler(b, &eng.xss_events)
     {
         return Some(XssHit {
@@ -1333,8 +1360,100 @@ impl BuiltinEngine {
     }
 }
 
+pub fn parse_rfc3339_unix(raw: &str) -> Result<u64> {
+    let dt = chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|e| anyhow::anyhow!("invalid RFC3339 expiresAt {raw:?}: {e}"))?;
+    let ts = dt.timestamp();
+    ensure!(ts >= 0, "expiresAt must be after UNIX epoch");
+    Ok(ts as u64)
+}
+
+const DANGEROUS_UPLOAD_EXTS: &[&str] = &[
+    "php", "phtml", "phar", "php3", "php4", "php5", "php7", "php8", "jsp", "jspx", "asp", "aspx",
+    "cer", "asa", "sh", "bash", "exe", "dll", "bat", "cmd", "ps1", "cgi", "htaccess",
+];
+
+/// Inspects ALL `filename=` and RFC 5987 `filename*=` parameters on a `Content-Disposition:` line
+/// for percent-encoded path traversal, null bytes, trailing dot/space tricks, or executable/double extensions.
+pub fn detect_dangerous_multipart_filename(line: &str) -> Option<(String, &'static str)> {
+    let inspect_candidate = |raw_val: &str, rfc5987: bool| -> Option<(String, &'static str)> {
+        let mut s = raw_val.trim();
+        if let Some(q) = s.strip_prefix('"') {
+            s = q.split('"').next().unwrap_or("");
+        } else if let Some(q) = s.strip_prefix('\'') {
+            s = q.split('\'').next().unwrap_or("");
+        }
+        if rfc5987 {
+            // RFC 5987 syntax: charset'language'value (e.g. UTF-8''shell%2Ephp)
+            if let Some(idx) = s.find("''") {
+                s = &s[idx + 2..];
+            } else {
+                let mut parts = s.splitn(3, '\'');
+                if let (Some(_cs), Some(_lang), Some(val)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    s = val;
+                }
+            }
+        }
+        if s.is_empty() {
+            return None;
+        }
+        let d1 = percent_encoding::percent_decode_str(s).decode_utf8_lossy();
+        let d2 = percent_encoding::percent_decode_str(&d1).decode_utf8_lossy();
+        for cand in [s, d1.as_ref(), d2.as_ref()] {
+            if cand.contains("..")
+                || cand.contains('/')
+                || cand.contains('\\')
+                || cand.contains('\0')
+            {
+                return Some((cand.to_owned(), "multipart_path_traversal"));
+            }
+            let cleaned = cand
+                .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace() || c == ';')
+                .to_ascii_lowercase();
+            if cleaned == ".htaccess" || cleaned.ends_with(".htaccess") {
+                return Some((cand.to_owned(), "dangerous_upload_extension"));
+            }
+            let mut parts = cleaned.split('.');
+            let _base = parts.next();
+            for ext in parts {
+                let ext = ext
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| c.is_ascii_whitespace());
+                if !ext.is_empty() && DANGEROUS_UPLOAD_EXTS.contains(&ext) {
+                    return Some((cand.to_owned(), "dangerous_upload_extension"));
+                }
+            }
+        }
+        None
+    };
+
+    for seg in line.split(';') {
+        let seg = seg.trim();
+        if let Some((k, v)) = seg.split_once('=') {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("filename") {
+                if let Some(hit) = inspect_candidate(v, false) {
+                    return Some(hit);
+                }
+            } else if k.eq_ignore_ascii_case("filename*")
+                && let Some(hit) = inspect_candidate(v, true)
+            {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
 fn def_custom_score() -> u32 {
     10
+}
+fn def_sample_percent() -> u8 {
+    100
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1351,6 +1470,31 @@ pub struct CustomRuleSpec {
     pub case_insensitive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// Per-rule mode override (`observe` runs canary detection under an `enforce` policy; `off` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<super::DefenseMode>,
+    /// Deterministic sampling percentage (`0..=100`, default 100) for canary rollouts.
+    #[serde(default = "def_sample_percent")]
+    pub sample_percent: u8,
+    /// Optional RFC3339 UTC expiration timestamp for temporary virtual patches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+impl Default for CustomRuleSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            targets: vec![],
+            pattern: String::new(),
+            score: def_custom_score(),
+            severity: Severity::default(),
+            case_insensitive: false,
+            action: None,
+            mode: None,
+            sample_percent: def_sample_percent(),
+            expires_at: None,
+        }
+    }
 }
 impl CustomRuleSpec {
     pub fn validate(&self) -> Result<()> {
@@ -1372,11 +1516,15 @@ impl CustomRuleSpec {
             ok_id
                 && self.targets.len() <= 16
                 && self.score <= 100
+                && self.sample_percent <= 100
                 && self.targets.iter().all(ok_t)
                 && ok_a,
             "invalid custom rule {:?}",
             self.id
         );
+        if let Some(exp) = &self.expires_at {
+            parse_rfc3339_unix(exp)?;
+        }
         BoundedRegex::compile(&self.pattern, self.case_insensitive)?;
         Ok(())
     }
@@ -1387,6 +1535,7 @@ pub struct CompiledCustomRule {
     pub spec: CustomRuleSpec,
     pub regex: BoundedRegex,
     pub parsed_action: Option<super::DefenseAction>,
+    pub expires_at_unix: Option<u64>,
 }
 impl CompiledCustomRule {
     pub fn compile(spec: CustomRuleSpec) -> Result<Self> {
@@ -1399,11 +1548,44 @@ impl CompiledCustomRule {
             Some("observe") => Some(super::DefenseAction::Observe),
             _ => None,
         };
+        let expires_at_unix = spec
+            .expires_at
+            .as_deref()
+            .map(parse_rfc3339_unix)
+            .transpose()?;
         Ok(Self {
             spec,
             regex,
             parsed_action,
+            expires_at_unix,
         })
+    }
+    #[inline]
+    pub fn is_active_at(&self, now_unix: u64, remote_addr: &str, path: &str) -> bool {
+        if self.spec.mode == Some(super::DefenseMode::Off) || self.spec.sample_percent == 0 {
+            return false;
+        }
+        if self.expires_at_unix.is_some_and(|exp| now_unix >= exp) {
+            return false;
+        }
+        if self.spec.sample_percent < 100 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for part in [
+                self.spec.id.as_bytes(),
+                b":",
+                remote_addr.as_bytes(),
+                b":",
+                path.as_bytes(),
+            ] {
+                for &b in part {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            if (h % 100) >= u64::from(self.spec.sample_percent) {
+                return false;
+            }
+        }
+        true
     }
     #[inline]
     pub fn matches_target(&self, kind: FieldKind, target: &str) -> bool {
@@ -1426,6 +1608,9 @@ pub struct ExclusionSpec {
     pub rulesets: Vec<String>,
     pub rule_ids: Vec<String>,
     pub skip_body: bool,
+    /// Optional RFC3339 UTC expiration timestamp so temporary exclusions auto-expire cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 impl ExclusionSpec {
     pub fn validate(&self) -> Result<()> {
@@ -1450,6 +1635,9 @@ impl ExclusionSpec {
             || !self.rule_ids.is_empty()
             || self.skip_body;
         ensure!(p_ok && t_ok && r_ok && any, "invalid exclusion");
+        if let Some(exp) = &self.expires_at {
+            parse_rfc3339_unix(exp)?;
+        }
         Ok(())
     }
     #[inline]
@@ -1470,5 +1658,29 @@ impl ExclusionSpec {
         (self.rulesets.is_empty() && self.rule_ids.is_empty())
             || self.rulesets.iter().any(|r| r == "*" || r == rs)
             || self.rule_ids.iter().any(|x| x == id)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledExclusion {
+    pub spec: ExclusionSpec,
+    pub expires_at_unix: Option<u64>,
+}
+impl CompiledExclusion {
+    pub fn compile(spec: ExclusionSpec) -> Result<Self> {
+        spec.validate()?;
+        let expires_at_unix = spec
+            .expires_at
+            .as_deref()
+            .map(parse_rfc3339_unix)
+            .transpose()?;
+        Ok(Self {
+            spec,
+            expires_at_unix,
+        })
+    }
+    #[inline]
+    pub fn is_active_at(&self, now_unix: u64) -> bool {
+        self.expires_at_unix.is_none_or(|exp| now_unix < exp)
     }
 }

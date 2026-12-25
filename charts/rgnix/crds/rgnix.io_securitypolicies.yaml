@@ -107,6 +107,14 @@ spec:
                     inheritGatewayTaint:
                       type: boolean
                       default: false
+                    keyMode:
+                      type: string
+                      enum: [ip, ip_ua, ip_header, cookie]
+                      default: ip
+                    keyHeader:
+                      type: string
+                    keyCookie:
+                      type: string
                     ttl:
                       type: string
                       default: 30m
@@ -118,6 +126,11 @@ spec:
                       type: integer
                       minimum: 0
                       default: 25
+                    noXdpBanCidrs:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
                     xdpBan:
                       type: object
                       properties:
@@ -127,6 +140,32 @@ spec:
                         ttl:
                           type: string
                           default: 15m
+                    responseFeedback:
+                      type: object
+                      properties:
+                        enabled:
+                          type: boolean
+                          default: false
+                        windowSecs:
+                          type: integer
+                          minimum: 5
+                          maximum: 3600
+                          default: 60
+                        notFoundThreshold:
+                          type: integer
+                          minimum: 0
+                          maximum: 10000
+                          default: 20
+                        authFailThreshold:
+                          type: integer
+                          minimum: 0
+                          maximum: 10000
+                          default: 10
+                        taintPoints:
+                          type: integer
+                          minimum: 1
+                          maximum: 100
+                          default: 5
                 waf:
                   type: object
                   properties:
@@ -157,6 +196,11 @@ spec:
                       items:
                         type: string
                         enum: [sqli, xss, path-traversal, rce, ssrf, java-rce, xxe-ssti, scanner]
+                    rulesetModes:
+                      type: object
+                      additionalProperties:
+                        type: string
+                        enum: [off, observe, enforce]
                     extraHeaders:
                       type: array
                       maxItems: 16
@@ -197,6 +241,17 @@ spec:
                           action:
                             type: string
                             enum: [block, honeypot, tarpit, observe]
+                          mode:
+                            type: string
+                            enum: [off, observe, enforce]
+                          samplePercent:
+                            type: integer
+                            minimum: 0
+                            maximum: 100
+                            default: 100
+                          expiresAt:
+                            type: string
+                            format: date-time
                     exclusions:
                       type: array
                       maxItems: 64
@@ -218,6 +273,9 @@ spec:
                           skipBody:
                             type: boolean
                             default: false
+                          expiresAt:
+                            type: string
+                            format: date-time
                     thresholds:
                       type: object
                       properties:
@@ -286,6 +344,12 @@ spec:
                           minimum: 1
                           maximum: 64
                           default: 4
+                    decoyPacks:
+                      type: array
+                      maxItems: 5
+                      items:
+                        type: string
+                        enum: [cloud-creds, k8s-secrets, git-devops, cms-admin, api-swagger]
                     decoys:
                       type: array
                       maxItems: 64

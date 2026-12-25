@@ -1,0 +1,191 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "rgnix built-in Fast-Path WAF, Active Honeypot Deception, Dual-Scope Taint Table, Multi-Replica Gossip, and L7-to-XDP Ban Overview",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "WAF Block Rate (/s)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(rate(rgnix_defense_evaluations_total{action=\"block\"}[5m]))",
+          "legendFormat": "block/s"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "title": "Honeypot + Decoy Rate (/s)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(rate(rgnix_defense_evaluations_total{action=~\"honeypot|decoy|tarpit\"}[5m]))",
+          "legendFormat": "deception/s"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "title": "Active Taint Entries",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(rgnix_defense_taint_entries)",
+          "legendFormat": "entries"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "id": 4,
+      "title": "Active Tarpit Streams",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(rgnix_defense_tarpit_active)",
+          "legendFormat": "tarpit"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "id": 5,
+      "title": "XDP Bans (5m)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(increase(rgnix_defense_xdp_bans_total[5m]))",
+          "legendFormat": "bans"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "id": 6,
+      "title": "Eval P99 Latency (us)",
+      "type": "stat",
+      "fieldConfig": { "defaults": { "unit": "µs" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rgnix_defense_eval_seconds_bucket[5m]))) * 1e6",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 7,
+      "title": "Defense Decisions by Action & Mode",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (mode, action) (rate(rgnix_defense_evaluations_total[5m]))",
+          "legendFormat": "{{mode}} / {{action}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 8,
+      "title": "Rule & Decoy Hits by Ruleset / Severity",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (ruleset, severity) (rate(rgnix_defense_rule_hits_total[5m]))",
+          "legendFormat": "{{ruleset}} ({{severity}})"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 9,
+      "title": "Dual-Scope Taint Table & Evictions",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (scope) (rgnix_defense_taint_entries)",
+          "legendFormat": "entries ({{scope}})"
+        },
+        {
+          "expr": "sum by (scope) (rate(rgnix_defense_taint_evictions_total[5m]))",
+          "legendFormat": "evictions/s ({{scope}})"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 10,
+      "title": "Multi-Replica Taint Gossip & Response Feedback",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (direction, result) (rate(rgnix_defense_gossip_packets_total[5m]))",
+          "legendFormat": "gossip {{direction}} {{result}}"
+        },
+        {
+          "expr": "sum by (reason) (rate(rgnix_defense_response_feedback_total[5m]))",
+          "legendFormat": "feedback {{reason}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "id": 11,
+      "title": "Honeypot Fallback, Tarpit Overflow & Forensic Drops",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (fallback) (rate(rgnix_defense_honeypot_fallback_total[5m]))",
+          "legendFormat": "hp_fallback {{fallback}}"
+        },
+        {
+          "expr": "sum(rate(rgnix_defense_tarpit_overflow_total[5m]))",
+          "legendFormat": "tarpit_overflow/s"
+        },
+        {
+          "expr": "sum(rate(rgnix_defense_forensic_dropped_total[5m]))",
+          "legendFormat": "forensic_dropped/s"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "id": 12,
+      "title": "Defense Evaluation Latency Quantiles (P50 / P95 / P99)",
+      "type": "timeseries",
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rgnix_defense_eval_seconds_bucket[5m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rgnix_defense_eval_seconds_bucket[5m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rgnix_defense_eval_seconds_bucket[5m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["rgnix", "waf", "honeypot", "security"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "rgnix Defense — Fast-Path WAF & Active Honeypot",
+  "uid": "rgnix-defense-waf-honeypot",
+  "version": 1
+}

@@ -2,16 +2,21 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PLUGIN_NAME="rgnix-traffic-experiment"
-PLUGIN_DIR="${ROOT_DIR}/.agents/plugins/${PLUGIN_NAME}"
 OUT_DIR="${ROOT_DIR}/dist"
-ARCHIVE="${OUT_DIR}/${PLUGIN_NAME}-plugin.tar.gz"
+PLUGINS=("rgnix-traffic-experiment" "rgnix-waf-defense")
 
-echo "Validating plugin bundle at ${PLUGIN_DIR}..."
-python3 - "${PLUGIN_DIR}" <<'PY'
+mkdir -p "${OUT_DIR}"
+
+for PLUGIN_NAME in "${PLUGINS[@]}"; do
+  PLUGIN_DIR="${ROOT_DIR}/.agents/plugins/${PLUGIN_NAME}"
+  ARCHIVE="${OUT_DIR}/${PLUGIN_NAME}-plugin.tar.gz"
+
+  echo "Validating plugin bundle at ${PLUGIN_DIR}..."
+  python3 - "${PLUGIN_DIR}" "${PLUGIN_NAME}" <<'PY'
 import json, pathlib, sys
 
 plugin_dir = pathlib.Path(sys.argv[1])
+plugin_name = sys.argv[2]
 required = [
     "plugin.json",
     "mcp_config.json",
@@ -20,7 +25,7 @@ required = [
     "README.md",
     "assets/logo.svg",
     "rules/AGENTS.md",
-    "skills/rgnix-traffic-experiment/SKILL.md",
+    f"skills/{plugin_name}/SKILL.md",
 ]
 for rel in required:
     p = plugin_dir / rel
@@ -34,7 +39,7 @@ allowed_keys = {
 manifest = json.loads((plugin_dir / "plugin.json").read_text())
 unknown = set(manifest.keys()) - allowed_keys
 assert not unknown, f"unknown top-level keys in plugin.json: {unknown}"
-assert manifest["name"] == "rgnix-traffic-experiment"
+assert manifest["name"] == plugin_name
 assert len(manifest.get("suggestedPrompts", [])) == 3
 assert (plugin_dir / manifest["logo"]).is_file(), "logo path does not exist"
 
@@ -48,26 +53,26 @@ for mcp_file in ("mcp_config.json", ".mcp.json"):
 
 # Validate Claude Code plugin manifest.
 cc = json.loads((plugin_dir / ".claude-plugin/plugin.json").read_text())
-assert cc["name"] == "rgnix-traffic-experiment"
+assert cc["name"] == plugin_name
 
 # Validate SKILL.md YAML frontmatter.
-skill_text = (plugin_dir / "skills/rgnix-traffic-experiment/SKILL.md").read_text()
+skill_text = (plugin_dir / f"skills/{plugin_name}/SKILL.md").read_text()
 assert skill_text.startswith("---\n"), "SKILL.md must start with YAML frontmatter"
 parts = skill_text.split("---\n", 2)
 assert len(parts) == 3, "SKILL.md frontmatter not properly terminated"
-assert "name: rgnix-traffic-experiment" in parts[1], "SKILL.md name mismatch"
+assert f"name: {plugin_name}" in parts[1], "SKILL.md name mismatch"
 assert "description:" in parts[1], "SKILL.md missing description"
 
 # Validate rules/AGENTS.md has no frontmatter (Antigravity plugin rule contract).
 rules_text = (plugin_dir / "rules/AGENTS.md").read_text()
 assert not rules_text.startswith("---\n"), "rules/AGENTS.md must be plain markdown without frontmatter"
 
-print("Plugin bundle manifest, MCP configs, rules, and SKILL.md validated OK.")
+print(f"Plugin bundle {plugin_name} manifest, MCP configs, rules, and SKILL.md validated OK.")
 PY
 
-mkdir -p "${OUT_DIR}"
-ARCHIVE_NAME="${PLUGIN_NAME}-plugin.tar.gz"
-tar -czf "${ARCHIVE}" -C "${ROOT_DIR}/.agents/plugins" "${PLUGIN_NAME}"
-(cd "${OUT_DIR}" && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
-echo "Packaged: ${ARCHIVE}"
-cat "${ARCHIVE}.sha256"
+  ARCHIVE_NAME="${PLUGIN_NAME}-plugin.tar.gz"
+  tar -czf "${ARCHIVE}" -C "${ROOT_DIR}/.agents/plugins" "${PLUGIN_NAME}"
+  (cd "${OUT_DIR}" && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+  echo "Packaged: ${ARCHIVE}"
+  cat "${ARCHIVE}.sha256"
+done

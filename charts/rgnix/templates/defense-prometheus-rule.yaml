@@ -1,0 +1,93 @@
+{{- if and .Values.metrics.defensePrometheusRule.enabled (not .Values.metrics.enabled) }}
+{{- fail "metrics.defensePrometheusRule.enabled requires metrics.enabled" }}
+{{- end }}
+{{- if and .Values.metrics.enabled .Values.metrics.defensePrometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-defense
+  labels:
+    app.kubernetes.io/name: rgnix
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: defense
+    {{- with .Values.metrics.defensePrometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: rgnix.defense.waf_honeypot
+      interval: 30s
+      rules:
+        - alert: RgnixDefenseBlockSpike
+          expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="block"}[5m])) > {{ .Values.metrics.defensePrometheusRule.blockRateThreshold | default 10 }}
+          for: 2m
+          labels:
+            severity: warning
+            component: rgnix-defense
+          annotations:
+            summary: "Elevated WAF block rate on route {{ "{{" }} $labels.route {{ "}}" }}"
+            description: "Route {{ "{{" }} $labels.route {{ "}}" }} is blocking {{ "{{" }} $value | printf \"%.2f\" {{ "}}" }} req/s. Inspect recent events via `rgnix defense events` to distinguish active attack from false positive."
+        - alert: RgnixDefenseHoneypotDiversionSpike
+          expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="honeypot"}[5m])) > {{ .Values.metrics.defensePrometheusRule.honeypotRateThreshold | default 5 }}
+          for: 2m
+          labels:
+            severity: warning
+            component: rgnix-defense
+          annotations:
+            summary: "High honeypot diversion rate on route {{ "{{" }} $labels.route {{ "}}" }}"
+            description: "Active attacker probing or decoy tripwires triggered {{ "{{" }} $value | printf \"%.2f\" {{ "}}" }} honeypot diversions/sec."
+        - alert: RgnixDefenseHoneypotFallbackActive
+          expr: sum by (fallback) (rate(rgnix_defense_honeypot_fallback_total[5m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+            component: rgnix-defense
+          annotations:
+            summary: "Honeypot backend unhealthy; defense falling back to {{ "{{" }} $labels.fallback {{ "}}" }}"
+            description: "The configured honeypot Service failed health checks; trapped traffic is using fail-closed fallback ({{ "{{" }} $labels.fallback {{ "}}" }})."
+        - alert: RgnixDefenseTarpitOverflow
+          expr: rate(rgnix_defense_tarpit_overflow_total[5m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+            component: rgnix-defense
+          annotations:
+            summary: "Defense tarpit concurrency budget saturated"
+            description: "Independent tarpit budget exhausted; excess trapped requests are failing closed to 403."
+        - alert: RgnixDefenseXdpBanStorm
+          expr: sum(rate(rgnix_defense_xdp_bans_total[5m])) > {{ .Values.metrics.defensePrometheusRule.xdpBanRateThreshold | default 2 }}
+          for: 2m
+          labels:
+            severity: critical
+            component: rgnix-defense
+          annotations:
+            summary: "Rapid L7-to-XDP dynamic IP banning detected"
+            description: "Verify no corporate/carrier NAT egress CIDR is missing from `taint.noXdpBanCidrs` or `bypassCidrs`. Use `rgnix defense taint clear --ip <addr>` to unban false positives."
+        - alert: RgnixDefenseTaintEvictionSurge
+          expr: sum by (scope) (rate(rgnix_defense_taint_evictions_total[5m])) > {{ .Values.metrics.defensePrometheusRule.taintEvictionRateThreshold | default 5 }}
+          for: 5m
+          labels:
+            severity: warning
+            component: rgnix-defense
+          annotations:
+            summary: "High taint table eviction rate (scope={{ "{{" }} $labels.scope {{ "}}" }})"
+            description: "Consider increasing `--taint-table-capacity` or switching noisy routes to `taint.scope: route`."
+        - alert: RgnixDefenseForensicDrops
+          expr: rate(rgnix_defense_forensic_dropped_total[5m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: rgnix-defense
+          annotations:
+            summary: "Forensic OTLP log rate limiter dropping defense events"
+            description: "Raise `forensic.maxEventsPerSecond` if full forensic capture is needed during an incident."
+        - alert: RgnixDefenseGossipInvalidPackets
+          expr: rate(rgnix_defense_gossip_packets_total{direction="received",result="invalid"}[5m]) > 0.1
+          for: 2m
+          labels:
+            severity: critical
+            component: rgnix-defense
+          annotations:
+            summary: "Invalid/unauthenticated taint gossip UDP packets detected"
+            description: "Check `--defense-gossip-secret-file` consistency across Gateway replicas or inspect cluster network for spoofed UDP traffic."
+{{- end }}

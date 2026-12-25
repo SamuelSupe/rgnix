@@ -1,6 +1,6 @@
 {
   "name": "rgnix-traffic-experiment",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Production traffic experimentation plugin for Kubernetes Gateways managed by rgnix (MCP server + AutoLoop SOP skill).",
   "author": {
     "name": "rgnix"

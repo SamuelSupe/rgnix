@@ -117,8 +117,12 @@ impl Handler for Admin {
                     | "/v1/simulate"
                     | "/v1/rollouts"
                     | "/v1/validate"
-                    | "/v1/validate-ingress" => path,
-                    "/v1/validate-gateway" => path,
+                    | "/v1/validate-ingress"
+                    | "/v1/validate-gateway" => path,
+                    "/v1/defense/taint" if session.req_header().method == http::Method::DELETE => {
+                        "defense/taint/clear"
+                    }
+                    "/v1/defense/taint" | "/v1/defense/events" => path,
                     _ => "unknown",
                 }
                 .to_string()
@@ -258,6 +262,94 @@ impl Admin {
         }
         let uri = &session.req_header().uri;
         let path = uri.path();
+        if path == "/v1/defense/taint" {
+            if !principal.global() {
+                return (
+                    403,
+                    json!({"error":"defense taint inspection requires global scope"}),
+                );
+            }
+            let args: BTreeMap<_, _> =
+                url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                    .into_owned()
+                    .collect();
+            return match session.req_header().method {
+                http::Method::GET => {
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(100);
+                    let entries = self.shared.taint.list_top(limit, std::time::Instant::now());
+                    let stats = self.shared.taint.stats();
+                    (
+                        200,
+                        json!({
+                            "stats": stats,
+                            "gossip_enabled": self.shared.taint_gossip.enabled,
+                            "gossip_peers": self.shared.taint_gossip.peers.len(),
+                            "entries": entries,
+                        }),
+                    )
+                }
+                http::Method::DELETE => {
+                    if !principal.writer() {
+                        return (
+                            403,
+                            json!({"error":"clearing taint entries requires a writer"}),
+                        );
+                    }
+                    let clear_all = args
+                        .get("all")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    let (cleared, xdp_unban_sent, ip_str, route_hash) = if clear_all {
+                        self.shared.response_feedback.clear_all();
+                        (self.shared.taint.clear_all(), false, None, None)
+                    } else if let Some(raw_ip) = args.get("ip") {
+                        let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
+                            return (400, json!({"error":"invalid ip query parameter"}));
+                        };
+                        let rh = match args.get("route_hash") {
+                            Some(s) => match s.parse::<u64>() {
+                                Ok(v) => Some(v),
+                                Err(_) => {
+                                    return (400, json!({"error":"invalid route_hash parameter"}));
+                                }
+                            },
+                            None => None,
+                        };
+                        self.shared.response_feedback.clear_ip(ip, rh);
+                        let n = self.shared.taint.clear_ip(ip, rh);
+                        let xdp = self.shared.ban_client.unban_ip(ip);
+                        (n, xdp, Some(ip.to_string()), rh)
+                    } else {
+                        return (400, json!({"error":"specify ?ip=<addr> or ?all=true"}));
+                    };
+                    let stats = self.shared.taint.stats();
+                    self.shared
+                        .telemetry
+                        .defense_taint_entries
+                        .with_label_values(&["gateway"])
+                        .set(stats.gateway_entries as i64);
+                    self.shared
+                        .telemetry
+                        .defense_taint_entries
+                        .with_label_values(&["route"])
+                        .set(stats.route_entries as i64);
+                    (
+                        200,
+                        json!({
+                            "cleared": cleared,
+                            "all": clear_all,
+                            "ip": ip_str,
+                            "route_hash": route_hash,
+                            "xdp_unban_sent": xdp_unban_sent,
+                            "stats": stats,
+                        }),
+                    )
+                }
+                _ => (405, json!({"error":"GET or DELETE required"})),
+            };
+        }
         if let Some(version) = path.strip_prefix("/v1/rollback/") {
             if session.req_header().method != http::Method::POST {
                 return (405, json!({"error":"rollback requires POST"}));
@@ -313,6 +405,33 @@ impl Admin {
             "/v1/backends" => backends(&snapshot),
             "/v1/history" if principal.global() => self.shared.history(),
             "/v1/history" => return (403, json!({"error":"history requires global scope"})),
+            "/v1/defense/events" if principal.global() => {
+                let args: BTreeMap<_, _> =
+                    url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                        .into_owned()
+                        .collect();
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(50);
+                let events = self.shared.forensic_ring.query(
+                    limit,
+                    args.get("route").map(String::as_str),
+                    args.get("action").map(String::as_str),
+                    args.get("ip").map(String::as_str),
+                );
+                json!({
+                    "count": events.len(),
+                    "capacity": self.shared.forensic_ring.capacity(),
+                    "events": events,
+                })
+            }
+            "/v1/defense/events" => {
+                return (
+                    403,
+                    json!({"error":"defense forensic events require global scope"}),
+                );
+            }
             "/v1/explain" => {
                 let args: BTreeMap<_, _> =
                     url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())

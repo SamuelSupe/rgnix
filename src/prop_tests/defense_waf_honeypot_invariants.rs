@@ -93,6 +93,7 @@ fn owasp_top10_detection_and_zero_false_positives() {
         rulesets: vec!["xss".into()],
         rule_ids: vec![],
         skip_body: false,
+        expires_at: None,
     });
     let compiled = policy.compile(Some("honeypot:8080".into()), None).unwrap();
 
@@ -743,9 +744,12 @@ fn mcp_and_cli_defense_write_guardrails_cas_patch_and_rollback() {
     assert!(names_ro.contains(&"rgnix_defense_inspect"));
     assert!(names_ro.contains(&"rgnix_defense_verify"));
     assert!(names_ro.contains(&"rgnix_defense_wait"));
+    assert!(names_ro.contains(&"rgnix_defense_taint_list"));
+    assert!(names_ro.contains(&"rgnix_defense_events"));
     assert!(!names_ro.contains(&"rgnix_defense_apply"));
     assert!(!names_ro.contains(&"rgnix_defense_patch"));
     assert!(!names_ro.contains(&"rgnix_defense_rollback"));
+    assert!(!names_ro.contains(&"rgnix_defense_taint_clear"));
 
     let call_ro = agent::handle_mcp_message(&json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -794,6 +798,7 @@ fn mcp_and_cli_defense_write_guardrails_cas_patch_and_rollback() {
     assert!(names_rw.contains(&"rgnix_defense_apply"));
     assert!(names_rw.contains(&"rgnix_defense_patch"));
     assert!(names_rw.contains(&"rgnix_defense_rollback"));
+    assert!(names_rw.contains(&"rgnix_defense_taint_clear"));
 
     // Writing outside allowlist must fail.
     let err_outside = agent::handle_mcp_message_with_guard(
@@ -927,6 +932,7 @@ fn mcp_and_cli_defense_write_guardrails_cas_patch_and_rollback() {
                                 severity: Severity::Critical,
                                 case_insensitive: true,
                                 action: Some("block".into()),
+                                ..Default::default()
                             }
                         },
                         {
@@ -1887,6 +1893,7 @@ fn prop_bug2_locked_gateway_merge_monotonically_non_weakening() {
                 severity: Severity::Critical,
                 case_insensitive: true,
                 action: Some("block".into()),
+                ..Default::default()
             });
 
             let mut rt = gw.clone();
@@ -2038,6 +2045,7 @@ fn prop_bug3_custom_rules_resist_encoding_and_action_lattice_never_downgrades() 
                 severity: Severity::High,
                 case_insensitive: true,
                 action: c.custom_act.map(str::to_owned),
+                ..Default::default()
             });
             let v = crate::defense::evaluate(
                 &pol.compile(Some("hp:80".into()), None).unwrap(),
@@ -2091,6 +2099,7 @@ fn prop_bug4_downgrade_guard_catches_every_weakening_mutation() {
                 severity: Severity::High,
                 case_insensitive: false,
                 action: None,
+                ..Default::default()
             });
             let mut after = base.clone();
             match axis {
@@ -2924,6 +2933,2910 @@ fn prop_inv_parse_ip_fast_exact_std_equivalence() {
             if fast != std_res {
                 return Err(format!(
                     "parse_ip_fast({s:?}) = {fast:?} != std = {std_res:?}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+fn make_req_raw(
+    ip: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> RequestData {
+    RequestData {
+        method: method.into(),
+        host: "app.example.test".into(),
+        path: path.into(),
+        query: query.into(),
+        headers: headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_owned()))
+            .collect::<BTreeMap<_, _>>()
+            .into(),
+        remote_addr: ip.into(),
+        body: body.map(|b| crate::body::BodyView {
+            bytes: bytes::Bytes::copy_from_slice(b),
+            complete: true,
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn two_node_udp_gossip_sync_and_tamper_replay_rejection() {
+    use crate::defense::gossip::{
+        DecodeError, GossipEvent, TaintGossip, decode_packet, encode_packet, now_unix_secs,
+        run_gossip_loop,
+    };
+    use crate::defense::taint::IpKey;
+
+    let secret = [0x42u8; 32];
+    let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let taint_a = Arc::new(TaintTable::with_cluster_key(256, secret));
+    let taint_b = Arc::new(TaintTable::with_cluster_key(256, secret));
+    let (gossip_a, rx_a) = TaintGossip::prepare(addr_a, addr_a.port(), vec![addr_b], &taint_a);
+    let (gossip_b, rx_b) = TaintGossip::prepare(addr_b, addr_b.port(), vec![addr_a], &taint_b);
+    let (stop_tx, stop_rx_a) = tokio::sync::watch::channel(false);
+    let stop_rx_b = stop_tx.subscribe();
+
+    let task_a = tokio::spawn(run_gossip_loop(
+        sock_a,
+        secret,
+        101,
+        taint_a.clone(),
+        gossip_a.peers.clone(),
+        rx_a,
+        None,
+        stop_rx_a,
+    ));
+    let task_b = tokio::spawn(run_gossip_loop(
+        sock_b,
+        secret,
+        202,
+        taint_b.clone(),
+        gossip_b.peers.clone(),
+        rx_b,
+        None,
+        stop_rx_b,
+    ));
+
+    let attacker: IpAddr = "198.51.100.44".parse().unwrap();
+    let now = Instant::now();
+    taint_a.record(
+        attacker,
+        0,
+        TaintScope::Gateway,
+        15,
+        TaintLevel::Trapped,
+        10,
+        25,
+        Duration::from_secs(300),
+        "dot-env",
+        now,
+    );
+
+    // Wait for node B to converge via authenticated UDP gossip.
+    let mut synced = false;
+    for _ in 0..50 {
+        if let Some(rec) = taint_b.lookup(attacker, 0, TaintScope::Gateway, false, Instant::now())
+            && rec.level == TaintLevel::Trapped
+            && rec.score >= 15
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(synced, "node B must receive trapped taint via UDP gossip");
+
+    // Tampered HMAC, wrong key, stale replay (>60s), and self-origin packets must all be rejected.
+    let rogue_ip: IpAddr = "203.0.113.199".parse().unwrap();
+    let now_u = now_unix_secs();
+    let ev = GossipEvent::Record {
+        scope: TaintScope::Gateway,
+        route_hash: 0,
+        ip: IpKey::from_ip(rogue_ip),
+        disc: 0,
+        level: TaintLevel::Banned,
+        score: 99,
+        ttl_secs: 600,
+    };
+    let mut bad_mac = encode_packet(&secret, 999, now_u, ev);
+    bad_mac[24] ^= 0x01;
+    assert_eq!(
+        decode_packet(&secret, 202, now_u, &bad_mac),
+        Err(DecodeError::InvalidMac)
+    );
+    let stale = encode_packet(&secret, 999, now_u - 120, ev);
+    assert_eq!(
+        decode_packet(&secret, 202, now_u, &stale),
+        Err(DecodeError::StaleTimestamp)
+    );
+    let self_pkt = encode_packet(&secret, 202, now_u, ev);
+    assert_eq!(
+        decode_packet(&secret, 202, now_u, &self_pkt),
+        Err(DecodeError::SelfOrigin)
+    );
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let _ = probe.send_to(&bad_mac, addr_b).await;
+    let _ = probe.send_to(&stale, addr_b).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        taint_b
+            .lookup(rogue_ip, 0, TaintScope::Gateway, false, Instant::now())
+            .is_none(),
+        "tampered/stale gossip packets must never poison taint table"
+    );
+
+    // Clearing the IP on node A must propagate ClearIp to node B too.
+    assert_eq!(taint_a.clear_ip(attacker, None), 1);
+    let mut cleared = false;
+    for _ in 0..50 {
+        if taint_b
+            .lookup(attacker, 0, TaintScope::Gateway, false, Instant::now())
+            .is_none()
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cleared, "ClearIp gossip must clear attacker on node B");
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::join!(task_a, task_b);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_admin_api_taint_list_clear_xdp_unban_and_forensic_events() {
+    use crate::defense::evaluate;
+    use crate::runtime::http::{Handler, Session as ServerSession};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Mock XDP Unix socket ban server recording POST /v1/bans and DELETE /v1/bans.
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("ban.sock");
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let xdp_ops: Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let xdp_ops_srv = xdp_ops.clone();
+    let xdp_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = unix_listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(100), s.read(&mut buf)).await
+                else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let txt = String::from_utf8_lossy(&raw).into_owned();
+            let first = txt.lines().next().unwrap_or("").to_owned();
+            let body = txt.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+            xdp_ops_srv.lock().unwrap().push((first, body));
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    // 2. Shared runtime state with read-only & writer admin bearer tokens + mock BanClient.
+    let snap = crate::model::RuntimeSnapshot::empty(vec![]);
+    let mut shared = (*crate::runtime::Shared::for_test(snap)).preview();
+    let (ban_client, ban_rx, ban_path) = crate::xdp::handoff::BanClient::spawn(Some(sock_path));
+    tokio::spawn(crate::xdp::handoff::BanClient::run_dispatcher(
+        ban_path.unwrap(),
+        ban_rx.unwrap(),
+    ));
+    shared.ban_client = ban_client;
+    let shared = Arc::new(shared);
+
+    let read_token = "rgnix-read-token-0123456789abcdef0123456789";
+    let write_token = "rgnix-write-token-0123456789abcdef0123456789";
+    let read_file = dir.path().join("read.tok");
+    let write_file = dir.path().join("write.tok");
+    std::fs::write(&read_file, read_token).unwrap();
+    std::fs::write(&write_file, write_token).unwrap();
+    let creds = crate::diagnostics::auth::Credentials::load(&crate::diagnostics::Options {
+        admin_token_file: Some(write_file.clone()),
+        admin_read_token_file: Some(read_file.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    shared
+        .controls
+        .active
+        .store(Arc::new(crate::controls::State {
+            credentials: creds,
+            tenant_policy: None,
+            digest: shared.controls.active.load().digest.clone(),
+            metrics: Default::default(),
+        }));
+
+    // Seed taint entry + redacted forensic event.
+    let fp_ip: IpAddr = "198.51.100.77".parse().unwrap();
+    shared.taint.record(
+        fp_ip,
+        0,
+        TaintScope::Gateway,
+        30,
+        TaintLevel::Banned,
+        10,
+        25,
+        Duration::from_secs(600),
+        "sqli",
+        Instant::now(),
+    );
+    let pol = full_owasp_policy(DefenseMode::Enforce);
+    let compiled = pol.compile(Some("hp:80".into()), None).unwrap();
+    let mut req = make_req_raw(
+        "198.51.100.77",
+        "GET",
+        "/api/search",
+        "q=1'+UNION+SELECT+1,2--",
+        &[("authorization", "Bearer super-secret-jwt-value")],
+        None,
+    );
+    req.host = "app.test".into();
+    let v = evaluate(
+        &compiled,
+        "prod/api",
+        &req,
+        Some("/api/search?q=1'+UNION+SELECT+1,2--"),
+        &shared.taint,
+        Instant::now(),
+    );
+    shared
+        .forensic_ring
+        .push(crate::defense::forensic::build_forensic_event(
+            "prod/api",
+            &req,
+            &v,
+            &pol.forensic,
+        ));
+
+    // 3. Spin up Admin HTTP server on loopback.
+    let admin = Arc::new(crate::diagnostics::Admin {
+        shared: shared.clone(),
+        audit: shared.audit.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let admin = admin.clone();
+            tokio::spawn(async move {
+                let svc =
+                    hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let admin = admin.clone();
+                        async move {
+                            let mut session = ServerSession::from_request(req);
+                            let (parts, body) = admin.response(&mut session).await.into_parts();
+                            Ok::<_, std::convert::Infallible>(http::Response::from_parts(
+                                parts,
+                                http_body_util::Full::new(bytes::Bytes::from(body)),
+                            ))
+                        }
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let admin_url = format!("http://{addr}");
+
+    // Read-only token can list taint entries & query redacted forensic events.
+    let listed = cli::admin_taint_list(&admin_url, Some(&read_file), None, 50).unwrap();
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["ip"], "198.51.100.77");
+    assert_eq!(listed["entries"][0]["level"], "banned");
+
+    let events = cli::admin_defense_events(
+        &admin_url,
+        Some(&read_file),
+        None,
+        20,
+        Some("prod/api"),
+        None,
+        Some("198.51.100.77"),
+    )
+    .unwrap();
+    assert_eq!(events["count"], 1);
+    let hdrs = events["events"][0]["headers"].as_str().unwrap();
+    assert!(
+        hdrs.contains("[REDACTED]"),
+        "Authorization must be redacted"
+    );
+    assert!(!hdrs.contains("super-secret-jwt-value"));
+
+    // Read-only token is FORBIDDEN (403) from clearing taint entries.
+    assert!(
+        cli::admin_taint_clear(
+            &admin_url,
+            Some(&read_file),
+            None,
+            Some("198.51.100.77"),
+            None,
+            false
+        )
+        .is_err()
+    );
+
+    // MCP read-only mode can call rgnix_defense_events and rgnix_defense_taint_list, NOT clear.
+    let ro_guard = WriteGuard::default();
+    let mcp_ev = crate::script::agent::handle_mcp_message_with_guard(
+        &json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_events",
+                "arguments": { "admin_url": admin_url, "token_file": read_file.to_str().unwrap() }
+            }
+        }),
+        &ro_guard,
+    )
+    .unwrap();
+    assert_eq!(mcp_ev["result"]["isError"], false);
+
+    // MCP write-enabled mode clears the IP -> local taint removed + XDP DELETE /v1/bans dispatched.
+    let rw_guard = WriteGuard::cli_default(false, None);
+    let mcp_clr = crate::script::agent::handle_mcp_message_with_guard(
+        &json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_taint_clear",
+                "arguments": {
+                    "admin_url": admin_url,
+                    "token_file": write_file.to_str().unwrap(),
+                    "ip": "198.51.100.77",
+                    "reason": "verified false positive customer NAT"
+                }
+            }
+        }),
+        &rw_guard,
+    )
+    .unwrap();
+    assert_eq!(mcp_clr["result"]["isError"], false);
+    let clr_json: serde_json::Value =
+        serde_json::from_str(mcp_clr["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(clr_json["cleared"], 1);
+    assert_eq!(clr_json["xdp_unban_sent"], true);
+    assert!(
+        shared
+            .taint
+            .lookup(fp_ip, 0, TaintScope::Gateway, false, Instant::now())
+            .is_none()
+    );
+
+    // Verify XDP socket received DELETE /v1/bans with 198.51.100.77/32.
+    let mut got_delete = false;
+    for _ in 0..40 {
+        if xdp_ops.lock().unwrap().iter().any(|(head, body)| {
+            head.starts_with("DELETE /v1/bans") && body.contains("198.51.100.77/32")
+        }) {
+            got_delete = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        got_delete,
+        "XDP socket must receive DELETE /v1/bans on untaint"
+    );
+
+    srv.abort();
+    xdp_srv.abort();
+}
+
+#[test]
+fn canary_rules_ruleset_observe_sampling_and_expires_at() {
+    use crate::defense::{evaluate, evaluate_at};
+
+    let now_u = 1_800_000_000u64;
+    let exp_iso = "2027-01-15T08:00:00Z"; // > now_u (~1800000000)
+    let exp_ts = crate::defense::waf::parse_rfc3339_unix(exp_iso).unwrap();
+
+    // 1. Canary custom rule (`mode: observe`) logs hit without blocking or tainting under Enforce.
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.waf.custom_rules.push(CustomRuleSpec {
+        id: "canary-0day".into(),
+        targets: vec!["query".into()],
+        pattern: "canary_probe_xyz".into(),
+        score: 25,
+        severity: Severity::Critical,
+        case_insensitive: true,
+        action: Some("block".into()),
+        mode: Some(DefenseMode::Observe),
+        sample_percent: 100,
+        expires_at: Some(exp_iso.into()),
+    });
+    pol.waf.exclusions.push(ExclusionSpec {
+        path_prefix: Some("/api/legacy".into()),
+        target: Some("query".into()),
+        rulesets: vec!["sqli".into()],
+        rule_ids: vec![],
+        skip_body: false,
+        expires_at: Some(exp_iso.into()),
+    });
+    let compiled = pol.compile(Some("hp:80".into()), None).unwrap();
+    let tt = TaintTable::new(64);
+    let ip: IpAddr = "198.51.100.12".parse().unwrap();
+
+    // Before expiry: canary custom rule observes (does NOT block, does NOT taint).
+    let req_canary = make_req_raw(
+        "198.51.100.12",
+        "GET",
+        "/api/v1/items",
+        "x=canary_probe_xyz",
+        &[],
+        None,
+    );
+    let v_obs = evaluate_at(
+        &compiled,
+        "r1",
+        &req_canary,
+        None,
+        &tt,
+        Instant::now(),
+        exp_ts - 60,
+    );
+    assert_eq!(v_obs.effective_action, DefenseAction::Observe);
+    assert!(v_obs.hits.iter().any(|h| h.id == "canary-0day"));
+    assert!(v_obs.forensic_triggered);
+    assert!(
+        tt.lookup(ip, 0, TaintScope::Gateway, false, Instant::now())
+            .is_none(),
+        "canary observe rule must not taint client IP"
+    );
+
+    // After expiry: custom rule automatically stops firing!
+    let v_exp = evaluate_at(
+        &compiled,
+        "r1",
+        &req_canary,
+        None,
+        &tt,
+        Instant::now(),
+        exp_ts + 1,
+    );
+    assert_eq!(v_exp.effective_action, DefenseAction::Allow);
+    assert!(v_exp.hits.is_empty());
+
+    // Exclusion expiresAt: before expiry `/api/legacy?q=1' OR 1=1--` is excluded; after expiry it is caught!
+    let req_ex = make_req_raw(
+        "198.51.100.13",
+        "GET",
+        "/api/legacy",
+        "q=1' OR 1=1--",
+        &[],
+        None,
+    );
+    let v_ex_before = evaluate_at(
+        &compiled,
+        "r1",
+        &req_ex,
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+        exp_ts - 60,
+    );
+    assert!(
+        !v_ex_before.hits.iter().any(|h| h.ruleset == "sqli"),
+        "active exclusion must suppress sqli on arg:q"
+    );
+    let v_ex_after = evaluate_at(
+        &compiled,
+        "r1",
+        &req_ex,
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+        exp_ts + 1,
+    );
+    assert!(
+        v_ex_after.hits.iter().any(|h| h.ruleset == "sqli"),
+        "expired exclusion must stop suppressing sqli"
+    );
+
+    // 2. Deterministic samplePercent=50 splits traffic cleanly and samplePercent=0 never fires.
+    let mut pol_samp = full_owasp_policy(DefenseMode::Enforce);
+    pol_samp.waf.custom_rules.push(CustomRuleSpec {
+        id: "samp-50".into(),
+        targets: vec!["path".into()],
+        pattern: "probe_sample".into(),
+        score: 20,
+        mode: Some(DefenseMode::Observe),
+        sample_percent: 50,
+        ..Default::default()
+    });
+    let comp_samp = pol_samp.compile(None, None).unwrap();
+    let mut hits = 0usize;
+    for i in 0..200 {
+        let req = make_req_raw(
+            &format!("198.51.100.{}", (i % 200) + 1),
+            "GET",
+            &format!("/probe_sample/{i}"),
+            "",
+            &[],
+            None,
+        );
+        if !evaluate_at(
+            &comp_samp,
+            "r1",
+            &req,
+            None,
+            &TaintTable::new(64),
+            Instant::now(),
+            now_u,
+        )
+        .hits
+        .is_empty()
+        {
+            hits += 1;
+        }
+    }
+    assert!(
+        (60..=140).contains(&hits),
+        "50% sampling should hit ~100/200 requests, got {hits}"
+    );
+
+    // 3. Per-ruleset `ruleset_modes`: sqli in observe while xss still enforces!
+    let mut pol_rm = full_owasp_policy(DefenseMode::Enforce);
+    pol_rm
+        .waf
+        .ruleset_modes
+        .insert("sqli".into(), DefenseMode::Observe);
+    let comp_rm = pol_rm.compile(Some("hp:80".into()), None).unwrap();
+    let sqli_v = evaluate(
+        &comp_rm,
+        "r1",
+        &make_req_raw(
+            "198.51.100.20",
+            "GET",
+            "/items",
+            "id=1'+UNION+SELECT+1--",
+            &[],
+            None,
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert_eq!(sqli_v.effective_action, DefenseAction::Observe);
+    assert!(sqli_v.hits.iter().any(|h| h.ruleset == "sqli"));
+    let xss_v = evaluate(
+        &comp_rm,
+        "r1",
+        &make_req_raw(
+            "198.51.100.21",
+            "GET",
+            "/items",
+            "q=<script>alert(1)</script>",
+            &[],
+            None,
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert!(xss_v.effective_action.is_intervening());
+
+    // 4. Downgrade guard catches weakening rulesetModes, samplePercent, expiresAt, decoyPacks, responseFeedback, noXdpBanCidrs.
+    let mut base = full_owasp_policy(DefenseMode::Enforce);
+    base.taint.response_feedback.enabled = true;
+    base.deception.decoy_packs = vec!["cloud-creds".into(), "git-devops".into()];
+    base.waf.custom_rules.push(CustomRuleSpec {
+        id: "r-lock".into(),
+        targets: vec!["all".into()],
+        pattern: "bad_sig".into(),
+        score: 20,
+        sample_percent: 100,
+        ..Default::default()
+    });
+    for mut_idx in 0..6 {
+        let mut after = base.clone();
+        match mut_idx {
+            0 => {
+                after
+                    .waf
+                    .ruleset_modes
+                    .insert("sqli".into(), DefenseMode::Observe);
+            }
+            1 => after.waf.custom_rules[0].sample_percent = 50,
+            2 => after.waf.custom_rules[0].expires_at = Some(exp_iso.into()),
+            3 => {
+                after.deception.decoy_packs.pop();
+            }
+            4 => after.taint.response_feedback.enabled = false,
+            _ => after.taint.no_xdp_ban_cidrs.push("100.64.0.0/10".into()),
+        }
+        let d = cli::diff_policies(&base, &after);
+        assert!(
+            d.is_downgrade,
+            "mutation {mut_idx} must be flagged as downgrade"
+        );
+    }
+}
+
+#[test]
+fn multi_doc_yaml_verify_inspect_and_minimal_exclusion_suggestion() {
+    // 1. Real multi-doc example file (ReferenceGrant + Gateway SecurityPolicy + Route SecurityPolicy + RBAC Role).
+    let example_path = std::path::Path::new("examples/security-policy-waf-honeypot.yaml");
+    let manifest = cli::load_policy_manifest(example_path).unwrap();
+    assert_eq!(manifest.policies.len(), 2);
+    assert_eq!(manifest.reference_grants.len(), 1);
+    assert!(manifest.ignored_kinds.iter().any(|k| k == "Role"));
+
+    let rep = cli::verify_manifest(&manifest, None, &[], &[]);
+    assert!(
+        rep.ok,
+        "example multi-doc manifest must verify cleanly: {:?}",
+        rep.diagnostics
+    );
+    assert_eq!(rep.policies_verified.len(), 2);
+
+    let inspected = cli::inspect_file(example_path, None).unwrap();
+    assert_eq!(inspected["kind"], "MultiDocumentSecurityPolicyBundle");
+    assert_eq!(inspected["count"], 2);
+
+    // 2. Multi-doc bundle with Route trying to weaken locked Gateway must fail verification.
+    let bad_multi = r#"
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata: { name: gw, namespace: edge }
+spec:
+  targetRefs: [{ kind: Gateway, name: edge }]
+  locked: true
+  mode: enforce
+  waf: { rulesets: [sqli, xss] }
+---
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata: { name: rt, namespace: edge }
+spec:
+  targetRefs: [{ kind: HTTPRoute, name: app }]
+  mode: observe
+"#;
+    let bad_m = cli::parse_policy_documents(bad_multi).unwrap();
+    let bad_rep = cli::verify_manifest(&bad_m, None, &[], &[]);
+    assert!(!bad_rep.ok);
+    assert!(
+        bad_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("PolicyLocked")),
+        "expected PolicyLocked diagnostic: {:?}",
+        bad_rep.diagnostics
+    );
+
+    // 3. Minimal exclusion auto-suggestion heals a benign false positive without weakening attacks!
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.waf.thresholds.block = 8;
+    let benign = vec![cli::CorpusSample {
+        name: "rich-text-editor".into(),
+        method: "POST".into(),
+        path: "/api/v1/articles".into(),
+        headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+        body: r#"{"title":"Guide","body_html":"<script>console.log('demo')</script>"}"#.into(),
+        ..Default::default()
+    }];
+    let attacks = vec![cli::CorpusSample {
+        name: "sqli-attack".into(),
+        method: "GET".into(),
+        path: "/api/v1/articles?id=1'+UNION+SELECT+1,2--".into(),
+        ..Default::default()
+    }];
+    let fp_rep = cli::verify_policy(&pol, None, &benign, &attacks);
+    assert!(!fp_rep.ok);
+    assert_eq!(fp_rep.false_positives, 1);
+    assert_eq!(fp_rep.suggested_exclusions.len(), 1);
+    let sug = &fp_rep.suggested_exclusions[0];
+    assert_eq!(sug.path_prefix.as_deref(), Some("/api/v1/articles"));
+    assert_eq!(sug.target.as_deref(), Some("json:/body_html"));
+    assert!(!sug.rule_ids.is_empty());
+
+    // Applying the suggested minimal exclusion makes benign pass AND keeps attack blocked!
+    pol.waf.exclusions.push(sug.clone());
+    let healed = cli::verify_policy(&pol, None, &benign, &attacks);
+    assert!(
+        healed.ok,
+        "suggested exclusion should heal FP: {:?}",
+        healed.diagnostics
+    );
+    assert_eq!(healed.false_positives, 0);
+    assert_eq!(healed.attacks_detected, 1);
+}
+
+#[test]
+fn stateless_hmac_canary_cookie_tracks_attacker_across_ips() {
+    use crate::defense::evaluate_at;
+
+    let now_u = 1_800_000_000u64;
+    let cluster_key = [0x99u8; 32];
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    let compiled = pol.compile(Some("honeypot:8080".into()), None).unwrap();
+    let tt = TaintTable::with_cluster_key(128, cluster_key);
+
+    // 1. Attacker from IP A hits /.env decoy -> receives HMAC-signed rgnix_canary cookie.
+    let mut v_decoy = evaluate_at(
+        &compiled,
+        "r1",
+        &make_req_raw("198.51.100.10", "GET", "/.env", "", &[], None),
+        None,
+        &tt,
+        Instant::now(),
+        now_u,
+    );
+    assert_eq!(v_decoy.effective_action, DefenseAction::Decoy);
+    let reply = v_decoy.take_decoy_reply().expect("decoy reply");
+    let set_cookie = reply
+        .headers
+        .iter()
+        .find(|(k, _, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v, _)| v.clone())
+        .expect("canary set-cookie");
+    let cookie_kv = set_cookie.split(';').next().unwrap().to_owned();
+    assert!(cookie_kv.starts_with("rgnix_canary=cnry_"));
+
+    // 2. Attacker rotates to brand-new IP B and sends a completely CLEAN request carrying the canary cookie.
+    let v_new_ip = evaluate_at(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "203.0.113.99",
+            "GET",
+            "/api/v1/orders",
+            "",
+            &[("cookie", &cookie_kv)],
+            None,
+        ),
+        None,
+        &tt,
+        Instant::now(),
+        now_u + 120,
+    );
+    assert_eq!(v_new_ip.effective_action, DefenseAction::Honeypot);
+    assert!(v_new_ip.was_trapped);
+    assert!(v_new_ip.tags.contains("canary"));
+    assert!(v_new_ip.tags.contains("trapped"));
+    // New IP B must now be tainted in TaintTable too (even if attacker drops the cookie next!).
+    let new_ip: IpAddr = "203.0.113.99".parse().unwrap();
+    assert_eq!(
+        tt.lookup(new_ip, 0, TaintScope::Gateway, false, Instant::now())
+            .unwrap()
+            .level,
+        TaintLevel::Trapped
+    );
+
+    // 3. Forged canary cookie (tampered hex char) from innocent IP C must NOT trap.
+    let mut forged = cookie_kv.clone();
+    let last = forged.pop().unwrap();
+    forged.push(if last == '0' { '1' } else { '0' });
+    let v_forged = evaluate_at(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "203.0.113.100",
+            "GET",
+            "/api/v1/orders",
+            "",
+            &[("cookie", &forged)],
+            None,
+        ),
+        None,
+        &tt,
+        Instant::now(),
+        now_u + 120,
+    );
+    assert_eq!(v_forged.effective_action, DefenseAction::Allow);
+    assert!(!v_forged.was_trapped);
+}
+
+#[test]
+fn nat_composite_taint_keys_no_xdp_ban_cidrs_and_response_feedback() {
+    use crate::defense::evaluate;
+    use crate::defense::taint::{FeedbackTrigger, ResponseFeedbackTracker, TaintKeyMode};
+
+    // 1. Shared NAT IP with `keyMode: ip_ua` isolates attacker UA from benign user behind same NAT!
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.taint.key_mode = TaintKeyMode::IpUa;
+    pol.taint.xdp_ban.enabled = true;
+    pol.taint.no_xdp_ban_cidrs = vec!["198.51.100.0/24".into()];
+    pol.taint.ban_score = 15;
+    let compiled = pol.compile(Some("hp:80".into()), None).unwrap();
+    let tt = TaintTable::new(128);
+
+    // Attacker behind NAT IP 198.51.100.5 triggers SQLi+RCE (Banned), yet NO XDP ban emitted (NAT protected!).
+    let v_atk = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "198.51.100.5",
+            "GET",
+            "/api/items",
+            "id=1'+UNION+SELECT+1--&cmd=;cat+/etc/passwd",
+            &[("user-agent", "EvilBot/1.0")],
+            None,
+        ),
+        None,
+        &tt,
+        Instant::now(),
+    );
+    assert_eq!(v_atk.effective_action, DefenseAction::Block);
+    assert_eq!(v_atk.taint_level, TaintLevel::Banned);
+    assert!(
+        !v_atk.should_emit_xdp_ban,
+        "NAT CIDR in noXdpBanCidrs must suppress host-wide XDP ban"
+    );
+
+    // Benign colleague behind the EXACT SAME NAT IP 198.51.100.5 with Mozilla UA is NOT blocked!
+    let v_benign = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "198.51.100.5",
+            "GET",
+            "/api/items",
+            "page=1",
+            &[("user-agent", "Mozilla/5.0 Chrome/130.0")],
+            None,
+        ),
+        None,
+        &tt,
+        Instant::now(),
+    );
+    assert_eq!(v_benign.effective_action, DefenseAction::Allow);
+
+    // Attacker OUTSIDE noXdpBanCidrs DOES emit XDP ban!
+    let v_ext = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "203.0.113.88",
+            "GET",
+            "/api/items",
+            "id=1'+UNION+SELECT+1--&cmd=;cat+/etc/passwd",
+            &[("user-agent", "EvilBot/1.0")],
+            None,
+        ),
+        None,
+        &tt,
+        Instant::now(),
+    );
+    assert!(v_ext.should_emit_xdp_ban);
+
+    // 2. Cookie key mode tracks session cookie across IP hops.
+    let mut pol_ck = full_owasp_policy(DefenseMode::Enforce);
+    pol_ck.taint.key_mode = TaintKeyMode::Cookie;
+    pol_ck.taint.key_cookie = Some("sid".into());
+    pol_ck.deception.decoy_packs = vec!["git-devops".into()];
+    let comp_ck = pol_ck.compile(Some("hp:80".into()), None).unwrap();
+    let tt_ck = TaintTable::new(128);
+    let _ = evaluate(
+        &comp_ck,
+        "r1",
+        &make_req_raw(
+            "198.51.100.2",
+            "GET",
+            "/.git/config",
+            "",
+            &[("cookie", "sid=attacker-sess")],
+            None,
+        ),
+        None,
+        &tt_ck,
+        Instant::now(),
+    );
+    let v_hop = evaluate(
+        &comp_ck,
+        "r1",
+        &make_req_raw(
+            "203.0.113.77",
+            "GET",
+            "/api/orders",
+            "",
+            &[("cookie", "sid=attacker-sess")],
+            None,
+        ),
+        None,
+        &tt_ck,
+        Instant::now(),
+    );
+    assert_eq!(v_hop.effective_action, DefenseAction::Honeypot);
+
+    // 3. Response-phase 404 directory scan & 401/403 auth bruteforce feedback tracker.
+    let tracker = ResponseFeedbackTracker::default();
+    let scan_ip: IpAddr = "203.0.113.66".parse().unwrap();
+    let t0 = Instant::now();
+    for i in 0..19 {
+        assert_eq!(
+            tracker.observe(
+                TaintScope::Gateway,
+                0,
+                scan_ip,
+                404,
+                Duration::from_secs(60),
+                20,
+                5,
+                t0 + Duration::from_millis(i),
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        tracker.observe(
+            TaintScope::Gateway,
+            0,
+            scan_ip,
+            404,
+            Duration::from_secs(60),
+            20,
+            5,
+            t0 + Duration::from_millis(20),
+        ),
+        Some(FeedbackTrigger::NotFoundBurst)
+    );
+    for i in 0..4 {
+        assert_eq!(
+            tracker.observe(
+                TaintScope::Gateway,
+                0,
+                scan_ip,
+                401,
+                Duration::from_secs(60),
+                20,
+                5,
+                t0 + Duration::from_millis(i),
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        tracker.observe(
+            TaintScope::Gateway,
+            0,
+            scan_ip,
+            403,
+            Duration::from_secs(60),
+            20,
+            5,
+            t0 + Duration::from_millis(5),
+        ),
+        Some(FeedbackTrigger::AuthFailBurst)
+    );
+}
+
+#[test]
+fn expanded_waf_json_keys_depth_overflow_multipart_upload_grpc_and_decoy_packs() {
+    use crate::defense::evaluate;
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.waf.paranoia_level = 2;
+    pol.deception.decoy_packs = crate::defense::deception::ALL_DECOY_PACKS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let compiled = pol.compile(Some("hp:80".into()), None).unwrap();
+
+    // 1. SQLi hidden inside a JSON object KEY (not value).
+    let json_key_req = make_req_raw(
+        "198.51.100.31",
+        "POST",
+        "/api/v1/filter",
+        "",
+        &[("content-type", "application/json")],
+        Some(br#"{"1' UNION SELECT password FROM users--": "benign"}"#),
+    );
+    let v_jk = evaluate(
+        &compiled,
+        "r1",
+        &json_key_req,
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert!(
+        v_jk.hits
+            .iter()
+            .any(|h| h.field.starts_with("json_key:") && h.ruleset == "sqli"),
+        "JSON object key SQLi must be detected: {:?}",
+        v_jk.hits
+    );
+
+    // 2. Deeply nested JSON (> 16 levels) triggers PL2 WAF-EVASION-002 json_depth_overflow.
+    let deep = format!("{}1{}", "{\"a\":".repeat(20), "}".repeat(20));
+    let deep_req = make_req_raw(
+        "198.51.100.32",
+        "POST",
+        "/api/v1/filter",
+        "",
+        &[("content-type", "application/json")],
+        Some(deep.as_bytes()),
+    );
+    let v_deep = evaluate(
+        &compiled,
+        "r1",
+        &deep_req,
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert!(v_deep.tags.contains("json_depth_overflow"));
+    assert!(v_deep.hits.iter().any(|h| h.id == "WAF-EVASION-002"));
+
+    // 3. Multipart upload with dangerous double-extension & path traversal vs benign PDF.
+    let mp_evil = b"--b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"avatar.php.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n<?php echo 1; ?>\r\n--b1--\r\n";
+    let v_mp = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "198.51.100.33",
+            "POST",
+            "/api/upload",
+            "",
+            &[("content-type", "multipart/form-data; boundary=b1")],
+            Some(mp_evil),
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert!(v_mp.tags.contains("upload"));
+    assert!(v_mp.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"));
+
+    let mp_ok = b"--b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report-2026.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7\r\n--b1--\r\n";
+    let v_mp_ok = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "198.51.100.34",
+            "POST",
+            "/api/upload",
+            "",
+            &[("content-type", "multipart/form-data; boundary=b1")],
+            Some(mp_ok),
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert_eq!(v_mp_ok.effective_action, DefenseAction::Allow);
+
+    // 4. Binary application/grpc body is skipped cleanly by default (no binary protobuf FP).
+    let grpc_bin = b"\x00\x00\x00\x00\x12\x0a\x10' OR 1=1--<script>";
+    let v_grpc = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "198.51.100.35",
+            "POST",
+            "/orders.v1.OrderService/GetOrder",
+            "",
+            &[("content-type", "application/grpc")],
+            Some(grpc_bin),
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert_eq!(v_grpc.effective_action, DefenseAction::Allow);
+
+    // 5. All 5 decoy packs trap their signature paths.
+    for path in [
+        "/.aws/credentials",
+        "/.kube/config",
+        "/.git/config",
+        "/wp-login.php",
+        "/actuator/env",
+    ] {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req_raw("198.51.100.40", "GET", path, "", &[], None),
+            None,
+            &TaintTable::new(64),
+            Instant::now(),
+        );
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Decoy,
+            "decoy pack path {path} must trigger Decoy"
+        );
+    }
+}
+
+#[test]
+fn prop_inv_gossip_packet_roundtrip_and_hmac_tamper_resistance() {
+    use crate::defense::gossip::{GOSSIP_PACKET_LEN, GossipEvent, decode_packet, encode_packet};
+    use crate::defense::taint::IpKey;
+
+    forall(
+        "inv_gossip_packet_roundtrip_and_hmac_tamper_resistance",
+        cases(256),
+        |rng| {
+            let op_kind = rng.range_u64(0, 3) as u8;
+            let origin = rng.next_u64().max(2);
+            let ts = 1_800_000_000 + rng.range_u64(0, 10_000);
+            let flip_byte = rng.range_u64(0, (GOSSIP_PACKET_LEN - 1) as u64) as usize;
+            let flip_bit = 1u8 << (rng.range_u64(0, 7) as u8);
+            (op_kind, origin, (ts, flip_byte, flip_bit))
+        },
+        |&(op_kind, origin, (ts, flip_byte, flip_bit))| {
+            let secret = [0x5au8; 32];
+            let local_origin = 1u64;
+            let ev = match op_kind {
+                0 => GossipEvent::Record {
+                    scope: TaintScope::Gateway,
+                    route_hash: 0,
+                    ip: IpKey::V4(0xc633_6401),
+                    disc: 0xdead_beef_cafe_babe,
+                    level: TaintLevel::Trapped,
+                    score: 18,
+                    ttl_secs: 1800,
+                },
+                1 => GossipEvent::Record {
+                    scope: TaintScope::Route,
+                    route_hash: 0x1234_5678_9abc_def0,
+                    ip: IpKey::V6Prefix64(0x2001_0db8_0000_0001),
+                    disc: 0,
+                    level: TaintLevel::Banned,
+                    score: 40,
+                    ttl_secs: 900,
+                },
+                2 => GossipEvent::ClearIp {
+                    ip: IpKey::V4(0xcb00_7105),
+                    route_hash: Some(42),
+                },
+                _ => GossipEvent::ClearAll,
+            };
+            let pkt = encode_packet(&secret, origin, ts, ev);
+            let decoded = decode_packet(&secret, local_origin, ts, &pkt)
+                .map_err(|e| format!("valid packet rejected: {e:?}"))?;
+            if decoded != ev {
+                return Err(format!("roundtrip mismatch: {decoded:?} != {ev:?}"));
+            }
+            let mut tampered = pkt;
+            tampered[flip_byte] ^= flip_bit;
+            if decode_packet(&secret, local_origin, ts, &tampered).is_ok() {
+                return Err(format!(
+                    "bitflip at byte {flip_byte} mask {flip_bit:#x} bypassed HMAC!"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_inv_canary_cookie_unforgeable_and_ttl_bounded() {
+    use crate::defense::gossip::{sign_canary_token_with_nonce, verify_canary_token};
+
+    forall(
+        "inv_canary_cookie_unforgeable_and_ttl_bounded",
+        cases(256),
+        |rng| {
+            let name = format!("cnry_{}", rng.ascii_string(b"abcdef0123456789", 2, 10));
+            let ts = 1_800_000_000 + rng.range_u64(0, 100_000);
+            let nonce = rng.next_u64();
+            (name, ts, nonce)
+        },
+        |(name, ts, nonce)| {
+            let secret = [0x33u8; 32];
+            let wrong_secret = [0x34u8; 32];
+            let tok = sign_canary_token_with_nonce(&secret, name, *ts, *nonce);
+            if !verify_canary_token(&secret, name, &tok, *ts + 10, 600) {
+                return Err(format!("valid canary token {tok:?} failed verify"));
+            }
+            if verify_canary_token(&wrong_secret, name, &tok, *ts + 10, 600) {
+                return Err("canary token verified under wrong secret".into());
+            }
+            if verify_canary_token(&secret, "other_cookie", &tok, *ts + 10, 600) {
+                return Err("canary token verified under different cookie name".into());
+            }
+            if verify_canary_token(&secret, name, &tok, *ts + 601, 600) {
+                return Err("expired canary token verified past max_age".into());
+            }
+            // Flip last hex digit -> must fail HMAC.
+            let mut bad = tok.clone();
+            let c = bad.pop().unwrap();
+            bad.push(if c == 'a' { 'b' } else { 'a' });
+            if verify_canary_token(&secret, name, &bad, *ts + 10, 600) {
+                return Err(format!("tampered canary token {bad:?} passed verify"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn security_audit_bypasses_fixed_multipart_cookie_ct_json_depth_and_locks() {
+    use crate::defense::{
+        evaluate, evaluate_at,
+        gossip::{
+            derive_canary_key, derive_gossip_key, sign_canary_token_with_nonce, verify_canary_token,
+        },
+        taint::{
+            FeedbackTrigger, IpKey, ResponseFeedbackTracker, TaintKeyMode, discriminator_hash,
+        },
+    };
+
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.waf.paranoia_level = 2;
+    pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    let compiled = pol.compile(Some("hp:80".into()), None).unwrap();
+
+    // 1. SEC-4: Multipart bypasses (RFC 5987 filename*=, percent-encoding, double filename=, trailing dot/space, 200 blank lines).
+    let multipart_evasions: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "rfc5987",
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''shell.php\r\n\r\nx\r\n--b--\r\n".to_vec(),
+        ),
+        (
+            "percent-encoded-ext",
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"avatar.%70hp.jpg\"\r\n\r\nx\r\n--b--\r\n".to_vec(),
+        ),
+        (
+            "percent-encoded-traversal",
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''..%2f..%2fetc%2fcron.d%2fpwn\r\n\r\nx\r\n--b--\r\n".to_vec(),
+        ),
+        (
+            "dual-filename-param",
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"ok.txt\"; filename=\"evil.jsp\"\r\n\r\nx\r\n--b--\r\n".to_vec(),
+        ),
+        (
+            "trailing-dot-space",
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"shell.php. \"\r\n\r\nx\r\n--b--\r\n".to_vec(),
+        ),
+        (
+            "200-blank-lines-prefix",
+            format!(
+                "--b\r\n{}Content-Disposition: form-data; name=\"f\"; filename=\"late.aspx\"\r\n\r\nx\r\n--b--\r\n",
+                "\r\n".repeat(200)
+            )
+            .into_bytes(),
+        ),
+    ];
+    for (label, body) in multipart_evasions {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req_raw(
+                "198.51.100.51",
+                "POST",
+                "/upload",
+                "",
+                &[("content-type", "multipart/form-data; boundary=b")],
+                Some(&body),
+            ),
+            None,
+            &TaintTable::new(64),
+            Instant::now(),
+        );
+        assert!(
+            v.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+            "multipart evasion {label} bypassed WAF-UPLOAD-001: {:?}",
+            v.hits
+        );
+    }
+
+    // 2. SEC-5: Duplicate-cookie shadowing (`Cookie: rgnix_canary=bogus; rgnix_canary=cnry_REAL` & HTTP/2 multi-Cookie headers).
+    let now_u = 1_800_000_000u64;
+    let tt = TaintTable::with_cluster_key(128, [0x77u8; 32]);
+    let real_tok = sign_canary_token_with_nonce(tt.cluster_key(), "rgnix_canary", now_u, 99);
+    let mut multi_hdr = BTreeMap::new();
+    multi_hdr.insert(
+        "cookie".into(),
+        vec![
+            "rgnix_canary=bogus_shadow".into(),
+            format!("session=abc; rgnix_canary={real_tok}"),
+        ],
+    );
+    let req_dup_cookie = RequestData {
+        method: "GET".into(),
+        host: "app.example.test".into(),
+        path: "/api/orders".into(),
+        headers: crate::script::RequestHeaders::from_multi(multi_hdr),
+        remote_addr: "203.0.113.150".into(),
+        ..Default::default()
+    };
+    let v_ck = evaluate_at(
+        &compiled,
+        "r1",
+        &req_dup_cookie,
+        None,
+        &tt,
+        Instant::now(),
+        now_u + 30,
+    );
+    assert_eq!(v_ck.effective_action, DefenseAction::Honeypot);
+    assert!(v_ck.tags.contains("canary"));
+
+    // 3. SEC-8: Multiple `Content-Type` headers smuggling `image/png` after `application/json` MUST NOT skip WAF.
+    let mut ct_smuggle = BTreeMap::new();
+    ct_smuggle.insert(
+        "content-type".into(),
+        vec!["application/json".into(), "image/png".into()],
+    );
+    let req_ct = RequestData {
+        method: "POST".into(),
+        host: "app.example.test".into(),
+        path: "/api/orders".into(),
+        headers: crate::script::RequestHeaders::from_multi(ct_smuggle),
+        remote_addr: "203.0.113.151".into(),
+        body: Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from_static(
+                br#"{"q":"1' UNION SELECT password FROM users--","cmd":";cat /etc/passwd"}"#,
+            ),
+            complete: true,
+        }),
+        ..Default::default()
+    };
+    let v_ct = evaluate(
+        &compiled,
+        "r1",
+        &req_ct,
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert_eq!(
+        v_ct.effective_action,
+        DefenseAction::Block,
+        "multi Content-Type smuggling must never skip body WAF"
+    );
+
+    // 4. SEC-9: >128-level nested JSON (exceeding serde_json recursion limit!) STILL triggers PL2 WAF-EVASION-002 + Raw fallback.
+    let deep150 = format!("{}\"' OR 1=1--\"{}", "{\"a\":".repeat(150), "}".repeat(150));
+    let v_deep150 = evaluate(
+        &compiled,
+        "r1",
+        &make_req_raw(
+            "203.0.113.152",
+            "POST",
+            "/api/filter",
+            "",
+            &[("content-type", "application/json")],
+            Some(deep150.as_bytes()),
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert!(v_deep150.tags.contains("json_depth_overflow"));
+    assert!(v_deep150.hits.iter().any(|h| h.id == "WAF-EVASION-002"));
+    assert!(
+        v_deep150.hits.iter().any(|h| h.ruleset == "sqli"),
+        "raw fallback must still detect SQLi inside >128-depth JSON"
+    );
+
+    // 5. SEC-2: PolicyLocked & diff_policies catch keyMode, decoyPack overwrite, responseFeedback.windowSecs, skipContentTypes, taint.ttl.
+    let mut gw_lock = full_owasp_policy(DefenseMode::Enforce);
+    gw_lock.locked = true;
+    gw_lock.taint.response_feedback.enabled = true;
+    gw_lock.taint.response_feedback.window_secs = 60;
+    gw_lock.deception.decoy_packs = vec!["cloud-creds".into()];
+
+    let mut rt_key = gw_lock.clone();
+    rt_key.taint.key_mode = TaintKeyMode::IpHeader;
+    rt_key.taint.key_header = Some("X-Attacker-Nonce".into());
+    assert!(DefensePolicy::merge_gateway_and_route(&gw_lock, &rt_key).is_err());
+
+    let mut rt_pack = gw_lock.clone();
+    rt_pack.deception.decoys.push(DecoySpec {
+        name: "pack-cloud-creds".into(),
+        match_paths: vec!["/never-hit".into()],
+        action: DecoyAction::Decoy,
+        taint_points: 0,
+        ..Default::default()
+    });
+    assert!(DefensePolicy::merge_gateway_and_route(&gw_lock, &rt_pack).is_err());
+
+    let mut rt_win = gw_lock.clone();
+    rt_win.taint.response_feedback.window_secs = 5;
+    assert!(DefensePolicy::merge_gateway_and_route(&gw_lock, &rt_win).is_err());
+
+    for axis in 0..4 {
+        let mut weakened = gw_lock.clone();
+        match axis {
+            0 => weakened
+                .waf
+                .body_inspect
+                .skip_content_types
+                .push("text/plain".into()),
+            1 => weakened.taint.ttl = "10s".into(),
+            2 => weakened.taint.response_feedback.window_secs = 10,
+            _ => {
+                weakened.taint.key_mode = TaintKeyMode::IpUa;
+            }
+        }
+        assert!(
+            cli::diff_policies(&gw_lock, &weakened).is_downgrade,
+            "diff_policies missed weakening axis {axis}"
+        );
+    }
+
+    // 6. SEC-6: Composite ResponseFeedbackTracker isolates clients behind same NAT IP.
+    let rf = ResponseFeedbackTracker::default();
+    let nat_ip: IpAddr = "198.51.100.9".parse().unwrap();
+    let evil_disc = discriminator_hash("EvilScanner/1.0");
+    let good_disc = discriminator_hash("Mozilla/5.0");
+    let t0 = Instant::now();
+    for i in 0..5 {
+        let res = rf.observe_composite(
+            TaintScope::Gateway,
+            0,
+            Some(nat_ip),
+            evil_disc,
+            false,
+            404,
+            Duration::from_secs(60),
+            5,
+            5,
+            t0 + Duration::from_millis(i),
+        );
+        if i == 4 {
+            assert_eq!(res, Some(FeedbackTrigger::NotFoundBurst));
+        } else {
+            assert_eq!(res, None);
+        }
+    }
+    assert_eq!(
+        rf.observe_composite(
+            TaintScope::Gateway,
+            0,
+            Some(nat_ip),
+            good_disc,
+            false,
+            404,
+            Duration::from_secs(60),
+            5,
+            5,
+            t0 + Duration::from_millis(10),
+        ),
+        None
+    );
+
+    // 7. SEC-3: Domain separation, 48-bit canary timestamp (> u32::MAX), & remote reserved IP rejection.
+    let master = [0xABu8; 32];
+    assert_ne!(derive_gossip_key(&master), derive_canary_key(&master));
+    let far_future = u64::from(u32::MAX) + 10_000;
+    let fut_tok = sign_canary_token_with_nonce(&master, "rgnix_canary", far_future, 7);
+    assert!(verify_canary_token(
+        &master,
+        "rgnix_canary",
+        &fut_tok,
+        far_future + 10,
+        600
+    ));
+    let tt_rem = TaintTable::new(64);
+    tt_rem.apply_remote_record(
+        TaintScope::Gateway,
+        0,
+        IpKey::V4(u32::from(std::net::Ipv4Addr::LOCALHOST)),
+        0,
+        TaintLevel::Banned,
+        100,
+        Duration::from_secs(60),
+        Instant::now(),
+    );
+    tt_rem.apply_remote_record(
+        TaintScope::Gateway,
+        0,
+        IpKey::COOKIE_SENTINEL,
+        0,
+        TaintLevel::Banned,
+        100,
+        Duration::from_secs(60),
+        Instant::now(),
+    );
+    assert_eq!(
+        tt_rem.stats().gateway_entries,
+        0,
+        "reserved/invalid remote IPs must be rejected"
+    );
+
+    // 8. SEC-1 & STAB-3: Admin URL smuggling, K8s name path traversal, wrong apiVersion, duplicate Gateway.
+    assert!(cli::admin_taint_list("http://user:pass@127.0.0.1:9090", None, None, 10).is_err());
+    assert!(cli::admin_taint_list("http://127.0.0.1:9090/v1?all=true", None, None, 10).is_err());
+    assert!(cli::inspect_k8s("edge", "../escape").is_err());
+    assert!(cli::wait_k8s("edge", "BAD_NAME", "deadbeef", 1, 1).is_err());
+    assert!(
+        cli::parse_policy_documents(
+            "apiVersion: rgnix.io/v99\nkind: SecurityPolicy\nmetadata: {name: x, namespace: edge}\nspec:\n  targetRefs: [{kind: Gateway, name: edge}]\n"
+        )
+        .is_err()
+    );
+    let dup_gw = r#"
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata: { name: gw1, namespace: edge }
+spec: { targetRefs: [{ kind: Gateway, name: edge }], mode: enforce }
+---
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata: { name: gw2, namespace: edge }
+spec: { targetRefs: [{ kind: Gateway, name: edge }], mode: enforce }
+"#;
+    let dup_rep = cli::verify_manifest(
+        &cli::parse_policy_documents(dup_gw).unwrap(),
+        None,
+        &[],
+        &[],
+    );
+    assert!(!dup_rep.ok && dup_rep.diagnostics.iter().any(|d| d.contains("Conflicted")));
+
+    // 9. STAB-2: Hit cap <= 64 on huge multi-param attack & broad forensic header redaction.
+    let big_q = (0..100)
+        .map(|i| format!("p{i}=1'+UNION+SELECT+1--<script>alert(1)</script>"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let req_big = make_req_raw(
+        "203.0.113.153",
+        "GET",
+        "/search",
+        &big_q,
+        &[
+            ("x-amz-security-token", "aws-secret-tok"),
+            ("private-token", "glpat-secret"),
+            ("x-custom-secret", "top-secret"),
+            ("user-agent", "Mozilla/5.0"),
+        ],
+        None,
+    );
+    let v_big = evaluate(
+        &compiled,
+        "r1",
+        &req_big,
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert_eq!(v_big.effective_action, DefenseAction::Block);
+    assert!(
+        v_big.hits.len() <= 64,
+        "hit list must be capped at 64, got {}",
+        v_big.hits.len()
+    );
+    let ev = crate::defense::forensic::build_forensic_event("r1", &req_big, &v_big, &pol.forensic);
+    let hdr_s = ev.headers.as_deref().unwrap_or("");
+    assert!(!hdr_s.contains("aws-secret-tok"));
+    assert!(!hdr_s.contains("glpat-secret"));
+    assert!(!hdr_s.contains("top-secret"));
+    assert!(hdr_s.contains("Mozilla/5.0"));
+}
+
+#[test]
+fn prop_inv_list_top_matches_full_sort_and_multipart_evasion_caught() {
+    use crate::defense::waf::detect_dangerous_multipart_filename;
+
+    forall(
+        "inv_list_top_matches_full_sort_and_multipart_evasion_caught",
+        cases(128),
+        |rng| {
+            let n = rng.range_u64(5, 80) as usize;
+            let k = rng.range_u64(1, 20) as usize;
+            let mut scores = Vec::with_capacity(n);
+            for _ in 0..n {
+                scores.push(rng.range_u64(1, 50) as u32);
+            }
+            let ext_idx = rng.range_u64(0, 7) as usize;
+            let style = rng.range_u64(0, 4) as usize;
+            (scores, k, (ext_idx, style))
+        },
+        |(scores, k, (ext_idx, style))| {
+            let tt = TaintTable::new(4096);
+            let now = Instant::now();
+            let mut expected: Vec<(TaintLevel, u32)> = Vec::with_capacity(scores.len());
+            for (i, &sc) in scores.iter().enumerate() {
+                let ip: IpAddr = format!("198.51.100.{}", (i % 250) + 1).parse().unwrap();
+                let lvl = if sc >= 25 {
+                    TaintLevel::Banned
+                } else if sc >= 10 {
+                    TaintLevel::Trapped
+                } else {
+                    TaintLevel::Suspicious
+                };
+                tt.record(
+                    ip,
+                    0,
+                    TaintScope::Gateway,
+                    sc,
+                    lvl,
+                    10,
+                    25,
+                    Duration::from_secs(600),
+                    "prop",
+                    now,
+                );
+                expected.push((lvl, sc));
+            }
+            expected.sort_by(|a, b| b.cmp(a));
+            expected.truncate(*k);
+            let got = tt.list_top(*k, now);
+            let got_pairs: Vec<(TaintLevel, u32)> =
+                got.iter().map(|e| (e.level, e.score)).collect();
+            if got_pairs != expected {
+                return Err(format!(
+                    "list_top({k}) mismatch: {got_pairs:?} != {expected:?}"
+                ));
+            }
+            const EXTS: &[&str] = &["php", "phtml", "jsp", "aspx", "exe", "sh", "cgi", "ps1"];
+            let ext = EXTS[*ext_idx];
+            let line = match *style {
+                0 => {
+                    format!("Content-Disposition: form-data; name=\"f\"; filename=\"a.{ext}.jpg\"")
+                }
+                1 => {
+                    format!("Content-Disposition: form-data; name=\"f\"; filename*=UTF-8''a.{ext}")
+                }
+                2 => {
+                    format!("Content-Disposition: form-data; name=\"f\"; filename=\"a.%2e{ext}. \"")
+                }
+                3 => format!(
+                    "Content-Disposition: form-data; name=\"f\"; filename=\"ok.png\"; filename=\"x.{ext}\""
+                ),
+                _ => format!(
+                    "Content-Disposition: form-data; name=\"f\"; filename=\"..%2f{ext}.txt\""
+                ),
+            };
+            if detect_dangerous_multipart_filename(&line).is_none() {
+                return Err(format!("multipart evasion missed: {line}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[tokio::test]
+async fn round2_live_honeypot_cache_isolation_tunnel_reject_and_forensic_mirror() {
+    use crate::model::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Production backend with cacheable 200 responses and a hit counter.
+    let prod_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prod_addr = prod_up.local_addr().unwrap();
+    let prod_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prod_hits_bg = prod_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = prod_up.accept().await {
+            let hits = prod_hits_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let body = format!("PROD_VAL_{n}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 2. Honeypot backend also emitting Cache-Control: public, max-age=300 to prove cache poisoning is blocked.
+    let hp_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hp_addr = hp_up.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = hp_up.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = "HONEYPOT_POISON_DATA";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 3. Forensic mirror collector (must receive POST attack even when experiment MirrorGuard only allows GET).
+    let fm_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fm_addr = fm_up.local_addr().unwrap();
+    let fm_seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fm_seen_bg = fm_seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = fm_up.accept().await {
+            let seen = fm_seen_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Build standalone config with parent + child defense policies (verifies R2-SEC-5 multi-file watch)
+    // and an active proxy_cache zone.
+    let dir = tempfile::tempdir().unwrap();
+    let gw_pol_path = dir.path().join("gw_defense.json");
+    let rt_pol_path = dir.path().join("route_defense.json");
+    let mut gw_pol = full_owasp_policy(DefenseMode::Enforce);
+    gw_pol.deception.honeypot_backend = Some("hp".into());
+    gw_pol.forensic.mirror_backend = Some("fm".into());
+    gw_pol.waf.thresholds.forensic_mirror = 5;
+    gw_pol.waf.thresholds.honeypot = 10;
+    gw_pol.waf.thresholds.block = 25;
+    std::fs::write(&gw_pol_path, serde_json::to_string_pretty(&gw_pol).unwrap()).unwrap();
+
+    let mut rt_pol = gw_pol.clone();
+    rt_pol.waf.extra_headers.push("x-probe".into());
+    rt_pol.waf.custom_rules.push(CustomRuleSpec {
+        id: "FORENSIC-PROBE".into(),
+        targets: vec!["header:x-probe".into()],
+        pattern: "trigger-forensic".into(),
+        score: 6,
+        severity: Severity::Medium,
+        case_insensitive: true,
+        action: None,
+        mode: None,
+        sample_percent: 100,
+        expires_at: None,
+    });
+    std::fs::write(&rt_pol_path, serde_json::to_string_pretty(&rt_pol).unwrap()).unwrap();
+
+    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    sock.set_nonblocking(true).unwrap();
+    let proxy_addr = sock.local_addr().unwrap();
+
+    let conf_path = dir.path().join("rgnix.conf");
+    let conf = format!(
+        r#"
+http {{
+    proxy_cache_path {cache_dir} keys_zone=main:1m max_size=4m;
+    upstream prod {{ server {prod_addr}; }}
+    upstream hp {{ server {hp_addr}; }}
+    upstream fm {{ server {fm_addr}; }}
+    server {{
+        listen {proxy_addr};
+        server_name cache.example.test;
+        set_real_ip_from 127.0.0.1/32;
+        real_ip_header X-Forwarded-For;
+        rgnix_defense_policy {gw_pol};
+        location / {{
+            rgnix_defense_policy {rt_pol};
+            proxy_cache main;
+            proxy_cache_valid 200 5m;
+            proxy_pass http://prod;
+        }}
+    }}
+}}
+"#,
+        cache_dir = dir.path().join("cache").display(),
+        gw_pol = gw_pol_path.display(),
+        rt_pol = rt_pol_path.display(),
+    );
+    std::fs::write(&conf_path, conf).unwrap();
+    let compiler = crate::script::Compiler::new().unwrap();
+    let mut snap = crate::config::load(&conf_path, &compiler, 1).unwrap();
+
+    // R2-SEC-5: BOTH parent (gw_defense.json) and child (route_defense.json) must be watched!
+    assert!(
+        snap.watched_defense_files.contains(&gw_pol_path),
+        "parent defense policy file was lost from watched_defense_files: {:?}",
+        snap.watched_defense_files
+    );
+    assert!(
+        snap.watched_defense_files.contains(&rt_pol_path),
+        "child defense policy file missing from watched_defense_files"
+    );
+
+    // Attach a read-only experiment MirrorGuard (allowed_methods = ["GET"]) to prove R2-CRIT-2:
+    // L1 forensic mirror must still fire on POST attacks independently of experiment MirrorGuard.
+    let route = Arc::make_mut(&mut snap.hosts[0].routes[0]);
+    route.settings.experiment.mirror_guard = Some(MirrorGuard {
+        allowed_methods: vec!["GET".into()],
+        ..Default::default()
+    });
+    snap.reindex();
+
+    let listener_cfg = snap.listeners[0].clone();
+    let shared = Shared::for_test(snap);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let listener =
+        crate::proxy::hyper::Listener::for_test_bound(shared.clone(), listener_cfg, sock);
+    let srv = tokio::spawn(async move {
+        use crate::runtime::BackgroundService;
+        listener.start(rx).await;
+    });
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(proxy_addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let send_raw = |raw: String| async move {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    // R2-CRIT-1a: Trap attacker via /.env decoy, then attacker requests /cached-item -> honeypot MUST NOT poison cache.
+    let r_decoy = send_raw(
+        "GET /.env HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.77\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert!(r_decoy.contains("200 OK"), "decoy reply: {r_decoy}");
+
+    let r_atk1 = send_raw(
+        "GET /cached-item HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.77\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert!(
+        r_atk1.contains("HONEYPOT_POISON_DATA"),
+        "trapped attacker must divert to honeypot: {r_atk1}"
+    );
+    assert_eq!(prod_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Benign user requests /cached-item -> MUST get fresh PROD_VAL_1 (not poisoned honeypot cache entry!).
+    let r_ben1 = send_raw(
+        "GET /cached-item HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.88\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert!(
+        r_ben1.contains("PROD_VAL_1"),
+        "benign user must NOT receive poisoned honeypot response: {r_ben1}"
+    );
+    assert_eq!(prod_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Second benign user gets cache HIT (prod_hits remains 1).
+    let r_ben2 = send_raw(
+        "GET /cached-item HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.89\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert!(
+        r_ben2.contains("PROD_VAL_1"),
+        "expected cached prod: {r_ben2}"
+    );
+    assert_eq!(
+        prod_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second benign GET should hit cache"
+    );
+
+    // R2-CRIT-1b: Now that cache is warm, trapped attacker requesting /cached-item MUST still get honeypot, NOT cached PROD_VAL_1!
+    let r_atk2 = send_raw(
+        "GET /cached-item HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.77\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert!(
+        r_atk2.contains("HONEYPOT_POISON_DATA"),
+        "trapped attacker must bypass warm production cache: {r_atk2}"
+    );
+
+    // R2-CRIT-1c: Trapped attacker sending POST /cached-item MUST NOT invalidate production cache!
+    let r_atk_post = send_raw(
+        "POST /cached-item HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.77\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping".into(),
+    ).await;
+    assert!(r_atk_post.contains("HONEYPOT_POISON_DATA"));
+    let r_ben3 = send_raw(
+        "GET /cached-item HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.89\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert!(r_ben3.contains("PROD_VAL_1"));
+    assert_eq!(
+        prod_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "trapped attacker POST must NOT invalidate production cache"
+    );
+
+    // R2-CRIT-1d: Trapped attacker attempting WebSocket Upgrade MUST fail closed with 403 Forbidden (no honeypot tunnel).
+    let r_ws = {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.77\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf))
+            .await
+            .expect("websocket reject timed out")
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    assert!(
+        r_ws.starts_with("HTTP/1.1 403"),
+        "trapped WebSocket upgrade must return 403 Forbidden, got: {r_ws}"
+    );
+
+    // R2-CRIT-2: L1 forensic mirror MUST fire on a POST attack even though experiment MirrorGuard restricts to ["GET"].
+    let r_fm = send_raw(
+        "POST /submit HTTP/1.1\r\nHost: cache.example.test\r\nX-Forwarded-For: 198.51.100.90\r\nX-Probe: trigger-forensic\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-probe".into(),
+    ).await;
+    assert!(
+        r_fm.contains("200 OK"),
+        "L1 forensic POST pass-through: {r_fm}"
+    );
+    let mut got_mirror = false;
+    for _ in 0..40 {
+        if !fm_seen.lock().unwrap().is_empty() {
+            got_mirror = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        got_mirror,
+        "L1 forensic mirror must fire on POST even when experiment MirrorGuard only allows GET"
+    );
+    let mirrored = fm_seen.lock().unwrap()[0].clone();
+    assert!(
+        mirrored.starts_with("POST /submit")
+            && mirrored
+                .to_ascii_lowercase()
+                .contains("x-rgnix-defense-mirror: true"),
+        "unexpected forensic mirror payload: {mirrored}"
+    );
+
+    let _ = tx.send(true);
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn round2_waf_bypasses_simulator_fallback_untaint_feedback_and_gossip_ratelimit() {
+    use crate::defense::deception::HoneypotFallback;
+    use crate::defense::gossip::{TaintGossip, run_gossip_loop};
+    use crate::defense::taint::{FeedbackTrigger, ResponseFeedbackTracker, TaintKeyMode};
+    use crate::defense::waf::{detect_sqli_with_comments, detect_xss, normalize_bounded};
+    use crate::model::*;
+
+    // 1. R2-SEC-3: SQLi arbitrary non-empty inline comments must be caught; benign comments must NOT FP.
+    for payload in [
+        "1' UN/*a*/ION SE/*b*/LECT password FROM users--",
+        "1 UN/*1*/ION SE/*2*/LECT 1,2",
+        "1' O/*xyz*/R 1=1--",
+        "1' UN/*a*/ION/*b*/SE/*c*/LECT 1,2--",
+    ] {
+        let n = normalize_bounded(payload, false);
+        assert!(
+            detect_sqli_with_comments(&n.sql_folded, &n.decoded).is_some(),
+            "SQLi inline comment bypass missed: {payload}"
+        );
+    }
+    for benign in [
+        "/* css comment */ body { color: blue; }",
+        "/api/*/status",
+        "hello /* world */ from docs",
+    ] {
+        let n = normalize_bounded(benign, false);
+        assert!(
+            detect_sqli_with_comments(&n.sql_folded, &n.decoded).is_none(),
+            "benign comment false positive: {benign}"
+        );
+    }
+
+    // 2. R2-SEC-4: XSS beyond 4 KiB, backtick & VT attribute separators, and data:text/javascript.
+    let long_js = format!("{}javascript:alert(1)", "A".repeat(4100));
+    for payload in [
+        long_js.as_str(),
+        "<img src=1`onerror=alert(1)>",
+        "<img\x0bonerror=alert(1)>",
+        "data:text/javascript,alert(1)",
+        "data:application/javascript,alert(1)",
+        "1`onerror=alert(1)",
+    ] {
+        assert!(
+            detect_xss(payload).is_some(),
+            "XSS evasion bypass missed: {payload}"
+        );
+    }
+    assert!(detect_xss("use `const x = 1` in js").is_none());
+
+    // 3. R2-STAB-1: Simulator must apply onHoneypotUnavailable fallback (Block/Decoy) when honeypot backend is missing/unhealthy.
+    for (fb, exp_status, exp_action, exp_kind, exp_fb) in [
+        (
+            HoneypotFallback::Block,
+            403,
+            "block",
+            "defense_block",
+            "block",
+        ),
+        (
+            HoneypotFallback::Decoy,
+            200,
+            "decoy",
+            "defense_decoy",
+            "decoy",
+        ),
+    ] {
+        let mut pol = full_owasp_policy(DefenseMode::Enforce);
+        pol.deception.on_honeypot_unavailable = fb;
+        pol.waf.thresholds.honeypot = 8;
+        pol.waf.thresholds.block = 30;
+        let compiled = pol
+            .compile(Some("missing-hp".into()), Some("fm".into()))
+            .unwrap();
+
+        let listener_addr: std::net::SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let listener_cfg = Listener {
+            address: listener_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        };
+        let route = Arc::new(Route {
+            metrics: Default::default(),
+            id: "sim/r1".into(),
+            namespace: Some("sim".into()),
+            tenant: None,
+            rollout: None,
+            matcher: PathMatch::NginxPrefix("/".into()),
+            action: Action::Proxy {
+                backend: "prod".into(),
+                uri: None,
+            },
+            settings: Settings {
+                defense: Some(compiled),
+                ..Default::default()
+            },
+            script: None,
+            plugin_config: None,
+            allowed_backends: BTreeMap::new(),
+        });
+        let mut snap = RuntimeSnapshot::empty(vec![listener_cfg]);
+        snap.backends.insert(
+            "prod".into(),
+            Arc::new(Backend::new(
+                vec![Endpoint {
+                    address: "127.0.0.1:19999".parse().unwrap(),
+                    weight: 1,
+                }],
+                false,
+                "prod".into(),
+                "prod:80".into(),
+            )),
+        );
+        snap.hosts.push(VirtualHost {
+            listener: listener_addr,
+            names: vec!["sim.example.test".into()],
+            default: true,
+            ingress: false,
+            routes: vec![route],
+            rewrites: vec![],
+        });
+        snap.reindex();
+
+        let sim_in: crate::diagnostics::Simulation = serde_json::from_value(json!({
+            "listener": listener_addr,
+            "host": "sim.example.test",
+            "method": "GET",
+            "path": "/search?q=1'+UNION+SELECT+1--",
+            "client": "198.51.100.66",
+            "repeat": 1
+        }))
+        .unwrap();
+        let out = crate::diagnostics::simulate(&snap, sim_in, false)
+            .await
+            .unwrap();
+        assert_eq!(out["status"], serde_json::json!(exp_status), "out={out}");
+        assert_eq!(
+            out["defense"]["effective_action"],
+            serde_json::json!(exp_action)
+        );
+        assert_eq!(
+            out["defense"]["honeypot_fallback"],
+            serde_json::json!(exp_fb)
+        );
+        assert_eq!(out["outbound"]["kind"], serde_json::json!(exp_kind));
+        assert!(
+            out["defense"]["tags"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "sqli")),
+            "expected sqli tag in simulation output: {out}"
+        );
+    }
+
+    // 4. R2-STAB-2: ResponseFeedbackTracker::clear_ip resets partial buckets & clear_ip(0.0.0.0) never wipes COOKIE_SENTINEL.
+    let rf = ResponseFeedbackTracker::default();
+    let ip: IpAddr = "198.51.100.55".parse().unwrap();
+    let now = Instant::now();
+    for _ in 0..4 {
+        assert_eq!(
+            rf.observe(
+                TaintScope::Gateway,
+                0,
+                ip,
+                404,
+                Duration::from_secs(60),
+                5,
+                0,
+                now
+            ),
+            None
+        );
+    }
+    assert_eq!(rf.clear_ip(ip, None), 1);
+    assert_eq!(
+        rf.observe(
+            TaintScope::Gateway,
+            0,
+            ip,
+            404,
+            Duration::from_secs(60),
+            5,
+            0,
+            now
+        ),
+        None,
+        "cleared IP must not instantly re-taint on next 404"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            rf.observe(
+                TaintScope::Gateway,
+                0,
+                ip,
+                404,
+                Duration::from_secs(60),
+                5,
+                0,
+                now
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        rf.observe(
+            TaintScope::Gateway,
+            0,
+            ip,
+            404,
+            Duration::from_secs(60),
+            5,
+            0,
+            now
+        ),
+        Some(FeedbackTrigger::NotFoundBurst)
+    );
+
+    let mut ck_pol = full_owasp_policy(DefenseMode::Enforce);
+    ck_pol.taint.key_mode = TaintKeyMode::Cookie;
+    ck_pol.taint.key_cookie = Some("sid".into());
+    let ck_comp = ck_pol.compile(Some("hp".into()), None).unwrap();
+    let tt_ck = TaintTable::new(128);
+    let _ = crate::defense::evaluate(
+        &ck_comp,
+        "r1",
+        &make_req_raw(
+            "198.51.100.56",
+            "GET",
+            "/.env",
+            "",
+            &[("cookie", "sid=keep-me")],
+            None,
+        ),
+        None,
+        &tt_ck,
+        now,
+    );
+    assert_eq!(tt_ck.stats().gateway_entries, 1);
+    assert_eq!(
+        tt_ck.clear_ip("0.0.0.0".parse().unwrap(), None),
+        0,
+        "0.0.0.0 must never match or wipe COOKIE_SENTINEL entries"
+    );
+    assert_eq!(tt_ck.stats().gateway_entries, 1);
+
+    // 5. R2-STAB-3: Gossip UDP invalid-packet flood rate-limiter sheds excess packets above per-src cap.
+    let tel = crate::telemetry::Telemetry::with_workers(
+        crate::otlp::Options {
+            otlp_logs_endpoint: None,
+            otlp_traces_endpoint: None,
+            trace_sample_ratio: 0.0,
+        },
+        1,
+    )
+    .unwrap();
+    let recv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let recv_addr = recv_sock.local_addr().unwrap();
+    let flood_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tt_g = Arc::new(TaintTable::new(64));
+    let (gossip, rx) = TaintGossip::prepare(recv_addr, recv_addr.port(), vec![], &tt_g);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run_gossip_loop(
+        recv_sock,
+        [0x55u8; 32],
+        777,
+        tt_g,
+        gossip.peers.clone(),
+        rx,
+        Some(tel.clone()),
+        stop_rx,
+    ));
+    let garbage = [0xAAu8; 88];
+    for _ in 0..260 {
+        let _ = flood_sock.send_to(&garbage, recv_addr).await;
+    }
+    let mut saw_rl = false;
+    for _ in 0..40 {
+        let rl = tel
+            .defense_gossip_packets
+            .with_label_values(&["received", "rate_limited"])
+            .get();
+        if rl > 0 {
+            saw_rl = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let inv = tel
+        .defense_gossip_packets
+        .with_label_values(&["received", "invalid"])
+        .get();
+    assert!(saw_rl, "expected gossip flood rate_limited counter > 0");
+    assert!(
+        inv <= 200,
+        "per-source invalid packet HMAC evaluations must cap at <=200/s, got {inv}"
+    );
+    let _ = stop_tx.send(true);
+    let _ = task.await;
+}
+
+#[test]
+fn prop_inv_sqli_arbitrary_inline_comments_and_xss_offsets_caught() {
+    use crate::defense::waf::{detect_sqli_with_comments, detect_xss, normalize_bounded};
+
+    forall(
+        "inv_sqli_arbitrary_inline_comments_and_xss_offsets_caught",
+        cases(256),
+        |rng| {
+            let u_split = rng.range_u64(1, 4) as usize;
+            let s_split = rng.range_u64(1, 5) as usize;
+            let c1_len = rng.range_u64(1, 8) as usize;
+            let c2_len = rng.range_u64(1, 8) as usize;
+            let alpha = b"abcdefghijklmnopqrstuvwxyz0123456789_";
+            let c1: String = (0..c1_len)
+                .map(|_| alpha[rng.range_u64(0, (alpha.len() - 1) as u64) as usize] as char)
+                .collect();
+            let c2: String = (0..c2_len)
+                .map(|_| alpha[rng.range_u64(0, (alpha.len() - 1) as u64) as usize] as char)
+                .collect();
+            let pad_len = rng.range_u64(0, 6000) as usize;
+            let xss_kind = rng.range_u64(0, 3) as usize;
+            ((u_split, s_split), (c1, c2), (pad_len, xss_kind))
+        },
+        |((u_split, s_split), (c1, c2), (pad_len, xss_kind))| {
+            let u = format!("{}/*{}*/{}", &"UNION"[..*u_split], c1, &"UNION"[*u_split..]);
+            let s = format!(
+                "{}/*{}*/{}",
+                &"SELECT"[..*s_split],
+                c2,
+                &"SELECT"[*s_split..]
+            );
+            let sqli = format!("1' {u} {s} password FROM users--");
+            let n = normalize_bounded(&sqli, false);
+            if detect_sqli_with_comments(&n.sql_folded, &n.decoded).is_none() {
+                return Err(format!("inline-comment SQLi missed: {sqli}"));
+            }
+            let pad = "a".repeat(*pad_len);
+            let xss = match *xss_kind {
+                0 => format!("{pad}javascript:alert(1)"),
+                1 => format!("{pad}data:text/javascript,alert(1)"),
+                2 => format!("{pad}<img src=1`onerror=alert(1)>"),
+                _ => format!("{pad}<img\x0bonerror=alert(1)>"),
+            };
+            if detect_xss(&xss).is_none() {
+                return Err(format!(
+                    "XSS payload missed (pad={pad_len}, kind={xss_kind})"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn round3_waf_bypasses_padding_multipart_formkey_dupua_and_forensic_redaction() {
+    use crate::defense::{
+        evaluate,
+        forensic::{ForensicLimiter, build_forensic_event, build_forensic_log},
+    };
+
+    let pol = full_owasp_policy(DefenseMode::Enforce);
+    let compiled = pol.compile(Some("hp".into()), None).unwrap();
+    let eval_one = |req: &RequestData| {
+        evaluate(
+            &compiled,
+            "r3",
+            req,
+            None,
+            &TaintTable::new(64),
+            Instant::now(),
+        )
+    };
+
+    // 1. R3-CRIT-1: >8 KiB padding bypasses across Form, Raw XML, Boundary-Straddling Raw, Cookie, and Query.
+    let pad9k = "A".repeat(9000);
+    let form_pad = format!("a={pad9k}&id=1'+UNION+SELECT+password+FROM+users--");
+    let v_form_pad = eval_one(&make_req_raw(
+        "198.51.100.1",
+        "POST",
+        "/api/submit",
+        "",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(form_pad.as_bytes()),
+    ));
+    assert!(
+        v_form_pad.request_score >= 8,
+        "9 KiB padded form SQLi bypassed WAF: {v_form_pad:?}"
+    );
+
+    let xml_pad = format!(
+        "<!-- {pad9k} --><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>"
+    );
+    let v_xml_pad = eval_one(&make_req_raw(
+        "198.51.100.2",
+        "POST",
+        "/api/xml",
+        "",
+        &[("content-type", "application/xml")],
+        Some(xml_pad.as_bytes()),
+    ));
+    assert!(
+        v_xml_pad.request_score >= 6,
+        "9 KiB padded XML XXE bypassed WAF: {v_xml_pad:?}"
+    );
+
+    let boundary_straddle = format!("{}1' UNION SELECT password FROM users--", "A".repeat(8180));
+    let v_straddle = eval_one(&make_req_raw(
+        "198.51.100.3",
+        "POST",
+        "/api/raw",
+        "",
+        &[("content-type", "text/plain")],
+        Some(boundary_straddle.as_bytes()),
+    ));
+    assert!(
+        v_straddle.request_score >= 8,
+        "8 KiB boundary-straddling raw SQLi bypassed WAF: {v_straddle:?}"
+    );
+
+    let cookie_pad = format!("pad={pad9k}; evil=1' UNION SELECT 1--");
+    let v_ck_pad = eval_one(&make_req_raw(
+        "198.51.100.4",
+        "GET",
+        "/api/me",
+        "",
+        &[("cookie", &cookie_pad)],
+        None,
+    ));
+    assert!(
+        v_ck_pad.request_score >= 8,
+        "9 KiB padded Cookie SQLi bypassed WAF: {v_ck_pad:?}"
+    );
+
+    let query_pad = format!("pad={pad9k}&q=<script>alert(1)</script>");
+    let v_q_pad = eval_one(&make_req_raw(
+        "198.51.100.5",
+        "GET",
+        "/api/search",
+        &query_pad,
+        &[],
+        None,
+    ));
+    assert!(
+        v_q_pad.request_score >= 8,
+        "9 KiB padded Query XSS bypassed WAF: {v_q_pad:?}"
+    );
+
+    // 2. R3-CRIT-2: multipart/form-data text fields + folded Content-Disposition headers + binary upload zero-FP.
+    let mp_text_sqli = "--b3\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--b3--\r\n";
+    let v_mp_sqli = eval_one(&make_req_raw(
+        "198.51.100.6",
+        "POST",
+        "/api/form",
+        "",
+        &[("content-type", "multipart/form-data; boundary=b3")],
+        Some(mp_text_sqli.as_bytes()),
+    ));
+    assert!(
+        v_mp_sqli.request_score >= 8,
+        "multipart text field SQLi bypassed WAF: {v_mp_sqli:?}"
+    );
+
+    let mp_text_xss = "--b3\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n<script>alert(1)</script>\r\n--b3--\r\n";
+    let v_mp_xss = eval_one(&make_req_raw(
+        "198.51.100.7",
+        "POST",
+        "/api/form",
+        "",
+        &[("content-type", "multipart/form-data; boundary=b3")],
+        Some(mp_text_xss.as_bytes()),
+    ));
+    assert!(
+        v_mp_xss.request_score >= 8,
+        "multipart text field XSS bypassed WAF: {v_mp_xss:?}"
+    );
+
+    let mp_folded = "--b3\r\nContent-Disposition: form-data; name=\"file\";\r\n filename=\"shell.php\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b3--\r\n";
+    let v_mp_folded = eval_one(&make_req_raw(
+        "198.51.100.8",
+        "POST",
+        "/api/upload",
+        "",
+        &[("content-type", "multipart/form-data; boundary=b3")],
+        Some(mp_folded.as_bytes()),
+    ));
+    assert!(
+        v_mp_folded.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+        "folded multipart filename bypassed WAF-UPLOAD-001: {v_mp_folded:?}"
+    );
+
+    let mp_bin_ok = "--b3\r\nContent-Disposition: form-data; name=\"img\"; filename=\"photo.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJFIF_BINARY_1' UNION SELECT 1--\r\n--b3--\r\n";
+    let v_mp_bin = eval_one(&make_req_raw(
+        "198.51.100.9",
+        "POST",
+        "/api/upload",
+        "",
+        &[("content-type", "multipart/form-data; boundary=b3")],
+        Some(mp_bin_ok.as_bytes()),
+    ));
+    assert_eq!(
+        v_mp_bin.effective_action,
+        DefenseAction::Allow,
+        "benign binary JPEG upload must not false-positive: {v_mp_bin:?}"
+    );
+
+    // 3. R3-CRIT-3: form-urlencoded body without `=` or with empty value must inspect parameter keys.
+    let v_form_no_eq = eval_one(&make_req_raw(
+        "198.51.100.10",
+        "POST",
+        "/api/form",
+        "",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(b"1'+UNION+SELECT+password+FROM+users--"),
+    ));
+    assert!(
+        v_form_no_eq.request_score >= 8,
+        "form-urlencoded body without '=' bypassed WAF: {v_form_no_eq:?}"
+    );
+
+    let v_form_empty_val = eval_one(&make_req_raw(
+        "198.51.100.11",
+        "POST",
+        "/api/form",
+        "",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(b"<script>alert(1)</script>="),
+    ));
+    assert!(
+        v_form_empty_val.request_score >= 8,
+        "form-urlencoded empty-value key XSS bypassed WAF: {v_form_empty_val:?}"
+    );
+
+    // 4. R3-HIGH-1: Duplicate User-Agent header cannot hide scanner UA behind a trailing Mozilla UA.
+    let mut dup_hm = http::HeaderMap::new();
+    dup_hm.append("user-agent", "sqlmap/1.7".parse().unwrap());
+    dup_hm.append("user-agent", "Mozilla/5.0".parse().unwrap());
+    let req_dup_ua = RequestData {
+        method: "GET".into(),
+        host: "app.example.test".into(),
+        path: "/api/items".into(),
+        query: "page=1".into(),
+        headers: crate::script::RequestHeaders::from_http(&dup_hm),
+        remote_addr: "198.51.100.12".into(),
+        ..Default::default()
+    };
+    let v_dup_ua = eval_one(&req_dup_ua);
+    assert!(
+        v_dup_ua.hits.iter().any(|h| h.id == "WAF-SCANNER-001"),
+        "duplicate User-Agent bypassed WAF-SCANNER-001 on fast path: {v_dup_ua:?}"
+    );
+
+    // 5. R3-STAB-2: Forensic query redaction hides sensitive query tokens & ForensicLimiter honors low max_eps.
+    let req_sec_q = make_req_raw(
+        "198.51.100.13",
+        "GET",
+        "/api/oauth",
+        "access_token=tok_live_secret_999&api_key=ak_secret_777&id=1'+UNION+SELECT+1--",
+        &[],
+        None,
+    );
+    let v_sec_q = eval_one(&req_sec_q);
+    let ev = build_forensic_event("r3", &req_sec_q, &v_sec_q, &pol.forensic);
+    assert!(!ev.query.contains("tok_live_secret_999"));
+    assert!(!ev.query.contains("ak_secret_777"));
+    assert!(ev.query.contains("access_token=[REDACTED]"));
+    assert!(ev.query.contains("api_key=[REDACTED]"));
+    assert!(ev.query.contains("id=1'"));
+
+    let log_rec = build_forensic_log("r3", &req_sec_q, &v_sec_q, &pol.forensic, None);
+    let q_attr = log_rec
+        .attributes
+        .iter()
+        .find(|a| a.key == "url.query")
+        .and_then(|a| a.value.as_ref())
+        .and_then(|v| v.value.as_ref());
+    let q_str = format!("{q_attr:?}");
+    assert!(!q_str.contains("tok_live_secret_999"));
+    assert!(q_str.contains("access_token=[REDACTED]"));
+
+    let lim = ForensicLimiter::new(3);
+    assert!(lim.allow(3));
+    assert!(lim.allow(3));
+    assert!(lim.allow(3));
+    assert!(
+        !lim.allow(3),
+        "ForensicLimiter::new(3) must not allow initial 100-event burst"
+    );
+}
+
+#[test]
+fn round3_locked_merge_mcp_rollback_pinning_kill_guard_and_k8s_status() {
+    use crate::defense::deception::HoneypotFallback;
+    use crate::gateway::controller::{Options, Resources};
+    use crate::gateway::security_policy::Policies;
+    use crate::script::agent;
+    use kube::core::DynamicObject;
+
+    // 1. R3-HIGH-2: Locked Gateway preserves extraHeaders & blocks forensic/honeypot weakening.
+    let mut gw = full_owasp_policy(DefenseMode::Enforce);
+    gw.locked = true;
+    gw.waf.extra_headers = vec!["x-tenant-id".into()];
+    gw.deception.honeypot_backend = Some("hp-gw".into());
+    gw.deception.on_honeypot_unavailable = HoneypotFallback::Block;
+    gw.forensic.mirror_backend = Some("fm-gw".into());
+    gw.forensic.otlp_enabled = true;
+    gw.forensic.capture_headers = true;
+    gw.forensic.max_body_preview_bytes = 4096;
+
+    // Valid minimal route inherits locked Gateway settings & unions extra_headers.
+    let mut rt_ok = full_owasp_policy(DefenseMode::Enforce);
+    rt_ok.deception.honeypot_backend = None;
+    rt_ok.forensic.mirror_backend = None;
+    rt_ok.waf.extra_headers = vec!["x-custom-sig".into()];
+    let merged = DefensePolicy::merge_gateway_and_route(&gw, &rt_ok).unwrap();
+    assert!(merged.waf.extra_headers.iter().any(|h| h == "x-tenant-id"));
+    assert!(merged.waf.extra_headers.iter().any(|h| h == "x-custom-sig"));
+    assert_eq!(merged.forensic.max_body_preview_bytes, 4096);
+    assert_eq!(merged.deception.honeypot_backend.as_deref(), Some("hp-gw"));
+    assert_eq!(merged.forensic.mirror_backend.as_deref(), Some("fm-gw"));
+
+    for (label, mutate) in [
+        (
+            "disable otlp",
+            Box::new(|r: &mut DefensePolicy| r.forensic.otlp_enabled = false)
+                as Box<dyn Fn(&mut DefensePolicy)>,
+        ),
+        (
+            "disable capture_headers",
+            Box::new(|r: &mut DefensePolicy| r.forensic.capture_headers = false),
+        ),
+        (
+            "shrink body preview",
+            Box::new(|r: &mut DefensePolicy| r.forensic.max_body_preview_bytes = 512),
+        ),
+        (
+            "weaken on_honeypot_unavailable",
+            Box::new(|r: &mut DefensePolicy| {
+                r.deception.on_honeypot_unavailable = HoneypotFallback::Decoy
+            }),
+        ),
+        (
+            "hijack honeypot_backend",
+            Box::new(|r: &mut DefensePolicy| r.deception.honeypot_backend = Some("evil-hp".into())),
+        ),
+        (
+            "hijack mirror_backend",
+            Box::new(|r: &mut DefensePolicy| r.forensic.mirror_backend = Some("evil-fm".into())),
+        ),
+    ] {
+        let mut bad = rt_ok.clone();
+        mutate(&mut bad);
+        let err = DefensePolicy::merge_gateway_and_route(&gw, &bad)
+            .expect_err(&format!("expected PolicyLocked for {label}"))
+            .to_string();
+        assert!(
+            err.contains("PolicyLocked"),
+            "{label} error missing PolicyLocked: {err}"
+        );
+    }
+
+    // diff_policies flags removing extra_headers, disabling forensic OTLP/headers, or weakening onHoneypotUnavailable.
+    let mut weak = gw.clone();
+    weak.waf.extra_headers.clear();
+    weak.forensic.otlp_enabled = false;
+    weak.forensic.capture_headers = false;
+    weak.deception.on_honeypot_unavailable = HoneypotFallback::Decoy;
+    let d = cli::diff_policies(&gw, &weak);
+    assert!(d.is_downgrade);
+    assert!(
+        d.downgrade_reasons
+            .iter()
+            .any(|r| r.contains("extraHeader"))
+    );
+    assert!(
+        d.downgrade_reasons
+            .iter()
+            .any(|r| r.contains("otlpEnabled"))
+    );
+    assert!(
+        d.downgrade_reasons
+            .iter()
+            .any(|r| r.contains("captureHeaders"))
+    );
+    assert!(
+        d.downgrade_reasons
+            .iter()
+            .any(|r| r.contains("onHoneypotUnavailable"))
+    );
+
+    // 2. R3-HIGH-3: MCP rollback pins history_dir & rollback_file rejects content-tampered revisions.
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("defense.json");
+    let pinned_hist = dir.path().join("hist-pinned");
+    let rogue_hist = dir.path().join("hist-rogue");
+    std::fs::create_dir_all(&rogue_hist).unwrap();
+
+    let guard = cli::WriteGuard {
+        enabled: true,
+        enforce_namespace_allowlist: false,
+        allowed_namespaces: vec![],
+        allow_gateway_policy: false,
+        allow_downgrade: false,
+        enforce_file_allowlist: true,
+        allowed_files: vec![target.clone()],
+        history_dir: Some(pinned_hist.clone()),
+    };
+    let p1 = full_owasp_policy(DefenseMode::Enforce);
+    let r1 = cli::apply_to_file(&target, &p1, &guard, None, false, false, None).unwrap();
+    let mut p2 = p1.clone();
+    p2.waf.thresholds.block = 15;
+    let _r2 = cli::apply_to_file(
+        &target,
+        &p2,
+        &guard,
+        Some(&r1.new_sha256),
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+
+    // Attacker plants a `mode: off` policy in rogue_hist and tries MCP rgnix_defense_rollback to bypass allow_downgrade=false!
+    let p_off = full_owasp_policy(DefenseMode::Off);
+    let off_sha = p_off.digest().unwrap();
+    std::fs::write(
+        rogue_hist.join(format!("{off_sha}.json")),
+        serde_json::to_vec(&p_off).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        rogue_hist.join("index.json"),
+        serde_json::to_vec(&vec![&off_sha]).unwrap(),
+    )
+    .unwrap();
+    let mcp_rogue = agent::handle_mcp_message_with_guard(
+        &json!({
+            "jsonrpc": "2.0", "id": 91, "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_rollback",
+                "arguments": {
+                    "target_file": target.to_str().unwrap(),
+                    "history_dir": rogue_hist.to_str().unwrap(),
+                    "reason": "bypass-attempt"
+                }
+            }
+        }),
+        &guard,
+    )
+    .unwrap();
+    assert_eq!(mcp_rogue["result"]["isError"], true);
+    assert!(
+        mcp_rogue["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("DEFENSE_HISTORY_FORBIDDEN"),
+        "MCP rollback must block arbitrary history_dir override: {mcp_rogue}"
+    );
+
+    // Tampering with the saved revision file inside pinned_hist must be rejected by digest check!
+    std::fs::write(
+        pinned_hist.join(format!("{}.json", r1.new_sha256)),
+        serde_json::to_vec(&p_off).unwrap(),
+    )
+    .unwrap();
+    let tamper_err = cli::rollback_file(&target, &pinned_hist, None, &guard, None)
+        .expect_err("tampered history file must fail integrity check")
+        .to_string();
+    assert!(
+        tamper_err.contains("DEFENSE_HISTORY_TAMPERED"),
+        "unexpected tamper error: {tamper_err}"
+    );
+
+    // 3. R3-STAB-3: apply_to_file rejects invalid reload_pid (0, 1, u32::MAX) before signaling.
+    for bad_pid in [0u32, 1, u32::MAX] {
+        let err = cli::apply_to_file(&target, &p2, &guard, None, true, false, Some(bad_pid))
+            .expect_err(&format!("reload_pid={bad_pid} must be rejected"))
+            .to_string();
+        assert!(err.contains("invalid reload_pid"), "got {err}");
+    }
+
+    // 4. R3-HIGH-4: Invalid Gateway SecurityPolicy propagates Accepted=False (GatewayPolicyInvalid) to Route SecurityPolicy status.
+    let dyn_obj = |val: Value| Arc::new(serde_json::from_value::<DynamicObject>(val).unwrap());
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![dyn_obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "api", "namespace": "edge" },
+            "spec": { "parentRefs": [{ "name": "main-gw", "namespace": "edge" }] }
+        }))],
+    );
+    resources.insert(
+        "SecurityPolicy".into(),
+        vec![
+            dyn_obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": { "name": "gw-bad", "namespace": "edge", "uid": "gw-bad-1", "creationTimestamp": "2026-12-01T00:00:00Z" },
+                "spec": {
+                    "targetRefs": [{ "group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "main-gw" }],
+                    "mode": "enforce",
+                    "taint": { "enabled": true, "scope": "route", "xdpBan": { "enabled": true } }
+                }
+            })),
+            dyn_obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": { "name": "rt-api", "namespace": "edge", "uid": "rt-api-1", "creationTimestamp": "2026-12-02T00:00:00Z" },
+                "spec": {
+                    "targetRefs": [{ "group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "api" }],
+                    "mode": "enforce"
+                }
+            })),
+        ],
+    );
+
+    let opts = Options {
+        namespace: "edge".into(),
+        name: "main-gw".into(),
+        namespaces: vec![],
+        publish_namespace: "edge".into(),
+        publish_service: "edge".into(),
+        identity: "pod-1".into(),
+        http_port: 80,
+        https_port: 443,
+        identity_policy: Default::default(),
+        cache_zone: None,
+        upload_temp_dir: None,
+        artifact_policy: Default::default(),
+    };
+    let mut updates = Vec::new();
+    let _policies = Policies::build(&resources, &opts, 2, &mut updates);
+    let rt_upd = updates
+        .iter()
+        .find(|u| u.object.metadata.name.as_deref() == Some("rt-api"))
+        .expect("missing status update for rt-api");
+    let conds = rt_upd.status["ancestors"][0]["conditions"]
+        .as_array()
+        .unwrap();
+    let accepted = conds.iter().find(|c| c["type"] == "Accepted").unwrap();
+    assert_eq!(
+        accepted["status"], "False",
+        "rt-api status: {}",
+        rt_upd.status
+    );
+    assert_eq!(accepted["reason"], "GatewayPolicyInvalid");
+}
+
+#[test]
+fn prop_inv_oversized_padding_boundary_and_multipart_fields_never_bypass() {
+    use crate::defense::evaluate;
+
+    let pol = full_owasp_policy(DefenseMode::Enforce);
+    let compiled = pol.compile(Some("hp".into()), None).unwrap();
+
+    forall(
+        "inv_oversized_padding_boundary_and_multipart_fields_never_bypass",
+        cases(256),
+        |rng| {
+            let pad_len = rng.range_u64(7500, 16000) as usize;
+            let carrier = rng.range_u64(0, 4) as usize;
+            let atk = rng.range_u64(0, 2) as usize;
+            (pad_len, carrier, atk)
+        },
+        |&(pad_len, carrier, atk)| {
+            let pad = "a".repeat(pad_len);
+            let payload = match atk {
+                0 => "1' UNION SELECT password FROM users--",
+                1 => "<script>alert(1)</script>",
+                _ => "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>",
+            };
+            let req = match carrier {
+                0 => make_req_raw(
+                    "198.51.100.200",
+                    "POST",
+                    "/api/raw",
+                    "",
+                    &[("content-type", "text/plain")],
+                    Some(format!("{pad} {payload}").as_bytes()),
+                ),
+                1 => make_req_raw(
+                    "198.51.100.201",
+                    "POST",
+                    "/api/form",
+                    "",
+                    &[("content-type", "application/x-www-form-urlencoded")],
+                    Some(format!("p={pad}&x={payload}").as_bytes()),
+                ),
+                2 => make_req_raw(
+                    "198.51.100.202",
+                    "GET",
+                    "/api/search",
+                    &format!("p={pad}&x={payload}"),
+                    &[],
+                    None,
+                ),
+                3 => make_req_raw(
+                    "198.51.100.203",
+                    "GET",
+                    "/api/me",
+                    "",
+                    &[("cookie", &format!("p={pad}; x={payload}"))],
+                    None,
+                ),
+                _ => make_req_raw(
+                    "198.51.100.204",
+                    "POST",
+                    "/api/upload",
+                    "",
+                    &[("content-type", "multipart/form-data; boundary=propb")],
+                    Some(format!(
+                        "--propb\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n{pad}\r\n--propb\r\nContent-Disposition: form-data; name=\"evil\"\r\n\r\n{payload}\r\n--propb--\r\n"
+                    ).as_bytes()),
+                ),
+            };
+            let v = evaluate(
+                &compiled,
+                "r3-prop",
+                &req,
+                None,
+                &TaintTable::new(64),
+                Instant::now(),
+            );
+            if v.request_score == 0 {
+                return Err(format!(
+                    "padded/multipart attack bypassed WAF (pad={pad_len}, carrier={carrier}, atk={atk})"
                 ));
             }
             Ok(())

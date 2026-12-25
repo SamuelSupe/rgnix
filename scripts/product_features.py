@@ -661,6 +661,7 @@ location /status {{ proxy_pass http://127.0.0.1:{upstream.server_port}/authorize
                     ident = os.urandom(16).hex()
                     request(edge, "/pass-through", headers={"traceparent": f"00-{ident}-{parent}-01", "tracestate": state})
                     wait_for(lambda: len([r for r in records("/v1/logs") if r.get(9) == [bytes.fromhex(ident)]]), 2)
+                    wait_for(lambda: len([s for s in records("/v1/traces") if s.get(1) == [bytes.fromhex(ident)]]), 2)
                     logs = [r for r in records("/v1/logs") if r.get(9) == [bytes.fromhex(ident)]]
                     passthrough = next(r for r in logs if r[10] == [bytes.fromhex(parent)])
                     check("disabled tracing preserves incoming sampling in correlated OTLP logs", int.from_bytes(passthrough[8][0], "little") == 1 and len([s for s in records("/v1/traces") if s.get(1) == [bytes.fromhex(ident)]]) == 2)

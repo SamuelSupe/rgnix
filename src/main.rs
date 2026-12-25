@@ -407,6 +407,12 @@ enum DefenseCommand {
         case_insensitive: bool,
         #[arg(long)]
         action: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        sample_percent: u8,
+        #[arg(long)]
+        expires_at: Option<String>,
     },
     RemoveRule {
         #[command(flatten)]
@@ -427,6 +433,8 @@ enum DefenseCommand {
         rule_ids: Vec<String>,
         #[arg(long)]
         skip_body: bool,
+        #[arg(long)]
+        expires_at: Option<String>,
     },
     RemoveExclusion {
         #[command(flatten)]
@@ -511,6 +519,58 @@ enum DefenseCommand {
         to_sha256: Option<String>,
         #[arg(long)]
         emergency_observe: bool,
+    },
+    /// Inspect or clear live taint entries via the rgnix Admin API.
+    Taint {
+        #[command(subcommand)]
+        command: DefenseTaintCommand,
+    },
+    /// Query recent redacted forensic hit events from the live in-memory ring buffer.
+    Events {
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        admin_url: String,
+        #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        route: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        ip: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DefenseTaintCommand {
+    /// List top active tainted/trapped/banned sources.
+    List {
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        admin_url: String,
+        #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Emergency untaint/unban a false-positive IP (or all entries) via Admin API.
+    Clear {
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        admin_url: String,
+        #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        #[arg(long)]
+        ip: Option<String>,
+        #[arg(long)]
+        route_hash: Option<u64>,
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -1012,7 +1072,7 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
             corpus,
             attacks,
         } => {
-            let (cand, _) = cli::load_policy_file(&file)?;
+            let manifest = cli::load_policy_manifest(&file)?;
             let gw = gateway_policy
                 .as_deref()
                 .map(cli::load_policy_file)
@@ -1028,8 +1088,8 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
                 .transpose()
                 .map(Option::unwrap_or_default)
             };
-            let rep = cli::verify_policy(
-                &cand,
+            let rep = cli::verify_manifest(
+                &manifest,
                 gw.as_ref(),
                 &rd(corpus.as_deref())?,
                 &rd(attacks.as_deref())?,
@@ -1045,7 +1105,7 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
             replicas,
             timeout_seconds,
         } => {
-            let (cand, doc) = cli::load_policy_file(&file)?;
+            let manifest = cli::load_policy_manifest(&file)?;
             let g = WriteGuard::cli_default(t.allow_downgrade, t.history_dir);
             let (exp, dry, down, pid) = (
                 t.expected_sha256.as_deref(),
@@ -1054,26 +1114,117 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
                 t.reload_pid,
             );
             if let Some(dest) = t.target_file {
-                return out(&cli::apply_to_file(&dest, &cand, &g, exp, dry, down, pid)?);
+                anyhow::ensure!(
+                    manifest.policies.len() == 1,
+                    "standalone --target-file apply expects 1 policy document, found {}",
+                    manifest.policies.len()
+                );
+                return out(&cli::apply_to_file(
+                    &dest,
+                    &manifest.policies[0].policy,
+                    &g,
+                    exp,
+                    dry,
+                    down,
+                    pid,
+                )?);
             }
-            let doc = doc.context("K8s apply requires a SecurityPolicy manifest file")?;
-            let meta = |k| doc["metadata"][k].as_str().map(str::to_owned);
-            let ns = t
-                .k8s_namespace
-                .or_else(|| meta("namespace"))
-                .context("namespace required")?;
-            let nm = t
-                .policy
-                .or_else(|| meta("name"))
-                .context("policy name required")?;
-            let spec: rgnix::gateway::security_policy::Spec =
-                serde_json::from_value(doc["spec"].clone())?;
-            let res = cli::apply_to_k8s(&ns, &nm, &spec, &g, exp, &t.reason, dry, down)?;
-            if wait && !dry {
-                let conv = cli::wait_k8s(&ns, &nm, &res.new_sha256, replicas, timeout_seconds)?;
-                return out(&serde_json::json!({"apply": res, "convergence": conv}));
+            let mut selected: Vec<_> = if let Some(filter_nm) = t.policy.as_deref() {
+                manifest
+                    .policies
+                    .into_iter()
+                    .filter(|e| e.name.as_deref() == Some(filter_nm))
+                    .collect()
+            } else {
+                manifest.policies
+            };
+            anyhow::ensure!(
+                !selected.is_empty(),
+                "no matching SecurityPolicy document found in {}",
+                file.display()
+            );
+            // Apply Gateway baseline before Route overrides so locked Gateway rules exist first.
+            selected.sort_by_key(|e| e.target_kind.as_deref() != Some("Gateway"));
+            let mut results = Vec::with_capacity(selected.len());
+            for entry in selected {
+                let doc = entry
+                    .k8s_doc
+                    .context("K8s apply requires SecurityPolicy manifest document(s)")?;
+                let meta = |k| doc["metadata"][k].as_str().map(str::to_owned);
+                let ns = t
+                    .k8s_namespace
+                    .clone()
+                    .or_else(|| meta("namespace"))
+                    .context("namespace required")?;
+                let nm = t
+                    .policy
+                    .clone()
+                    .or_else(|| meta("name"))
+                    .context("policy name required")?;
+                let spec: rgnix::gateway::security_policy::Spec =
+                    serde_json::from_value(doc["spec"].clone())?;
+                let res = cli::apply_to_k8s(&ns, &nm, &spec, &g, exp, &t.reason, dry, down)?;
+                if wait && !dry {
+                    let conv = cli::wait_k8s(&ns, &nm, &res.new_sha256, replicas, timeout_seconds)?;
+                    results.push(serde_json::json!({"apply": res, "convergence": conv}));
+                } else {
+                    results.push(serde_json::to_value(&res)?);
+                }
             }
-            return out(&res);
+            if results.len() == 1 {
+                return out(&results[0]);
+            }
+            return out(&serde_json::json!({"applied_count": results.len(), "results": results}));
+        }
+        DefenseCommand::Taint { command } => {
+            let v = match command {
+                DefenseTaintCommand::List {
+                    admin_url,
+                    token_file,
+                    ca_file,
+                    limit,
+                } => cli::admin_taint_list(
+                    &admin_url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
+                    limit,
+                )?,
+                DefenseTaintCommand::Clear {
+                    admin_url,
+                    token_file,
+                    ca_file,
+                    ip,
+                    route_hash,
+                    all,
+                } => cli::admin_taint_clear(
+                    &admin_url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
+                    ip.as_deref(),
+                    route_hash,
+                    all,
+                )?,
+            };
+            return out(&v);
+        }
+        DefenseCommand::Events {
+            admin_url,
+            token_file,
+            ca_file,
+            limit,
+            route,
+            action,
+            ip,
+        } => {
+            return out(&cli::admin_defense_events(
+                &admin_url,
+                token_file.as_deref(),
+                ca_file.as_deref(),
+                limit,
+                route.as_deref(),
+                action.as_deref(),
+                ip.as_deref(),
+            )?);
         }
         DefenseCommand::Wait {
             k8s_namespace: ns,
@@ -1119,6 +1270,9 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
             severity,
             case_insensitive,
             action,
+            mode,
+            sample_percent,
+            expires_at,
         } => {
             let targets = targets
                 .split(',')
@@ -1126,6 +1280,7 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
+            let mode = mode.as_deref().map(DefenseMode::parse).transpose()?;
             (
                 t,
                 PatchOp::UpsertRule {
@@ -1137,6 +1292,9 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
                         severity: parse_enum(&severity, "severity")?,
                         case_insensitive,
                         action,
+                        mode,
+                        sample_percent,
+                        expires_at,
                     },
                 },
             )
@@ -1149,6 +1307,7 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
             rulesets,
             rule_ids,
             skip_body,
+            expires_at,
         } => (
             t,
             PatchOp::AddExclusion {
@@ -1158,6 +1317,7 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
                     rulesets,
                     rule_ids,
                     skip_body,
+                    expires_at,
                 },
             },
         ),

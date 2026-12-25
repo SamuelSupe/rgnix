@@ -291,7 +291,10 @@ pub async fn simulate(
             let mut forwarded = true;
             let mut defense_diverted = false;
             if let Some(d) = def {
-                use crate::defense::{DefenseAction as DA, DefenseContext, taint::TaintLevel};
+                use crate::defense::{
+                    DefenseAction as DA, DefenseContext, deception::HoneypotFallback,
+                    taint::TaintLevel,
+                };
                 let v = crate::defense::evaluate(
                     d,
                     &route.id,
@@ -300,19 +303,41 @@ pub async fn simulate(
                     &taint_table,
                     std::time::Instant::now(),
                 );
+                let mut eff_action = v.effective_action;
+                let mut honeypot_fallback: Option<&'static str> = None;
+                if eff_action == DA::Honeypot
+                    && !d
+                        .honeypot_backend_key
+                        .as_deref()
+                        .and_then(|k| snapshot.backends.get(k))
+                        .is_some_and(|b| b.is_healthy_for_routing())
+                {
+                    let (fb_act, fb_lbl) = match d.policy.deception.on_honeypot_unavailable {
+                        HoneypotFallback::Block => (DA::Block, "block"),
+                        HoneypotFallback::Decoy => (DA::Decoy, "decoy"),
+                        HoneypotFallback::Tarpit => (DA::Tarpit, "tarpit"),
+                    };
+                    eff_action = fb_act;
+                    honeypot_fallback = Some(fb_lbl);
+                }
+                let tags = v.tags.to_vec();
                 run.defense = DefenseContext {
                     score: v.effective_score,
                     trapped: v.was_trapped || v.taint_level >= TaintLevel::Trapped,
                     tags: v.tags,
-                    action: v.effective_action,
+                    action: eff_action,
                 };
+                let forensic_mirror = matches!(eff_action, DA::ForensicMirror | DA::Observe)
+                    .then(|| d.forensic_mirror_key.clone())
+                    .flatten();
                 result["defense"] = json!({
-                    "mode": v.mode, "action": v.action, "effective_action": v.effective_action,
+                    "mode": v.mode, "action": v.action, "effective_action": eff_action,
                     "request_score": v.request_score, "taint_boost": v.taint_boost, "effective_score": v.effective_score,
                     "taint_scope": v.taint_scope, "taint_level": v.taint_level, "was_trapped": v.was_trapped,
                     "xdp_ban": v.should_emit_xdp_ban, "decoy": v.decoy_name, "hits": v.hits,
+                    "tags": tags, "forensic_mirror": forensic_mirror, "honeypot_fallback": honeypot_fallback,
                 });
-                match v.effective_action {
+                match eff_action {
                     DA::Block => {
                         (forwarded, defense_diverted) = (false, true);
                         result["status"] = json!(403);
@@ -321,7 +346,7 @@ pub async fn simulate(
                     DA::Decoy | DA::Tarpit => {
                         (forwarded, defense_diverted) = (false, true);
                         let st = v.decoy_reply.as_ref().map_or(200, |r| r.status);
-                        let k = if v.effective_action == DA::Tarpit {
+                        let k = if eff_action == DA::Tarpit {
                             "defense_tarpit"
                         } else {
                             "defense_decoy"

@@ -1,11 +1,13 @@
-//! Dual-scope bounded sharded TTL taint table with lock-free per-shard atomic filters.
+//! Dual-scope bounded sharded TTL taint table with lock-free per-shard atomic filters,
+//! composite NAT-friendly keys, live inspection/clear, gossip sync hook, and response feedback.
 
+use super::gossip::GossipEvent;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -17,6 +19,7 @@ const XDP_BAN_COOLDOWN: Duration = Duration::from_secs(30);
 pub const DEFAULT_TAINT_CAPACITY: usize = 65_536;
 pub const MIN_TAINT_CAPACITY: usize = 16;
 pub const MAX_TAINT_CAPACITY: usize = 1_048_576;
+const MAX_LIST_ENTRIES: usize = 500;
 
 #[cold]
 #[inline(never)]
@@ -69,17 +72,51 @@ pub fn route_hash(id: &str) -> u64 {
         })
 }
 
+/// Non-zero FNV-1a discriminator hash for NAT-friendly composite taint keys (`ip_ua`, `ip_header`, `cookie`).
+#[inline]
+pub fn discriminator_hash(s: &str) -> u64 {
+    let h = route_hash(s);
+    if h == 0 { 1 } else { h }
+}
+
+/// Taint tracking key mode (`ip` default for zero-overhead compatibility; composite modes for shared NAT).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintKeyMode {
+    #[default]
+    Ip,
+    IpUa,
+    IpHeader,
+    Cookie,
+}
+impl TaintKeyMode {
+    pub const fn as_str(self) -> &'static str {
+        ["ip", "ip_ua", "ip_header", "cookie"][self as usize]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IpKey {
     V4(u32),
     V6Prefix64(u64),
 }
 impl IpKey {
+    /// Sentinel used for pure cookie-keyed entries (`TaintKeyMode::Cookie`) independent of client IP.
+    pub const COOKIE_SENTINEL: Self = Self::V4(0);
+
     #[inline]
     pub fn from_ip(ip: IpAddr) -> Self {
         match crate::identity::canonical_ip(ip) {
             IpAddr::V4(v) => Self::V4(u32::from(v)),
             IpAddr::V6(v) => Self::V6Prefix64((u128::from(v) >> 64) as u64),
+        }
+    }
+
+    pub fn display_str(self) -> String {
+        match self {
+            Self::V4(0) => "<cookie>".into(),
+            Self::V4(v) => Ipv4Addr::from(v).to_string(),
+            Self::V6Prefix64(p) => format!("{}/64", Ipv6Addr::from(u128::from(p) << 64)),
         }
     }
 }
@@ -134,28 +171,67 @@ impl TaintScope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TaintKey {
-    Gateway(IpKey),
-    Route { route_hash: u64, ip: IpKey },
+    Gateway {
+        ip: IpKey,
+        disc: u64,
+    },
+    Route {
+        route_hash: u64,
+        ip: IpKey,
+        disc: u64,
+    },
 }
 impl TaintKey {
     #[inline]
+    fn from_parts(scope: TaintScope, route_hash: u64, ip: IpKey, disc: u64) -> Self {
+        match scope {
+            TaintScope::Gateway => Self::Gateway { ip, disc },
+            TaintScope::Route => Self::Route {
+                route_hash,
+                ip,
+                disc,
+            },
+        }
+    }
+    #[inline]
     fn mix(self) -> u64 {
-        let (rh, ip) = match self {
-            Self::Gateway(ip) => (0u64, ip),
-            Self::Route { route_hash, ip } => (route_hash, ip),
+        let (rh, ip, disc) = match self {
+            Self::Gateway { ip, disc } => (0u64, ip, disc),
+            Self::Route {
+                route_hash,
+                ip,
+                disc,
+            } => (route_hash, ip, disc),
+        };
+        let base = if disc == 0 {
+            rh
+        } else {
+            rh ^ disc.wrapping_mul(0x94d0_49bb_1331_11eb)
         };
         let mut z = match ip {
-            IpKey::V4(v) => rh ^ u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            IpKey::V6Prefix64(v) => rh ^ v.wrapping_mul(0x517c_c1b7_2722_0a95),
+            IpKey::V4(v) => base ^ u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            IpKey::V6Prefix64(v) => base ^ v.wrapping_mul(0x517c_c1b7_2722_0a95),
         };
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
     #[inline]
+    fn ip(self) -> IpKey {
+        match self {
+            Self::Gateway { ip, .. } | Self::Route { ip, .. } => ip,
+        }
+    }
+    #[inline]
+    fn disc(self) -> u64 {
+        match self {
+            Self::Gateway { disc, .. } | Self::Route { disc, .. } => disc,
+        }
+    }
+    #[inline]
     fn rh(self) -> Option<u64> {
         match self {
-            Self::Gateway(_) => None,
+            Self::Gateway { .. } => None,
             Self::Route { route_hash, .. } => Some(route_hash),
         }
     }
@@ -212,13 +288,28 @@ pub struct TaintUpdate {
     pub evicted: Option<TaintScope>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintStats {
     pub gateway_entries: usize,
     pub route_entries: usize,
     pub gateway_evictions: u64,
     pub route_evictions: u64,
     pub capacity: usize,
+}
+
+/// Serializable snapshot of a single active taint entry for Admin API / CLI / MCP inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintEntryView {
+    pub scope: TaintScope,
+    pub ip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_hash: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discriminator_hash: Option<u64>,
+    pub level: TaintLevel,
+    pub score: u32,
+    pub hits: u32,
+    pub ttl_remaining_secs: u64,
 }
 
 struct ShardFilter([AtomicU64; FILTER_WORDS]);
@@ -352,6 +443,8 @@ pub struct TaintTable {
     capacity: usize,
     entries: [AtomicUsize; 2],
     evictions: [AtomicU64; 2],
+    cluster_key: [u8; 32],
+    gossip_tx: OnceLock<tokio::sync::mpsc::Sender<GossipEvent>>,
 }
 impl Default for TaintTable {
     fn default() -> Self {
@@ -361,18 +454,55 @@ impl Default for TaintTable {
 
 impl TaintTable {
     pub fn new(capacity: usize) -> Self {
+        let key: [u8; 32] = rand::random();
+        Self::with_cluster_key(capacity, key)
+    }
+
+    /// Validates that a deserialized remote `IpKey` is not a reserved/never-tainted address
+    /// (allowing `COOKIE_SENTINEL` strictly when paired with a non-zero discriminator).
+    pub fn is_valid_remote_key(ipk: IpKey, disc: u64) -> bool {
+        match ipk {
+            IpKey::V4(0) => disc != 0,
+            IpKey::V4(u) => canonical_taint_key(IpAddr::V4(Ipv4Addr::from(u))).is_some(),
+            IpKey::V6Prefix64(p) => {
+                canonical_taint_key(IpAddr::V6(Ipv6Addr::from(u128::from(p) << 64))).is_some()
+            }
+        }
+    }
+
+    pub fn with_cluster_key(capacity: usize, cluster_key: [u8; 32]) -> Self {
         let per = capacity
             .clamp(MIN_TAINT_CAPACITY, MAX_TAINT_CAPACITY)
             .div_ceil(SHARDS)
             .max(1);
+        let canary_key = super::gossip::derive_canary_key(&cluster_key);
         Self {
             shards: std::array::from_fn(|_| Mutex::new(Shard::new(per))),
             filters: std::array::from_fn(|_| ShardFilter::new()),
             capacity: per * SHARDS,
             entries: [AtomicUsize::new(0), AtomicUsize::new(0)],
             evictions: [AtomicU64::new(0), AtomicU64::new(0)],
+            cluster_key: canary_key,
+            gossip_tx: OnceLock::new(),
         }
     }
+
+    #[inline]
+    pub fn cluster_key(&self) -> &[u8; 32] {
+        &self.cluster_key
+    }
+
+    pub fn attach_gossip(&self, tx: tokio::sync::mpsc::Sender<GossipEvent>) {
+        let _ = self.gossip_tx.set(tx);
+    }
+
+    #[inline]
+    fn emit_gossip(&self, ev: GossipEvent) {
+        if let Some(tx) = self.gossip_tx.get() {
+            let _ = tx.try_send(ev);
+        }
+    }
+
     #[inline]
     pub fn is_empty_for(&self, scope: TaintScope, inh: bool) -> bool {
         let gw = self.entries[0].load(Ordering::Relaxed) == 0;
@@ -383,6 +513,7 @@ impl TaintTable {
             rt && (!inh || gw)
         }
     }
+
     pub fn stats(&self) -> TaintStats {
         TaintStats {
             gateway_entries: self.entries[0].load(Ordering::Relaxed),
@@ -392,6 +523,7 @@ impl TaintTable {
             capacity: self.capacity,
         }
     }
+
     #[cold]
     #[inline(never)]
     fn lookup_one_slow(&self, idx: usize, key: TaintKey, now: Instant) -> Option<TaintRecord> {
@@ -409,6 +541,7 @@ impl TaintTable {
             source_scope: key.scope(),
         })
     }
+
     #[inline]
     fn lookup_one(&self, key: TaintKey, now: Instant) -> Option<TaintRecord> {
         let h = key.mix();
@@ -418,6 +551,7 @@ impl TaintTable {
         }
         self.lookup_one_slow(idx, key, now)
     }
+
     #[inline]
     pub fn lookup(
         &self,
@@ -431,8 +565,54 @@ impl TaintTable {
             return None;
         }
         let ipk = canonical_taint_key(ip)?;
+        self.lookup_by_parts(ipk, 0, rh, scope, inh, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_composite(
+        &self,
+        ip: Option<IpAddr>,
+        disc: u64,
+        cookie_only: bool,
+        rh: u64,
+        scope: TaintScope,
+        inh: bool,
+        now: Instant,
+    ) -> Option<TaintRecord> {
+        if self.is_empty_for(scope, inh) {
+            return None;
+        }
+        let ipk = if cookie_only && disc != 0 {
+            IpKey::COOKIE_SENTINEL
+        } else {
+            canonical_taint_key(ip?)?
+        };
+        let rec = self.lookup_by_parts(ipk, disc, rh, scope, inh, now);
+        // If composite key missed, also honor any IP-only Gateway/Route trap (e.g. canary cookie tripwire).
+        if rec.is_none()
+            && disc != 0
+            && let Some(raw_ip) = ip
+            && let Some(base_ipk) = canonical_taint_key(raw_ip)
+        {
+            return self.lookup_by_parts(base_ipk, 0, rh, scope, inh, now);
+        }
+        rec
+    }
+
+    #[inline]
+    fn lookup_by_parts(
+        &self,
+        ipk: IpKey,
+        disc: u64,
+        rh: u64,
+        scope: TaintScope,
+        inh: bool,
+        now: Instant,
+    ) -> Option<TaintRecord> {
         if scope == TaintScope::Gateway {
-            return self.lookup_one(TaintKey::Gateway(ipk), now);
+            return self.lookup_one(TaintKey::Gateway { ip: ipk, disc }, now);
         }
         let rt = (self.entries[1].load(Ordering::Relaxed) > 0)
             .then(|| {
@@ -440,6 +620,7 @@ impl TaintTable {
                     TaintKey::Route {
                         route_hash: rh,
                         ip: ipk,
+                        disc,
                     },
                     now,
                 )
@@ -448,7 +629,10 @@ impl TaintTable {
         if !inh || self.entries[0].load(Ordering::Relaxed) == 0 {
             return rt;
         }
-        match (rt, self.lookup_one(TaintKey::Gateway(ipk), now)) {
+        match (
+            rt,
+            self.lookup_one(TaintKey::Gateway { ip: ipk, disc }, now),
+        ) {
             (Some(a), Some(b)) => Some(if (a.level, a.score) >= (b.level, b.score) {
                 a
             } else {
@@ -457,6 +641,7 @@ impl TaintTable {
             (a, b) => a.or(b),
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
@@ -468,19 +653,52 @@ impl TaintTable {
         trap: u32,
         ban: u32,
         ttl: Duration,
+        reason: &str,
+        now: Instant,
+    ) -> TaintUpdate {
+        self.record_composite(
+            Some(ip),
+            0,
+            false,
+            rh,
+            scope,
+            add,
+            min_lvl,
+            trap,
+            ban,
+            ttl,
+            reason,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_composite(
+        &self,
+        ip: Option<IpAddr>,
+        disc: u64,
+        cookie_only: bool,
+        rh: u64,
+        scope: TaintScope,
+        add: u32,
+        min_lvl: TaintLevel,
+        trap: u32,
+        ban: u32,
+        ttl: Duration,
         _reason: &str,
         now: Instant,
     ) -> TaintUpdate {
-        let (Some(ipk), false) = (canonical_taint_key(ip), ttl.is_zero()) else {
+        if ttl.is_zero() {
+            return TaintUpdate::default();
+        }
+        let Some(ipk) = (if cookie_only && disc != 0 {
+            Some(IpKey::COOKIE_SENTINEL)
+        } else {
+            ip.and_then(canonical_taint_key)
+        }) else {
             return TaintUpdate::default();
         };
-        let key = match scope {
-            TaintScope::Gateway => TaintKey::Gateway(ipk),
-            TaintScope::Route => TaintKey::Route {
-                route_hash: rh,
-                ip: ipk,
-            },
-        };
+        let key = TaintKey::from_parts(scope, rh, ipk, disc);
         let h = key.mix();
         let idx = (h as usize) & (SHARDS - 1);
         let f = &self.filters[idx];
@@ -528,12 +746,380 @@ impl TaintTable {
         if emit {
             e.last_xdp_ban = Some(now);
         }
-        TaintUpdate {
+        let upd = TaintUpdate {
             level: e.level,
             score: e.score,
             hits: e.hits,
             should_emit_xdp_ban: emit,
             evicted,
+        };
+        drop(s);
+        if upd.level >= TaintLevel::Trapped {
+            self.emit_gossip(GossipEvent::Record {
+                scope,
+                route_hash: if scope == TaintScope::Route { rh } else { 0 },
+                ip: ipk,
+                disc,
+                level: upd.level,
+                score: upd.score,
+                ttl_secs: ttl.as_secs().min(u64::from(u32::MAX)) as u32,
+            });
         }
+        upd
+    }
+
+    /// Idempotent monotonic merge of a remote peer gossip update (never re-broadcasts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_remote_record(
+        &self,
+        scope: TaintScope,
+        route_hash: u64,
+        ipk: IpKey,
+        disc: u64,
+        level: TaintLevel,
+        score: u32,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        if ttl.is_zero() || level == TaintLevel::None || !Self::is_valid_remote_key(ipk, disc) {
+            return;
+        }
+        let ttl = ttl.min(Duration::from_secs(30 * 86_400));
+        let key = TaintKey::from_parts(scope, route_hash, ipk, disc);
+        let h = key.mix();
+        let idx = (h as usize) & (SHARDS - 1);
+        let f = &self.filters[idx];
+        let mut s = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        if s.entries.get(&key).is_some_and(|e| e.expires_at <= now) {
+            s.remove(&key, &self.entries, f);
+        }
+        if !s.entries.contains_key(&key) {
+            s.ensure_cap(key, now, &self.entries, &self.evictions, f);
+        }
+        let (exp, sr) = (now + ttl, &mut *s);
+        let e = sr.entries.entry(key).or_insert_with(|| {
+            self.entries[key.scope() as usize].fetch_add(1, Ordering::Relaxed);
+            if let Some(rh) = key.rh() {
+                *sr.route_counts.entry(rh).or_insert(0) += 1;
+            }
+            f.insert(h);
+            TaintEntry {
+                level: TaintLevel::None,
+                score: 0,
+                hits: 0,
+                expires_at: exp,
+                last_seen: now,
+                last_xdp_ban: None,
+            }
+        });
+        e.level = e.level.max(level);
+        e.score = e.score.max(score).min(100_000);
+        e.hits = e.hits.max(1);
+        e.last_seen = now;
+        e.expires_at = e.expires_at.max(exp);
+    }
+
+    /// Lists top active taint entries in O(N log cap) with O(cap) memory (bounded min-heap; never allocates full table).
+    pub fn list_top(&self, limit: usize, now: Instant) -> Vec<TaintEntryView> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct RankItem {
+            level: TaintLevel,
+            score: u32,
+            hits: u32,
+            ttl_rem: u64,
+            key: TaintKey,
+        }
+        impl Ord for RankItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                (self.level, self.score, self.hits, self.ttl_rem).cmp(&(
+                    other.level,
+                    other.score,
+                    other.hits,
+                    other.ttl_rem,
+                ))
+            }
+        }
+        impl PartialOrd for RankItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let cap = limit.clamp(1, MAX_LIST_ENTRIES);
+        let mut heap: BinaryHeap<Reverse<RankItem>> = BinaryHeap::with_capacity(cap + 1);
+        for idx in 0..SHARDS {
+            let mut s = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+            s.prune(now, &self.entries, &self.filters[idx]);
+            for (&k, &v) in &s.entries {
+                let item = RankItem {
+                    level: v.level,
+                    score: v.score,
+                    hits: v.hits,
+                    ttl_rem: v.expires_at.saturating_duration_since(now).as_secs(),
+                    key: k,
+                };
+                if heap.len() < cap {
+                    heap.push(Reverse(item));
+                } else if let Some(min_top) = heap.peek()
+                    && item > min_top.0
+                {
+                    heap.pop();
+                    heap.push(Reverse(item));
+                }
+            }
+        }
+        let mut out: Vec<TaintEntryView> = heap
+            .into_iter()
+            .map(|Reverse(it)| TaintEntryView {
+                scope: it.key.scope(),
+                ip: it.key.ip().display_str(),
+                route_hash: it.key.rh(),
+                discriminator_hash: (it.key.disc() != 0).then_some(it.key.disc()),
+                level: it.level,
+                score: it.score,
+                hits: it.hits,
+                ttl_remaining_secs: it.ttl_rem,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.level
+                .cmp(&a.level)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.hits.cmp(&a.hits))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+        out
+    }
+
+    pub fn clear_ip_key_local(&self, ipk: IpKey, route_hash: Option<u64>) -> usize {
+        if ipk == IpKey::COOKIE_SENTINEL {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for idx in 0..SHARDS {
+            let mut s = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+            let sr = &mut *s;
+            let before = sr.entries.len();
+            let rc = &mut sr.route_counts;
+            sr.entries.retain(|k, _| {
+                let matched = k.ip() == ipk && route_hash.is_none_or(|rh| k.rh() == Some(rh));
+                if matched {
+                    Shard::dec(rc, *k, &self.entries);
+                }
+                !matched
+            });
+            let delta = before - sr.entries.len();
+            if delta > 0 {
+                removed += delta;
+                self.filters[idx].rebuild(sr.entries.keys().copied());
+            }
+        }
+        removed
+    }
+
+    /// Removes all taint entries for `ip` (optionally scoped to `route_hash`) and broadcasts gossip clear.
+    pub fn clear_ip(&self, ip: IpAddr, route_hash: Option<u64>) -> usize {
+        let Some(ipk) = canonical_taint_key(ip) else {
+            return 0;
+        };
+        let removed = self.clear_ip_key_local(ipk, route_hash);
+        self.emit_gossip(GossipEvent::ClearIp {
+            ip: ipk,
+            route_hash,
+        });
+        removed
+    }
+
+    pub fn clear_all_local(&self) -> usize {
+        let mut removed = 0usize;
+        for idx in 0..SHARDS {
+            let mut s = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+            if s.entries.is_empty() {
+                continue;
+            }
+            for &k in s.entries.keys() {
+                self.entries[k.scope() as usize].fetch_sub(1, Ordering::Relaxed);
+                removed += 1;
+            }
+            s.entries.clear();
+            s.route_counts.clear();
+            self.filters[idx].rebuild(std::iter::empty());
+        }
+        removed
+    }
+
+    /// Clears all taint entries across all shards and broadcasts gossip clear.
+    pub fn clear_all(&self) -> usize {
+        let removed = self.clear_all_local();
+        self.emit_gossip(GossipEvent::ClearAll);
+        removed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response-Phase Taint Feedback Tracker (404 Scan & 401/403 Auth Bruteforce)
+// ---------------------------------------------------------------------------
+
+const RF_SHARDS: usize = 16;
+const RF_MAX_PER_SHARD: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct FeedbackBucket {
+    window_start: Instant,
+    not_found: u32,
+    auth_fail: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackTrigger {
+    NotFoundBurst,
+    AuthFailBurst,
+}
+impl FeedbackTrigger {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NotFoundBurst => "resp_404_scan",
+            Self::AuthFailBurst => "resp_auth_bruteforce",
+        }
+    }
+}
+
+type FeedbackMap = HashMap<(u64, IpKey, u64), FeedbackBucket>;
+
+pub struct ResponseFeedbackTracker {
+    shards: [Mutex<FeedbackMap>; RF_SHARDS],
+}
+impl Default for ResponseFeedbackTracker {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
+}
+impl ResponseFeedbackTracker {
+    /// Records a 404 or 401/403 response (IP-only key) and returns `Some(trigger)` when threshold is reached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &self,
+        scope: TaintScope,
+        route_hash: u64,
+        ip: IpAddr,
+        status: u16,
+        window: Duration,
+        not_found_threshold: u32,
+        auth_fail_threshold: u32,
+        now: Instant,
+    ) -> Option<FeedbackTrigger> {
+        self.observe_composite(
+            scope,
+            route_hash,
+            Some(ip),
+            0,
+            false,
+            status,
+            window,
+            not_found_threshold,
+            auth_fail_threshold,
+            now,
+        )
+    }
+
+    /// Composite-key-aware response feedback observer (`ip`, `ip_ua`, `ip_header`, `cookie`) so shared NATs never cross-contaminate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_composite(
+        &self,
+        scope: TaintScope,
+        route_hash: u64,
+        ip: Option<IpAddr>,
+        disc: u64,
+        cookie_only: bool,
+        status: u16,
+        window: Duration,
+        not_found_threshold: u32,
+        auth_fail_threshold: u32,
+        now: Instant,
+    ) -> Option<FeedbackTrigger> {
+        let is_404 = status == 404 && not_found_threshold > 0;
+        let is_auth = matches!(status, 401 | 403) && auth_fail_threshold > 0;
+        if !is_404 && !is_auth {
+            return None;
+        }
+        let ipk = if cookie_only && disc != 0 {
+            IpKey::COOKIE_SENTINEL
+        } else {
+            canonical_taint_key(ip?)?
+        };
+        let rh = if scope == TaintScope::Route {
+            route_hash
+        } else {
+            0
+        };
+        let key = (rh, ipk, disc);
+        let idx = (TaintKey::from_parts(scope, rh, ipk, disc).mix() as usize) & (RF_SHARDS - 1);
+        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= RF_MAX_PER_SHARD && !map.contains_key(&key) {
+            map.retain(|_, b| now.duration_since(b.window_start) < window);
+            if map.len() >= RF_MAX_PER_SHARD
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, b)| b.window_start)
+                    .map(|(k, _)| *k)
+            {
+                map.remove(&oldest);
+            }
+        }
+        let b = map.entry(key).or_insert(FeedbackBucket {
+            window_start: now,
+            not_found: 0,
+            auth_fail: 0,
+        });
+        if now.duration_since(b.window_start) >= window {
+            b.window_start = now;
+            b.not_found = 0;
+            b.auth_fail = 0;
+        }
+        if is_404 {
+            b.not_found = b.not_found.saturating_add(1);
+            if b.not_found >= not_found_threshold {
+                b.not_found = 0;
+                return Some(FeedbackTrigger::NotFoundBurst);
+            }
+        } else if is_auth {
+            b.auth_fail = b.auth_fail.saturating_add(1);
+            if b.auth_fail >= auth_fail_threshold {
+                b.auth_fail = 0;
+                return Some(FeedbackTrigger::AuthFailBurst);
+            }
+        }
+        None
+    }
+
+    /// Clears accumulated 404/401/403 response-feedback buckets for `ip` (optionally scoped to `route_hash`).
+    pub fn clear_ip(&self, ip: IpAddr, route_hash: Option<u64>) -> usize {
+        let Some(ipk) = canonical_taint_key(ip) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let before = map.len();
+            map.retain(|&(rh, k, _), _| {
+                !(k == ipk && route_hash.is_none_or(|target| rh == target))
+            });
+            removed += before - map.len();
+        }
+        removed
+    }
+
+    /// Clears all accumulated response-feedback buckets across all shards.
+    pub fn clear_all(&self) -> usize {
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+            removed += map.len();
+            map.clear();
+        }
+        removed
     }
 }

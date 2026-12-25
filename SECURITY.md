@@ -2,13 +2,13 @@
 
 ## Supported Versions & Support Lifecycle
 
-rgnix `v1.0.0` is Generally Available (GA). Security maintenance follows the support matrix below:
+rgnix `v2.x` is Generally Available (GA). Security maintenance follows the support matrix below:
 
 | Release Line | Security Fix Status | Notes |
 | --- | --- | --- |
-| `1.x` (GA) | Active security maintenance | Current `1.N` minor and previous `1.(N-1)` minor receive security patch releases |
-| `0.7` – `0.9` | Migration window | Upgrade to `1.0.0`; see [Upgrade Guide (1.0)](docs/upgrade-1.0.md) |
-| `< 0.7` | End of life | Unsupported; upgrade to `1.0.0` |
+| `2.x` (GA) | Active security maintenance | Current `2.N` minor (e.g. `2.1.x`) and previous `2.(N-1)` minor receive security patch releases |
+| `1.x` | Migration window | Upgrade to `2.1.0`; see [Upgrade Guide (2.0)](docs/upgrade-2.0.md) |
+| `< 1.0` | End of life | Unsupported; upgrade to `2.1.0` |
 
 ## Reporting a Vulnerability
 
@@ -35,6 +35,7 @@ The following surfaces are security-critical and prioritized as in-scope vulnera
 3. **Wasm & RGL Plugin Sandbox**: Fuel exhaustion bypass, host memory/allocation budget escapes, cross-request state leakage across pooled Wasm instances, `FastRequestPlan` vs Wasmtime semantic divergence, OCI/HTTPS artifact SSRF (RFC 1918/link-local/CGNAT/NAT64/localhost redirects), cross-origin credential leakage, and Ed25519 signature verification bypass.
 4. **Kubernetes Multi-Tenant Isolation**: Gateway `allowedRoutes.namespaces.selector` fail-closed evaluation, `ReferenceGrant` cross-namespace scoping, `RoutePolicy` & `BackendTLSPolicy` precedence/preemption, controller-owned rollout annotation tampering, and Admin/Admission API TLS & RBAC boundaries.
 5. **External Control Dependencies**: Envoy RateLimitService (RLS) TLS verification and bounded gRPC response framing (`Limited`), external auth cookie/header preservation, and OTLP/metrics cardinality bounds.
+6. **Built-in Fast-Path WAF, Active Honeypot & `SecurityPolicy` CRD (`v2.1+`)**: SIMD prefilter false negatives (`>8 KiB` padding, duplicate headers, multipart/form/JSON/SQLi/XSS evasions), honeypot HTTP cache & `CONNECT`/`WebSocket` tunnel isolation, `locked: true` Gateway non-weakening invariants, HMAC-SHA256 UDP taint gossip authentication & flood DoS limits, stateless canary cookie forgery, forensic header/query secret redaction, and `rgnix defense` / MCP write & rollback guardrails.
 
 ### Explicit Non-Boundaries (Defense in Depth)
 

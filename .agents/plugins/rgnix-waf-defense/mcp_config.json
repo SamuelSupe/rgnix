@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "rgnix": {
+      "command": "rgnix",
+      "args": ["mcp"]
+    }
+  }
+}

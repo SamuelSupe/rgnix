@@ -857,11 +857,13 @@ pub(crate) fn build(
             .with_secrets(&dependencies.secrets);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
     let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
-    let ready_replicas = ready_gateway_replicas(
+    let peer_ips = ready_gateway_peer_ips(
         &dependencies.slices,
         &options.publish_namespace,
         &options.publish_service,
     );
+    shared.taint_gossip.update_k8s_peers(&peer_ips);
+    let ready_replicas = peer_ips.len().max(1);
     let security_policies =
         super::security_policy::Policies::build(resources, options, ready_replicas, &mut updates);
     let mut policy_observations = PolicyObservations::new();
@@ -1884,11 +1886,11 @@ pub(crate) fn build(
     (Built { snapshot, updates }, history)
 }
 
-fn ready_gateway_replicas(
+fn ready_gateway_peer_ips(
     slices: &[Arc<k8s_openapi::api::discovery::v1::EndpointSlice>],
     namespace: &str,
     service: &str,
-) -> usize {
+) -> Vec<std::net::IpAddr> {
     let mut ready_addrs = BTreeSet::new();
     for slice in slices {
         let same_ns = slice.metadata.namespace.as_deref() == Some(namespace);
@@ -1905,12 +1907,14 @@ fn ready_gateway_replicas(
             let ready = ep.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true);
             if ready {
                 for addr in &ep.addresses {
-                    ready_addrs.insert(addr.as_str());
+                    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+                        ready_addrs.insert(ip);
+                    }
                 }
             }
         }
     }
-    ready_addrs.len().max(1)
+    ready_addrs.into_iter().collect()
 }
 
 struct PolicyObservation {

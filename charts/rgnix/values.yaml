@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.0.0"
+  tag: "2.1.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress
@@ -51,6 +51,14 @@ metrics:
     interval: 30s
     scrapeTimeout: 10s
     tlsConfig: {}
+  defensePrometheusRule:
+    enabled: false
+    labels: {}
+    # Alert thresholds (tunable per cluster traffic volume)
+    blockRateThreshold: 10
+    honeypotRateThreshold: 5
+    xdpBanRateThreshold: 2
+    taintEvictionRateThreshold: 5
 resources:
   requests:
     cpu: 100m

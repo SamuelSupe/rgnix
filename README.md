@@ -1,24 +1,37 @@
 <p align="center">
-  <img src="docs/assets/readme-hero.svg" alt="rgnix 2.0 — Agent-Native Traffic Gateway for Kubernetes" width="100%">
+  <img src="docs/assets/readme-hero.svg" alt="rgnix 2.1 — Agent-Native Traffic &amp; Security Gateway for Kubernetes" width="100%">
 </p>
 
-<h2 align="center">Agent-Native Traffic Gateway <sub>for Kubernetes</sub></h2>
+<h2 align="center">Agent-Native Traffic &amp; Security Gateway <sub>for Kubernetes</sub></h2>
 
-<p align="center"><strong>The Agent-Native Kubernetes Gateway — Guardrailed Shadowing, Auto-Staining &amp; Safe Delivery for Autonomous Code Evolution.</strong></p>
+<p align="center"><strong>Guardrailed Shadowing, Auto-Staining, ~60 ns Fast-Path OWASP WAF &amp; Active Honeypot Deception — in a single Rust binary.</strong></p>
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v2.0.0.md"><img src="https://img.shields.io/badge/version-v2.0.0-0f766e" alt="v2.0.0"></a>
+  <a href="docs/releases/v2.1.0.md"><img src="https://img.shields.io/badge/version-v2.1.0-0f766e" alt="v2.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
 
 <p align="center">
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://samuelsupe.github.io/rgnix/">Documentation site</a><br>
-  <a href="#agent-native-traffic-gateway-for-kubernetes">Agent-Native Gateway</a> · <a href="#why-rgnix">Why rgnix</a> · <a href="#quick-start">Quick start</a> · <a href="#programmable-routing-rgl--rust-wasm-sdk">Programmable routing</a> · <a href="#capabilities-and-boundaries">Capabilities</a> · <a href="#documentation">Docs</a>
+  <a href="#built-in-fast-path-waf--active-honeypot">WAF &amp; Honeypot</a> · <a href="#agent-native-traffic-gateway-for-kubernetes">Agent-Native Gateway</a> · <a href="#why-rgnix">Why rgnix</a> · <a href="#quick-start">Quick start</a> · <a href="#capabilities-and-boundaries">Capabilities</a> · <a href="#documentation">Docs</a>
 </p>
 
-**rgnix 2.0** is an **Agent-Native Traffic Gateway for Kubernetes** — a single-binary Rust **Kubernetes Gateway API / Ingress controller and HTTP reverse proxy** (Hyper data plane, OpenSSL TCP TLS with hybrid PQC, optional rustls QUIC/HTTP/3, Linux `io_uring`, and optional eBPF/XDP) engineered so AI Coding Agents can safely validate new code against real production traffic without risking end users.
+**rgnix 2.1** is an **Agent-Native Traffic & Security Gateway for Kubernetes** — a single-binary Rust **Kubernetes Gateway API / Ingress controller and HTTP reverse proxy** (Hyper data plane, OpenSSL TCP TLS with hybrid PQC, optional rustls QUIC/HTTP/3, Linux `io_uring`, optional eBPF/XDP, and **zero-external-dependency Fast-Path OWASP WAF + Active Honeypot**) engineered for both autonomous code validation and active edge defense.
+
+---
+
+## Built-in Fast-Path WAF & Active Honeypot
+
+> *Zero external sidecars or Redis required. Clean production traffic clears the SIMD prefilter in **~60 ns/op (zero heap allocations)** while scanners and exploit attempts escalate into decoys, tarpits, isolated honeypots, and optional kernel XDP bans.*
+
+1. **~60 ns NEON/SIMD OWASP Top 10 WAF** — Zero-allocation clean-traffic prefilter with bounded linear-time anti-evasion normalization (2-pass percent/HTML decoding, arbitrary `/*...*/` SQL inline-comment unwrapping, overlapping 8 KiB window scanning up to 64 KiB) and 8 rulesets (`sqli`, `xss`, `path-traversal`, `rce`, `ssrf`, `java-rce`, `xxe-ssti`, `scanner`), covering JSON keys/depth (`PL2`), `multipart/form-data` text fields & dangerous upload filenames (`WAF-UPLOAD-001`), form keys, and gRPC binary body skipping.
+2. **Active honeypot, decoy packs, canary cookies & async tarpit** — Ships 5 built-in decoy packs (`cloud-creds`, `k8s-secrets`, `git-devops`, `cms-admin`, `api-swagger`), `ConfigMap` decoys, stateless HMAC-SHA256 **canary cookie tripwires** tracking attackers across IP hops, independent-budget async **tarpits**, and transparent **honeypot backend diversion** with strict HTTP cache isolation, `CONNECT`/`WebSocket` tunnel blocking (`403`), and canary rollout SLO exemption.
+3. **Dual-scope TTL taint table & multi-replica UDP gossip** — Bounded 64-shard TTL taint table (`gateway`-shared by default, optional `route`-isolated), NAT-safe composite keys (`ip`, `ip_ua`, `ip_header`, `cookie`) + `noXdpBanCidrs`, 404/401/403 response-phase taint feedback, authenticated HMAC-SHA256 UDP gossip with flood rate-limiting, and live emergency untaint (`DELETE /v1/defense/taint` + XDP `DELETE /v1/bans`).
+4. **Independent `SecurityPolicy` CRD (`rgnix.io/v1beta1`), CLI, MCP & SecOps Plugin** — Separate from developer `HTTPRoute`/`RoutePolicy` with `locked: true` Gateway baselines, `ReferenceGrant` checks, canary virtual patching (`mode: observe`, `samplePercent`, `expiresAt`), `rgnix defense` CLI, 9 `rgnix_defense_*` MCP tools, portable [`rgnix-waf-defense`](.agents/plugins/rgnix-waf-defense/README.md) AI Agent plugin, Helm `PrometheusRule`, and Grafana dashboard.
+
+See the full [Built-in Fast-Path WAF & Active Honeypot guide](docs/waf-honeypot.md) and runnable manifest in [`examples/security-policy-waf-honeypot.yaml`](examples/security-policy-waf-honeypot.yaml).
 
 ---
 
@@ -42,34 +55,37 @@ See the full [Agent-Native Traffic Gateway guide](docs/agent-gateway.md) and run
 
 ## Why rgnix
 
-| Pillar | What rgnix 2.0 delivers | Practical impact |
+| Pillar | What rgnix 2.1 delivers | Practical impact |
 | :--- | :--- | :--- |
+| **Fast-Path WAF & Active Honeypot** | ~60 ns zero-alloc SIMD OWASP WAF, 5 decoy packs, HMAC canary cookies, async tarpit, cache/tunnel-isolated honeypots, dual-scope UDP taint gossip, `SecurityPolicy` CRD, and `rgnix-waf-defense` MCP plugin | Block OWASP Top 10 & trap active attackers natively inside the proxy with zero external sidecars, NAT-safe composite keys, and instant emergency untaint |
 | **Agent-Native AutoLoop** | Auto-staining (`X-Rgnix-*` + W3C `baggage` + OTLP), `MirrorGuard`, scriptless `params.json`, `allowProxy: false`, `rgnix mcp`, and portable SOP plugin | AI Agents verify candidate builds against live production traffic with zero blast radius and zero custom diff workers |
-| **Sandboxed edge plugins** | RGL (`rgnix_v1`, static `strictNullCheck`, structured `line:col` diagnostics) & `#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) (`rgnix_v1`/`rgnix_v2`); bounded full or prefix request-body inspection with complete body forwarding | Per-request isolated Wasmtime instances (100k fuel, 8 MiB memory, ~50ms epoch timeout, zero WASI) + `rgnix test` / `fmt` / `lsp` / [VS Code extension](editors/vscode-rgl/) |
-| **Typed Gateway governance** | Standard Gateway API (`HTTPRoute`, `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`) + [`rgnix.io/v1beta1` `RoutePolicy` CRD](docs/route-policy.md) | Schema-validated YAML for experiments, rollouts, auto-rollback, JWT/ext-auth, rate limits, retries, and caching — GitOps-friendly and fail-closed |
-| **High-speed Linux data plane** | Hyper HTTP/1.1/2/3, OpenSSL 3.5 hybrid PQC TLS, Linux `io_uring` async file & opt-in network I/O, disk caching, **Envoy RateLimitService (gRPC v3)**, and optional eBPF/XDP | Single Rust binary covering production edge ingress, distributed quotas, and autonomous experimentation |
+| **Sandboxed edge plugins** | RGL (`rgnix_v1`, static `strictNullCheck`, `sec.*` WAF builtins) & `#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) (`rgnix_v1`/`rgnix_v2`); bounded full or prefix request-body inspection with complete body forwarding | Per-request isolated Wasmtime instances (100k fuel, 8 MiB memory, ~50ms epoch timeout, zero WASI) + `rgnix test` / `fmt` / `lsp` / [VS Code extension](editors/vscode-rgl/) |
+| **Typed Gateway governance** | Standard Gateway API (`HTTPRoute`, `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`) + [`RoutePolicy`](docs/route-policy.md) & [`SecurityPolicy`](docs/waf-honeypot.md) (`rgnix.io/v1beta1`) | Schema-validated YAML separating traffic rollouts/experiments from locked security baselines — GitOps-friendly and fail-closed |
+| **High-speed Linux data plane** | Hyper HTTP/1.1/2/3, OpenSSL 3.5 hybrid PQC TLS, Linux `io_uring` async file & opt-in network I/O, disk caching, **Envoy RateLimitService (gRPC v3)**, and optional eBPF/XDP | Single Rust binary covering production edge ingress, active defense, distributed quotas, and autonomous experimentation |
 
 ---
 
 ## Quick start
 
-Download the Linux amd64/arm64 binary archive, the AI Agent plugin bundle (`rgnix-traffic-experiment-plugin.tar.gz`), and `SHA256SUMS` from [v2.0.0](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0). The release also provides the signed multi-platform image `ghcr.io/samuelsupe/rgnix:2.0.0` and the OCI chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `2.0.0`. [Install and verify](docs/install-binary.en.md) · [v2.0.0 Release notes](docs/releases/v2.0.0.md) · [Agent-Native Gateway guide](docs/agent-gateway.md)
+Download the Linux amd64/arm64 binary archive, the AI Agent plugin bundles (`rgnix-traffic-experiment-plugin.tar.gz` and `rgnix-waf-defense-plugin.tar.gz`), and `SHA256SUMS` from [v2.1.0](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.0). The release also provides the signed multi-platform image `ghcr.io/samuelsupe/rgnix:2.1.0` and the OCI chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `2.1.0`. [Install and verify](docs/install-binary.en.md) · [v2.1.0 Release notes](docs/releases/v2.1.0.md) · [WAF & Active Honeypot guide](docs/waf-honeypot.md) · [Agent-Native Gateway guide](docs/agent-gateway.md)
 
-### Option 1: Kubernetes Agent-Native Gateway API (primary workflow)
+### Option 1: Kubernetes Gateway API (Traffic Experiments + Built-in WAF & Honeypot)
 
-Install the Gateway API v1.6.1 standard CRDs, then install the rgnix 2.0 chart. When upgrading from v1.x, apply the updated `RoutePolicy` CRD first:
+Install the Gateway API v1.6.1 standard CRDs plus `RoutePolicy` and `SecurityPolicy` CRDs, then install the rgnix 2.1 chart:
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_routepolicies.yaml
+kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.0.0 -n edge --create-namespace \
+  --version 2.1.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
   --set storage.cache.enabled=true \
-  --set storage.uploadTemp.enabled=true
+  --set storage.uploadTemp.enabled=true \
+  --set metrics.defensePrometheusRule.enabled=true
 ```
 
 Apply the Agent-Native traffic experiment stack (Services with version/variant labels, `HTTPRoute` with `weight: 0` shadow candidates, `RoutePolicy` with `allowProxy: false` & `MirrorGuard`, least-privilege RBAC `Role`, and split ConfigMaps):
@@ -159,6 +175,7 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 
 | Area | Capabilities |
 | :--- | :--- |
+| **Fast-Path WAF & Honeypot** | ~60 ns zero-alloc SIMD OWASP WAF (8 rulesets, JSON keys/depth, multipart text/upload, form keys, gRPC skip), 5 built-in decoy packs, HMAC canary cookie tripwires, async tarpit budget, cache/tunnel-isolated honeypot diversion, dual-scope TTL taint table + NAT composite keys + 404/401/403 feedback + HMAC UDP gossip, independent `SecurityPolicy` CRD (`locked: true`), `rgnix defense` CLI/MCP + `rgnix-waf-defense` plugin |
 | **Agent-Native Experiments** | Full-traffic Service-label auto-staining (`X-Rgnix-*` + W3C `baggage` + OTLP), scriptless declarative `params.json` rules, multi-candidate async shadowing (`MirrorGuard` allowlist/Secret swap/method-path/cluster budgets/anti-loop), `allowProxy: false`, `warmup_until`, mandatory `expires_at` TTL, dual kill switches, `rgnix mcp` + portable Agent Plugin |
 | **HTTP & transport** | HTTP/1.1, HTTPS (TLS 1.2+ with live SNI reload & hybrid PQC), client/upstream HTTP/2, h2c, gRPC duplex streams & trailers, WebSocket, SSE, bounded CONNECT, optional HTTP/3 (QUIC), Linux `io_uring` async file I/O & opt-in network I/O |
 | **Routing & rewrites** | Exact (`=`), preferential prefix (`^~`), longest prefix, bounded Rust regex (`~`/`~*` and Gateway `RegularExpression`), `rewrite` (`last`/`break`/`redirect`/`permanent`) |
@@ -186,6 +203,13 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 rgnix gateway --gateway ns/name --publish-service ns/svc [--cache-dir DIR]
 rgnix ingress --ingress-class rgnix --publish-service ns/svc [--cache-dir DIR]
 rgnix serve   -c nginx.conf [--admin 127.0.0.1:9090] [--threads 2]
+
+# Built-in WAF & Active Honeypot SecOps CLI / MCP
+rgnix mcp [--enable-defense-write --allow-file ... --defense-history-dir ...]
+rgnix defense verify   -f security-policy.yaml --corpus benign.json --attacks attacks.json
+rgnix defense inspect|apply|patch|rollback|wait ...
+rgnix defense taint    list|clear --admin-url http://127.0.0.1:9090 --token-file token
+rgnix defense events   --admin-url http://127.0.0.1:9090 --token-file token --limit 50
 
 # Agent-Native traffic experimentation (MCP & single-channel K8s CLI)
 rgnix mcp
@@ -219,13 +243,14 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 
 | Category | Guides |
 | :--- | :--- |
-| **Agent-Native Gateway** | [Agent-Native Traffic Gateway Guide](docs/agent-gateway.md) · [Agent Experiment Manifest](examples/agent-experiment-gateway.yaml) · [Portable AI Agent Plugin](.agents/plugins/rgnix-traffic-experiment/README.md) |
+| **WAF & Active Honeypot** | [Built-in WAF & Active Honeypot Guide](docs/waf-honeypot.md) · [SecurityPolicy Manifest](examples/security-policy-waf-honeypot.yaml) · [SecOps AI Agent Plugin](.agents/plugins/rgnix-waf-defense/README.md) · [Grafana Dashboard](charts/rgnix/dashboards/defense-waf-honeypot.json) |
+| **Agent-Native Gateway** | [Agent-Native Traffic Gateway Guide](docs/agent-gateway.md) · [Agent Experiment Manifest](examples/agent-experiment-gateway.yaml) · [Traffic Experiment AI Agent Plugin](.agents/plugins/rgnix-traffic-experiment/README.md) |
 | **Kubernetes & Gateway** | [Gateway API](docs/gateway-api.md) · [RoutePolicy CRD & Envoy RLS](docs/route-policy.md) · [Gateway Conformance Matrix](docs/gateway-conformance.en.md) · [Governance & Rollouts](docs/governance.en.md) |
 | **Plugins & SDK** | [RGL Language & ABI](docs/rgl.en.md) · [Request Body Routing](docs/request-body.en.md) · [Rust Wasm SDK](sdk/rust/README.md) · [VS Code Extension](editors/vscode-rgl/README.md) |
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.en.md) · [Proxy Cache & Buffering](docs/proxy-cache.en.md) · [Request Buffering & Retries](docs/proxy-request.en.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.en.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.en.md) · [Traffic Policies](docs/product-features.en.md) · [OTLP Logs](docs/otlp.en.md) · [Tracing](docs/tracing.en.md) · [Log Rotation](docs/log-rotation.en.md) · [Metrics](docs/metrics.en.md) · [Publication Gates](docs/publication.en.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.en.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance & Releases** | [v2.0.0 Release Notes](docs/releases/v2.0.0.md) · [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
+| **Performance & Releases** | [v2.1.0 Release Notes](docs/releases/v2.1.0.md) · [v2.0.0 Release Notes](docs/releases/v2.0.0.md) · [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License

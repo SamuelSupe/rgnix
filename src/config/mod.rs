@@ -43,7 +43,7 @@ struct Scope {
     gzip_level: Option<u32>,
     brotli_level: Option<u32>,
     defense_policy: Option<crate::defense::DefensePolicy>,
-    defense_policy_path: Option<PathBuf>,
+    defense_policy_paths: Vec<PathBuf>,
 }
 
 pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
@@ -486,9 +486,9 @@ fn build_route(
             "forensic.mirrorBackend",
         )?;
         scope.settings.defense = Some(defense_policy.compile(hp, fm)?);
-        if let Some(path) = &scope.defense_policy_path {
-            snapshot.watched_defense_files.insert(path.clone());
-        }
+    }
+    for path in &scope.defense_policy_paths {
+        snapshot.watched_defense_files.insert(path.clone());
     }
     let mut action = scope.action.unwrap_or(Action::Static);
     if let Action::Proxy { backend, uri } = &mut action {

@@ -30,6 +30,8 @@ use std::{
 };
 
 const MAX_POLICY_FILE_BYTES: usize = 512 * 1024;
+const MAX_MANIFEST_DOCS: usize = 64;
+const MAX_ADMIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_REVISIONS: usize = 20;
 const MAX_K8S_PREV_SPEC_ANNOTATION_BYTES: usize = 48 * 1024;
 const HISTORY_INDEX_FILE: &str = "index.json";
@@ -124,17 +126,109 @@ fn reject_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn parse_policy_document(raw: &str) -> Result<(DefensePolicy, Option<Value>)> {
-    let val: Value = if raw.trim_start().starts_with('{') {
-        serde_json::from_str(raw)?
+#[derive(Clone, Debug)]
+pub struct ParsedPolicyEntry {
+    pub name: Option<String>,
+    pub namespace: Option<String>,
+    pub target_kind: Option<String>,
+    pub policy: DefensePolicy,
+    pub k8s_doc: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParsedManifest {
+    pub policies: Vec<ParsedPolicyEntry>,
+    pub reference_grants: Vec<Value>,
+    pub ignored_kinds: Vec<String>,
+}
+
+/// Parses single-document JSON/YAML OR multi-document Kubernetes YAML bundles
+/// (e.g. Gateway `SecurityPolicy` + Route `SecurityPolicy` + `ReferenceGrant` + RBAC).
+pub fn parse_policy_documents(raw: &str) -> Result<ParsedManifest> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "empty defense policy document");
+    let mut out = ParsedManifest::default();
+    let docs: Vec<Value> = if trimmed.starts_with('{') {
+        vec![serde_json::from_str(trimmed)?]
     } else {
-        serde_yaml_ng::from_str(raw)?
+        let mut vals = Vec::new();
+        for doc in serde_yaml_ng::Deserializer::from_str(raw) {
+            ensure!(
+                vals.len() < MAX_MANIFEST_DOCS,
+                "manifest exceeds maximum of {MAX_MANIFEST_DOCS} YAML documents"
+            );
+            let v = Value::deserialize(doc)?;
+            if !v.is_null() {
+                vals.push(v);
+            }
+        }
+        vals
     };
-    if val.get("kind").and_then(Value::as_str) == Some(SECURITY_POLICY_KIND) {
-        let spec: K8sSpec = serde_json::from_value(val["spec"].clone())?;
-        return Ok((spec.to_defense_policy(), Some(val)));
+    for val in docs {
+        if let Some(kind) = val.get("kind").and_then(Value::as_str) {
+            if kind == SECURITY_POLICY_KIND {
+                if let Some(av) = val.get("apiVersion").and_then(Value::as_str) {
+                    ensure!(
+                        crate::gateway::security_policy::is_supported_api_version(av),
+                        "unsupported SecurityPolicy apiVersion {av:?} (expected {SECURITY_POLICY_API_VERSION})"
+                    );
+                }
+                let spec: K8sSpec = serde_json::from_value(val["spec"].clone())
+                    .context("parse SecurityPolicy.spec")?;
+                let name = val["metadata"]["name"].as_str().map(str::to_owned);
+                let namespace = val["metadata"]["namespace"].as_str().map(str::to_owned);
+                let target_kind = spec
+                    .target_refs
+                    .first()
+                    .and_then(|r| r.kind.as_deref())
+                    .map(str::to_owned);
+                out.policies.push(ParsedPolicyEntry {
+                    name,
+                    namespace,
+                    target_kind,
+                    policy: spec.to_defense_policy(),
+                    k8s_doc: Some(val),
+                });
+            } else if kind == "ReferenceGrant" {
+                out.reference_grants.push(val);
+            } else {
+                out.ignored_kinds.push(kind.to_owned());
+            }
+        } else {
+            let policy: DefensePolicy = serde_json::from_value(val)?;
+            out.policies.push(ParsedPolicyEntry {
+                name: None,
+                namespace: None,
+                target_kind: None,
+                policy,
+                k8s_doc: None,
+            });
+        }
     }
-    Ok((serde_json::from_value(val)?, None))
+    ensure!(
+        !out.policies.is_empty(),
+        "no SecurityPolicy or standalone defense policy found in document"
+    );
+    Ok(out)
+}
+
+pub fn load_policy_manifest(path: &Path) -> Result<ParsedManifest> {
+    reject_symlink(path)?;
+    parse_policy_documents(std::str::from_utf8(&crate::controls::read_bounded(
+        path,
+        MAX_POLICY_FILE_BYTES,
+    )?)?)
+}
+
+pub fn parse_policy_document(raw: &str) -> Result<(DefensePolicy, Option<Value>)> {
+    let manifest = parse_policy_documents(raw)?;
+    ensure!(
+        manifest.policies.len() == 1,
+        "expected 1 defense policy document, found {}; use multi-document verify/inspect/apply or select one policy",
+        manifest.policies.len()
+    );
+    let first = manifest.policies.into_iter().next().unwrap();
+    Ok((first.policy, first.k8s_doc))
 }
 
 pub fn load_policy_file(path: &Path) -> Result<(DefensePolicy, Option<Value>)> {
@@ -252,9 +346,74 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
             down(format!("{lbl} weakened ({x} -> {y})"));
         }
     }
+    for ct in &aw.body_inspect.skip_content_types {
+        if !bw.body_inspect.skip_content_types.contains(ct) {
+            down(format!("waf.bodyInspect.skipContentType {ct:?} added"));
+        }
+    }
+    if crate::config::duration(&at.ttl)
+        .ok()
+        .zip(crate::config::duration(&bt.ttl).ok())
+        .is_some_and(|(a_d, b_d)| a_d < b_d)
+    {
+        down(format!("taint.ttl shortened ({} -> {})", bt.ttl, at.ttl));
+    }
+    if bt.xdp_ban.enabled
+        && at.xdp_ban.enabled
+        && crate::config::duration(&at.xdp_ban.ttl)
+            .ok()
+            .zip(crate::config::duration(&bt.xdp_ban.ttl).ok())
+            .is_some_and(|(a_d, b_d)| a_d < b_d)
+    {
+        down(format!(
+            "taint.xdpBan.ttl shortened ({} -> {})",
+            bt.xdp_ban.ttl, at.xdp_ban.ttl
+        ));
+    }
+    if bt.key_mode == super::taint::TaintKeyMode::Ip
+        && at.key_mode != super::taint::TaintKeyMode::Ip
+    {
+        down(format!(
+            "taint.keyMode relaxed (ip -> {})",
+            at.key_mode.as_str()
+        ));
+    }
     for c in &a.bypass_cidrs {
         if !b.bypass_cidrs.contains(c) {
             down(format!("bypassCidr {c:?} added"));
+        }
+    }
+    for c in &at.no_xdp_ban_cidrs {
+        if !bt.no_xdp_ban_cidrs.contains(c) {
+            down(format!("taint.noXdpBanCidr {c:?} added"));
+        }
+    }
+    if bt.response_feedback.enabled {
+        let (brf, arf) = (&bt.response_feedback, &at.response_feedback);
+        if !arf.enabled {
+            down("taint.responseFeedback disabled".into());
+        } else {
+            if arf.window_secs < brf.window_secs {
+                down(format!(
+                    "taint.responseFeedback.windowSecs shrunk ({} -> {})",
+                    brf.window_secs, arf.window_secs
+                ));
+            }
+            if brf.not_found_threshold > 0
+                && (arf.not_found_threshold == 0
+                    || arf.not_found_threshold > brf.not_found_threshold)
+            {
+                down("taint.responseFeedback.notFoundThreshold weakened".into());
+            }
+            if brf.auth_fail_threshold > 0
+                && (arf.auth_fail_threshold == 0
+                    || arf.auth_fail_threshold > brf.auth_fail_threshold)
+            {
+                down("taint.responseFeedback.authFailThreshold weakened".into());
+            }
+            if arf.taint_points < brf.taint_points {
+                down("taint.responseFeedback.taintPoints lowered".into());
+            }
         }
     }
     (d.added_rulesets, d.removed_rulesets, _) = diff_named(
@@ -265,6 +424,20 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         |_, _| false,
         &mut down,
     );
+    for rs in &bw.rulesets {
+        if !aw.rulesets.contains(rs) {
+            continue;
+        }
+        let bm = bw.ruleset_modes.get(rs).copied().unwrap_or(b.mode);
+        let am = aw.ruleset_modes.get(rs).copied().unwrap_or(a.mode);
+        if am < bm {
+            down(format!(
+                "ruleset {rs:?} mode downgraded ({} -> {})",
+                bm.as_str(),
+                am.as_str()
+            ));
+        }
+    }
     (
         d.added_custom_rules,
         d.removed_custom_rules,
@@ -274,7 +447,22 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         &aw.custom_rules,
         "custom rule",
         |r| &r.id,
-        |p, n| n.score < p.score,
+        |p, n| {
+            let p_mode = p.mode.unwrap_or(DefenseMode::Enforce);
+            let n_mode = n.mode.unwrap_or(DefenseMode::Enforce);
+            let exp_shortened = match (&p.expires_at, &n.expires_at) {
+                (None, Some(_)) => true,
+                (Some(pe), Some(ne)) => super::waf::parse_rfc3339_unix(pe)
+                    .ok()
+                    .zip(super::waf::parse_rfc3339_unix(ne).ok())
+                    .is_some_and(|(pt, nt)| nt < pt),
+                _ => false,
+            };
+            n.score < p.score
+                || n_mode < p_mode
+                || n.sample_percent < p.sample_percent
+                || exp_shortened
+        },
         &mut down,
     );
     (d.added_decoys, d.removed_decoys, _) = diff_named(
@@ -285,6 +473,33 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         |p, n| n.action < p.action || n.taint_points < p.taint_points,
         &mut down,
     );
+    for pack in &b.deception.decoy_packs {
+        if !a.deception.decoy_packs.contains(pack) {
+            down(format!("decoyPack {pack:?} removed"));
+        }
+    }
+    for h in &bw.extra_headers {
+        if !aw.extra_headers.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            down(format!("waf.extraHeader {h:?} removed"));
+        }
+    }
+    if b.forensic.otlp_enabled && !a.forensic.otlp_enabled {
+        down("forensic.otlpEnabled disabled".into());
+    }
+    if b.forensic.capture_headers && !a.forensic.capture_headers {
+        down("forensic.captureHeaders disabled".into());
+    }
+    if a.forensic.max_body_preview_bytes < b.forensic.max_body_preview_bytes {
+        down(format!(
+            "forensic.maxBodyPreviewBytes shrunk ({} -> {})",
+            b.forensic.max_body_preview_bytes, a.forensic.max_body_preview_bytes
+        ));
+    }
+    if b.deception.on_honeypot_unavailable == super::deception::HoneypotFallback::Block
+        && a.deception.on_honeypot_unavailable != super::deception::HoneypotFallback::Block
+    {
+        down("deception.onHoneypotUnavailable weakened from block".into());
+    }
     d.added_exclusions = aw
         .exclusions
         .iter()
@@ -363,6 +578,22 @@ pub struct SampleEval {
     pub hits: Vec<RuleHit>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyVerifySummary {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub mode: DefenseMode,
+    pub taint_scope: TaintScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub ok: bool,
@@ -377,6 +608,31 @@ pub struct VerifyReport {
     pub attacks_detected: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sample_results: Vec<SampleEval>,
+    /// Minimal path + target + ruleIds exclusions auto-suggested for every benign false positive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_exclusions: Vec<ExclusionSpec>,
+    /// Per-policy verification results when verifying a multi-document Kubernetes YAML manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies_verified: Vec<PolicyVerifySummary>,
+}
+
+fn suggest_minimal_exclusions(
+    fp_hits: &BTreeMap<(String, String), std::collections::BTreeSet<String>>,
+) -> Vec<ExclusionSpec> {
+    fp_hits
+        .iter()
+        .filter_map(|((path, target), rule_ids)| {
+            let ex = ExclusionSpec {
+                path_prefix: Some(path.clone()),
+                target: Some(target.clone()),
+                rulesets: vec![],
+                rule_ids: rule_ids.iter().cloned().collect(),
+                skip_body: false,
+                expires_at: None,
+            };
+            ex.validate().ok().map(|()| ex)
+        })
+        .collect()
 }
 
 pub fn verify_policy(
@@ -411,12 +667,15 @@ pub fn verify_policy(
         Err(e) => return fail(&eff, e),
     };
     let (mut diags, mut results, mut fps, mut det) = (Vec::new(), Vec::new(), 0, 0);
+    let mut fp_map: BTreeMap<(String, String), std::collections::BTreeSet<String>> =
+        BTreeMap::new();
     for (is_atk, list) in [(false, benign), (true, attacks)] {
         for (i, s) in list.iter().enumerate() {
+            let req = s.to_req();
             let mut v = super::evaluate(
                 &compiled,
                 "verify-route",
-                &s.to_req(),
+                &req,
                 Some(&s.path),
                 &TaintTable::new(64),
                 Instant::now(),
@@ -429,6 +688,23 @@ pub fn verify_policy(
                     v.action.as_str(),
                     v.rule_ids_csv()
                 ));
+                let clean_path = if req.path.starts_with('/') {
+                    req.path.clone()
+                } else {
+                    format!("/{}", req.path)
+                };
+                for h in &v.hits {
+                    if h.ruleset == "decoy" {
+                        continue;
+                    }
+                    let rule_id =
+                        h.id.split_once(':')
+                            .map_or(h.id.as_str(), |(prefix, _)| prefix);
+                    fp_map
+                        .entry((clean_path.clone(), h.field.clone()))
+                        .or_default()
+                        .insert(rule_id.to_owned());
+                }
             } else if is_atk {
                 if v.action != DefenseAction::Allow || !v.hits.is_empty() {
                     det += 1;
@@ -462,6 +738,146 @@ pub fn verify_policy(
         attacks_checked: attacks.len(),
         attacks_detected: det,
         sample_results: results,
+        suggested_exclusions: suggest_minimal_exclusions(&fp_map),
+        policies_verified: vec![],
+    }
+}
+
+fn reference_grant_allows(grants: &[Value], from_ns: &str, to_ns: &str, svc_name: &str) -> bool {
+    grants.iter().any(|g| {
+        if g["metadata"]["namespace"].as_str() != Some(to_ns) {
+            return false;
+        }
+        let from_ok = g["spec"]["from"].as_array().into_iter().flatten().any(|f| {
+            f["group"].as_str() == Some(SECURITY_POLICY_GROUP)
+                && f["kind"].as_str() == Some(SECURITY_POLICY_KIND)
+                && f["namespace"].as_str() == Some(from_ns)
+        });
+        let to_ok = g["spec"]["to"].as_array().into_iter().flatten().any(|t| {
+            let grp = t["group"].as_str().unwrap_or("");
+            let kind = t["kind"].as_str().unwrap_or("");
+            let nm = t["name"].as_str();
+            grp.is_empty() && kind == "Service" && nm.is_none_or(|n| n == svc_name)
+        });
+        from_ok && to_ok
+    })
+}
+
+/// Verifies a single- or multi-document YAML/JSON manifest, automatically cross-validating
+/// Gateway baseline + Route merges (`locked: true`) and bundled `ReferenceGrant`s.
+pub fn verify_manifest(
+    manifest: &ParsedManifest,
+    explicit_gw: Option<&DefensePolicy>,
+    benign: &[CorpusSample],
+    attacks: &[CorpusSample],
+) -> VerifyReport {
+    if manifest.policies.len() == 1 {
+        let mut rep = verify_policy(&manifest.policies[0].policy, explicit_gw, benign, attacks);
+        check_manifest_ref_grants(
+            &manifest.policies[0],
+            &manifest.reference_grants,
+            &mut rep.diagnostics,
+        );
+        rep.ok = rep.diagnostics.is_empty();
+        return rep;
+    }
+    let gw_entries: Vec<_> = manifest
+        .policies
+        .iter()
+        .filter(|e| e.target_kind.as_deref() == Some("Gateway"))
+        .collect();
+    let bundled_gw = gw_entries.first().copied();
+    let gw_policy = explicit_gw.or_else(|| bundled_gw.map(|e| &e.policy));
+    let mut agg = VerifyReport {
+        ok: true,
+        mode: gw_policy.map_or(DefenseMode::Off, |g| g.mode),
+        taint_scope: gw_policy.map_or(TaintScope::Gateway, |g| g.taint.scope),
+        ..Default::default()
+    };
+    if gw_entries.len() > 1 {
+        agg.diagnostics.push(format!(
+            "Conflicted: manifest defines {} Gateway SecurityPolicies (at most 1 per Gateway)",
+            gw_entries.len()
+        ));
+    }
+    for (idx, entry) in manifest.policies.iter().enumerate() {
+        let is_gw = entry.target_kind.as_deref() == Some("Gateway");
+        let label = entry
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("policy-{idx}"));
+        let mut sub = verify_policy(
+            &entry.policy,
+            if is_gw { None } else { gw_policy },
+            benign,
+            attacks,
+        );
+        check_manifest_ref_grants(entry, &manifest.reference_grants, &mut sub.diagnostics);
+        sub.ok = sub.diagnostics.is_empty();
+        if is_gw && agg.sha256.is_none() {
+            agg.sha256 = sub.sha256.clone();
+            agg.mode = sub.mode;
+            agg.taint_scope = sub.taint_scope;
+        }
+        agg.benign_checked += sub.benign_checked;
+        agg.false_positives += sub.false_positives;
+        agg.attacks_checked += sub.attacks_checked;
+        agg.attacks_detected += sub.attacks_detected;
+        for d in &sub.diagnostics {
+            agg.diagnostics.push(format!("[{label}] {d}"));
+        }
+        for ex in sub.suggested_exclusions {
+            if !agg.suggested_exclusions.contains(&ex) {
+                agg.suggested_exclusions.push(ex);
+            }
+        }
+        agg.sample_results.extend(sub.sample_results);
+        agg.policies_verified.push(PolicyVerifySummary {
+            name: label,
+            namespace: entry.namespace.clone(),
+            target_kind: entry.target_kind.clone(),
+            ok: sub.ok,
+            sha256: sub.sha256,
+            mode: sub.mode,
+            taint_scope: sub.taint_scope,
+            diagnostics: sub.diagnostics,
+        });
+    }
+    if agg.sha256.is_none() {
+        agg.sha256 = agg.policies_verified.first().and_then(|p| p.sha256.clone());
+    }
+    agg.ok = agg.diagnostics.is_empty();
+    agg
+}
+
+fn check_manifest_ref_grants(entry: &ParsedPolicyEntry, grants: &[Value], diags: &mut Vec<String>) {
+    if grants.is_empty() {
+        return;
+    }
+    let Some(from_ns) = entry.namespace.as_deref() else {
+        return;
+    };
+    let refs = [
+        (
+            entry.policy.deception.honeypot_backend_ref.as_ref(),
+            "honeypotBackendRef",
+        ),
+        (
+            entry.policy.forensic.mirror_backend_ref.as_ref(),
+            "mirrorBackendRef",
+        ),
+    ];
+    for (bref, lbl) in refs {
+        if let Some(b) = bref
+            && let Some(to_ns) = b.namespace.as_deref()
+            && to_ns != from_ns
+            && !reference_grant_allows(grants, from_ns, to_ns, &b.name)
+        {
+            diags.push(format!(
+                "RefNotPermitted: {lbl} {to_ns}/{} is not authorized by bundled ReferenceGrant from {from_ns}",
+                b.name
+            ));
+        }
     }
 }
 
@@ -520,6 +936,13 @@ pub enum PatchOp {
     },
     SetRulesets {
         rulesets: Vec<String>,
+    },
+    SetRulesetMode {
+        ruleset: String,
+        mode: DefenseMode,
+    },
+    SetDecoyPacks {
+        decoy_packs: Vec<String>,
     },
 }
 
@@ -599,6 +1022,12 @@ pub fn apply_patch_ops(p: &mut DefensePolicy, ops: &[PatchOp]) -> Result<()> {
                 set_opt! { p.waf.thresholds.forensic_mirror => forensic_mirror; p.waf.thresholds.honeypot => honeypot; p.waf.thresholds.block => block; }
             }
             PatchOp::SetRulesets { rulesets } => p.waf.rulesets = rulesets.clone(),
+            PatchOp::SetRulesetMode { ruleset, mode } => {
+                p.waf.ruleset_modes.insert(ruleset.clone(), *mode);
+            }
+            PatchOp::SetDecoyPacks { decoy_packs } => {
+                p.deception.decoy_packs = decoy_packs.clone();
+            }
         }
     }
     p.validate()
@@ -666,10 +1095,16 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+    let write_res = (|| -> Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 fn read_history_index(dir: &Path) -> Result<Vec<String>> {
@@ -732,6 +1167,13 @@ pub fn apply_to_file(
         exp,
         allow_down,
     )?;
+    if let Some(pid) = reload_pid {
+        ensure!(
+            (2..=i32::MAX as u32).contains(&pid),
+            "invalid reload_pid {pid}: must be in 2..={}",
+            i32::MAX
+        );
+    }
     if !dry_run {
         if let (Some(hd), Some(sha), Some(b)) = (&guard.history_dir, &prev_sha, &prev_bytes) {
             save_history_revision(hd, sha, b)?;
@@ -798,6 +1240,11 @@ pub fn rollback_file(
         "invalid revision {sha:?}"
     );
     let (restored, _) = load_policy_file(&hist_dir.join(format!("{sha}.json")))?;
+    let actual_sha = restored.digest()?;
+    ensure!(
+        actual_sha == sha,
+        "DEFENSE_HISTORY_TAMPERED: revision {sha} digest mismatch (found {actual_sha})"
+    );
     let mut rb = guard.clone();
     rb.allow_downgrade = true;
     apply_to_file(&resolved, &restored, &rb, None, false, true, reload_pid)
@@ -831,6 +1278,10 @@ async fn k8s_api(ns: &str) -> Result<Api<DynamicObject>> {
     Ok(Api::namespaced_with(Client::try_default().await?, ns, &ar))
 }
 fn k8s_get(ns: &str, name: &str) -> Result<DynamicObject> {
+    ensure!(
+        crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
+        "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
+    );
     run_k8s(async move {
         k8s_api(ns)
             .await?
@@ -844,19 +1295,59 @@ fn k8s_spec(obj: &DynamicObject) -> Result<K8sSpec> {
 }
 
 pub fn inspect_file(path: &Path, gw_path: Option<&Path>) -> Result<Value> {
-    let (policy, k8s_obj) = load_policy_file(path)?;
-    let eff = match gw_path.map(load_policy_file).transpose()?.map(|(p, _)| p) {
-        Some(g) => DefensePolicy::merge_gateway_and_route(&g, &policy)?,
-        None => {
-            policy.validate()?;
-            policy.clone()
-        }
-    };
+    let manifest = load_policy_manifest(path)?;
+    let ext_gw = gw_path.map(load_policy_file).transpose()?.map(|(p, _)| p);
+    if manifest.policies.len() == 1 {
+        let entry = &manifest.policies[0];
+        let eff = match ext_gw.as_ref() {
+            Some(g) => DefensePolicy::merge_gateway_and_route(g, &entry.policy)?,
+            None => {
+                entry.policy.validate()?;
+                entry.policy.clone()
+            }
+        };
+        return Ok(json!({
+            "target": path.display().to_string(),
+            "kind": if entry.k8s_doc.is_some() { SECURITY_POLICY_KIND } else { "StandaloneDefensePolicy" },
+            "sha256": eff.digest()?, "mode": eff.mode, "locked": eff.locked, "taint_scope": eff.taint.scope,
+            "policy": entry.policy, "effective_policy": eff,
+        }));
+    }
+    let bundled_gw = manifest
+        .policies
+        .iter()
+        .find(|e| e.target_kind.as_deref() == Some("Gateway"))
+        .map(|e| &e.policy);
+    let gw = ext_gw.as_ref().or(bundled_gw);
+    let mut items = Vec::with_capacity(manifest.policies.len());
+    for entry in &manifest.policies {
+        let is_gw = entry.target_kind.as_deref() == Some("Gateway");
+        let eff = match if is_gw { None } else { gw } {
+            Some(g) => DefensePolicy::merge_gateway_and_route(g, &entry.policy)?,
+            None => {
+                entry.policy.validate()?;
+                entry.policy.clone()
+            }
+        };
+        items.push(json!({
+            "name": entry.name,
+            "namespace": entry.namespace,
+            "target_kind": entry.target_kind,
+            "sha256": eff.digest()?,
+            "mode": eff.mode,
+            "locked": eff.locked,
+            "taint_scope": eff.taint.scope,
+            "policy": entry.policy,
+            "effective_policy": eff,
+        }));
+    }
     Ok(json!({
         "target": path.display().to_string(),
-        "kind": if k8s_obj.is_some() { SECURITY_POLICY_KIND } else { "StandaloneDefensePolicy" },
-        "sha256": eff.digest()?, "mode": eff.mode, "locked": eff.locked, "taint_scope": eff.taint.scope,
-        "policy": policy, "effective_policy": eff,
+        "kind": "MultiDocumentSecurityPolicyBundle",
+        "count": items.len(),
+        "reference_grants": manifest.reference_grants.len(),
+        "ignored_kinds": manifest.ignored_kinds,
+        "policies": items,
     }))
 }
 
@@ -886,20 +1377,25 @@ pub fn apply_to_k8s(
         !reason.trim().is_empty() && spec.target_refs.len() == 1,
         "audit reason and single targetRef required"
     );
+    ensure!(
+        crate::tenancy::namespace_name(name),
+        "invalid Kubernetes SecurityPolicy name {name:?}"
+    );
     guard.check_k8s_target(ns, spec.target_refs[0].kind.as_deref().unwrap_or(""))?;
     let cand = spec.to_defense_policy();
     run_k8s(async move {
         let api = k8s_api(ns).await?;
-        let (prev, prev_sha, prev_raw) = if let Some(obj) = api.get_opt(name).await? {
+        let (prev, prev_sha, prev_raw, prev_rv) = if let Some(obj) = api.get_opt(name).await? {
             let ps = k8s_spec(&obj)?;
             let p = ps.to_defense_policy();
             (
                 Some(p.clone()),
                 Some(p.digest()?),
                 Some(serde_json::to_string(&ps)?),
+                obj.resource_version(),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let (verify, diff, new_sha256) = gate_write(
             prev.as_ref(),
@@ -918,7 +1414,17 @@ pub fn apply_to_k8s(
         {
             anns.insert(ANN_PREV_SPEC.into(), json!(ps));
         }
-        let body = json!({ "apiVersion": SECURITY_POLICY_API_VERSION, "kind": SECURITY_POLICY_KIND, "metadata": { "name": name, "namespace": ns, "annotations": anns }, "spec": spec });
+        let mut meta = serde_json::Map::from_iter([
+            ("name".into(), json!(name)),
+            ("namespace".into(), json!(ns)),
+            ("annotations".into(), Value::Object(anns)),
+        ]);
+        if exp.is_some()
+            && let Some(rv) = prev_rv
+        {
+            meta.insert("resourceVersion".into(), json!(rv));
+        }
+        let body = json!({ "apiVersion": SECURITY_POLICY_API_VERSION, "kind": SECURITY_POLICY_KIND, "metadata": Value::Object(meta), "spec": spec });
         let pp = PatchParams::apply("rgnix-defense").force();
         api.patch(name, &pp.clone().dry_run(), &Patch::Apply(&body))
             .await
@@ -974,9 +1480,11 @@ pub fn rollback_k8s(
     reason: &str,
     guard: &WriteGuard,
 ) -> Result<WriteResult> {
+    ensure!(!reason.trim().is_empty(), "audit reason required");
     let existing = k8s_get(ns, name)?;
+    let existing_spec = k8s_spec(&existing)?;
     let target_spec = if emergency_observe {
-        let mut s = k8s_spec(&existing)?;
+        let mut s = existing_spec;
         s.mode = DefenseMode::Observe;
         s
     } else {
@@ -986,6 +1494,10 @@ pub fn rollback_k8s(
                 .get(ANN_PREV_SPEC)
                 .context("no saved previous-defense-spec")?,
         )?;
+        ensure!(
+            prev.target_refs == existing_spec.target_refs,
+            "previous-defense-spec targetRefs mismatch"
+        );
         if let Some(exp) = to_sha {
             ensure!(
                 prev.to_defense_policy().digest()? == exp,
@@ -1006,6 +1518,10 @@ pub fn wait_k8s(
     replicas: usize,
     timeout_s: u64,
 ) -> Result<Value> {
+    ensure!(
+        crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
+        "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
+    );
     run_k8s(async move {
         let (api, deadline) = (
             k8s_api(ns).await?,
@@ -1047,4 +1563,145 @@ pub fn wait_k8s(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Live Admin API Clients (Taint Inspection, Emergency Untaint, Forensic Events)
+// ---------------------------------------------------------------------------
+
+fn admin_http_json(
+    method: reqwest::Method,
+    admin_url: &str,
+    path_and_query: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+) -> Result<Value> {
+    let url_parsed = url::Url::parse(admin_url).context("invalid admin_url")?;
+    ensure!(
+        matches!(url_parsed.scheme(), "http" | "https") && url_parsed.host_str().is_some(),
+        "admin_url must be http:// or https://"
+    );
+    ensure!(
+        url_parsed.username().is_empty() && url_parsed.password().is_none(),
+        "admin_url must not contain embedded credentials"
+    );
+    ensure!(
+        url_parsed.query().is_none()
+            && url_parsed.fragment().is_none()
+            && (url_parsed.path().is_empty() || url_parsed.path() == "/"),
+        "admin_url must be a clean origin without path, query, or fragment"
+    );
+    let base = admin_url.trim_end_matches('/').to_owned();
+    let full = format!("{base}{path_and_query}");
+    let token = token_file
+        .map(|p| {
+            Ok::<_, anyhow::Error>(
+                String::from_utf8(crate::controls::read_bounded(p, 4098)?)?
+                    .trim()
+                    .to_owned(),
+            )
+        })
+        .transpose()?;
+    let ca_pem = ca_file
+        .map(|p| crate::controls::read_bounded(p, 1024 * 1024))
+        .transpose()?;
+    let exec = move || -> Result<Value> {
+        use std::io::Read;
+        crate::tls_policy::init_crypto_provider();
+        let mut b = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(pem) = &ca_pem {
+            for cert in reqwest::Certificate::from_pem_bundle(pem)? {
+                b = b.add_root_certificate(cert);
+            }
+        }
+        let client = b.build().context("build admin HTTP client")?;
+        let mut req = client.request(method.clone(), &full);
+        if let Some(t) = &token {
+            req = req.bearer_auth(t);
+        }
+        let mut resp = req.send().with_context(|| format!("{method} {full}"))?;
+        let status = resp.status();
+        let mut bytes = Vec::new();
+        resp.by_ref()
+            .take((MAX_ADMIN_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .context("read admin response")?;
+        ensure!(
+            bytes.len() <= MAX_ADMIN_RESPONSE_BYTES,
+            "admin response exceeds {MAX_ADMIN_RESPONSE_BYTES} byte limit"
+        );
+        let val: Value = serde_json::from_slice(&bytes).context("decode admin JSON")?;
+        ensure!(status.is_success(), "admin API returned {status}: {val}");
+        Ok(val)
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(exec)
+                .join()
+                .map_err(|_| anyhow::anyhow!("admin HTTP thread panicked"))?
+        })
+    } else {
+        exec()
+    }
+}
+
+pub fn admin_taint_list(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    limit: usize,
+) -> Result<Value> {
+    let q = format!("/v1/defense/taint?limit={}", limit.clamp(1, 500));
+    admin_http_json(reqwest::Method::GET, admin_url, &q, token_file, ca_file)
+}
+
+pub fn admin_taint_clear(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    ip: Option<&str>,
+    route_hash: Option<u64>,
+    all: bool,
+) -> Result<Value> {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    if all {
+        ser.append_pair("all", "true");
+    } else {
+        let raw_ip = ip.context("specify --ip <addr> or --all")?;
+        let parsed: std::net::IpAddr = raw_ip.trim().parse().context("invalid IP address")?;
+        ser.append_pair("ip", &parsed.to_string());
+        if let Some(rh) = route_hash {
+            ser.append_pair("route_hash", &rh.to_string());
+        }
+    }
+    let q = format!("/v1/defense/taint?{}", ser.finish());
+    admin_http_json(reqwest::Method::DELETE, admin_url, &q, token_file, ca_file)
+}
+
+pub fn admin_defense_events(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    limit: usize,
+    route: Option<&str>,
+    action: Option<&str>,
+    ip: Option<&str>,
+) -> Result<Value> {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("limit", &limit.clamp(1, 512).to_string());
+    if let Some(r) = route {
+        ser.append_pair("route", r);
+    }
+    if let Some(a) = action {
+        ser.append_pair("action", a);
+    }
+    if let Some(x) = ip {
+        ser.append_pair("ip", x);
+    }
+    let q = format!("/v1/defense/events?{}", ser.finish());
+    admin_http_json(reqwest::Method::GET, admin_url, &q, token_file, ca_file)
 }

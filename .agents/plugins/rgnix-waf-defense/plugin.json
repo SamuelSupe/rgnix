@@ -1,0 +1,17 @@
+{
+  "name": "rgnix-waf-defense",
+  "displayName": "rgnix WAF & Active Honeypot Defense",
+  "version": "2.1.0",
+  "description": "SecOps bundle for operating rgnix's built-in Fast-Path OWASP WAF, active honeypot/decoy deception, dual-scope TTL taint tracking, canary virtual patching, and emergency untaint via rgnix MCP.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "rgnix",
+    "url": "https://github.com/SamuelSupe/rgnix"
+  },
+  "repository": "https://github.com/SamuelSupe/rgnix",
+  "suggestedPrompts": [
+    "Inspect recent WAF blocks and honeypot hits via rgnix_defense_events and diagnose whether any are false positives",
+    "Author and verify a canary observe virtual-patch rule with 7d expiresAt against benign and attack corpora",
+    "Emergency untaint a false-positive customer IP via rgnix_defense_taint_clear and propose a minimal exclusion"
+  ]
+}

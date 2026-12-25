@@ -6,6 +6,7 @@ struct MirrorTarget {
     timeout: std::time::Duration,
     preserve_host: bool,
     new_trace_id: bool,
+    is_defense: bool,
     trace: Option<crate::otlp::trace::ClientSpan>,
     staining: StainingContext,
 }
@@ -53,9 +54,10 @@ impl Proxy {
                 .as_ref()
                 .is_some_and(|r| r.is_expired() || r.rolled_back());
         let guard = route.settings.experiment.mirror_guard.as_ref();
-        if let Some(g) = guard
-            && !g.allows_request(&ctx.request.method, &ctx.request.path, header.uri.path())
-        {
+        let guard_allows_exp = guard.is_none_or(|g| {
+            g.allows_request(&ctx.request.method, &ctx.request.path, header.uri.path())
+        });
+        if !guard_allows_exp && ctx.defense_mirror.is_none() {
             self.shared
                 .telemetry
                 .mirror_results
@@ -66,14 +68,15 @@ impl Proxy {
         let allow_self = guard.is_some_and(|g| g.allow_self_mirror);
         let primary_backend = ctx.backend.as_deref();
         let is_self_mirror = |candidate: &str| !allow_self && primary_backend == Some(candidate);
-        let mut selected: Vec<(String, usize, std::time::Duration, bool)> = Vec::new();
+        let mut selected: Vec<(String, usize, std::time::Duration, bool, bool)> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
 
-        if let Some(policy) = route
-            .settings
-            .gateway
-            .as_ref()
-            .and_then(|p| p.mirror.as_ref())
+        if guard_allows_exp
+            && let Some(policy) = route
+                .settings
+                .gateway
+                .as_ref()
+                .and_then(|p| p.mirror.as_ref())
             && let Some(backend) = &policy.backend
             && !is_self_mirror(backend)
         {
@@ -86,10 +89,14 @@ impl Proxy {
                     guard.map_or(64 * 1024, |g| g.max_body_bytes),
                     std::time::Duration::from_millis(guard.map_or(500, |g| g.timeout_ms)),
                     true,
+                    false,
                 ));
             }
         }
-        if !exp_disabled && let Some(rollout) = &route.rollout {
+        if guard_allows_exp
+            && !exp_disabled
+            && let Some(rollout) = &route.rollout
+        {
             use rand::Rng;
             for policy in rollout.policy.all_mirrors() {
                 if selected.len() >= 4 {
@@ -110,11 +117,12 @@ impl Proxy {
                         limit,
                         std::time::Duration::from_millis(timeout_ms),
                         false,
+                        false,
                     ));
                 }
             }
         }
-        if !exp_disabled && !ctx.script_mirrors.is_empty() {
+        if guard_allows_exp && !exp_disabled && !ctx.script_mirrors.is_empty() {
             let script_cap = route
                 .settings
                 .script_policy
@@ -130,19 +138,24 @@ impl Proxy {
                 }
                 if !is_self_mirror(backend_key) && seen.insert(backend_key.clone()) {
                     added_from_script += 1;
-                    selected.push((backend_key.clone(), limit, timeout, false));
+                    selected.push((backend_key.clone(), limit, timeout, false, false));
                 }
             }
         }
-        // Forensic mirroring from L1 defense runs independently of experiment kill switches.
+        let has_exp_mirrors = !selected.is_empty();
+        // Forensic mirroring from L1 defense runs independently of experiment kill switches & MirrorGuard method filters (R2-CRIT-2).
         if let Some(backend_key) = ctx.defense_mirror.as_deref()
             && selected.len() < 4
             && !is_self_mirror(backend_key)
             && seen.insert(backend_key.to_owned())
         {
-            let limit = guard.map_or(256 * 1024, |g| g.max_body_bytes);
-            let timeout = std::time::Duration::from_millis(guard.map_or(5000, |g| g.timeout_ms));
-            selected.push((backend_key.to_owned(), limit, timeout, false));
+            selected.push((
+                backend_key.to_owned(),
+                256 * 1024,
+                std::time::Duration::from_millis(5000),
+                false,
+                true,
+            ));
         }
         if selected.is_empty() {
             return;
@@ -150,7 +163,7 @@ impl Proxy {
 
         let effective_limit = selected
             .iter()
-            .map(|(_, limit, _, _)| *limit)
+            .map(|(_, limit, _, _, _)| *limit)
             .min()
             .unwrap_or(64 * 1024);
 
@@ -200,7 +213,8 @@ impl Proxy {
             return;
         }
 
-        let guard_permit = if let Some(guard) = guard
+        let guard_permit = if has_exp_mirrors
+            && let Some(guard) = guard
             && (guard.max_qps.is_some() || guard.max_concurrency.is_some())
         {
             let policy = crate::traffic::Policy {
@@ -277,59 +291,67 @@ impl Proxy {
         let snapshot = ctx.snapshot.as_ref().unwrap().clone();
         let targets: Vec<MirrorTarget> = selected
             .into_iter()
-            .map(|(backend_key, _limit, timeout, preserve_host)| {
-                let backend = snapshot.backends.get(&backend_key);
-                let staining = StainingContext {
-                    traffic_type: "shadow",
-                    variant: backend
-                        .and_then(|b| b.tags.variant.clone())
-                        .or_else(|| backend.map(|b| b.hostname.clone()))
-                        .or_else(|| Some(backend_key.clone())),
-                    version: backend.and_then(|b| b.tags.version.clone()),
-                    commit: backend.and_then(|b| b.tags.commit.clone()),
-                    experiment_id: ctx.staining.experiment_id.clone(),
-                    agent_task_id: ctx.staining.agent_task_id.clone(),
-                    pair_id: Some(pair_id.clone()),
-                    warmup,
-                    script_digest: ctx.staining.script_digest.clone(),
-                    script_decision: ctx.staining.script_decision,
-                    script_reason: ctx.staining.script_reason.clone(),
-                };
-                let mut extra = vec![
-                    ("rgnix.traffic_type", "shadow"),
-                    ("rgnix.pair_id", pair_id.as_str()),
-                ];
-                if warmup {
-                    extra.push(("rgnix.warmup", "true"));
-                }
-                if let Some(v) = staining.variant.as_deref() {
-                    extra.push(("rgnix.variant", v));
-                }
-                if let Some(v) = staining.version.as_deref() {
-                    extra.push(("rgnix.service.version", v));
-                }
-                if let Some(v) = staining.experiment_id.as_deref() {
-                    extra.push(("rgnix.exp.id", v));
-                }
-                let trace = ctx.trace.as_ref().map(|t| {
-                    t.client_with_options(
-                        ctx.request.method.as_str(),
-                        &backend_key,
-                        "mirror",
-                        new_trace_id,
-                        force_sample,
-                        &extra,
-                    )
-                });
-                MirrorTarget {
-                    backend: backend_key,
-                    timeout,
-                    preserve_host,
-                    new_trace_id,
-                    trace,
-                    staining,
-                }
-            })
+            .map(
+                |(backend_key, _limit, timeout, preserve_host, is_defense)| {
+                    let backend = snapshot.backends.get(&backend_key);
+                    let traffic_type = if is_defense {
+                        "forensic_mirror"
+                    } else {
+                        "shadow"
+                    };
+                    let staining = StainingContext {
+                        traffic_type,
+                        variant: backend
+                            .and_then(|b| b.tags.variant.clone())
+                            .or_else(|| backend.map(|b| b.hostname.clone()))
+                            .or_else(|| Some(backend_key.clone())),
+                        version: backend.and_then(|b| b.tags.version.clone()),
+                        commit: backend.and_then(|b| b.tags.commit.clone()),
+                        experiment_id: ctx.staining.experiment_id.clone(),
+                        agent_task_id: ctx.staining.agent_task_id.clone(),
+                        pair_id: Some(pair_id.clone()),
+                        warmup,
+                        script_digest: ctx.staining.script_digest.clone(),
+                        script_decision: ctx.staining.script_decision,
+                        script_reason: ctx.staining.script_reason.clone(),
+                    };
+                    let mut extra = vec![
+                        ("rgnix.traffic_type", traffic_type),
+                        ("rgnix.pair_id", pair_id.as_str()),
+                    ];
+                    if warmup {
+                        extra.push(("rgnix.warmup", "true"));
+                    }
+                    if let Some(v) = staining.variant.as_deref() {
+                        extra.push(("rgnix.variant", v));
+                    }
+                    if let Some(v) = staining.version.as_deref() {
+                        extra.push(("rgnix.service.version", v));
+                    }
+                    if let Some(v) = staining.experiment_id.as_deref() {
+                        extra.push(("rgnix.exp.id", v));
+                    }
+                    let trace = ctx.trace.as_ref().map(|t| {
+                        t.client_with_options(
+                            ctx.request.method.as_str(),
+                            &backend_key,
+                            "mirror",
+                            new_trace_id && !is_defense,
+                            force_sample,
+                            &extra,
+                        )
+                    });
+                    MirrorTarget {
+                        backend: backend_key,
+                        timeout,
+                        preserve_host,
+                        new_trace_id: new_trace_id && !is_defense,
+                        is_defense,
+                        trace,
+                        staining,
+                    }
+                },
+            )
             .collect();
 
         let strip_headers = guard.map(|g| g.strip_headers.clone()).unwrap_or_default();
@@ -528,35 +550,43 @@ async fn send_single_target(
             headers.remove("traceparent");
             headers.remove("tracestate");
         }
-        if !allow_headers.is_empty() {
-            let mut filtered = http::HeaderMap::new();
-            for (name, val) in &headers {
-                if allow_headers
-                    .iter()
-                    .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
-                {
-                    filtered.append(name.clone(), val.clone());
+        if !target.is_defense {
+            if !allow_headers.is_empty() {
+                let mut filtered = http::HeaderMap::new();
+                for (name, val) in &headers {
+                    if allow_headers
+                        .iter()
+                        .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+                    {
+                        filtered.append(name.clone(), val.clone());
+                    }
                 }
+                headers = filtered;
             }
-            headers = filtered;
-        }
-        // Always enforce explicit strip_headers even when allow_headers is set so security
-        // deny-list rules can never be silently shadowed.
-        for name in strip_headers.iter() {
-            headers.remove(name.as_str());
-        }
-        for (name, val) in replace_headers.iter() {
-            if let (Ok(hn), Ok(hv)) = (
-                http::header::HeaderName::from_bytes(name.as_bytes()),
-                http::HeaderValue::from_str(val),
-            ) {
-                headers.insert(hn, hv);
+            // Always enforce explicit strip_headers even when allow_headers is set so security
+            // deny-list rules can never be silently shadowed.
+            for name in strip_headers.iter() {
+                headers.remove(name.as_str());
+            }
+            for (name, val) in replace_headers.iter() {
+                if let (Ok(hn), Ok(hv)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    http::HeaderValue::from_str(val),
+                ) {
+                    headers.insert(hn, hv);
+                }
             }
         }
         let _ = super::policy::apply_staining_headers(&mut headers, &target.staining);
-        if read_only_header {
+        if read_only_header && !target.is_defense {
             headers.insert(
                 http::header::HeaderName::from_static("x-rgnix-mirror-readonly"),
+                http::HeaderValue::from_static("true"),
+            );
+        }
+        if target.is_defense {
+            headers.insert(
+                http::header::HeaderName::from_static("x-rgnix-defense-mirror"),
                 http::HeaderValue::from_static("true"),
             );
         }

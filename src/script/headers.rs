@@ -151,6 +151,33 @@ impl RequestHeaders {
         })
     }
 
+    /// Evaluates `pred` across ALL values of cookie `name` across every `Cookie` header
+    /// (prevents duplicate-cookie shadowing bypasses such as `Cookie: c=junk; c=cnry_REAL`).
+    #[inline]
+    pub fn any_cookie(&self, name: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
+        let needle = name.as_bytes();
+        if let Some(headers) = &self.source {
+            for h in headers.get_all("cookie") {
+                for part in h.as_bytes().split(|&b| b == b';') {
+                    let trimmed = part.trim_ascii();
+                    if let Some(eq) = trimmed.iter().position(|&b| b == b'=')
+                        && &trimmed[..eq] == needle
+                        && let Ok(val) = std::str::from_utf8(&trimmed[eq + 1..])
+                        && pred(val)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        self.values.get("cookie").is_some_and(|h| {
+            h.split(';')
+                .filter_map(|p| p.trim().split_once('='))
+                .any(|(k, v)| k == name && pred(v))
+        })
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         if let Some(val) = self.values.get(name) {
             return Some(val.as_str());

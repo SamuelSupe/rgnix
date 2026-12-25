@@ -1,5 +1,5 @@
 site_name: rgnix
-site_description: The Agent-Native Kubernetes Gateway — Guardrailed Shadowing, Auto-Staining & Safe Delivery for Autonomous Code Evolution.
+site_description: The Agent-Native Kubernetes Traffic & Security Gateway — Guardrailed Shadowing, Auto-Staining, ~60 ns Fast-Path OWASP WAF & Active Honeypot Deception.
 site_url: https://samuelsupe.github.io/rgnix/
 repo_name: SamuelSupe/rgnix
 repo_url: https://github.com/SamuelSupe/rgnix
@@ -35,7 +35,7 @@ theme:
     - search.highlight
     - search.suggest
 extra:
-  release: v2.0.0
+  release: v2.1.0
   scope: /rgnix/
 extra_css:
   - assets/manual.css
@@ -79,6 +79,7 @@ nav:
       - Migration: migration.md
   - Kubernetes:
       - Agent-Native Gateway: agent-gateway.md
+      - WAF & Active Honeypot: waf-honeypot.md
       - Gateway API: gateway-api.md
       - Gateway API support: gateway-conformance.md
       - Replica status: publication.md
@@ -106,6 +107,7 @@ nav:
       - Performance & reproduction: performance.md
       - PGO builds: pgo.md
   - Releases:
+      - v2.1.0: releases/v2.1.0.md
       - v2.0.0: releases/v2.0.0.md
       - v1.1.0: releases/v1.1.0.md
       - v1.0.4: releases/v1.0.4.md

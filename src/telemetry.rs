@@ -86,6 +86,9 @@ pub struct Telemetry {
     pub defense_tarpit_overflow: IntCounter,
     pub defense_xdp_bans: IntCounterVec,
     pub defense_forensic_dropped: IntCounter,
+    pub defense_gossip_packets: IntCounterVec,
+    pub defense_honeypot_fallback: IntCounterVec,
+    pub defense_response_feedback: IntCounterVec,
 }
 impl Telemetry {
     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
@@ -363,6 +366,21 @@ impl Telemetry {
             defense_forensic_dropped: ic!(
                 "rgnix_defense_forensic_dropped_total",
                 "Dropped forensic logs"
+            ),
+            defense_gossip_packets: icv!(
+                "rgnix_defense_gossip_packets_total",
+                "Multi-replica taint gossip UDP packets",
+                &["direction", "result"]
+            ),
+            defense_honeypot_fallback: icv!(
+                "rgnix_defense_honeypot_fallback_total",
+                "Honeypot diversion fallbacks when honeypot backend is unhealthy",
+                &["fallback"]
+            ),
+            defense_response_feedback: icv!(
+                "rgnix_defense_response_feedback_total",
+                "Response-phase taint feedback triggers (404 scan / 401-403 auth bruteforce)",
+                &["route", "reason"]
             ),
             registry,
         }))

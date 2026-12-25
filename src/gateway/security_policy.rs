@@ -273,8 +273,15 @@ impl Policies {
                 }
             }
         }
+        let gw_err = gw.as_ref().and_then(|r| r.as_ref().err()).cloned();
         let gw_ok = gw.as_ref().and_then(|r| r.as_ref().ok());
         for (key, obj, spec) in deferred {
+            if let Some(m) = &gw_err {
+                let msg = format!("Gateway SecurityPolicy invalid (fail-closed): {m}");
+                sink.emit(&obj, false, "GatewayPolicyInvalid", &msg, None);
+                routes.insert(key, Err(msg));
+                continue;
+            }
             let ns = key.0.clone();
             let r = prepare(&spec, res, &ns).and_then(|p| {
                 let eff = match gw_ok {

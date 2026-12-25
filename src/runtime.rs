@@ -82,6 +82,9 @@ pub struct Shared {
     pub upstream_fail_timeout: std::time::Duration,
     pub(crate) ban_client: Arc<crate::xdp::handoff::BanClient>,
     pub(crate) taint: Arc<crate::defense::taint::TaintTable>,
+    pub(crate) taint_gossip: Arc<crate::defense::gossip::TaintGossip>,
+    pub(crate) response_feedback: Arc<crate::defense::taint::ResponseFeedbackTracker>,
+    pub(crate) forensic_ring: Arc<crate::defense::forensic::ForensicRing>,
     pub(crate) tarpits: Arc<crate::defense::deception::TarpitBudget>,
     pub(crate) io_uring: crate::io_uring::RuntimeConfig,
 }
@@ -170,6 +173,18 @@ pub struct Limits {
     /// Maximum capacity of the dual-scope sharded TTL taint table.
     #[arg(long, default_value_t = crate::defense::taint::DEFAULT_TAINT_CAPACITY)]
     pub taint_table_capacity: usize,
+    /// Optional UDP bind address enabling HMAC-authenticated multi-replica taint gossip sync.
+    #[arg(long, env = "RGNIX_DEFENSE_GOSSIP_BIND")]
+    pub defense_gossip_bind: Option<SocketAddr>,
+    /// UDP port used when targeting peer Gateway Pods discovered via Kubernetes EndpointSlice.
+    #[arg(long, env = "RGNIX_DEFENSE_GOSSIP_PORT", default_value_t = crate::defense::gossip::DEFAULT_GOSSIP_PORT)]
+    pub defense_gossip_port: u16,
+    /// Optional comma-separated static peer UDP addresses for taint gossip sync.
+    #[arg(long, env = "RGNIX_DEFENSE_GOSSIP_PEERS", value_delimiter = ',')]
+    pub defense_gossip_peers: Vec<SocketAddr>,
+    /// Optional 32..=4096 byte shared secret file authenticating taint gossip packets and canary cookies.
+    #[arg(long, env = "RGNIX_DEFENSE_GOSSIP_SECRET_FILE")]
+    pub defense_gossip_secret_file: Option<PathBuf>,
     #[command(flatten)]
     pub ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
@@ -299,6 +314,10 @@ impl Shared {
             io_uring_send_zc: false,
             max_tarpit_concurrent: crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
             taint_table_capacity: crate::defense::taint::DEFAULT_TAINT_CAPACITY,
+            defense_gossip_bind: None,
+            defense_gossip_port: crate::defense::gossip::DEFAULT_GOSSIP_PORT,
+            defense_gossip_peers: vec![],
+            defense_gossip_secret_file: None,
             ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
         };
         let telemetry = Telemetry::with_workers(
@@ -387,6 +406,9 @@ impl Shared {
             controller_publication_failed: AtomicBool::new(false),
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
             taint: Arc::new(crate::defense::taint::TaintTable::default()),
+            taint_gossip: crate::defense::gossip::TaintGossip::disabled(),
+            response_feedback: Arc::new(crate::defense::taint::ResponseFeedbackTracker::default()),
+            forensic_ring: Arc::new(crate::defense::forensic::ForensicRing::default()),
             tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
                 crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
                 Some(telemetry.defense_tarpit_active.clone()),
@@ -432,6 +454,9 @@ impl Shared {
             upstream_fail_timeout: self.upstream_fail_timeout,
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
             taint: self.taint.clone(),
+            taint_gossip: self.taint_gossip.clone(),
+            response_feedback: self.response_feedback.clone(),
+            forensic_ring: self.forensic_ring.clone(),
             tarpits: self.tarpits.clone(),
             io_uring: self.io_uring.clone(),
         }
@@ -946,6 +971,35 @@ pub fn serve(
     }
     let (ban_client, ban_rx, ban_sock_path) =
         crate::xdp::handoff::BanClient::spawn(limits.ebpf.ebpf_ban_socket.clone());
+    let cluster_key = match &limits.defense_gossip_secret_file {
+        Some(path) => crate::defense::gossip::load_cluster_secret(path)?,
+        None => {
+            ensure!(
+                limits.defense_gossip_bind.is_none(),
+                "defense-gossip-bind requires --defense-gossip-secret-file"
+            );
+            rand::random()
+        }
+    };
+    let taint = Arc::new(crate::defense::taint::TaintTable::with_cluster_key(
+        limits.taint_table_capacity,
+        cluster_key,
+    ));
+    let (taint_gossip, gossip_task) = match limits.defense_gossip_bind {
+        Some(bind) => {
+            let std_sock = std::net::UdpSocket::bind(bind)
+                .with_context(|| format!("bind defense gossip UDP socket {bind}"))?;
+            std_sock.set_nonblocking(true)?;
+            let (gossip, rx) = crate::defense::gossip::TaintGossip::prepare(
+                bind,
+                limits.defense_gossip_port,
+                limits.defense_gossip_peers.clone(),
+                &taint,
+            );
+            (gossip, Some((std_sock, rx)))
+        }
+        None => (crate::defense::gossip::TaintGossip::disabled(), None),
+    };
     let shared = Arc::new(Shared {
         shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
         hyper_admission: crate::proxy::hyper::admission::Admission::new(
@@ -998,9 +1052,10 @@ pub fn serve(
         upstream_max_fails: limits.upstream_max_fails,
         upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
         ban_client,
-        taint: Arc::new(crate::defense::taint::TaintTable::new(
-            limits.taint_table_capacity,
-        )),
+        taint,
+        taint_gossip,
+        response_feedback: Arc::new(crate::defense::taint::ResponseFeedbackTracker::default()),
+        forensic_ring: Arc::new(crate::defense::forensic::ForensicRing::default()),
         tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
             limits.max_tarpit_concurrent,
             Some(telemetry.defense_tarpit_active.clone()),
@@ -1104,6 +1159,20 @@ pub fn serve(
         "rollout-metrics",
         crate::rollout::metrics::Poller(shared.clone()),
     ));
+    if let Some((std_sock, rx)) = gossip_task {
+        server.add_service(background_service(
+            "defense-taint-gossip",
+            TaintGossipService {
+                socket: Mutex::new(Some(std_sock)),
+                secret: crate::defense::gossip::derive_gossip_key(&cluster_key),
+                origin_id: rand::random(),
+                taint: shared.taint.clone(),
+                peers: shared.taint_gossip.peers.clone(),
+                rx: Mutex::new(Some(rx)),
+                telemetry: telemetry.clone(),
+            },
+        ));
+    }
     server.add_service(background_service("control", Control { shared, source }));
     if let (Some(rx), Some(path)) = (ban_rx, ban_sock_path) {
         server.add_service(background_service(
@@ -1126,9 +1195,47 @@ pub fn serve(
     Ok(())
 }
 
+struct TaintGossipService {
+    socket: Mutex<Option<std::net::UdpSocket>>,
+    secret: [u8; 32],
+    origin_id: u64,
+    taint: Arc<crate::defense::taint::TaintTable>,
+    peers: Arc<crate::defense::gossip::GossipPeers>,
+    rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::defense::gossip::GossipEvent>>>,
+    telemetry: Arc<Telemetry>,
+}
+
+#[async_trait]
+impl BackgroundService for TaintGossipService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let std_sock = self.socket.lock().ok().and_then(|mut g| g.take());
+        let rx = self.rx.lock().ok().and_then(|mut g| g.take());
+        let (Some(std_sock), Some(rx)) = (std_sock, rx) else {
+            let _ = shutdown.changed().await;
+            return;
+        };
+        let Ok(sock) = tokio::net::UdpSocket::from_std(std_sock) else {
+            log::error!("defense taint gossip failed to register UDP socket");
+            let _ = shutdown.changed().await;
+            return;
+        };
+        crate::defense::gossip::run_gossip_loop(
+            sock,
+            self.secret,
+            self.origin_id,
+            self.taint.clone(),
+            self.peers.clone(),
+            rx,
+            Some(self.telemetry.clone()),
+            shutdown,
+        )
+        .await;
+    }
+}
+
 struct BanDispatcher {
     path: PathBuf,
-    rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::xdp::handoff::BanRequest>>>,
+    rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::xdp::handoff::BanOp>>>,
 }
 
 #[async_trait]

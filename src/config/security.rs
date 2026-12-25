@@ -86,7 +86,6 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                     "PolicyLocked: cannot disable locked parent defense policy"
                 );
                 s.defense_policy = None;
-                s.defense_policy_path = None;
             } else {
                 let path = base.join(&n.args[0]);
                 let (parsed, _) = crate::defense::cli::load_policy_file(&path)
@@ -101,7 +100,7 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                     None => parsed,
                 };
                 s.defense_policy = Some(effective);
-                s.defense_policy_path = Some(path);
+                s.defense_policy_paths.push(path);
             }
         }
         "rgnix_defense_mode" => {

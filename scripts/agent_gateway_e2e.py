@@ -870,7 +870,17 @@ end
         check("mcp_initialize", init_res["result"]["serverInfo"]["name"] == "rgnix-mcp", f"got {init_res}")
         tools_res = mcp.call("tools/list")
         tool_names = [t["name"] for t in tools_res["result"]["tools"]]
-        check("mcp_tools_list_exact_3", tool_names == ["rgnix_inspect_route", "rgnix_verify_rgl", "rgnix_wait_ready"], f"got {tool_names}")
+        expected_ro_tools = [
+            "rgnix_inspect_route",
+            "rgnix_verify_rgl",
+            "rgnix_wait_ready",
+            "rgnix_defense_inspect",
+            "rgnix_defense_verify",
+            "rgnix_defense_wait",
+            "rgnix_defense_taint_list",
+            "rgnix_defense_events",
+        ]
+        check("mcp_tools_list_readonly_8", tool_names == expected_ro_tools, f"got {tool_names}")
 
         # Verify malformed JSON resilience (returns -32700 and stays alive).
         bad_res = mcp.send_raw("{not valid json")

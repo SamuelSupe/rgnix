@@ -1,6 +1,6 @@
 INHERIT: mkdocs.yml
 site_name: rgnix 文档
-site_description: 面向软件自主演进的 K8s 流量网关：全流量自动染色、零风险镜像验证与硬护栏灰度。
+site_description: 面向软件自主演进的 K8s 流量与安全网关：全流量自动染色、零风险镜像验证、~60 ns 内建高速 OWASP WAF 与主动蜜罐诱捕。
 site_url: https://samuelsupe.github.io/rgnix/zh/
 site_dir: dist/docs/zh
 theme:
@@ -31,6 +31,7 @@ nav:
       - 迁移指南: migration.md
   - Kubernetes:
       - Agent 原生流量实验网关: agent-gateway.md
+      - 内建 WAF 与主动蜜罐: waf-honeypot.md
       - Gateway API 部署: gateway-api.md
       - Gateway API 支持矩阵: gateway-conformance.md
       - 副本发布状态: publication.md
@@ -58,6 +59,7 @@ nav:
       - 性能与复现: performance.md
       - PGO 构建: pgo.md
   - 版本发布:
+      - v2.1.0: releases/v2.1.0.md
       - v2.0.0: releases/v2.0.0.md
       - v1.1.0: releases/v1.1.0.md
       - v1.0.4: releases/v1.0.4.md

@@ -5,5 +5,5 @@ search:
   exclude: true
 ---
 
-**Agent-Native Traffic Gateway for Kubernetes.**
-The Agent-Native Kubernetes Gateway — Guardrailed Shadowing, Auto-Staining & Safe Delivery for Autonomous Code Evolution.
+**Agent-Native Traffic & Security Gateway for Kubernetes.**
+Guardrailed Shadowing, Auto-Staining, ~60 ns Fast-Path OWASP WAF & Active Honeypot Deception — in a single Rust binary.

@@ -42,12 +42,21 @@ spec:
   taint:
     enabled: true
     scope: gateway
+    keyMode: ip
     ttl: 30m
     trapScore: 10
     banScore: 25
+    noXdpBanCidrs:
+      - "100.64.0.0/10"
     xdpBan:
       enabled: true
       ttl: 15m
+    responseFeedback:
+      enabled: true
+      windowSecs: 60
+      notFoundThreshold: 25
+      authFailThreshold: 10
+      taintPoints: 5
   waf:
     paranoiaLevel: 1
     bodyInspect:
@@ -58,6 +67,7 @@ spec:
         - "video/"
         - "audio/"
         - "application/octet-stream"
+        - "application/grpc"
     rulesets:
       - sqli
       - xss
@@ -67,6 +77,18 @@ spec:
       - java-rce
       - xxe-ssti
       - scanner
+    customRules:
+      - id: canary-cve-2026-0001
+        targets:
+          - path
+          - query
+        pattern: "rgnix_canary_probe_gadget"
+        score: 20
+        severity: high
+        caseInsensitive: true
+        mode: observe
+        samplePercent: 25
+        expiresAt: "2027-01-01T00:00:00Z"
     thresholds:
       forensicMirror: 5
       honeypot: 10
@@ -84,6 +106,10 @@ spec:
       dripIntervalMs: 250
       maxDurationMs: 12000
       maxPerIp: 4
+    decoyPacks:
+      - cloud-creds
+      - git-devops
+      - api-swagger
     decoys:
       - name: dot-env-trap
         matchPaths:

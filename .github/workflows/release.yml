@@ -310,7 +310,7 @@ jobs:
           helm template qa charts/rgnix --set mode=gateway > /dev/null
           helm package charts/rgnix --destination packages
           bash scripts/package-plugin.sh
-          cp dist/rgnix-traffic-experiment-plugin.tar.gz packages/
+          cp dist/rgnix-*-plugin.tar.gz packages/
           cd packages
           sha256sum *.tar.gz *.tgz > SHA256SUMS
       - name: Publish OCI chart

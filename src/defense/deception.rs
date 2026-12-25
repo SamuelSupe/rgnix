@@ -21,6 +21,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const DEFAULT_MAX_TARPIT_CONCURRENT: usize = 256;
 pub const MAX_DECOY_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_DECOYS_PER_POLICY: usize = 64;
+pub const ALL_DECOY_PACKS: &[&str] = &[
+    "cloud-creds",
+    "k8s-secrets",
+    "git-devops",
+    "cms-admin",
+    "api-swagger",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,19 +154,21 @@ impl DecoySpec {
             || self
                 .match_cookies
                 .iter()
-                .any(|c| headers.cookie(c).is_some())
+                .any(|c| headers.any_cookie(c, |_| true))
     }
     pub fn build_reply(&self) -> DecoyReply {
+        let ephemeral: [u8; 32] = rand::random();
+        self.build_reply_signed(&ephemeral, super::gossip::now_unix_secs())
+    }
+    pub fn build_reply_signed(&self, secret: &[u8; 32], now_unix: u64) -> DecoyReply {
         let mut headers: Vec<_> = self
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone(), false))
             .collect();
         if let Some(c) = &self.canary_cookie {
-            let v = format!(
-                "{c}=cnry_{:016x}; Path=/; HttpOnly; SameSite=Lax",
-                rand::random::<u64>()
-            );
+            let token = super::gossip::sign_canary_token(secret, c, now_unix);
+            let v = format!("{c}={token}; Path=/; HttpOnly; SameSite=Lax");
             headers.push(("set-cookie".into(), v, true));
         }
         DecoyReply {
@@ -307,6 +316,8 @@ pub struct DeceptionPolicy {
     pub honeypot_backend_ref: Option<BackendObjectRef>,
     pub on_honeypot_unavailable: HoneypotFallback,
     pub tarpit: TarpitConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decoy_packs: Vec<String>,
     pub decoys: Vec<DecoySpec>,
 }
 impl DeceptionPolicy {
@@ -315,9 +326,17 @@ impl DeceptionPolicy {
         let hp_ok =
             hp.is_none_or(|b| !b.is_empty() && b.len() <= 256 && !b.chars().any(char::is_control));
         ensure!(
-            hp_ok && self.decoys.len() <= MAX_DECOYS_PER_POLICY,
+            hp_ok
+                && self.decoys.len() <= MAX_DECOYS_PER_POLICY
+                && self.decoy_packs.len() <= ALL_DECOY_PACKS.len(),
             "invalid deception policy"
         );
+        for pack in &self.decoy_packs {
+            ensure!(
+                ALL_DECOY_PACKS.contains(&pack.as_str()),
+                "unknown decoyPack {pack:?}"
+            );
+        }
         if let Some(r) = &self.honeypot_backend_ref {
             r.validate()?;
         }
@@ -332,6 +351,119 @@ impl DeceptionPolicy {
             );
         }
         Ok(())
+    }
+
+    /// Expands built-in `decoy_packs` merged with explicit `decoys` (explicit decoys override pack items by name).
+    pub fn effective_decoys(&self) -> Vec<DecoySpec> {
+        if self.decoy_packs.is_empty() {
+            return self.decoys.clone();
+        }
+        let mut by_name: BTreeMap<String, DecoySpec> = BTreeMap::new();
+        for pack in &self.decoy_packs {
+            for d in expand_decoy_pack(pack) {
+                by_name.entry(d.name.clone()).or_insert(d);
+            }
+        }
+        for d in &self.decoys {
+            by_name.insert(d.name.clone(), d.clone());
+        }
+        by_name.into_values().collect()
+    }
+}
+
+pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
+    let hdr = |ct: &str| {
+        BTreeMap::from([
+            ("Content-Type".into(), ct.into()),
+            ("Cache-Control".into(), "no-store".into()),
+        ])
+    };
+    match pack {
+        "cloud-creds" => vec![DecoySpec {
+            name: "pack-cloud-creds".into(),
+            match_paths: vec![
+                "/.env".into(),
+                "/.env.production".into(),
+                "/.aws/credentials".into(),
+                "/latest/meta-data/iam/security-credentials*".into(),
+            ],
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: hdr("text/plain; charset=utf-8"),
+            body: "APP_ENV=production\nAWS_ACCESS_KEY_ID=AKIA_CANARY_DECOY_001\nAWS_SECRET_ACCESS_KEY=canary-decoy-secret-do-not-use\n".into(),
+            canary_cookie: Some("rgnix_canary".into()),
+            ..Default::default()
+        }],
+        "k8s-secrets" => vec![DecoySpec {
+            name: "pack-k8s-secrets".into(),
+            match_paths: vec![
+                "/.kube/config".into(),
+                "/kube-config".into(),
+                "/var/run/secrets/kubernetes.io/*".into(),
+                "/api/v1/namespaces/default/secrets".into(),
+            ],
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: hdr("application/yaml; charset=utf-8"),
+            body: "apiVersion: v1\nkind: Config\ncurrent-context: prod-canary\nusers:\n- name: cluster-admin\n  user:\n    token: k8s-canary-decoy-token-001\n".into(),
+            canary_cookie: Some("rgnix_canary".into()),
+            ..Default::default()
+        }],
+        "git-devops" => vec![DecoySpec {
+            name: "pack-git-devops".into(),
+            match_paths: vec![
+                "/.git/config".into(),
+                "/.git/HEAD".into(),
+                "/.svn/entries".into(),
+                "/docker-compose.yml".into(),
+                "/jenkins/script".into(),
+            ],
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: hdr("text/plain; charset=utf-8"),
+            body: "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n[remote \"origin\"]\n\turl = https://git-canary.internal/platform/core.git\n".into(),
+            canary_cookie: Some("rgnix_canary".into()),
+            ..Default::default()
+        }],
+        "cms-admin" => vec![DecoySpec {
+            name: "pack-cms-admin".into(),
+            match_paths: vec![
+                "/wp-login.php".into(),
+                "/xmlrpc.php".into(),
+                "/phpmyadmin*".into(),
+                "/adminer.php".into(),
+                "/administrator/".into(),
+            ],
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: hdr("text/html; charset=utf-8"),
+            body: "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\" action=\"/wp-login.php\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><button type=\"submit\">Log In</button></form></body></html>\n".into(),
+            canary_cookie: Some("rgnix_canary".into()),
+            capture_credentials: true,
+            ..Default::default()
+        }],
+        "api-swagger" => vec![DecoySpec {
+            name: "pack-api-swagger".into(),
+            match_paths: vec![
+                "/actuator/env".into(),
+                "/actuator/heapdump".into(),
+                "/v2/api-docs".into(),
+                "/swagger.json".into(),
+                "/debug/pprof/*".into(),
+            ],
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: hdr("application/json; charset=utf-8"),
+            body: "{\"activeProfiles\":[\"prod\"],\"propertySources\":[{\"name\":\"canaryConfig\",\"properties\":{\"service.token\":{\"value\":\"canary-token-001\"}}}]}\n".into(),
+            canary_cookie: Some("rgnix_canary".into()),
+            ..Default::default()
+        }],
+        _ => vec![],
     }
 }
 

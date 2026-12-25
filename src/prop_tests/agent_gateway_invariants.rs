@@ -1786,7 +1786,7 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
     assert_eq!(lines[1]["id"], 1);
     assert_eq!(lines[1]["result"]["serverInfo"]["name"], "rgnix-mcp");
     assert_eq!(lines[2]["id"], 2);
-    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(lines[3]["id"], 3);
     assert_eq!(lines[3]["error"]["code"], -32601);
 

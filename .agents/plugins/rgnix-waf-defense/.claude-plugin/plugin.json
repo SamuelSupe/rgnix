@@ -1,0 +1,10 @@
+{
+  "name": "rgnix-waf-defense",
+  "version": "2.1.0",
+  "description": "SecOps bundle for operating rgnix's built-in Fast-Path OWASP WAF, active honeypot/decoy deception, dual-scope TTL taint tracking, canary virtual patching, and emergency untaint via rgnix MCP.",
+  "author": {
+    "name": "rgnix"
+  },
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/"
+}

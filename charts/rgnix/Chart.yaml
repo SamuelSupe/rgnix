@@ -1,6 +1,6 @@
 apiVersion: v2
 name: rgnix
-description: Agent-Native Traffic Gateway for Kubernetes — guardrailed shadowing, auto-staining, and safe delivery
+description: Agent-Native Traffic & Security Gateway for Kubernetes — guardrailed shadowing, fast-path OWASP WAF, active honeypot, and safe delivery
 type: application
-version: 2.0.0
-appVersion: "2.0.0"
+version: 2.1.0
+appVersion: "2.1.0"

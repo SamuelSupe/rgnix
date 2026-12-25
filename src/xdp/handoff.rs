@@ -25,9 +25,15 @@ pub struct BanRequest {
     pub reason: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum BanOp {
+    Upsert(BanRequest),
+    Delete { cidr: String },
+}
+
 #[derive(Clone)]
 pub struct BanClient {
-    tx: Option<tokio::sync::mpsc::Sender<BanRequest>>,
+    tx: Option<tokio::sync::mpsc::Sender<BanOp>>,
     tracker: Arc<Mutex<FloodTracker>>,
 }
 
@@ -105,13 +111,13 @@ impl BanClient {
         socket_path: Option<PathBuf>,
     ) -> (
         Arc<Self>,
-        Option<tokio::sync::mpsc::Receiver<BanRequest>>,
+        Option<tokio::sync::mpsc::Receiver<BanOp>>,
         Option<PathBuf>,
     ) {
         let Some(socket_path) = socket_path else {
             return (Arc::new(Self::disabled()), None, None);
         };
-        let (tx, rx) = tokio::sync::mpsc::channel::<BanRequest>(512);
+        let (tx, rx) = tokio::sync::mpsc::channel::<BanOp>(512);
         let client = Arc::new(Self {
             tx: Some(tx),
             tracker: Arc::new(Mutex::new(FloodTracker::new())),
@@ -119,17 +125,18 @@ impl BanClient {
         (client, Some(rx), Some(socket_path))
     }
 
-    pub async fn run_dispatcher(
-        socket_path: PathBuf,
-        mut rx: tokio::sync::mpsc::Receiver<BanRequest>,
-    ) {
+    pub async fn run_dispatcher(socket_path: PathBuf, mut rx: tokio::sync::mpsc::Receiver<BanOp>) {
         #[cfg(not(unix))]
         {
             let _ = (&socket_path, &mut rx);
         }
         #[cfg(unix)]
-        while let Some(req) = rx.recv().await {
-            if let Err(err) = send_ban_unix(&socket_path, &req).await {
+        while let Some(op) = rx.recv().await {
+            let res = match op {
+                BanOp::Upsert(req) => send_ban_unix(&socket_path, &req).await,
+                BanOp::Delete { cidr } => send_unban_unix(&socket_path, &cidr).await,
+            };
+            if let Err(err) = res {
                 log::debug!("dynamic ban dispatch failed: {err:#}");
             }
         }
@@ -150,11 +157,12 @@ impl BanClient {
         }
     }
 
-    pub fn ban_ip(&self, ip: IpAddr, ttl_secs: u64, reason: &str) {
-        let Some(tx) = &self.tx else {
-            return;
-        };
-        let cidr = match crate::identity::canonical_ip(ip) {
+    pub fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    fn ip_to_ban_cidr(ip: IpAddr) -> String {
+        match crate::identity::canonical_ip(ip) {
             IpAddr::V4(v4) => format!("{v4}/32"),
             IpAddr::V6(v6) => {
                 let net = std::net::Ipv6Addr::from(
@@ -162,12 +170,28 @@ impl BanClient {
                 );
                 format!("{net}/64")
             }
+        }
+    }
+
+    pub fn ban_ip(&self, ip: IpAddr, ttl_secs: u64, reason: &str) {
+        let Some(tx) = &self.tx else {
+            return;
         };
-        let _ = tx.try_send(BanRequest {
+        let cidr = Self::ip_to_ban_cidr(ip);
+        let _ = tx.try_send(BanOp::Upsert(BanRequest {
             cidr,
             ttl_secs,
             reason: reason.to_string(),
-        });
+        }));
+    }
+
+    /// Best-effort asynchronous XDP unban (`DELETE /v1/bans/<cidr>`) paired with live untaint.
+    pub fn unban_ip(&self, ip: IpAddr) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        let cidr = Self::ip_to_ban_cidr(ip);
+        tx.try_send(BanOp::Delete { cidr }).is_ok()
     }
 }
 
@@ -175,18 +199,42 @@ impl BanClient {
 async fn send_ban_unix(path: &std::path::Path, req: &BanRequest) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let body = serde_json::to_vec(req)?;
-    let header = format!(
+    let mut msg = format!(
         "POST /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    );
+    )
+    .into_bytes();
+    msg.extend_from_slice(&body);
     let mut stream = tokio::time::timeout(
         std::time::Duration::from_millis(500),
         tokio::net::UnixStream::connect(path),
     )
     .await
     .context("ban socket connect timed out")??;
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&body).await?;
+    stream.write_all(&msg).await?;
+    let mut buf = [0u8; 512];
+    let _ =
+        tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn send_unban_unix(path: &std::path::Path, cidr: &str) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::json!({ "cidr": cidr }).to_string();
+    let mut msg = format!(
+        "DELETE /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    msg.extend_from_slice(body.as_bytes());
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    .context("ban socket connect timed out")??;
+    stream.write_all(&msg).await?;
     let mut buf = [0u8; 512];
     let _ =
         tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;

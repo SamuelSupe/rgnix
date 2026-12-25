@@ -5,31 +5,36 @@
     <section class="hero">
       <div class="intro">
         {% if zh %}
-          <h1>Agent 原生<br>流量实验<br><span>网关。</span></h1>
+          <h1>Agent 原生<br>流量与安全<br><span>网关。</span></h1>
         {% else %}
-          <h1>Agent-Native<br>Traffic<br><span>Gateway.</span></h1>
+          <h1>Agent-Native<br>Traffic &amp; Security<br><span>Gateway.</span></h1>
         {% endif %}
         {{ page.content }}
         <div class="actions">
-          <a class="action primary md-icon" href="{{ 'agent-gateway/' | url }}">
-            {{ "Agent 实验指南" if zh else "Agent Gateway Guide" }}
+          <a class="action primary md-icon" href="{{ 'waf-honeypot/' | url }}">
+            {{ "WAF 与主动蜜罐" if zh else "WAF & Honeypot" }}
             {% include ".icons/octicons/arrow-right-24.svg" %}
+          </a>
+          <a class="action md-icon" href="{{ 'agent-gateway/' | url }}">
+            {{ "Agent 流量实验" if zh else "Agent Experiments" }}
           </a>
           <a class="action md-icon" href="{{ config.repo_url }}">
             {% include ".icons/octicons/mark-github-24.svg" %}
-            {{ "查看 GitHub" if zh else "View on GitHub" }}
+            {{ "GitHub" if zh else "GitHub" }}
           </a>
         </div>
       </div>
       <img src="{{ 'assets/gateway.webp' | url }}" alt="" width="1254" height="1254" fetchpriority="high">
     </section>
     {% set guides = [
+      ("shield-check-24", "waf-honeypot/", "内建 WAF 与主动蜜罐", "WAF & Active Honeypot",
+       "~60 ns 零分配 SIMD OWASP WAF、内置诱饵包、双作用域污点 Gossip 与独立 SecurityPolicy CRD。", "~60 ns zero-alloc SIMD OWASP WAF, decoy packs, dual-scope taint gossip & SecurityPolicy CRD."),
       ("cpu-24", "agent-gateway/", "Agent 原生流量实验", "Agent-Native Gateway",
        "全流量自动染色、声明式镜像验证、MCP 门禁与硬护栏灰度。", "Auto-staining, guardrailed shadowing, MCP verification gates & safe delivery."),
       ("share-android-24", "gateway-api/", "Kubernetes Gateway API", "Gateway API",
-       "部署网关，把流量转发到 Kubernetes 服务并挂载 RoutePolicy。", "Deploy a Gateway, connect Kubernetes services and attach RoutePolicy."),
+       "部署网关，挂载 RoutePolicy 与 SecurityPolicy 治理流量与安全。", "Deploy a Gateway and attach typed RoutePolicy & SecurityPolicy CRDs."),
       ("terminal-24", "install-binary/", "安装与快速上手", "Installation",
-       "安装 v2.0 Linux 二进制、Helm Chart 或 Agent 插件。", "Install the v2.0 Linux binary, Helm chart, or AI Agent plugin.")
+       "安装 v2.1 Linux 二进制、Helm Chart 或双 AI Agent 插件。", "Install the v2.1 Linux binary, Helm chart, or AI Agent plugins.")
     ] %}
     <nav class="guides" aria-label="{{ '使用指南' if zh else 'Guides' }}">
       {% for icon, url, title_zh, title, text_zh, text in guides %}
