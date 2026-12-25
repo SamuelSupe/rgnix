@@ -658,7 +658,9 @@ pub(crate) fn build(
     mut history: History,
 ) -> (Built, History) {
     history.pending_restores.clear();
-    let mut snapshot = RuntimeSnapshot::empty(shared.snapshot.load().listeners.clone());
+    let mut snapshot = RuntimeSnapshot::empty(Listener::controller_bindings(
+        &shared.snapshot.load().listeners,
+    ));
     snapshot.ready = false;
     snapshot.gateway = Some(Routing::default());
     let mut updates = vec![];
@@ -857,15 +859,14 @@ pub(crate) fn build(
             .with_secrets(&dependencies.secrets);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
     let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
-    let peer_ips = ready_gateway_peer_ips(
+    let (peer_ips, budget_replicas) = ready_gateway_peers(
         &dependencies.slices,
         &options.publish_namespace,
         &options.publish_service,
     );
     shared.taint_gossip.update_k8s_peers(&peer_ips);
-    let ready_replicas = peer_ips.len().max(1);
     let security_policies =
-        super::security_policy::Policies::build(resources, options, ready_replicas, &mut updates);
+        super::security_policy::Policies::build(resources, options, &backend_index, &mut updates);
     let mut policy_observations = PolicyObservations::new();
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
@@ -1232,7 +1233,7 @@ pub(crate) fn build(
             }
             settings.experiment.experiments_disabled |= experiments_disabled;
             if let Some(guard) = settings.experiment.mirror_guard.as_mut() {
-                guard.scale_for_replicas(ready_replicas);
+                guard.scale_for_replicas(budget_replicas);
             }
             let mut declared_backends = BTreeSet::new();
             for rule in &spec.rules {
@@ -1401,6 +1402,7 @@ pub(crate) fn build(
         }
         let mut parent_statuses = vec![];
         let mut programmed_listeners: BTreeSet<usize> = BTreeSet::new();
+        let mut policy_programmed = false;
         for parent in parents {
             let mut accepted = false;
             let mut resolved = true;
@@ -1680,7 +1682,7 @@ pub(crate) fn build(
                                 kind,
                                 &object.name_any(),
                                 &bindings,
-                                &backend_index,
+                                &mut updates,
                                 &mut snapshot.backends,
                             ) {
                                 Ok(def) => route_defense = def,
@@ -1762,6 +1764,7 @@ pub(crate) fn build(
                                 plugin_config: plugin_config.clone(),
                                 allowed_backends: bindings.clone(),
                             });
+                            policy_programmed |= !invalid_traffic && !failed_policy;
                             for host in &hosts {
                                 let routing = snapshot.gateway.as_mut().unwrap();
                                 routing.listeners[*route_index].entries.push(Entry {
@@ -1801,7 +1804,10 @@ pub(crate) fn build(
             }
             parent_statuses.push(json!({"parentRef":parent,"controllerName":CONTROLLER,"conditions":route_conditions}));
         }
-        if let Ok((_, script, (settings, _, _, plugin_config), _)) = &prepared {
+        if policy_programmed
+            && !stale
+            && let Ok((_, script, (settings, _, _, plugin_config), _)) = &prepared
+        {
             let script_digest = script.as_ref().map(|s| s.digest.clone()).or_else(|| {
                 settings
                     .experiment
@@ -1841,7 +1847,7 @@ pub(crate) fn build(
             json!({"parents": parent_statuses}),
         ));
     }
-    enrich_route_policy_statuses(&mut updates, &policy_observations, ready_replicas);
+    enrich_policy_statuses(&mut updates, &policy_observations);
     history.scripts.retain(|uid, _| live_scripts.contains(uid));
     shared.tenants.retain(&counts.into_keys().collect());
     for (index, status) in listener_statuses.iter_mut().enumerate() {
@@ -1886,12 +1892,16 @@ pub(crate) fn build(
     (Built { snapshot, updates }, history)
 }
 
-fn ready_gateway_peer_ips(
+// Gossip needs both address families. The mirror budget is shared by
+// processes, so a dual-stack Pod receives a single share.
+fn ready_gateway_peers(
     slices: &[Arc<k8s_openapi::api::discovery::v1::EndpointSlice>],
     namespace: &str,
     service: &str,
-) -> Vec<std::net::IpAddr> {
+) -> (Vec<std::net::IpAddr>, usize) {
     let mut ready_addrs = BTreeSet::new();
+    let mut pods = BTreeSet::new();
+    let mut anonymous = BTreeSet::new();
     for slice in slices {
         let same_ns = slice.metadata.namespace.as_deref() == Some(namespace);
         let same_svc = slice
@@ -1905,16 +1915,32 @@ fn ready_gateway_peer_ips(
         }
         for ep in &slice.endpoints {
             let ready = ep.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true);
-            if ready {
-                for addr in &ep.addresses {
-                    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
-                        ready_addrs.insert(ip);
-                    }
+            if !ready || ep.conditions.as_ref().and_then(|c| c.terminating) == Some(true) {
+                continue;
+            }
+            let uid = ep
+                .target_ref
+                .as_ref()
+                .and_then(|r| r.uid.as_deref())
+                .filter(|u| !u.is_empty());
+            for ip in ep
+                .addresses
+                .iter()
+                .filter_map(|addr| addr.parse::<std::net::IpAddr>().ok())
+            {
+                ready_addrs.insert(ip);
+                if let Some(uid) = uid {
+                    pods.insert(uid);
+                } else {
+                    anonymous.insert(ip);
                 }
             }
         }
     }
-    ready_addrs.into_iter().collect()
+    (
+        ready_addrs.into_iter().collect(),
+        (pods.len() + anonymous.len()).max(1),
+    )
 }
 
 struct PolicyObservation {
@@ -1925,13 +1951,10 @@ struct PolicyObservation {
 
 type PolicyObservations = BTreeMap<(String, String, String), PolicyObservation>;
 
-fn enrich_route_policy_statuses(
-    updates: &mut [Update],
-    observations: &PolicyObservations,
-    ready_replicas: usize,
-) {
+fn enrich_policy_statuses(updates: &mut [Update], observations: &PolicyObservations) {
     for update in updates.iter_mut() {
-        if update.kind != super::route_policy::POLICY_KIND {
+        let security = update.kind == super::security_policy::SECURITY_POLICY_KIND;
+        if !security && update.kind != super::route_policy::POLICY_KIND {
             continue;
         }
         // Only enrich Accepted RoutePolicies so Conflicted/Invalid policies never falsely
@@ -1948,25 +1971,33 @@ fn enrich_route_policy_statuses(
         if !accepted {
             continue;
         }
-        let ns = update.object.namespace().unwrap_or_default();
-        let target_key = update.object.data["spec"]["targetRefs"]
-            .as_array()
-            .and_then(|refs| refs.first())
-            .and_then(|t| {
-                let kind = t["kind"].as_str()?;
-                let name = t["name"].as_str()?;
-                Some((ns.clone(), kind.to_owned(), name.to_owned()))
-            });
+        let Some((kind, name)) = super::references::policy_target(&update.object) else {
+            continue;
+        };
+        let key = (update.object.namespace().unwrap_or_default(), kind, name);
+        if security {
+            if key.1 != "Gateway" && !observations.contains_key(&key) {
+                let status = &mut update.status;
+                status
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| matches!(k.as_str(), "ancestors" | "readyReplicas"));
+                let condition = &mut status["ancestors"][0]["conditions"][1];
+                condition["status"] = json!("Unknown");
+                condition["reason"] = json!("Pending");
+                condition["message"] = json!("Target route is not programmed");
+            }
+            continue;
+        }
         let Some(PolicyObservation {
             script_digest,
             params_digest,
             rollback_reason,
-        }) = target_key.as_ref().and_then(|k| observations.get(k))
+        }) = observations.get(&key)
         else {
             continue;
         };
         if let Some(obj) = update.status.as_object_mut() {
-            obj.insert("readyReplicas".into(), json!(ready_replicas));
             if let Some(d) = script_digest {
                 obj.insert("observedScriptDigest".into(), json!(d));
             }
@@ -1976,26 +2007,13 @@ fn enrich_route_policy_statuses(
             obj.insert("rollbackActive".into(), json!(rollback_reason.is_some()));
             if let Some(reason) = rollback_reason {
                 obj.insert("rollbackReason".into(), json!(reason));
-            }
-            if let Some(conds) = obj
-                .get_mut("ancestors")
-                .and_then(Value::as_array_mut)
-                .and_then(|a| a.first_mut())
-                .and_then(|a| a.get_mut("conditions"))
-                .and_then(Value::as_array_mut)
-            {
-                let digest_label = script_digest
-                    .as_deref()
-                    .or(params_digest.as_deref())
-                    .unwrap_or("none");
-                conds.push(condition(
-                    &update.object,
-                    "rgnix.io/Converged",
-                    true,
-                    "Converged",
-                    &format!("digest={digest_label} replicas={ready_replicas}"),
-                ));
-                if let Some(reason) = rollback_reason {
+                if let Some(conds) = obj
+                    .get_mut("ancestors")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.first_mut())
+                    .and_then(|a| a.get_mut("conditions"))
+                    .and_then(Value::as_array_mut)
+                {
                     conds.push(condition(
                         &update.object,
                         "rgnix.io/AutoRollback",
@@ -2194,6 +2212,36 @@ mod tests {
             upload_temp_dir: None,
             artifact_policy,
         }
+    }
+
+    #[test]
+    fn gateway_removing_listener_annotation_restores_startup_policy() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18443".parse().unwrap(),
+            tls: true,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = test_opts(Default::default());
+        let mut resources = gw_resources(&[], true, None);
+        let mut gateway = (**resources.find("Gateway", "edge", "edge").unwrap()).clone();
+        gateway.metadata.annotations = Some(BTreeMap::from([(
+            "rgnix.io/ssl-groups".into(),
+            "X25519".into(),
+        )]));
+        resources.insert("Gateway".into(), vec![Arc::new(gateway.clone())]);
+        let (configured, history) = build(&resources, &opts, &shared, History::default());
+        assert!(configured.snapshot.listeners[0].tls_policy.groups.is_some());
+        shared.snapshot.store(Arc::new(configured.snapshot));
+        gateway.metadata.annotations = None;
+        resources.insert("Gateway".into(), vec![Arc::new(gateway)]);
+        let (restored, _) = build(&resources, &opts, &shared, history);
+        assert_eq!(
+            restored.snapshot.listeners[0].tls_policy,
+            Default::default()
+        );
     }
 
     #[test]

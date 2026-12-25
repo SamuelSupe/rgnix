@@ -212,12 +212,13 @@ pub fn parse_policy_documents(raw: &str) -> Result<ParsedManifest> {
     Ok(out)
 }
 
-pub fn load_policy_manifest(path: &Path) -> Result<ParsedManifest> {
+pub(crate) fn read_policy_bytes(path: &Path) -> Result<Vec<u8>> {
     reject_symlink(path)?;
-    parse_policy_documents(std::str::from_utf8(&crate::controls::read_bounded(
-        path,
-        MAX_POLICY_FILE_BYTES,
-    )?)?)
+    crate::controls::read_bounded(path, MAX_POLICY_FILE_BYTES)
+}
+
+pub fn load_policy_manifest(path: &Path) -> Result<ParsedManifest> {
+    parse_policy_documents(std::str::from_utf8(&read_policy_bytes(path)?)?)
 }
 
 pub fn parse_policy_document(raw: &str) -> Result<(DefensePolicy, Option<Value>)> {
@@ -232,11 +233,7 @@ pub fn parse_policy_document(raw: &str) -> Result<(DefensePolicy, Option<Value>)
 }
 
 pub fn load_policy_file(path: &Path) -> Result<(DefensePolicy, Option<Value>)> {
-    reject_symlink(path)?;
-    parse_policy_document(std::str::from_utf8(&crate::controls::read_bounded(
-        path,
-        MAX_POLICY_FILE_BYTES,
-    )?)?)
+    parse_policy_document(std::str::from_utf8(&read_policy_bytes(path)?)?)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1511,10 +1508,125 @@ pub fn rollback_k8s(
     apply_to_k8s(ns, name, &target_spec, &rb, None, reason, false, true)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExpectedDigest<'a> {
+    Declared(&'a str),
+    DeclaredOrEffective(&'a str),
+}
+
+pub(crate) fn converged_k8s_policy(
+    obj: &DynamicObject,
+    expected: ExpectedDigest<'_>,
+    replicas: usize,
+) -> Result<Option<Value>> {
+    let st = &obj.data["status"];
+    let target = format!("{}/{}", obj.namespace().unwrap_or_default(), obj.name_any());
+    let mut current = false;
+    for ancestor in st["ancestors"].as_array().into_iter().flatten() {
+        if ancestor["controllerName"]
+            .as_str()
+            .is_some_and(|name| name != crate::gateway::CONTROLLER)
+        {
+            continue;
+        }
+        let mut accepted = false;
+        let mut converged = false;
+        for c in ancestor["conditions"].as_array().into_iter().flatten() {
+            if obj
+                .metadata
+                .generation
+                .is_some_and(|g| c["observedGeneration"].as_i64() != Some(g))
+            {
+                continue;
+            }
+            match c["type"].as_str() {
+                Some("Accepted") if c["status"] == "False" => {
+                    bail!(
+                        "SecurityPolicy {target} rejected: [{}] {}",
+                        c["reason"].as_str().unwrap_or("Invalid"),
+                        c["message"].as_str().unwrap_or("")
+                    );
+                }
+                Some("Accepted") => accepted = c["status"] == "True",
+                Some("Converged") => converged = c["status"] == "True",
+                _ => {}
+            }
+        }
+        if !accepted || !converged {
+            return Ok(None);
+        }
+        current = true;
+    }
+    let Some(effective) = st["observedDefenseDigest"]
+        .as_str()
+        .filter(|d| !d.is_empty())
+    else {
+        return Ok(None);
+    };
+    let ready = st["readyReplicas"].as_u64().unwrap_or(0) as usize;
+    if !current || ready < replicas.max(1) {
+        return Ok(None);
+    }
+    // Older CRDs prune the declared digest. Acknowledgement of the current
+    // generation lets us recover it from the live spec without resolving refs.
+    let declared = match st["observedDeclaredDigest"].as_str() {
+        Some(d) => d.to_owned(),
+        None if obj.metadata.generation.is_some() => k8s_spec(obj)?.to_defense_policy().digest()?,
+        None => effective.to_owned(),
+    };
+    let matches = match expected {
+        ExpectedDigest::Declared(sha) => declared == sha,
+        ExpectedDigest::DeclaredOrEffective(sha) => declared == sha || effective == sha,
+    };
+    if !matches {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "converged": true, "policy": target,
+        "observed_declared_digest": declared, "observed_defense_digest": effective,
+        "ready_replicas": ready, "mode": st["mode"], "taint_scope": st["taintScope"],
+    })))
+}
+
+/// Wait for the declaration just applied, even when another revision would
+/// resolve to the same effective policy.
+pub fn wait_declared_k8s(
+    ns: &str,
+    name: &str,
+    expected_sha: &str,
+    replicas: usize,
+    timeout_s: u64,
+) -> Result<Value> {
+    wait_for_policy(
+        ns,
+        name,
+        ExpectedDigest::Declared(expected_sha),
+        replicas,
+        timeout_s,
+    )
+}
+
+/// Standalone waits also accept an effective digest from an existing controller.
 pub fn wait_k8s(
     ns: &str,
     name: &str,
     expected_sha: &str,
+    replicas: usize,
+    timeout_s: u64,
+) -> Result<Value> {
+    wait_for_policy(
+        ns,
+        name,
+        ExpectedDigest::DeclaredOrEffective(expected_sha),
+        replicas,
+        timeout_s,
+    )
+}
+
+fn wait_for_policy(
+    ns: &str,
+    name: &str,
+    expected: ExpectedDigest<'_>,
     replicas: usize,
     timeout_s: u64,
 ) -> Result<Value> {
@@ -1532,30 +1644,12 @@ pub fn wait_k8s(
                 .get(name)
                 .await
                 .with_context(|| format!("get {ns}/{name}"))?;
+            if let Some(result) = converged_k8s_policy(&obj, expected, replicas)? {
+                return Ok(result);
+            }
             let st = &obj.data["status"];
-            for c in st["ancestors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|a| a["conditions"].as_array().into_iter().flatten())
-            {
-                if c["type"] == "Accepted" && c["status"] == "False" {
-                    bail!(
-                        "SecurityPolicy {ns}/{name} rejected: [{}] {}",
-                        c["reason"].as_str().unwrap_or("Invalid"),
-                        c["message"].as_str().unwrap_or("")
-                    );
-                }
-            }
-            let (obs, rdy) = (
-                st["observedDefenseDigest"].as_str().unwrap_or(""),
-                st["readyReplicas"].as_u64().unwrap_or(0) as usize,
-            );
-            if obs == expected_sha && rdy >= replicas {
-                return Ok(
-                    json!({ "converged": true, "policy": format!("{ns}/{name}"), "observed_defense_digest": obs, "ready_replicas": rdy, "mode": st["mode"], "taint_scope": st["taintScope"] }),
-                );
-            }
+            let obs = st["observedDefenseDigest"].as_str().unwrap_or("");
+            let rdy = st["readyReplicas"].as_u64().unwrap_or(0);
             ensure!(
                 Instant::now() < deadline,
                 "timed out waiting for {ns}/{name} ({obs:?}, {rdy}/{replicas})"

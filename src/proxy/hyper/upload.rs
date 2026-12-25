@@ -3,7 +3,6 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
-    io::{Read, Seek, SeekFrom},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -37,27 +36,32 @@ pub(crate) struct Stored {
 }
 enum Data {
     Memory(Bytes),
-    Disk(Mutex<SpoolFile>),
+    Disk(Arc<SpoolFile>),
 }
 
 struct SpoolFile {
-    file: Arc<std::fs::File>,
+    file: std::fs::File,
     // Close the file before returning its bytes, including on a cancelled blocking write.
     reservation: Reservation,
 }
+impl std::borrow::Borrow<std::fs::File> for SpoolFile {
+    fn borrow(&self) -> &std::fs::File {
+        &self.file
+    }
+}
 struct Reservation {
     remaining: Option<Arc<AtomicU64>>,
-    bytes: u64,
+    bytes: AtomicU64,
 }
 impl Reservation {
-    fn grow(&mut self, additional: u64) -> crate::error::Result<()> {
+    fn grow(&self, additional: u64) -> crate::error::Result<()> {
         if let Some(remaining) = &self.remaining {
             remaining
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                     free.checked_sub(additional)
                 })
                 .map_err(|_| crate::proxy::error(503, "upload temporary file quota exhausted"))?;
-            self.bytes += additional;
+            self.bytes.fetch_add(additional, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -65,7 +69,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(remaining) = &self.remaining {
-            remaining.fetch_add(self.bytes, Ordering::Relaxed);
+            remaining.fetch_add(*self.bytes.get_mut(), Ordering::Relaxed);
         }
     }
 }
@@ -90,7 +94,7 @@ impl Replay {
             }))));
         }
         let mut memory = BytesMut::new();
-        let mut disk: Option<SpoolFile> = None;
+        let mut disk: Option<Arc<SpoolFile>> = None;
         let mut disk_written = 0u64;
         let mut length = 0;
         let mut trailers = None;
@@ -111,21 +115,21 @@ impl Replay {
             let prefix = std::mem::take(&mut memory).freeze();
             let additional = (prefix.len() + bytes.len()) as u64;
             let spool = match disk.take() {
-                Some(mut spool) => {
+                Some(spool) => {
                     spool.reservation.grow(additional)?;
                     spool
                 }
                 None => {
-                    let mut reservation = Reservation {
+                    let reservation = Reservation {
                         remaining: remaining.cloned(),
-                        bytes: 0,
+                        bytes: AtomicU64::new(0),
                     };
                     reservation.grow(additional)?;
                     let path = policy.temp_path.clone();
                     tokio::task::spawn_blocking(move || {
                         std::fs::create_dir_all(&path)?;
-                        let file = Arc::new(tempfile::tempfile_in(path)?);
-                        Ok::<_, std::io::Error>(SpoolFile { file, reservation })
+                        let file = tempfile::tempfile_in(path)?;
+                        Ok::<_, std::io::Error>(Arc::new(SpoolFile { file, reservation }))
                     })
                     .await
                     .map_err(|e| crate::proxy::error(500, e.to_string()))?
@@ -134,25 +138,24 @@ impl Replay {
             };
             // Always use positional pwrite (`write_all_at`) whether io_uring is active or
             // falls back to blocking I/O, so kernel seek cursor 0 can never overwrite prior data.
-            let file = spool.file.clone();
-            disk = Some(spool);
+            disk = Some(spool.clone());
             if !prefix.is_empty() {
                 let n = prefix.len() as u64;
-                crate::io_uring::fs::write_all_at(file.clone(), disk_written, prefix)
+                crate::io_uring::fs::write_all_at(spool.clone(), disk_written, prefix)
                     .await
                     .map_err(spool_error)?;
                 disk_written += n;
             }
             if !bytes.is_empty() {
                 let n = bytes.len() as u64;
-                crate::io_uring::fs::write_all_at(file, disk_written, bytes)
+                crate::io_uring::fs::write_all_at(spool, disk_written, bytes)
                     .await
                     .map_err(spool_error)?;
                 disk_written += n;
             }
         }
         let data = if let Some(file) = disk {
-            Data::Disk(Mutex::new(file))
+            Data::Disk(file)
         } else {
             Data::Memory(memory.freeze())
         };
@@ -232,51 +235,12 @@ impl Replay {
                                 bytes.slice(offset as usize..offset as usize + length)
                             }
                             Data::Disk(spool) => {
-                                if crate::io_uring::is_active() {
-                                    let arc_file = spool.lock().unwrap().file.clone();
-                                    match crate::io_uring::fs::read_exact_at(
-                                        arc_file, offset, length,
-                                    )
+                                crate::io_uring::fs::read_exact_at(spool.clone(), offset, length)
                                     .await
-                                    {
-                                        Ok(bytes) => bytes,
-                                        Err(err) => {
-                                            stored.counts.request_error.store(4, Ordering::Relaxed);
-                                            return Err(format!(
-                                                "request spool read failed: {err}"
-                                            )
-                                            .into());
-                                        }
-                                    }
-                                } else {
-                                    let file = stored.clone();
-                                    let result = tokio::task::spawn_blocking(
-                                        move || -> std::io::Result<_> {
-                                            let Data::Disk(file) = &file.data else {
-                                                unreachable!()
-                                            };
-                                            // Seek+read are serialized so a cancelled attempt cannot
-                                            // change a retry's logical file offset.
-                                            let spool = file.lock().unwrap();
-                                            let mut f: &std::fs::File = &spool.file;
-                                            f.seek(SeekFrom::Start(offset))?;
-                                            let mut bytes = vec![0; length];
-                                            f.read_exact(&mut bytes)?;
-                                            Ok(Bytes::from(bytes))
-                                        },
-                                    )
-                                    .await;
-                                    match result {
-                                        Ok(Ok(bytes)) => bytes,
-                                        other => {
-                                            stored.counts.request_error.store(4, Ordering::Relaxed);
-                                            return Err(format!(
-                                                "request spool read failed: {other:?}"
-                                            )
-                                            .into());
-                                        }
-                                    }
-                                }
+                                    .map_err(|err| -> BoxError {
+                                        stored.counts.request_error.store(4, Ordering::Relaxed);
+                                        format!("request spool read failed: {err}").into()
+                                    })?
                             }
                         };
                         Ok(Some((
@@ -368,6 +332,65 @@ mod tests {
     use super::*;
     use http_body_util::StreamBody;
     use std::time::Duration;
+
+    #[test]
+    fn cancelled_upload_keeps_quota_until_pending_write_finishes() {
+        use futures::StreamExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let policy = crate::upstream::RequestPolicy {
+                temp_path: dir.path().into(),
+                buffer_size: 0,
+                ..Default::default()
+            };
+            let budget = Arc::new(AtomicU64::new(8192));
+            let counts = Arc::new(Counters::default());
+            let (written, first_done) = tokio::sync::oneshot::channel();
+            let (send_next, next) = tokio::sync::oneshot::channel();
+            let frames = futures::stream::once(async {
+                Ok::<_, BoxError>(Frame::data(Bytes::from(vec![0; 4096])))
+            })
+            .chain(futures::stream::once(async move {
+                written.send(()).unwrap();
+                next.await.unwrap();
+                Ok(Frame::data(Bytes::from(vec![1; 4096])))
+            }));
+            let body = RequestBody::new(
+                Payload::Stream(Box::pin(StreamBody::new(frames))),
+                counts.clone(),
+                8192,
+                Duration::from_secs(10),
+            );
+            let mut pending = Box::pin(Replay::prepare(body, true, &policy, counts, Some(&budget)));
+            tokio::select! {
+                _ = &mut pending => panic!("upload finished before second frame"),
+                result = first_done => result.unwrap(),
+            }
+            // Occupy the only blocking worker so cancellation races with a queued write
+            // deterministically, without depending on disk speed or scheduler timing.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, busy) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).ok();
+            });
+            busy.await.unwrap();
+            send_next.send(()).unwrap();
+            assert!(futures::poll!(&mut pending).is_pending());
+            assert_eq!(budget.load(Ordering::Relaxed), 0);
+            drop(pending);
+            assert_eq!(budget.load(Ordering::Relaxed), 0);
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(budget.load(Ordering::Relaxed), 8192);
+        });
+    }
 
     #[tokio::test]
     async fn memory_and_disk_replays_preserve_bytes_trailers_and_client_accounting() {

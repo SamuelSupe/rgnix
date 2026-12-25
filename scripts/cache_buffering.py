@@ -262,6 +262,7 @@ http {{
     proxy_temp_path spool;
     proxy_buffers 4 4k;
     proxy_max_temp_file_size 16m;
+    upstream catalog_pool {{ server 127.0.0.1:{upstream}; }}
     server {{
         listen 127.0.0.1:{address}; server_name cache.test;
         {'listen 127.0.0.1:' + str(h2_address) + ' http2;' if nginx else 'http2 on;'}
@@ -288,6 +289,10 @@ http {{
             proxy_set_header Host catalog.test;
             proxy_cache off;
         }}
+        location /read-default {{ proxy_pass http://127.0.0.1:{upstream}/default-item; }}
+        location /write-default {{ proxy_pass http://127.0.0.1:{upstream}/default-item; proxy_cache off; }}
+        location /read-empty {{ proxy_pass http://catalog_pool/empty-host; proxy_set_header Host $http_x_target; }}
+        location /write-empty {{ proxy_pass http://catalog_pool/empty-host; proxy_set_header Host ""; proxy_cache off; }}
         location /cache-timeout {{ proxy_pass http://127.0.0.1:{upstream}; send_timeout 200ms; }}
         location /compressed {{ proxy_pass http://127.0.0.1:{upstream}; gzip on; gzip_min_length 1; gzip_types text/plain; }}
         location /unbuffered-cache {{ proxy_pass http://127.0.0.1:{upstream}; proxy_buffering off; }}
@@ -342,6 +347,25 @@ http {{
                       cached[1]["x-cache"] == "HIT" and cached[2] == original[2]
                       and write[0] == 200 and refreshed[1]["x-cache"] == "MISS"
                       and refreshed[2] != original[2] and Origin.counts["/item"] == 3)
+                original = fetch(address, "/read-default", {"Host": "read.test"})
+                cached = fetch(address, "/read-default", {"Host": "read.test"})
+                write = fetch(address, "/write-default", {"Host": "write.test"}, method="POST", body=b"update")
+                refreshed = fetch(address, "/read-default", {"Host": "read.test"})
+                check("default upstream Host invalidates across distinct client hosts and custom cache keys",
+                      cached[1]["x-cache"] == "HIT" and cached[2] == original[2]
+                      and write[0] == 200 and refreshed[1]["x-cache"] == "MISS"
+                      and refreshed[2] != original[2] and Origin.counts["/default-item"] == 3)
+                original = fetch(address, "/read-empty", {"Host": "read.test"})
+                cached = fetch(address, "/read-empty", {"Host": "read.test"})
+                separate = {"Host": "other.test", "X-Target": "catalog_pool"}
+                other = fetch(address, "/read-empty", separate)
+                write = fetch(address, "/write-empty", {"Host": "write.test"}, method="POST", body=b"update")
+                refreshed = fetch(address, "/read-empty", {"Host": "read.test"})
+                untouched = fetch(address, "/read-empty", separate)
+                check("empty Host edits invalidate by transport authority and preserve other upstream hosts",
+                      cached[1]["x-cache"] == "HIT" and cached[2] == original[2]
+                      and write[0] == 200 and refreshed[1]["x-cache"] == "MISS" and refreshed[2] != original[2]
+                      and untouched[1]["x-cache"] == "HIT" and untouched[2] == other[2])
             h2_results = h2_requests(h2_address, "/h2-cache")
             check("HTTP/2 cache fill and hit preserve stream responses", h2_results[0][0]["x-cache"] == "MISS" and h2_results[1][0]["x-cache"] == "HIT" and h2_results[0][1] == h2_results[1][1])
             check("HTTP/1 and HTTP/2 share complete cache representations", fetch(address, "/h2-cache")[1]["x-cache"] == "HIT")

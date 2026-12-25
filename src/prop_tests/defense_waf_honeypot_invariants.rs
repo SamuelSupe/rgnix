@@ -504,12 +504,7 @@ async fn xdp_ban_handoff_receives_ban_only_in_enforce_gateway_scope() {
     assert!(payload.contains("203.0.113.55/32"));
 }
 
-#[test]
-fn independent_security_policy_crd_gateway_lock_and_reference_grant() {
-    fn dyn_obj(val: Value) -> Arc<DynamicObject> {
-        Arc::new(serde_json::from_value(val).unwrap())
-    }
-
+fn security_gateway_fixture() -> (Options, Resources, Arc<Shared>) {
     let options = Options {
         namespace: "edge".into(),
         name: "main".into(),
@@ -595,6 +590,244 @@ fn independent_security_policy_crd_gateway_lock_and_reference_grant() {
         ],
     );
 
+    let gw_listener = crate::model::Listener {
+        address: "0.0.0.0:8080".parse().unwrap(),
+        tls: false,
+        http2: false,
+        proxy_protocol: false,
+        proxy_trusted: vec![],
+        tls_policy: Default::default(),
+    };
+    let shared = Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![gw_listener]));
+    (options, base_resources, shared)
+}
+
+#[test]
+fn security_policy_unresolved_backends_reject_preview_status_and_wait() {
+    let (options, base, shared) = security_gateway_fixture();
+    for (ns, kind, target, mut spec) in [
+        (
+            "edge",
+            "Gateway",
+            "main",
+            json!({
+                "deception": {"honeypotBackendRef": {"namespace":"edge", "name":"missing", "port":8080}}
+            }),
+        ),
+        (
+            "edge",
+            "Gateway",
+            "main",
+            json!({
+                "deception": {"honeypotBackend":"unbound"}
+            }),
+        ),
+        (
+            "prod",
+            "HTTPRoute",
+            "api",
+            json!({
+                "forensic": {"mirrorBackendRef": {"name":"app", "port":8081}}
+            }),
+        ),
+    ] {
+        spec["targetRefs"] = json!([{"kind":kind, "name":target}]);
+        spec["mode"] = json!("observe");
+        let candidate = dyn_obj(json!({
+            "apiVersion":"rgnix.io/v1beta1","kind":"SecurityPolicy",
+            "metadata":{"name":"defense","namespace":ns,"generation":2},"spec":spec
+        }));
+        let mut res = base.clone();
+        if spec["deception"]["honeypotBackend"].is_string() {
+            // The binding fails on the route but the bad alias came from its Gateway.
+            res.push(
+                SECURITY_POLICY_KIND,
+                dyn_obj(json!({
+                    "apiVersion":"rgnix.io/v1beta1","kind":"SecurityPolicy",
+                    "metadata":{"name":"child","namespace":"prod"},
+                    "spec":{"targetRefs":[{"kind":"HTTPRoute","name":"api"}],"mode":"observe"}
+                })),
+            );
+        }
+        *shared.gateway_preview.lock().unwrap() = Some(crate::gateway::PreviewInput::for_test(
+            options.clone(),
+            res.clone(),
+        ));
+        let preview = crate::gateway::validate(&shared, (*candidate).clone()).unwrap();
+        assert_eq!(preview["valid"], false, "{spec}: {preview}");
+        assert!(
+            preview["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["condition"] == "Accepted" && e["reason"] == "Invalid"),
+            "{preview}"
+        );
+        res.upsert(SECURITY_POLICY_KIND, candidate.clone());
+        let (built, _) = build::build(&res, &options, &shared, History::default());
+        let status = &built
+            .updates
+            .iter()
+            .find(|u| {
+                u.kind == SECURITY_POLICY_KIND
+                    && u.object.metadata.name.as_deref() == Some("defense")
+            })
+            .unwrap()
+            .status;
+        let conditions = status["ancestors"][0]["conditions"].as_array().unwrap();
+        for ty in ["Accepted", "Converged"] {
+            assert!(
+                conditions
+                    .iter()
+                    .any(|c| c["type"] == ty && c["status"] == "False"),
+                "{status}"
+            );
+        }
+        assert_eq!(status["readyReplicas"], 0);
+        let route = built
+            .updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute")
+            .unwrap();
+        assert!(
+            route.status["parents"][0]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["reason"] == "InvalidSecurityPolicy" && c["status"] == "False")
+        );
+        let mut observed = (*candidate).clone();
+        observed.data["status"] = status.clone();
+        assert!(
+            cli::converged_k8s_policy(&observed, cli::ExpectedDigest::Declared("pending"), 1)
+                .is_err()
+        );
+        observed.metadata.generation = Some(3);
+        assert!(
+            cli::converged_k8s_policy(&observed, cli::ExpectedDigest::Declared("pending"), 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn security_policy_wait_matches_current_declaration_and_effective_digest() {
+    let (options, mut res, shared) = security_gateway_fixture();
+    res.push(
+        "ConfigMap",
+        dyn_obj(json!({
+            "apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"pages","namespace":"prod"},
+            "data":{"body":"from configmap"}
+        })),
+    );
+    let candidate = dyn_obj(json!({
+        "apiVersion":"rgnix.io/v1beta1","kind":"SecurityPolicy",
+        "metadata":{"name":"route-defense","namespace":"prod","generation":4},
+        "spec":{
+            "targetRefs":[{"kind":"HTTPRoute","name":"api"}],"mode":"observe",
+            "deception":{
+                "honeypotBackendRef":{"name":"app","port":8080},
+                "decoys":[{"name":"template","matchPaths":["/template"],"bodyConfigMapRef":{"name":"pages","key":"body"}}]
+            }
+        }
+    }));
+    res.push(SECURITY_POLICY_KIND, candidate.clone());
+    let (mut built, _) = build::build(&res, &options, &shared, History::default());
+    crate::gateway::status::record_publication(&mut built.updates, 1);
+    let defense = built.snapshot.hosts[0].routes[0]
+        .settings
+        .defense
+        .as_ref()
+        .unwrap();
+    assert_eq!(defense.effective_decoys[0].body, "from configmap");
+    assert_eq!(
+        defense.honeypot_backend_key.as_deref(),
+        Some("defense:prod/app:8080")
+    );
+    let status = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == SECURITY_POLICY_KIND)
+        .unwrap()
+        .status;
+    let spec: crate::gateway::security_policy::Spec =
+        serde_json::from_value(candidate.data["spec"].clone()).unwrap();
+    let declared = spec.to_defense_policy().digest().unwrap();
+    assert_ne!(declared, defense.digest);
+    assert_eq!(status["observedDeclaredDigest"], declared);
+    assert_eq!(status["observedDefenseDigest"], defense.digest);
+    let mut observed = (*candidate).clone();
+    observed.data["status"] = status.clone();
+    assert!(
+        cli::converged_k8s_policy(&observed, cli::ExpectedDigest::Declared(&defense.digest), 1)
+            .unwrap()
+            .is_none()
+    );
+    for sha in [
+        cli::ExpectedDigest::Declared(&declared),
+        cli::ExpectedDigest::DeclaredOrEffective(&defense.digest),
+    ] {
+        let result = cli::converged_k8s_policy(&observed, sha, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["observed_defense_digest"], defense.digest);
+        assert!(
+            cli::converged_k8s_policy(&observed, sha, 2)
+                .unwrap()
+                .is_none()
+        );
+    }
+    observed.data["status"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observedDeclaredDigest");
+    assert!(
+        cli::converged_k8s_policy(&observed, cli::ExpectedDigest::Declared(&declared), 1)
+            .unwrap()
+            .is_some()
+    );
+    observed.metadata.generation = Some(5);
+    assert!(
+        cli::converged_k8s_policy(&observed, cli::ExpectedDigest::Declared(&declared), 1)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn security_policy_gateway_rules_share_templates_and_keep_independent_limits() {
+    let (options, mut res, shared) = security_gateway_fixture();
+    let mut route = (**res.find("HTTPRoute", "prod", "api").unwrap()).clone();
+    route.data["spec"]["rules"] = json!([
+        {"matches":[{"path":{"type":"PathPrefix","value":"/a"}}],"backendRefs":[{"name":"app","port":8080}]},
+        {"matches":[{"path":{"type":"PathPrefix","value":"/b"}}],"backendRefs":[{"name":"app","port":8080}]}
+    ]);
+    res.upsert("HTTPRoute", Arc::new(route));
+    res.push(SECURITY_POLICY_KIND, dyn_obj(json!({
+        "apiVersion":"rgnix.io/v1beta1","kind":"SecurityPolicy",
+        "metadata":{"name":"gateway-defense","namespace":"edge"},
+        "spec":{
+            "targetRefs":[{"kind":"Gateway","name":"main"}],"mode":"observe",
+            "forensic":{"maxEventsPerSecond":1},
+            "deception":{"decoys":[{"name":"page","matchPaths":["/page"],"body":"x".repeat(65536)}]}
+        }
+    })));
+    let (built, _) = build::build(&res, &options, &shared, History::default());
+    let entries = &built.snapshot.gateway.as_ref().unwrap().listeners[0].entries;
+    let a = entries[0].route.settings.defense.as_ref().unwrap();
+    let b = entries[1].route.settings.defense.as_ref().unwrap();
+    assert!(std::ptr::eq(&a.policy, &b.policy));
+    assert!(std::ptr::eq(&a.effective_decoys[0], &b.effective_decoys[0]));
+    assert!(a.forensic_limiter.allow(1));
+    assert!(!a.forensic_limiter.allow(1));
+    assert!(b.forensic_limiter.allow(1));
+}
+
+#[test]
+fn independent_security_policy_crd_gateway_lock_and_reference_grant() {
+    let (options, base_resources, shared) = security_gateway_fixture();
+
     // Case 1: Cross-namespace honeypotBackendRef WITHOUT ReferenceGrant -> RefNotPermitted & fail-closed.
     let mut res_no_grant = base_resources.clone();
     res_no_grant.insert(
@@ -614,15 +847,6 @@ fn independent_security_policy_crd_gateway_lock_and_reference_grant() {
             }
         }))],
     );
-    let gw_listener = crate::model::Listener {
-        address: "0.0.0.0:8080".parse().unwrap(),
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let shared = Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![gw_listener]));
     let (built_no_grant, _) = build::build(&res_no_grant, &options, &shared, History::default());
     let sp_status = built_no_grant
         .updates
@@ -707,7 +931,8 @@ fn independent_security_policy_crd_gateway_lock_and_reference_grant() {
             }
         })),
     );
-    let (built_ok, _) = build::build(&res_ok, &options, &shared, History::default());
+    let (mut built_ok, _) = build::build(&res_ok, &options, &shared, History::default());
+    crate::gateway::status::record_publication(&mut built_ok.updates, 1);
     assert!(
         built_ok
             .snapshot
@@ -720,6 +945,24 @@ fn independent_security_policy_crd_gateway_lock_and_reference_grant() {
         .defense
         .as_ref()
         .expect("compiled defense attached to route");
+    let child = built_ok
+        .updates
+        .iter()
+        .find(|u| {
+            u.kind == SECURITY_POLICY_KIND
+                && u.object.metadata.name.as_deref() == Some("route-downgrade")
+        })
+        .unwrap();
+    let mut observed = (*child.object).clone();
+    observed.data["status"] = child.status.clone();
+    let spec: crate::gateway::security_policy::Spec =
+        serde_json::from_value(observed.data["spec"].clone()).unwrap();
+    let declared = spec.to_defense_policy().digest().unwrap();
+    assert_ne!(declared, def.digest);
+    let result = cli::converged_k8s_policy(&observed, cli::ExpectedDigest::Declared(&declared), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["observed_defense_digest"], def.digest);
     assert_eq!(def.policy.mode, DefenseMode::Enforce);
     assert_eq!(def.policy.taint.scope, TaintScope::Route);
     assert!(def.enabled_rulesets.contains("sqli"));
@@ -5742,7 +5985,12 @@ fn round3_locked_merge_mcp_rollback_pinning_kill_guard_and_k8s_status() {
         artifact_policy: Default::default(),
     };
     let mut updates = Vec::new();
-    let _policies = Policies::build(&resources, &opts, 2, &mut updates);
+    let _policies = Policies::build(
+        &resources,
+        &opts,
+        &crate::ingress::BackendResources::new(&[], &[]),
+        &mut updates,
+    );
     let rt_upd = updates
         .iter()
         .find(|u| u.object.metadata.name.as_deref() == Some("rt-api"))

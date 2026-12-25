@@ -219,6 +219,7 @@ class MockKubeApi:
         "referencegrants": ("gateway.networking.k8s.io/v1", "ReferenceGrant", True),
         "backendtlspolicies": ("gateway.networking.k8s.io/v1", "BackendTLSPolicy", True),
         "routepolicies": ("rgnix.io/v1beta1", "RoutePolicy", True),
+        "securitypolicies": ("rgnix.io/v1beta1", "SecurityPolicy", True),
     }
 
     def __init__(self):
@@ -370,6 +371,15 @@ class MockKubeApi:
                 with api.lock:
                     existing = copy.deepcopy(api.objects[plural].get((ns, name), {}))
                     merged = deep_merge(existing, body)
+                    if plural == "securitypolicies" and "spec" in body:
+                        # The CLI is the sole spec owner in this fixture. Server-side
+                        # apply removes omitted fields and preserves the old status.
+                        merged["spec"] = body["spec"]
+                        generation = existing.get("metadata", {}).get("generation", 0)
+                        merged["metadata"]["generation"] = generation + int(existing.get("spec") != body["spec"])
+                        if "dryRun" in parse_qs(urlsplit(self.path).query):
+                            self.send_json(merged)
+                            return
                 obj = api.upsert(plural, name, merged, namespace=ns)
                 self.send_json(obj)
 
@@ -451,7 +461,9 @@ class MockKubeApi:
 def deep_merge(base, patch):
     out = copy.deepcopy(base)
     for k, v in patch.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = deep_merge(out[k], v)
         else:
             out[k] = copy.deepcopy(v)
@@ -688,6 +700,7 @@ end
             "routepolicies",
             "query-node-policy",
             {
+                "metadata": {"generation": 1},
                 "spec": {
                     "targetRefs": [
                         {
@@ -1325,6 +1338,64 @@ end
         k8s.upsert("gateways", "edge", gw_obj, namespace="edge")
         wait_for(stop_effective, timeout=10.0, label="Gateway annotation kill switch")
         check("platform_kill_switch_overrides_enabled_true", True)
+
+        # Preserve the old status across the spec edit, as the API server does.
+        rp = k8s.get("routepolicies", "query-node-policy", namespace="guancedb")
+        old_digest = rp["status"]["observedScriptDigest"]
+        assert rp["status"]["observedParamsDigest"]
+        rp["metadata"]["generation"] = 2
+        del rp["spec"]["script"]
+        k8s.upsert("routepolicies", "query-node-policy", rp, namespace="guancedb")
+
+        def script_removed():
+            status = k8s.get("routepolicies", "query-node-policy", namespace="guancedb")["status"]
+            return (any(c["type"] == "rgnix.io/Converged" and c["status"] == "True"
+                        and c["observedGeneration"] == 2 for c in status["ancestors"][0]["conditions"])
+                    and "observedScriptDigest" not in status and "observedParamsDigest" not in status)
+
+        wait_for(script_removed, timeout=12, label="removed script and params cleared from status")
+        stale_wait = subprocess.run(
+            [BINARY, "rgl", "wait", "--k8s-namespace", "guancedb", "--route-policy",
+             "query-node-policy", "--expected-sha256", old_digest, "--timeout-seconds", "1"],
+            env=env, capture_output=True, text=True, timeout=6,
+        )
+        check("removed_script_no_longer_converges", stale_wait.returncode != 0
+              and "timed out" in stale_wait.stderr, stale_wait.stderr)
+
+        for family, address in [("IPv4", "127.0.0.1"), ("IPv6", "::1")]:
+            k8s.upsert("endpointslices", "edge-" + family.lower(), {
+                "metadata": {"labels": {"kubernetes.io/service-name": "edge"}},
+                "addressType": family, "ports": [{"port": 80}],
+                "endpoints": [{"addresses": [address], "conditions": {"ready": True},
+                               "targetRef": {"kind": "Pod", "uid": "one-dual-stack-pod"}}],
+            }, namespace="edge")
+
+        def apply_defense(ref):
+            manifest = root / "defense.json"
+            manifest.write_text(json.dumps({
+                "apiVersion": "rgnix.io/v1beta1", "kind": "SecurityPolicy",
+                "metadata": {"namespace": "guancedb", "name": "query-defense"},
+                "spec": {"targetRefs": [{"group": "gateway.networking.k8s.io",
+                                         "kind": "HTTPRoute", "name": "query-node"}],
+                         "mode": "observe", "deception": {"honeypotBackendRef": ref}},
+            }))
+            return subprocess.run(
+                [BINARY, "defense", "apply", "--file", str(manifest), "--wait",
+                 "--replicas", "1", "--timeout-seconds", "8"],
+                env=env, capture_output=True, text=True, timeout=14,
+            )
+
+        rejected = apply_defense({"namespace": "guancedb", "name": "missing", "port": 8080})
+        check("defense_wait_rejects_unresolved_service",
+              rejected.returncode != 0 and "rejected" in rejected.stderr, rejected.stderr)
+        applied = apply_defense({"name": "query-v1", "port": 8080})
+        check("defense_wait_recovers_with_implicit_namespace", applied.returncode == 0 and gateway_ready(), applied.stderr)
+        result = json.loads(applied.stdout)
+        convergence = result["convergence"]
+        check("defense_wait_confirms_declaration_and_single_dual_stack_pod",
+              convergence["ready_replicas"] == 1 and
+              convergence["observed_declared_digest"] == result["apply"]["new_sha256"]
+              and convergence["observed_declared_digest"] != convergence["observed_defense_digest"])
 
         # Scenario 6: Verify `rgnix_wait_ready` fails fast when RoutePolicy.status reports AutoRollbackActive.
         # Stop the live gateway first so async status reconciliation from Scenario 5b (or periodic lease ticks)

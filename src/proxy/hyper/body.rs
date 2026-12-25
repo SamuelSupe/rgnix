@@ -181,6 +181,28 @@ impl Drop for RequestGuard {
 pub(crate) struct RequestBody {
     stream: Option<Box<Upload>>,
 }
+
+#[derive(Default)]
+pub(super) struct InspectedBody {
+    body: Option<crate::body::BodyView>,
+    ended_with_data: bool,
+}
+
+impl InspectedBody {
+    pub(super) fn view(&self, policy: crate::body::Inspection) -> Option<crate::body::BodyView> {
+        let mut view = policy.view(self.body.as_ref())?;
+        // A prefix reader stops on the frame that fills its limit. A later FIN
+        // or trailer seen by a longer read cannot make that earlier view complete.
+        if let crate::body::Inspection::Prefix(limit) = policy
+            && view.bytes.len() == limit
+            && !self.ended_with_data
+        {
+            view.complete = false;
+        }
+        Some(view)
+    }
+}
+
 impl RequestBody {
     pub async fn probe_empty(&mut self) -> crate::error::Result<bool> {
         let Some(stream) = &mut self.stream else {
@@ -257,16 +279,24 @@ impl RequestBody {
         &mut self,
         policy: crate::body::BodyPolicy,
     ) -> crate::error::Result<Option<crate::body::BodyView>> {
+        Ok(self.inspect_shared(policy).await?.body)
+    }
+
+    pub(super) async fn inspect_shared(
+        &mut self,
+        policy: crate::body::BodyPolicy,
+    ) -> crate::error::Result<InspectedBody> {
         match &mut self.stream {
             Some(stream) => stream.inspect(policy).await,
-            None => Ok(
-                (policy.inspection != crate::body::Inspection::Off).then(|| {
+            None => Ok(InspectedBody {
+                body: (policy.inspection != crate::body::Inspection::Off).then(|| {
                     crate::body::BodyView {
                         bytes: Bytes::new(),
                         complete: true,
                     }
                 }),
-            ),
+                ended_with_data: false,
+            }),
         }
     }
 
@@ -354,10 +384,10 @@ impl Upload {
     pub async fn inspect(
         &mut self,
         policy: crate::body::BodyPolicy,
-    ) -> crate::error::Result<Option<crate::body::BodyView>> {
+    ) -> crate::error::Result<InspectedBody> {
         use crate::body::Inspection;
         let (limit, full) = match policy.inspection {
-            Inspection::Off => return Ok(None),
+            Inspection::Off => return Ok(InspectedBody::default()),
             Inspection::Full(limit) => (limit, true),
             Inspection::Prefix(limit) => (limit, false),
         };
@@ -365,6 +395,7 @@ impl Upload {
             let mut visible = bytes::BytesMut::new();
             let mut total = 0usize;
             let mut complete = self.inner.is_end_stream();
+            let mut ended_with_data = false;
             while !complete && (full || total < limit) {
                 let frame = futures::future::poll_fn(|cx| self.poll_inner(cx)).await;
                 let Some(frame) = frame else {
@@ -373,7 +404,11 @@ impl Upload {
                 };
                 let frame = frame
                     .map_err(|_| self.counts.request_error(false, "incomplete request body"))?;
+                complete = self.inner.is_end_stream();
                 if let Some(data) = frame.data_ref() {
+                    if !data.is_empty() {
+                        ended_with_data = complete;
+                    }
                     total = total.saturating_add(data.len());
                     if full && total > limit {
                         return Err(super::super::error(
@@ -384,12 +419,14 @@ impl Upload {
                     visible.extend_from_slice(&data[..data.len().min(limit - visible.len())]);
                 }
                 self.replay.push_back(frame);
-                complete = self.inner.is_end_stream();
             }
-            Ok(Some(crate::body::BodyView {
-                bytes: visible.freeze(),
-                complete: complete && total <= limit,
-            }))
+            Ok(InspectedBody {
+                body: Some(crate::body::BodyView {
+                    bytes: visible.freeze(),
+                    complete: complete && total <= limit,
+                }),
+                ended_with_data,
+            })
         };
         tokio::time::timeout(policy.timeout, read)
             .await

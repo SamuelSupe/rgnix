@@ -6,11 +6,13 @@
 
 在 Kubernetes Gateway 模式下，`rgnix gateway` 会自动将每个策略的收敛状态与摘要回写到 `RoutePolicy.status`（包括 `readyReplicas`、`observedScriptDigest`、`observedParamsDigest`、`rollbackActive`、`rollbackReason` 以及 `rgnix.io/Converged` 条件）。
 
-AI Agent 与 CI 流水线只需通过 **Kubernetes API 单通道** 即可等待全部副本收敛，无需暴露或访问 `rgnix-admin` 端口：
+`RoutePolicy` 和 `SecurityPolicy` 的 `readyReplicas` 只统计已确认加载当前配置的就绪副本。默认只能确认发布成功的本机。多副本等待需在每个副本上启用 `--report-replicas`（Helm 使用 `reportReplicas: true`）。控制器按 Pod UID 去重，核对 20 秒内的 Lease 心跳、期望和已观察到的输入摘要、运行配置及控制配置摘要。没有匹配报告时副本数为 0，收敛状态为 `Unknown`。双栈地址不会增加确认数。
+
+`rgnix rgl wait` 按当前代次的状态等待指定数量的副本。移除脚本或参数后，控制器会清除对应摘要。以下命令等待至少两个副本确认。
 
 ```sh
 rgnix rgl wait --k8s-namespace prod --route-policy query-exp \
-  --expected-params-digest sha256:... --timeout-seconds 60
+  --expected-sha256 "$EXPECTED_SHA256" --replicas 2 --timeout-seconds 60
 ```
 
 也可以通过 `rgnix mcp` 调用等效的 `rgnix_wait_ready` 工具，完整闭环见 [Agent 原生流量实验网关](agent-gateway.md)。

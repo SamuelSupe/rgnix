@@ -2272,11 +2272,20 @@ fn prop_p0_replica_aware_budget_scaling_and_k8s_status_convergence_and_rollback(
         "metadata": {"name": "edge-gw-ep", "namespace": "edge", "labels": {"kubernetes.io/service-name": "edge"}},
         "addressType": "IPv4", "ports": [{"port": 80}],
         "endpoints": [
-            {"addresses": ["10.0.0.1"], "conditions": {"ready": true}},
+            {"addresses": ["10.0.0.1"], "conditions": {"ready": true}, "targetRef": {"kind":"Pod","uid":"pod-1"}},
             {"addresses": ["10.0.0.2"], "conditions": {"ready": true}},
             {"addresses": ["10.0.0.3"], "conditions": {"ready": true}},
             {"addresses": ["10.0.0.4"], "conditions": {"ready": true}},
             {"addresses": ["10.0.0.5"], "conditions": {"ready": false}}
+        ]
+    })));
+    resources.upsert("EndpointSlice", dyn_obj(json!({
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {"name": "edge-gw-v6", "namespace": "edge", "labels": {"kubernetes.io/service-name": "edge"}},
+        "addressType": "IPv6", "ports": [{"port": 80}],
+        "endpoints": [
+            {"addresses": ["fd00::1"], "conditions": {"ready": true}, "targetRef": {"kind":"Pod","uid":"pod-1"}},
+            {"addresses": ["fd00::6"], "conditions": {"ready": true, "terminating": true}}
         ]
     })));
     for svc in ["v1", "v2"] {
@@ -2378,25 +2387,60 @@ fn prop_p0_replica_aware_budget_scaling_and_k8s_status_convergence_and_rollback(
     assert_eq!(guard.max_qps, Some(25));
     assert_eq!(guard.max_concurrency, Some(5));
 
-    // Verify RoutePolicy.status single-channel convergence metadata.
-    let rp_update = built
-        .updates
+    // Four Pods share the budget, but only the local publication is confirmed.
+    let mut updates = built.updates;
+    assert!(
+        updates
+            .iter()
+            .filter(|u| u.kind == "RoutePolicy")
+            .all(|u| u.status.get("readyReplicas").is_none())
+    );
+    crate::gateway::status::record_publication(
+        &mut updates,
+        shared.fleet.confirmed_replicas("local", ""),
+    );
+    let rp_update = updates
         .iter()
         .find(|u| u.kind == "RoutePolicy")
         .expect("RoutePolicy status update");
-    assert_eq!(rp_update.status["readyReplicas"], json!(4));
+    assert_eq!(rp_update.status["readyReplicas"], json!(1));
     assert_eq!(rp_update.status["rollbackActive"], json!(false));
     let digest = rp_update.status["observedScriptDigest"]
         .as_str()
         .expect("observedScriptDigest")
         .to_owned();
     assert!(
-        crate::script::agent::check_policy_status_converged(&rp_update.status, &digest, 4).unwrap()
+        crate::script::agent::check_policy_status_converged(&rp_update.status, &digest, 1).unwrap()
     );
     assert!(
-        !crate::script::agent::check_policy_status_converged(&rp_update.status, &digest, 5)
+        !crate::script::agent::check_policy_status_converged(&rp_update.status, &digest, 2)
             .unwrap()
     );
+
+    // A successfully parsed target can have no matching listener. Another
+    // Gateway watching the same namespace must not claim the policy either.
+    for (parent, owned) in [
+        (
+            json!({"name":"edge", "namespace":"edge", "sectionName":"removed"}),
+            true,
+        ),
+        (json!({"name":"other", "namespace":"edge"}), false),
+    ] {
+        let mut detached = resources.clone();
+        let mut target = (**resources.find("HTTPRoute", "app", "api").unwrap()).clone();
+        target.data["spec"]["parentRefs"] = json!([parent]);
+        detached.upsert("HTTPRoute", Arc::new(target));
+        let (mut candidate, _) = build::build(&detached, &options, &shared, hist.clone());
+        crate::gateway::status::record_publication(&mut candidate.updates, 2);
+        let policy = candidate.updates.iter().find(|u| u.kind == "RoutePolicy");
+        assert_eq!(policy.is_some(), owned);
+        if let Some(policy) = policy {
+            assert!(
+                !crate::script::agent::check_policy_status_converged(&policy.status, &digest, 1)
+                    .unwrap()
+            );
+        }
+    }
 
     // Trigger real auto-rollback on v2 and verify RoutePolicy.status surfaces it immediately.
     let rollout = route.rollout.as_ref().expect("rollout state");
@@ -2569,12 +2613,20 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
             "data": {"params.json": decl_params.to_string()}
         })),
     );
+    resources.upsert(
+        "SecurityPolicy",
+        dyn_obj(json!({
+            "apiVersion": "rgnix.io/v1beta1", "kind": "SecurityPolicy",
+            "metadata": {"name": "observe", "namespace": "guancedb", "uid": "uid-sp-q"},
+            "spec": {"targetRefs": [{"kind": "HTTPRoute", "name": "query-node"}], "mode": "observe"}
+        })),
+    );
     resources.upsert("RoutePolicy", dyn_obj(json!({
         "apiVersion": "rgnix.io/v1beta1", "kind": "RoutePolicy",
         "metadata": {"name": "query-policy", "namespace": "guancedb", "uid": "uid-rp-q"},
         "spec": {
             "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "query-node"}],
-            "body": {"mode": "full", "maxSize": "64k"},
+            "body": {"mode": "prefix", "maxSize": "32"},
             "traffic": {
                 "revision": "rev-decl",
                 "maxExperimentTtl": "2h",
@@ -2628,6 +2680,13 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         "scriptless declarative route needs zero Wasm script"
     );
     assert!(route.settings.experiment.declarative.is_some());
+    assert!(
+        route
+            .settings
+            .defense
+            .as_ref()
+            .is_some_and(|d| d.is_active())
+    );
     assert!(route.allowed_backends.contains_key("query-v2:8080"));
     shared.publish(built.snapshot).unwrap();
 
@@ -2647,6 +2706,8 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
     for body in [
         r#"{"query_type":"dql_readonly"}"#,
         r#"{"query_type":"write"}"#,
+        // The WAF can read this entire object, but the rule's 32-byte view is incomplete.
+        r#"{"query_type":"dql_readonly","extra":true}"#,
     ] {
         let req = format!(
             "POST /api/v1/query HTTP/1.1\r\nHost: q.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2659,11 +2720,11 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(v1_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(v1_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(
         v2_hits.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "only matching json_eq dql_readonly request should mirror to V2"
+        "only a complete matching json_eq request inside the rule's prefix should mirror to V2"
     );
     let _ = tx.send(true);
     let _ = srv.await;

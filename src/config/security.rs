@@ -1,6 +1,6 @@
 use super::{Scope, duration, one, syntax::Directive};
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<bool> {
     match n.name.as_str() {
@@ -99,7 +99,7 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                     }
                     None => parsed,
                 };
-                s.defense_policy = Some(effective);
+                s.defense_policy = Some(Arc::new(effective));
                 s.defense_policy_paths.push(path);
             }
         }
@@ -114,7 +114,7 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                 mode.as_str()
             );
             let policy = s.defense_policy.get_or_insert_with(Default::default);
-            policy.mode = mode;
+            Arc::make_mut(policy).mode = mode;
         }
         _ => return Ok(false),
     }

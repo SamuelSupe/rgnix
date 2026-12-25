@@ -442,7 +442,11 @@ spec:
             status:
               type: object
               properties:
+                observedDeclaredDigest:
+                  description: SHA-256 of the declared defense policy before reference resolution and inheritance.
+                  type: string
                 observedDefenseDigest:
+                  description: SHA-256 of the effective defense policy after reference resolution and inheritance.
                   type: string
                 readyReplicas:
                   type: integer

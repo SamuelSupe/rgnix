@@ -22,6 +22,10 @@ Install the `SecurityPolicy` CRD alongside Gateway API v1.6.1 and `RoutePolicy`:
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 ```
 
+At startup the Gateway retries transient discovery errors and timeouts before becoming ready. HTTP 403 or 404 disables the optional SecurityPolicy watch for that run. Preflight and reconciliation use the same Service and port resolution for honeypot and mirror references. An unresolved reference rejects the policy, and affected routes refuse traffic until the reference is fixed.
+
+Rules with the same effective policy share compiled matchers and response templates within a snapshot. Each rule keeps its own backend bindings and forensic event limit.
+
 A locked Gateway baseline with built-in decoy packs, NAT-safe composite taint keys, response-phase feedback, canary virtual patching, and an isolated cross-namespace honeypot Service (authorized via `ReferenceGrant`):
 
 ```yaml
@@ -146,6 +150,8 @@ http {
 }
 ```
 
+Relative paths resolve from the main configuration file's directory. The configuration digest includes the policy bytes. With `--history-dir`, restart and rollback use the archived policy even if the original file has changed or is missing. Later edits to the original file trigger a reload. Send SIGHUP to load current files immediately. Older revisions that lack archived policy bytes still depend on the original files.
+
 ---
 
 ## RGL `sec.*` builtins (WAF-aware scripting)
@@ -189,6 +195,10 @@ rgnix defense events --admin-url http://127.0.0.1:9090 --token-file token --limi
 rgnix defense taint list --admin-url http://127.0.0.1:9090 --token-file token --limit 50
 rgnix defense taint clear --admin-url http://127.0.0.1:9090 --token-file token --ip 198.51.100.42
 ```
+
+`status.observedDeclaredDigest` identifies the defense settings submitted by the CLI. `status.observedDefenseDigest` identifies the effective settings after the controller resolves namespaces and ConfigMap bodies and merges the Gateway baseline. Both commands check the current generation. `defense apply --wait` verifies the declared digest. `defense wait` accepts either digest. With older CRDs, the CLI can recover the declared digest from the live spec once the controller acknowledges that generation.
+
+Without `--report-replicas`, the Gateway can confirm only its own publication. For `--replicas 2` or higher, enable `--report-replicas` on the Gateway replicas. The controller counts recent ready reports with matching configuration digests, once per Pod UID.
 
 ### MCP tools & `rgnix-waf-defense` Agent Plugin
 

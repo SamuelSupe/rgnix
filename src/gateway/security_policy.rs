@@ -7,7 +7,8 @@ use super::{
     status::{Update, condition},
 };
 use crate::defense::{
-    CompiledDefense, DefenseMode, DefensePolicy, TaintPolicy, WafPolicy,
+    CompiledDefense, DefenseMode, DefensePolicy, DefenseTemplate, DefenseTemplates, TaintPolicy,
+    WafPolicy,
     deception::{BackendObjectRef, DeceptionPolicy, MAX_DECOY_BODY_BYTES},
     forensic::ForensicPolicy,
 };
@@ -78,19 +79,59 @@ impl Spec {
 type RouteTarget = (String, String, String);
 type Slot = std::result::Result<Validated, String>;
 
-#[derive(Clone)]
-pub(crate) struct Validated {
-    pub namespace: String,
-    pub policy: DefensePolicy,
-    pub digest: String,
+struct Validated {
+    template: Arc<DefenseTemplate>,
+    declared_digest: String,
+    update_index: usize,
+    honeypot: Option<ServiceBinding>,
+    mirror: Option<ServiceBinding>,
 }
 pub(crate) struct Policies {
-    pub gateway: Option<Slot>,
+    gateway: Option<Slot>,
     routes: BTreeMap<RouteTarget, Slot>,
 }
 
-fn prepare(spec: &Spec, res: &Resources, ns: &str) -> Result<DefensePolicy> {
+type ServiceBinding = (String, Arc<crate::backend::Backend>);
+
+fn service_binding(
+    bidx: &crate::ingress::BackendResources<'_>,
+    backend: Option<&BackendObjectRef>,
+    label: &str,
+) -> Result<Option<ServiceBinding>> {
+    let Some(b) = backend else { return Ok(None) };
+    let ns = b
+        .namespace
+        .as_deref()
+        .context("missing backend namespace")?;
+    let svc = IngressServiceBackend {
+        name: b.name.clone(),
+        port: Some(ServiceBackendPort {
+            name: None,
+            number: Some(i32::from(b.port)),
+        }),
+    };
+    let (mut bv, err) = bidx.resolve(ns, &svc);
+    if let Some(e) = err {
+        bail!("{label} Service {ns}/{}:{} unresolved: {e}", b.name, b.port);
+    }
+    bv.tags.variant = Some(b.name.clone());
+    Ok(Some((
+        format!("defense:{ns}/{}:{}", b.name, b.port),
+        Arc::new(bv),
+    )))
+}
+
+fn prepare(
+    spec: &Spec,
+    res: &Resources,
+    ns: &str,
+    gateway: Option<&Validated>,
+    bidx: &crate::ingress::BackendResources<'_>,
+    templates: &mut DefenseTemplates,
+    update_index: usize,
+) -> Result<Validated> {
     let mut p = spec.to_defense_policy();
+    let declared_digest = p.digest()?;
     for d in &mut p.deception.decoys {
         if let Some(cmr) = &d.body_config_map_ref {
             let cm = find(res, "ConfigMap", ns, &cmr.name).context("decoy ConfigMap not found")?;
@@ -123,46 +164,69 @@ fn prepare(spec: &Spec, res: &Resources, ns: &str) -> Result<DefensePolicy> {
             );
         }
     }
-    p.validate()?;
-    Ok(p)
+    if let Some(g) = gateway {
+        p.validate()?;
+        p = DefensePolicy::merge_gateway_and_route(&g.template.policy, &p)?;
+    }
+    let template = templates.template(&p)?;
+    Ok(Validated {
+        template,
+        declared_digest,
+        update_index,
+        honeypot: service_binding(
+            bidx,
+            p.deception.honeypot_backend_ref.as_ref(),
+            "honeypotBackendRef",
+        )?,
+        mirror: service_binding(
+            bidx,
+            p.forensic.mirror_backend_ref.as_ref(),
+            "mirrorBackendRef",
+        )?,
+    })
+}
+
+fn policy_status(
+    obj: &DynamicObject,
+    anc: &serde_json::Value,
+    rsn: &str,
+    msg: &str,
+    v: Option<&Validated>,
+) -> serde_json::Value {
+    let ok = v.is_some();
+    let (cr, cm) = if ok {
+        ("Ready", "SecurityPolicy active")
+    } else {
+        (rsn, msg)
+    };
+    let conds = [
+        condition(obj, "Accepted", ok, rsn, msg),
+        condition(obj, "Converged", ok, cr, cm),
+    ];
+    let mut st = json!({ "readyReplicas": 0, "ancestors": [{ "ancestorRef": anc, "controllerName": CONTROLLER, "conditions": conds }] });
+    if let Some(v) = v {
+        st["observedDeclaredDigest"] = json!(v.declared_digest);
+        st["observedDefenseDigest"] = json!(v.template.digest);
+        st["mode"] = json!(v.template.policy.mode.as_str());
+        st["taintScope"] = json!(v.template.policy.taint.scope.as_str());
+    }
+    st
 }
 
 struct Sink<'a> {
     upd: &'a mut Vec<Update>,
     opt: &'a Options,
-    rdy: usize,
 }
 impl Sink<'_> {
-    fn emit(
-        &mut self,
-        obj: &Arc<DynamicObject>,
-        ok: bool,
-        rsn: &str,
-        msg: &str,
-        v: Option<&Validated>,
-    ) {
-        let (cr, cm) = if ok {
-            ("Ready", "SecurityPolicy active")
-        } else {
-            (rsn, msg)
-        };
+    fn emit(&mut self, obj: &Arc<DynamicObject>, rsn: &str, msg: &str, v: Option<&Validated>) {
         let anc = json!({ "group": GROUP, "kind": "Gateway", "name": self.opt.name, "namespace": self.opt.namespace });
-        let conds = [
-            condition(obj, "Accepted", ok, rsn, msg),
-            condition(obj, "Converged", ok, cr, cm),
-        ];
-        let mut st = json!({ "readyReplicas": self.rdy, "ancestors": [{ "ancestorRef": anc, "controllerName": CONTROLLER, "conditions": conds }] });
-        if let Some(v) = v {
-            st["observedDefenseDigest"] = json!(v.digest);
-            st["mode"] = json!(v.policy.mode.as_str());
-            st["taintScope"] = json!(v.policy.taint.scope.as_str());
-        }
+        let st = policy_status(obj, &anc, rsn, msg, v);
         self.upd.push(Update::new(SECURITY_POLICY_KIND, obj, st));
     }
     fn finish(&mut self, obj: &Arc<DynamicObject>, ok_msg: &str, r: Result<Validated>) -> Slot {
         match r {
             Ok(v) => {
-                self.emit(obj, true, "Accepted", ok_msg, Some(&v));
+                self.emit(obj, "Accepted", ok_msg, Some(&v));
                 Ok(v)
             }
             Err(e) => {
@@ -174,7 +238,7 @@ impl Sink<'_> {
                 } else {
                     "Invalid"
                 };
-                self.emit(obj, false, rsn, &m, None);
+                self.emit(obj, rsn, &m, None);
                 Err(m)
             }
         }
@@ -182,8 +246,14 @@ impl Sink<'_> {
 }
 
 impl Policies {
-    pub(crate) fn build(res: &Resources, opt: &Options, rdy: usize, upd: &mut Vec<Update>) -> Self {
-        let mut sink = Sink { upd, opt, rdy };
+    pub(crate) fn build(
+        res: &Resources,
+        opt: &Options,
+        bidx: &crate::ingress::BackendResources<'_>,
+        upd: &mut Vec<Update>,
+    ) -> Self {
+        let mut templates = DefenseTemplates::default();
+        let mut sink = Sink { upd, opt };
         let mut items: Vec<_> = objects(res, SECURITY_POLICY_KIND).iter().collect();
         items.sort_by_key(|o| {
             let ts = o.creation_timestamp();
@@ -192,22 +262,20 @@ impl Policies {
         let (mut gw, mut routes, mut deferred) = (None, BTreeMap::new(), Vec::new());
 
         for obj in items {
+            if !super::references::policy_in_scope(res, opt, obj) {
+                super::status::detach_policy(SECURITY_POLICY_KIND, obj, opt, sink.upd);
+                continue;
+            }
             let ns = obj.namespace().unwrap_or_default();
             let spec: Spec = match serde_json::from_value(obj.data["spec"].clone()) {
                 Ok(s) => s,
                 Err(e) => {
-                    sink.emit(obj, false, "Invalid", &format!("invalid spec: {e}"), None);
+                    sink.emit(obj, "Invalid", &format!("invalid spec: {e}"), None);
                     continue;
                 }
             };
             let [t] = spec.target_refs.as_slice() else {
-                sink.emit(
-                    obj,
-                    false,
-                    "Invalid",
-                    "requires exactly one targetRef",
-                    None,
-                );
+                sink.emit(obj, "Invalid", "requires exactly one targetRef", None);
                 continue;
             };
             let grp = t.group.as_deref().unwrap_or(GROUP);
@@ -219,7 +287,7 @@ impl Policies {
                 || t.section_name.is_some()
                 || t.port.is_some();
             if bad {
-                sink.emit(obj, false, "Invalid", "invalid targetRef", None);
+                sink.emit(obj, "Invalid", "invalid targetRef", None);
                 continue;
             }
             if kind == "Gateway" {
@@ -229,45 +297,27 @@ impl Policies {
                 if gw.is_some() {
                     sink.emit(
                         obj,
-                        false,
                         "Conflicted",
                         "older SecurityPolicy targets Gateway",
                         None,
                     );
                     continue;
                 }
-                let r = prepare(&spec, res, &ns).and_then(|p| {
-                    Ok(Validated {
-                        digest: p.digest()?,
-                        namespace: ns,
-                        policy: p,
-                    })
-                });
+                let r = prepare(&spec, res, &ns, None, bidx, &mut templates, sink.upd.len());
                 gw = Some(sink.finish(obj, "Gateway SecurityPolicy accepted", r));
             } else {
                 let ro = find(res, kind, &ns, &t.name);
-                if let Some(ro) = ro {
-                    let ps: Vec<super::spec::Reference> =
-                        serde_json::from_value(ro.data["spec"]["parentRefs"].clone())
-                            .unwrap_or_default();
-                    if !ps.is_empty()
-                        && !ps.iter().any(|p| super::build::parent_targets(p, &ns, opt))
-                    {
-                        continue;
-                    }
-                }
                 let key = (ns.clone(), kind.to_owned(), t.name.clone());
                 if routes.contains_key(&key) || deferred.iter().any(|(k, _, _)| k == &key) {
                     sink.emit(
                         obj,
-                        false,
                         "Conflicted",
                         "older SecurityPolicy targets route",
                         None,
                     );
                 } else if ro.is_none() {
                     let m = format!("{kind} {ns}/{} not found", t.name);
-                    sink.emit(obj, false, "TargetNotFound", &m, None);
+                    sink.emit(obj, "TargetNotFound", &m, None);
                 } else {
                     deferred.push((key, obj.clone(), spec));
                 }
@@ -278,22 +328,19 @@ impl Policies {
         for (key, obj, spec) in deferred {
             if let Some(m) = &gw_err {
                 let msg = format!("Gateway SecurityPolicy invalid (fail-closed): {m}");
-                sink.emit(&obj, false, "GatewayPolicyInvalid", &msg, None);
+                sink.emit(&obj, "GatewayPolicyInvalid", &msg, None);
                 routes.insert(key, Err(msg));
                 continue;
             }
-            let ns = key.0.clone();
-            let r = prepare(&spec, res, &ns).and_then(|p| {
-                let eff = match gw_ok {
-                    Some(g) => DefensePolicy::merge_gateway_and_route(&g.policy, &p)?,
-                    None => p,
-                };
-                Ok(Validated {
-                    digest: eff.digest()?,
-                    namespace: ns,
-                    policy: eff,
-                })
-            });
+            let r = prepare(
+                &spec,
+                res,
+                &key.0,
+                gw_ok,
+                bidx,
+                &mut templates,
+                sink.upd.len(),
+            );
             routes.insert(key, sink.finish(&obj, "Route SecurityPolicy accepted", r));
         }
         Self {
@@ -308,58 +355,66 @@ impl Policies {
         rkind: &str,
         rname: &str,
         allowed: &BTreeMap<String, String>,
-        bidx: &crate::ingress::BackendResources<'_>,
+        updates: &mut [Update],
         snap: &mut BTreeMap<String, Arc<crate::backend::Backend>>,
     ) -> Result<Option<Arc<CompiledDefense>>> {
         let key = (rns.to_owned(), rkind.to_owned(), rname.to_owned());
-        let Some((owner_ns, p)) = (match (self.gateway.as_ref(), self.routes.get(&key)) {
+        let Some(v) = (match (self.gateway.as_ref(), self.routes.get(&key)) {
             (_, Some(Err(m))) => bail!("SecurityPolicy invalid (fail-closed): {m}"),
             (Some(Err(m)), _) => bail!("Gateway SecurityPolicy invalid (fail-closed): {m}"),
-            (_, Some(Ok(r))) => Some((r.namespace.as_str(), &r.policy)),
-            (Some(Ok(g)), None) => Some((g.namespace.as_str(), &g.policy)),
+            (_, Some(Ok(r))) => Some(r),
+            (Some(Ok(g)), None) => Some(g),
             (None, None) => None,
         }) else {
             return Ok(None);
         };
-        let mut res_b = |alias: Option<&str>, bref: Option<&BackendObjectRef>, lbl: &str| {
-            if let Some(b) = bref {
-                let ns = b.namespace.as_deref().unwrap_or(owner_ns);
-                let port = Some(ServiceBackendPort {
-                    name: None,
-                    number: Some(i32::from(b.port)),
-                });
-                let svc = IngressServiceBackend {
-                    name: b.name.clone(),
-                    port,
-                };
-                let (mut bv, err) = bidx.resolve(ns, &svc);
-                if let Some(e) = err {
-                    bail!("{lbl} Service {ns}/{}:{} unresolved: {e}", b.name, b.port);
-                }
-                let k = format!("defense:{ns}/{}:{}", b.name, b.port);
-                bv.tags.variant = Some(b.name.clone());
-                snap.entry(k.clone()).or_insert_with(|| Arc::new(bv));
-                return Ok(Some(k));
+        let p = &v.template.policy;
+        let gateway = self
+            .gateway
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .filter(|g| g.update_index != v.update_index);
+        let mut bind = |alias: Option<&str>,
+                        service: &Option<ServiceBinding>,
+                        label: &str,
+                        parent_alias: Option<&str>| {
+            if let Some((key, backend)) = service {
+                snap.entry(key.clone()).or_insert_with(|| backend.clone());
+                return Ok(Some(key.clone()));
             }
-            alias
-                .map(|a| {
-                    allowed
-                        .get(a)
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("{lbl} alias {a:?} not declared"))
-                })
-                .transpose()
+            let Some(alias) = alias else { return Ok(None) };
+            if let Some(key) = allowed.get(alias) {
+                return Ok(Some(key.clone()));
+            }
+
+            // Aliases only become resolvable at rule binding time. Also reject a
+            // Gateway baseline if a route inherited the failing alias from it.
+            let msg = format!("{rkind} {rns}/{rname}: {label} alias {alias:?} not declared");
+            let parent = gateway.filter(|_| parent_alias == Some(alias));
+            for failed in std::iter::once(v).chain(parent) {
+                let u = &mut updates[failed.update_index];
+                u.status = policy_status(
+                    &u.object,
+                    &u.status["ancestors"][0]["ancestorRef"],
+                    "Invalid",
+                    &msg,
+                    None,
+                );
+            }
+            bail!("{msg}")
         };
-        let hp = res_b(
+        let hp = bind(
             p.deception.honeypot_backend.as_deref(),
-            p.deception.honeypot_backend_ref.as_ref(),
+            &v.honeypot,
             "honeypotBackend",
+            gateway.and_then(|g| g.template.policy.deception.honeypot_backend.as_deref()),
         )?;
-        let fm = res_b(
+        let fm = bind(
             p.forensic.mirror_backend.as_deref(),
-            p.forensic.mirror_backend_ref.as_ref(),
+            &v.mirror,
             "mirrorBackend",
+            gateway.and_then(|g| g.template.policy.forensic.mirror_backend.as_deref()),
         )?;
-        Ok(Some(p.compile(hp, fm)?))
+        Ok(Some(v.template.bind(hp, fm)))
     }
 }

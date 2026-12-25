@@ -35,9 +35,9 @@ pub fn merge_body_inspection(a: Inspection, b: Inspection) -> Inspection {
     match (a, b) {
         (Inspection::Off, x) | (x, Inspection::Off) => x,
         (Inspection::Prefix(x), Inspection::Prefix(y)) => Inspection::Prefix(x.max(y)),
-        (Inspection::Full(x), Inspection::Full(y))
-        | (Inspection::Full(x), Inspection::Prefix(y))
-        | (Inspection::Prefix(y), Inspection::Full(x)) => Inspection::Full(x.max(y)),
+        // A full limit rejects larger requests, even if another consumer wants more bytes.
+        (Inspection::Full(x), Inspection::Full(y)) => Inspection::Full(x.min(y)),
+        (Inspection::Full(x), _) | (_, Inspection::Full(x)) => Inspection::Full(x),
     }
 }
 
@@ -1189,6 +1189,10 @@ impl DefensePolicy {
     }
 
     pub fn compile(&self, hp: Option<String>, fm: Option<String>) -> Result<Arc<CompiledDefense>> {
+        Ok(self.compile_template(self.digest()?)?.bind(hp, fm))
+    }
+
+    fn compile_template(&self, digest: String) -> Result<Arc<DefenseTemplate>> {
         self.validate()?;
         let _ = BuiltinEngine::global();
         let (w, t) = (&self.waf, &self.taint);
@@ -1257,9 +1261,9 @@ impl DefensePolicy {
         let has_timed_skip_body_exclusions = compiled_exclusions
             .iter()
             .any(|e| e.spec.skip_body && e.expires_at_unix.is_some());
-        Ok(Arc::new(CompiledDefense {
+        Ok(Arc::new(DefenseTemplate {
             policy: self.clone(),
-            digest: self.digest()?,
+            digest,
             bypass_cidrs: cidrs,
             no_xdp_ban_cidrs,
             taint_ttl: crate::config::duration(&t.ttl)?,
@@ -1279,14 +1283,38 @@ impl DefensePolicy {
             canary_cookie_names,
             has_skip_body_exclusions,
             has_timed_skip_body_exclusions,
-            honeypot_backend_key: hp.or_else(|| self.deception.honeypot_backend.clone()),
-            forensic_mirror_key: fm.or_else(|| self.forensic.mirror_backend.clone()),
-            forensic_limiter: forensic::ForensicLimiter::new(self.forensic.max_events_per_second),
         }))
     }
 }
 
-pub struct CompiledDefense {
+/// Scoped to one snapshot build. Only immutable, effective policy data is shared.
+#[derive(Default)]
+pub(crate) struct DefenseTemplates(BTreeMap<String, Arc<DefenseTemplate>>);
+
+impl DefenseTemplates {
+    pub(crate) fn template(&mut self, p: &DefensePolicy) -> Result<Arc<DefenseTemplate>> {
+        use std::collections::btree_map::Entry;
+        let digest = p.digest()?;
+        match self.0.entry(digest) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let template = p.compile_template(entry.key().clone())?;
+                Ok(entry.insert(template).clone())
+            }
+        }
+    }
+
+    pub(crate) fn compile(
+        &mut self,
+        p: &DefensePolicy,
+        hp: Option<String>,
+        fm: Option<String>,
+    ) -> Result<Arc<CompiledDefense>> {
+        Ok(self.template(p)?.bind(hp, fm))
+    }
+}
+
+pub struct DefenseTemplate {
     pub policy: DefensePolicy,
     pub digest: String,
     pub bypass_cidrs: Vec<IpNet>,
@@ -1308,9 +1336,34 @@ pub struct CompiledDefense {
     pub canary_cookie_names: Vec<String>,
     pub has_skip_body_exclusions: bool,
     pub has_timed_skip_body_exclusions: bool,
+}
+impl DefenseTemplate {
+    pub(crate) fn bind(
+        self: &Arc<Self>,
+        hp: Option<String>,
+        fm: Option<String>,
+    ) -> Arc<CompiledDefense> {
+        Arc::new(CompiledDefense {
+            template: self.clone(),
+            honeypot_backend_key: hp.or_else(|| self.policy.deception.honeypot_backend.clone()),
+            forensic_mirror_key: fm.or_else(|| self.policy.forensic.mirror_backend.clone()),
+            forensic_limiter: forensic::ForensicLimiter::new(
+                self.policy.forensic.max_events_per_second,
+            ),
+        })
+    }
+}
+pub struct CompiledDefense {
+    template: Arc<DefenseTemplate>,
     pub honeypot_backend_key: Option<String>,
     pub forensic_mirror_key: Option<String>,
     pub forensic_limiter: forensic::ForensicLimiter,
+}
+impl std::ops::Deref for CompiledDefense {
+    type Target = DefenseTemplate;
+    fn deref(&self) -> &Self::Target {
+        &self.template
+    }
 }
 impl std::fmt::Debug for CompiledDefense {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1350,6 +1403,23 @@ impl CompiledDefense {
         self.compiled_exclusions
             .iter()
             .any(|e| e.spec.skip_body && e.is_active_at(now) && e.spec.matches_path(path))
+    }
+
+    pub(crate) fn inspection_for(&self, req: &RequestData) -> Inspection {
+        let ct = req
+            .headers
+            .get("content-type")
+            .unwrap_or("")
+            .trim_ascii_start();
+        match classify_body(
+            self,
+            &req.path,
+            ct.as_bytes(),
+            req.headers.count_raw_all("content-type") > 1,
+        ) {
+            BodyKind::Skip => Inspection::Off,
+            _ => self.body_inspection,
+        }
     }
 }
 
@@ -1467,9 +1537,13 @@ fn classify_body_slow(c: &CompiledDefense, ct: &[u8]) -> BodyKind {
 }
 
 #[inline(always)]
-fn classify_body(c: &CompiledDefense, path: &str, ct: &[u8]) -> BodyKind {
+fn classify_body(c: &CompiledDefense, path: &str, ct: &[u8], duplicate: bool) -> BodyKind {
     if c.body_inspection == Inspection::Off || c.skip_body_for_path(path) {
         return BodyKind::Skip;
+    }
+    // Ambiguous media types must be inspected as raw bytes, including during read-ahead.
+    if duplicate {
+        return BodyKind::Raw;
     }
     if c.fast_json_ct && ct.len() >= 16 && ct[..16].eq_ignore_ascii_case(b"application/json") {
         return BodyKind::Json;
@@ -2171,16 +2245,7 @@ fn evaluate_slow_waf(
         && !body.bytes.is_empty()
     {
         let ct = ct_hdr.unwrap_or("").trim_ascii_start().as_bytes();
-        // Multiple Content-Type headers cannot smuggle a skipped type (e.g. image/png) past WAF (SEC-8).
-        let kind = if ct_count > 1 {
-            if c.body_inspection == Inspection::Off || c.skip_body_for_path(&req.path) {
-                BodyKind::Skip
-            } else {
-                BodyKind::Raw
-            }
-        } else {
-            classify_body(c, &req.path, ct)
-        };
+        let kind = classify_body(c, &req.path, ct, ct_count > 1);
         match kind {
             BodyKind::Skip => {}
             BodyKind::Json => {
@@ -2318,6 +2383,7 @@ fn fast_check_clean(c: &CompiledDefense, req: &RequestData, raw_uri: Option<&str
             c,
             &req.path,
             ct_hdr.unwrap_or("").trim_ascii_start().as_bytes(),
+            false,
         ) {
             BodyKind::Skip => {}
             BodyKind::Json => {

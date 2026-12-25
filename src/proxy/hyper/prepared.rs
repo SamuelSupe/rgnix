@@ -17,7 +17,7 @@ use std::{
 };
 
 pub(crate) struct Prepared {
-    zones: HashMap<std::path::PathBuf, Arc<crate::cache::Zone>>,
+    zones: HashMap<std::path::PathBuf, (Arc<crate::cache::Zone>, crate::cache::ZoneConfig)>,
     pub(super) all_zones: Box<[Arc<crate::cache::Zone>]>,
     pub acceptors: HashMap<SocketAddr, openssl::ssl::SslAcceptor>,
     #[cfg(feature = "http3")]
@@ -188,6 +188,14 @@ impl Value {
 }
 
 impl Prepared {
+    // Shrinking a reused zone can unlink live entries. Only commit after all
+    // fallible preparation, audit and durable history writes have succeeded.
+    pub(crate) fn commit_zone_configs(&self) {
+        for (zone, config) in self.zones.values() {
+            zone.update_config(config);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn original_headers_for_test(&self, idx: usize) -> Option<&[HeaderName]> {
         self.routes
@@ -244,15 +252,12 @@ impl Prepared {
                         std::fs::canonicalize(&config.path).unwrap_or_else(|_| config.path.clone());
                     if !zones.contains_key(&zone_key) {
                         let zone = match previous.and_then(|p| p.zones.get(&zone_key)) {
-                            Some(zone) => {
-                                zone.update_config(config);
-                                zone.clone()
-                            }
+                            Some((zone, _)) => zone.clone(),
                             None => crate::cache::Zone::open(config)?,
                         };
-                        zones.insert(zone_key.clone(), zone);
+                        zones.insert(zone_key.clone(), (zone, config.clone()));
                     }
-                    zones.get(&zone_key).cloned()
+                    zones.get(&zone_key).map(|(zone, _)| zone.clone())
                 } else {
                     None
                 };
@@ -508,7 +513,7 @@ impl Prepared {
         }
         let all_zones = zones
             .values()
-            .cloned()
+            .map(|(zone, _)| zone.clone())
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Ok(Self {
@@ -648,4 +653,53 @@ fn original_headers(route: &Route, backend: Option<&PreparedBackend>) -> Option<
         key(hash);
     }
     Some(names)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejected_reload_does_not_shrink_or_evict_from_live_zone() -> Result<()> {
+    use crate::{cache, config::bundle::Bundle, runtime::Shared, script::Compiler};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rgnix.conf");
+    let compiler = Compiler::new()?;
+    let load = |size: &str, extra: &str| {
+        std::fs::write(&path, format!(
+            "http {{
+                proxy_cache_path cache keys_zone=a:1m max_size={size};
+                proxy_cache_path invalid keys_zone=b:1m max_size=1m;
+                server {{
+                    listen 127.0.0.1:18080;
+                    location /a {{ proxy_cache a; proxy_cache_valid 200 5m; proxy_pass http://127.0.0.1:8081; }}
+                    {extra}
+                }}
+            }}"
+        ))?;
+        Bundle::load(&path, &compiler, 1)
+    };
+    let shared = Shared::for_test(load("1m", "")?);
+    let current = shared.snapshot.load_full();
+    let zone = &current.hyper.as_ref().unwrap().all_zones[0];
+    let key = cache::digest("/a");
+    let headers = http::HeaderMap::new();
+    let policy = &current.hosts[0].routes[0].settings.proxy;
+    let meta = cache::metadata(policy, key.clone(), &headers, 200, &headers).unwrap();
+    let mut writer = zone.writer(meta, None).await?;
+    writer.write(&vec![0; 190 * 1024]).await?;
+    writer.finish().await?;
+    assert!(zone.lookup(&key, &headers).await.is_some());
+
+    std::fs::write(dir.path().join("invalid"), "regular file")?;
+    let candidate = load(
+        "128k",
+        "location /b { proxy_cache b; proxy_pass http://127.0.0.1:8081; }",
+    )?;
+    assert!(shared.publish(candidate).is_err());
+    assert_eq!(shared.snapshot.load().version, current.version);
+    assert_eq!(zone.max_size(), 1024 * 1024);
+    assert!(zone.lookup(&key, &headers).await.is_some());
+
+    shared.publish(load("128k", "")?)?;
+    assert_eq!(zone.max_size(), 128 * 1024);
+    assert!(zone.lookup(&key, &headers).await.is_none());
+    Ok(())
 }

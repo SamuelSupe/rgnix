@@ -515,24 +515,64 @@ pub fn check_policy_status_converged(
     expected_sha256: &str,
     min_replicas: usize,
 ) -> Result<bool> {
+    check_policy_generation(status, expected_sha256, min_replicas, None)
+}
+
+fn check_policy_generation(
+    status: &Value,
+    expected_sha256: &str,
+    min_replicas: usize,
+    generation: Option<i64>,
+) -> Result<bool> {
     ensure!(
         !expected_sha256.is_empty()
             && expected_sha256.len() <= 128
             && !expected_sha256.chars().any(char::is_whitespace),
         "expected_sha256 must be a non-empty digest token"
     );
+    let mut conditions = Vec::new();
+    for ancestor in status["ancestors"].as_array().into_iter().flatten() {
+        if ancestor["controllerName"]
+            .as_str()
+            .is_some_and(|n| n != crate::gateway::CONTROLLER)
+        {
+            continue;
+        }
+        let current = ancestor["conditions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some(generation) = generation {
+            let Some(accepted) = current
+                .iter()
+                .find(|c| c["type"] == "Accepted" && c["observedGeneration"] == generation)
+            else {
+                return Ok(false);
+            };
+            if accepted["status"] != "False"
+                && (accepted["status"] != "True"
+                    || !current.iter().any(|c| {
+                        c["type"] == "rgnix.io/Converged" && c["observedGeneration"] == generation
+                    }))
+            {
+                return Ok(false);
+            }
+        }
+        conditions.extend(
+            current
+                .iter()
+                .filter(|c| generation.is_none_or(|g| c["observedGeneration"] == g)),
+        );
+    }
+    if conditions.is_empty() && generation.is_some() {
+        return Ok(false);
+    }
     if status["rollbackActive"].as_bool() == Some(true) {
         let reason = status["rollbackReason"]
             .as_str()
             .unwrap_or("automatic rollback active");
         bail!("RoutePolicy auto-rollback triggered: {reason}");
     }
-    let conditions: Vec<&Value> = status["ancestors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|a| a["conditions"].as_array().into_iter().flatten())
-        .collect();
     if let Some(rejected) = conditions
         .iter()
         .find(|c| c["type"].as_str() == Some("Accepted") && c["status"].as_str() == Some("False"))
@@ -554,18 +594,53 @@ pub fn check_policy_status_converged(
     let params_match = status["observedParamsDigest"]
         .as_str()
         .is_some_and(|d| d == expected_sha256);
-    if script_match || params_match {
-        return Ok(true);
+    let mut confirmed = false;
+    for condition in conditions
+        .iter()
+        .filter(|c| c["type"] == "rgnix.io/Converged")
+    {
+        if condition["status"] != "True" {
+            return Ok(false);
+        }
+        let digest = condition["message"].as_str().and_then(|message| {
+            message
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("digest="))
+        });
+        // Older Merge Patch writers could leave both digests behind on removal.
+        if digest == Some("none")
+            || digest.is_some_and(|d| {
+                d != expected_sha256 && !(params_match && status["observedScriptDigest"] == d)
+            })
+        {
+            return Ok(false);
+        }
+        confirmed |= digest == Some(expected_sha256) || script_match || params_match;
     }
-    let expected_tok = format!("digest={expected_sha256}");
-    let cond_match = conditions.iter().any(|c| {
-        c["type"].as_str() == Some("rgnix.io/Converged")
-            && c["status"].as_str() == Some("True")
-            && c["message"]
-                .as_str()
-                .is_some_and(|m| m.split_whitespace().any(|tok| tok == expected_tok))
+    Ok(confirmed || (generation.is_none() && (script_match || params_match)))
+}
+
+#[test]
+fn route_policy_wait_rejects_previous_generation_and_removed_script() {
+    let mut status = json!({
+        "readyReplicas": 1, "observedScriptDigest":"script", "observedParamsDigest":"params",
+        "ancestors":[{"controllerName":crate::gateway::CONTROLLER, "conditions":[
+            {"type":"Accepted","status":"True","observedGeneration":1},
+            {"type":"rgnix.io/Converged","status":"True","observedGeneration":1,
+                "message":"digest=script replicas=1"}
+        ]}]
     });
-    Ok(cond_match)
+    for expected in ["script", "params"] {
+        assert!(check_policy_generation(&status, expected, 1, Some(1)).unwrap());
+        assert!(!check_policy_generation(&status, expected, 1, Some(2)).unwrap());
+    }
+    let conditions = &mut status["ancestors"][0]["conditions"];
+    conditions[0]["observedGeneration"] = json!(2);
+    conditions[1]["observedGeneration"] = json!(2);
+    conditions[1]["message"] = json!("digest=none replicas=1");
+    for expected in ["script", "params", "none"] {
+        assert!(!check_policy_generation(&status, expected, 1, Some(2)).unwrap());
+    }
 }
 
 /// Runs a short-lived single-threaded Tokio future safely whether or not the caller
@@ -767,8 +842,12 @@ pub fn wait_ready_from_k8s(
                 if let Ok(Ok(obj)) = tokio::time::timeout(rem, api.get(&route_policy)).await {
                     let val = serde_json::to_value(&obj)?;
                     last_status = val["status"].clone();
-                    if check_policy_status_converged(&last_status, &expected_sha256, min_replicas)?
-                    {
+                    if check_policy_generation(
+                        &last_status,
+                        &expected_sha256,
+                        min_replicas,
+                        obj.metadata.generation,
+                    )? {
                         return Ok(json!({
                             "converged": true,
                             "mode": "k8s_status",

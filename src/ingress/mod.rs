@@ -366,6 +366,32 @@ pub async fn run(
             && (shared.telemetry.config_degraded.get() == 0
                 || compilation_retry.elapsed() < Duration::from_secs(5))
         {
+            // Labels and status change resourceVersion without changing the routing
+            // input. Keep the rollout writer's optimistic concurrency token current.
+            let rollouts: std::collections::HashMap<_, _> = resources
+                .ingresses
+                .iter()
+                .filter(|i| i.annotations().contains_key("rgnix.io/traffic-policy"))
+                .filter_map(|i| Some((i.metadata.uid.as_deref()?, i)))
+                .collect();
+            if !rollouts.is_empty() && !shared.publication_failed() {
+                report_tx.send_if_modified(|(_, selected)| {
+                    let mut changed = false;
+                    for ingress in selected {
+                        if let Some(latest) = ingress
+                            .metadata
+                            .uid
+                            .as_deref()
+                            .and_then(|uid| rollouts.get(uid))
+                            && latest.metadata.resource_version != ingress.metadata.resource_version
+                        {
+                            *ingress = Arc::clone(latest);
+                            changed = true;
+                        }
+                    }
+                    changed
+                });
+            }
             tokio::select! { _=shutdown.changed()=>return Ok(()), _=changed.changed()=>{}, _=shared.compiler.changed.notified()=>{}, _=tokio::time::sleep(Duration::from_secs(1))=>{} }
             continue;
         }
@@ -463,7 +489,7 @@ fn build(
     preview: bool,
 ) -> (Built, History) {
     let result = (|| -> Built {
-        let listeners = shared.snapshot.load().listeners.clone();
+        let listeners = Listener::controller_bindings(&shared.snapshot.load().listeners);
         let control_policy = shared.controls.active.load_full();
         let tenant_policy = control_policy.tenant_policy.as_ref();
         let mut domain_owners = BTreeMap::new();

@@ -12,6 +12,9 @@ pub struct Bundle {
     pub assets: BTreeMap<String, Vec<u8>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    // Logical source paths are watched, but compilation always uses archived bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    defense_files: BTreeMap<PathBuf, String>,
 }
 
 fn split_source_location(source: &str) -> (&str, Option<&str>) {
@@ -85,6 +88,7 @@ impl Bundle {
             nodes: Vec::new(),
             assets: BTreeMap::new(),
             sources: Vec::new(),
+            defense_files: BTreeMap::new(),
         };
         let mut asset_bytes = 0usize;
         let mut seen: BTreeMap<(PathBuf, String), String> = BTreeMap::new();
@@ -143,6 +147,26 @@ impl Bundle {
                         .and_then(|e| e.to_str())
                         .unwrap_or("bin");
                     node.args[0] = capture_asset(&original, ext, bundle, asset_bytes, seen)?;
+                }
+                if node.name == "rgnix_defense_policy"
+                    && node.args.len() == 1
+                    && node.args[0] != "off"
+                {
+                    let original = base.join(&node.args[0]);
+                    let name = match bundle.defense_files.entry(original) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let bytes = crate::defense::cli::read_policy_bytes(entry.key())
+                                .with_context(|| {
+                                    format!("load rgnix_defense_policy {}", entry.key().display())
+                                })?;
+                            *asset_bytes = asset_bytes.saturating_add(bytes.len());
+                            let name = format!("asset-{}.policy", bundle.assets.len());
+                            bundle.assets.insert(name.clone(), bytes);
+                            entry.insert(name)
+                        }
+                    };
+                    node.args[0] = name.clone();
                 }
                 if node.name == "rgnix_script_config"
                     && node.args.len() == 1
@@ -215,7 +239,12 @@ impl Bundle {
         Ok(bundle)
     }
     pub fn config_bytes(&self) -> usize {
-        serde_json::to_vec(&self.nodes).unwrap().len()
+        let nodes = serde_json::to_vec(&self.nodes).unwrap().len();
+        if self.defense_files.is_empty() {
+            return nodes;
+        }
+        serde_json::to_vec(&self.defense_files)
+            .map_or(usize::MAX, |files| nodes.saturating_add(files.len()))
     }
     pub fn compile(self: &Arc<Self>, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
         ensure!(
@@ -244,7 +273,22 @@ impl Bundle {
             expanded.as_slice()
         };
         let mut snapshot = super::load_nodes(nodes, temp.path(), compiler, version)?;
+        if !self.defense_files.is_empty() {
+            use sha2::{Digest, Sha256};
+            snapshot.watched_defense_files.clear();
+            for (source, name) in &self.defense_files {
+                let bytes = self
+                    .assets
+                    .get(name)
+                    .context("missing defense policy asset")?;
+                snapshot.watched_defense_files.insert(source.clone());
+                snapshot
+                    .defense_watch_baseline
+                    .insert(source.clone(), Sha256::digest(bytes).into());
+            }
+        }
         snapshot.source_bundle = Some(self.clone());
+        snapshot.content_hash = snapshot.fingerprint()?;
         Ok(snapshot)
     }
 }
@@ -279,6 +323,58 @@ mod assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_routes_share_archived_templates_but_not_limiter_state() -> Result<()> {
+        use crate::defense::{DefenseMode, DefensePolicy, deception::DecoySpec};
+        let dir = tempfile::tempdir()?;
+        let policy_path = dir.path().join("policy.json");
+        let mut policy = DefensePolicy {
+            mode: DefenseMode::Observe,
+            ..Default::default()
+        };
+        policy.deception.decoys.push(DecoySpec {
+            name: "test".into(),
+            match_paths: vec!["/decoy".into()],
+            body: "x".repeat(32 * 1024),
+            ..Default::default()
+        });
+        std::fs::write(&policy_path, serde_json::to_vec(&policy)?)?;
+        let path = dir.path().join("rgnix.conf");
+        std::fs::write(
+            &path,
+            format!(
+                "http {{
+                server {{
+                    listen 127.0.0.1:18081;
+                    rgnix_defense_policy {};
+                    location /a {{ return 200 a; }}
+                    location /b {{ rgnix_defense_mode off; return 200 b; }}
+                    location /c {{ return 200 c; }}
+                }}
+                server {{ listen 127.0.0.1:18082; rgnix_defense_policy policy.json; return 200 d; }}
+            }}",
+                policy_path.display()
+            ),
+        )?;
+        let bundle = Arc::new(Bundle::capture(&path)?);
+        assert_eq!(bundle.assets.len(), 1);
+        std::fs::remove_file(&policy_path)?;
+        let snapshot = bundle.compile(&Compiler::new()?, 1)?;
+        assert_eq!(
+            snapshot.watched_defense_files,
+            BTreeSet::from([policy_path])
+        );
+        let routes = &snapshot.hosts[0].routes;
+        let defense = |index: usize| routes[index].settings.defense.as_ref().unwrap();
+        let (a, b, c) = (defense(0), defense(1), defense(2));
+        assert_eq!(a.policy.mode, DefenseMode::Observe);
+        assert_eq!(b.policy.mode, DefenseMode::Off);
+        assert!(std::ptr::eq(&a.policy, &c.policy));
+        assert!(std::ptr::eq(&a.effective_decoys[0], &c.effective_decoys[0]));
+        assert!(!std::ptr::eq(&a.forensic_limiter, &c.forensic_limiter));
+        Ok(())
+    }
 
     #[test]
     fn bundle_capture_deduplicates_repeated_script_references() -> Result<()> {

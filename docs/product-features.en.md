@@ -158,7 +158,7 @@ simulate accepts listener, method, host, path, headers, client, body, client cer
 
 Diagnostics redact configured request and response header values and authentication URL queries and omit private keys and tokens. Responses are limited to 8 MiB. Health, readiness and metrics retain their existing separate port behavior. Restrict admin HTTP access to controlled networks or port forwarding.
 
-Rollback history is in memory by default. `--history-dir` persists versions with dependencies such as certificates and plugins and restores the last committed version on restart. The next SIGHUP still loads current files. Kubernetes source resources control Ingress versions. The API returns 409 and requires source changes, preventing historical snapshots from restoring removed Services, endpoints or Secrets.
+Rollback history is in memory by default. `--history-dir` archives configuration versions with certificates, plugins and standalone defense policy files. On restart, rgnix restores the last committed version. The next SIGHUP still loads current files. Kubernetes source resources control Ingress versions. The API returns 409 and requires source changes, preventing historical snapshots from restoring removed Services, endpoints or Secrets.
 
 ## Ingress application annotations { #ingress-应用注解 }
 

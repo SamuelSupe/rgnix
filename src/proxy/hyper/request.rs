@@ -700,27 +700,35 @@ async fn run_defense(
 ) -> crate::error::Result<DefenseStep> {
     use crate::defense::{DefenseAction as DA, DefenseMode as DM, deception::*, taint::TaintLevel};
     let ctx = &mut guard.ctx;
-    if allow_body
-        && defense.body_inspection != crate::body::Inspection::Off
-        && !defense.skip_body_for_path(&ctx.request.path)
-    {
-        let inspection = crate::defense::merge_body_inspection(
-            route.settings.body_policy.inspection,
-            defense.body_inspection,
-        );
+    let defense_policy = defense.inspection_for(&ctx.request);
+    if allow_body && defense_policy != crate::body::Inspection::Off {
+        let needs_body = route
+            .settings
+            .experiment
+            .declarative
+            .as_ref()
+            .map_or(route.script.is_some(), |decl| decl.needs_body);
+        let plugin_policy = if needs_body && !guard.proxy.should_bypass_script(route) {
+            route.settings.body_policy.inspection
+        } else {
+            crate::body::Inspection::Off
+        };
+        let inspection = crate::defense::merge_body_inspection(plugin_policy, defense_policy);
         let t0 = Instant::now();
         let res = request
             .body_mut()
-            .inspect(crate::body::BodyPolicy {
+            .inspect_shared(crate::body::BodyPolicy {
                 inspection,
                 timeout: route.settings.body_policy.timeout,
             })
-            .await;
+            .await
+            .map(|read| {
+                ctx.request.body = read.view(defense_policy);
+                read.view(plugin_policy)
+            });
         guard.proxy.observe_inspection(ctx, t0, &res);
         request.headers_mut().remove(header::EXPECT);
-        let view = res?;
-        ctx.request.body = view.clone();
-        *shared_body = Some(view);
+        *shared_body = Some(res?);
     }
 
     let t0 = Instant::now();
@@ -732,7 +740,6 @@ async fn run_defense(
         &listener.shared.taint,
         t0,
     );
-    ctx.request.body = None;
 
     let (tel, rlbl) = (
         &listener.shared.telemetry,
@@ -782,7 +789,6 @@ async fn run_defense(
             .inc();
     }
     if v.forensic_triggered {
-        ctx.request.body = shared_body.as_ref().and_then(Clone::clone);
         let event = crate::defense::forensic::build_forensic_event(
             &route.id,
             &ctx.request,
@@ -809,8 +815,8 @@ async fn run_defense(
                 tel.defense_forensic_dropped.inc();
             }
         }
-        ctx.request.body = None;
     }
+    ctx.request.body = None;
 
     ctx.request.defense = crate::defense::DefenseContext {
         score: v.effective_score,
@@ -1406,6 +1412,8 @@ async fn dispatch_request(
         .as_ref()
         .and_then(|policy| policy.rewrite.as_ref())
         .and_then(|rewrite| rewrite.hostname.as_deref());
+    // When an edit removes Host, keep client hosts separate during cache lookup.
+    // The transport supplies the actual authority only after endpoint selection.
     let outbound_host_fallback = if has_custom_host
         && vary_headers
             .get(header::HOST)
@@ -1691,6 +1699,7 @@ async fn dispatch_request(
             write: settings.write_timeout,
         });
     }
+    let transport_supplies_host = !request.headers().contains_key(header::HOST);
     let result = super::retry::send(
         request,
         &upload,
@@ -1789,13 +1798,22 @@ async fn dispatch_request(
         return Ok(response);
     }
     let writer = match cache {
-        Some(session) => {
+        Some(mut session) => {
             let preview = guard.proxy.preview_cache_policy_headers(
                 response.status().as_u16(),
                 response.headers(),
                 &mut guard.ctx,
             )?;
             let ctx = &guard.ctx;
+            if transport_supplies_host && let Some(address) = ctx.upstream_address {
+                session.set_transport_host(
+                    ctx,
+                    &backend.host_header,
+                    address,
+                    backend.tls,
+                    response.version(),
+                );
+            }
             session
                 .writer(
                     &settings.proxy,

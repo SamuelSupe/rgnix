@@ -1212,6 +1212,10 @@ impl Policies {
         });
         let mut targets = BTreeMap::new();
         for object in policies {
+            if !super::references::policy_in_scope(resources, options, object) {
+                super::status::detach_policy(POLICY_KIND, object, options, updates);
+                continue;
+            }
             let namespace = object.namespace().unwrap_or_default();
             let parsed = serde_json::from_value::<Spec>(object.data["spec"].clone())
                 .map_err(|e| anyhow::anyhow!("unsupported RoutePolicy: {e}"))

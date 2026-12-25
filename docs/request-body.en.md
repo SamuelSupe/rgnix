@@ -72,6 +72,8 @@ Inspection reserves a plugin concurrency slot before reading and returns 503 whe
 
 rgnix acknowledges `Expect: 100-continue` before inspection and removes the handled Expect header before forwarding. HTTP/1.1 (including chunked), HTTP/2 and optional HTTP/3 use the same read-ahead policy. Requests keep their original configuration snapshot during inspection. Reloads affect subsequent requests.
 
+The WAF and RGL or declarative rules share one read, with a separate view for each policy. Even when the WAF reads the body, `off` disables the plugin view and `prefix` limits its length. Exceeding any active `full` limit returns **413**. Skipped paths and media types (including `application/grpc` by default) trigger no WAF read-ahead. For bidirectional streaming, also disable plugin read-ahead and request buffering.
+
 ## Kubernetes Ingress
 
 ```yaml

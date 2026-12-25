@@ -43,6 +43,83 @@ pub(super) fn condition(
     json!({"type":type_,"status":if status {"True"} else {"False"},"reason":reason,"message":message.chars().take(2048).collect::<String>(),"observedGeneration":object.metadata.generation.unwrap_or(1),"lastTransitionTime":Utc::now().to_rfc3339_opts(k8s_openapi::chrono::SecondsFormat::Secs, true)})
 }
 
+/// Only published candidates have replica observations. In particular,
+/// EndpointSlice membership cannot acknowledge a new script or policy.
+pub(crate) fn record_publication(updates: &mut [Update], replicas: usize) {
+    for update in updates {
+        let status = &mut update.status;
+        let route = update.kind == super::route_policy::POLICY_KIND;
+        if route {
+            // Only accepted policies with a built target have observations.
+            if !status["rollbackActive"].is_boolean() {
+                continue;
+            }
+        } else if update.kind != super::security_policy::SECURITY_POLICY_KIND
+            || !status["observedDefenseDigest"].is_string()
+        {
+            continue;
+        }
+        status["readyReplicas"] = json!(replicas);
+        let digest = status["observedScriptDigest"]
+            .as_str()
+            .or_else(|| status["observedParamsDigest"].as_str())
+            .unwrap_or("none");
+        let mut observed = if route {
+            condition(
+                &update.object,
+                "rgnix.io/Converged",
+                true,
+                "Converged",
+                &format!("digest={digest} replicas={replicas}"),
+            )
+        } else {
+            condition(
+                &update.object,
+                "Converged",
+                true,
+                "Ready",
+                "SecurityPolicy active",
+            )
+        };
+        if replicas == 0 {
+            observed["status"] = json!("Unknown");
+            observed["reason"] = json!("Pending");
+            observed["message"] = json!("Waiting for a ready replica to confirm publication");
+        }
+        if let Some(conditions) = status["ancestors"][0]["conditions"].as_array_mut() {
+            conditions.retain(|c| c["type"] != observed["type"]);
+            conditions.push(observed);
+        }
+    }
+}
+
+// JSON Merge Patch preserves absent keys. Remove obsolete observations without
+// touching unrelated fields or issuing another patch once the key is gone.
+fn clear_obsolete_fields(kind: &str, status: &mut Value, previous: &Value) {
+    let fields: &[&str] = match kind {
+        super::route_policy::POLICY_KIND => &[
+            "observedScriptDigest",
+            "observedParamsDigest",
+            "readyReplicas",
+            "rollbackActive",
+            "rollbackReason",
+        ],
+        super::security_policy::SECURITY_POLICY_KIND => &[
+            "observedDeclaredDigest",
+            "observedDefenseDigest",
+            "readyReplicas",
+            "mode",
+            "taintScope",
+        ],
+        _ => return,
+    };
+    for &field in fields {
+        if status.get(field).is_none() && !previous[field].is_null() {
+            status[field] = Value::Null;
+        }
+    }
+}
+
 fn stable_conditions(new: &mut Value, old: &Value) {
     if let Some(conditions) = new.get_mut("conditions").and_then(Value::as_array_mut) {
         for condition in conditions {
@@ -121,6 +198,24 @@ pub(super) fn owns_parent(parent: &Value, object: &DynamicObject, options: &Opti
         && parent["kind"].as_str().unwrap_or("Gateway") == "Gateway"
 }
 
+pub(super) fn detach_policy(
+    kind: &str,
+    object: &Arc<DynamicObject>,
+    options: &Options,
+    updates: &mut Vec<Update>,
+) {
+    if object.data["status"]["ancestors"]
+        .as_array()
+        .is_some_and(|ancestors| {
+            ancestors.iter().any(|a| {
+                a["controllerName"] == CONTROLLER && owns_parent(&a["ancestorRef"], object, options)
+            })
+        })
+    {
+        updates.push(Update::new(kind, object, json!({"ancestors":[]})));
+    }
+}
+
 async fn publish(
     client: &Client,
     update: &Update,
@@ -141,6 +236,7 @@ async fn publish(
         return Ok(());
     }
     let mut status = update.status.clone();
+    let detaching = status["ancestors"].as_array().is_some_and(Vec::is_empty);
     // A failed Service read carries no information about previous addresses.
     // Read them from the same Gateway version used to guard the status patch.
     if update.kind == "Gateway"
@@ -169,6 +265,14 @@ async fn publish(
                 p["controllerName"] == CONTROLLER && owns_parent(&p[reference], &current, options)
             });
         }
+    }
+    // On a transfer the new Gateway may already have published its digests.
+    if !detaching
+        || !status["ancestors"]
+            .as_array()
+            .is_some_and(|ancestors| ancestors.iter().any(|a| a["controllerName"] == CONTROLLER))
+    {
+        clear_obsolete_fields(&update.kind, &mut status, &current.data["status"]);
     }
     if status.as_object().is_some_and(|fields| {
         fields
@@ -319,6 +423,44 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_status_clears_removed_fields_once_and_preserves_unowned_keys() {
+        let mut previous = json!({
+            "observedScriptDigest":"old", "observedParamsDigest":"old",
+            "rollbackReason":"old", "rollbackActive":true, "readyReplicas":3,
+            "otherController":"keep"
+        });
+        let mut next = json!({"rollbackActive":false, "readyReplicas":1});
+        clear_obsolete_fields("RoutePolicy", &mut next, &previous);
+        for key in [
+            "observedScriptDigest",
+            "observedParamsDigest",
+            "rollbackReason",
+        ] {
+            assert_eq!(next.get(key), Some(&Value::Null));
+            previous.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(next["rollbackActive"], false);
+        assert_eq!(next["readyReplicas"], 1);
+        assert!(next.get("otherController").is_none());
+        let mut second = json!({"rollbackActive":false, "readyReplicas":1});
+        clear_obsolete_fields("RoutePolicy", &mut second, &previous);
+        assert_eq!(second, json!({"rollbackActive":false, "readyReplicas":1}));
+        let mut rejected = json!({"readyReplicas":0});
+        clear_obsolete_fields(
+            "SecurityPolicy",
+            &mut rejected,
+            &json!({"observedDefenseDigest":"effective","observedDeclaredDigest":"declared","mode":"observe"}),
+        );
+        assert_eq!(
+            rejected,
+            json!({"readyReplicas":0,"observedDefenseDigest":null,"observedDeclaredDigest":null,"mode":null})
+        );
+        let mut detached = json!({"ancestors":[]});
+        clear_obsolete_fields("SecurityPolicy", &mut detached, &previous);
+        assert_eq!(detached, json!({"ancestors":[],"readyReplicas":null}));
+    }
 
     #[test]
     fn unchanged_status_preserves_each_controllers_transition_without_adding_fields() {

@@ -5,6 +5,10 @@ use bytes::Buf;
 use bytes::Bytes;
 use std::{ffi::CString, io, path::PathBuf, sync::Arc};
 
+// Keep the file's owner (including any storage quota) until the worker or kernel
+// finishes the operation, even when the submitting future has been cancelled.
+pub(crate) type FileOwner = Arc<dyn std::borrow::Borrow<std::fs::File> + Send + Sync>;
+
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 const MAX_IO: usize = 0x7fff_f000;
 
@@ -108,11 +112,7 @@ pub(crate) async fn open_confined(
     }
 }
 
-pub(crate) async fn read_at(
-    file: Arc<std::fs::File>,
-    offset: u64,
-    len: usize,
-) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_at(file: FileOwner, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     check_offset(offset)?;
     if len == 0 {
         return Ok(Vec::new());
@@ -135,7 +135,7 @@ pub(crate) async fn read_at(
         use std::os::unix::fs::FileExt;
         let mut buf = vec![0u8; len];
         loop {
-            match file.read_at(&mut buf, offset) {
+            match file.as_ref().borrow().read_at(&mut buf, offset) {
                 Ok(n) => {
                     buf.truncate(n);
                     return Ok(buf);
@@ -153,11 +153,7 @@ pub(crate) async fn read_at(
     }
 }
 
-pub(crate) async fn read_exact_at(
-    file: Arc<std::fs::File>,
-    mut off: u64,
-    len: usize,
-) -> io::Result<Bytes> {
+pub(crate) async fn read_exact_at(file: FileOwner, mut off: u64, len: usize) -> io::Result<Bytes> {
     check_offset(off)?;
     let mut out = Vec::new();
     while out.len() < len {
@@ -179,11 +175,7 @@ pub(crate) async fn read_exact_at(
     Ok(Bytes::from(out))
 }
 
-pub(crate) async fn write_all_at(
-    file: Arc<std::fs::File>,
-    offset: u64,
-    data: Bytes,
-) -> io::Result<()> {
+pub(crate) async fn write_all_at(file: FileOwner, offset: u64, data: Bytes) -> io::Result<()> {
     check_offset(offset)?;
     if data.is_empty() {
         return Ok(());
@@ -212,7 +204,7 @@ pub(crate) async fn write_all_at(
     #[cfg(unix)]
     return blocking(move || {
         use std::os::unix::fs::FileExt;
-        file.write_all_at(&data, offset)
+        file.as_ref().borrow().write_all_at(&data, offset)
     })
     .await;
     #[cfg(not(unix))]

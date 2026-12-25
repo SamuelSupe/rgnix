@@ -88,7 +88,11 @@ pub fn initial_with_migration(
             mismatch_message(&journal.source, source)
         );
         if let Some(last) = journal.revisions.last() {
-            return last.bundle.compile(compiler, last.version);
+            let mut snapshot = last.bundle.compile(compiler, last.version)?;
+            // A restart restores the committed revision. Watch for subsequent
+            // edits, without immediately replacing it with uncommitted files.
+            snapshot.defense_watch_baseline = snapshot.defense_file_digests();
+            return Ok(snapshot);
         }
     }
     // Capture first so the compiled configuration and its durable assets agree.

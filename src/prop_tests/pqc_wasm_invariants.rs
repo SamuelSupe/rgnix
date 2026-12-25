@@ -173,6 +173,28 @@ fn prop_bug1_ingress_tls_policy_propagation_and_conflict_fail_closed() {
         ..Default::default()
     });
 
+    let with_groups = |groups| ingress::Resources {
+        ingresses: vec![make_ingress(
+            "a-ing",
+            "uid-a",
+            "a.example.com",
+            None,
+            groups,
+        )],
+        classes: vec![class.clone()],
+        services: vec![svc.clone()],
+        slices: vec![],
+        secrets: vec![],
+        maps: vec![],
+    };
+    let (configured, _) =
+        preview_build_for_test(&shared, &opts, with_groups(Some("X25519"))).unwrap();
+    assert!(configured.listeners[1].tls_policy.groups.is_some());
+    shared.snapshot.store(Arc::new(configured));
+    let (restored, _) = preview_build_for_test(&shared, &opts, with_groups(None)).unwrap();
+    assert_eq!(restored.listeners[1].tls_policy, TlsPolicy::default());
+    shared.snapshot.store(Arc::new(restored));
+
     forall(
         "bug1_ingress_tls_policy",
         cases(64),

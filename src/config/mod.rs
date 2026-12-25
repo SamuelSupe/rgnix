@@ -42,7 +42,7 @@ struct Scope {
     log_rotation: crate::logging::Rotation,
     gzip_level: Option<u32>,
     brotli_level: Option<u32>,
-    defense_policy: Option<crate::defense::DefensePolicy>,
+    defense_policy: Option<Arc<crate::defense::DefensePolicy>>,
     defense_policy_paths: Vec<PathBuf>,
 }
 
@@ -53,7 +53,9 @@ fn load_direct(path: &Path, compiler: &Compiler, version: u64) -> Result<Runtime
     let absolute = path.canonicalize()?;
     let base = absolute.parent().unwrap();
     let nodes = syntax::load(&absolute)?;
-    load_nodes(&nodes, base, compiler, version)
+    let mut snapshot = load_nodes(&nodes, base, compiler, version)?;
+    snapshot.content_hash = snapshot.fingerprint()?;
+    Ok(snapshot)
 }
 pub(crate) fn load_nodes(
     nodes: &[Directive],
@@ -87,6 +89,7 @@ pub(crate) fn load_nodes(
     }
     let http = http.context("configuration requires an http block")?;
     let mut result = RuntimeSnapshot::empty(vec![]);
+    let mut defense_templates = crate::defense::DefenseTemplates::default();
     result.version = version;
     let mut scope = Scope::default();
     scope.settings.proxy_request = Default::default();
@@ -198,6 +201,7 @@ pub(crate) fn load_nodes(
                     location,
                     compiler,
                     &mut result,
+                    &mut defense_templates,
                 )
                 .with_context(|| n.source.clone())?,
             );
@@ -213,6 +217,7 @@ pub(crate) fn load_nodes(
                     local.clone(),
                     compiler,
                     &mut result,
+                    &mut defense_templates,
                 )
                 .with_context(|| server.source.clone())?,
             );
@@ -228,6 +233,7 @@ pub(crate) fn load_nodes(
                 early,
                 compiler,
                 &mut result,
+                &mut defense_templates,
             )?];
         }
         let certificate = match (&local.cert, &local.key) {
@@ -435,7 +441,6 @@ pub(crate) fn load_nodes(
         }
     }
     result.listeners = listener_map.into_values().collect();
-    result.content_hash = result.fingerprint()?;
     result.reindex();
     Ok(result)
 }
@@ -446,6 +451,7 @@ fn build_route(
     mut scope: Scope,
     compiler: &Compiler,
     snapshot: &mut RuntimeSnapshot,
+    defense_templates: &mut crate::defense::DefenseTemplates,
 ) -> Result<Arc<Route>> {
     cache::resolve(&mut scope)?;
     ensure!(
@@ -485,7 +491,7 @@ fn build_route(
             defense_policy.forensic.mirror_backend.as_deref(),
             "forensic.mirrorBackend",
         )?;
-        scope.settings.defense = Some(defense_policy.compile(hp, fm)?);
+        scope.settings.defense = Some(defense_templates.compile(defense_policy, hp, fm)?);
     }
     for path in &scope.defense_policy_paths {
         snapshot.watched_defense_files.insert(path.clone());

@@ -192,6 +192,56 @@ impl State {
         local.completed_at = Utc::now().timestamp();
         local.rejection = rejection.map(|value| value.chars().take(512).collect());
     }
+
+    /// A previous observation can still say "converged" just after a new
+    /// publication. Recheck the target and heartbeat at status write time.
+    pub(crate) fn confirmed_replicas(&self, active: &str, controls: &str) -> usize {
+        if !self.enabled {
+            return 1; // Only the successful local publication is known.
+        }
+        let desired = self
+            .local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observed_sha256
+            .clone();
+        let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().timestamp();
+        let Some(age) = view["observed_at"]
+            .as_i64()
+            .and_then(|t| now.checked_sub(t))
+        else {
+            return 0;
+        };
+        if desired.is_empty()
+            || active.is_empty()
+            || !view["error"].is_null()
+            || !(0..=FRESH_SECONDS).contains(&age)
+        {
+            return 0;
+        }
+        let mut confirmed = std::collections::BTreeSet::new();
+        for peer in view["replicas"].as_array().into_iter().flatten() {
+            let report = &peer["report"];
+            if let Some(uid) = peer["uid"].as_str().filter(|s| !s.is_empty())
+                && peer["state"] == "converged"
+                && peer["heartbeat_age_seconds"]
+                    .as_i64()
+                    .and_then(|v| v.checked_add(age))
+                    .is_some_and(|v| (-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(&v))
+                && report["pod_uid"] == uid
+                && report["ready"] == true
+                && report["publication_failed"] != true
+                && report["desired_sha256"] == desired
+                && report["observed_sha256"] == desired
+                && report["active_sha256"] == active
+                && report["controls_sha256"] == controls
+            {
+                confirmed.insert(uid);
+            }
+        }
+        confirmed.len()
+    }
     pub fn diagnostic(&self) -> Value {
         let mut value = self.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if value.is_null() {
@@ -680,6 +730,37 @@ mod tests {
         model::RuntimeSnapshot,
         rollout::{Policy, Progress},
     };
+
+    #[test]
+    fn policy_replica_counts_require_distinct_fresh_matching_publications() {
+        let peer = |uid: &str| {
+            json!({
+                "uid":uid, "state":"converged", "heartbeat_age_seconds":1,
+                "report":{"pod_uid":uid, "ready":true, "active_sha256":"active",
+                    "controls_sha256":"controls", "desired_sha256":"desired", "observed_sha256":"desired"}
+            })
+        };
+        let mut expired = peer("expired");
+        expired["heartbeat_age_seconds"] = json!(FRESH_SECONDS);
+        let mut rejected = peer("rejected");
+        rejected["state"] = json!("rejected");
+        let mut drifted = peer("drifted");
+        drifted["report"]["observed_sha256"] = json!("old");
+        let mut recreated = peer("replacement");
+        recreated["report"]["pod_uid"] = json!("former");
+        let state = State::from_view_for_test(json!({
+            "observed_at": Utc::now().timestamp() - 2,
+            "replicas": [peer("a"), peer("a"), peer("b"), expired, rejected, drifted, recreated]
+        }));
+        state.begin("desired".into());
+        state.complete(None);
+        assert_eq!(state.confirmed_replicas("active", "controls"), 2);
+        assert_eq!(state.confirmed_replicas("changed", "controls"), 0);
+        assert_eq!(state.confirmed_replicas("active", "changed"), 0);
+        state.begin("new".into());
+        state.complete(None);
+        assert_eq!(state.confirmed_replicas("active", "controls"), 0);
+    }
 
     fn staged_policy(revision: &str, min_requests: usize) -> Policy {
         Policy::parse(

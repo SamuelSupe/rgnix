@@ -46,6 +46,7 @@ def main():
     checkpoint_faults = {}
     rollout_patch_started = threading.Event()
     rollout_patch_release = threading.Event()
+    rollout_patch_conflict = threading.Event()
     report_delay = 0
     reject_events = False
     event_attempts = []
@@ -221,6 +222,8 @@ def main():
                         self.missing()
                         return
                     if current["metadata"]["resourceVersion"] != body["metadata"].get("resourceVersion"):
+                        if name == "rollout-stall":
+                            rollout_patch_conflict.set()
                         self.send_json({"apiVersion": "v1", "kind": "Status", "status": "Failure",
                                         "reason": "Conflict", "message": "conflict", "code": 409}, 409)
                         return
@@ -744,11 +747,19 @@ return route.pass() end'''
                 wait_for(lambda: request(first, "/", headers={"Host": "owned.test"})[0] == 503
                          and request(first, "/", headers={"Host": "independent.test"})[0] == 200, timeout=2)
                 check("stalled rollout write cannot delay endpoint withdrawal or a new route", True)
+                # Only metadata changes after the unrelated routes are published.
+                # The next rollout attempt must refresh its precondition without
+                # needing a new routing change.
+                labeled = copy.deepcopy(objects["ingresses"][("qa", "rollout-stall")])
+                labeled["metadata"]["labels"] = {"team": "edge"}
+                publish("ingresses", "rollout-stall", labeled)
             finally:
                 rollout_patch_release.set()
+            assert rollout_patch_conflict.wait(5), "expected a stale rollout write"
             wait_for(lambda: "rgnix.io/rollout-state" in
                      objects["ingresses"][("qa", "rollout-stall")]["metadata"]["annotations"], timeout=15)
-            check("rollout progress persists after the API responds again", True)
+            check("rollout retries a label-only conflict and preserves the label",
+                  objects["ingresses"][("qa", "rollout-stall")]["metadata"]["labels"]["team"] == "edge")
             replacement_slice["endpoints"][0]["conditions"]["ready"] = True
             publish("endpointslices", "owned-new", replacement_slice)
             publish("ingresses", "rollout-stall", rollout_ingress, event="DELETED")

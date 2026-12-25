@@ -15,6 +15,18 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Controller bindings are fixed at startup. Each reconciliation derives
+    /// the TLS policy afresh from the currently selected Kubernetes objects.
+    pub(crate) fn controller_bindings(current: &[Self]) -> Vec<Self> {
+        current
+            .iter()
+            .map(|listener| Self {
+                tls_policy: Default::default(),
+                ..listener.clone()
+            })
+            .collect()
+    }
+
     /// Returns true when two listeners share the exact same socket binding and
     /// transport framing options (ignoring hot-reloadable `tls_policy`).
     pub fn same_binding(&self, other: &Self) -> bool {
@@ -1161,9 +1173,20 @@ pub struct RuntimeSnapshot {
     pub log_rotation: crate::logging::Rotation,
     pub default_access_log: Option<PathBuf>,
     pub watched_defense_files: std::collections::BTreeSet<PathBuf>,
+    pub(crate) defense_watch_baseline: BTreeMap<PathBuf, [u8; 32]>,
 }
 
 impl RuntimeSnapshot {
+    pub(crate) fn defense_file_digests(&self) -> BTreeMap<PathBuf, [u8; 32]> {
+        self.watched_defense_files
+            .iter()
+            .filter_map(|path| {
+                let bytes = crate::defense::cli::read_policy_bytes(path).ok()?;
+                Some((path.clone(), Sha256::digest(bytes).into()))
+            })
+            .collect()
+    }
+
     pub(crate) fn header_timeout(&self, listener: SocketAddr) -> Duration {
         self.hosts
             .iter()
@@ -1192,6 +1215,7 @@ impl RuntimeSnapshot {
             log_rotation: crate::logging::Rotation::default(),
             default_access_log: Some("/dev/stdout".into()),
             watched_defense_files: std::collections::BTreeSet::new(),
+            defense_watch_baseline: BTreeMap::new(),
         }
     }
     pub fn fingerprint(&self) -> Result<String> {

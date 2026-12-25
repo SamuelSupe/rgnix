@@ -31,6 +31,19 @@ impl Default for BodyPolicy {
 }
 
 impl Inspection {
+    /// Project a shared read onto one consumer's policy. Full limits are enforced while reading.
+    pub(crate) fn view(self, shared: Option<&BodyView>) -> Option<BodyView> {
+        let body = shared?;
+        match self {
+            Self::Off => None,
+            Self::Prefix(limit) if body.bytes.len() > limit => Some(BodyView {
+                bytes: body.bytes.slice(..limit),
+                complete: false,
+            }),
+            _ => Some(body.clone()),
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
         let args: Vec<_> = value.split_whitespace().collect();
         if args == ["off"] {

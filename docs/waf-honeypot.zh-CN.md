@@ -22,6 +22,10 @@
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 ```
 
+Gateway 在启动期间遇到临时发现错误或超时会重试，直到确认结果后再就绪。HTTP 403 或 404 表示本次运行跳过可选的 SecurityPolicy 监听。预检和发布共用蜜罐与镜像后端的 Service 和端口解析结果。引用无法解析时，策略会被拒绝，受影响的路由会拒绝流量，修复引用后恢复。
+
+同一快照中，有效策略相同的规则共享编译后的匹配器和响应模板。各条规则仍有独立的后端绑定和取证事件限流。
+
 以下示例声明了一条带 `locked: true` 的 Gateway 安全基线，启用了内置诱饵包、NAT 友好复合污点键、响应阶段反馈、灰度虚拟补丁以及跨命名空间蜜罐 Service（通过 `ReferenceGrant` 授权）：
 
 ```yaml
@@ -146,6 +150,8 @@ http {
 }
 ```
 
+相对路径以主配置文件所在目录为基准。每次成功发布都会把策略文件内容纳入配置摘要。启用 `--history-dir` 后，重启和回滚使用归档的策略，原文件被修改或删除也不影响恢复。恢复后再次编辑原文件会触发热加载，发送 SIGHUP 可立即重新读取当前文件。升级前未归档策略内容的旧版本仍依赖原文件。
+
 ---
 
 ## RGL `sec.*` 内置函数（WAF 感知脚本联动）
@@ -189,6 +195,10 @@ rgnix defense events --admin-url http://127.0.0.1:9090 --token-file token --limi
 rgnix defense taint list --admin-url http://127.0.0.1:9090 --token-file token --limit 50
 rgnix defense taint clear --admin-url http://127.0.0.1:9090 --token-file token --ip 198.51.100.42
 ```
+
+`status.observedDeclaredDigest` 标识 CLI 提交的防护配置。`status.observedDefenseDigest` 标识控制器补齐命名空间、加载 ConfigMap 正文并合并 Gateway 基线后的有效配置。两个命令都会检查当前代次。`defense apply --wait` 校验声明摘要，`defense wait` 可接受任一摘要。旧版 CRD 未保留声明摘要时，CLI 会在控制器确认当前代次后从线上 spec 计算声明摘要。
+
+未启用 `--report-replicas` 时，Gateway 只能确认本机已发布。等待两个或更多副本时，请在各 Gateway 副本上启用 `--report-replicas`。控制器仅统计近期上报且配置摘要一致的就绪副本，并按 Pod UID 去重。
 
 ### MCP 工具与 `rgnix-waf-defense` Agent 插件
 

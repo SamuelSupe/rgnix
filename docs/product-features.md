@@ -158,7 +158,7 @@ simulate 接受 listener、method、host、path、headers、client、body，以�
 
 诊断屏蔽配置中的请求/响应头值和认证 URL query，不输出私钥/令牌；响应最多 8 MiB。健康、就绪、metrics 保持原有独立端口行为。管理 HTTP 端口应只在受控网络或端口转发中访问。
 
-默认回退保存在内存；--history-dir 启用包含证书、插件等依赖的持久化版本，重启恢复最后提交版本。下一次 SIGHUP 仍加载当前文件。Ingress 版本由 Kubernetes 源资源管理，接口返回 409 并要求修改源资源；不会把历史快照里的已删除 Service、端点或 Secret 恢复回来。
+默认回退版本保存在内存中。`--history-dir` 将证书、插件及独立模式防御策略文件与配置一同归档，重启时恢复最后提交的版本。下一次 SIGHUP 仍加载当前文件。Ingress 版本由 Kubernetes 源资源管理，接口返回 409 并要求修改源资源；不会把历史快照里的已删除 Service、端点或 Secret 恢复回来。
 
 ## Ingress 应用注解
 

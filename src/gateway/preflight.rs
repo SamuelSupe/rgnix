@@ -1,7 +1,7 @@
 use super::{
     build,
     controller::{Options, Resources},
-    references::find,
+    references::{find, policy_in_scope, policy_target},
     spec::RouteSpec,
 };
 use crate::runtime::Shared;
@@ -52,32 +52,6 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
         "expected a v1 Gateway, HTTPRoute, GRPCRoute, ConfigMap, rgnix.io/v1beta1 SecurityPolicy, or RoutePolicy"
     );
     Ok(&types.kind)
-}
-
-fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
-    let targets = candidate.data["spec"]["targetRefs"].as_array()?;
-    if targets.len() != 1 {
-        return None;
-    }
-    let target = &targets[0];
-    let group = target["group"].as_str().unwrap_or(super::GROUP);
-    let kind = target["kind"].as_str()?;
-    let name = target["name"].as_str()?;
-    if group == super::GROUP
-        && matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
-        && !name.is_empty()
-        && target
-            .get("namespace")
-            .is_none_or(serde_json::Value::is_null)
-        && target
-            .get("sectionName")
-            .is_none_or(serde_json::Value::is_null)
-        && target.get("port").is_none_or(serde_json::Value::is_null)
-    {
-        Some((kind.to_owned(), name.to_owned()))
-    } else {
-        None
-    }
 }
 
 fn referencing_policies_for_configmap(
@@ -135,27 +109,7 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
     if kind == super::route_policy::POLICY_KIND
         || kind == super::security_policy::SECURITY_POLICY_KIND
     {
-        if let Some((target_kind, target_name)) = policy_target(candidate) {
-            if target_kind == "Gateway" {
-                return Ok(
-                    namespace == input.options.namespace && target_name == input.options.name
-                );
-            }
-            if let Some(route_obj) = find(&input.resources, &target_kind, &namespace, &target_name)
-            {
-                let parents: Vec<super::spec::Reference> =
-                    serde_json::from_value(route_obj.data["spec"]["parentRefs"].clone())
-                        .unwrap_or_default();
-                if !parents.is_empty()
-                    && !parents
-                        .iter()
-                        .any(|p| build::parent_targets(p, &namespace, &input.options))
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        return Ok(true);
+        return Ok(policy_in_scope(&input.resources, &input.options, candidate));
     }
     let parents: Vec<super::spec::Reference> =
         serde_json::from_value(candidate.data["spec"]["parentRefs"].clone()).unwrap_or_default();

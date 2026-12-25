@@ -1,11 +1,14 @@
-use super::{GROUP, build, checkpoint, status};
+use super::{
+    GROUP, build, checkpoint, route_policy::POLICY_KIND, security_policy::SECURITY_POLICY_KIND,
+    status,
+};
 use crate::runtime::Shared;
 use crate::runtime::ShutdownWatch;
 use anyhow::Result;
 use futures::StreamExt;
 use kube::{
     Api, Client, ResourceExt,
-    core::{ApiResource, DynamicObject, GroupVersionKind},
+    core::{ApiResource, DynamicObject, GroupVersionKind, TypeMeta},
     runtime::{WatchStreamExt, watcher},
 };
 use std::{
@@ -151,6 +154,16 @@ fn key(object: &DynamicObject) -> (String, String) {
     (object.namespace().unwrap_or_default(), object.name_any())
 }
 
+fn cached_object(mut object: DynamicObject, resource: &ApiResource) -> Arc<DynamicObject> {
+    // Built-in resources may omit type metadata in LIST but include it in WATCH.
+    // A newly started replica must hash the same desired state as existing peers.
+    object.types.get_or_insert_with(|| TypeMeta {
+        api_version: resource.api_version.clone(),
+        kind: resource.kind.clone(),
+    });
+    Arc::new(object)
+}
+
 fn observe(
     client: Client,
     kind: &str,
@@ -182,9 +195,9 @@ fn observe(
                         let mut cache = output.lock().unwrap_or_else(|e| e.into_inner());
                         let name = match event {
                             watcher::Event::Init => { staging.clear(); status.synchronized(false); "init" },
-                            watcher::Event::InitApply(o) => { staging.insert(key(&o), Arc::new(o)); "init_apply" },
+                            watcher::Event::InitApply(o) => { staging.insert(key(&o), cached_object(o, &resource)); "init_apply" },
                             watcher::Event::InitDone => { cache.objects = std::mem::take(&mut staging); cache.ready = true; status.synchronized(true); "init_done" },
-                            watcher::Event::Apply(o) => { cache.objects.insert(key(&o), Arc::new(o)); "apply" },
+                            watcher::Event::Apply(o) => { cache.objects.insert(key(&o), cached_object(o, &resource)); "apply" },
                             watcher::Event::Delete(o) => { cache.objects.remove(&key(&o)); "delete" },
                         };
                         shared.telemetry.controller.watch_events.with_label_values(&[kind.as_str(), name]).inc();
@@ -217,12 +230,13 @@ fn is_policy_unavailable_error(error: &kube::Error) -> bool {
 async fn probe_policy_version(
     client: &Client,
     namespace: &str,
+    kind: &str,
     version: &str,
 ) -> std::result::Result<PolicyProbeOutcome, String> {
     let api: Api<DynamicObject> = Api::namespaced_with(
         client.clone(),
         namespace,
-        &resource_with_policy_version(super::route_policy::POLICY_KIND, version),
+        &resource_with_policy_version(kind, version),
     );
     let params = kube::api::ListParams::default().limit(1);
     match tokio::time::timeout(Duration::from_secs(5), api.list(&params)).await {
@@ -235,7 +249,8 @@ async fn probe_policy_version(
     }
 }
 
-async fn discover_route_policy_version_with<F, Fut>(
+async fn discover_policy_version_with<F, Fut>(
+    kind: &'static str,
     mut probe: F,
     mut shutdown: ShutdownWatch,
     shared: &Shared,
@@ -246,70 +261,53 @@ where
     F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<PolicyProbeOutcome, String>>,
 {
-    let mut backoff = initial_backoff;
-    loop {
-        if *shutdown.borrow() {
-            return None;
-        }
-        match tokio::select! {
-            _ = shutdown.changed() => return None,
-            result = probe(super::route_policy::POLICY_VERSION) => result,
-        } {
-            Ok(PolicyProbeOutcome::Found) => {
-                return Some(Some(super::route_policy::POLICY_VERSION));
+    let versions: &[&'static str] = match kind {
+        SECURITY_POLICY_KIND => &[super::security_policy::SECURITY_POLICY_VERSION],
+        _ => &[
+            super::route_policy::POLICY_VERSION,
+            super::route_policy::LEGACY_POLICY_VERSION,
+        ],
+    };
+    for &version in versions {
+        let mut backoff = initial_backoff;
+        loop {
+            if *shutdown.borrow() {
+                return None;
             }
-            Ok(PolicyProbeOutcome::Unavailable) => {
-                match tokio::select! {
-                    _ = shutdown.changed() => return None,
-                    result = probe(super::route_policy::LEGACY_POLICY_VERSION) => result,
-                } {
-                    Ok(PolicyProbeOutcome::Found) => {
+            match tokio::select! {
+                _ = shutdown.changed() => return None,
+                result = probe(version) => result,
+            } {
+                Ok(PolicyProbeOutcome::Found) => {
+                    if version == super::route_policy::LEGACY_POLICY_VERSION {
                         log::warn!(
                             "RoutePolicy CRD is still on deprecated rgnix.io/v1alpha1; apply charts/rgnix/crds/rgnix.io_routepolicies.yaml to upgrade to rgnix.io/v1beta1"
                         );
-                        return Some(Some(super::route_policy::LEGACY_POLICY_VERSION));
                     }
-                    Ok(PolicyProbeOutcome::Unavailable) => {
-                        log::info!(
-                            "RoutePolicy CRD (rgnix.io/v1beta1 or rgnix.io/v1alpha1) not installed or inaccessible; running with standard Gateway resources and annotations"
-                        );
-                        return Some(None);
-                    }
-                    Err(error) => {
-                        shared
-                            .telemetry
-                            .controller
-                            .watch_errors
-                            .with_label_values(&[super::route_policy::POLICY_KIND])
-                            .inc();
-                        log::warn!(
-                            "Gateway RoutePolicy ({}) discovery failed (retrying in {:?}): {error}",
-                            super::route_policy::LEGACY_POLICY_VERSION,
-                            backoff
-                        );
-                    }
+                    return Some(Some(version));
+                }
+                Ok(PolicyProbeOutcome::Unavailable) => break,
+                Err(error) => {
+                    shared
+                        .telemetry
+                        .controller
+                        .watch_errors
+                        .with_label_values(&[kind])
+                        .inc();
+                    log::warn!(
+                        "Gateway {kind} ({version}) discovery failed (retrying in {backoff:?}): {error}"
+                    );
                 }
             }
-            Err(error) => {
-                shared
-                    .telemetry
-                    .controller
-                    .watch_errors
-                    .with_label_values(&[super::route_policy::POLICY_KIND])
-                    .inc();
-                log::warn!(
-                    "Gateway RoutePolicy ({}) discovery failed (retrying in {:?}): {error}",
-                    super::route_policy::POLICY_VERSION,
-                    backoff
-                );
+            tokio::select! {
+                _ = shutdown.changed() => return None,
+                _ = tokio::time::sleep(backoff) => {}
             }
+            backoff = backoff.saturating_mul(2).min(max_backoff);
         }
-        tokio::select! {
-            _ = shutdown.changed() => return None,
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
+    log::info!("{kind} CRD not installed or inaccessible; continuing without {kind} watch");
+    Some(None)
 }
 
 pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWatch) -> Result<()> {
@@ -366,50 +364,26 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     // during rolling upgrades before the dual-served CRD is applied, or skip cleanly only
     // when the API server definitively reports both versions absent/inaccessible (404/403).
     // Transient API errors (e.g. 503 during startup) retry with backoff before readiness.
-    let Some(discovered_policy_version) = discover_route_policy_version_with(
-        |version| probe_policy_version(&client, &options.namespace, version),
-        shutdown.clone(),
-        &shared,
-        Duration::from_millis(250),
-        Duration::from_secs(5),
-    )
-    .await
-    else {
-        shared.telemetry.ready.store(false, Ordering::Release);
-        return Ok(());
-    };
-    let active_policy_version =
-        discovered_policy_version.unwrap_or(super::route_policy::POLICY_VERSION);
-    if discovered_policy_version.is_some() {
-        kinds.push(super::route_policy::POLICY_KIND);
-    }
-    // Discover optional independent SecurityPolicy CRD (rgnix.io/v1beta1).
-    let sec_api: Api<DynamicObject> = Api::namespaced_with(
-        client.clone(),
-        &options.namespace,
-        &resource_with_policy_version(
-            super::security_policy::SECURITY_POLICY_KIND,
-            super::security_policy::SECURITY_POLICY_VERSION,
-        ),
-    );
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        sec_api.list(&kube::api::ListParams::default().limit(1)),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {
-            kinds.push(super::security_policy::SECURITY_POLICY_KIND);
-        }
-        Ok(Err(err)) => {
-            log::info!(
-                "SecurityPolicy CRD (rgnix.io/v1beta1) not installed or inaccessible ({err}); continuing without SecurityPolicy watch"
-            );
-        }
-        Err(_) => {
-            log::warn!(
-                "SecurityPolicy CRD discovery timed out; continuing without SecurityPolicy watch"
-            );
+    let mut active_policy_version = super::route_policy::POLICY_VERSION;
+    for kind in [POLICY_KIND, SECURITY_POLICY_KIND] {
+        let Some(discovered) = discover_policy_version_with(
+            kind,
+            |version| probe_policy_version(&client, &options.namespace, kind, version),
+            shutdown.clone(),
+            &shared,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+        )
+        .await
+        else {
+            shared.telemetry.ready.store(false, Ordering::Release);
+            return Ok(());
+        };
+        if let Some(version) = discovered {
+            kinds.push(kind);
+            if kind == POLICY_KIND {
+                active_policy_version = version;
+            }
         }
     }
     for kind in kinds {
@@ -592,10 +566,21 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         }
         history = Arc::new(next_history);
         checkpoint::notify(&checkpoints, history.checkpoints());
-        let _ = reports.send(built.updates);
         shared
             .fleet
             .complete(previous_diagnostics.iter().next().cloned());
+        let snapshot = shared.snapshot.load();
+        let replicas = if snapshot.ready && shared.telemetry.is_ready() {
+            shared.fleet.confirmed_replicas(
+                &snapshot.content_hash,
+                &shared.controls.active.load().digest,
+            )
+        } else {
+            0
+        };
+        let mut updates = built.updates;
+        status::record_publication(&mut updates, replicas);
+        let _ = reports.send(updates);
     }
     shared.telemetry.ready.store(false, Ordering::Release);
     Ok(())
@@ -634,6 +619,28 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn joining_replica_hashes_listed_resources_like_watched_updates() {
+        let digest = |value| {
+            let mut resources = Resources::new();
+            let secret = serde_json::from_value(value).unwrap();
+            resources.push("Secret", cached_object(secret, &resource("Secret")));
+            crate::fleet::source_digest(&resources, "").unwrap()
+        };
+        let listed = serde_json::json!({
+            "metadata": {"name":"policy", "namespace":"edge", "resourceVersion":"8"},
+            "data": {"policy.json":"e30="}
+        });
+        let mut watched = listed.clone();
+        watched["apiVersion"] = "v1".into();
+        watched["kind"] = "Secret".into();
+        watched["metadata"]["resourceVersion"] = "9".into();
+        let expected = digest(listed);
+        assert_eq!(expected, digest(watched.clone()));
+        watched["data"]["policy.json"] = "W10=".into();
+        assert_ne!(expected, digest(watched));
+    }
+
     #[tokio::test]
     async fn route_policy_discovery_retries_transient_503_before_becoming_ready() {
         let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
@@ -645,7 +652,8 @@ mod tests {
 
         let calls_probe = calls.clone();
         let versions_probe = seen_versions.clone();
-        let discovered = discover_route_policy_version_with(
+        let discovered = discover_policy_version_with(
+            POLICY_KIND,
             move |version| {
                 let calls_probe = calls_probe.clone();
                 let versions_probe = versions_probe.clone();
@@ -692,7 +700,8 @@ mod tests {
         let v1alpha1_calls = Arc::new(AtomicUsize::new(0));
         let probe_calls = v1alpha1_calls.clone();
 
-        let discovered = discover_route_policy_version_with(
+        let discovered = discover_policy_version_with(
+            POLICY_KIND,
             move |version| {
                 let probe_calls = probe_calls.clone();
                 async move {
@@ -726,7 +735,8 @@ mod tests {
         let shared = Shared::for_test(initial);
 
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let absent = discover_route_policy_version_with(
+        let absent = discover_policy_version_with(
+            POLICY_KIND,
             |_| async { Ok(PolicyProbeOutcome::Unavailable) },
             rx,
             &shared,
@@ -738,7 +748,8 @@ mod tests {
 
         let (tx, rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
-            discover_route_policy_version_with(
+            discover_policy_version_with(
+                POLICY_KIND,
                 |_| async { Err("503 Service Unavailable".into()) },
                 rx,
                 &shared,
@@ -754,63 +765,76 @@ mod tests {
 
     #[tokio::test]
     async fn probe_policy_version_distinguishes_http_503_from_404_over_kube_client() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let reqs_srv = requests.clone();
-        tokio::spawn(async move {
-            for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let n = reqs_srv.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                let (status, body) = match n {
-                    0 | 1 => (
-                        "503 Service Unavailable",
-                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"apiserver unavailable","reason":"ServiceUnavailable","code":503}"#,
-                    ),
-                    2 => (
-                        "200 OK",
-                        r#"{"apiVersion":"rgnix.io/v1beta1","kind":"RoutePolicyList","metadata":{"resourceVersion":"1"},"items":[]}"#,
-                    ),
-                    _ => (
-                        "404 Not Found",
-                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"not found","reason":"NotFound","code":404}"#,
-                    ),
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
+        for kind in [POLICY_KIND, SECURITY_POLICY_KIND] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let reqs_srv = requests.clone();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let n = reqs_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let len = stream.read(&mut buf).await.unwrap();
+                    let request = String::from_utf8_lossy(&buf[..len]);
+                    let resource = if kind == SECURITY_POLICY_KIND {
+                        "securitypolicies"
+                    } else {
+                        "routepolicies"
+                    };
+                    assert!(request.starts_with(&format!(
+                        "GET /apis/rgnix.io/v1beta1/namespaces/default/{resource}?"
+                    )));
+                    let (status, body) = match n {
+                        0 | 1 => (
+                            "503 Service Unavailable",
+                            r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"apiserver unavailable","reason":"ServiceUnavailable","code":503}"#,
+                        ),
+                        2 => (
+                            "200 OK",
+                            r#"{"apiVersion":"rgnix.io/v1beta1","kind":"RoutePolicyList","metadata":{"resourceVersion":"1"},"items":[]}"#,
+                        ),
+                        _ => (
+                            "404 Not Found",
+                            r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"not found","reason":"NotFound","code":404}"#,
+                        ),
+                    };
+                    let body = body.replace("RoutePolicyList", &format!("{kind}List"));
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
 
-        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
-        let client = kube::Client::try_from(config).unwrap();
-        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
-        initial.reindex();
-        let shared = Shared::for_test(initial);
-        let (_tx, rx) = tokio::sync::watch::channel(false);
+            let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+            let client = kube::Client::try_from(config).unwrap();
+            let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
+            initial.reindex();
+            let shared = Shared::for_test(initial);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
 
-        let discovered = discover_route_policy_version_with(
-            |version| probe_policy_version(&client, "default", version),
-            rx,
-            &shared,
-            Duration::from_millis(10),
-            Duration::from_millis(20),
-        )
-        .await;
-        assert_eq!(
-            discovered,
-            Some(Some(super::super::route_policy::POLICY_VERSION))
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
+            let discovered = discover_policy_version_with(
+                kind,
+                |version| probe_policy_version(&client, "default", kind, version),
+                rx,
+                &shared,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+            )
+            .await;
+            assert_eq!(
+                discovered,
+                Some(Some(super::super::route_policy::POLICY_VERSION))
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
 
-        // 404 is definitively classified as Unavailable (not transient Err).
-        let not_found = probe_policy_version(&client, "default", "v1beta1").await;
-        assert_eq!(not_found, Ok(PolicyProbeOutcome::Unavailable));
+            // 404 is definitively classified as Unavailable (not transient Err).
+            let not_found = probe_policy_version(&client, "default", kind, "v1beta1").await;
+            assert_eq!(not_found, Ok(PolicyProbeOutcome::Unavailable));
+        }
     }
 }

@@ -502,7 +502,7 @@ impl Shared {
             "Ingress versions are managed by Kubernetes; update source resources to preserve live withdrawals"
         );
         let mut publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = if let Some(durable) = &publication.durable {
+        let mut snapshot = if let Some(durable) = &publication.durable {
             durable.restore(&self.compiler, version)?
         } else {
             (**publication
@@ -512,6 +512,8 @@ impl Shared {
                 .context("version is not retained")?)
             .clone()
         };
+        // Do not undo an explicit rollback on the next file-watch tick.
+        snapshot.defense_watch_baseline = snapshot.defense_file_digests();
         self.publish_locked(snapshot, &mut publication)
     }
 
@@ -595,6 +597,7 @@ impl Shared {
                 }
             }
         }
+        snapshot.hyper.as_ref().unwrap().commit_zone_configs();
         self.snapshot.store(Arc::new(snapshot));
         self.snapshot_seq.fetch_add(1, Ordering::Release);
         self.rcu.advance_and_retire(current);
@@ -619,37 +622,45 @@ struct Control {
     source: Source,
 }
 
-fn defense_file_digests(
-    files: &std::collections::BTreeSet<PathBuf>,
-) -> std::collections::BTreeMap<PathBuf, [u8; 32]> {
-    use sha2::Digest;
-    files
-        .iter()
-        .filter_map(|p| {
-            Some((
-                p.clone(),
-                sha2::Sha256::digest(crate::controls::read_bounded(p, 512 * 1024).ok()?).into(),
-            ))
-        })
-        .collect()
-}
 async fn reload_bundle(
     shared: &Arc<Shared>,
     path: &std::path::Path,
-    src: &str,
-    last: &mut std::collections::BTreeMap<PathBuf, [u8; 32]>,
+    watch: Option<Arc<RuntimeSnapshot>>,
 ) {
+    let src = if watch.is_some() {
+        "defense_file"
+    } else {
+        "file"
+    };
     let (p, c, st, t0) = (
         path.to_path_buf(),
         shared.compiler.clone(),
         shared.clone(),
         std::time::Instant::now(),
     );
-    let res =
-        tokio::task::spawn_blocking(move || st.publish(config::bundle::Bundle::load(&p, &c, 0)?))
-            .await
-            .context("configuration task failed")
-            .and_then(|r| r);
+    let res = tokio::task::spawn_blocking(move || -> Result<bool> {
+        if let Some(current) = &watch
+            && current.defense_file_digests() == current.defense_watch_baseline
+        {
+            return Ok(false);
+        }
+        let candidate = config::bundle::Bundle::load(&p, &c, 0)?;
+        let mut publication = st.publication.lock().unwrap_or_else(|e| e.into_inner());
+        // A rollback while compiling invalidates this watch event.
+        if let Some(current) = watch
+            && current.version != st.snapshot.load().version
+        {
+            return Ok(false);
+        }
+        st.publish_locked(candidate, &mut publication)?;
+        Ok(true)
+    })
+    .await
+    .context("configuration task failed")
+    .and_then(|r| r);
+    if matches!(res, Ok(false)) {
+        return;
+    }
     shared
         .telemetry
         .config_update_seconds
@@ -660,7 +671,6 @@ async fn reload_bundle(
         shared.telemetry.reload_errors.inc();
         log::error!("{src} reload rejected; keeping active snapshot: {e:#}");
     } else {
-        *last = defense_file_digests(&shared.snapshot.load().watched_defense_files);
         log::info!("{src} reloaded");
     }
 }
@@ -679,21 +689,18 @@ impl BackgroundService for Control {
                     };
                 let mut watch = tokio::time::interval(std::time::Duration::from_secs(1));
                 watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut last =
-                    defense_file_digests(&self.shared.snapshot.load().watched_defense_files);
                 loop {
                     tokio::select! {
                         _ = shutdown.changed() => break,
                         _ = watch.tick() => {
-                            let w = self.shared.snapshot.load().watched_defense_files.clone();
-                            if !w.is_empty() {
-                                let cur = defense_file_digests(&w);
-                                if cur != last { last = cur; reload_bundle(&self.shared, path, "defense_file", &mut last).await; }
+                            let current = self.shared.snapshot.load_full();
+                            if !current.watched_defense_files.is_empty() {
+                                reload_bundle(&self.shared, path, Some(current)).await;
                             }
                         }
                         sig = hup.recv() => {
                             if sig.is_none() { break; }
-                            reload_bundle(&self.shared, path, "file", &mut last).await;
+                            reload_bundle(&self.shared, path, None).await;
                         }
                     }
                 }
@@ -1258,6 +1265,71 @@ mod rcu_hot_reload_tests {
     use crate::model::{Action, Listener, PathMatch, Route, VirtualHost};
     use crate::script::{Decision, PluginConfig, RequestData};
     use std::sync::Weak;
+
+    #[tokio::test]
+    async fn defense_watch_tracks_committed_bytes_through_retry_rollback_and_restart() -> Result<()>
+    {
+        use crate::{config::bundle::Bundle, defense::DefenseMode, history::History};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rgnix.conf");
+        let policy = dir.path().join("policy.json");
+        let history_dir = dir.path().join("history");
+        let config = "http { server { listen 127.0.0.1:18080; rgnix_defense_policy policy.json; location / { return 200 ok; } } }";
+        let mode = |snapshot: &RuntimeSnapshot| {
+            snapshot.hosts[0].routes[0]
+                .settings
+                .defense
+                .as_ref()
+                .unwrap()
+                .policy
+                .mode
+        };
+        let compiler = Compiler::new()?;
+        std::fs::write(&path, config)?;
+        std::fs::write(&policy, r#"{"mode":"off"}"#)?;
+        let captured = Arc::new(Bundle::capture(&path)?);
+        // A second filesystem write lands between capture and publication.
+        std::fs::write(&policy, r#"{"mode":"observe"}"#)?;
+        let first = captured.compile(&compiler, 1)?;
+        assert!(first.watched_defense_files.contains(&policy));
+        assert_eq!(mode(&first), DefenseMode::Off);
+        let original_hash = first.content_hash.clone();
+        let mut history = History::open(&history_dir, &path)?;
+        history.record(&first)?;
+        let shared = Shared::for_test(first);
+        shared.publication.lock().unwrap().durable = Some(history);
+        let stale_watch = shared.snapshot.load_full();
+        let watch = || reload_bundle(&shared, &path, Some(shared.snapshot.load_full()));
+
+        // A rejected candidate must not acknowledge the policy edit.
+        std::fs::write(&path, "http {")?;
+        watch().await;
+        assert_eq!(shared.snapshot.load().version, 1);
+        std::fs::write(&path, config)?;
+        watch().await;
+        let second = shared.snapshot.load_full();
+        assert_eq!(second.version, 2);
+        assert_eq!(mode(&second), DefenseMode::Observe);
+        assert_ne!(second.content_hash, original_hash);
+        shared.rollback(1)?;
+        reload_bundle(&shared, &path, Some(stale_watch)).await;
+        watch().await;
+        let rolled_back = shared.snapshot.load_full();
+        assert_eq!(rolled_back.version, 3);
+        assert_eq!(rolled_back.content_hash, original_hash);
+        assert_eq!(mode(&rolled_back), DefenseMode::Off);
+        drop(shared);
+
+        std::fs::remove_file(&policy)?;
+        let restarted = crate::history::initial(&path, Some(&history_dir), &compiler)?;
+        assert_eq!(mode(&restarted), DefenseMode::Off);
+        assert_eq!(restarted.content_hash, original_hash);
+        let shared = Shared::for_test(restarted);
+        std::fs::write(&policy, r#"{"mode":"enforce"}"#)?;
+        reload_bundle(&shared, &path, Some(shared.snapshot.load_full())).await;
+        assert_eq!(mode(&shared.snapshot.load()), DefenseMode::Enforce);
+        Ok(())
+    }
 
     #[test]
     fn reload_keeps_inflight_leases_across_new_transports_and_changed_endpoints() {

@@ -1165,7 +1165,13 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
                     serde_json::from_value(doc["spec"].clone())?;
                 let res = cli::apply_to_k8s(&ns, &nm, &spec, &g, exp, &t.reason, dry, down)?;
                 if wait && !dry {
-                    let conv = cli::wait_k8s(&ns, &nm, &res.new_sha256, replicas, timeout_seconds)?;
+                    let conv = cli::wait_declared_k8s(
+                        &ns,
+                        &nm,
+                        &res.new_sha256,
+                        replicas,
+                        timeout_seconds,
+                    )?;
                     results.push(serde_json::json!({"apply": res, "convergence": conv}));
                 } else {
                     results.push(serde_json::to_value(&res)?);

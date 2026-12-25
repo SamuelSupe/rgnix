@@ -20,6 +20,57 @@ pub(super) fn text<'a>(value: &'a Value, name: &str, fallback: &'a str) -> &'a s
     value.get(name).and_then(Value::as_str).unwrap_or(fallback)
 }
 
+pub(super) fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
+    let targets = candidate.data["spec"]["targetRefs"].as_array()?;
+    if targets.len() != 1 {
+        return None;
+    }
+    let target = &targets[0];
+    let group = target["group"].as_str().unwrap_or(super::GROUP);
+    let kind = target["kind"].as_str()?;
+    let name = target["name"].as_str()?;
+    if group == super::GROUP
+        && matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
+        && !name.is_empty()
+        && target
+            .get("namespace")
+            .is_none_or(serde_json::Value::is_null)
+        && target
+            .get("sectionName")
+            .is_none_or(serde_json::Value::is_null)
+        && target.get("port").is_none_or(serde_json::Value::is_null)
+    {
+        Some((kind.to_owned(), name.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// A policy for an unrelated Gateway must not overwrite its observations.
+/// Unresolved references stay in scope so validation can report the error.
+pub(super) fn policy_in_scope(
+    resources: &Resources,
+    options: &super::Options,
+    policy: &DynamicObject,
+) -> bool {
+    let Some((kind, name)) = policy_target(policy) else {
+        return true;
+    };
+    let ns = policy.namespace().unwrap_or_default();
+    if kind == "Gateway" {
+        return ns == options.namespace && name == options.name;
+    }
+    let Some(route) = find(resources, &kind, &ns, &name) else {
+        return true;
+    };
+    let parents: Vec<super::spec::Reference> =
+        serde_json::from_value(route.data["spec"]["parentRefs"].clone()).unwrap_or_default();
+    parents.is_empty()
+        || parents
+            .iter()
+            .any(|p| super::build::parent_targets(p, &ns, options))
+}
+
 fn matches_route_kind(reference: &Value, kind: &str) -> bool {
     text(reference, "group", GROUP) == GROUP && text(reference, "kind", "") == kind
 }

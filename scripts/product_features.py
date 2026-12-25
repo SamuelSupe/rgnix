@@ -120,6 +120,16 @@ end''')
   if req.claim("tenant") == "blue" then return route.pass() end
   return resp.reply(403, "tenant denied")
 end''')
+            (root / "view.rgl").write_text('''function on_request()
+  if req.body_contains("blue") then return resp.reply(200, "blue") end
+  if req.body_len() == 4 and req.body_truncated() then return resp.reply(200, "prefix") end
+  if req.body_len() == 4 and req.body_complete() then return resp.reply(200, "complete") end
+  if req.body_len() == 0 and not req.body_complete() and not req.body_truncated() then return resp.reply(200, "off") end
+  return resp.reply(200, "unexpected")
+end''')
+            (root / "body-policy.json").write_text(json.dumps({
+                "mode": "observe", "waf": {"bodyInspect": {"mode": "full", "maxBytes": 4}}
+            }))
             config = root / "nginx.conf"
             config.write_text(f'''events {{}} http {{
 access_log {root}/access.log;
@@ -144,6 +154,10 @@ location /sticky {{ proxy_pass http://sticky; }}
 location /affinity {{ proxy_pass http://affinity; }}
 location /health {{ proxy_pass http://healthy/observed; }}
 location /body {{ rgnix_request_body full 16k; rgnix_script {root}/data.rgl; }}
+location /view/off {{ rgnix_defense_mode observe; rgnix_request_body off; rgnix_script {root}/view.rgl; }}
+location /view/prefix {{ rgnix_defense_mode observe; rgnix_request_body prefix 4; rgnix_script {root}/view.rgl; }}
+location /view/full {{ rgnix_defense_mode observe; rgnix_request_body full 4; rgnix_script {root}/view.rgl; }}
+location /view/limited {{ rgnix_defense_policy {root}/body-policy.json; rgnix_request_body full 16; rgnix_script {root}/view.rgl; }}
 location /jwt {{ rgnix_jwt jwks={root}/jwks.json issuer=qa audience=api; rgnix_script {root}/claims.rgl; proxy_pass http://127.0.0.1:{first.server_port}; }}
 location /auth {{ rgnix_auth_request http://127.0.0.1:{first.server_port}/authorize headers=x-tenant timeout=500ms; proxy_pass http://127.0.0.1:{first.server_port}; }}
 location /spa/ {{ alias {root}/web/; try_files $uri $uri/ /index.html; gzip on; brotli on; }}
@@ -205,6 +219,18 @@ server {{ listen 127.0.0.1:{proxy_port} proxy_protocol; set_real_ip_from 127.0.0
             body = json.dumps({"count": 7, "enabled": True})
             check("compiled RGL reads typed JSON, decoded args and cookies", request(port, "/body?tenant=a+b", "POST", {"Cookie": "group=blue"}, body)[0] == 201)
             check("typed JSON getters use fallbacks for wrong types", request(port, "/body?tenant=a+b", "POST", {"Cookie": "group=blue"}, '{"count":7.2,"enabled":true}')[0] == 202)
+            for mode in ("off", "prefix", "full"):
+                result = request(port, "/view/" + mode, "POST", {"Content-Type": "text/plain"}, b"1234blue")
+                check("shared inspection preserves RGL " + mode,
+                      result[0] == 413 if mode == "full" else result[0] == 200 and result[2] == mode.encode())
+            for payload, expected in ((b"1234", b"complete"), (iter([b"1234"]), b"prefix")):
+                result = request(port, "/view/prefix", "POST", {"Content-Type": "text/plain"}, payload)
+                check("shared inspection preserves exact prefix completion " + expected.decode(),
+                      result[0] == 200 and result[2] == expected)
+            result = request(port, "/view/limited", "POST", {"Content-Type": "text/plain"}, b"1234blue")
+            check("a larger RGL full limit cannot widen the defense full limit", result[0] == 413)
+            result = request(port, "/view/limited", "POST", {"Content-Type": "application/octet-stream"}, b"1234blue")
+            check("skipped binary media still honors explicit RGL inspection", result[0] == 200 and result[2] == b"blue")
             claims = {"iss": "qa", "aud": "api", "exp": int(time.time()) + 120, "tenant": "blue"}
             good = jwt(root, claims)
             check("JWT verifies signatures and makes claims available to RGL", request(port, "/jwt", headers={"Authorization": "Bearer " + good})[0] == 200)
@@ -266,6 +292,9 @@ server {{ listen 127.0.0.1:{proxy_port} proxy_protocol; set_real_ip_from 127.0.0
             fixture.write_text(json.dumps({"listener": f"127.0.0.1:{port}", "host": "example.test", "path": "/body?tenant=a+b", "headers": {"Cookie": "group=blue"}, "body": body}))
             simulated = json.loads(command(binary, "simulate", "-c", str(config), "--request", str(fixture)))
             check("offline simulation executes the compiled plugin", simulated["plugin"]["decision"]["status"] == 201)
+            fixture.write_text(json.dumps({"listener": f"127.0.0.1:{port}", "host": "example.test", "path": "/view/prefix", "method": "POST", "body": "1234blue"}))
+            simulated = json.loads(command(binary, "simulate", "-c", str(config), "--request", str(fixture)))
+            check("offline simulation preserves the same RGL prefix as live shared inspection", simulated["plugin"]["decision"]["body"] == "prefix")
             metrics = request(admin, "/metrics")[2].decode()
             Path(".local/metrics-product.prom").write_text(metrics)
             check("metrics distinguish configured routes and backends", "rgnix_route_requests_total{" in metrics and "rgnix_backend_requests_total{" in metrics)
@@ -428,6 +457,7 @@ def grpc_cases(binary, root, _):
     config = root / "grpc.conf"
     config.write_text(f'''http {{ server {{ listen 127.0.0.1:{port} ssl; http2 on; ssl_certificate {root}/server.crt; ssl_certificate_key {root}/server.key;
     location / {{ proxy_http_version 2; proxy_read_timeout 250ms; proxy_pass http://127.0.0.1:{upstream};
+    rgnix_defense_mode observe;
     gzip on; gzip_min_length 0; gzip_types application/grpc text/event-stream;
     }} }} }}''')
     with open(root / "grpc.log", "w+") as output:
@@ -443,7 +473,7 @@ def grpc_cases(binary, root, _):
                     raise AssertionError("response was buffered until request EOF")
                 yield b"second"
             call = channel.stream_stream("/qa.Echo/Chat")(messages(), timeout=8, metadata=(("accept-encoding", "gzip"),))
-            check("gRPC h2c upstream returns data before client request EOF", next(call) == b"FIRST")
+            check("gRPC h2c upstream returns data before client request EOF with defense enabled", next(call) == b"FIRST")
             release.set()
             check("gRPC bidirectional stream and trailers survive proxying", list(call) == [b"SECOND"] and call.code() == grpc.StatusCode.OK and ("x-qa", "done") in call.trailing_metadata())
             check("HTTP compression cannot corrupt a gRPC stream even with an explicit MIME rule", "content-encoding" not in dict(call.initial_metadata()))

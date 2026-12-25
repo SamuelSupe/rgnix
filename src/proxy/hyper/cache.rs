@@ -310,7 +310,7 @@ pub(super) async fn begin(
         let outbound_host = target
             .outbound_host
             .or(target.rewritten_host)
-            .unwrap_or(&ctx.request.host);
+            .unwrap_or(target.proxy_host);
         let ns = tenant_scope(ctx);
         (
             resource_key(
@@ -539,6 +539,35 @@ pub(crate) fn conditions(
     })
 }
 impl Session {
+    // Hyper fills a missing Host from the final upstream URI. HTTP/1 omits
+    // the default port, while HTTP/2 keeps the URI authority including its port.
+    pub(super) fn set_transport_host(
+        &mut self,
+        ctx: &Context,
+        proxy_host: &str,
+        address: std::net::SocketAddr,
+        tls: bool,
+        version: http::Version,
+    ) {
+        let mut authority = address.to_string();
+        let default_port = if tls { 443 } else { 80 };
+        if version != http::Version::HTTP_2
+            && address.port() == default_port
+            && let Some(pos) = authority.rfind(':')
+        {
+            // Truncating only the port preserves brackets around IPv6 addresses.
+            authority.truncate(pos);
+        }
+        self.resource = resource_key(
+            tenant_scope(ctx),
+            &ctx.scheme,
+            &authority,
+            proxy_host,
+            &self.outbound_uri,
+        );
+        self.outbound_host = authority;
+    }
+
     pub async fn stale(
         &mut self,
         policy: &Policy,

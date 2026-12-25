@@ -1047,22 +1047,23 @@ impl Zone {
             }
             ok
         };
-        unlink_paths_async(unlink).await;
-        if !reserved_ok {
-            anyhow::bail!("cache disk budget exhausted");
-        }
+        // A cancelled unlink must drop the owner of every byte already reserved.
         let mut writer = Writer {
             zone: self.clone(),
             metadata,
             temporary: None,
             file: None,
             body: Some(Vec::new()),
-            reserved: META_LIMIT + 8,
+            reserved: if reserved_ok { META_LIMIT + 8 } else { 0 },
             headroom: 0,
             lock,
             fill: Some(fill),
             expected: None,
         };
+        unlink_paths_async(unlink).await;
+        if !reserved_ok {
+            anyhow::bail!("cache disk budget exhausted");
+        }
         let path = self.config.path.clone();
         let temporary = tokio::task::spawn_blocking(move || {
             tempfile::Builder::new()
@@ -1213,15 +1214,15 @@ impl Writer {
                 };
                 if let Some(granted) = granted {
                     index.reserved += granted;
+                    self.reserved += granted;
+                    self.headroom = granted - extra;
                 }
                 granted
             };
             unlink_paths_async(unlink).await;
-            let Some(granted) = granted else {
+            if granted.is_none() {
                 anyhow::bail!("cache disk budget exhausted");
-            };
-            self.reserved += granted;
-            self.headroom = granted - extra;
+            }
         }
         if let Some(buf) = &mut self.body {
             if buf.len().saturating_add(bytes.len()) <= RAM_ENTRY_LIMIT {
@@ -1650,6 +1651,58 @@ mod tests {
         let mut policy = Policy::default();
         policy.valid.insert(200, Duration::from_secs(60));
         policy
+    }
+    #[test]
+    fn cancelling_during_eviction_releases_initial_and_growth_reservations() -> Result<()> {
+        use futures::FutureExt;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                for initial in [true, false] {
+                    let dir = tempfile::tempdir()?;
+                    let zone = Zone::open(&config(dir.path()))?;
+                    let h = HeaderMap::new();
+                    let meta = |key: &str| metadata(&policy(), digest(key), &h, 200, &h).unwrap();
+                    let mut old = zone.writer(meta("old"), None).await?;
+                    let size = if initial {
+                        zone.max_size() - META_LIMIT - 8
+                    } else {
+                        150 * 1024
+                    };
+                    old.write(&vec![8; size as usize]).await?;
+                    old.finish().await?;
+                    let mut next = if initial {
+                        None
+                    } else {
+                        Some(zone.writer(meta("next"), None).await?)
+                    };
+
+                    // Keep unlink queued on the only blocking worker until the fill is dropped.
+                    let (release, wait) = std::sync::mpsc::channel();
+                    let (started, ready) = tokio::sync::oneshot::channel();
+                    let busy = tokio::task::spawn_blocking(move || {
+                        let _ = started.send(());
+                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                    });
+                    ready.await?;
+                    if let Some(writer) = &mut next {
+                        assert!(writer.write(&[0; 1024]).now_or_never().is_none());
+                    } else {
+                        assert!(zone.writer(meta("next"), None).now_or_never().is_none());
+                    }
+                    drop(next);
+                    release.send(())?;
+                    busy.await?;
+                    tokio::task::spawn_blocking(|| ()).await?;
+                    assert_eq!(zone.test_budget(), (0, 0), "initial = {initial}");
+                    let mut check = zone.writer(meta("check"), None).await?;
+                    check.write(&vec![0; 150 * 1024]).await?;
+                    check.finish().await?;
+                }
+                Ok(())
+            })
     }
     #[tokio::test]
     async fn complete_variants_survive_restart_but_partial_fills_never_publish() {

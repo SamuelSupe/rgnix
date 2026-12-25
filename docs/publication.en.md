@@ -6,11 +6,13 @@ Applies to Kubernetes Ingress and Gateway modes. Standalone mode does not report
 
 In Kubernetes Gateway mode, `rgnix gateway` automatically publishes per-policy convergence and digest state directly into `RoutePolicy.status` (`readyReplicas`, `observedScriptDigest`, `observedParamsDigest`, `rollbackActive`, `rollbackReason`, and the `rgnix.io/Converged` condition).
 
-AI Agents and CI pipelines can wait for multi-replica convergence over the **Kubernetes API alone** — with no `rgnix-admin` port or bearer token required:
+For both `RoutePolicy` and `SecurityPolicy`, `readyReplicas` counts ready replicas that have confirmed the current publication. By default only the local successful publication can be confirmed. To wait for multiple replicas, enable `--report-replicas` on each controller or set `reportReplicas: true` in Helm. Each Pod UID counts once, even on dual-stack networks. The controller checks Lease heartbeats within 20 seconds and matches desired and observed inputs, active configuration and controls. With reporting enabled and no matching report, the count is zero and convergence is `Unknown`.
+
+`rgnix rgl wait` checks the current generation. Removing a script or its parameters clears the corresponding digest. This example waits for at least two replicas.
 
 ```sh
 rgnix rgl wait --k8s-namespace prod --route-policy query-exp \
-  --expected-params-digest sha256:... --timeout-seconds 60
+  --expected-sha256 "$EXPECTED_SHA256" --replicas 2 --timeout-seconds 60
 ```
 
 Or invoke the equivalent `rgnix_wait_ready` tool via `rgnix mcp`. See [Agent-Native Traffic Gateway](agent-gateway.md) for the full workflow.

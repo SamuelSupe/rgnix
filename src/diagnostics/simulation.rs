@@ -263,34 +263,45 @@ pub async fn simulate(
         } else {
             result["admitted"] = json!(true);
             let def = route.settings.defense.as_ref().filter(|d| d.is_active());
-            let effective_inspect = crate::defense::merge_body_inspection(
-                route.settings.body_policy.inspection,
-                def.map_or(crate::body::Inspection::Off, |d| d.body_inspection),
-            );
-            run.body = match effective_inspect {
-                crate::body::Inspection::Off => None,
-                crate::body::Inspection::Full(limit) => {
-                    if input.body.len() > limit {
-                        results.push(json!({"status":413,"admitted":false}));
-                        continue;
-                    }
-                    Some(crate::body::BodyView {
-                        bytes: input.body.clone().into(),
-                        complete: true,
-                    })
-                }
-                crate::body::Inspection::Prefix(limit) => Some(crate::body::BodyView {
-                    bytes: bytes::Bytes::copy_from_slice(
-                        &input.body.as_bytes()[..input.body.len().min(limit)],
-                    ),
-                    complete: input.body.len() <= limit,
-                }),
+            let defense_policy =
+                def.map_or(crate::body::Inspection::Off, |d| d.inspection_for(&run));
+            let plugin_policy = if route
+                .settings
+                .experiment
+                .declarative
+                .as_ref()
+                .map_or(route.script.is_some(), |decl| decl.needs_body)
+            {
+                route.settings.body_policy.inspection
+            } else {
+                crate::body::Inspection::Off
             };
+            let shared_body =
+                match crate::defense::merge_body_inspection(plugin_policy, defense_policy) {
+                    crate::body::Inspection::Off => None,
+                    crate::body::Inspection::Full(limit) => {
+                        if input.body.len() > limit {
+                            results.push(json!({"status":413,"admitted":false}));
+                            continue;
+                        }
+                        Some(crate::body::BodyView {
+                            bytes: input.body.clone().into(),
+                            complete: true,
+                        })
+                    }
+                    crate::body::Inspection::Prefix(limit) => Some(crate::body::BodyView {
+                        bytes: bytes::Bytes::copy_from_slice(
+                            &input.body.as_bytes()[..input.body.len().min(limit)],
+                        ),
+                        complete: input.body.len() <= limit,
+                    }),
+                };
             let mut edits = rewrite_edits.clone();
             let mut backend = None;
             let mut forwarded = true;
             let mut defense_diverted = false;
             if let Some(d) = def {
+                run.body = defense_policy.view(shared_body.as_ref());
                 use crate::defense::{
                     DefenseAction as DA, DefenseContext, deception::HoneypotFallback,
                     taint::TaintLevel,
@@ -363,6 +374,7 @@ pub async fn simulate(
                 }
             }
             if !defense_diverted && let Some(script) = &route.script {
+                run.body = plugin_policy.view(shared_body.as_ref());
                 for (alias, key) in &route.allowed_backends {
                     let healthy = snapshot
                         .backends

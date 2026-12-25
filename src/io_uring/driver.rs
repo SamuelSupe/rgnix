@@ -452,8 +452,8 @@ impl MultiState {
 }
 
 pub(crate) enum OwnedOp {
-    Read(Arc<std::fs::File>, u64, Vec<u8>, usize),
-    Write(Arc<std::fs::File>, u64, Bytes),
+    Read(super::fs::FileOwner, u64, Vec<u8>, usize),
+    Write(super::fs::FileOwner, u64, Bytes),
     Fsync(Arc<std::fs::File>),
     UnlinkAt(CString),
     OpenAt(CString),
@@ -475,12 +475,20 @@ impl OwnedOp {
         let fd = types::Fd;
         let cwd = fd(libc::AT_FDCWD);
         let e = match self {
-            Self::Read(f, o, b, n) => Read::new(fd(f.as_raw_fd()), b.as_mut_ptr(), *n as u32)
-                .offset(*o)
-                .build(),
-            Self::Write(f, o, d) => Write::new(fd(f.as_raw_fd()), d.as_ptr(), d.len() as u32)
-                .offset(*o)
-                .build(),
+            Self::Read(f, o, b, n) => Read::new(
+                fd(f.as_ref().borrow().as_raw_fd()),
+                b.as_mut_ptr(),
+                *n as u32,
+            )
+            .offset(*o)
+            .build(),
+            Self::Write(f, o, d) => Write::new(
+                fd(f.as_ref().borrow().as_raw_fd()),
+                d.as_ptr(),
+                d.len() as u32,
+            )
+            .offset(*o)
+            .build(),
             Self::Fsync(f) => Fsync::new(fd(f.as_raw_fd())).build(),
             Self::UnlinkAt(p) => UnlinkAt::new(cwd, p.as_ptr()).build(),
             Self::OpenAt(p) => OpenAt::new(cwd, p.as_ptr())

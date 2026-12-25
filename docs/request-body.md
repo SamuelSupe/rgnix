@@ -72,6 +72,8 @@ end
 
 `Expect: 100-continue` 在预读前得到确认，已处理的 Expect 不继续发送给上游。HTTP/1.1（含 chunked）、HTTP/2 和启用后的 HTTP/3 使用同一套预读策略。请求在预读期间持有原配置快照，热更新仅影响后续请求。
 
+启用 WAF 时，WAF 与 RGL 或声明式规则共用一次预读，各自只能看到自身策略允许的字节。即使 WAF 读取了正文，`off` 仍关闭插件视图，`prefix` 仍按插件上限截断。任一生效的 `full` 上限被超过都会返回 **413**。WAF 跳过的路径或媒体类型（默认包括 `application/grpc`）不会触发 WAF 预读。需要双向流时，也应关闭插件预读和请求缓冲。
+
 ## Kubernetes Ingress
 
 ```yaml
