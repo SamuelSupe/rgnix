@@ -183,7 +183,13 @@ pub enum ResolvedRoute {
     Matched(Arc<Route>),
 }
 
-fn external_redirect(mut target: String, query: &str, flag: RewriteFlag) -> Result<RewriteOutcome> {
+fn external_redirect(
+    mut target: String,
+    replacement_query: Option<String>,
+    query: &str,
+    drop_original_query: bool,
+    flag: RewriteFlag,
+) -> Result<RewriteOutcome> {
     anyhow::ensure!(
         !target.contains(['\r', '\n', '\0']),
         "rewrite redirect contains invalid control characters"
@@ -192,15 +198,37 @@ fn external_redirect(mut target: String, query: &str, flag: RewriteFlag) -> Resu
         RewriteFlag::Permanent => 301,
         _ => 302,
     };
-    if target.ends_with('?') {
-        target.pop();
-    } else if !query.is_empty() {
+    let append_orig = !drop_original_query && !query.is_empty();
+    if append_orig {
         anyhow::ensure!(
             !query.contains(['\r', '\n', '\0']),
             "rewrite query contains invalid control characters"
         );
-        target.push(if target.contains('?') { '&' } else { '?' });
-        target.push_str(query);
+    }
+    match replacement_query {
+        Some(q) => {
+            anyhow::ensure!(
+                !q.contains(['\r', '\n', '\0']),
+                "rewrite query contains invalid control characters"
+            );
+            if !q.is_empty() && append_orig {
+                target.push('?');
+                target.push_str(&q);
+                target.push('&');
+                target.push_str(query);
+            } else if !q.is_empty() {
+                target.push('?');
+                target.push_str(&q);
+            } else if append_orig {
+                target.push('?');
+                target.push_str(query);
+            }
+        }
+        None if append_orig => {
+            target.push(if target.contains('?') { '&' } else { '?' });
+            target.push_str(query);
+        }
+        None => {}
     }
     anyhow::ensure!(
         target.len() <= crate::regex_util::MAX_REWRITE_OUTPUT,
@@ -215,7 +243,9 @@ fn external_redirect(mut target: String, query: &str, flag: RewriteFlag) -> Resu
 pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<RewriteOutcome> {
     for rule in rules {
         if rule.replacement.starts_with("http://") || rule.replacement.starts_with("https://") {
-            let target = if let Some((rep_prefix, rep_query)) = rule.replacement.split_once('?') {
+            let (target, rep_query, drop_original_query) = if let Some((rep_prefix, rep_query)) =
+                rule.replacement.split_once('?')
+            {
                 let drop_original_query = rule.replacement.ends_with('?');
                 let q_tmpl = rep_query.strip_suffix('?').unwrap_or(rep_query);
                 let Some((prefix, q)) = rule
@@ -224,56 +254,69 @@ pub fn apply_rewrites(rules: &[RewriteRule], path: &str, query: &str) -> Result<
                 else {
                     continue;
                 };
-                if drop_original_query {
-                    if q.is_empty() {
-                        format!("{prefix}?")
-                    } else {
-                        format!("{prefix}?{q}?")
-                    }
-                } else {
-                    format!("{prefix}?{q}")
-                }
+                (prefix, Some(q), drop_original_query)
             } else {
                 let Some(target) = rule.regex.replace_first_external(path, &rule.replacement)?
                 else {
                     continue;
                 };
-                target
+                (target, None, false)
             };
-            return external_redirect(target, query, rule.flag);
+            return external_redirect(target, rep_query, query, drop_original_query, rule.flag);
         }
 
         // Split rule replacement on literal `?` *before* capture substitution so a percent-decoded
         // `%3F` captured in `$1` stays path data and cannot inject or wipe query parameters (CE-14).
-        let (raw_path, new_query) =
-            if let Some((rep_path, rep_query)) = rule.replacement.split_once('?') {
-                let drop_original_query = rule.replacement.ends_with('?');
-                let q_tmpl = rep_query.strip_suffix('?').unwrap_or(rep_query);
-                let Some((p, q)) = rule.regex.replace_first_split(path, rep_path, q_tmpl)? else {
-                    continue;
-                };
-                let combined = if drop_original_query || query.is_empty() {
-                    q
-                } else if q.is_empty() {
-                    query.to_owned()
-                } else {
-                    format!("{q}&{query}")
-                };
-                anyhow::ensure!(
-                    combined.len() <= crate::regex_util::MAX_REWRITE_OUTPUT,
-                    "rewrite query exceeds 8 KiB"
-                );
-                (p, Some(combined))
-            } else {
-                let Some(p) = rule.regex.replace_first(path, &rule.replacement)? else {
-                    continue;
-                };
-                // Guard against dynamically matched scheme captures becoming external redirects.
-                if p.starts_with("http://") || p.starts_with("https://") {
-                    return external_redirect(p, query, rule.flag);
-                }
-                (p, None)
+        let (raw_path, new_query) = if let Some((rep_path, rep_query)) =
+            rule.replacement.split_once('?')
+        {
+            let drop_original_query = rule.replacement.ends_with('?');
+            let q_tmpl = rep_query.strip_suffix('?').unwrap_or(rep_query);
+            let Some((p, q)) = rule.regex.replace_first_split(path, rep_path, q_tmpl)? else {
+                continue;
             };
+            if p.starts_with("http://") || p.starts_with("https://") {
+                let Some((encoded_prefix, encoded_q)) = rule
+                    .regex
+                    .replace_first_external_split(path, rep_path, q_tmpl)?
+                else {
+                    continue;
+                };
+                return external_redirect(
+                    encoded_prefix,
+                    Some(encoded_q),
+                    query,
+                    drop_original_query,
+                    rule.flag,
+                );
+            }
+            let combined = if drop_original_query || query.is_empty() {
+                q
+            } else if q.is_empty() {
+                query.to_owned()
+            } else {
+                format!("{q}&{query}")
+            };
+            anyhow::ensure!(
+                combined.len() <= crate::regex_util::MAX_REWRITE_OUTPUT,
+                "rewrite query exceeds 8 KiB"
+            );
+            (p, Some(combined))
+        } else {
+            let Some(p) = rule.regex.replace_first(path, &rule.replacement)? else {
+                continue;
+            };
+            // Guard against dynamically matched scheme captures becoming external redirects;
+            // re-substitute with ExternalPath capture encoding so raw `?`/`#`/`@` cannot inject.
+            if p.starts_with("http://") || p.starts_with("https://") {
+                let Some(encoded) = rule.regex.replace_first_external(path, &rule.replacement)?
+                else {
+                    continue;
+                };
+                return external_redirect(encoded, None, query, false, rule.flag);
+            }
+            (p, None)
+        };
         let normalized = crate::proxy::normalized_decoded_path(&raw_path)?;
         match rule.flag {
             RewriteFlag::Redirect | RewriteFlag::Permanent => {
@@ -1219,8 +1262,10 @@ impl RuntimeSnapshot {
         }
     }
     pub fn fingerprint(&self) -> Result<String> {
+        use std::io::Write;
+        #[derive(Debug)]
         struct HashWriter(Sha256);
-        impl std::io::Write for HashWriter {
+        impl Write for HashWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.update(buf);
                 Ok(buf.len())
@@ -1229,10 +1274,11 @@ impl RuntimeSnapshot {
                 Ok(())
             }
         }
-        let mut out = HashWriter(Sha256::new());
+        let mut out = std::io::BufWriter::with_capacity(8192, HashWriter(Sha256::new()));
         if let Some(bundle) = &self.source_bundle {
             serde_json::to_writer(&mut out, bundle)?;
-            return Ok(format!("{:x}", out.0.finalize()));
+            out.flush()?;
+            return Ok(format!("{:x}", out.into_inner()?.0.finalize()));
         }
         // Stream canonical fields directly into Sha256 without materializing a DOM tree.
         serde_json::to_writer(&mut out, &self.gateway)?;
@@ -1299,7 +1345,8 @@ impl RuntimeSnapshot {
             )?;
         }
         serde_json::to_writer(&mut out, &(&self.log_rotation, &self.default_access_log))?;
-        Ok(format!("{:x}", out.0.finalize()))
+        out.flush()?;
+        Ok(format!("{:x}", out.into_inner()?.0.finalize()))
     }
     pub fn reindex(&mut self) {
         self.routing = crate::routing::Index::build(&self.hosts);
@@ -1484,6 +1531,71 @@ mod tests {
         assert!(PathMatch::IngressPrefix("/api/".into()).matches("/api/v1"));
         assert!(host_rank("*.example.org", "a.b.example.org", false).is_some());
         assert!(host_rank("*.example.org", "a.b.example.org", true).is_none());
+    }
+
+    #[test]
+    fn external_redirect_preserves_query_on_empty_capture_and_encodes_synthetic_schemes() {
+        let keep_rule = RewriteRule {
+            regex: crate::regex_util::BoundedRegex::compile("^/go/(.*)$", false).unwrap(),
+            replacement: "https://example.com/?$1".into(),
+            flag: RewriteFlag::Redirect,
+        };
+        assert_eq!(
+            apply_rewrites(std::slice::from_ref(&keep_rule), "/go/", "keep=1").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 302,
+                location: "https://example.com/?keep=1".into(),
+            }
+        );
+        assert_eq!(
+            apply_rewrites(std::slice::from_ref(&keep_rule), "/go/", "").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 302,
+                location: "https://example.com/".into(),
+            }
+        );
+        assert_eq!(
+            apply_rewrites(std::slice::from_ref(&keep_rule), "/go/foo", "keep=1").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 302,
+                location: "https://example.com/?foo&keep=1".into(),
+            }
+        );
+
+        let drop_rule = RewriteRule {
+            regex: crate::regex_util::BoundedRegex::compile("^/go/(.*)$", false).unwrap(),
+            replacement: "https://example.com/?$1?".into(),
+            flag: RewriteFlag::Permanent,
+        };
+        assert_eq!(
+            apply_rewrites(std::slice::from_ref(&drop_rule), "/go/", "keep=1").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 301,
+                location: "https://example.com/".into(),
+            }
+        );
+        assert_eq!(
+            apply_rewrites(std::slice::from_ref(&drop_rule), "/go/foo", "keep=1").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 301,
+                location: "https://example.com/?foo".into(),
+            }
+        );
+
+        // Synthetic non-scheme rule matching a decoded `https://` capture must percent-encode
+        // `?`/`#` rather than leaking raw characters or dropping original query via trailing `?`.
+        let synthetic_rule = RewriteRule {
+            regex: crate::regex_util::BoundedRegex::compile("^/(.*)$", false).unwrap(),
+            replacement: "$1".into(),
+            flag: RewriteFlag::Redirect,
+        };
+        assert_eq!(
+            apply_rewrites(&[synthetic_rule], "/https://example.com/a?x=1#f?", "keep=1").unwrap(),
+            RewriteOutcome::Redirect {
+                status: 302,
+                location: "https://example.com/a%3Fx=1%23f%3F?keep=1".into(),
+            }
+        );
     }
     #[test]
     fn indexed_tls_selection_preserves_listener_and_claim_precedence() {

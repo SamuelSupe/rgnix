@@ -58,9 +58,14 @@ impl Accepted {
 
 pub(super) type Desired = BTreeMap<String, Arc<Accepted>>;
 
-pub(super) fn notify(sender: &tokio::sync::watch::Sender<Desired>, desired: Desired) {
+pub(super) fn notify(
+    sender: &tokio::sync::watch::Sender<Desired>,
+    desired: Desired,
+    sent: &mut bool,
+) {
     sender.send_if_modified(|current| {
-        if current.len() == desired.len()
+        if *sent
+            && current.len() == desired.len()
             && current
                 .iter()
                 .zip(&desired)
@@ -69,6 +74,7 @@ pub(super) fn notify(sender: &tokio::sync::watch::Sender<Desired>, desired: Desi
             return false;
         }
         *current = desired;
+        *sent = true;
         true
     });
 }

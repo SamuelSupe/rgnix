@@ -32,6 +32,9 @@ pub struct MirrorPolicy {
 }
 impl Policy {
     pub fn select(&self) -> Option<String> {
+        if let [(backend, weight)] = self.backends.as_slice() {
+            return (*weight > 0).then(|| backend.clone()).flatten();
+        }
         let total: u64 = self.backends.iter().map(|(_, w)| u64::from(*w)).sum();
         if total == 0 {
             return None;
@@ -105,53 +108,94 @@ impl Policy {
 }
 
 impl Headers {
-    pub fn validate(&self) -> Result<()> {
+    fn compile(&self) -> Result<CompiledHeaders> {
         ensure!(
             self.set.len() + self.add.len() + self.remove.len() <= 64,
             "too many header operations"
         );
         let mut names = BTreeSet::new();
-        for name in self
-            .set
-            .iter()
-            .chain(&self.add)
-            .map(|h| &h.name)
-            .chain(&self.remove)
-        {
-            http::header::HeaderName::from_bytes(name.as_bytes())?;
-            let name = name.to_ascii_lowercase();
-            ensure!(
-                ![
-                    "host",
-                    "content-length",
-                    "transfer-encoding",
-                    "connection",
-                    "upgrade",
-                    "te",
-                    "trailer",
-                    "keep-alive",
-                    "proxy-connection"
-                ]
-                .contains(&name.as_str()),
-                "header {name} is transport-managed"
-            );
-            ensure!(names.insert(name), "duplicate header operation");
+        let check_name =
+            |raw: &str, names: &mut BTreeSet<String>| -> Result<http::header::HeaderName> {
+                let parsed = http::header::HeaderName::from_bytes(raw.as_bytes())?;
+                let lower = parsed.as_str();
+                ensure!(
+                    ![
+                        "host",
+                        "content-length",
+                        "transfer-encoding",
+                        "connection",
+                        "upgrade",
+                        "te",
+                        "trailer",
+                        "keep-alive",
+                        "proxy-connection"
+                    ]
+                    .contains(&lower),
+                    "header {lower} is transport-managed"
+                );
+                ensure!(names.insert(lower.to_owned()), "duplicate header operation");
+                Ok(parsed)
+            };
+        let mut compiled = CompiledHeaders {
+            remove: Vec::with_capacity(self.remove.len()),
+            set: Vec::with_capacity(self.set.len()),
+            add: Vec::with_capacity(self.add.len()),
+        };
+        for h in &self.set {
+            let name = check_name(&h.name, &mut names)?;
+            ensure!(h.value.len() <= 8192, "header value exceeds 8 KiB");
+            let value = http::HeaderValue::from_str(&h.value)?;
+            compiled.set.push((name, value));
         }
-        for header in self.set.iter().chain(&self.add) {
-            ensure!(header.value.len() <= 8192, "header value exceeds 8 KiB");
-            http::HeaderValue::from_str(&header.value)?;
+        for h in &self.add {
+            let name = check_name(&h.name, &mut names)?;
+            ensure!(h.value.len() <= 8192, "header value exceeds 8 KiB");
+            let value = http::HeaderValue::from_str(&h.value)?;
+            compiled.add.push((name, value));
         }
+        for raw in &self.remove {
+            let name = check_name(raw, &mut names)?;
+            compiled.remove.push(name);
+        }
+        Ok(compiled)
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.compile().map(|_| ())
+    }
+    pub(crate) fn validate_and_compile(&mut self) -> Result<()> {
+        let compiled = self.compile()?;
+        self.compiled = if self.is_empty() {
+            None
+        } else {
+            Some(Arc::new(compiled))
+        };
         Ok(())
     }
     fn apply(&self, headers: &mut impl HeaderExt) -> crate::error::Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if let Some(compiled) = &self.compiled {
+            let map = headers.headers_mut();
+            for name in &compiled.remove {
+                map.remove(name);
+            }
+            for (name, value) in &compiled.set {
+                map.insert(name.clone(), value.clone());
+            }
+            for (name, value) in &compiled.add {
+                map.append(name.clone(), value.clone());
+            }
+            return Ok(());
+        }
         for name in &self.remove {
             headers.remove_header(name);
         }
         for h in &self.set {
-            headers.insert_header(h.name.clone(), h.value.clone())?;
+            headers.insert_header(h.name.as_str(), h.value.as_bytes())?;
         }
         for h in &self.add {
-            headers.append_header(h.name.clone(), h.value.clone())?;
+            headers.append_header(h.name.as_str(), h.value.as_bytes())?;
         }
         Ok(())
     }
@@ -159,6 +203,21 @@ impl Headers {
         self.set.is_empty() && self.add.is_empty() && self.remove.is_empty()
     }
     pub fn apply_map(&self, headers: &mut http::HeaderMap) {
+        if self.is_empty() {
+            return;
+        }
+        if let Some(compiled) = &self.compiled {
+            for name in &compiled.remove {
+                headers.remove(name);
+            }
+            for (name, value) in &compiled.set {
+                headers.insert(name.clone(), value.clone());
+            }
+            for (name, value) in &compiled.add {
+                headers.append(name.clone(), value.clone());
+            }
+            return;
+        }
         for name in &self.remove {
             if let Ok(name) = http::header::HeaderName::from_bytes(name.as_bytes()) {
                 headers.remove(&name);
@@ -446,8 +505,8 @@ pub fn filters(rule: &Rule, port: u16, prefix: bool) -> Result<Policy> {
         policy.redirect.is_none() || policy.rewrite.is_none(),
         "RequestRedirect and URLRewrite are incompatible"
     );
-    policy.request_headers.validate()?;
-    policy.response_headers.validate()?;
+    policy.request_headers.validate_and_compile()?;
+    policy.response_headers.validate_and_compile()?;
     for path in policy
         .redirect
         .iter()
@@ -619,14 +678,17 @@ impl Match {
             other => anyhow::bail!("unsupported path match type {other}"),
         }
     }
-    fn matches(
+    #[inline]
+    fn matches_verified(
         &self,
         entry: &Entry,
         input: &index::Input<'_>,
         predicate: &index::Predicate,
+        path_verified: bool,
+        grpc_parts: Option<(&str, &str)>,
     ) -> bool {
         let request = input.request;
-        if !entry.route.matcher.matches(&request.path) {
+        if !path_verified && !entry.route.matcher.matches(&request.path) {
             return false;
         }
         if entry.grpc {
@@ -639,22 +701,23 @@ impl Match {
             {
                 return false;
             }
-            let Some((service, method)) = request
-                .path
-                .strip_prefix('/')
-                .and_then(|p| p.split_once('/'))
-                .filter(|(svc, meth)| !svc.is_empty() && !meth.is_empty() && !meth.contains('/'))
-            else {
+            let Some((service, method)) = grpc_parts.or_else(|| {
+                request
+                    .path
+                    .strip_prefix('/')
+                    .and_then(|p| p.split_once('/'))
+                    .filter(|(svc, meth)| {
+                        !svc.is_empty() && !meth.is_empty() && !meth.contains('/')
+                    })
+            }) else {
                 return false;
             };
             if let Some(re) = &predicate.grpc_service {
                 if !re.is_match(service) {
                     return false;
                 }
-            } else if let Some(m) = &self.method
-                && m.get("service")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v != service)
+            } else if let Some(expected) = predicate.grpc_exact_service.as_deref()
+                && expected != service
             {
                 return false;
             }
@@ -662,63 +725,53 @@ impl Match {
                 if !re.is_match(method) {
                     return false;
                 }
-            } else if let Some(m) = &self.method
-                && m.get("method")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v != method)
+            } else if let Some(expected) = predicate.grpc_exact_method.as_deref()
+                && expected != method
             {
                 return false;
             }
-        } else if self
-            .method
-            .as_ref()
-            .and_then(|m| m.as_str())
-            .is_some_and(|m| m != request.method)
+        } else if let Some(expected) = predicate.http_method.as_deref()
+            && expected != request.method
         {
             return false;
         }
-        if !self.headers.is_empty() {
-            // Gateway API v1.6.1: if multiple header matches specify the same header
-            // name (case-insensitively), only the first one applies.
-            let mut seen_headers = BTreeSet::new();
-            for (h, (name, re)) in self.headers.iter().zip(&predicate.headers) {
-                if !seen_headers.insert(name.as_str()) {
-                    continue;
-                }
-                match request.headers.get(name) {
-                    Some(actual) => {
-                        let matched = match re {
-                            Some(regex) => regex.is_match(actual),
-                            None => actual == h.value.as_str(),
-                        };
-                        if !matched {
-                            return false;
-                        }
-                    }
-                    None => return false,
-                }
+        for h in &predicate.headers {
+            let Some(actual) = request.headers.get(&h.name) else {
+                return false;
+            };
+            let matched = match &h.matcher {
+                index::ValueMatch::Exact(val) => actual == val.as_str(),
+                index::ValueMatch::Regex(re) => re.is_match(actual),
+                index::ValueMatch::Never => false,
+            };
+            if !matched {
+                return false;
             }
         }
-        if self.query_params.is_empty() {
-            return true;
+        match predicate.queries.as_slice() {
+            [] => true,
+            [q] => input
+                .first_query_param(&q.name)
+                .is_some_and(|value| match &q.matcher {
+                    index::ValueMatch::Exact(expected) => value.as_ref() == expected.as_str(),
+                    index::ValueMatch::Regex(re) => re.is_match(value.as_ref()),
+                    index::ValueMatch::Never => false,
+                }),
+            queries => {
+                let query = input.query();
+                queries.iter().all(|q| {
+                    query.iter().find(|(name, _)| name == &q.name).is_some_and(
+                        |(_, value)| match &q.matcher {
+                            index::ValueMatch::Exact(expected) => {
+                                value.as_ref() == expected.as_str()
+                            }
+                            index::ValueMatch::Regex(re) => re.is_match(value.as_ref()),
+                            index::ValueMatch::Never => false,
+                        },
+                    )
+                })
+            }
         }
-        let query = input.query();
-        let mut seen_queries = BTreeSet::new();
-        self.query_params
-            .iter()
-            .zip(&predicate.queries)
-            .all(|(q, re)| {
-                if !seen_queries.insert(q.name.as_str()) {
-                    return true;
-                }
-                query
-                    .iter()
-                    .find(|(name, _)| name == &q.name)
-                    .is_some_and(|(_, value)| match re {
-                        Some(regex) => regex.is_match(value),
-                        None => value == &q.value,
-                    })
-            })
     }
 }
 impl Entry {

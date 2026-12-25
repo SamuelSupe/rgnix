@@ -363,7 +363,7 @@ pub async fn run(
         let generation = shared.compiler.generation.load(Ordering::Acquire);
         if previous_input.as_ref() == Some(&input)
             && compiled_generation == generation
-            && (shared.telemetry.config_degraded.get() == 0
+            && ((shared.telemetry.config_degraded.get() == 0 && !shared.publication_failed())
                 || compilation_retry.elapsed() < Duration::from_secs(5))
         {
             // Labels and status change resourceVersion without changing the routing
@@ -1167,14 +1167,18 @@ fn build(
                 snapshot.backends.insert(key.clone(), backend.clone());
                 allowed.insert(alias, key);
             }
-            let rollout = traffic_policy.map(|policy| {
-                shared.rollouts.get(
-                    &format!("{ns}/{}", ingress.name_any()),
-                    &uid,
-                    policy,
-                    allowed.clone(),
-                )
-            });
+            let rollout = if invalid {
+                None
+            } else {
+                traffic_policy.map(|policy| {
+                    shared.rollouts.get(
+                        &format!("{ns}/{}", ingress.name_any()),
+                        &uid,
+                        policy,
+                        allowed.clone(),
+                    )
+                })
+            };
             if let Some(rollout) = &rollout
                 && let Err(error) = rollout.sync_progress(
                     ingress
@@ -1276,7 +1280,11 @@ fn build(
                     settings: settings.clone(),
                     script: if invalid { None } else { script.clone() },
                     plugin_config: None,
-                    allowed_backends: allowed.clone(),
+                    allowed_backends: if invalid {
+                        BTreeMap::new()
+                    } else {
+                        allowed.clone()
+                    },
                 });
                 for listener in &listeners {
                     let key = (listener.address, host.clone());

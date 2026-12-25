@@ -13,7 +13,10 @@ use kube::{
 };
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::watch;
@@ -164,23 +167,32 @@ fn cached_object(mut object: DynamicObject, resource: &ApiResource) -> Arc<Dynam
     Arc::new(object)
 }
 
-fn observe(
+struct WatchContext {
     client: Client,
+    changed: watch::Sender<()>,
+    generation: Arc<AtomicU64>,
+    shutdown: ShutdownWatch,
+    shared: Arc<Shared>,
+}
+
+fn observe(
+    ctx: &WatchContext,
     kind: &str,
     policy_version: &str,
     namespace: Option<&str>,
-    changed: watch::Sender<()>,
-    mut shutdown: ShutdownWatch,
-    shared: Arc<Shared>,
 ) -> Arc<Mutex<Cache>> {
     let resource = resource_with_policy_version(kind, policy_version);
     let api = namespace.map_or_else(
-        || Api::all_with(client.clone(), &resource),
-        |ns| Api::namespaced_with(client.clone(), ns, &resource),
+        || Api::all_with(ctx.client.clone(), &resource),
+        |ns| Api::namespaced_with(ctx.client.clone(), ns, &resource),
     );
     let cache = Arc::new(Mutex::new(Cache::default()));
     let output = cache.clone();
     let kind = kind.to_owned();
+    let changed = ctx.changed.clone();
+    let generation = ctx.generation.clone();
+    let mut shutdown = ctx.shutdown.clone();
+    let shared = ctx.shared.clone();
     tokio::spawn(async move {
         let events = watcher(api, watcher::Config::default()).default_backoff();
         tokio::pin!(events);
@@ -202,7 +214,10 @@ fn observe(
                         };
                         shared.telemetry.controller.watch_events.with_label_values(&[kind.as_str(), name]).inc();
                         shared.telemetry.controller.watch_last_event.with_label_values(&[&kind]).set(k8s_openapi::chrono::Utc::now().timestamp());
-                        if matches!(name, "init_done" | "apply" | "delete") { let _ = changed.send(()); }
+                        if matches!(name, "init_done" | "apply" | "delete") {
+                            generation.fetch_add(1, Ordering::Release);
+                            let _ = changed.send(());
+                        }
                     },
                     Some(Err(error)) => {
                         status.healthy(false);
@@ -323,31 +338,28 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         shutdown.clone(),
     );
     let (changed, mut changes) = watch::channel(());
+    let watch_generation = Arc::new(AtomicU64::new(0));
+    let watch_ctx = WatchContext {
+        client: client.clone(),
+        changed,
+        generation: watch_generation.clone(),
+        shutdown: shutdown.clone(),
+        shared: shared.clone(),
+    };
     let mut stores = vec![];
     for kind in ["GatewayClass", "Namespace"] {
         stores.push((
             kind,
-            observe(
-                client.clone(),
-                kind,
-                super::route_policy::POLICY_VERSION,
-                None,
-                changed.clone(),
-                shutdown.clone(),
-                shared.clone(),
-            ),
+            observe(&watch_ctx, kind, super::route_policy::POLICY_VERSION, None),
         ));
     }
     stores.push((
         "Gateway",
         observe(
-            client.clone(),
+            &watch_ctx,
             "Gateway",
             super::route_policy::POLICY_VERSION,
             Some(&options.namespace),
-            changed.clone(),
-            shutdown.clone(),
-            shared.clone(),
         ),
     ));
     let mut kinds = vec![
@@ -388,18 +400,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     }
     for kind in kinds {
         if options.namespaces.is_empty() {
-            stores.push((
-                kind,
-                observe(
-                    client.clone(),
-                    kind,
-                    active_policy_version,
-                    None,
-                    changed.clone(),
-                    shutdown.clone(),
-                    shared.clone(),
-                ),
-            ));
+            stores.push((kind, observe(&watch_ctx, kind, active_policy_version, None)));
         } else {
             let mut namespaces = options.namespaces.clone();
             namespaces.push(options.namespace.clone());
@@ -409,15 +410,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             for ns in namespaces {
                 stores.push((
                     kind,
-                    observe(
-                        client.clone(),
-                        kind,
-                        active_policy_version,
-                        Some(&ns),
-                        changed.clone(),
-                        shutdown.clone(),
-                        shared.clone(),
-                    ),
+                    observe(&watch_ctx, kind, active_policy_version, Some(&ns)),
                 ));
             }
         }
@@ -441,6 +434,16 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     ));
     let mut history = Arc::new(build::History::default());
     let mut previous_diagnostics = std::collections::BTreeSet::new();
+    let mut checkpoint_state_sent = false;
+    let mut initialized = false;
+    let mut last_watch_gen = 0u64;
+    let mut last_controls_digest = String::new();
+    let mut last_compiler_gen = 0u64;
+    let mut last_rollbacks = 0u64;
+    let mut last_snapshot_version = 0u64;
+    let mut last_full_reconcile = std::time::Instant::now();
+    let mut last_base_updates: Vec<status::Update> = Vec::new();
+    let mut last_confirmed_replicas = usize::MAX;
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -449,6 +452,36 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             _=changes.changed()=>{},
             _=shared.compiler.changed.notified()=>{},
             _=ticker.tick()=>{},
+        }
+        let current_watch_gen = watch_generation.load(Ordering::Acquire);
+        let current_controls_digest = shared.controls.active.load().digest.clone();
+        let current_compiler_gen = shared.compiler.generation.load(Ordering::Acquire);
+        let current_rollbacks = shared.telemetry.rollbacks.get();
+        let current_snapshot = shared.snapshot.load();
+        if initialized
+            && current_watch_gen == last_watch_gen
+            && current_controls_digest == last_controls_digest
+            && current_compiler_gen == last_compiler_gen
+            && current_rollbacks == last_rollbacks
+            && current_snapshot.version == last_snapshot_version
+            && current_snapshot.ready
+            && shared.telemetry.is_ready()
+            && shared.telemetry.config_degraded.get() == 0
+            && !shared.publication_failed()
+            && last_full_reconcile.elapsed() < Duration::from_secs(60)
+        {
+            // Inputs are unchanged; only refresh replica convergence count for status reporting
+            // instead of cloning the cluster cache and recompiling every route/policy every 5s.
+            let replicas = shared
+                .fleet
+                .confirmed_replicas(&current_snapshot.content_hash, &current_controls_digest);
+            if replicas != last_confirmed_replicas {
+                let mut updates = last_base_updates.clone();
+                status::record_publication(&mut updates, replicas);
+                let _ = reports.send(updates);
+                last_confirmed_replicas = replicas;
+            }
+            continue;
         }
         let mut resources = Resources::new();
         let mut ready = true;
@@ -494,7 +527,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         {
             shared.fleet.begin(crate::fleet::source_digest(
                 &resources,
-                &shared.controls.active.load().digest,
+                &current_controls_digest,
             )?);
         }
         *shared
@@ -565,7 +598,11 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             }
         }
         history = Arc::new(next_history);
-        checkpoint::notify(&checkpoints, history.checkpoints());
+        checkpoint::notify(
+            &checkpoints,
+            history.checkpoints(),
+            &mut checkpoint_state_sent,
+        );
         shared
             .fleet
             .complete(previous_diagnostics.iter().next().cloned());
@@ -578,6 +615,15 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         } else {
             0
         };
+        last_base_updates = built.updates.clone();
+        last_confirmed_replicas = replicas;
+        last_watch_gen = current_watch_gen;
+        last_controls_digest = current_controls_digest;
+        last_compiler_gen = current_compiler_gen;
+        last_rollbacks = current_rollbacks;
+        last_snapshot_version = snapshot.version;
+        last_full_reconcile = std::time::Instant::now();
+        initialized = true;
         let mut updates = built.updates;
         status::record_publication(&mut updates, replicas);
         let _ = reports.send(updates);

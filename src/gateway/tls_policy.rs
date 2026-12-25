@@ -123,18 +123,11 @@ impl Policies {
     ) -> Self {
         let mut policies: Vec<_> = objects(resources, "BackendTLSPolicy").iter().collect();
         // Timestamped cluster policies strictly sort ahead of untimestamped drafts (CE-20).
-        policies.sort_by_key(|p| {
-            (
-                p.creation_timestamp().is_none(),
-                p.creation_timestamp(),
-                p.namespace(),
-                p.name_any(),
-            )
-        });
+        policies.sort_by(|a, b| super::references::compare_objects(a, b));
         let mut targets = BTreeMap::new();
         for object in policies {
             let namespace = object.namespace().unwrap_or_default();
-            let spec = serde_json::from_value::<Spec>(object.data["spec"].clone());
+            let spec = <Spec as Deserialize>::deserialize(&object.data["spec"]);
             let result = spec
                 .as_ref()
                 .map_err(|e| anyhow::anyhow!("unsupported BackendTLSPolicy: {e}"))
@@ -215,6 +208,9 @@ impl Policies {
         section: Option<&str>,
         backend: &mut crate::backend::Backend,
     ) -> Result<bool> {
+        if self.0.is_empty() {
+            return Ok(false);
+        }
         let policy = section
             .and_then(|s| {
                 self.0

@@ -160,18 +160,20 @@ pub(crate) async fn run_checkpoint_sync<A, F>(
         BTreeMap<String, A>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>,
 {
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    // Wait for a complete initial reconciliation before persisting or pruning checkpoints
+    // so an empty startup watch value can never prune valid recovery ConfigMaps.
+    tokio::select! {
+        _ = shutdown.changed() => return,
+        r = desired.changed() => if r.is_err() { return; },
+    }
+    let period = Duration::from_secs(15);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            r = desired.changed() => if r.is_err() { break; },
-            _ = tick.tick() => {},
-        }
-        let desired = desired.borrow_and_update().clone();
+        let current = desired.borrow_and_update().clone();
         let result = tokio::select! {
             _ = shutdown.changed() => break,
-            r = sync_fn(desired) => r,
+            r = sync_fn(current) => r,
         };
         shared
             .telemetry
@@ -180,6 +182,11 @@ pub(crate) async fn run_checkpoint_sync<A, F>(
         if let Err(error) = result {
             shared.telemetry.checkpoint_errors.inc();
             log::warn!("{kind_label} checkpoint: {error:#}");
+        }
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            r = desired.changed() => if r.is_err() { break; },
+            _ = tick.tick() => {},
         }
     }
 }
@@ -333,4 +340,46 @@ pub(crate) fn preflight_result(
         "base_version": active.version,
         "diff": crate::diagnostics::preflight::diff(&scope.view(active), &scope.view(next))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn checkpoint_sync_waits_for_initial_reconciliation_before_running() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
+        let (desired_tx, desired_rx) = tokio::sync::watch::channel(BTreeMap::<String, u8>::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let task = tokio::spawn(run_checkpoint_sync(
+            "Test",
+            desired_rx,
+            shared,
+            shutdown_rx,
+            move |_desired| {
+                let calls_cb = calls_cb.clone();
+                Box::pin(async move {
+                    calls_cb.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "checkpoint sync must not prune/persist before initial reconciliation completes"
+        );
+        desired_tx.send(BTreeMap::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+    }
 }

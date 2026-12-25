@@ -229,31 +229,42 @@ impl History {
                 last.version
             );
         }
+        const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
         revisions.push(Revision {
             version: snapshot.version,
             bundle,
         });
-        while revisions.len() > 9
-            || revisions
-                .iter()
-                .map(|r| r.bundle.assets.values().map(Vec::len).sum::<usize>())
-                .sum::<usize>()
-                > 32 * 1024 * 1024
-            || revisions
-                .iter()
-                .map(|r| r.bundle.config_bytes())
-                .sum::<usize>()
-                > 8 * 1024 * 1024
+        while revisions.len() > 1
+            && (revisions.len() > 9
+                || revisions
+                    .iter()
+                    .map(|r| r.bundle.assets.values().map(Vec::len).sum::<usize>())
+                    .sum::<usize>()
+                    > 32 * 1024 * 1024
+                || revisions
+                    .iter()
+                    .map(|r| r.bundle.config_bytes())
+                    .sum::<usize>()
+                    > 8 * 1024 * 1024)
         {
             revisions.remove(0);
         }
-        let journal = Journal {
+        let mut journal = Journal {
             source: self.journal.source.clone(),
             revisions,
         };
+        let mut encoded = serde_json::to_vec(&journal)?;
+        while encoded.len() > MAX_HISTORY_BYTES && journal.revisions.len() > 1 {
+            journal.revisions.remove(0);
+            encoded = serde_json::to_vec(&journal)?;
+        }
+        ensure!(
+            encoded.len() <= MAX_HISTORY_BYTES,
+            "history journal exceeds 64 MiB"
+        );
         crate::controls::write_atomic(
             &self.directory.join("history.json"),
-            &serde_json::to_vec(&journal)?,
+            &encoded,
             Some(0o600),
             true,
         )?;
@@ -473,6 +484,38 @@ mod tests {
         assert_eq!(report_c["migrated"], true);
         let logical_c = std::path::absolute(&link_c)?;
         assert_eq!(initial(&logical_c, Some(&hist_c), &compiler)?.version, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn record_retains_latest_revision_even_when_single_revision_exceeds_soft_budget() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("rgnix.conf");
+        let hist_dir = dir.path().join("history");
+        std::fs::write(
+            &source,
+            "events {}\nhttp { server { listen 127.0.0.1:18080; location / { return 200 ok; } } }\n",
+        )?;
+        let mut history = History::open(&hist_dir, &source)?;
+        let mut bundle = Bundle::capture(&source)?;
+        // Exceed the 32 MiB soft assets budget with a single revision (33 MiB)
+        // while keeping serialized history.json under the 64 MiB hard file cap.
+        bundle
+            .assets
+            .insert("large-asset".into(), vec![b'a'; 33 * 1024 * 1024]);
+        let mut snap = RuntimeSnapshot::empty(vec![]);
+        snap.version = 1;
+        snap.source_bundle = Some(Arc::new(bundle));
+        history.record(&snap)?;
+        assert_eq!(
+            history.versions(),
+            vec![1],
+            "eviction loop must retain at least the latest revision instead of leaving history empty"
+        );
+        drop(history);
+        let reopened = History::open(&hist_dir, &source)?;
+        assert_eq!(reopened.versions(), vec![1]);
         Ok(())
     }
 }

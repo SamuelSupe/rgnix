@@ -1177,39 +1177,38 @@ pub(crate) fn effective_traffic_policy<'a>(
                     })
         })
         .collect();
-    matching.sort_by_key(|p| {
-        (
-            p.creation_timestamp().is_none(),
-            p.creation_timestamp(),
-            p.namespace(),
-            p.name_any(),
-        )
-    });
+    matching.sort_by(|a, b| super::references::compare_objects(a, b));
     let Some(winner) = matching.first() else {
         return Ok(None);
     };
-    let spec: Spec = serde_json::from_value(winner.data["spec"].clone())
+    let spec = <Spec as Deserialize>::deserialize(&winner.data["spec"])
         .map_err(|e| anyhow::anyhow!("unsupported RoutePolicy: {e}"))?;
     let validated = validate_spec(&spec)?;
     Ok(validated.rollout)
 }
 
 impl Policies {
+    #[cfg(test)]
     pub(crate) fn build(
         resources: &Resources,
         options: &Options,
         updates: &mut Vec<Update>,
     ) -> Self {
+        let empty = std::collections::HashMap::new();
+        let mut scratch = std::collections::HashMap::new();
+        Self::build_cached(resources, options, updates, &empty, &mut scratch)
+    }
+
+    pub(super) fn build_cached(
+        resources: &Resources,
+        options: &Options,
+        updates: &mut Vec<Update>,
+        prev_specs: &super::build::TypedEntries<Spec>,
+        next_specs: &mut super::build::TypedEntries<Spec>,
+    ) -> Self {
         let mut policies: Vec<_> = objects(resources, POLICY_KIND).iter().collect();
         // Timestamped cluster policies strictly sort ahead of untimestamped drafts (CE-13).
-        policies.sort_by_key(|p| {
-            (
-                p.creation_timestamp().is_none(),
-                p.creation_timestamp(),
-                p.namespace(),
-                p.name_any(),
-            )
-        });
+        policies.sort_by(|a, b| super::references::compare_objects(a, b));
         let mut targets = BTreeMap::new();
         for object in policies {
             if !super::references::policy_in_scope(resources, options, object) {
@@ -1217,7 +1216,7 @@ impl Policies {
                 continue;
             }
             let namespace = object.namespace().unwrap_or_default();
-            let parsed = serde_json::from_value::<Spec>(object.data["spec"].clone())
+            let parsed = super::build::parse_spec_cached(object, prev_specs, next_specs)
                 .map_err(|e| anyhow::anyhow!("unsupported RoutePolicy: {e}"))
                 .and_then(|s| validate_spec(&s))
                 .map_err(|e| format!("{e:#}"));
@@ -1298,6 +1297,9 @@ impl Policies {
         kind: &str,
         name: &str,
     ) -> Option<&ScriptSpec> {
+        if self.0.is_empty() {
+            return None;
+        }
         let policy = self
             .0
             .get(&(namespace.into(), kind.into(), name.into()))?
@@ -1318,6 +1320,9 @@ impl Policies {
         ),
         options: &Options,
     ) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
         let (namespace, kind, name) = target;
         let cache_zone = options.cache_zone.as_ref();
         let upload_temp_dir = options.upload_temp_dir.as_deref();

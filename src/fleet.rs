@@ -99,7 +99,9 @@ impl State {
         expected_controls_override: Option<&str>,
     ) -> Option<crate::rollout::Samples> {
         let view = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let age = Utc::now().timestamp() - view["observed_at"].as_i64()?;
+        let age = Utc::now()
+            .timestamp()
+            .checked_sub(view["observed_at"].as_i64()?)?;
         let freshness =
             (rollout.policy.rollback.as_ref()?.window_seconds as i64).min(FRESH_SECONDS);
         if !(0..=freshness).contains(&age) || !view["error"].is_null() {
@@ -123,7 +125,7 @@ impl State {
         let key = rollout.sample_key_at(progress);
         let mut total = crate::rollout::Samples::default();
         for peer in peers {
-            let heartbeat_age = peer["heartbeat_age_seconds"].as_i64()? + age;
+            let heartbeat_age = peer["heartbeat_age_seconds"].as_i64()?.checked_add(age)?;
             let report = &peer["report"];
             let publication_failed = match report.get("publication_failed").and_then(Value::as_bool)
             {
@@ -174,9 +176,6 @@ impl State {
         }
     }
     pub fn begin(&self, digest: String) {
-        if !self.enabled {
-            return;
-        }
         let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
         if local.desired_sha256 != digest {
             local.attempt_at = Utc::now().timestamp();
@@ -184,9 +183,6 @@ impl State {
         local.desired_sha256 = digest;
     }
     pub fn complete(&self, rejection: Option<String>) {
-        if !self.enabled {
-            return;
-        }
         let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
         local.observed_sha256 = local.desired_sha256.clone();
         local.completed_at = Utc::now().timestamp();
@@ -317,6 +313,18 @@ impl State {
 }
 
 pub(crate) fn source_digest<T: Serialize>(source: &T, controls: &str) -> Result<String> {
+    use std::io::Write;
+    #[derive(Debug)]
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     let mut value = serde_json::to_value(source)?;
     fn clean(value: &mut Value) {
         match value {
@@ -343,10 +351,10 @@ pub(crate) fn source_digest<T: Serialize>(source: &T, controls: &str) -> Result<
         }
     }
     clean(&mut value);
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(value, controls))?)
-    ))
+    let mut out = std::io::BufWriter::with_capacity(8192, HashWriter(Sha256::new()));
+    serde_json::to_writer(&mut out, &(value, controls))?;
+    out.flush()?;
+    Ok(format!("{:x}", out.into_inner()?.0.finalize()))
 }
 
 pub(crate) fn start(
@@ -360,10 +368,9 @@ pub(crate) fn start(
 ) {
     tokio::spawn(async move {
         let registry = &shared.telemetry.registry;
-        let active = prometheus::register_int_gauge_with_registry!(
+        let active = prometheus::IntGauge::new(
             "rgnix_fleet_reporting_active",
             "Replica reporting requested or required by staged rollouts",
-            registry
         )
         .unwrap();
         let healthy = prometheus::IntGauge::new(
@@ -400,7 +407,8 @@ pub(crate) fn start(
         )
         .unwrap();
         for metric in [
-            Box::new(healthy.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(active.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(healthy.clone()),
             Box::new(converged.clone()),
             Box::new(observed.clone()),
             Box::new(errors.clone()),
@@ -591,25 +599,29 @@ async fn observe(
         "too many retained replica Leases"
     );
     let now = Utc::now().timestamp();
-    let lease_by_holder: std::collections::HashMap<&str, &Lease> = leases
+    let lease_by_name: std::collections::HashMap<String, &Lease> = leases
         .items
         .iter()
-        .filter_map(|lease| {
-            let holder = lease.spec.as_ref()?.holder_identity.as_deref()?;
-            Some((holder, lease))
-        })
+        .map(|lease| (lease.name_any(), lease))
         .collect();
     let peers: Vec<_> = pods.items.iter().filter(|p| p.metadata.deletion_timestamp.is_none()
         && !p.status.as_ref().and_then(|s| s.phase.as_deref()).is_some_and(|v| v == "Failed" || v == "Succeeded"))
         .map(|pod| {
             let peer = pod.metadata.uid.as_deref().and_then(|uid| {
-                let lease = lease_by_holder.get(uid)?;
+                let expected_lease = format!(
+                    "rgnix-replica-{}",
+                    &format!("{:x}", Sha256::digest(format!("{scope}/{uid}")))[..32]
+                );
+                let lease = lease_by_name.get(&expected_lease)?;
                 let spec = lease.spec.as_ref()?;
+                if spec.holder_identity.as_deref() != Some(uid) {
+                    return None;
+                }
                 let text = lease.annotations().get(REPORT)?;
                 if text.len() > 192 * 1024 { return None; }
                 let peer: Report = serde_json::from_str(text).ok()?;
                 if peer.pod_uid != uid { return None; }
-                Some((peer, now - spec.renew_time.as_ref()?.0.timestamp()))
+                Some((peer, now.checked_sub(spec.renew_time.as_ref()?.0.timestamp())?))
             });
             let ready = pod.status.as_ref().and_then(|s| s.conditions.as_ref()).is_some_and(|cs| cs.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
             let state = match &peer {
@@ -730,6 +742,18 @@ mod tests {
         model::RuntimeSnapshot,
         rollout::{Policy, Progress},
     };
+
+    #[test]
+    fn auto_activated_staged_rollout_records_local_digests_without_report_replicas_flag() {
+        let shared = ready_shared(Some("a".repeat(64)));
+        let fleet = State::new(false);
+        fleet.begin("desired-sha".into());
+        fleet.complete(None);
+        let report = fleet.report(&shared, "pod-uid-1".into());
+        assert_eq!(report.local.desired_sha256, "desired-sha");
+        assert_eq!(report.local.observed_sha256, "desired-sha");
+        assert_eq!(fleet.confirmed_replicas("active", "controls"), 1);
+    }
 
     #[test]
     fn policy_replica_counts_require_distinct_fresh_matching_publications() {

@@ -20,6 +20,40 @@ pub(super) fn text<'a>(value: &'a Value, name: &str, fallback: &'a str) -> &'a s
     value.get(name).and_then(Value::as_str).unwrap_or(fallback)
 }
 
+/// Zero-allocation canonical Kubernetes object ordering:
+/// timestamped cluster objects sort ahead of untimestamped drafts, then by
+/// `(creationTimestamp, namespace, name_any)`.
+pub(super) fn compare_objects(a: &DynamicObject, b: &DynamicObject) -> std::cmp::Ordering {
+    let a_name = a
+        .metadata
+        .name
+        .as_deref()
+        .or(a.metadata.generate_name.as_deref())
+        .unwrap_or("");
+    let b_name = b
+        .metadata
+        .name
+        .as_deref()
+        .or(b.metadata.generate_name.as_deref())
+        .unwrap_or("");
+    a.metadata
+        .creation_timestamp
+        .is_none()
+        .cmp(&b.metadata.creation_timestamp.is_none())
+        .then_with(|| {
+            a.metadata
+                .creation_timestamp
+                .cmp(&b.metadata.creation_timestamp)
+        })
+        .then_with(|| {
+            a.metadata
+                .namespace
+                .as_deref()
+                .cmp(&b.metadata.namespace.as_deref())
+        })
+        .then_with(|| a_name.cmp(b_name))
+}
+
 pub(super) fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
     let targets = candidate.data["spec"]["targetRefs"].as_array()?;
     if targets.len() != 1 {
@@ -64,7 +98,10 @@ pub(super) fn policy_in_scope(
         return true;
     };
     let parents: Vec<super::spec::Reference> =
-        serde_json::from_value(route.data["spec"]["parentRefs"].clone()).unwrap_or_default();
+        <Vec<super::spec::Reference> as serde::Deserialize>::deserialize(
+            &route.data["spec"]["parentRefs"],
+        )
+        .unwrap_or_default();
     parents.is_empty()
         || parents
             .iter()

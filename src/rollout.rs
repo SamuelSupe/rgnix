@@ -439,21 +439,12 @@ impl Rollouts {
     pub fn rollback_status_for(&self, kind: &str, owner: &str) -> Option<String> {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         for state in states.values() {
-            if state.kind == kind
+            if Arc::strong_count(state) > 1
+                && state.kind == kind
                 && state.owner == owner
-                && state.rolled_back_flag.load(Ordering::Acquire)
+                && let Some(reason) = state.rollback_reason()
             {
-                let reason = state
-                    .window
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .reason
-                    .clone();
-                return Some(if reason.is_empty() {
-                    "automatic rollback triggered".into()
-                } else {
-                    reason
-                });
+                return Some(reason);
             }
         }
         None
@@ -552,6 +543,22 @@ impl Rollouts {
 impl State {
     pub(crate) fn rolled_back(&self) -> bool {
         self.rolled_back_flag.load(Ordering::Acquire)
+    }
+    pub(crate) fn rollback_reason(&self) -> Option<String> {
+        if !self.rolled_back_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let reason = self
+            .window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reason
+            .clone();
+        Some(if reason.is_empty() {
+            "automatic rollback triggered".into()
+        } else {
+            reason
+        })
     }
     pub fn is_expired(&self) -> bool {
         let Some(exp) = self.expires_at_unix else {

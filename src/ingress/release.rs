@@ -400,12 +400,12 @@ async fn reconcile(
     if published.is_empty() {
         return;
     }
-    let leader = matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true));
+    let mut leader = matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true));
     let mut renewed = std::time::Instant::now();
     for ingress in ingresses {
-        if renewed.elapsed() >= Duration::from_secs(10) {
+        if leader && renewed.elapsed() >= Duration::from_secs(10) {
             if !matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true)) {
-                break;
+                leader = false;
             }
             renewed = std::time::Instant::now();
         }

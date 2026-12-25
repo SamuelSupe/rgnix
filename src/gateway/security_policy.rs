@@ -76,8 +76,8 @@ impl Spec {
     }
 }
 
-type RouteTarget = (String, String, String);
 type Slot = std::result::Result<Validated, String>;
+type RouteMap = BTreeMap<String, BTreeMap<String, BTreeMap<String, Slot>>>;
 
 struct Validated {
     template: Arc<DefenseTemplate>,
@@ -88,7 +88,7 @@ struct Validated {
 }
 pub(crate) struct Policies {
     gateway: Option<Slot>,
-    routes: BTreeMap<RouteTarget, Slot>,
+    routes: RouteMap,
 }
 
 type ServiceBinding = (String, Arc<crate::backend::Backend>);
@@ -246,20 +246,32 @@ impl Sink<'_> {
 }
 
 impl Policies {
+    #[cfg(test)]
     pub(crate) fn build(
         res: &Resources,
         opt: &Options,
         bidx: &crate::ingress::BackendResources<'_>,
         upd: &mut Vec<Update>,
     ) -> Self {
+        let empty = std::collections::HashMap::new();
+        let mut scratch = std::collections::HashMap::new();
+        Self::build_cached(res, opt, bidx, upd, &empty, &mut scratch)
+    }
+
+    pub(super) fn build_cached(
+        res: &Resources,
+        opt: &Options,
+        bidx: &crate::ingress::BackendResources<'_>,
+        upd: &mut Vec<Update>,
+        prev_specs: &super::build::TypedEntries<Spec>,
+        next_specs: &mut super::build::TypedEntries<Spec>,
+    ) -> Self {
         let mut templates = DefenseTemplates::default();
         let mut sink = Sink { upd, opt };
         let mut items: Vec<_> = objects(res, SECURITY_POLICY_KIND).iter().collect();
-        items.sort_by_key(|o| {
-            let ts = o.creation_timestamp();
-            (ts.is_none(), ts, o.namespace(), o.name_any())
-        });
-        let (mut gw, mut routes, mut deferred) = (None, BTreeMap::new(), Vec::new());
+        items.sort_by(|a, b| super::references::compare_objects(a, b));
+        let (mut gw, mut routes, mut deferred): (Option<Slot>, RouteMap, Vec<_>) =
+            (None, BTreeMap::new(), Vec::new());
 
         for obj in items {
             if !super::references::policy_in_scope(res, opt, obj) {
@@ -267,7 +279,7 @@ impl Policies {
                 continue;
             }
             let ns = obj.namespace().unwrap_or_default();
-            let spec: Spec = match serde_json::from_value(obj.data["spec"].clone()) {
+            let spec = match super::build::parse_spec_cached(obj, prev_specs, next_specs) {
                 Ok(s) => s,
                 Err(e) => {
                     sink.emit(obj, "Invalid", &format!("invalid spec: {e}"), None);
@@ -308,7 +320,11 @@ impl Policies {
             } else {
                 let ro = find(res, kind, &ns, &t.name);
                 let key = (ns.clone(), kind.to_owned(), t.name.clone());
-                if routes.contains_key(&key) || deferred.iter().any(|(k, _, _)| k == &key) {
+                let exists = routes
+                    .get(&key.0)
+                    .and_then(|m| m.get(&key.1))
+                    .is_some_and(|m| m.contains_key(&key.2));
+                if exists || deferred.iter().any(|(k, _, _)| k == &key) {
                     sink.emit(
                         obj,
                         "Conflicted",
@@ -329,7 +345,12 @@ impl Policies {
             if let Some(m) = &gw_err {
                 let msg = format!("Gateway SecurityPolicy invalid (fail-closed): {m}");
                 sink.emit(&obj, "GatewayPolicyInvalid", &msg, None);
-                routes.insert(key, Err(msg));
+                routes
+                    .entry(key.0)
+                    .or_default()
+                    .entry(key.1)
+                    .or_default()
+                    .insert(key.2, Err(msg));
                 continue;
             }
             let r = prepare(
@@ -341,7 +362,13 @@ impl Policies {
                 &mut templates,
                 sink.upd.len(),
             );
-            routes.insert(key, sink.finish(&obj, "Route SecurityPolicy accepted", r));
+            let slot = sink.finish(&obj, "Route SecurityPolicy accepted", r);
+            routes
+                .entry(key.0)
+                .or_default()
+                .entry(key.1)
+                .or_default()
+                .insert(key.2, slot);
         }
         Self {
             gateway: gw,
@@ -358,8 +385,15 @@ impl Policies {
         updates: &mut [Update],
         snap: &mut BTreeMap<String, Arc<crate::backend::Backend>>,
     ) -> Result<Option<Arc<CompiledDefense>>> {
-        let key = (rns.to_owned(), rkind.to_owned(), rname.to_owned());
-        let Some(v) = (match (self.gateway.as_ref(), self.routes.get(&key)) {
+        if self.gateway.is_none() && self.routes.is_empty() {
+            return Ok(None);
+        }
+        let route_slot = self
+            .routes
+            .get(rns)
+            .and_then(|m| m.get(rkind))
+            .and_then(|m| m.get(rname));
+        let Some(v) = (match (self.gateway.as_ref(), route_slot) {
             (_, Some(Err(m))) => bail!("SecurityPolicy invalid (fail-closed): {m}"),
             (Some(Err(m)), _) => bail!("Gateway SecurityPolicy invalid (fail-closed): {m}"),
             (_, Some(Ok(r))) => Some(r),

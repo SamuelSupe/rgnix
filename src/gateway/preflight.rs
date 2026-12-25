@@ -54,11 +54,17 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
     Ok(&types.kind)
 }
 
+struct ConfigMapPolicyRef {
+    policy_kind: &'static str,
+    policy_name: String,
+    target: Option<(String, String)>,
+}
+
 fn referencing_policies_for_configmap(
     resources: &Resources,
     namespace: &str,
     cm_name: &str,
-) -> Vec<(String, String, String)> {
+) -> Vec<ConfigMapPolicyRef> {
     let mut targets = Vec::new();
     for obj in super::references::objects(resources, super::route_policy::POLICY_KIND) {
         if obj.namespace().as_deref() != Some(namespace) {
@@ -67,10 +73,31 @@ fn referencing_policies_for_configmap(
         let script = &obj.data["spec"]["script"];
         let refs_script = script["configMapRef"].as_str() == Some(cm_name);
         let refs_cfg = script["configRef"]["configMapRef"].as_str() == Some(cm_name);
-        if (refs_script || refs_cfg)
-            && let Some((t_kind, t_name)) = policy_target(obj)
-        {
-            targets.push((obj.name_any(), t_kind, t_name));
+        if refs_script || refs_cfg {
+            targets.push(ConfigMapPolicyRef {
+                policy_kind: super::route_policy::POLICY_KIND,
+                policy_name: obj.name_any(),
+                target: policy_target(obj),
+            });
+        }
+    }
+    for obj in super::references::objects(resources, super::security_policy::SECURITY_POLICY_KIND) {
+        if obj.namespace().as_deref() != Some(namespace) {
+            continue;
+        }
+        let refs_decoy = obj.data["spec"]["deception"]["decoys"]
+            .as_array()
+            .is_some_and(|decoys| {
+                decoys
+                    .iter()
+                    .any(|decoy| decoy["bodyConfigMapRef"]["name"].as_str() == Some(cm_name))
+            });
+        if refs_decoy {
+            targets.push(ConfigMapPolicyRef {
+                policy_kind: super::security_policy::SECURITY_POLICY_KIND,
+                policy_name: obj.name_any(),
+                target: policy_target(obj),
+            });
         }
     }
     targets
@@ -95,15 +122,25 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
     if kind == "ConfigMap" {
         let cm_name = candidate.name_any();
         let refs = referencing_policies_for_configmap(&input.resources, &namespace, &cm_name);
-        return Ok(refs.iter().any(|(_, t_kind, t_name)| {
-            find(&input.resources, t_kind, &namespace, t_name).is_some_and(|route_obj| {
-                let parents: Vec<super::spec::Reference> =
-                    serde_json::from_value(route_obj.data["spec"]["parentRefs"].clone())
+        return Ok(refs.iter().any(|r| {
+            if let Some((t_kind, t_name)) = &r.target {
+                if t_kind == "Gateway" {
+                    return namespace == input.options.namespace && t_name == &input.options.name;
+                }
+                find(&input.resources, t_kind, &namespace, t_name).is_some_and(|route_obj| {
+                    let parents: Vec<super::spec::Reference> =
+                        <Vec<super::spec::Reference> as serde::Deserialize>::deserialize(
+                            &route_obj.data["spec"]["parentRefs"],
+                        )
                         .unwrap_or_default();
-                parents
-                    .iter()
-                    .any(|p| build::parent_targets(p, &namespace, &input.options))
-            })
+                    parents
+                        .iter()
+                        .any(|p| build::parent_targets(p, &namespace, &input.options))
+                })
+            } else {
+                find(&input.resources, r.policy_kind, &namespace, &r.policy_name)
+                    .is_some_and(|obj| policy_in_scope(&input.resources, &input.options, obj))
+            }
         }));
     }
     if kind == super::route_policy::POLICY_KIND
@@ -112,7 +149,10 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
         return Ok(policy_in_scope(&input.resources, &input.options, candidate));
     }
     let parents: Vec<super::spec::Reference> =
-        serde_json::from_value(candidate.data["spec"]["parentRefs"].clone()).unwrap_or_default();
+        <Vec<super::spec::Reference> as serde::Deserialize>::deserialize(
+            &candidate.data["spec"]["parentRefs"],
+        )
+        .unwrap_or_default();
     Ok(parents
         .iter()
         .any(|p| build::parent_targets(p, &namespace, &input.options)))
@@ -150,11 +190,11 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         "namespace/name is required"
     );
     if kind == super::route_policy::POLICY_KIND {
-        serde_json::from_value::<super::route_policy::Spec>(candidate.data["spec"].clone())?;
+        <super::route_policy::Spec as serde::Deserialize>::deserialize(&candidate.data["spec"])?;
     } else if kind == super::security_policy::SECURITY_POLICY_KIND {
-        serde_json::from_value::<super::security_policy::Spec>(candidate.data["spec"].clone())?;
+        <super::security_policy::Spec as serde::Deserialize>::deserialize(&candidate.data["spec"])?;
     } else if kind != "Gateway" && kind != "ConfigMap" {
-        serde_json::from_value::<RouteSpec>(candidate.data["spec"].clone())?;
+        <RouteSpec as serde::Deserialize>::deserialize(&candidate.data["spec"])?;
     }
     if let Some(previous) = find(&input.resources, &kind, &namespace, &name) {
         candidate.metadata.uid = previous.uid();
@@ -176,17 +216,19 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         policy_target(&candidate).filter(|(k, _)| k != "Gateway")
     } else if kind == "ConfigMap" {
         cm_targets
-            .first()
-            .map(|(_, t_kind, t_name)| (t_kind.clone(), t_name.clone()))
+            .iter()
+            .find_map(|r| r.target.as_ref().filter(|(k, _)| k != "Gateway").cloned())
     } else {
         None
     };
     let mut history = Arc::unwrap_or_clone(input.history);
     history.strict.clear();
     if kind == "ConfigMap" {
-        for (_, t_kind, t_name) in &cm_targets {
-            if let Some(uid) =
-                find(&input.resources, t_kind, &namespace, t_name).and_then(|obj| obj.uid())
+        for r in &cm_targets {
+            if let Some((t_kind, t_name)) = &r.target
+                && t_kind != "Gateway"
+                && let Some(uid) =
+                    find(&input.resources, t_kind, &namespace, t_name).and_then(|obj| obj.uid())
             {
                 history.strict.insert(uid);
             }
@@ -221,10 +263,15 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
             }
             collect_errors(&update.status, &mut errors);
         } else if kind == "ConfigMap"
-            && cm_targets.iter().any(|(_, t_kind, t_name)| {
-                update.kind == t_kind.as_str()
+            && cm_targets.iter().any(|r| {
+                (update.kind == r.policy_kind
                     && update.object.namespace().as_deref() == Some(&namespace)
-                    && update.object.name_any() == *t_name
+                    && update.object.name_any() == r.policy_name)
+                    || r.target.as_ref().is_some_and(|(t_kind, t_name)| {
+                        update.kind == t_kind.as_str()
+                            && update.object.namespace().as_deref() == Some(&namespace)
+                            && update.object.name_any() == *t_name
+                    })
             })
         {
             reported = true;
@@ -262,5 +309,114 @@ fn collect_errors(value: &Value, errors: &mut Vec<Value>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configmap_preflight_validates_security_policy_decoy_body_configmap_ref() {
+        let mut resources = Resources::new();
+        let dyn_obj = |v: Value| Arc::new(serde_json::from_value::<DynamicObject>(v).unwrap());
+        resources.insert(
+            "GatewayClass".into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": {"name": "rgnix", "uid": "gc-1"},
+                "spec": {"controllerName": super::super::CONTROLLER}
+            }))],
+        );
+        resources.insert(
+            "Gateway".into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+                "spec": {
+                    "gatewayClassName": "rgnix",
+                    "listeners": [{"name": "http", "protocol": "HTTP", "port": 80}]
+                }
+            }))],
+        );
+        resources.insert(
+            super::super::security_policy::SECURITY_POLICY_KIND.into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "gw-sec", "namespace": "edge", "uid": "sp-1"},
+                "spec": {
+                    "targetRefs": [{"kind": "Gateway", "name": "edge"}],
+                    "mode": "observe",
+                    "deception": {
+                        "decoys": [{
+                            "name": "env-decoy",
+                            "matchPaths": ["/.env"],
+                            "bodyConfigMapRef": {"name": "decoy-cm", "key": "body.txt"}
+                        }]
+                    }
+                }
+            }))],
+        );
+        resources.insert(
+            "ConfigMap".into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "decoy-cm", "namespace": "edge", "uid": "cm-1"},
+                "data": {"body.txt": "FAKE=1"}
+            }))],
+        );
+        let options = Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec![],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "pod-0".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        };
+        let shared = Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![
+            crate::model::Listener {
+                address: "127.0.0.1:18080".parse().unwrap(),
+                tls: false,
+                http2: true,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+        ]));
+        *shared.gateway_preview.lock().unwrap() = Some(PreviewInput::for_test(options, resources));
+
+        let valid_cm: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "decoy-cm", "namespace": "edge"},
+            "data": {"body.txt": "UPDATED_FAKE=2"}
+        }))
+        .unwrap();
+        assert!(managed(&shared, &valid_cm).unwrap());
+        let ok_res = validate(&shared, valid_cm).unwrap();
+        assert_eq!(ok_res["valid"], true, "expected valid preflight: {ok_res}");
+
+        let missing_key_cm: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "decoy-cm", "namespace": "edge"},
+            "data": {"wrong.txt": "oops"}
+        }))
+        .unwrap();
+        let bad_res = validate(&shared, missing_key_cm).unwrap();
+        assert_eq!(
+            bad_res["valid"], false,
+            "missing decoy ConfigMap key must fail preflight: {bad_res}"
+        );
     }
 }

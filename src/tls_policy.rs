@@ -512,16 +512,28 @@ pub fn init_crypto_provider() {
 
 /// Normalize any OpenSSL or rustls group name to a bounded telemetry label (cardinality <= 9).
 pub fn normalize_kx_group_label(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "x25519mlkem768" => "X25519MLKEM768",
-        "secp256r1mlkem768" => "SecP256r1MLKEM768",
-        "secp384r1mlkem1024" => "SecP384r1MLKEM1024",
-        "mlkem768" => "MLKEM768",
-        "mlkem1024" => "MLKEM1024",
-        "x25519" => "X25519",
-        "secp256r1" | "p-256" | "prime256v1" => "secp256r1",
-        "secp384r1" | "p-384" => "secp384r1",
-        _ => "other",
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("x25519mlkem768") {
+        "X25519MLKEM768"
+    } else if trimmed.eq_ignore_ascii_case("secp256r1mlkem768") {
+        "SecP256r1MLKEM768"
+    } else if trimmed.eq_ignore_ascii_case("secp384r1mlkem1024") {
+        "SecP384r1MLKEM1024"
+    } else if trimmed.eq_ignore_ascii_case("mlkem768") {
+        "MLKEM768"
+    } else if trimmed.eq_ignore_ascii_case("mlkem1024") {
+        "MLKEM1024"
+    } else if trimmed.eq_ignore_ascii_case("x25519") {
+        "X25519"
+    } else if trimmed.eq_ignore_ascii_case("secp256r1")
+        || trimmed.eq_ignore_ascii_case("p-256")
+        || trimmed.eq_ignore_ascii_case("prime256v1")
+    {
+        "secp256r1"
+    } else if trimmed.eq_ignore_ascii_case("secp384r1") || trimmed.eq_ignore_ascii_case("p-384") {
+        "secp384r1"
+    } else {
+        "other"
     }
 }
 

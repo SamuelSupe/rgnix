@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -140,7 +141,14 @@ impl Rule {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompiledHeaders {
+    pub(crate) remove: Vec<http::header::HeaderName>,
+    pub(crate) set: Vec<(http::header::HeaderName, http::HeaderValue)>,
+    pub(crate) add: Vec<(http::header::HeaderName, http::HeaderValue)>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Headers {
     #[serde(default)]
@@ -149,6 +157,13 @@ pub struct Headers {
     pub add: Vec<Header>,
     #[serde(default)]
     pub remove: Vec<String>,
+    #[serde(skip)]
+    pub(crate) compiled: Option<Arc<CompiledHeaders>>,
+}
+impl PartialEq for Headers {
+    fn eq(&self, other: &Self) -> bool {
+        self.set == other.set && self.add == other.add && self.remove == other.remove
+    }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

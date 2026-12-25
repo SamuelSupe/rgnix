@@ -22,13 +22,34 @@ use std::{
     sync::Arc,
 };
 
-type TypedEntries<T> = HashMap<usize, (Arc<DynamicObject>, Arc<T>)>;
+pub(super) type TypedEntries<T> = HashMap<usize, (Arc<DynamicObject>, Arc<T>)>;
 
 #[derive(Clone, Default)]
 struct TypedCache {
     services: TypedEntries<Service>,
     slices: TypedEntries<EndpointSlice>,
     secrets: TypedEntries<Secret>,
+    routes: TypedEntries<RouteSpec>,
+    route_policies: TypedEntries<super::route_policy::Spec>,
+    security_policies: TypedEntries<super::security_policy::Spec>,
+}
+
+pub(super) fn parse_spec_cached<T: serde::de::DeserializeOwned>(
+    obj: &Arc<DynamicObject>,
+    prev: &TypedEntries<T>,
+    next: &mut TypedEntries<T>,
+) -> std::result::Result<Arc<T>, serde_json::Error> {
+    let key = Arc::as_ptr(obj) as usize;
+    if let Some((cached_dyn, cached_typed)) = prev.get(&key)
+        && Arc::ptr_eq(cached_dyn, obj)
+    {
+        next.insert(key, (cached_dyn.clone(), cached_typed.clone()));
+        return Ok(cached_typed.clone());
+    }
+    let parsed = T::deserialize(&obj.data["spec"])?;
+    let arc = Arc::new(parsed);
+    next.insert(key, (obj.clone(), arc.clone()));
+    Ok(arc)
 }
 
 fn convert_cached<T: serde::de::DeserializeOwned>(
@@ -71,7 +92,7 @@ struct GoodScript {
     format: crate::script::PluginFormat,
     artifact_url: String,
     artifact_sha256: String,
-    spec: RouteSpec,
+    spec: Arc<RouteSpec>,
     script: Arc<CompiledScript>,
     source_bytes: usize,
     annotations: BTreeMap<String, String>,
@@ -237,12 +258,12 @@ fn extract_public_key_pem(resources: &Resources, ns: &str, name: &str) -> Result
 fn script(
     resources: &Resources,
     object: &DynamicObject,
-    mut spec: RouteSpec,
+    mut spec: Arc<RouteSpec>,
     shared: &Shared,
     history: &mut History,
     quota: Option<&crate::tenancy::Quota>,
     owner: (&Options, &str, Option<&super::route_policy::ScriptSpec>),
-) -> Result<(RouteSpec, Option<Arc<CompiledScript>>, bool)> {
+) -> Result<(Arc<RouteSpec>, Option<Arc<CompiledScript>>, bool)> {
     let uid = object.uid().unwrap_or_default();
     let ns = object.namespace().unwrap_or_default();
     let ann_ref = object.annotations().get("rgnix.io/script").cloned();
@@ -316,7 +337,7 @@ fn script(
                             format: crate::script::PluginFormat::Wasm,
                             artifact_url: accepted.artifact_url.clone(),
                             artifact_sha256: accepted.artifact_sha256.clone(),
-                            spec: accepted.spec.clone(),
+                            spec: Arc::new(accepted.spec.clone()),
                             script,
                             source_bytes: cached_bytes.len(),
                             annotations: accepted.annotations.clone(),
@@ -364,7 +385,7 @@ fn script(
                         .config
                         .as_ref()
                         .and_then(|c| serde_json::to_string(c).ok()),
-                    spec: spec.clone(),
+                    spec: (*spec).clone(),
                     annotations: super::checkpoint::annotations(object),
                 };
                 let accepted = match history.scripts.get(&uid) {
@@ -465,7 +486,7 @@ fn script(
                         format: accepted.format,
                         artifact_url: String::new(),
                         artifact_sha256: String::new(),
-                        spec: accepted.spec.clone(),
+                        spec: Arc::new(accepted.spec.clone()),
                         script,
                         source_bytes: accepted_bytes.len(),
                         annotations: accepted.annotations.clone(),
@@ -541,7 +562,7 @@ fn script(
                     .2
                     .and_then(|s| s.config.as_ref())
                     .and_then(|c| serde_json::to_string(c).ok()),
-                spec: spec.clone(),
+                spec: (*spec).clone(),
                 annotations: super::checkpoint::annotations(object),
             };
             let accepted = match history.scripts.get(&uid) {
@@ -841,11 +862,12 @@ pub(crate) fn build(
         convert_cached(objects(resources, "EndpointSlice"), &history.typed.slices);
     let (secrets, next_secrets) =
         convert_cached(objects(resources, "Secret"), &history.typed.secrets);
-    history.typed = TypedCache {
-        services: next_services,
-        slices: next_slices,
-        secrets: next_secrets,
-    };
+    let prev_routes = std::mem::take(&mut history.typed.routes);
+    let prev_route_policies = std::mem::take(&mut history.typed.route_policies);
+    let prev_security_policies = std::mem::take(&mut history.typed.security_policies);
+    let mut next_routes = HashMap::with_capacity(prev_routes.len());
+    let mut next_route_policies = HashMap::with_capacity(prev_route_policies.len());
+    let mut next_security_policies = HashMap::with_capacity(prev_security_policies.len());
     let dependencies = crate::ingress::Resources {
         ingresses: vec![],
         classes: vec![],
@@ -858,15 +880,27 @@ pub(crate) fn build(
         crate::ingress::BackendResources::new(&dependencies.services, &dependencies.slices)
             .with_secrets(&dependencies.secrets);
     let tls_policies = super::tls_policy::Policies::build(resources, options, &mut updates);
-    let route_policies = super::route_policy::Policies::build(resources, options, &mut updates);
+    let route_policies = super::route_policy::Policies::build_cached(
+        resources,
+        options,
+        &mut updates,
+        &prev_route_policies,
+        &mut next_route_policies,
+    );
     let (peer_ips, budget_replicas) = ready_gateway_peers(
         &dependencies.slices,
         &options.publish_namespace,
         &options.publish_service,
     );
     shared.taint_gossip.update_k8s_peers(&peer_ips);
-    let security_policies =
-        super::security_policy::Policies::build(resources, options, &backend_index, &mut updates);
+    let security_policies = super::security_policy::Policies::build_cached(
+        resources,
+        options,
+        &backend_index,
+        &mut updates,
+        &prev_security_policies,
+        &mut next_security_policies,
+    );
     let mut policy_observations = PolicyObservations::new();
     let controls = shared.controls.active.load_full();
     let tenants = controls.tenant_policy.as_ref();
@@ -880,28 +914,28 @@ pub(crate) fn build(
         .flat_map(|kind| objects(resources, kind).iter().map(move |o| (kind, o)))
         .collect();
     // Timestamped cluster routes strictly sort ahead of untimestamped drafts (CE-20).
-    route_objects.sort_by_key(|(_, o)| {
-        (
-            o.creation_timestamp().is_none(),
-            o.creation_timestamp(),
-            o.namespace(),
-            o.name_any(),
-        )
-    });
+    route_objects.sort_by(|(_, a), (_, b)| super::references::compare_objects(a, b));
     for (kind, object) in route_objects {
         let ns = object.namespace().unwrap_or_default();
-        let parsed = serde_json::from_value::<RouteSpec>(object.data["spec"].clone());
-        let raw_parents: Vec<Reference> = parsed
-            .as_ref()
-            .map(|s| s.parent_refs.clone())
-            .unwrap_or_else(|_| {
-                serde_json::from_value(object.data["spec"]["parentRefs"].clone())
-                    .unwrap_or_default()
-            });
-        let parents: Vec<_> = raw_parents
-            .into_iter()
-            .filter(|p| parent_targets(p, &ns, options))
-            .collect();
+        let parsed = parse_spec_cached(object, &prev_routes, &mut next_routes);
+        let fallback_parents: Vec<Reference>;
+        let parents: Vec<&Reference> = match &parsed {
+            Ok(spec) => spec
+                .parent_refs
+                .iter()
+                .filter(|p| parent_targets(p, &ns, options))
+                .collect(),
+            Err(_) => {
+                fallback_parents = <Vec<Reference> as serde::Deserialize>::deserialize(
+                    &object.data["spec"]["parentRefs"],
+                )
+                .unwrap_or_default();
+                fallback_parents
+                    .iter()
+                    .filter(|p| parent_targets(p, &ns, options))
+                    .collect()
+            }
+        };
         if parents.is_empty() {
             if object.data["status"]["parents"]
                 .as_array()
@@ -1003,7 +1037,10 @@ pub(crate) fn build(
                 tenants.is_none() || quota.is_some(),
                 "namespace denied by administrator policy"
             );
-            let spec = parsed?;
+            let spec = parsed
+                .as_ref()
+                .map(Arc::clone)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             ensure!(
                 spec.rules.len() <= 64
                     && spec.hostnames.len() <= 16
@@ -1034,32 +1071,6 @@ pub(crate) fn build(
                     )?;
                 }
             }
-            // Validate quota, path matchers, AND rule filters before arming fail-closed
-            // `rejected_spec` so over-quota or malformed routes cannot inject entries or panic.
-            let initial_within_quota = within_quota(&spec, &counts);
-            let initial_rules_valid = spec.rules.iter().all(|rule| {
-                rule.matches
-                    .iter()
-                    .cloned()
-                    .chain(if rule.matches.is_empty() {
-                        Some(Default::default())
-                    } else {
-                        None
-                    })
-                    .all(|m| {
-                        m.path_match(kind == "GRPCRoute").is_ok_and(|path| {
-                            routes::filters(
-                                rule,
-                                80,
-                                matches!(
-                                    path,
-                                    PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
-                                ),
-                            )
-                            .is_ok()
-                        })
-                    })
-            });
             let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
             // Fail closed before `script()` ONLY when the route carries a RoutePolicy script
             // dependency or explicit auth annotations; an ordinary `rgnix.io/script` route
@@ -1075,8 +1086,35 @@ pub(crate) fn build(
                             | "rgnix.io/jwt-jwks-url"
                     )
                 });
-            if initial_within_quota && initial_rules_valid && has_policy_or_auth {
-                rejected_spec = Some(spec.clone());
+            // Validate quota, path matchers, AND rule filters before arming fail-closed
+            // `rejected_spec` so over-quota or malformed routes cannot inject entries or panic.
+            if has_policy_or_auth && within_quota(&spec, &counts) {
+                let initial_rules_valid = spec.rules.iter().all(|rule| {
+                    rule.matches
+                        .iter()
+                        .cloned()
+                        .chain(if rule.matches.is_empty() {
+                            Some(Default::default())
+                        } else {
+                            None
+                        })
+                        .all(|m| {
+                            m.path_match(kind == "GRPCRoute").is_ok_and(|path| {
+                                routes::filters(
+                                    rule,
+                                    80,
+                                    matches!(
+                                        path,
+                                        PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
+                                    ),
+                                )
+                                .is_ok()
+                            })
+                        })
+                });
+                if initial_rules_valid {
+                    rejected_spec = Some(spec.clone());
+                }
             }
             let (plugin_config, raw_params_val) = if let Some(ps) = policy_script {
                 let inline_val = ps.config.clone().unwrap_or_else(|| json!({}));
@@ -1148,10 +1186,16 @@ pub(crate) fn build(
                 within_quota(&spec, &counts),
                 "namespace configuration quota exceeded"
             );
-            let mut accepted_object = (**object).clone();
-            if retained && let Some(previous) = history.scripts.get(&uid) {
-                accepted_object.metadata.annotations = Some(previous.annotations.clone());
-            }
+            let accepted_object: std::borrow::Cow<'_, DynamicObject> =
+                if retained && let Some(previous) = history.scripts.get(&uid) {
+                    let mut cloned = (**object).clone();
+                    cloned.metadata.annotations = Some(previous.annotations.clone());
+                    std::borrow::Cow::Owned(cloned)
+                } else {
+                    std::borrow::Cow::Borrowed(object.as_ref())
+                };
+            let mut compiled_rules: Vec<Vec<(super::spec::Match, PathMatch, routes::Policy)>> =
+                Vec::with_capacity(spec.rules.len());
             for rule in &spec.rules {
                 ensure!(
                     kind != "GRPCRoute" || rule.timeouts.is_none(),
@@ -1174,6 +1218,7 @@ pub(crate) fn build(
                         .is_none_or(crate::tenancy::namespace_name),
                     "invalid rule name"
                 );
+                let mut compiled_matches = Vec::with_capacity(rule.matches.len().max(1));
                 for matcher in rule
                     .matches
                     .iter()
@@ -1185,7 +1230,7 @@ pub(crate) fn build(
                     })
                 {
                     let path = matcher.path_match(kind == "GRPCRoute")?;
-                    routes::filters(
+                    let policy = routes::filters(
                         rule,
                         80,
                         matches!(
@@ -1193,7 +1238,9 @@ pub(crate) fn build(
                             PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
                         ),
                     )?;
+                    compiled_matches.push((matcher, path, policy));
                 }
+                compiled_rules.push(compiled_matches);
             }
             // An unavailable auth dependency must not expose a broader unauthenticated route.
             rejected_spec = Some(spec.clone());
@@ -1235,38 +1282,40 @@ pub(crate) fn build(
             if let Some(guard) = settings.experiment.mirror_guard.as_mut() {
                 guard.scale_for_replicas(budget_replicas);
             }
-            let mut declared_backends = BTreeSet::new();
-            for rule in &spec.rules {
-                for b in &rule.backend_refs {
-                    if let Some(port) = b.port {
-                        let b_ns = b.namespace.as_deref().unwrap_or(&ns);
-                        declared_backends.insert(format!("{b_ns}/{}:{port}", b.name));
-                        if b_ns == ns {
-                            declared_backends.insert(format!("{}:{port}", b.name));
+            if settings.script_policy.fallback_backend.is_some() || raw_params_val.is_some() {
+                let mut declared_backends = BTreeSet::new();
+                for rule in &spec.rules {
+                    for b in &rule.backend_refs {
+                        if let Some(port) = b.port {
+                            let b_ns = b.namespace.as_deref().unwrap_or(&ns);
+                            declared_backends.insert(format!("{b_ns}/{}:{port}", b.name));
+                            if b_ns == ns {
+                                declared_backends.insert(format!("{}:{port}", b.name));
+                            }
                         }
                     }
                 }
-            }
-            if let Some(fb) = settings.script_policy.fallback_backend.as_deref() {
-                ensure!(
-                    declared_backends.contains(fb),
-                    "RoutePolicy script.fallbackBackend {fb:?} is not a declared backendRef in this route"
-                );
-            }
-            if let Some(params_val) = &raw_params_val
-                && let Some(decl) =
-                    crate::model::DeclarativeExperiment::from_params_value(params_val)?
-            {
-                decl.validate_against(&settings.script_policy.capabilities, |b| {
-                    declared_backends.contains(b)
-                })?;
-                if decl.needs_body {
+                if let Some(fb) = settings.script_policy.fallback_backend.as_deref() {
                     ensure!(
-                        settings.body_policy.inspection != crate::body::Inspection::Off,
-                        "declarative params.json json_eq requires RoutePolicy body.mode=full or prefix"
+                        declared_backends.contains(fb),
+                        "RoutePolicy script.fallbackBackend {fb:?} is not a declared backendRef in this route"
                     );
                 }
-                settings.experiment.declarative = Some(Arc::new(decl));
+                if let Some(params_val) = &raw_params_val
+                    && let Some(decl) =
+                        crate::model::DeclarativeExperiment::from_params_value(params_val)?
+                {
+                    decl.validate_against(&settings.script_policy.capabilities, |b| {
+                        declared_backends.contains(b)
+                    })?;
+                    if decl.needs_body {
+                        ensure!(
+                            settings.body_policy.inspection != crate::body::Inspection::Off,
+                            "declarative params.json json_eq requires RoutePolicy body.mode=full or prefix"
+                        );
+                    }
+                    settings.experiment.declarative = Some(Arc::new(decl));
+                }
             }
             if let Some(cfg) = &plugin_config
                 && let Some(exp_str) = cfg.lookup("expires_at")
@@ -1314,6 +1363,13 @@ pub(crate) fn build(
             let settings = (settings, backend_opts, backend_tls, plugin_config);
             if let Some(traffic) = &traffic {
                 ensure!(
+                    traffic
+                        .metric_gates
+                        .iter()
+                        .all(|name| controls.metrics.gates.contains_key(name)),
+                    "traffic policy references an unconfigured metric gate"
+                );
+                ensure!(
                     !traffic.has_mirrors() || spec.rules.iter().all(|r| r.mirror().is_none()),
                     "standard RequestMirror and traffic-policy mirror cannot be combined"
                 );
@@ -1341,7 +1397,7 @@ pub(crate) fn build(
                     );
                 }
             }
-            Ok((spec, script, settings, traffic))
+            Ok((spec, compiled_rules, script, settings, traffic))
         })();
         if prepared.is_err() {
             let policy_script = route_policies.script_spec(&ns, kind, &object.name_any());
@@ -1374,8 +1430,28 @@ pub(crate) fn build(
                         })
                 })
                 .map(|spec| {
+                    let compiled_rules: Vec<Vec<(super::spec::Match, PathMatch, routes::Policy)>> =
+                        spec.rules
+                            .iter()
+                            .map(|rule| {
+                                rule.matches
+                                    .iter()
+                                    .cloned()
+                                    .chain(if rule.matches.is_empty() {
+                                        Some(Default::default())
+                                    } else {
+                                        None
+                                    })
+                                    .map(|m| {
+                                        let path = m.path_match(kind == "GRPCRoute").unwrap();
+                                        (m, path, routes::Policy::default())
+                                    })
+                                    .collect()
+                            })
+                            .collect();
                     (
                         spec,
+                        compiled_rules,
                         None,
                         (
                             Settings::default(),
@@ -1393,7 +1469,7 @@ pub(crate) fn build(
         let plan = prepared.as_ref().ok().or(rejected.as_ref());
         // Charge namespace quotas ONLY when a route is actually programmed (either active or
         // fail-closed `rejected`), preventing unbounded fail-closed entry injection.
-        if let Some((spec, _, _, _)) = plan {
+        if let Some((spec, _, _, _, _)) = plan {
             let (matches, backends) = quota_metrics_for(spec);
             let count = counts.entry(ns.clone()).or_default();
             count.0 += 1;
@@ -1403,6 +1479,8 @@ pub(crate) fn build(
         let mut parent_statuses = vec![];
         let mut programmed_listeners: BTreeSet<usize> = BTreeSet::new();
         let mut policy_programmed = false;
+        let mut any_rule_failed = false;
+        let mut route_rollback_reason: Option<String> = None;
         for parent in parents {
             let mut accepted = false;
             let mut resolved = true;
@@ -1411,6 +1489,7 @@ pub(crate) fn build(
             let mut message = "No matching listener".to_owned();
             if let Some((
                 spec,
+                compiled_rules,
                 script,
                 (settings, backend_options, backend_tls, plugin_config),
                 traffic,
@@ -1674,9 +1753,11 @@ pub(crate) fn build(
                             ref_reason = "BackendNotFound";
                             weights = vec![(None, 1)];
                             bindings.clear();
+                            any_rule_failed = true;
                         }
                         let mut route_defense = None;
-                        if !failed_policy {
+                        let mut invalid_security = false;
+                        if !failed_policy && !invalid_traffic {
                             match security_policies.resolve_for_route(
                                 &ns,
                                 kind,
@@ -1687,7 +1768,10 @@ pub(crate) fn build(
                             ) {
                                 Ok(def) => route_defense = def,
                                 Err(err) => {
-                                    // Fail-closed: invalid SecurityPolicy blocks serving unprotected route.
+                                    // Fail-closed: invalid SecurityPolicy blocks serving unprotected route
+                                    // across backends, rollouts, redirects, mirrors, scripts, and declarative rules.
+                                    invalid_security = true;
+                                    any_rule_failed = true;
                                     resolved = false;
                                     ref_reason = "InvalidSecurityPolicy";
                                     message = format!("{err:#}");
@@ -1696,33 +1780,31 @@ pub(crate) fn build(
                                 }
                             }
                         }
-                        for (match_index, matcher) in rule
-                            .matches
-                            .iter()
-                            .cloned()
-                            .chain(if rule.matches.is_empty() {
-                                Some(Default::default())
-                            } else {
-                                None
-                            })
-                            .enumerate()
+                        let rule_fail_closed = failed_policy || invalid_traffic || invalid_security;
+                        let effective_rollout = if rule_fail_closed {
+                            None
+                        } else {
+                            if route_rollback_reason.is_none()
+                                && let Some(reason) =
+                                    rollout.as_ref().and_then(|r| r.rollback_reason())
+                            {
+                                route_rollback_reason = Some(reason);
+                            }
+                            rollout
+                        };
+                        let listener_port = listener["port"].as_u64().unwrap() as u16;
+                        for (match_index, (matcher, path, compiled_policy)) in
+                            compiled_rules[rule_index].iter().enumerate()
                         {
-                            let path = matcher.path_match(kind == "GRPCRoute").unwrap();
-                            let mut policy = if failed_policy {
+                            let mut policy = if rule_fail_closed {
                                 Default::default()
                             } else {
-                                routes::filters(
-                                    rule,
-                                    listener["port"].as_u64().unwrap() as u16,
-                                    matches!(
-                                        path,
-                                        PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
-                                    ),
-                                )
-                                .unwrap_or_default()
+                                let mut p = compiled_policy.clone();
+                                p.listener_port = listener_port;
+                                p
                             };
                             policy.backends = weights.clone();
-                            if let Some(mirror) = &mut policy.mirror {
+                            if !rule_fail_closed && let Some(mirror) = &mut policy.mirror {
                                 mirror.backend = mirror_backend.clone();
                             }
                             if let Some(quota) = quota {
@@ -1735,7 +1817,10 @@ pub(crate) fn build(
                             }
                             let mut settings = settings.clone();
                             settings.defense = route_defense.clone();
-                            if let Some(retry) = &rule.retry {
+                            if rule_fail_closed {
+                                settings.experiment.declarative = None;
+                            }
+                            if !rule_fail_closed && let Some(retry) = &rule.retry {
                                 apply_gateway_retry(
                                     retry,
                                     &mut settings.proxy_request,
@@ -1752,19 +1837,23 @@ pub(crate) fn build(
                                 id: id.clone(),
                                 namespace: Some(ns.clone()),
                                 tenant: quota.map(|q| shared.tenants.tenant(&ns, q)),
-                                rollout: rollout.clone(),
-                                matcher: path,
+                                rollout: effective_rollout.clone(),
+                                matcher: path.clone(),
                                 action: Action::Unavailable,
                                 settings,
-                                script: if invalid_traffic {
+                                script: if rule_fail_closed {
                                     None
                                 } else {
                                     script.clone()
                                 },
-                                plugin_config: plugin_config.clone(),
+                                plugin_config: if rule_fail_closed {
+                                    None
+                                } else {
+                                    plugin_config.clone()
+                                },
                                 allowed_backends: bindings.clone(),
                             });
-                            policy_programmed |= !invalid_traffic && !failed_policy;
+                            policy_programmed |= !rule_fail_closed;
                             for host in &hosts {
                                 let routing = snapshot.gateway.as_mut().unwrap();
                                 routing.listeners[*route_index].entries.push(Entry {
@@ -1805,8 +1894,9 @@ pub(crate) fn build(
             parent_statuses.push(json!({"parentRef":parent,"controllerName":CONTROLLER,"conditions":route_conditions}));
         }
         if policy_programmed
+            && !any_rule_failed
             && !stale
-            && let Ok((_, script, (settings, _, _, plugin_config), _)) = &prepared
+            && let Ok((_, _, script, (settings, _, _, plugin_config), _)) = &prepared
         {
             let script_digest = script.as_ref().map(|s| s.digest.clone()).or_else(|| {
                 settings
@@ -1830,14 +1920,12 @@ pub(crate) fn build(
                         hex
                     })
                 });
-            let owner = format!("{ns}/{}", object.name_any());
-            let rollback_reason = shared.rollouts.rollback_status_for(kind, &owner);
             policy_observations.insert(
                 (ns.clone(), kind.to_owned(), object.name_any()),
                 PolicyObservation {
                     script_digest,
                     params_digest,
-                    rollback_reason,
+                    rollback_reason: route_rollback_reason,
                 },
             );
         }
@@ -1847,6 +1935,14 @@ pub(crate) fn build(
             json!({"parents": parent_statuses}),
         ));
     }
+    history.typed = TypedCache {
+        services: next_services,
+        slices: next_slices,
+        secrets: next_secrets,
+        routes: next_routes,
+        route_policies: next_route_policies,
+        security_policies: next_security_policies,
+    };
     enrich_policy_statuses(&mut updates, &policy_observations);
     history.scripts.retain(|uid, _| live_scripts.contains(uid));
     shared.tenants.retain(&counts.into_keys().collect());
@@ -2663,6 +2759,454 @@ mod tests {
                 .backends
                 .contains_key("gateway:rt-1:app/api:80"),
             "UDP-only Service port must still be rejected"
+        );
+    }
+
+    #[test]
+    fn invalid_security_policy_fails_closed_across_rollout_redirect_script_and_declarative() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18083".parse().unwrap(),
+            tls: false,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = test_opts(Default::default());
+        let good_wasm =
+            crate::script::compile("function on_request() return route.pass() end").unwrap();
+        let mut res = gw_resources(&good_wasm, true, None);
+        // Route has script, traffic-policy rollout, AND an invalid SecurityPolicy alias.
+        res.upsert(
+            "HTTPRoute",
+            Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {
+                        "name": "app",
+                        "namespace": "app",
+                        "uid": "rt-1",
+                        "annotations": {
+                            "rgnix.io/script": "router-cm/router.wasm",
+                            "rgnix.io/traffic-policy": json!({
+                                "revision": "rev-1",
+                                "backends": [{"service": "api:8080", "weight": 100}],
+                                "rollback": {"fallback": "api:8080", "min_requests": 2, "error_percent": 50, "window_seconds": 60}
+                            }).to_string()
+                        }
+                    },
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "rules": [{
+                            "backendRefs": [{"name": "api", "port": 8080}]
+                        }]
+                    }
+                }))
+                .unwrap(),
+            ),
+        );
+        // SecurityPolicy references undeclared alias `missing-hp:8080` -> resolve_for_route fails!
+        res.insert(
+            super::super::security_policy::SECURITY_POLICY_KIND.into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "rgnix.io/v1beta1",
+                    "kind": "SecurityPolicy",
+                    "metadata": {"name": "sec-bad", "namespace": "app", "uid": "sp-1"},
+                    "spec": {
+                        "targetRefs": [{"kind": "HTTPRoute", "name": "app"}],
+                        "mode": "enforce",
+                        "deception": {"honeypotBackend": "missing-hp:8080"}
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        let (built, _) = build(
+            &res,
+            &opts,
+            &shared,
+            History {
+                strict: BTreeSet::from(["rt-1".into()]),
+                ..Default::default()
+            },
+        );
+        let route = &built.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+        assert!(
+            route.rollout.is_none(),
+            "rollout must be stripped when SecurityPolicy fails closed"
+        );
+        assert!(
+            route.script.is_none(),
+            "script must be stripped when SecurityPolicy fails closed"
+        );
+        assert!(
+            route.settings.experiment.declarative.is_none(),
+            "declarative experiment must be stripped when SecurityPolicy fails closed"
+        );
+        assert!(
+            route.allowed_backends.is_empty(),
+            "allowed_backends must be cleared when SecurityPolicy fails closed"
+        );
+        let gw_pol = route.settings.gateway.as_ref().unwrap();
+        assert!(gw_pol.redirect.is_none());
+        assert!(gw_pol.mirror.is_none());
+        assert!(gw_pol.select_at(0).is_none());
+
+        // Also test RequestRedirect rule failing closed under invalid Gateway SecurityPolicy.
+        let mut res_redir = gw_resources(&[], true, None);
+        res_redir.upsert(
+            "HTTPRoute",
+            Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"name": "redir", "namespace": "app", "uid": "rt-2"},
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "rules": [{
+                            "filters": [{"type": "RequestRedirect", "requestRedirect": {"hostname": "moved.example.test", "statusCode": 302}}]
+                        }]
+                    }
+                }))
+                .unwrap(),
+            ),
+        );
+        res_redir.insert(
+            super::super::security_policy::SECURITY_POLICY_KIND.into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "rgnix.io/v1beta1",
+                    "kind": "SecurityPolicy",
+                    "metadata": {"name": "gw-bad", "namespace": "edge", "uid": "sp-gw"},
+                    "spec": {
+                        "targetRefs": [{"kind": "Gateway", "name": "edge"}],
+                        "mode": "enforce",
+                        "deception": {"honeypotBackendRef": {"name": "nonexistent", "port": 8080}}
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        let (built_redir, _) = build(&res_redir, &opts, &shared, History::default());
+        let redir_entry = built_redir.snapshot.gateway.as_ref().unwrap().listeners[0]
+            .entries
+            .iter()
+            .find(|e| e.route.id.starts_with("app/redir:"))
+            .expect("redirect route must remain programmed fail-closed");
+        assert!(
+            redir_entry
+                .route
+                .settings
+                .gateway
+                .as_ref()
+                .unwrap()
+                .redirect
+                .is_none(),
+            "RequestRedirect must be stripped when Gateway SecurityPolicy fails closed"
+        );
+    }
+
+    #[test]
+    fn new_rollout_revision_does_not_inherit_stale_rollback_status_and_validates_metric_gates() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:18084".parse().unwrap(),
+            tls: false,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = test_opts(Default::default());
+        let make_res = |rev: &str, gates: &[&str]| {
+            let mut res = gw_resources(&[], true, None);
+            res.upsert(
+                "HTTPRoute",
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "HTTPRoute",
+                        "metadata": {"name": "app", "namespace": "app", "uid": "rt-1"},
+                        "spec": {
+                            "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                            "rules": [{"backendRefs": [{"name": "api", "port": 8080}]}]
+                        }
+                    }))
+                    .unwrap(),
+                ),
+            );
+            let mut traffic = json!({
+                "revision": rev,
+                "backends": [{"service": "api:8080", "weight": 100}],
+                "rollback": {"fallback": "api:8080", "minRequests": 1, "errorPercent": 50, "windowSeconds": 60}
+            });
+            if !gates.is_empty() {
+                traffic["metricGates"] = json!(gates);
+                traffic["metricRollback"] = json!({"consecutiveFailures": 1, "failureSeconds": 0});
+            }
+            res.insert(
+                super::super::route_policy::POLICY_KIND.into(),
+                vec![Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "rgnix.io/v1beta1",
+                        "kind": "RoutePolicy",
+                        "metadata": {"name": "rp-1", "namespace": "app", "uid": "rp-1"},
+                        "spec": {
+                            "targetRefs": [{"kind": "HTTPRoute", "name": "app"}],
+                            "traffic": traffic
+                        }
+                    }))
+                    .unwrap(),
+                )],
+            );
+            res
+        };
+
+        // Publish rev-1 and trigger rollback while rev-1 stays held in published snapshot.
+        let res1 = make_res("rev-1", &[]);
+        let (built1, hist1) = build(&res1, &opts, &shared, History::default());
+        let r1 = built1.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0]
+            .route
+            .rollout
+            .clone()
+            .unwrap();
+        shared.snapshot.store(Arc::new(built1.snapshot));
+        r1.force_rollback();
+        assert!(r1.rolled_back());
+
+        // Deploy rev-2 while rev-1 is STILL published in shared.snapshot!
+        let res2 = make_res("rev-2", &[]);
+        let (built2, _) = build(&res2, &opts, &shared, hist1);
+        let rp2 = built2
+            .updates
+            .iter()
+            .find(|u| u.kind == super::super::route_policy::POLICY_KIND)
+            .unwrap();
+        assert_eq!(
+            rp2.status["rollbackActive"],
+            json!(false),
+            "fresh rev-2 must not inherit rev-1's rollbackActive status: {}",
+            rp2.status
+        );
+        assert!(rp2.status.get("rollbackReason").is_none());
+
+        // Unconfigured metric gate must be rejected cleanly on Gateway routes.
+        let res_bad_gate = make_res("rev-3", &["nonexistent-gate"]);
+        let (built_bad, _) = build(&res_bad_gate, &opts, &shared, History::default());
+        let rt_status = &built_bad
+            .updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute")
+            .unwrap()
+            .status;
+        assert_eq!(rt_status["parents"][0]["conditions"][0]["status"], "False");
+        assert!(
+            rt_status["parents"][0]["conditions"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unconfigured metric gate")
+        );
+    }
+
+    #[test]
+    fn compiled_headers_and_single_backend_select_and_invalid_traffic_preserves_security_policy() {
+        // 1. Pre-compiled Headers apply identically to RequestHeader and HeaderMap, and Policy::select
+        //    handles weight=0 and single-backend fast paths accurately.
+        let rule: super::super::spec::Rule = serde_json::from_value(json!({
+            "filters": [{
+                "type": "RequestHeaderModifier",
+                "requestHeaderModifier": {
+                    "set": [{"name": "X-Set", "value": "one"}],
+                    "add": [{"name": "X-Add", "value": "two"}],
+                    "remove": ["X-Drop"]
+                }
+            }]
+        }))
+        .unwrap();
+        let mut policy = super::super::routes::filters(&rule, 80, true).unwrap();
+        assert!(policy.request_headers.compiled.is_some());
+        let mut map = http::HeaderMap::new();
+        map.insert("x-drop", http::HeaderValue::from_static("gone"));
+        map.insert("x-set", http::HeaderValue::from_static("old"));
+        map.insert("x-add", http::HeaderValue::from_static("first"));
+        policy.request_headers.apply_map(&mut map);
+        assert!(map.get("x-drop").is_none());
+        assert_eq!(map.get("x-set").unwrap(), "one");
+        let added: Vec<_> = map
+            .get_all("x-add")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(added, vec!["first", "two"]);
+
+        policy.backends = vec![(Some("only".into()), 1)];
+        assert_eq!(policy.select().as_deref(), Some("only"));
+        policy.backends = vec![(Some("only".into()), 0)];
+        assert_eq!(policy.select(), None);
+
+        // 2. A route with invalid traffic rollout must not spuriously corrupt a valid
+        //    SecurityPolicy's status with `"alias not declared"`.
+        let mut res = Resources::new();
+        res.insert(
+            "GatewayClass".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "GatewayClass",
+                    "metadata": {"name": "rgnix"},
+                    "spec": {"controllerName": CONTROLLER}
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            "Gateway".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+                    "spec": {
+                        "gatewayClassName": "rgnix",
+                        "listeners": [{
+                            "name": "http",
+                            "protocol": "HTTP",
+                            "port": 80,
+                            "allowedRoutes": {"namespaces": {"from": "All"}}
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            "Service".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": "svc-a", "namespace": "app", "uid": "svc-a"},
+                    "spec": {"ports": [{"name": "http", "port": 80, "targetPort": 8080}]}
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            "EndpointSlice".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "discovery.k8s.io/v1",
+                    "kind": "EndpointSlice",
+                    "metadata": {
+                        "name": "svc-a-1",
+                        "namespace": "app",
+                        "labels": {"kubernetes.io/service-name": "svc-a"},
+                        "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "svc-a", "uid": "svc-a"}]
+                    },
+                    "addressType": "IPv4",
+                    "ports": [{"name": "http", "port": 8080}],
+                    "endpoints": [{"addresses": ["10.0.0.1"], "conditions": {"ready": true}}]
+                }))
+                .unwrap(),
+            )],
+        );
+        // Route has valid backend svc-a:80, valid RoutePolicy traffic, and an invalid progress
+        // annotation so `invalid_traffic = true` (rollout == None) while SecurityPolicy uses alias `svc-a:80`.
+        res.insert(
+            "HTTPRoute".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {
+                        "name": "app",
+                        "namespace": "app",
+                        "uid": "rt-1",
+                        "creationTimestamp": "2026-01-01T00:00:00Z",
+                        "annotations": {
+                            "rgnix.io/traffic-progress": "not-valid-json"
+                        }
+                    },
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "hostnames": ["app.example.test"],
+                        "rules": [{
+                            "backendRefs": [{"name": "svc-a", "port": 80}]
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            super::super::route_policy::POLICY_KIND.into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "rgnix.io/v1beta1",
+                    "kind": "RoutePolicy",
+                    "metadata": {"name": "rp-1", "namespace": "app", "uid": "rp-1"},
+                    "spec": {
+                        "targetRefs": [{"kind": "HTTPRoute", "name": "app"}],
+                        "traffic": {
+                            "revision": "rev-1",
+                            "backends": [{"service": "svc-a:80", "weight": 100}]
+                        }
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        res.insert(
+            super::super::security_policy::SECURITY_POLICY_KIND.into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "rgnix.io/v1beta1",
+                    "kind": "SecurityPolicy",
+                    "metadata": {"name": "sp-1", "namespace": "app", "uid": "sp-1"},
+                    "spec": {
+                        "targetRefs": [{"kind": "HTTPRoute", "name": "app"}],
+                        "mode": "enforce",
+                        "deception": {
+                            "honeypotBackend": "svc-a:80"
+                        }
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener {
+            address: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }]));
+        let opts = Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec![],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "test".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        };
+        let (built, _) = build(&res, &opts, &shared, History::default());
+        let sp = built
+            .updates
+            .iter()
+            .find(|u| u.kind == super::super::security_policy::SECURITY_POLICY_KIND)
+            .unwrap();
+        assert_eq!(
+            sp.status["ancestors"][0]["conditions"][0]["status"], "True",
+            "invalid_traffic on route must not corrupt valid SecurityPolicy status: {}",
+            sp.status
         );
     }
 }

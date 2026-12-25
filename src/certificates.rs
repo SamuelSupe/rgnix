@@ -4,14 +4,82 @@ use openssl::asn1::Asn1Time;
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::RandomState},
+    hash::{BuildHasher, Hasher},
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
 
+#[derive(Clone, Copy)]
+struct FastBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64),
+        }
+    }
+}
+
+struct FastHasher(u64);
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.mix(bytes.len() as u64);
+        while bytes.len() >= 8 {
+            let (chunk, rest) = bytes.split_at(8);
+            self.mix(u64::from_ne_bytes(chunk.try_into().unwrap()));
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (chunk, rest) = bytes.split_at(4);
+            self.mix(u64::from(u32::from_ne_bytes(chunk.try_into().unwrap())));
+            bytes = rest;
+        }
+        if bytes.len() >= 2 {
+            let (chunk, rest) = bytes.split_at(2);
+            self.mix(u64::from(u16::from_ne_bytes(chunk.try_into().unwrap())));
+            bytes = rest;
+        }
+        if let Some(&last) = bytes.first() {
+            self.mix(u64::from(last));
+        }
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(self.seed)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
 #[derive(Clone, Default)]
 pub(crate) struct TlsIndex {
-    listeners: BTreeMap<SocketAddr, Arc<TlsHosts>>,
+    listeners: Vec<(SocketAddr, Arc<TlsHosts>)>,
     len: usize,
 }
 
@@ -24,19 +92,25 @@ impl TlsIndex {
                 .or_default()
                 .push(host.clone());
         }
+        let hasher = FastBuildHasher::default();
         Self {
             listeners: listeners
                 .into_iter()
-                .map(|(address, hosts)| (address, Arc::new(TlsHosts::new(hosts))))
+                .map(|(address, hosts)| (address, Arc::new(TlsHosts::new(hosts, hasher))))
                 .collect(),
             len: hosts.len(),
         }
     }
 
+    #[inline]
     pub fn listener(&self, address: SocketAddr) -> Option<&Arc<TlsHosts>> {
-        self.listeners.get(&address)
+        self.listeners
+            .iter()
+            .find(|(addr, _)| *addr == address)
+            .map(|(_, hosts)| hosts)
     }
 
+    #[inline]
     pub fn matches_len(&self, len: usize) -> bool {
         self.len == len
     }
@@ -62,8 +136,8 @@ pub(crate) fn tls_rank(pattern: &str, name: &str, ingress: bool) -> Option<usize
 #[derive(Default)]
 pub(crate) struct TlsHosts {
     pub hosts: Vec<TlsHost>,
-    exact: HashMap<String, usize>,
-    wildcard: HashMap<String, Wildcard>,
+    exact: FastMap<String, usize>,
+    wildcard: FastMap<String, Wildcard>,
     fallback: Option<usize>,
 }
 
@@ -73,10 +147,12 @@ struct Wildcard {
 }
 
 impl TlsHosts {
-    fn new(hosts: Vec<TlsHost>) -> Self {
+    fn new(hosts: Vec<TlsHost>, hasher: FastBuildHasher) -> Self {
         let mut index = Self {
+            exact: HashMap::with_capacity_and_hasher(hosts.len(), hasher),
+            wildcard: HashMap::with_hasher(hasher),
+            fallback: None,
             hosts,
-            ..Default::default()
         };
         for (id, host) in index.hosts.iter().enumerate() {
             let pattern = normalize_sni(&host.name);
@@ -111,6 +187,9 @@ impl TlsHosts {
                 .get(name.as_ref())
                 .copied()
                 .or_else(|| {
+                    if self.wildcard.is_empty() {
+                        return None;
+                    }
                     name.match_indices('.')
                         .enumerate()
                         .filter(|(_, (dot, _))| *dot > 0)
