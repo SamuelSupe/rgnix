@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-const SHARDS: usize = 8;
+const SHARDS: usize = 64;
 
 #[repr(align(128))]
 struct Shard(AtomicUsize);
@@ -11,6 +11,7 @@ struct Shard(AtomicUsize);
 /// A process-wide request limit partitioned across cache-line-padded shards with work-stealing.
 pub struct RequestBudget {
     shards: [Shard; SHARDS],
+    active_shards: usize,
 }
 
 /// Holds one request slot until completion or cancellation.
@@ -21,17 +22,25 @@ pub struct RequestPermit {
 
 impl RequestBudget {
     pub fn new(limit: usize) -> Self {
-        let base = limit / SHARDS;
-        let rem = limit % SHARDS;
+        let active_shards = limit.clamp(1, SHARDS);
+        let base = limit / active_shards;
+        let rem = limit % active_shards;
         let shards = std::array::from_fn(|i| {
-            let n = base + usize::from(i < rem);
+            let n = if i < active_shards {
+                base + usize::from(i < rem)
+            } else {
+                0
+            };
             Shard(AtomicUsize::new(n))
         });
-        Self { shards }
+        Self {
+            shards,
+            active_shards,
+        }
     }
 
     pub fn available_permits(&self) -> usize {
-        self.shards
+        self.shards[..self.active_shards]
             .iter()
             .map(|s| s.0.load(Ordering::Acquire))
             .sum()
@@ -45,9 +54,18 @@ impl RequestBudget {
 
     #[inline]
     pub(crate) fn try_acquire_worker_shard(&self, worker: usize) -> Option<usize> {
-        let start = worker % SHARDS;
-        for offset in 0..SHARDS {
-            let idx = (start + offset) % SHARDS;
+        let active = self.active_shards;
+        let start = if active.is_power_of_two() {
+            worker & (active - 1)
+        } else {
+            worker % active
+        };
+        for offset in 0..active {
+            let idx = if active.is_power_of_two() {
+                (start + offset) & (active - 1)
+            } else {
+                (start + offset) % active
+            };
             let shard = &self.shards[idx].0;
             let mut cur = shard.load(Ordering::Relaxed);
             while let Some(next) = cur.checked_sub(1) {

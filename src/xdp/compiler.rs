@@ -498,3 +498,48 @@ pub fn compile_hook(
     );
     super::read_object(&output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdp_encap_and_syncookie_policies_compile_with_clang() {
+        let clang = Path::new("clang");
+        if std::process::Command::new(clang)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let policy = r#"
+function on_xdp()
+  if pkt.is_tcp() and pkt.dst_port() == 443 then
+    return xdp.pass("https")
+  end
+  if pkt.src_in("198.51.100.0/24") then
+    return xdp.drop("blocked")
+  end
+  return xdp.pass()
+end
+"#;
+        let obj = compile(policy, clang).expect("managed XDP eBPF compile must succeed");
+        assert!(obj.starts_with(b"\x7fELF"));
+        for encap in [
+            EncapMode::None,
+            EncapMode::Ipip,
+            EncapMode::Gre,
+            EncapMode::Vxlan,
+        ] {
+            let mut cfg = config::Config::default();
+            cfg.scope.encap = encap;
+            cfg.syncookie.enabled = true;
+            let disp = compile_mode(policy, clang, Some(&cfg))
+                .expect("dispatcher XDP eBPF compile must succeed");
+            assert!(disp.starts_with(b"\x7fELF"));
+        }
+    }
+}

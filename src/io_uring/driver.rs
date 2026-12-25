@@ -226,8 +226,25 @@ fn probe_recv_multishot(ring: &mut IoUring, br: &BufRing) -> bool {
     if has_more {
         let cancel = opcode::AsyncCancel::new(1).build().user_data(2);
         let _ = unsafe { ring.submission().push(&cancel) };
-        let _ = ring.submit_and_wait(1);
-        for _ in ring.completion() {}
+        let mut cancel_done = false;
+        let mut recv_done = false;
+        for _ in 0..8 {
+            if cancel_done && recv_done {
+                break;
+            }
+            match ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+            for cqe in ring.completion() {
+                match cqe.user_data() {
+                    2 => cancel_done = true,
+                    1 if !cqueue::more(cqe.flags()) => recv_done = true,
+                    _ => {}
+                }
+            }
+        }
     }
     ok
 }
@@ -430,6 +447,11 @@ impl MultiState {
                     self.paused = true;
                     pause = true;
                 }
+            } else if res > 0 {
+                // Fail closed: kernel reported positive bytes without a valid buffer selection;
+                // never silently discard TCP payload bytes.
+                *errs += 1;
+                self.events.push_back(MultiEvent::RecvErr(libc::EIO));
             } else if res == 0 {
                 self.events.push_back(MultiEvent::RecvErr(0));
             } else if res == -libc::ENOBUFS {
@@ -620,7 +642,8 @@ struct RingCore {
     inflight_multi: usize,
     inflight_cancels: usize,
     inflight_zc_notifs: usize,
-    pending_sq: VecDeque<u64>,
+    pending_multi_sq: VecDeque<u64>,
+    pending_oneshot_sq: VecDeque<u64>,
     deferred_cancels: VecDeque<u64>,
     reactor_state: ReactorState,
 }
@@ -672,6 +695,19 @@ impl RingCore {
         true
     }
 
+    fn enqueue_pending(&mut self, id: u64, is_multi: bool) {
+        if is_multi {
+            self.pending_multi_sq.push_back(id);
+        } else {
+            self.pending_oneshot_sq.push_back(id);
+        }
+    }
+
+    fn has_submittable_pending(&self) -> bool {
+        !self.pending_multi_sq.is_empty()
+            || (!self.pending_oneshot_sq.is_empty() && self.inflight_oneshot < self.max_inflight)
+    }
+
     fn drain_sq(&mut self, m: &IoUringMetrics) {
         while let Some(cid) = self.deferred_cancels.pop_front() {
             if !self.slots.get_mut(cid).is_some_and(|s| s.submitted) {
@@ -682,11 +718,10 @@ impl RingCore {
                 .user_data(CANCEL_FLAG | cid);
             if !self.push_sqe(&e, true, false, m) {
                 self.deferred_cancels.push_front(cid);
-                break;
+                return;
             }
         }
-        let mut deferred_oneshots = VecDeque::new();
-        while let Some(id) = self.pending_sq.pop_front() {
+        while let Some(id) = self.pending_multi_sq.pop_front() {
             let Some(slot) = self.slots.get_mut(id) else {
                 continue;
             };
@@ -694,21 +729,32 @@ impl RingCore {
                 let _ = self.slots.remove(id);
                 continue;
             }
-            let is_multi = slot.op.is_multi();
-            if !is_multi && self.inflight_oneshot >= self.max_inflight {
-                deferred_oneshots.push_back(id);
+            let e = slot.op.build_sqe(id);
+            if self.push_sqe(&e, false, true, m) {
+                self.slots.get_mut(id).unwrap().submitted = true;
+            } else {
+                self.pending_multi_sq.push_front(id);
+                return;
+            }
+        }
+        while self.inflight_oneshot < self.max_inflight {
+            let Some(id) = self.pending_oneshot_sq.pop_front() else {
+                break;
+            };
+            let Some(slot) = self.slots.get_mut(id) else {
+                continue;
+            };
+            if matches!(slot.state, SlotState::Cancelled) {
+                let _ = self.slots.remove(id);
                 continue;
             }
             let e = slot.op.build_sqe(id);
-            if self.push_sqe(&e, false, is_multi, m) {
+            if self.push_sqe(&e, false, false, m) {
                 self.slots.get_mut(id).unwrap().submitted = true;
             } else {
-                self.pending_sq.push_front(id);
+                self.pending_oneshot_sq.push_front(id);
                 break;
             }
-        }
-        while let Some(id) = deferred_oneshots.pop_back() {
-            self.pending_sq.push_front(id);
         }
     }
 
@@ -941,7 +987,7 @@ impl RingCore {
     fn maybe_wake_reactor(&mut self, post: &mut PostActions) {
         let sq = self.sq_len() > 0
             || !self.deferred_cancels.is_empty()
-            || (!self.pending_sq.is_empty() && self.inflight_oneshot < self.max_inflight);
+            || self.has_submittable_pending();
         let need = match self.reactor_state {
             ReactorState::Running => false,
             ReactorState::PollingSleep => sq,
@@ -992,8 +1038,9 @@ impl WorkerRing {
         let on_owner = self.on_owner();
         let id = self
             .with_core(|core, post| {
+                let is_multi = op.is_multi();
                 let id = core.slots.insert(op)?;
-                core.pending_sq.push_back(id);
+                core.enqueue_pending(id, is_multi);
                 if on_owner {
                     core.drain_sq(&self.metrics);
                     if core.sq_len() >= SUBMIT_BATCH {
@@ -1018,8 +1065,9 @@ impl WorkerRing {
         let Some(ids) = self.with_core(|core, post| {
             let mut ids = Vec::with_capacity(ops.len());
             for op in ops {
+                let is_multi = op.is_multi();
                 if let Ok(id) = core.slots.insert(op) {
-                    core.pending_sq.push_back(id);
+                    core.enqueue_pending(id, is_multi);
                     ids.push(id);
                 }
             }
@@ -1042,7 +1090,8 @@ impl WorkerRing {
         self.closed.store(true, Ordering::Release);
         let mut post = PostActions::default();
         if let Some(mut core) = self.core.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            core.pending_sq.clear();
+            core.pending_multi_sq.clear();
+            core.pending_oneshot_sq.clear();
             let mut drained = Vec::new();
             for (i, (g, slot)) in core.slots.entries.iter_mut().enumerate() {
                 let Some(s) = slot.as_mut() else { continue };
@@ -1425,7 +1474,7 @@ async fn run_reactor(cleanup: ReactorCleanup) {
         core.reactor_state = ReactorState::Running;
         let fatal = core.flush_and_reap(&cleanup.ring.metrics, post);
         let more = !core.deferred_cancels.is_empty()
-            || (!core.pending_sq.is_empty() && core.inflight_oneshot < core.max_inflight)
+            || core.has_submittable_pending()
             || core.sq_len() > 0;
         let inflight = core.total_inflight() > 0;
         let cq = !core.ring.completion().is_empty();
@@ -1506,7 +1555,8 @@ impl WorkerGuard {
                 inflight_multi: 0,
                 inflight_cancels: 0,
                 inflight_zc_notifs: 0,
-                pending_sq: VecDeque::new(),
+                pending_multi_sq: VecDeque::new(),
+                pending_oneshot_sq: VecDeque::new(),
                 deferred_cancels: VecDeque::new(),
                 reactor_state: ReactorState::Running,
             })),

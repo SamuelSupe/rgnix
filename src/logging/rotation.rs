@@ -182,7 +182,7 @@ impl FileSink {
             *self = Self::open(path, &self.policy)?;
             return Ok(None);
         }
-        let parent = path.parent().unwrap_or(Path::new("."));
+        let parent = parent_dir(path);
         let replacement = tempfile::NamedTempFile::new_in(parent)?;
         replacement
             .as_file()
@@ -214,6 +214,12 @@ impl FileSink {
     }
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn archive_path(path: &Path, sequence: u64) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".rgnix.{sequence:020}"));
@@ -226,7 +232,7 @@ fn archives(path: &Path) -> io::Result<BTreeMap<u64, Vec<PathBuf>>> {
         "{}.rgnix.",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
-    for item in fs::read_dir(path.parent().unwrap_or(Path::new(".")))? {
+    for item in fs::read_dir(parent_dir(path))? {
         let item = item?;
         let filename = item.file_name();
         let Some(filename) = filename.to_str() else {
@@ -251,7 +257,7 @@ fn archives(path: &Path) -> io::Result<BTreeMap<u64, Vec<PathBuf>>> {
 
 pub(super) fn compress(path: &Path) -> io::Result<()> {
     let mut input = File::open(path)?;
-    let output = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let output = tempfile::NamedTempFile::new_in(parent_dir(path))?;
     output
         .as_file()
         .set_permissions(input.metadata()?.permissions())?;
@@ -274,4 +280,54 @@ pub(super) fn prune(path: &Path, keep: usize) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_dir_handles_relative_bare_filenames() {
+        assert_eq!(parent_dir(Path::new("access.log")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("./access.log")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("logs/access.log")), Path::new("logs"));
+        assert_eq!(
+            parent_dir(Path::new("/var/log/rgnix/access.log")),
+            Path::new("/var/log/rgnix")
+        );
+        // Verify resolved parent_dir actually works with read_dir and NamedTempFile.
+        assert!(fs::read_dir(parent_dir(Path::new("access.log"))).is_ok());
+    }
+
+    #[test]
+    fn rotate_compress_and_prune_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let policy = Rotation {
+            max_bytes: 32,
+            interval_seconds: 0,
+            keep: 2,
+            gzip: true,
+        };
+        let mut sink = FileSink::open(&path, &policy).unwrap();
+        for i in 0..6 {
+            let line = format!("request-{i}-payload-0123456789abcdef");
+            if let Some(archive) = sink.rotate_if_needed(&path, line.len() + 1).unwrap() {
+                compress(&archive).unwrap();
+                prune(&path, policy.keep).unwrap();
+            }
+            sink.write(&line).unwrap();
+            sink.flush().unwrap();
+        }
+        let kept = archives(&path).unwrap();
+        assert_eq!(kept.len(), 2);
+        for paths in kept.values() {
+            assert!(
+                paths
+                    .iter()
+                    .all(|p| p.extension().is_some_and(|e| e == "gz"))
+            );
+        }
+    }
 }

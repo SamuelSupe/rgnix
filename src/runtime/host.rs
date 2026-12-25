@@ -29,13 +29,17 @@ fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::R
     let slots = Arc::new(std::sync::Mutex::new(range.rev().collect::<Vec<_>>()));
     let starting = slots.clone();
     builder.on_thread_start(move || {
-        let slot = starting.lock().unwrap().pop().unwrap_or(0);
+        let slot = starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or(0);
         crate::telemetry::sharded::register_worker(slot);
     });
     builder.on_thread_stop(move || {
         let slot = crate::telemetry::sharded::unregister_worker();
         if slot != 0 {
-            slots.lock().unwrap().push(slot);
+            slots.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
         }
     });
 }
@@ -167,6 +171,8 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 service.task.start(watch).await;
                                 rcu_ticker.abort();
                                 heartbeat.abort();
+                                let _ = rcu_ticker.await;
+                                let _ = heartbeat.await;
                                 if let Some(shared) = worker_shared.upgrade() {
                                     shared.clear_worker_snapshot();
                                 }

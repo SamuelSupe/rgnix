@@ -211,7 +211,12 @@ async fn send_ban_unix(path: &std::path::Path, req: &BanRequest) -> Result<()> {
     )
     .await
     .context("ban socket connect timed out")??;
-    stream.write_all(&msg).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.write_all(&msg),
+    )
+    .await
+    .context("ban socket write timed out")??;
     let mut buf = [0u8; 512];
     let _ =
         tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;
@@ -234,7 +239,12 @@ async fn send_unban_unix(path: &std::path::Path, cidr: &str) -> Result<()> {
     )
     .await
     .context("ban socket connect timed out")??;
-    stream.write_all(&msg).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.write_all(&msg),
+    )
+    .await
+    .context("ban socket write timed out")??;
     let mut buf = [0u8; 512];
     let _ =
         tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;

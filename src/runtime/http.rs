@@ -172,7 +172,10 @@ impl Drop for PerIpPermit {
 #[async_trait]
 impl BackgroundService for Listener {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let socket = self.socket.lock().unwrap().take().unwrap();
+        let Some(socket) = self.socket.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            let _ = shutdown.changed().await;
+            return;
+        };
         let socket = tokio::net::TcpListener::from_std(socket).expect("validated control socket");
         let permits = Arc::new(tokio::sync::Semaphore::new(128));
         let per_ip = Arc::new(Mutex::new(std::collections::HashMap::new()));

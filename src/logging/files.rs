@@ -1,27 +1,114 @@
 use super::rotation::{self, FileSink, Rotation};
 use anyhow::Result;
-use arc_swap::{ArcSwap, ArcSwapOption};
-use prometheus::{IntCounter, IntCounterVec, IntGauge, Registry};
+use arc_swap::ArcSwap;
+use prometheus::{
+    IntCounter, IntCounterVec, IntGauge, Registry,
+    core::{Collector, Desc},
+    proto::{self, Metric, MetricFamily, MetricType},
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
     },
-    thread::JoinHandle,
+    thread::{JoinHandle, Thread},
     time::{Duration, Instant},
 };
+
+const LOG_SHARDS: usize = 8;
+const SHARD_CAPACITY: usize = 512;
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Access,
     Error,
 }
-enum Message {
-    Record(PathBuf, String, Kind),
-    Wake,
+
+#[repr(align(128))]
+struct LogShard {
+    queue: Mutex<VecDeque<(PathBuf, String, Kind)>>,
+    pending: AtomicUsize,
+}
+
+impl LogShard {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            pending: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct LogQueue {
+    shards: [LogShard; LOG_SHARDS],
+    open: AtomicBool,
+    notified: AtomicBool,
+    reopen: Arc<AtomicBool>,
+    worker_thread: OnceLock<Thread>,
+}
+
+impl LogQueue {
+    fn new(reopen: Arc<AtomicBool>) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| LogShard::new()),
+            open: AtomicBool::new(true),
+            notified: AtomicBool::new(false),
+            reopen,
+            worker_thread: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn wake(&self) {
+        if let Some(thread) = self.worker_thread.get() {
+            thread.unpark();
+        }
+    }
+
+    #[inline]
+    fn has_work(&self) -> bool {
+        self.reopen.load(Ordering::SeqCst)
+            || !self.open.load(Ordering::SeqCst)
+            || self
+                .shards
+                .iter()
+                .any(|s| s.pending.load(Ordering::SeqCst) > 0)
+    }
+
+    fn total_pending(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.pending.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+struct PendingCollector {
+    desc: Desc,
+    queue: Arc<LogQueue>,
+}
+
+impl Collector for PendingCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let mut family = MetricFamily::default();
+        family.set_name(self.desc.fq_name.clone());
+        family.set_help(self.desc.help.clone());
+        family.set_field_type(MetricType::GAUGE);
+        let mut gauge = proto::Gauge::default();
+        gauge.set_value(self.queue.total_pending() as f64);
+        let mut metric = Metric::default();
+        metric.set_label(self.desc.const_label_pairs.clone());
+        metric.set_gauge(gauge);
+        family.set_metric(vec![metric]);
+        vec![family]
+    }
 }
 
 #[derive(Clone)]
@@ -31,9 +118,9 @@ struct Metrics {
     io_errors: IntCounterVec,
     rotations: IntCounter,
     reopens: IntCounter,
-    pending: IntGauge,
     shutdown_pending: IntCounter,
 }
+
 impl Metrics {
     fn drop_record(&self, kind: Kind) {
         match kind {
@@ -45,13 +132,13 @@ impl Metrics {
 }
 
 pub struct FileLogs {
-    sender: ArcSwapOption<SyncSender<Message>>,
+    queue: Arc<LogQueue>,
     policy: Arc<ArcSwap<Rotation>>,
-    reopen: Arc<AtomicBool>,
     metrics: Metrics,
     worker: Mutex<Option<(Receiver<()>, JoinHandle<()>)>>,
     signal: signal_hook::SigId,
 }
+
 impl FileLogs {
     pub fn start(registry: &Registry, access_dropped: IntCounter) -> Result<Arc<Self>> {
         let error_dropped = IntCounter::new(
@@ -70,10 +157,11 @@ impl FileLogs {
             prometheus::Opts::new("rgnix_log_io_errors_total", "Local log filesystem failures"),
             &["operation"],
         )?;
-        let pending = IntGauge::new(
+        let pending_proto = IntGauge::new(
             "rgnix_file_logs_pending",
             "Local log records queued or being written",
         )?;
+        let pending_desc = pending_proto.desc().into_iter().next().unwrap().clone();
         let shutdown_pending = IntCounter::new(
             "rgnix_file_logs_shutdown_pending_total",
             "Records still pending when the file log shutdown deadline expired",
@@ -83,14 +171,12 @@ impl FileLogs {
             registry.register(Box::new(counter.clone()))?;
         }
         registry.register(Box::new(io_errors.clone()))?;
-        registry.register(Box::new(pending.clone()))?;
         let metrics = Metrics {
             access_dropped,
             error_dropped,
             io_errors,
             rotations,
             reopens,
-            pending,
             shutdown_pending,
         };
         let worker_metrics = metrics.clone();
@@ -99,19 +185,23 @@ impl FileLogs {
         let reopen = Arc::new(AtomicBool::new(false));
         // Register before listeners start so an early USR1 cannot terminate the process.
         let signal = signal_hook::flag::register(signal_hook::consts::SIGUSR1, reopen.clone())?;
-        let worker_reopen = reopen.clone();
-        let (sender, receiver) = mpsc::sync_channel(4096);
+        let queue = Arc::new(LogQueue::new(reopen));
+        registry.register(Box::new(PendingCollector {
+            desc: pending_desc,
+            queue: queue.clone(),
+        }))?;
+        let worker_queue = queue.clone();
         let (done, finished) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("file-logs".into())
             .spawn(move || {
-                run(receiver, worker_policy, worker_reopen, worker_metrics);
+                run(worker_queue, worker_policy, worker_metrics);
                 let _ = done.send(());
             })?;
+        let _ = queue.worker_thread.set(worker.thread().clone());
         Ok(Arc::new(Self {
-            sender: ArcSwapOption::from(Some(Arc::new(sender))),
+            queue,
             policy,
-            reopen,
             metrics,
             worker: Mutex::new(Some((finished, worker))),
             signal,
@@ -122,53 +212,65 @@ impl FileLogs {
         self.policy.store(Arc::new(policy));
         self.reopen();
     }
+
     pub fn reopen(&self) {
-        self.reopen.store(true, Ordering::Release);
-        if let Some(sender) = self.sender.load().as_ref() {
-            let _ = sender.try_send(Message::Wake);
-        }
+        self.queue.reopen.store(true, Ordering::SeqCst);
+        self.queue.notified.store(true, Ordering::SeqCst);
+        self.queue.wake();
     }
+
+    #[inline]
     pub(super) fn write(&self, path: PathBuf, line: String, kind: Kind) {
-        if let Some(sender) = self.sender.load().as_ref() {
-            self.metrics.pending.inc();
-            if sender.try_send(Message::Record(path, line, kind)).is_err() {
-                self.metrics.pending.dec();
-                self.metrics.drop_record(kind);
-            }
-        } else {
+        if !self.queue.open.load(Ordering::Acquire) {
             self.metrics.drop_record(kind);
+            return;
+        }
+        let idx = crate::telemetry::sharded::worker_slot() & (LOG_SHARDS - 1);
+        let shard = &self.queue.shards[idx];
+        {
+            let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.queue.open.load(Ordering::Acquire) || q.len() >= SHARD_CAPACITY {
+                drop(q);
+                self.metrics.drop_record(kind);
+                return;
+            }
+            q.push_back((path, line, kind));
+            shard.pending.fetch_add(1, Ordering::SeqCst);
+        }
+        if !self.queue.notified.swap(true, Ordering::SeqCst) {
+            self.queue.wake();
         }
     }
+
+    #[inline]
     pub fn access(&self, path: PathBuf, line: String) {
         self.write(path, line, Kind::Access);
     }
 
     pub fn shutdown(&self) {
-        self.sender.store(None);
-        if let Some((done, worker)) = self.worker.lock().unwrap().take() {
+        self.queue.open.store(false, Ordering::SeqCst);
+        self.queue.notified.store(true, Ordering::SeqCst);
+        self.queue.wake();
+        if let Some((done, worker)) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if done.recv_timeout(Duration::from_secs(5)).is_ok() {
                 let _ = worker.join();
             } else {
                 self.metrics
                     .shutdown_pending
-                    .inc_by(self.metrics.pending.get().max(0) as u64);
+                    .inc_by(self.queue.total_pending() as u64);
             }
         }
         signal_hook::low_level::unregister(self.signal);
     }
 }
+
 impl Drop for FileLogs {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-fn run(
-    receiver: Receiver<Message>,
-    policy: Arc<ArcSwap<Rotation>>,
-    reopen: Arc<AtomicBool>,
-    metrics: Metrics,
-) {
+fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
     // Dedicated bounded background worker for archive gzip compression and pruning so
     // rotating a large log file never stalls the main `file-logs` writer thread across vhosts.
     let (bg_tx, bg_rx) = mpsc::sync_channel::<(PathBuf, PathBuf, bool, usize)>(16);
@@ -189,11 +291,77 @@ fn run(
         .ok();
     let mut files: HashMap<PathBuf, FileSink> = HashMap::new();
     let mut warning = None;
+    let mut drained: VecDeque<(PathBuf, String, Kind)> = VecDeque::with_capacity(SHARD_CAPACITY);
+    let mut dirty: Vec<PathBuf> = Vec::with_capacity(16);
+
+    let process_batch = |batch: &mut VecDeque<(PathBuf, String, Kind)>,
+                         files: &mut HashMap<PathBuf, FileSink>,
+                         dirty: &mut Vec<PathBuf>,
+                         warning: &mut Option<Instant>,
+                         current_policy: &Rotation| {
+        dirty.clear();
+        for (path, line, kind) in batch.drain(..) {
+            if !files.contains_key(&path) {
+                if files.len() >= 128 {
+                    for f in files.values_mut() {
+                        let _ = f.flush();
+                    }
+                    files.clear();
+                }
+                match FileSink::open(&path, current_policy) {
+                    Ok(file) => {
+                        files.insert(path.clone(), file);
+                    }
+                    Err(e) => {
+                        report(&metrics, warning, "open", &path, &e);
+                        metrics.drop_record(kind);
+                        continue;
+                    }
+                }
+            }
+            let file = files.get_mut(&path).unwrap();
+            file.set_policy(current_policy);
+            match file.rotate_if_needed(&path, line.len() + 1) {
+                Ok(Some(archive)) => {
+                    metrics.rotations.inc();
+                    let job = (
+                        path.clone(),
+                        archive,
+                        current_policy.gzip,
+                        current_policy.keep,
+                    );
+                    if (bg_worker.is_none() || bg_tx.try_send(job).is_err())
+                        && let Err(e) = rotation::prune(&path, current_policy.keep)
+                    {
+                        report(&metrics, warning, "cleanup", &path, &e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => report(&metrics, warning, "rotate", &path, &e),
+            }
+            if let Err(e) = file.write(&line) {
+                report(&metrics, warning, "write", &path, &e);
+                metrics.drop_record(kind);
+                files.remove(&path);
+            } else if !dirty.contains(&path) {
+                dirty.push(path);
+            }
+        }
+        for path in dirty.drain(..) {
+            if let Some(file) = files.get_mut(&path)
+                && let Err(e) = file.flush()
+            {
+                report(&metrics, warning, "write", &path, &e);
+                files.remove(&path);
+            }
+        }
+    };
+
     loop {
-        let policy = policy.load_full();
-        if reopen.swap(false, Ordering::AcqRel) {
+        if queue.reopen.swap(false, Ordering::AcqRel) {
+            let current_policy = policy.load();
             for (path, file) in &mut files {
-                match FileSink::open(path, &policy) {
+                match FileSink::open(path, &current_policy) {
                     Ok(new) => {
                         *file = new;
                         metrics.reopens.inc();
@@ -202,75 +370,61 @@ fn run(
                 }
             }
         }
-        let first = match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(message) => message,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        // P26: Drain up to 256 immediately queued records into BufWriter before flushing.
-        let mut batch = Vec::with_capacity(64);
-        batch.push(first);
-        while batch.len() < 256 {
-            match receiver.try_recv() {
-                Ok(msg) => batch.push(msg),
-                Err(_) => break,
-            }
-        }
-        let mut dirty: Vec<PathBuf> = Vec::new();
-        for message in batch {
-            let Message::Record(path, line, kind) = message else {
+        let mut any = false;
+        for shard in &queue.shards {
+            if shard.pending.load(Ordering::Acquire) == 0 {
                 continue;
-            };
-            if !files.contains_key(&path) {
-                if files.len() >= 128 {
-                    for f in files.values_mut() {
-                        let _ = f.flush();
-                    }
-                    files.clear();
-                }
-                match FileSink::open(&path, &policy) {
-                    Ok(file) => {
-                        files.insert(path.clone(), file);
-                    }
-                    Err(e) => {
-                        report(&metrics, &mut warning, "open", &path, &e);
-                        metrics.drop_record(kind);
-                        metrics.pending.dec();
-                        continue;
-                    }
-                }
             }
-            let file = files.get_mut(&path).unwrap();
-            file.set_policy(&policy);
-            match file.rotate_if_needed(&path, line.len() + 1) {
-                Ok(Some(archive)) => {
-                    metrics.rotations.inc();
-                    let job = (path.clone(), archive, policy.gzip, policy.keep);
-                    if (bg_worker.is_none() || bg_tx.try_send(job).is_err())
-                        && let Err(e) = rotation::prune(&path, policy.keep)
-                    {
-                        report(&metrics, &mut warning, "cleanup", &path, &e);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => report(&metrics, &mut warning, "rotate", &path, &e),
-            }
-            if let Err(e) = file.write(&line) {
-                report(&metrics, &mut warning, "write", &path, &e);
-                metrics.drop_record(kind);
-                files.remove(&path);
-            } else if !dirty.contains(&path) {
-                dirty.push(path);
-            }
-            metrics.pending.dec();
-        }
-        for path in dirty {
-            if let Some(file) = files.get_mut(&path)
-                && let Err(e) = file.flush()
+            drained.clear();
             {
-                report(&metrics, &mut warning, "write", &path, &e);
-                files.remove(&path);
+                let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::swap(&mut *q, &mut drained);
             }
+            let count = drained.len();
+            if count == 0 {
+                continue;
+            }
+            any = true;
+            let current_policy = policy.load();
+            process_batch(
+                &mut drained,
+                &mut files,
+                &mut dirty,
+                &mut warning,
+                &current_policy,
+            );
+            shard.pending.fetch_sub(count, Ordering::Release);
+        }
+        if any {
+            continue;
+        }
+        if !queue.open.load(Ordering::SeqCst) {
+            // Final lock-synchronized drain across all shards so no in-flight producer
+            // that observed `open == true` before shutdown can be lost.
+            let current_policy = policy.load();
+            for shard in &queue.shards {
+                drained.clear();
+                {
+                    let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::swap(&mut *q, &mut drained);
+                }
+                let count = drained.len();
+                if count > 0 {
+                    process_batch(
+                        &mut drained,
+                        &mut files,
+                        &mut dirty,
+                        &mut warning,
+                        &current_policy,
+                    );
+                    shard.pending.fetch_sub(count, Ordering::Release);
+                }
+            }
+            break;
+        }
+        queue.notified.store(false, Ordering::SeqCst);
+        if !queue.has_work() {
+            std::thread::park_timeout(Duration::from_millis(50));
         }
     }
     drop(bg_tx);
@@ -291,5 +445,36 @@ fn report(
         // The file worker must never enqueue its own I/O errors back into itself.
         eprintln!("rgnix log {operation} {}: {error}", path.display());
         *warning = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharded_file_logs_drains_concurrent_workers_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let registry = Registry::new();
+        let dropped = IntCounter::new("test_dropped", "dropped").unwrap();
+        let logs = FileLogs::start(&registry, dropped.clone()).unwrap();
+        std::thread::scope(|s| {
+            for worker in 0..8 {
+                let logs = logs.clone();
+                let path = path.clone();
+                s.spawn(move || {
+                    crate::telemetry::sharded::register_worker(worker);
+                    for i in 0..50 {
+                        logs.access(path.clone(), format!("w{worker}-{i}"));
+                    }
+                });
+            }
+        });
+        logs.shutdown();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 400);
+        assert_eq!(dropped.get(), 0);
+        assert_eq!(logs.queue.total_pending(), 0);
     }
 }

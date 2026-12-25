@@ -373,14 +373,7 @@ impl Collector for RuntimeCollector {
         set(
             "rgnix_metric_labels",
             &[],
-            shared
-                .telemetry
-                .labels
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .map(|values| values.len())
-                .sum::<usize>() as f64,
+            shared.telemetry.label_count() as f64,
         );
         set("rgnix_metric_label_limit", &[], LIMIT as f64);
         for host in snapshot.certificates.iter().take(LIMIT) {

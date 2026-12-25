@@ -8,17 +8,24 @@ pub(crate) use request::BackendMetrics;
 pub(crate) use request::RouteMetrics;
 pub(crate) mod traffic;
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use prometheus::{
-    Encoder, Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry,
-    TextEncoder,
+    Encoder, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry, TextEncoder,
 };
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+#[derive(Clone, Default)]
+struct LabelRegistry {
+    by_kind: HashMap<&'static str, HashSet<String>>,
+    total: usize,
+}
 
 pub struct Telemetry {
     pub(crate) data_plane: Arc<data_plane::DataPlane>,
@@ -35,9 +42,8 @@ pub struct Telemetry {
     pub(crate) backend_requests: sharded::CounterVec,
     status_counts: Vec<std::sync::OnceLock<sharded::Counter>>,
     unmatched: std::sync::OnceLock<RouteMetrics>,
-    labels: std::sync::RwLock<
-        std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
-    >,
+    labels: ArcSwap<LabelRegistry>,
+    labels_write: std::sync::Mutex<()>,
     pub healthy: AtomicBool,
     pub ready: AtomicBool,
     pub(crate) listeners_ready: AtomicBool,
@@ -46,11 +52,11 @@ pub struct Telemetry {
     pub requests: sharded::CounterVec,
     pub duration: sharded::Histogram,
     pub plugin_errors: IntCounter,
-    pub plugin_evaluations: IntCounterVec,
+    pub plugin_evaluations: sharded::CounterVec,
     pub plugin_error_reasons: IntCounterVec,
-    pub experiment_requests: IntCounterVec,
+    pub experiment_requests: sharded::CounterVec,
     pub plugin_calls: sharded::Counter,
-    pub plugin_duration: Histogram,
+    pub plugin_duration: sharded::Histogram,
     pub plugin_logs_dropped: IntCounter,
     pub plugin_metrics: IntCounterVec,
     plugin_log_bucket:
@@ -77,9 +83,9 @@ pub struct Telemetry {
     pub tls_handshakes: IntCounterVec,
     tls_handshakes_fast: [std::sync::OnceLock<IntCounter>; 60],
     pub tls_pqc_capable: IntGaugeVec,
-    pub defense_evaluations: IntCounterVec,
+    pub defense_evaluations: sharded::CounterVec,
     pub defense_rule_hits: IntCounterVec,
-    pub defense_eval_duration: Histogram,
+    pub defense_eval_duration: sharded::Histogram,
     pub defense_taint_entries: IntGaugeVec,
     pub defense_taint_evictions: IntCounterVec,
     pub defense_tarpit_active: IntGauge,
@@ -133,6 +139,26 @@ impl Telemetry {
             workers,
         )?;
         registry.register(Box::new(plugin_calls.clone()))?;
+        let plugin_duration = sharded::Histogram::with_opts(
+            HistogramOpts::new(
+                "rgnix_plugin_seconds",
+                "Plugin evaluation duration including request instantiation",
+            )
+            .buckets(vec![
+                0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1,
+            ]),
+            workers,
+        )?;
+        registry.register(Box::new(plugin_duration.clone()))?;
+        let defense_eval_duration = sharded::Histogram::with_opts(
+            HistogramOpts::new(
+                "rgnix_defense_eval_seconds",
+                "L1 defense evaluation duration in seconds",
+            )
+            .buckets(vec![5e-6, 1e-5, 2.5e-5, 5e-5, 1e-4, 2.5e-4, 1e-3, 5e-3]),
+            workers,
+        )?;
+        registry.register(Box::new(defense_eval_duration.clone()))?;
         macro_rules! ic {
             ($n:expr, $h:expr) => {
                 register_int_counter_with_registry!($n, $h, registry)?
@@ -228,7 +254,8 @@ impl Telemetry {
             ),
             status_counts: (0..1000).map(|_| std::sync::OnceLock::new()).collect(),
             unmatched: Default::default(),
-            labels: Default::default(),
+            labels: ArcSwap::from_pointee(LabelRegistry::default()),
+            labels_write: std::sync::Mutex::new(()),
             data_plane,
             healthy: AtomicBool::new(true),
             draining: ig!("rgnix_draining", "Process has begun connection draining"),
@@ -240,7 +267,7 @@ impl Telemetry {
                 "rgnix_plugin_errors_total",
                 "Plugin traps or invalid actions"
             ),
-            plugin_evaluations: icv!(
+            plugin_evaluations: scv!(
                 "rgnix_plugin_evaluations_total",
                 "Plugin evaluations by route and decision outcome",
                 &["route", "decision"]
@@ -250,20 +277,13 @@ impl Telemetry {
                 "Plugin failures by route and error category",
                 &["route", "reason"]
             ),
-            experiment_requests: icv!(
+            experiment_requests: scv!(
                 "rgnix_experiment_requests_total",
                 "Stained Gateway requests by route, variant, traffic type and status class",
                 &["route", "variant", "traffic_type", "status_class"]
             ),
             plugin_calls,
-            plugin_duration: register_histogram_with_registry!(
-                "rgnix_plugin_seconds",
-                "Plugin evaluation duration including request instantiation",
-                vec![
-                    0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1
-                ],
-                registry
-            )?,
+            plugin_duration,
             plugin_logs_dropped: ic!(
                 "rgnix_plugin_logs_dropped_total",
                 "Plugin logs dropped by request cap or tenant rate limit"
@@ -330,7 +350,7 @@ impl Telemetry {
             tls_handshakes,
             tls_handshakes_fast: std::array::from_fn(|_| std::sync::OnceLock::new()),
             tls_pqc_capable,
-            defense_evaluations: icv!(
+            defense_evaluations: scv!(
                 "rgnix_defense_evaluations_total",
                 "L1 defense evaluations",
                 &["route", "mode", "action"]
@@ -340,12 +360,7 @@ impl Telemetry {
                 "L1 defense rule and decoy hits",
                 &["route", "ruleset", "severity"]
             ),
-            defense_eval_duration: register_histogram_with_registry!(
-                "rgnix_defense_eval_seconds",
-                "L1 defense evaluation duration in seconds",
-                vec![5e-6, 1e-5, 2.5e-5, 5e-5, 1e-4, 2.5e-4, 1e-3, 5e-3],
-                registry
-            )?,
+            defense_eval_duration,
             defense_taint_entries: igv!(
                 "rgnix_defense_taint_entries",
                 "Active taint entries",
@@ -476,6 +491,11 @@ impl Telemetry {
             false
         }
     }
+    #[inline]
+    pub(crate) fn label_count(&self) -> usize {
+        self.labels.load().total
+    }
+    #[inline]
     pub(crate) fn label<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
         let label = self.resolve_label(kind, value);
         if label != value {
@@ -483,23 +503,41 @@ impl Telemetry {
         }
         label
     }
+    #[inline]
     fn resolve_label<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
         if self
             .labels
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .load()
+            .by_kind
             .get(kind)
             .is_some_and(|labels| labels.contains(value))
         {
             return value;
         }
-        let mut labels = self.labels.write().unwrap_or_else(|e| e.into_inner());
-        if labels
+        self.resolve_label_slow(kind, value)
+    }
+    #[cold]
+    fn resolve_label_slow<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
+        let _guard = self.labels_write.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.labels.load();
+        if current
+            .by_kind
             .get(kind)
             .is_some_and(|labels| labels.contains(value))
-            || labels.values().map(|values| values.len()).sum::<usize>() < 2048
         {
-            labels.entry(kind).or_default().insert(value.to_owned());
+            return value;
+        }
+        if current.total < 2048 {
+            let mut next = (**current).clone();
+            if next
+                .by_kind
+                .entry(kind)
+                .or_default()
+                .insert(value.to_owned())
+            {
+                next.total += 1;
+            }
+            self.labels.store(Arc::new(next));
             value
         } else {
             "_overflow"
@@ -608,5 +646,156 @@ impl Telemetry {
             }
             _ => (404, b"not found\n".to_vec(), "text/plain"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_free_label_registry_caps_cardinality_and_supports_concurrent_reads() {
+        let telemetry = Telemetry::with_workers(
+            crate::otlp::Options {
+                otlp_logs_endpoint: None,
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: 0.0,
+            },
+            4,
+        )
+        .unwrap();
+        for i in 0..2048 {
+            let name = format!("svc-{i}");
+            assert_eq!(telemetry.label("backend", &name), name);
+        }
+        assert_eq!(telemetry.label_count(), 2048);
+        assert_eq!(telemetry.label("backend", "svc-overflow"), "_overflow");
+        assert_eq!(telemetry.label_count(), 2048);
+
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let tel = &telemetry;
+                s.spawn(move || {
+                    for i in 0..500 {
+                        let name = format!("svc-{}", (t * 100 + i) % 2048);
+                        assert_eq!(tel.label("backend", &name), name);
+                    }
+                    assert_eq!(tel.label("backend", "still-overflow"), "_overflow");
+                });
+            }
+        });
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_runtime_io_hotpaths() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        // 1. 8-thread concurrent Telemetry::label + sharded defense/backend/histogram hotpath
+        let tel = Telemetry::with_workers(
+            crate::otlp::Options {
+                otlp_logs_endpoint: None,
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: 0.0,
+            },
+            8,
+        )
+        .unwrap();
+        let _ = tel.label("backend", "orders-svc");
+        let _ = tel.label("route", "api-orders");
+        let per_thread = 100_000usize;
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for w in 0..8usize {
+                let tel = &tel;
+                s.spawn(move || {
+                    sharded::register_worker(w);
+                    let d = Duration::from_millis(12);
+                    for _ in 0..per_thread {
+                        let b = tel.label("backend", "orders-svc");
+                        tel.backend_requests.inc_with_label_values(&[b, "ok"]);
+                        tel.traffic
+                            .upstream_duration
+                            .observe_with_label_values(&[b], 0.012);
+                        tel.duration.observe_duration_at(w, d);
+                        tel.defense_evaluations
+                            .with_label_values(&["api-orders", "enforce", "allow"])
+                            .inc();
+                    }
+                });
+            }
+        });
+        let dt_tel = t0.elapsed();
+        println!(
+            "BENCH runtime-io 8t telemetry hotpath (800k reqs): {:.3} ms ({:.2} ns/req wall, {:.2} M req/s)",
+            dt_tel.as_secs_f64() * 1e3,
+            dt_tel.as_secs_f64() * 1e9 / (8.0 * per_thread as f64),
+            (8.0 * per_thread as f64) / dt_tel.as_secs_f64() / 1e6
+        );
+
+        // 2. Access log JSON direct streaming vs Value::render
+        let json_policy = crate::logging::access::Policy {
+            json: true,
+            ..Default::default()
+        };
+        let n = 20_000usize;
+        let t1 = Instant::now();
+        for _ in 0..n {
+            black_box(json_policy.render_json_direct(
+                "2026-12-06T18:00:00Z",
+                "203.0.113.42",
+                "GET",
+                "/api/v1/orders?page=2&token=secret123&sort=desc",
+                "HTTP/1.1",
+                200,
+                4096,
+                "https://app.example.com/dashboard?api_key=mykey",
+                "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36",
+                "api-orders",
+                "orders-svc",
+                "10.0.1.15:8080",
+                "abcdef123456",
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+                "00f067aa0ba902b7",
+                "-",
+                "11f067aa0ba902b8",
+                true,
+                None,
+                "TLSv1.3",
+                "TLS_AES_128_GCM_SHA256",
+                "X25519MLKEM768",
+                &[("traffic_type", "primary"), ("variant", "-")],
+            ));
+        }
+        let dt_json_direct = t1.elapsed();
+        println!(
+            "BENCH runtime-io access_log render_json_direct ({n} lines): {:.3} ms ({:.2} us/op)",
+            dt_json_direct.as_secs_f64() * 1e3,
+            dt_json_direct.as_secs_f64() * 1e6 / n as f64
+        );
+
+        // 3. OTLP Trace::new + client() + inject() + hex() on pass-through & unsampled traffic
+        let mut hdrs = http::HeaderMap::new();
+        hdrs.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+                .parse()
+                .unwrap(),
+        );
+        let t2 = Instant::now();
+        let mut out_hdrs = http::HeaderMap::new();
+        for _ in 0..100_000usize {
+            let tr = crate::otlp::trace::Trace::new(&hdrs, None).unwrap();
+            let cl = tr.client("GET", "orders-svc", "primary");
+            cl.inject(&mut out_hdrs);
+            black_box(crate::otlp::trace::hex(&tr.trace_id));
+        }
+        let dt_otlp = t2.elapsed();
+        println!(
+            "BENCH runtime-io otlp trace passthrough+client+inject+hex (100k): {:.3} ms ({:.2} ns/op)",
+            dt_otlp.as_secs_f64() * 1e3,
+            dt_otlp.as_secs_f64() * 1e9 / 100_000.0
+        );
     }
 }

@@ -76,6 +76,25 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+fn verify_syncookie_sysctl_value(enabled: bool, raw: &str) -> Result<()> {
+    if enabled {
+        anyhow::ensure!(
+            raw.trim() == "2",
+            "XDP SYN-Cookie offload requires sysctl net.ipv4.tcp_syncookies=2 (found {:?}); value 1 drops valid XDP-challenged handshakes when the kernel listen queue is not full",
+            raw.trim()
+        );
+    }
+    Ok(())
+}
+
+fn verify_syncookie_sysctl(config: &super::config::Config) -> Result<()> {
+    if !config.syncookie.enabled {
+        return Ok(());
+    }
+    let val = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_syncookies").unwrap_or_default();
+    verify_syncookie_sysctl_value(true, &val)
+}
+
 pub fn run(options: Options) -> Result<()> {
     let initial =
         Inputs::read(&options.source, options.config.as_deref())?.prepare(&options.clang, None)?;
@@ -83,14 +102,7 @@ pub fn run(options: Options) -> Result<()> {
         initial.metadata.dispatcher_config.is_none(),
         "dispatcher artifacts must be attached with libxdp/xdp-loader; compile without --dispatcher for rgnix run"
     );
-    if initial.config.syncookie.enabled {
-        let val = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_syncookies").unwrap_or_default();
-        anyhow::ensure!(
-            val.trim() == "2",
-            "XDP SYN-Cookie offload requires sysctl net.ipv4.tcp_syncookies=2 (found {:?}); value 1 drops valid XDP-challenged handshakes when the kernel listen queue is not full",
-            val.trim()
-        );
-    }
+    verify_syncookie_sysctl(&initial.config)?;
     let mut pins = Pins::open(
         &options.interface,
         options.mode,
@@ -129,7 +141,13 @@ pub fn run(options: Options) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0u64;
-        let mut attempted = state.lock().unwrap().loaded.candidate.input_digest.clone();
+        let mut attempted = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loaded
+            .candidate
+            .input_digest
+            .clone();
         log::info!("XDP attached interface={} mode={:?} admin={} persistent={}", options.interface, options.mode, options.admin, options.persist);
         'agent: loop {
             let forced = tokio::select! {
@@ -140,7 +158,7 @@ pub fn run(options: Options) -> Result<()> {
                 _ = tick.tick() => {
                     attachment.check()?;
                     ticks += 1;
-                    let mut active = state.lock().unwrap();
+                    let mut active = state.lock().unwrap_or_else(|e| e.into_inner());
                     super::events::export(&mut active.loaded, exporter.as_ref())?;
                     if ticks.is_multiple_of(25)
                         && let Ok((entries, _)) = active.loaded.prune_dynamic_bans()
@@ -160,7 +178,7 @@ pub fn run(options: Options) -> Result<()> {
                     let key = format!("invalid:{error:#}");
                     if forced || attempted != key {
                         attempted = key;
-                        let mut active = state.lock().unwrap(); active.desired = "invalid".into(); active.failed(error);
+                        let mut active = state.lock().unwrap_or_else(|e| e.into_inner()); active.desired = "invalid".into(); active.failed(error);
                     }
                     continue;
                 }
@@ -168,24 +186,25 @@ pub fn run(options: Options) -> Result<()> {
             if !forced && inputs.digest == attempted { continue; }
             attempted = inputs.digest.clone();
             let old: Candidate = {
-                let mut active = state.lock().unwrap(); active.desired = inputs.digest.clone(); active.loaded.candidate.clone()
+                let mut active = state.lock().unwrap_or_else(|e| e.into_inner()); active.desired = inputs.digest.clone(); active.loaded.candidate.clone()
             };
             let clang = options.clang.clone(); let path = pins.path.clone();
             let mut worker = tokio::task::spawn_blocking(move || -> Result<Loaded> {
                 let candidate = inputs.prepare(&clang, Some(&old))?;
                 anyhow::ensure!(candidate.metadata.dispatcher_config.is_none(), "cannot publish a dispatcher artifact to an exclusive agent");
+                verify_syncookie_sysctl(&candidate.config)?;
                 Loaded::configured(candidate, Some(&path))
             });
             let result = loop {
                 tokio::select! {
                     _ = term.recv() => break 'agent,
                     _ = interrupt.recv() => break 'agent,
-                    _ = tick.tick() => { attachment.check()?; super::events::export(&mut state.lock().unwrap().loaded, exporter.as_ref())?; }
+                    _ = tick.tick() => { attachment.check()?; super::events::export(&mut state.lock().unwrap_or_else(|e| e.into_inner()).loaded, exporter.as_ref())?; }
                     result = &mut management => { result??; anyhow::bail!("XDP management stopped"); }
                     result = &mut worker => break result.unwrap_or_else(|error| Err(error.into())),
                 }
             };
-            let mut active = state.lock().unwrap();
+            let mut active = state.lock().unwrap_or_else(|e| e.into_inner());
             let result = result.and_then(|mut next| {
                 if next.candidate.digest == active.loaded.candidate.digest {
                     active.loaded.candidate = next.candidate;
@@ -229,5 +248,20 @@ fn save_history(state: &mut State, options: &Options) {
         if let Some(error) = &state.history_error {
             log::error!("XDP history persistence failed: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syncookie_sysctl_guard_requires_value_two() {
+        assert!(verify_syncookie_sysctl_value(false, "0").is_ok());
+        assert!(verify_syncookie_sysctl_value(false, "1").is_ok());
+        assert!(verify_syncookie_sysctl_value(true, "2\n").is_ok());
+        assert!(verify_syncookie_sysctl_value(true, "1\n").is_err());
+        assert!(verify_syncookie_sysctl_value(true, "0").is_err());
+        assert!(verify_syncookie_sysctl_value(true, "").is_err());
     }
 }

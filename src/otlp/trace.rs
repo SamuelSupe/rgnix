@@ -7,7 +7,12 @@ use opentelemetry_proto::tonic::{
     trace::v1::{Span, SpanFlags, Status, span::SpanKind, status::StatusCode},
 };
 use rand::RngCore;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub struct Trace {
     pub trace_id: [u8; 16],
@@ -24,10 +29,22 @@ pub struct Trace {
     experiment_attributes: Vec<KeyValue>,
 }
 
+struct ClientSpanExport {
+    parent_span_id: Option<[u8; 8]>,
+    method: Cow<'static, str>,
+    backend: String,
+    role: Cow<'static, str>,
+    start_time_unix_nano: u64,
+    extra_attributes: Vec<KeyValue>,
+}
+
 pub struct ClientSpan {
-    span: Span,
-    enabled: bool,
+    trace_id: [u8; 16],
+    span_id: [u8; 8],
+    flags: u8,
+    trace_state: String,
     forwarded_parent: Option<String>,
+    export: Option<Box<ClientSpanExport>>,
     pub status: Option<u16>,
 }
 
@@ -51,7 +68,7 @@ impl Trace {
             sampled,
             enabled,
             force_sampled: false,
-            start: now(),
+            start: if enabled { now() } else { 0 },
             state: parent
                 .as_ref()
                 .map_or_else(String::new, |p| p.state.clone()),
@@ -143,12 +160,6 @@ impl Trace {
             self.span_id
         };
         let sampled = self.sampled || force_sample;
-        let mut attributes = method_attributes(method);
-        attributes.push(string_attribute("rgnix.upstream.name", backend));
-        attributes.push(string_attribute("rgnix.upstream.role", role));
-        for (k, v) in extra_attrs {
-            attributes.push(string_attribute(k, v));
-        }
         let mut forwarded = if new_trace_id {
             None
         } else {
@@ -162,25 +173,27 @@ impl Trace {
         {
             *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
         }
-        ClientSpan {
-            span: Span {
-                trace_id: trace_id.to_vec(),
-                span_id: id.to_vec(),
-                parent_span_id: if new_trace_id {
-                    Vec::new()
-                } else {
-                    self.span_id.to_vec()
-                },
-                trace_state: self.state.clone(),
-                flags: u32::from(sampled) | SpanFlags::ContextHasIsRemoteMask as u32,
-                name: format!("{} {role}", known_method(method)),
-                kind: SpanKind::Client as i32,
+        let export = self.enabled.then(|| {
+            let mut extra_attributes = Vec::with_capacity(extra_attrs.len());
+            for &(k, v) in extra_attrs {
+                extra_attributes.push(string_attribute(k, v));
+            }
+            Box::new(ClientSpanExport {
+                parent_span_id: (!new_trace_id).then_some(self.span_id),
+                method: cow_method(method),
+                backend: backend.to_owned(),
+                role: cow_role(role),
                 start_time_unix_nano: now(),
-                attributes,
-                ..Default::default()
-            },
-            enabled: self.enabled,
+                extra_attributes,
+            })
+        });
+        ClientSpan {
+            trace_id,
+            span_id: id,
+            flags: u8::from(sampled),
+            trace_state: self.state.clone(),
             forwarded_parent: forwarded,
+            export,
             status: None,
         }
     }
@@ -260,11 +273,11 @@ impl Trace {
 
 impl ClientSpan {
     pub fn id(&self) -> String {
-        hex(&self.span.span_id)
+        hex(&self.span_id)
     }
 
     pub fn force_sample(&mut self) {
-        self.span.flags |= 1;
+        self.flags |= 1;
         if let Some(parent) = &mut self.forwarded_parent
             && parent.len() >= 55
             && parent.as_bytes()[52] == b'-'
@@ -275,54 +288,110 @@ impl ClientSpan {
     }
 
     pub fn set_attribute(&mut self, key: &str, value: &str) {
-        if let Some(existing) = self.span.attributes.iter_mut().find(|kv| kv.key == key) {
-            *existing = string_attribute(key, value);
-        } else {
-            self.span.attributes.push(string_attribute(key, value));
+        if let Some(exp) = &mut self.export {
+            if let Some(existing) = exp.extra_attributes.iter_mut().find(|kv| kv.key == key) {
+                *existing = string_attribute(key, value);
+            } else {
+                exp.extra_attributes.push(string_attribute(key, value));
+            }
         }
     }
 
     pub fn inject(&self, headers: &mut http::HeaderMap) {
-        let parent = self.forwarded_parent.clone().unwrap_or_else(|| {
-            format!(
-                "00-{}-{}-{:02x}",
-                hex(&self.span.trace_id),
-                self.id(),
-                self.span.flags & 1
-            )
-        });
-        headers.insert(
-            "traceparent",
-            parent.parse().expect("validated traceparent"),
-        );
+        let value = if let Some(parent) = &self.forwarded_parent {
+            parent.parse().expect("validated traceparent")
+        } else {
+            let mut buf = [0u8; 55];
+            buf[0] = b'0';
+            buf[1] = b'0';
+            buf[2] = b'-';
+            write_hex(&self.trace_id, &mut buf[3..35]);
+            buf[35] = b'-';
+            write_hex(&self.span_id, &mut buf[36..52]);
+            buf[52] = b'-';
+            buf[53] = b'0';
+            buf[54] = if (self.flags & 1) != 0 { b'1' } else { b'0' };
+            http::HeaderValue::from_bytes(&buf).expect("validated traceparent")
+        };
+        headers.insert("traceparent", value);
         headers.remove("tracestate");
-        if !self.span.trace_state.is_empty() {
+        if !self.trace_state.is_empty() {
             headers.insert(
                 "tracestate",
-                self.span.trace_state.parse().expect("validated tracestate"),
+                self.trace_state.parse().expect("validated tracestate"),
             );
         }
     }
 
     pub fn export(&self, exporter: &Exporter, error: Option<&str>, grpc_status: Option<u16>) {
-        if !self.enabled || self.span.flags & 1 == 0 {
+        let Some(exp) = self.export.as_deref() else {
+            return;
+        };
+        if (self.flags & 1) == 0 {
             return;
         }
-        let mut span = self.span.clone();
-        span.end_time_unix_nano = now().max(span.start_time_unix_nano);
+        let mut attributes = method_attributes(&exp.method);
+        attributes.push(string_attribute("rgnix.upstream.name", &exp.backend));
+        attributes.push(string_attribute("rgnix.upstream.role", &exp.role));
+        for kv in &exp.extra_attributes {
+            if let Some(existing) = attributes.iter_mut().find(|item| item.key == kv.key) {
+                *existing = kv.clone();
+            } else {
+                attributes.push(kv.clone());
+            }
+        }
         if let Some(status) = self.status {
-            span.attributes.push(attribute(
+            attributes.push(attribute(
                 "http.response.status_code",
                 Value::IntValue(status.into()),
             ));
         }
-        grpc_attribute(&mut span.attributes, grpc_status);
+        grpc_attribute(&mut attributes, grpc_status);
         let failure = error
             .map(str::to_owned)
             .or_else(|| self.status.filter(|s| *s >= 400).map(|s| s.to_string()))
             .or_else(|| grpc_error(grpc_status));
-        span.status = Some(span_status(&mut span.attributes, failure));
-        exporter.span(span);
+        let status = Some(span_status(&mut attributes, failure));
+        exporter.span(Span {
+            trace_id: self.trace_id.to_vec(),
+            span_id: self.span_id.to_vec(),
+            parent_span_id: exp.parent_span_id.map_or_else(Vec::new, |p| p.to_vec()),
+            trace_state: self.trace_state.clone(),
+            flags: u32::from(self.flags & 1) | SpanFlags::ContextHasIsRemoteMask as u32,
+            name: format!("{} {}", known_method(&exp.method), exp.role),
+            kind: SpanKind::Client as i32,
+            start_time_unix_nano: exp.start_time_unix_nano,
+            end_time_unix_nano: now().max(exp.start_time_unix_nano),
+            attributes,
+            status,
+            ..Default::default()
+        });
+    }
+}
+
+fn cow_method(method: &str) -> Cow<'static, str> {
+    match method {
+        "GET" => Cow::Borrowed("GET"),
+        "POST" => Cow::Borrowed("POST"),
+        "PUT" => Cow::Borrowed("PUT"),
+        "DELETE" => Cow::Borrowed("DELETE"),
+        "HEAD" => Cow::Borrowed("HEAD"),
+        "OPTIONS" => Cow::Borrowed("OPTIONS"),
+        "PATCH" => Cow::Borrowed("PATCH"),
+        "CONNECT" => Cow::Borrowed("CONNECT"),
+        "TRACE" => Cow::Borrowed("TRACE"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn cow_role(role: &str) -> Cow<'static, str> {
+    match role {
+        "primary" => Cow::Borrowed("primary"),
+        "mirror" => Cow::Borrowed("mirror"),
+        "shadow" => Cow::Borrowed("shadow"),
+        "fallback" => Cow::Borrowed("fallback"),
+        "honeypot" => Cow::Borrowed("honeypot"),
+        other => Cow::Owned(other.to_owned()),
     }
 }
 
@@ -388,6 +457,74 @@ pub fn now() -> u64 {
         .as_nanos()
         .min(u64::MAX as u128) as u64
 }
+#[inline]
+fn write_hex(bytes: &[u8], out: &mut [u8]) {
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX_DIGITS[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_DIGITS[(b & 0x0f) as usize];
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let mut buf = vec![0u8; bytes.len() * 2];
+    write_hex(bytes, &mut buf);
+    // All bytes written by `write_hex` are ASCII hex digits (`0-9a-f`).
+    String::from_utf8(buf).expect("ascii hex")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_and_client_span_inject_force_sample_preserve_w3c_format() {
+        assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+        // Pass-through traceparent with OTLP traces disabled (ratio = None).
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+                .parse()
+                .unwrap(),
+        );
+        incoming.insert("tracestate", "vendor=abc".parse().unwrap());
+        let mut trace = Trace::new(&incoming, None).unwrap();
+        assert!(!trace.enabled);
+        assert!(!trace.sampled);
+        let mut client = trace.client("GET", "orders", "primary");
+        let mut out = http::HeaderMap::new();
+        client.inject(&mut out);
+        assert_eq!(
+            out["traceparent"],
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        );
+        assert_eq!(out["tracestate"], "vendor=abc");
+
+        // Force sampling flips the sampled flag bit on both trace and client span.
+        client.force_sample();
+        trace.force_sample();
+        let mut out_forced = http::HeaderMap::new();
+        client.inject(&mut out_forced);
+        assert_eq!(
+            out_forced["traceparent"],
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        );
+
+        // Enabled tracing generates a fresh client span id and formats 55-byte traceparent.
+        let enabled = Trace::new(&incoming, Some(0.0)).unwrap();
+        assert!(enabled.enabled);
+        let mut c2 = enabled.client("POST", "orders", "primary");
+        c2.set_attribute("rgnix.test", "1");
+        let mut out2 = http::HeaderMap::new();
+        c2.inject(&mut out2);
+        let tp = out2["traceparent"].to_str().unwrap();
+        assert_eq!(tp.len(), 55);
+        assert!(tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(tp.ends_with("-00"));
+        assert_eq!(&tp[36..52], c2.id());
+        c2.force_sample();
+        let mut out3 = http::HeaderMap::new();
+        c2.inject(&mut out3);
+        assert!(out3["traceparent"].to_str().unwrap().ends_with("-01"));
+    }
 }

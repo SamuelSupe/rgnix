@@ -121,7 +121,9 @@ pub fn monotonic_ns() -> u64 {
     };
     // CLOCK_MONOTONIC shares bpf_ktime_get_ns's time base.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    (time.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(time.tv_nsec.max(0) as u64)
 }
 fn verdict(action: Action) -> u32 {
     match action {
@@ -261,7 +263,11 @@ impl Loaded {
         Ok(())
     }
     pub fn bind_owner(&mut self, identity: Owner) -> Result<()> {
-        let mut owner: Array<_, Owner> = Array::try_from(self.bpf.map_mut("rgnix_owner").unwrap())?;
+        let mut owner: Array<_, Owner> = Array::try_from(
+            self.bpf
+                .map_mut("rgnix_owner")
+                .context("missing owner map")?,
+        )?;
         let previous = owner.get(&0, 0)?;
         ensure!(
             previous.ifindex == 0 || previous == identity,
@@ -271,7 +277,8 @@ impl Loaded {
         Ok(())
     }
     pub fn all_stats(&self) -> Result<[u64; 32]> {
-        let map: PerCpuArray<_, u64> = PerCpuArray::try_from(self.bpf.map("rgnix_stats").unwrap())?;
+        let map: PerCpuArray<_, u64> =
+            PerCpuArray::try_from(self.bpf.map("rgnix_stats").context("missing stats map")?)?;
         let mut result = [0; 32];
         for (i, value) in result.iter_mut().enumerate() {
             *value = map.get(&(i as u32), 0)?.iter().copied().sum();
@@ -355,8 +362,11 @@ impl Loaded {
         ids.insert(config::id(
             format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes(),
         ));
-        let mut map: HashMap<_, u64, u64> =
-            HashMap::try_from(self.bpf.map_mut("rgnix_rates").unwrap())?;
+        let mut map: HashMap<_, u64, u64> = HashMap::try_from(
+            self.bpf
+                .map_mut("rgnix_rates")
+                .context("missing rates map")?,
+        )?;
         let keys: Vec<_> = map
             .keys()
             .take(256)

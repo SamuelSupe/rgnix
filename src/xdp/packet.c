@@ -225,6 +225,7 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
         u8 *cursor = data + l4_off;
         u32 inner_type = 0;
         u64 next_off = 0;
+        u64 outer_end = l4_off + (u64)p->l4_avail;
         if (encap_mode == 1 && (p->protocol == 4 || p->protocol == 41)) {
             inner_type = p->protocol == 4 ? 0x0800 : 0x86dd;
             next_off = l4_off;
@@ -247,6 +248,7 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
             if (udp_len < 8 || udp_len > p->l4_avail) return 0;
             if (be16(cursor + 2) == vxlan_port) {
                 if (udp_len < 30 || cursor + 30 > end) return 0;
+                outer_end = l4_off + (u64)udp_len;
                 // RFC 7348 requires VXLAN I flag (bit 3 of byte 0) to be set.
                 if ((cursor[8] & 0x08) == 0) return 0;
                 u16 itype = be16(cursor + 28);
@@ -277,6 +279,7 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
             p->l3_off = (u32)next_off;
             rc = parse_ip(ctx, p, next_off, inner_type);
             if (rc <= 0) return rc;
+            if ((u64)p->l4_off + (u64)p->l4_avail > outer_end) return 0;
             if (p->fragmented) return 1;
             data = (void *)(unsigned long)ctx->data;
             end = (void *)(unsigned long)ctx->data_end;

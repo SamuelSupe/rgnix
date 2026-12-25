@@ -157,7 +157,7 @@ impl Loaded {
         };
         syscall(BPF_PROG_TEST_RUN, &mut attr).context("BPF_PROG_TEST_RUN failed")?;
         Ok(
-            serde_json::json!({"action": match attr.retval { 1 => "drop", 2 => "pass", _ => "unexpected" }, "retval": attr.retval, "duration_ns": attr.duration, "repeat": repeat, "counters": self.stats()?, "rules": self.rule_stats()?}),
+            serde_json::json!({"action": match attr.retval { 1 => "drop", 2 => "pass", 3 => "tx", _ => "unexpected" }, "retval": attr.retval, "duration_ns": attr.duration, "repeat": repeat, "counters": self.stats()?, "rules": self.rule_stats()?}),
         )
     }
 }

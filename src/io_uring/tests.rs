@@ -1913,4 +1913,106 @@ mod linux_uring_tests {
         );
         assert_eq!(ring.live_slots(), 0);
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn uring_multishot_not_starved_under_oneshot_saturation() {
+        use std::os::fd::FromRawFd;
+        if !kernel_net_available() {
+            return;
+        }
+        // Small ring (entries=64 -> max_inflight=128) saturated with pending one-shot PollAdd ops.
+        let cfg = test_net_config(64, 64, false);
+        let metrics = test_metrics();
+        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
+        let ring = guard.ring();
+
+        // Create pipes whose read ends never become readable so PollAdd(POLLIN) stays inflight.
+        let mut pipes = Vec::new();
+        let mut stalled_ops = Vec::new();
+        for _ in 0..140 {
+            let mut fds = [-1i32; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let rd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) });
+            let wr = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+            stalled_ops.push(
+                ring.submit(driver::OwnedOp::PollAdd(rd.clone(), libc::POLLIN as u32))
+                    .unwrap(),
+            );
+            pipes.push((rd, wr));
+        }
+        // Drive reactor so inflight_oneshot reaches max_inflight (128) and 12 stay in pending_oneshot_sq.
+        tokio::task::yield_now().await;
+
+        // Now submit AcceptMulti from a non-owner thread while inflight_oneshot == max_inflight!
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let listener_fd = Arc::new(std::os::fd::OwnedFd::from(std_listener));
+        let ring_bg = ring.clone();
+        let lfd_bg = listener_fd.clone();
+        let mut accept_handle = std::thread::spawn(move || {
+            ring_bg
+                .submit(driver::OwnedOp::AcceptMulti(lfd_bg))
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::poll_fn(|cx| accept_handle.poll_accept(cx)),
+        )
+        .await
+        .expect("AcceptMulti must not starve when inflight_oneshot >= max_inflight");
+        let fd = accepted.expect("AcceptMulti returned event");
+        assert!(fd >= 0);
+        drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+
+        drop(accept_handle);
+        drop(stalled_ops);
+        drop(pipes);
+        guard.shutdown().await;
+        assert_eq!(ring.live_slots(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn uring_write_vectored_skips_many_leading_empty_slices() {
+        use tokio::io::AsyncWrite;
+        if !kernel_net_available() {
+            return;
+        }
+        let cfg = test_net_config(128, 64, false);
+        let metrics = test_metrics();
+        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
+        let ring = guard.ring();
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (srv_std, _) = listener.accept().await.unwrap();
+        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+
+        // > UIO_MAXIOV (1024) empty slices followed by real payload must not return Ok(0).
+        let payload = b"after-empty-slices";
+        let mut slices = vec![std::io::IoSlice::new(&[]); 1100];
+        slices.push(std::io::IoSlice::new(payload));
+        let written =
+            futures::future::poll_fn(|cx| Pin::new(&mut srv).poll_write_vectored(cx, &slices))
+                .await
+                .unwrap();
+        assert_eq!(written, payload.len());
+
+        let mut got = vec![0u8; payload.len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got.as_slice(), payload);
+
+        drop(srv);
+        drop(listener);
+        drop(client);
+        guard.shutdown().await;
+        assert_eq!(ring.live_slots(), 0);
+    }
 }

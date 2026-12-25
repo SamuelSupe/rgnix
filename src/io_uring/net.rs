@@ -370,6 +370,7 @@ impl AsyncRead for UringTcpStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(0))) => {
                     this.rx_eof = true;
+                    this.rx_multi = None;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(Some(_))) => return Poll::Ready(Ok(())),
@@ -422,6 +423,13 @@ impl AsyncWrite for UringTcpStream {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        // Skip leading empty IoSlices so >UIO_MAXIOV empty prefixes never cause
+        // sendmsg() to return Ok(0) when non-empty slices follow.
+        let first = bufs
+            .iter()
+            .position(|s| !s.is_empty())
+            .unwrap_or(bufs.len());
+        let bufs = &bufs[first..];
         let total = bufs.iter().fold(0usize, |a, s| a.saturating_add(s.len()));
         self.get_mut().write_common(
             cx,

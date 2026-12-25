@@ -104,7 +104,7 @@ impl Record {
     }
 }
 pub struct Exporter {
-    sender: ArcSwapOption<mpsc::Sender<Record>>,
+    sender: ArcSwapOption<mpsc::Sender<(Record, usize)>>,
     metrics: Metrics,
     worker: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
 }
@@ -176,13 +176,14 @@ impl Exporter {
         self.record(Record::Span(span));
     }
     fn record(&self, record: Record) {
-        if record.encoded_len() > MAX_RECORD_BYTES {
+        let encoded_len = record.encoded_len();
+        if encoded_len > MAX_RECORD_BYTES {
             self.metrics.drop_records(1, "record_too_large");
             return;
         }
         if let Some(sender) = self.sender.load().as_ref() {
             self.metrics.pending.inc();
-            if sender.try_send(record).is_err() {
+            if sender.try_send((record, encoded_len)).is_err() {
                 self.metrics.pending.dec();
                 self.metrics.drop_records(1, "queue_full");
             }
@@ -194,7 +195,7 @@ impl Exporter {
     /// Called after the runtime finishes draining requests, with a five-second export deadline.
     pub fn shutdown(&self) {
         self.sender.store(None);
-        if let Some((stop, worker)) = self.worker.lock().unwrap().take() {
+        if let Some((stop, worker)) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = stop.send(());
             if worker.join().is_err() {
                 log::error!("OTLP access log worker panicked");
@@ -210,20 +211,20 @@ impl Drop for Exporter {
 
 async fn run(
     config: config::Config,
-    mut receiver: mpsc::Receiver<Record>,
+    mut receiver: mpsc::Receiver<(Record, usize)>,
     metrics: &Metrics,
     scope_name: &'static str,
 ) {
-    while let Some(first) = receiver.recv().await {
-        let mut size = first.encoded_len();
-        let mut records = vec![first];
+    while let Some((first, mut size)) = receiver.recv().await {
+        let mut records = Vec::with_capacity(config.batch_size.min(64));
+        records.push(first);
         let deadline = tokio::time::Instant::now() + config.interval;
         // Leave space for a maximum-sized record, Resource and Scope protobuf envelopes.
         while records.len() < config.batch_size && size < MAX_BATCH_BYTES - MAX_RECORD_BYTES - 65536
         {
             match tokio::time::timeout_at(deadline, receiver.recv()).await {
-                Ok(Some(record)) => {
-                    size += record.encoded_len();
+                Ok(Some((record, len))) => {
+                    size += len;
                     records.push(record);
                 }
                 _ => break,
@@ -357,11 +358,16 @@ async fn send(config: &config::Config, payload: Bytes, count: usize) -> Attempt 
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| {
-                v.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
-                    httpdate::parse_http_date(v)
-                        .ok()
-                        .map(|t| t.duration_since(SystemTime::now()).unwrap_or_default())
-                })
+                v.parse::<u64>()
+                    .ok()
+                    .map(|secs| Duration::from_secs(secs.min(3600)))
+                    .or_else(|| {
+                        httpdate::parse_http_date(v).ok().map(|t| {
+                            t.duration_since(SystemTime::now())
+                                .unwrap_or_default()
+                                .min(Duration::from_secs(3600))
+                        })
+                    })
             });
         return Attempt::Retry(delay);
     }
