@@ -1189,9 +1189,9 @@ fn prop_b12_fast_request_plan_wasmtime_differential_oracle_and_cohort() {
             now_ms: 1_766_000_000_000 + i as u64,
             headers: RequestHeaders::from_multi(hdrs),
             claims: if rng.bool() {
-                BTreeMap::from([("sub".into(), "u1".into())])
+                BTreeMap::from([("sub".into(), "u1".into())]).into()
             } else {
-                BTreeMap::new()
+                Default::default()
             },
             body,
             backend_health: BTreeMap::from([

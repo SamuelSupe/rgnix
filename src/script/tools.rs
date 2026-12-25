@@ -178,7 +178,7 @@ pub(crate) fn test_request_to_data(
         }
     }
     RequestData {
-        claims: req.claims.clone(),
+        claims: req.claims.clone().into(),
         method: req.method.clone(),
         path: req.path.clone(),
         query: req.query.clone(),

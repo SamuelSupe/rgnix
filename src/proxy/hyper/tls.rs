@@ -283,7 +283,7 @@ pub(crate) async fn connect(
 #[cfg(unix)]
 pub(crate) use socket::SocketSslStream as SslStream;
 #[cfg(not(unix))]
-pub(crate) type SslStream = tokio_openssl::SslStream<TcpStream>;
+compile_error!("rgnix TLS requires a Unix target");
 
 #[cfg(unix)]
 mod socket {
@@ -697,11 +697,7 @@ impl AsyncRead for Stream {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => {
-                #[cfg(not(unix))]
-                clear_errors();
-                Pin::new(s.as_mut()).poll_read(cx, buf)
-            }
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -715,11 +711,7 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => {
-                #[cfg(not(unix))]
-                clear_errors();
-                Pin::new(s.as_mut()).poll_write(cx, buf)
-            }
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
     fn poll_write_vectored(
@@ -732,8 +724,6 @@ impl AsyncWrite for Stream {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Tls(s) => {
-                #[cfg(not(unix))]
-                clear_errors();
                 let mut iter = bufs.iter().filter(|b| !b.is_empty());
                 let Some(first) = iter.next() else {
                     return Pin::new(s.as_mut()).poll_write(cx, &[]);

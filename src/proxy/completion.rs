@@ -1,4 +1,5 @@
 use super::*;
+use crate::logging::access::AccessJsonFields;
 use std::time::SystemTime;
 
 pub(super) struct Completion<'a> {
@@ -494,47 +495,44 @@ impl Proxy {
                         trace_sampled,
                     )
                 } else {
-                    render_access_json(
-                        policy,
-                        AccessJsonFields {
-                            timestamp,
-                            client: &ctx.request.remote_addr,
-                            method: &ctx.request.method,
-                            uri: &ctx.original_uri,
-                            protocol,
-                            status,
-                            bytes: response_bytes,
-                            referer: ctx.request.headers.get("referer").unwrap_or("-"),
-                            user_agent: ctx.request.headers.get("user-agent").unwrap_or("-"),
-                            route: route_id,
-                            backend: ctx.backend.as_deref().unwrap_or("-"),
-                            upstream: upstream_str,
-                            config: ctx
-                                .snapshot
-                                .as_ref()
-                                .map_or("-", |s| s.content_hash.as_str()),
-                            trace_id: trace_id.as_ref(),
-                            span_id: span_id.as_ref(),
-                            parent_span_id: parent_span_id.as_ref(),
-                            upstream_span_id: upstream_span_id.as_ref(),
-                            trace_sampled,
-                            grpc_status,
-                            ssl_protocol: ctx.tls_protocol.unwrap_or("-"),
-                            ssl_cipher: ctx.tls_cipher.unwrap_or("-"),
-                            ssl_curve: ctx.tls_group.unwrap_or("-"),
-                            traffic_type: if ctx.staining.traffic_type.is_empty() {
-                                "-"
-                            } else {
-                                ctx.staining.traffic_type
-                            },
-                            variant: ctx.staining.variant.as_deref().unwrap_or("-"),
-                            service_version: ctx.staining.version.as_deref().unwrap_or("-"),
-                            exp_id: ctx.staining.experiment_id.as_deref().unwrap_or("-"),
-                            pair_id: ctx.staining.pair_id.as_deref().unwrap_or("-"),
-                            script_decision: ctx.staining.script_decision.unwrap_or("-"),
-                            script_reason: ctx.staining.script_reason.as_deref().unwrap_or("-"),
+                    policy.render_json(&AccessJsonFields {
+                        timestamp,
+                        client: &ctx.request.remote_addr,
+                        method: &ctx.request.method,
+                        uri: &ctx.original_uri,
+                        protocol,
+                        status,
+                        bytes: response_bytes,
+                        referer: ctx.request.headers.get("referer").unwrap_or("-"),
+                        user_agent: ctx.request.headers.get("user-agent").unwrap_or("-"),
+                        route: route_id,
+                        backend: ctx.backend.as_deref().unwrap_or("-"),
+                        upstream: upstream_str,
+                        config: ctx
+                            .snapshot
+                            .as_ref()
+                            .map_or("-", |s| s.content_hash.as_str()),
+                        trace_id: trace_id.as_ref(),
+                        span_id: span_id.as_ref(),
+                        parent_span_id: parent_span_id.as_ref(),
+                        upstream_span_id: upstream_span_id.as_ref(),
+                        trace_sampled,
+                        grpc_status,
+                        ssl_protocol: ctx.tls_protocol.unwrap_or("-"),
+                        ssl_cipher: ctx.tls_cipher.unwrap_or("-"),
+                        ssl_curve: ctx.tls_group.unwrap_or("-"),
+                        traffic_type: if ctx.staining.traffic_type.is_empty() {
+                            "-"
+                        } else {
+                            ctx.staining.traffic_type
                         },
-                    )
+                        variant: ctx.staining.variant.as_deref().unwrap_or("-"),
+                        service_version: ctx.staining.version.as_deref().unwrap_or("-"),
+                        exp_id: ctx.staining.experiment_id.as_deref().unwrap_or("-"),
+                        pair_id: ctx.staining.pair_id.as_deref().unwrap_or("-"),
+                        script_decision: ctx.staining.script_decision.unwrap_or("-"),
+                        script_reason: ctx.staining.script_reason.as_deref().unwrap_or("-"),
+                    })
                 }
             });
             self.shared.telemetry.access(path.to_path_buf(), line);
@@ -571,283 +569,6 @@ impl<const N: usize> std::fmt::Write for StackFmt<N> {
         self.len += bytes.len();
         Ok(())
     }
-}
-
-struct AccessJsonFields<'a> {
-    timestamp: &'a str,
-    client: &'a str,
-    method: &'a str,
-    uri: &'a str,
-    protocol: &'a str,
-    status: u16,
-    bytes: usize,
-    referer: &'a str,
-    user_agent: &'a str,
-    route: &'a str,
-    backend: &'a str,
-    upstream: &'a str,
-    config: &'a str,
-    trace_id: &'a str,
-    span_id: &'a str,
-    parent_span_id: &'a str,
-    upstream_span_id: &'a str,
-    trace_sampled: bool,
-    grpc_status: Option<u16>,
-    ssl_protocol: &'a str,
-    ssl_cipher: &'a str,
-    ssl_curve: &'a str,
-    traffic_type: &'a str,
-    variant: &'a str,
-    service_version: &'a str,
-    exp_id: &'a str,
-    pair_id: &'a str,
-    script_decision: &'a str,
-    script_reason: &'a str,
-}
-
-#[inline]
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            if start < i {
-                out.push_str(&s[start..i]);
-            }
-            match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                0x08 => out.push_str("\\b"),
-                0x0c => out.push_str("\\f"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                _ => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.push_str("\\u00");
-                    out.push(HEX[(b >> 4) as usize] as char);
-                    out.push(HEX[(b & 0x0f) as usize] as char);
-                }
-            }
-            start = i + 1;
-        }
-    }
-    if start < bytes.len() {
-        out.push_str(&s[start..]);
-    }
-    out.push('"');
-}
-
-/// Streams access log JSON directly into one pre-sized `String`, matching
-/// `Policy::render(serde_json::json!({...}))` byte-for-byte without allocating
-/// an intermediate `serde_json::Value` DOM.
-fn render_access_json(policy: &crate::logging::access::Policy, f: AccessJsonFields<'_>) -> String {
-    use std::fmt::Write as _;
-    let client = if policy.client { f.client } else { "-" };
-    let uri_redacted;
-    let uri = if f.uri.contains('?') {
-        uri_redacted = policy.uri(f.uri);
-        uri_redacted.as_str()
-    } else {
-        f.uri
-    };
-    let referer_redacted;
-    let referer = if !policy.referer {
-        "-"
-    } else if f.referer.contains('?') {
-        referer_redacted = policy.uri(f.referer);
-        referer_redacted.as_str()
-    } else {
-        f.referer
-    };
-    let mut out = String::with_capacity(512);
-    out.push('{');
-    if policy.fields.is_empty() {
-        out.push_str("\"backend\":");
-        push_json_str(&mut out, f.backend);
-        out.push_str(",\"bytes\":");
-        let _ = write!(&mut out, "{}", f.bytes);
-        out.push_str(",\"client\":");
-        push_json_str(&mut out, client);
-        out.push_str(",\"config\":");
-        push_json_str(&mut out, f.config);
-        out.push_str(",\"exp_id\":");
-        push_json_str(&mut out, f.exp_id);
-        out.push_str(",\"grpc_status\":");
-        match f.grpc_status {
-            Some(code) => {
-                let _ = write!(&mut out, "{code}");
-            }
-            None => out.push_str("null"),
-        }
-        out.push_str(",\"method\":");
-        push_json_str(&mut out, f.method);
-        out.push_str(",\"pair_id\":");
-        push_json_str(&mut out, f.pair_id);
-        out.push_str(",\"parent_span_id\":");
-        push_json_str(&mut out, f.parent_span_id);
-        out.push_str(",\"protocol\":");
-        push_json_str(&mut out, f.protocol);
-        out.push_str(",\"referer\":");
-        push_json_str(&mut out, referer);
-        out.push_str(",\"route\":");
-        push_json_str(&mut out, f.route);
-        out.push_str(",\"script_decision\":");
-        push_json_str(&mut out, f.script_decision);
-        out.push_str(",\"script_reason\":");
-        push_json_str(&mut out, f.script_reason);
-        out.push_str(",\"service_version\":");
-        push_json_str(&mut out, f.service_version);
-        out.push_str(",\"span_id\":");
-        push_json_str(&mut out, f.span_id);
-        out.push_str(",\"ssl_cipher\":");
-        push_json_str(&mut out, f.ssl_cipher);
-        out.push_str(",\"ssl_curve\":");
-        push_json_str(&mut out, f.ssl_curve);
-        out.push_str(",\"ssl_protocol\":");
-        push_json_str(&mut out, f.ssl_protocol);
-        out.push_str(",\"status\":");
-        let _ = write!(&mut out, "{}", f.status);
-        out.push_str(",\"timestamp\":");
-        push_json_str(&mut out, f.timestamp);
-        out.push_str(",\"trace_id\":");
-        push_json_str(&mut out, f.trace_id);
-        out.push_str(",\"trace_sampled\":");
-        out.push_str(if f.trace_sampled { "true" } else { "false" });
-        out.push_str(",\"traffic_type\":");
-        push_json_str(&mut out, f.traffic_type);
-        out.push_str(",\"upstream\":");
-        push_json_str(&mut out, f.upstream);
-        out.push_str(",\"upstream_span_id\":");
-        push_json_str(&mut out, f.upstream_span_id);
-        out.push_str(",\"uri\":");
-        push_json_str(&mut out, uri);
-        out.push_str(",\"user_agent\":");
-        push_json_str(&mut out, f.user_agent);
-        out.push_str(",\"variant\":");
-        push_json_str(&mut out, f.variant);
-        out.push('}');
-        return out;
-    }
-    fn push_field_str(
-        out: &mut String,
-        first: &mut bool,
-        policy: &crate::logging::access::Policy,
-        key: &str,
-        val: &str,
-    ) {
-        if policy.fields.iter().any(|allowed| allowed == key) {
-            if !*first {
-                out.push(',');
-            }
-            *first = false;
-            out.push('"');
-            out.push_str(key);
-            out.push_str("\":");
-            push_json_str(out, val);
-        }
-    }
-    let mut first = true;
-    push_field_str(&mut out, &mut first, policy, "backend", f.backend);
-    if policy.fields.iter().any(|allowed| allowed == "bytes") {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        let _ = write!(&mut out, "\"bytes\":{}", f.bytes);
-    }
-    push_field_str(&mut out, &mut first, policy, "client", client);
-    push_field_str(&mut out, &mut first, policy, "config", f.config);
-    push_field_str(&mut out, &mut first, policy, "exp_id", f.exp_id);
-    if policy.fields.iter().any(|allowed| allowed == "grpc_status") {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str("\"grpc_status\":");
-        match f.grpc_status {
-            Some(code) => {
-                let _ = write!(&mut out, "{code}");
-            }
-            None => out.push_str("null"),
-        }
-    }
-    push_field_str(&mut out, &mut first, policy, "method", f.method);
-    push_field_str(&mut out, &mut first, policy, "pair_id", f.pair_id);
-    push_field_str(
-        &mut out,
-        &mut first,
-        policy,
-        "parent_span_id",
-        f.parent_span_id,
-    );
-    push_field_str(&mut out, &mut first, policy, "protocol", f.protocol);
-    push_field_str(&mut out, &mut first, policy, "referer", referer);
-    push_field_str(&mut out, &mut first, policy, "route", f.route);
-    push_field_str(
-        &mut out,
-        &mut first,
-        policy,
-        "script_decision",
-        f.script_decision,
-    );
-    push_field_str(
-        &mut out,
-        &mut first,
-        policy,
-        "script_reason",
-        f.script_reason,
-    );
-    push_field_str(
-        &mut out,
-        &mut first,
-        policy,
-        "service_version",
-        f.service_version,
-    );
-    push_field_str(&mut out, &mut first, policy, "span_id", f.span_id);
-    push_field_str(&mut out, &mut first, policy, "ssl_cipher", f.ssl_cipher);
-    push_field_str(&mut out, &mut first, policy, "ssl_curve", f.ssl_curve);
-    push_field_str(&mut out, &mut first, policy, "ssl_protocol", f.ssl_protocol);
-    if policy.fields.iter().any(|allowed| allowed == "status") {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        let _ = write!(&mut out, "\"status\":{}", f.status);
-    }
-    push_field_str(&mut out, &mut first, policy, "timestamp", f.timestamp);
-    push_field_str(&mut out, &mut first, policy, "trace_id", f.trace_id);
-    if policy
-        .fields
-        .iter()
-        .any(|allowed| allowed == "trace_sampled")
-    {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str(if f.trace_sampled {
-            "\"trace_sampled\":true"
-        } else {
-            "\"trace_sampled\":false"
-        });
-    }
-    push_field_str(&mut out, &mut first, policy, "traffic_type", f.traffic_type);
-    push_field_str(&mut out, &mut first, policy, "upstream", f.upstream);
-    push_field_str(
-        &mut out,
-        &mut first,
-        policy,
-        "upstream_span_id",
-        f.upstream_span_id,
-    );
-    push_field_str(&mut out, &mut first, policy, "uri", uri);
-    push_field_str(&mut out, &mut first, policy, "user_agent", f.user_agent);
-    push_field_str(&mut out, &mut first, policy, "variant", f.variant);
-    out.push('}');
-    out
 }
 
 pub(in crate::proxy) struct PlainAccessInfo {
@@ -914,40 +635,37 @@ pub(in crate::proxy) fn log_plain_access(
                 false,
             )
         } else {
-            render_access_json(
-                policy,
-                AccessJsonFields {
-                    timestamp,
-                    client,
-                    method: info.method.as_str(),
-                    uri: &info.uri,
-                    protocol: "HTTP/1.1",
-                    status,
-                    bytes: response_bytes,
-                    referer,
-                    user_agent,
-                    route: route_id,
-                    backend,
-                    upstream: upstream_str,
-                    config: config_hash,
-                    trace_id: "-",
-                    span_id: "-",
-                    parent_span_id: "-",
-                    upstream_span_id: "-",
-                    trace_sampled: false,
-                    grpc_status: None,
-                    ssl_protocol: info.tls_protocol.unwrap_or("-"),
-                    ssl_cipher: info.tls_cipher.unwrap_or("-"),
-                    ssl_curve: info.tls_group.unwrap_or("-"),
-                    traffic_type: "-",
-                    variant: "-",
-                    service_version: "-",
-                    exp_id: "-",
-                    pair_id: "-",
-                    script_decision: "-",
-                    script_reason: "-",
-                },
-            )
+            policy.render_json(&AccessJsonFields {
+                timestamp,
+                client,
+                method: info.method.as_str(),
+                uri: &info.uri,
+                protocol: "HTTP/1.1",
+                status,
+                bytes: response_bytes,
+                referer,
+                user_agent,
+                route: route_id,
+                backend,
+                upstream: upstream_str,
+                config: config_hash,
+                trace_id: "-",
+                span_id: "-",
+                parent_span_id: "-",
+                upstream_span_id: "-",
+                trace_sampled: false,
+                grpc_status: None,
+                ssl_protocol: info.tls_protocol.unwrap_or("-"),
+                ssl_cipher: info.tls_cipher.unwrap_or("-"),
+                ssl_curve: info.tls_group.unwrap_or("-"),
+                traffic_type: "-",
+                variant: "-",
+                service_version: "-",
+                exp_id: "-",
+                pair_id: "-",
+                script_decision: "-",
+                script_reason: "-",
+            })
         }
     });
     telemetry.access(path.to_path_buf(), line);
@@ -1043,7 +761,7 @@ mod tests {
                     script_decision: "pass",
                     script_reason: "ok",
                 };
-                let direct = render_access_json(policy, fields);
+                let direct = policy.render_json(&fields);
                 let reference = policy.render(serde_json::json!({
                     "timestamp": "25/Dec/2026:12:00:00 +0000",
                     "client": "192.0.2.10",
@@ -1091,40 +809,37 @@ mod tests {
         let t0 = Instant::now();
         let mut bytes_direct = 0usize;
         for _ in 0..iters {
-            let s = render_access_json(
-                &policy,
-                AccessJsonFields {
-                    timestamp: "25/Dec/2026:12:00:00 +0000",
-                    client: "127.0.0.1",
-                    method: "GET",
-                    uri: "/api/v1/items",
-                    protocol: "HTTP/1.1",
-                    status: 200,
-                    bytes: 1024,
-                    referer: "-",
-                    user_agent: "wrk/4.2.0",
-                    route: "r-api",
-                    backend: "up-1",
-                    upstream: "127.0.0.1:8081",
-                    config: "deadbeef",
-                    trace_id: "-",
-                    span_id: "-",
-                    parent_span_id: "-",
-                    upstream_span_id: "-",
-                    trace_sampled: false,
-                    grpc_status: None,
-                    ssl_protocol: "-",
-                    ssl_cipher: "-",
-                    ssl_curve: "-",
-                    traffic_type: "-",
-                    variant: "-",
-                    service_version: "-",
-                    exp_id: "-",
-                    pair_id: "-",
-                    script_decision: "-",
-                    script_reason: "-",
-                },
-            );
+            let s = policy.render_json(&AccessJsonFields {
+                timestamp: "25/Dec/2026:12:00:00 +0000",
+                client: "127.0.0.1",
+                method: "GET",
+                uri: "/api/v1/items",
+                protocol: "HTTP/1.1",
+                status: 200,
+                bytes: 1024,
+                referer: "-",
+                user_agent: "wrk/4.2.0",
+                route: "r-api",
+                backend: "up-1",
+                upstream: "127.0.0.1:8081",
+                config: "deadbeef",
+                trace_id: "-",
+                span_id: "-",
+                parent_span_id: "-",
+                upstream_span_id: "-",
+                trace_sampled: false,
+                grpc_status: None,
+                ssl_protocol: "-",
+                ssl_cipher: "-",
+                ssl_curve: "-",
+                traffic_type: "-",
+                variant: "-",
+                service_version: "-",
+                exp_id: "-",
+                pair_id: "-",
+                script_decision: "-",
+                script_reason: "-",
+            });
             bytes_direct += s.len();
         }
         let d_direct = t0.elapsed();

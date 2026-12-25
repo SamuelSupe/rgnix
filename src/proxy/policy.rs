@@ -215,7 +215,7 @@ impl Proxy {
                     ext,
                     &route.id,
                     &ctx.request,
-                    &ctx.claims,
+                    &ctx.request.claims,
                     ctx.trace.as_deref(),
                     self.shared.telemetry.traces.as_ref(),
                 )
@@ -278,7 +278,7 @@ impl Proxy {
             .as_ref()
             .map_or(&self.shared.traffic, |t| &t.traffic);
         traffic
-            .acquire(&route.id, &local_policy, &ctx.request, &ctx.claims)
+            .acquire(&route.id, &local_policy, &ctx.request, &ctx.request.claims)
             .map_err(|status| {
                 self.shared
                     .telemetry
@@ -337,10 +337,10 @@ impl Proxy {
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .filter(|_| tokens.next().is_none())
                 .ok_or_else(|| error(401, "bearer token required"))?;
-            ctx.claims = jwt
-                .verify(token)
-                .map_err(|_| error(401, "invalid bearer token"))?;
-            ctx.request.claims = ctx.claims.clone();
+            ctx.request.claims = jwt
+                .verify_arc(token)
+                .map_err(|_| error(401, "invalid bearer token"))?
+                .into();
         }
         if let Some(auth) = &route.settings.security.external {
             let _auth_budget = route
@@ -822,7 +822,7 @@ impl Proxy {
             .and_then(|s| ctx.backend.as_ref().and_then(|key| s.backends.get(key)))
             .ok_or_else(|| error(503, "backend unavailable"))?;
         let key = match &backend.options.balance {
-            crate::backend::Balance::Hash(key) => key.value(&ctx.request, &ctx.claims),
+            crate::backend::Balance::Hash(key) => key.value(&ctx.request, &ctx.request.claims),
             crate::backend::Balance::Sticky(name) => {
                 let existing = ctx.request.headers.cookie(name).and_then(|v| {
                     (v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1435,5 +1435,118 @@ mod tests {
             .unwrap();
         assert!(plain_ctx.staining.variant.is_none());
         assert!(!plain_req.headers.contains_key("x-rgnix-variant"));
+    }
+
+    #[tokio::test]
+    async fn authorize_jwt_reuses_cached_claims_arc_without_cloning() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let priv_pem = rsa.private_key_to_pem().unwrap();
+        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).unwrap();
+        let b64 = |b: &[u8]| {
+            openssl::base64::encode_block(b)
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_owned()
+        };
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "k1",
+                "alg": "RS256",
+                "n": b64(&rsa.n().to_vec()),
+                "e": b64(&rsa.e().to_vec()),
+            }]
+        });
+        let jwt = crate::security::jwt::Jwt::from_bytes(
+            crate::security::jwt::Spec {
+                source: "inline.json".into(),
+                issuer: "https://iss.test".into(),
+                audience: "api.test".into(),
+                algorithm: "RS256".into(),
+            },
+            &serde_json::to_vec(&jwks).unwrap(),
+        )
+        .unwrap();
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 300;
+        let mut hdr = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        hdr.kid = Some("k1".into());
+        let token = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://iss.test",
+                "aud": "api.test",
+                "sub": "user-42",
+                "role": "admin",
+                "exp": exp,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        let cached = jwt.verify_arc(&token).unwrap();
+
+        let listen: SocketAddr = "127.0.0.1:18081".parse().unwrap();
+        let route = Arc::new(Route {
+            id: "jwt-route".into(),
+            metrics: Default::default(),
+            namespace: None,
+            tenant: None,
+            rollout: None,
+            matcher: crate::model::PathMatch::IngressPrefix("/api".into()),
+            action: Action::Return {
+                status: 200,
+                text: "ok".into(),
+            },
+            settings: crate::model::Settings {
+                security: crate::security::Security {
+                    jwt: Some(jwt.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            script: None,
+            plugin_config: None,
+            allowed_backends: Default::default(),
+        });
+        let snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
+            address: listen,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: Vec::new(),
+            tls_policy: Default::default(),
+        }]);
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let proxy = Proxy {
+            shared,
+            listener: listen,
+            tls: false,
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+
+        let mut ctx = proxy.new_ctx();
+        ctx.route = Some(route);
+        proxy.authorize(&headers, None, &mut ctx).await.unwrap();
+        let ctx_arc = ctx.request.claims.as_arc().expect("claims arc populated");
+        assert!(
+            Arc::ptr_eq(&cached, ctx_arc),
+            "JWT cache hit must share cached Arc without deep-cloning BTreeMap"
+        );
+        assert_eq!(
+            ctx.request.claims.get("sub").map(String::as_str),
+            Some("user-42")
+        );
+        assert_eq!(
+            ctx.request.claims.get("role").map(String::as_str),
+            Some("admin")
+        );
     }
 }

@@ -1491,9 +1491,9 @@ fn run_fuzz_suite(
             .collect();
         let req = Arc::new(RequestData {
             claims: if i % 6 == 0 {
-                BTreeMap::from([("sub".into(), format!("u-{i}"))])
+                BTreeMap::from([("sub".into(), format!("u-{i}"))]).into()
             } else {
-                BTreeMap::new()
+                Default::default()
             },
             method: methods[i % methods.len()].to_owned(),
             path: paths[i % paths.len()].to_owned(),

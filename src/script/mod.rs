@@ -170,9 +170,89 @@ pub struct CompiledScript {
     reuse_shards: Vec<Mutex<Vec<Execution>>>,
     reusable_registry: Arc<Mutex<Vec<Weak<CompiledScript>>>>,
 }
+static EMPTY_CLAIMS: BTreeMap<String, String> = BTreeMap::new();
+
+/// Zero-copy shared JWT claims map for a request.
+///
+/// Empty claims remain `None` (avoiding heap allocation and cross-core atomic
+/// refcount traffic on non-JWT requests), while verified JWT claims store the
+/// shared `Arc<BTreeMap<String, String>>` returned by `Jwt::verify_arc` with
+/// zero deep clones on cache hits.
+#[derive(Clone, Debug, Default, Eq)]
+pub struct RequestClaims(Option<Arc<BTreeMap<String, String>>>);
+
+impl RequestClaims {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub fn from_arc(claims: Arc<BTreeMap<String, String>>) -> Self {
+        if claims.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(claims))
+        }
+    }
+
+    #[inline]
+    pub fn as_map(&self) -> &BTreeMap<String, String> {
+        self.0.as_deref().unwrap_or(&EMPTY_CLAIMS)
+    }
+
+    #[inline]
+    pub fn as_arc(&self) -> Option<&Arc<BTreeMap<String, String>>> {
+        self.0.as_ref()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl PartialEq for RequestClaims {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.as_map() == other.as_map(),
+        }
+    }
+}
+
+impl std::ops::Deref for RequestClaims {
+    type Target = BTreeMap<String, String>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_map()
+    }
+}
+
+impl From<Arc<BTreeMap<String, String>>> for RequestClaims {
+    #[inline]
+    fn from(claims: Arc<BTreeMap<String, String>>) -> Self {
+        Self::from_arc(claims)
+    }
+}
+
+impl From<BTreeMap<String, String>> for RequestClaims {
+    #[inline]
+    fn from(claims: BTreeMap<String, String>) -> Self {
+        if claims.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(claims)))
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RequestData {
-    pub claims: BTreeMap<String, String>,
+    pub claims: RequestClaims,
     pub method: String,
     pub path: String,
     pub query: String,

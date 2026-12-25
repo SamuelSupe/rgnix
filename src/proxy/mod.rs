@@ -10,7 +10,7 @@ use crate::{
     runtime::Shared,
     script::{self, RequestData},
 };
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Instant};
+use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 pub struct Proxy {
     pub shared: Arc<Shared>,
@@ -105,7 +105,6 @@ pub struct Context {
     upstream_attempt_failed: bool,
     original_peer: String,
     scheme: String,
-    claims: BTreeMap<String, String>,
     traffic_permit: Option<crate::traffic::Permit>,
     pre_auth_permit: Option<crate::traffic::Permit>,
     grpc_status: Option<u16>,
@@ -292,7 +291,6 @@ impl Proxy {
             upstream_attempt_failed: false,
             original_peer: String::new(),
             scheme: if self.tls { "https" } else { "http" }.into(),
-            claims: BTreeMap::new(),
             traffic_permit: None,
             pre_auth_permit: None,
             grpc_status: None,

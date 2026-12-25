@@ -159,10 +159,14 @@ const EMPTY_NIB: NibPair = NibPair {
 
 #[repr(C, align(64))]
 struct ScanTables {
+    #[cfg(target_arch = "aarch64")]
     digram: [NibPair; 2],
+    #[cfg(target_arch = "aarch64")]
     k0: NibPair,
+    #[cfg(target_arch = "aarch64")]
     kw4: [[u8; 32]; 4],
     mode_trig: [NibPair; 5],
+    #[cfg(target_arch = "aarch64")]
     ua3: [[u8; 32]; 3],
 }
 
@@ -175,7 +179,9 @@ const fn build_scan_tables() -> ScanTables {
     const HI_BIT: [u8; 16] = [1, 2, 4, 8, 64, 16, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64];
     const MODE_BAD: [&[u8]; 5] = [b"\"()=;&", b"\"();+", b"()=;&", b"\"", b"\"()&"];
     const MODE_AUX: [&[u8]; 5] = [b"", b"", b"", b"();", b";"];
+    #[cfg(target_arch = "aarch64")]
     const DIG: [&[u8]; 8] = [b"..", b"--", b"/*", b"{{", b"t:T:a:A:", b" :", b"", b"&&"];
+    #[cfg(target_arch = "aarch64")]
     const KW4: [&[u8]; 8] = [
         b"hp:/ar:/ip:/er:/le:/ct:/",
         b"etc/oc/s/tcpbin/0x7f",
@@ -186,6 +192,7 @@ const fn build_scan_tables() -> ScanTables {
         b"texmrlikgexpttimevalcume",
         b"rshehoamldapognltftpmpfi",
     ];
+    #[cfg(target_arch = "aarch64")]
     const UA3: [&[u8]; 8] = [
         b"lmanikjae",
         b"nuccunrox",
@@ -197,10 +204,14 @@ const fn build_scan_tables() -> ScanTables {
         b"tsppsc",
     ];
     let mut t = ScanTables {
+        #[cfg(target_arch = "aarch64")]
         digram: [EMPTY_NIB; 2],
+        #[cfg(target_arch = "aarch64")]
         k0: EMPTY_NIB,
+        #[cfg(target_arch = "aarch64")]
         kw4: [[0; 32]; 4],
         mode_trig: [EMPTY_NIB; 5],
+        #[cfg(target_arch = "aarch64")]
         ua3: [[0; 32]; 3],
     };
     let mut m = 0;
@@ -231,39 +242,42 @@ const fn build_scan_tables() -> ScanTables {
         }
         m += 1;
     }
-    let mut bi = 0;
-    while bi < 8 {
-        let bit = 1u8 << bi;
-        let mut i = 0;
-        while i < DIG[bi].len() {
-            set_nib(&mut t.digram[0], DIG[bi][i], bit);
-            set_nib(&mut t.digram[1], DIG[bi][i + 1], bit);
-            i += 2;
-        }
-        let mut i = 0;
-        while i < KW4[bi].len() {
-            let c0 = KW4[bi][i];
-            set_nib(&mut t.k0, c0, bit);
-            if c0.is_ascii_lowercase() {
-                set_nib(&mut t.k0, c0 - 32, bit);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut bi = 0;
+        while bi < 8 {
+            let bit = 1u8 << bi;
+            let mut i = 0;
+            while i < DIG[bi].len() {
+                set_nib(&mut t.digram[0], DIG[bi][i], bit);
+                set_nib(&mut t.digram[1], DIG[bi][i + 1], bit);
+                i += 2;
             }
-            let mut k = 0;
-            while k < 4 {
-                t.kw4[k][(KW4[bi][i + k] & 0x1f) as usize] |= bit;
-                k += 1;
+            let mut i = 0;
+            while i < KW4[bi].len() {
+                let c0 = KW4[bi][i];
+                set_nib(&mut t.k0, c0, bit);
+                if c0.is_ascii_lowercase() {
+                    set_nib(&mut t.k0, c0 - 32, bit);
+                }
+                let mut k = 0;
+                while k < 4 {
+                    t.kw4[k][(KW4[bi][i + k] & 0x1f) as usize] |= bit;
+                    k += 1;
+                }
+                i += 4;
             }
-            i += 4;
-        }
-        let mut i = 0;
-        while i < UA3[bi].len() {
-            let mut k = 0;
-            while k < 3 {
-                t.ua3[k][(UA3[bi][i + k] - b'a') as usize] |= bit;
-                k += 1;
+            let mut i = 0;
+            while i < UA3[bi].len() {
+                let mut k = 0;
+                while k < 3 {
+                    t.ua3[k][(UA3[bi][i + k] - b'a') as usize] |= bit;
+                    k += 1;
+                }
+                i += 3;
             }
-            i += 3;
+            bi += 1;
         }
-        bi += 1;
     }
     t
 }
@@ -446,11 +460,11 @@ pub fn fast_scan_request(
     ua: Option<&[u8]>,
     eng: &BuiltinEngine,
 ) -> bool {
-    !ua.is_some_and(|u| eng.scanner_ua.is_match(u))
+    ua.is_none_or(|u| !eng.scanner_ua.is_match(u))
         && fields.iter().all(|&(b, m)| is_strictly_clean(b, m, eng))
 }
 
-#[inline(never)]
+#[cfg_attr(target_arch = "aarch64", inline(never))]
 pub fn ua_might_be_scanner(ua: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
@@ -722,24 +736,23 @@ pub fn is_strictly_clean(bytes: &[u8], mode: CleanMode, engine: &BuiltinEngine) 
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let b = &bytes[..bytes.len().min(MAX_FIELD_BYTES)];
         let mt = &SCAN_TABLES.mode_trig[mode as usize];
-        let acc = b.iter().fold(0u8, |a, &c| {
+        let acc = bytes.iter().fold(0u8, |a, &c| {
             a | (mt.lo[(c & 0xf) as usize] & mt.hi[(c >> 4) as usize])
         });
         if (acc & 0x7f) != 0 {
             return false;
         }
         let q_ovf = mode == CleanMode::Query
-            && b.len() >= MAX_EXTRACTED_FIELDS
-            && b.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
+            && bytes.len() >= MAX_EXTRACTED_FIELDS
+            && bytes.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
         let aux = (acc & 0x80) != 0
             && if mode == CleanMode::Header {
-                aux_suspicious::<true>(b)
+                aux_suspicious::<true>(bytes)
             } else {
-                aux_suspicious::<false>(b)
+                aux_suspicious::<false>(bytes)
             };
-        !q_ovf && !aux && !engine.fast_prefilter.is_match(b)
+        !q_ovf && !aux && !engine.fast_prefilter.is_match(bytes)
     }
 }
 

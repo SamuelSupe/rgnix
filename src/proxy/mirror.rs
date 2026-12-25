@@ -235,7 +235,7 @@ impl Proxy {
                 &format!("mirror:{}", route.id),
                 &policy,
                 &ctx.request,
-                &ctx.claims,
+                &ctx.request.claims,
             ) {
                 Ok(permit) => permit,
                 Err(_) => {

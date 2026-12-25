@@ -200,7 +200,7 @@ pub async fn simulate(
                     .get("authorization")
                     .and_then(|s| s.strip_prefix("Bearer "))
                     .ok_or(401u16)?;
-                run.claims = jwt.verify(token).map_err(|_| 401u16)?;
+                run.claims = jwt.verify_arc(token).map_err(|_| 401u16)?.into();
             }
             if let Some(auth) = &route.settings.security.external {
                 for name in &auth.response_headers {

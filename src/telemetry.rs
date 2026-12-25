@@ -742,35 +742,43 @@ mod tests {
         let n = 20_000usize;
         let t1 = Instant::now();
         for _ in 0..n {
-            black_box(json_policy.render_json_direct(
-                "2026-12-06T18:00:00Z",
-                "203.0.113.42",
-                "GET",
-                "/api/v1/orders?page=2&token=secret123&sort=desc",
-                "HTTP/1.1",
-                200,
-                4096,
-                "https://app.example.com/dashboard?api_key=mykey",
-                "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36",
-                "api-orders",
-                "orders-svc",
-                "10.0.1.15:8080",
-                "abcdef123456",
-                "4bf92f3577b34da6a3ce929d0e0e4736",
-                "00f067aa0ba902b7",
-                "-",
-                "11f067aa0ba902b8",
-                true,
-                None,
-                "TLSv1.3",
-                "TLS_AES_128_GCM_SHA256",
-                "X25519MLKEM768",
-                &[("traffic_type", "primary"), ("variant", "-")],
-            ));
+            black_box(
+                json_policy.render_json(&crate::logging::access::AccessJsonFields {
+                    timestamp: "2026-12-06T18:00:00Z",
+                    client: "203.0.113.42",
+                    method: "GET",
+                    uri: "/api/v1/orders?page=2&token=secret123&sort=desc",
+                    protocol: "HTTP/1.1",
+                    status: 200,
+                    bytes: 4096,
+                    referer: "https://app.example.com/dashboard?api_key=mykey",
+                    user_agent: "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36",
+                    route: "api-orders",
+                    backend: "orders-svc",
+                    upstream: "10.0.1.15:8080",
+                    config: "abcdef123456",
+                    trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+                    span_id: "00f067aa0ba902b7",
+                    parent_span_id: "-",
+                    upstream_span_id: "11f067aa0ba902b8",
+                    trace_sampled: true,
+                    grpc_status: None,
+                    ssl_protocol: "TLSv1.3",
+                    ssl_cipher: "TLS_AES_128_GCM_SHA256",
+                    ssl_curve: "X25519MLKEM768",
+                    traffic_type: "primary",
+                    variant: "-",
+                    service_version: "-",
+                    exp_id: "-",
+                    pair_id: "-",
+                    script_decision: "-",
+                    script_reason: "-",
+                }),
+            );
         }
         let dt_json_direct = t1.elapsed();
         println!(
-            "BENCH runtime-io access_log render_json_direct ({n} lines): {:.3} ms ({:.2} us/op)",
+            "BENCH runtime-io access_log render_json ({n} lines): {:.3} ms ({:.2} us/op)",
             dt_json_direct.as_secs_f64() * 1e3,
             dt_json_direct.as_secs_f64() * 1e6 / n as f64
         );

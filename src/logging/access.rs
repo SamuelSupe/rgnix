@@ -11,6 +11,38 @@ pub struct Policy {
     pub redact: Vec<String>,
     pub fields: Vec<String>,
 }
+
+pub(crate) struct AccessJsonFields<'a> {
+    pub timestamp: &'a str,
+    pub client: &'a str,
+    pub method: &'a str,
+    pub uri: &'a str,
+    pub protocol: &'a str,
+    pub status: u16,
+    pub bytes: usize,
+    pub referer: &'a str,
+    pub user_agent: &'a str,
+    pub route: &'a str,
+    pub backend: &'a str,
+    pub upstream: &'a str,
+    pub config: &'a str,
+    pub trace_id: &'a str,
+    pub span_id: &'a str,
+    pub parent_span_id: &'a str,
+    pub upstream_span_id: &'a str,
+    pub trace_sampled: bool,
+    pub grpc_status: Option<u16>,
+    pub ssl_protocol: &'a str,
+    pub ssl_cipher: &'a str,
+    pub ssl_curve: &'a str,
+    pub traffic_type: &'a str,
+    pub variant: &'a str,
+    pub service_version: &'a str,
+    pub exp_id: &'a str,
+    pub pair_id: &'a str,
+    pub script_decision: &'a str,
+    pub script_reason: &'a str,
+}
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -212,62 +244,93 @@ impl Policy {
         out
     }
 
-    /// Zero-DOM streaming JSON access log formatter (avoids building a 28-field
-    /// `serde_json::Value` tree while matching `Policy::render(json!(...))` semantics).
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn render_json_direct(
-        &self,
-        timestamp: &str,
-        client: &str,
-        method: &str,
-        uri: &str,
-        protocol: &str,
-        status: u16,
-        bytes: usize,
-        referer: &str,
-        user_agent: &str,
-        route: &str,
-        backend: &str,
-        upstream: &str,
-        config: &str,
-        trace_id: &str,
-        span_id: &str,
-        parent_span_id: &str,
-        upstream_span_id: &str,
-        trace_sampled: bool,
-        grpc_status: Option<u16>,
-        ssl_protocol: &str,
-        ssl_cipher: &str,
-        ssl_curve: &str,
-        extra: &[(&str, &str)],
-    ) -> String {
-        let client_str = if self.client { client } else { "-" };
-        let cap = 384
-            + timestamp.len()
-            + client_str.len()
-            + method.len()
-            + uri.len()
-            + protocol.len()
-            + referer.len()
-            + user_agent.len()
-            + route.len()
-            + backend.len()
-            + upstream.len()
-            + config.len()
-            + trace_id.len()
-            + span_id.len();
+    /// Zero-DOM streaming JSON access log formatter matching
+    /// `Policy::render(serde_json::json!({...}))` byte-for-byte in exact
+    /// alphabetical key order without intermediate `Value` or URI allocations.
+    pub(crate) fn render_json(&self, f: &AccessJsonFields<'_>) -> String {
+        let client_str = if self.client { f.client } else { "-" };
+        let cap = (512).max(
+            384 + f.timestamp.len()
+                + client_str.len()
+                + f.method.len()
+                + f.uri.len()
+                + f.protocol.len()
+                + f.referer.len()
+                + f.user_agent.len()
+                + f.route.len()
+                + f.backend.len()
+                + f.upstream.len()
+                + f.config.len()
+                + f.trace_id.len()
+                + f.span_id.len(),
+        );
         let mut out = String::with_capacity(cap);
         out.push('{');
-        let mut first = true;
-        let filter = !self.fields.is_empty();
-        let include = |key: &str| !filter || self.fields.iter().any(|f| f == key);
+        if self.fields.is_empty() {
+            macro_rules! raw_str {
+                ($prefix:expr, $val:expr) => {{
+                    out.push_str($prefix);
+                    write_json_str_escaped(&mut out, $val);
+                    out.push('"');
+                }};
+            }
+            raw_str!("\"backend\":\"", f.backend);
+            out.push_str(",\"bytes\":");
+            push_usize(&mut out, f.bytes);
+            raw_str!(",\"client\":\"", client_str);
+            raw_str!(",\"config\":\"", f.config);
+            raw_str!(",\"exp_id\":\"", f.exp_id);
+            out.push_str(",\"grpc_status\":");
+            match f.grpc_status {
+                Some(code) => push_usize(&mut out, usize::from(code)),
+                None => out.push_str("null"),
+            }
+            raw_str!(",\"method\":\"", f.method);
+            raw_str!(",\"pair_id\":\"", f.pair_id);
+            raw_str!(",\"parent_span_id\":\"", f.parent_span_id);
+            raw_str!(",\"protocol\":\"", f.protocol);
+            out.push_str(",\"referer\":\"");
+            if !self.referer {
+                out.push('-');
+            } else {
+                self.write_uri_json_escaped(&mut out, f.referer);
+            }
+            out.push('"');
+            raw_str!(",\"route\":\"", f.route);
+            raw_str!(",\"script_decision\":\"", f.script_decision);
+            raw_str!(",\"script_reason\":\"", f.script_reason);
+            raw_str!(",\"service_version\":\"", f.service_version);
+            raw_str!(",\"span_id\":\"", f.span_id);
+            raw_str!(",\"ssl_cipher\":\"", f.ssl_cipher);
+            raw_str!(",\"ssl_curve\":\"", f.ssl_curve);
+            raw_str!(",\"ssl_protocol\":\"", f.ssl_protocol);
+            out.push_str(",\"status\":");
+            push_usize(&mut out, usize::from(f.status));
+            raw_str!(",\"timestamp\":\"", f.timestamp);
+            raw_str!(",\"trace_id\":\"", f.trace_id);
+            out.push_str(if f.trace_sampled {
+                ",\"trace_sampled\":true"
+            } else {
+                ",\"trace_sampled\":false"
+            });
+            raw_str!(",\"traffic_type\":\"", f.traffic_type);
+            raw_str!(",\"upstream\":\"", f.upstream);
+            raw_str!(",\"upstream_span_id\":\"", f.upstream_span_id);
+            out.push_str(",\"uri\":\"");
+            self.write_uri_json_escaped(&mut out, f.uri);
+            out.push('"');
+            raw_str!(",\"user_agent\":\"", f.user_agent);
+            raw_str!(",\"variant\":\"", f.variant);
+            out.push('}');
+            return out;
+        }
 
+        let include = |key: &str| self.fields.iter().any(|allowed| allowed == key);
         macro_rules! field_prefix {
             ($key:expr) => {{
-                if !first {
+                if out.len() > 1 {
                     out.push(',');
                 }
-                first = false;
                 out.push('"');
                 out.push_str($key);
                 out.push_str("\":");
@@ -284,71 +347,64 @@ impl Policy {
             };
         }
 
-        str_field!("timestamp", timestamp);
-        str_field!("client", client_str);
-        str_field!("method", method);
-        if include("uri") {
-            field_prefix!("uri");
-            out.push('"');
-            self.write_uri_json_escaped(&mut out, uri);
-            out.push('"');
-        }
-        str_field!("protocol", protocol);
-        if include("status") {
-            field_prefix!("status");
-            push_usize(&mut out, usize::from(status));
-        }
+        str_field!("backend", f.backend);
         if include("bytes") {
             field_prefix!("bytes");
-            push_usize(&mut out, bytes);
+            push_usize(&mut out, f.bytes);
         }
+        str_field!("client", client_str);
+        str_field!("config", f.config);
+        str_field!("exp_id", f.exp_id);
+        if include("grpc_status") {
+            field_prefix!("grpc_status");
+            match f.grpc_status {
+                Some(code) => push_usize(&mut out, usize::from(code)),
+                None => out.push_str("null"),
+            }
+        }
+        str_field!("method", f.method);
+        str_field!("pair_id", f.pair_id);
+        str_field!("parent_span_id", f.parent_span_id);
+        str_field!("protocol", f.protocol);
         if include("referer") {
             field_prefix!("referer");
             out.push('"');
             if !self.referer {
                 out.push('-');
             } else {
-                self.write_uri_json_escaped(&mut out, referer);
+                self.write_uri_json_escaped(&mut out, f.referer);
             }
             out.push('"');
         }
-        str_field!("user_agent", user_agent);
-        str_field!("route", route);
-        str_field!("backend", backend);
-        str_field!("upstream", upstream);
-        str_field!("config", config);
-        str_field!("trace_id", trace_id);
-        str_field!("span_id", span_id);
-        str_field!("parent_span_id", parent_span_id);
-        str_field!("upstream_span_id", upstream_span_id);
+        str_field!("route", f.route);
+        str_field!("script_decision", f.script_decision);
+        str_field!("script_reason", f.script_reason);
+        str_field!("service_version", f.service_version);
+        str_field!("span_id", f.span_id);
+        str_field!("ssl_cipher", f.ssl_cipher);
+        str_field!("ssl_curve", f.ssl_curve);
+        str_field!("ssl_protocol", f.ssl_protocol);
+        if include("status") {
+            field_prefix!("status");
+            push_usize(&mut out, usize::from(f.status));
+        }
+        str_field!("timestamp", f.timestamp);
+        str_field!("trace_id", f.trace_id);
         if include("trace_sampled") {
             field_prefix!("trace_sampled");
-            out.push_str(if trace_sampled { "true" } else { "false" });
+            out.push_str(if f.trace_sampled { "true" } else { "false" });
         }
-        if include("grpc_status") {
-            field_prefix!("grpc_status");
-            if let Some(code) = grpc_status {
-                push_usize(&mut out, usize::from(code));
-            } else {
-                out.push_str("null");
-            }
+        str_field!("traffic_type", f.traffic_type);
+        str_field!("upstream", f.upstream);
+        str_field!("upstream_span_id", f.upstream_span_id);
+        if include("uri") {
+            field_prefix!("uri");
+            out.push('"');
+            self.write_uri_json_escaped(&mut out, f.uri);
+            out.push('"');
         }
-        str_field!("ssl_protocol", ssl_protocol);
-        str_field!("ssl_cipher", ssl_cipher);
-        str_field!("ssl_curve", ssl_curve);
-        for &(k, v) in extra {
-            if include(k) {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                out.push('"');
-                write_json_str_escaped(&mut out, k);
-                out.push_str("\":\"");
-                write_json_str_escaped(&mut out, v);
-                out.push('"');
-            }
-        }
+        str_field!("user_agent", f.user_agent);
+        str_field!("variant", f.variant);
         out.push('}');
         out
     }
@@ -631,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn render_json_direct_matches_value_render_semantically() {
+    fn render_json_matches_value_render_byte_for_byte() {
         for (query, client, referer, fields, grpc) in [
             (true, true, true, vec![], None),
             (false, false, false, vec![], Some(0)),
@@ -644,6 +700,7 @@ mod tests {
                     "uri".into(),
                     "status".into(),
                     "grpc_status".into(),
+                    "trace_sampled".into(),
                 ],
                 Some(14),
             ),
@@ -656,38 +713,40 @@ mod tests {
                 fields,
                 ..Policy::default()
             };
-            let uri = "/orders?page=2&token=s3cr3t&q=a\"b\\c\n\x01";
+            let uri = "/orders?page=2&token=s3cr3t&api%5Fkey=k123&q=a\"b\\c\n\x01";
             let ref_uri = "https://app.example.com/x?password=pw&ok=1";
             let ua = "Agent \"quoted\" \\test\t\x07";
-            let direct = policy.render_json_direct(
-                "25/Dec/2026:12:00:00 +0000",
-                "203.0.113.10",
-                "GET",
+            let direct = policy.render_json(&AccessJsonFields {
+                timestamp: "25/Dec/2026:12:00:00 +0000",
+                client: "203.0.113.10",
+                method: "GET",
                 uri,
-                "HTTP/1.1",
-                200,
-                123456,
-                ref_uri,
-                ua,
-                "route-1",
-                "backend-1",
-                "10.0.0.1:8080",
-                "deadbeef",
-                "4bf92f3577b34da6a3ce929d0e0e4736",
-                "00f067aa0ba902b7",
-                "-",
-                "11f067aa0ba902b8",
-                true,
-                grpc,
-                "TLSv1.3",
-                "TLS_AES_128_GCM_SHA256",
-                "X25519MLKEM768",
-                &[
-                    ("traffic_type", "primary"),
-                    ("variant", "v2"),
-                    ("dyn\"k\\ey\n", "val\"1"),
-                ],
-            );
+                protocol: "HTTP/1.1",
+                status: 200,
+                bytes: 123456,
+                referer: ref_uri,
+                user_agent: ua,
+                route: "route-1",
+                backend: "backend-1",
+                upstream: "10.0.0.1:8080",
+                config: "deadbeef",
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+                span_id: "00f067aa0ba902b7",
+                parent_span_id: "-",
+                upstream_span_id: "11f067aa0ba902b8",
+                trace_sampled: true,
+                grpc_status: grpc,
+                ssl_protocol: "TLSv1.3",
+                ssl_cipher: "TLS_AES_128_GCM_SHA256",
+                ssl_curve: "X25519MLKEM768",
+                traffic_type: "primary",
+                variant: "v2",
+                service_version: "2.1.1",
+                exp_id: "exp-1",
+                pair_id: "pair-1",
+                script_decision: "pass",
+                script_reason: "ok\"\\line\n",
+            });
             let via_value = policy.render(json!({
                 "timestamp": "25/Dec/2026:12:00:00 +0000",
                 "client": "203.0.113.10",
@@ -713,11 +772,13 @@ mod tests {
                 "ssl_curve": "X25519MLKEM768",
                 "traffic_type": "primary",
                 "variant": "v2",
-                "dyn\"k\\ey\n": "val\"1",
+                "service_version": "2.1.1",
+                "exp_id": "exp-1",
+                "pair_id": "pair-1",
+                "script_decision": "pass",
+                "script_reason": "ok\"\\line\n",
             }));
-            let lhs: Value = serde_json::from_str(&direct).unwrap();
-            let rhs: Value = serde_json::from_str(&via_value).unwrap();
-            assert_eq!(lhs, rhs);
+            assert_eq!(direct, via_value);
         }
     }
 }

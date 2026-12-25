@@ -50,7 +50,7 @@ fn test_req(host: &str, path: &str, query: &str, headers: BTreeMap<String, Strin
         remote_addr: "127.0.0.1".into(),
         now_ms: 0,
         headers: RequestHeaders::from(headers),
-        claims: BTreeMap::new(),
+        claims: Default::default(),
         body: None,
         backend_health: BTreeMap::new(),
         defense: Default::default(),
