@@ -406,24 +406,20 @@ async def h3_cases(port, mtls, shared_tls, root, process, config):
         check("HTTP/3 shared SNI listener serves its public host", (await client.get("/"))[0][b":status"] == b"200")
         first_certificate = x509.load_pem_x509_certificate((root / "sni.crt").read_bytes())
         check("HTTP/3 duplicate SNI uses the first configured certificate", client._quic.tls._peer_certificate == first_certificate)
-    settings.session_ticket = tickets[-1]
-    unused_anonymous = tickets[-2]
+        await asyncio.sleep(.05)
+    check("HTTP/3 shared SNI listener with an mTLS host issues no resumption tickets", not tickets)
     async with connect("127.0.0.1", shared_tls, configuration=settings, create_protocol=Client) as client:
-        check("HTTP/3 resumed public sessions cannot access the mTLS sibling host", (await client.get("/", authority="private.test"))[0][b":status"] == b"403" and client.handshake.session_resumed)
+        check("HTTP/3 unauthenticated public sessions cannot access the mTLS sibling host", (await client.get("/", authority="private.test"))[0][b":status"] == b"403" and not client.handshake.session_resumed)
     settings.load_cert_chain(str(root / "client.crt"), str(root / "client.key"))
-    settings.session_ticket = unused_anonymous
     async with connect("127.0.0.1", shared_tls, configuration=settings, create_protocol=Client) as client:
-        check("HTTP/3 adding client credentials cannot upgrade an anonymous resumption ticket", (await client.get("/", authority="private.test"))[0][b":status"] == b"403" and client.handshake.session_resumed)
-    settings.session_ticket = None
-    async with connect("127.0.0.1", shared_tls, configuration=settings, create_protocol=Client) as client:
-        check("HTTP/3 fresh authenticated handshakes reach the mTLS sibling host", (await client.get("/", authority="private.test"))[0][b":status"] == b"200")
+        check("HTTP/3 fresh authenticated handshakes reach the mTLS sibling host", (await client.get("/", authority="private.test"))[0][b":status"] == b"200" and not client.handshake.session_resumed)
     tickets.clear()
     async with connect("127.0.0.1", mtls, configuration=settings, create_protocol=Client, session_ticket_handler=tickets.append) as client:
         check("HTTP/3 mTLS accepts the configured client CA", (await client.get("/"))[0][b":status"] == b"200")
-    check("HTTP/3 authenticated sessions receive resumption tickets", bool(tickets))
-    settings.session_ticket = tickets[-1]
+        await asyncio.sleep(.05)
+    check("HTTP/3 mTLS issues no resumption tickets", not tickets)
     async with connect("127.0.0.1", mtls, configuration=settings, create_protocol=Client) as client:
-        check("HTTP/3 mTLS resumes with the original peer identity", (await client.get("/"))[0][b":status"] == b"200" and client.handshake.session_resumed)
+        check("HTTP/3 mTLS performs a fresh authenticated handshake without resumption", (await client.get("/"))[0][b":status"] == b"200" and not client.handshake.session_resumed)
         config.write_text(config.read_text().replace(f"ssl_client_certificate {root}/ca.crt", f"ssl_client_certificate {root}/other-ca.crt"))
         process.send_signal(signal.SIGHUP)
         await asyncio.sleep(.3)
