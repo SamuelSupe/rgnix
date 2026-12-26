@@ -1,0 +1,45 @@
+{{/*
+Shared Gateway API + rgnix CRD RBAC rules (used in ClusterRole, watchNamespaces Role, and leader Role).
+*/}}
+{{- define "rgnix.gatewayRbacRules" -}}
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gateways, httproutes, grpcroutes, referencegrants, backendtlspolicies]
+  verbs: [get, list, watch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
+  verbs: [get, patch]
+- apiGroups: [rgnix.io]
+  resources: [routepolicies, securitypolicies]
+  verbs: [get, list, watch]
+- apiGroups: [rgnix.io]
+  resources: [routepolicies/status, securitypolicies/status]
+  verbs: [get, patch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [httproutes, grpcroutes]
+  verbs: [patch]
+{{- end -}}
+
+{{/*
+Shared namespace-scoped data-plane RBAC rules (used in ClusterRole and watchNamespaces Role).
+*/}}
+{{- define "rgnix.namespaceDataRbacRules" -}}
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses, ingresses/status]
+  verbs: [get, list, watch, patch]
+- apiGroups: [""]
+  resources: [services, secrets, configmaps]
+  verbs: [get, list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [get, list, watch]
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create]
+{{- end -}}
+
+{{/*
+Bound HTTP/3 UDP port name for gateway.extraPorts to <= 15 chars (IANA_SVC_NAME limit).
+*/}}
+{{- define "rgnix.udpPortName" -}}
+{{- printf "%s-udp" (. | trunc 11 | trimSuffix "-") -}}
+{{- end -}}

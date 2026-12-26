@@ -1,93 +1,15 @@
 use super::{Entry, ListenerRoutes, PathMatch, RequestData, Route};
+use crate::certificates::{FastBuildHasher, FastMap};
 use std::{
     borrow::Cow,
     cell::OnceCell,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState},
-    hash::{BuildHasher, Hasher},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
     sync::Arc,
 };
 
 type Query<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
-
-#[derive(Clone, Copy)]
-struct FastBuildHasher {
-    seed: u64,
-}
-
-impl Default for FastBuildHasher {
-    fn default() -> Self {
-        let seed = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64);
-        Self { seed }
-    }
-}
-
-struct FastHasher(u64);
-
-impl FastHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^= h >> 33;
-        h
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        self.mix(bytes.len() as u64);
-        while bytes.len() >= 8 {
-            let (chunk, rest) = bytes.split_at(8);
-            self.mix(u64::from_ne_bytes(chunk.try_into().unwrap()));
-            bytes = rest;
-        }
-        if bytes.len() >= 4 {
-            let (chunk, rest) = bytes.split_at(4);
-            self.mix(u64::from(u32::from_ne_bytes(chunk.try_into().unwrap())));
-            bytes = rest;
-        }
-        if bytes.len() >= 2 {
-            let (chunk, rest) = bytes.split_at(2);
-            self.mix(u64::from(u16::from_ne_bytes(chunk.try_into().unwrap())));
-            bytes = rest;
-        }
-        if let Some(&last) = bytes.first() {
-            self.mix(u64::from(last));
-        }
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(self.seed)
-    }
-}
-
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 #[inline]
 fn new_fast_map<K, V>(hasher: FastBuildHasher) -> FastMap<K, V> {

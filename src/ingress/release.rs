@@ -107,8 +107,20 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
         .owner
         .split_once('/')
         .context("owner must be namespace/name")?;
-    let api = api(client.clone(), namespace, &state.kind)?;
-    let current = tokio::time::timeout(Duration::from_secs(5), api.get(name)).await??;
+    let (api, current) = match api_with_version(client.clone(), namespace, &state.kind, "v1") {
+        Ok(v1_api) => match tokio::time::timeout(Duration::from_secs(5), v1_api.get(name)).await? {
+            Ok(obj) => (v1_api, obj),
+            Err(kube::Error::Api(err)) if err.code == 404 && state.kind == "GRPCRoute" => {
+                let fallback =
+                    api_with_version(client.clone(), namespace, &state.kind, "v1alpha2")?;
+                let obj =
+                    tokio::time::timeout(Duration::from_secs(5), fallback.get(name)).await??;
+                (fallback, obj)
+            }
+            Err(err) => return Err(err.into()),
+        },
+        Err(err) => return Err(err),
+    };
     ensure!(
         current.uid().as_deref() == Some(&state.uid),
         "rollout owner changed"
@@ -187,14 +199,19 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
     Ok(())
 }
 
-fn api(client: Client, namespace: &str, kind: &str) -> Result<Api<kube::core::DynamicObject>> {
+fn api_with_version(
+    client: Client,
+    namespace: &str,
+    kind: &str,
+    version: &str,
+) -> Result<Api<kube::core::DynamicObject>> {
     let group = match kind {
         "Ingress" => "networking.k8s.io",
         "HTTPRoute" | "GRPCRoute" => "gateway.networking.k8s.io",
         _ => anyhow::bail!("unsupported rollout resource kind"),
     };
     let resource =
-        kube::core::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind));
+        kube::core::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, version, kind));
     Ok(Api::namespaced_with(client, namespace, &resource))
 }
 
@@ -202,6 +219,7 @@ pub(crate) async fn reconcile_object(
     client: &Client,
     shared: &Shared,
     kind: &str,
+    version: &str,
     current: &kube::core::DynamicObject,
     route_policies: &[Arc<kube::core::DynamicObject>],
     leader: bool,
@@ -233,6 +251,7 @@ pub(crate) async fn reconcile_object(
         client,
         shared,
         kind,
+        version,
         current,
         &policy,
         leader,
@@ -241,10 +260,12 @@ pub(crate) async fn reconcile_object(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_with_states<'a>(
     client: &Client,
     shared: &Shared,
     kind: &str,
+    version: &str,
     current: &kube::core::DynamicObject,
     policy: &crate::rollout::Policy,
     leader: bool,
@@ -322,7 +343,7 @@ async fn reconcile_with_states<'a>(
     let patch = serde_json::json!({"metadata":{"resourceVersion":current.resource_version(),"annotations":{key:value}}});
     tokio::time::timeout(
         Duration::from_secs(3),
-        api(client.clone(), &namespace, kind)?.patch(
+        api_with_version(client.clone(), &namespace, kind, version)?.patch(
             &name,
             &Default::default(),
             &kube::api::Patch::Merge(&patch),
@@ -436,6 +457,7 @@ async fn reconcile(
                 client,
                 shared,
                 "Ingress",
+                "v1",
                 &current,
                 &policy,
                 leader,
@@ -642,6 +664,7 @@ mod tests {
             &client,
             &shared,
             "HTTPRoute",
+            "v1",
             &http_route,
             std::slice::from_ref(&route_policy),
             true,
@@ -726,6 +749,143 @@ mod tests {
             "unexpected error: {err:#}"
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_route_v1alpha2_rollout_reconcile_and_manual_rollback_fallback() {
+        let patches: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy_json = serde_json::json!({
+            "revision": "grpc-rev-1",
+            "backends": [{"service": "stable:80", "weight": 80}, {"service": "canary:80", "weight": 20}],
+            "rollback": {"fallback": "stable:80", "min_requests": 10, "error_percent": 50, "window_seconds": 60},
+            "steps": [{"weights": {"stable:80": 80, "canary:80": 20}, "duration_seconds": 60, "min_requests": 10}]
+        });
+        let grpc_obj_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": "GRPCRoute",
+            "metadata": {
+                "name": "rpc",
+                "namespace": "app",
+                "uid": "grpc-uid-1",
+                "resourceVersion": "5",
+                "annotations": {"rgnix.io/traffic-policy": policy_json.to_string()}
+            },
+            "spec": {}
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let patches_srv = patches.clone();
+        let grpc_srv = grpc_obj_json.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let patches_srv = patches_srv.clone();
+                let grpc_srv = grpc_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let (status, resp_body) = if path
+                        .contains("/v1alpha2/namespaces/app/grpcroutes/rpc")
+                    {
+                        if method == "PATCH" {
+                            patches_srv
+                                .lock()
+                                .unwrap()
+                                .push((path.to_owned(), serde_json::from_str(body).unwrap()));
+                        }
+                        ("200 OK", grpc_srv.to_string())
+                    } else {
+                        (
+                            "404 Not Found",
+                            serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}).to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let policy = crate::rollout::Policy::parse(&policy_json.to_string()).unwrap();
+        let listen_addr: std::net::SocketAddr = "127.0.0.1:18311".parse().unwrap();
+        let mut snapshot = RuntimeSnapshot::empty(vec![crate::model::Listener::for_test(
+            "127.0.0.1:18311",
+            false,
+        )]);
+        let shared = Shared::for_test(snapshot.clone());
+        let state = shared.rollouts.get_for(
+            "GRPCRoute",
+            "app/rpc",
+            "grpc-uid-1",
+            policy,
+            BTreeMap::from([
+                ("stable:80".into(), "svc-stable".into()),
+                ("canary:80".into(), "svc-canary".into()),
+            ]),
+        );
+        let mut route = crate::model::Route::for_test(
+            "app/rpc:0",
+            crate::model::PathMatch::IngressPrefix("/".into()),
+        );
+        route.rollout = Some(state);
+        route.settings.gateway = Some(crate::gateway::routes::Policy::default());
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: listen_addr,
+            names: vec!["rpc.example".into()],
+            default: false,
+            ingress: false,
+            routes: vec![Arc::new(route)],
+            rewrites: vec![],
+        });
+        snapshot.reindex();
+        shared.publish(snapshot).unwrap();
+
+        let client =
+            kube::Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap()))
+                .unwrap();
+        let grpc_obj: kube::core::DynamicObject = serde_json::from_value(grpc_obj_json).unwrap();
+        reconcile_object(
+            &client,
+            &shared,
+            "GRPCRoute",
+            "v1alpha2",
+            &grpc_obj,
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+        command_with_client(
+            client,
+            &shared,
+            Command {
+                owner: "app/rpc".into(),
+                kind: Some("GRPCRoute".into()),
+                revision: "grpc-rev-1".into(),
+                operation: Operation::Rollback,
+                stage: None,
+            },
+        )
+        .await
+        .unwrap();
+        let recorded = patches.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|(p, _)| p.contains("/v1alpha2/")));
+        assert_eq!(
+            recorded[1].1["metadata"]["annotations"]["rgnix.io/rolled-back-revision"],
+            "grpc-rev-1"
+        );
         server.abort();
     }
 }

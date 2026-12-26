@@ -141,11 +141,7 @@ pub(super) fn apply(
         }
         "proxy_cache_key" => {
             one(node)?;
-            super::validate_variables(&node.args[0])?;
-            ensure!(
-                node.args[0].len() <= 8192,
-                "cache key template exceeds 8 KiB"
-            );
+            validate_key(&node.args[0], 8192)?;
             policy.key = node.args[0].clone();
         }
         "proxy_cache_valid" => {
@@ -196,11 +192,7 @@ pub(super) fn apply(
         }
         "proxy_cache_lock_timeout" => {
             one(node)?;
-            policy.lock_timeout = super::duration(&node.args[0])?;
-            ensure!(
-                policy.lock_timeout <= Duration::from_secs(60),
-                "cache lock timeout must be 0..60s"
-            );
+            policy.lock_timeout = validate_lock_timeout(&node.args[0])?;
         }
         "proxy_cache_use_stale" => {
             ensure!(
@@ -211,14 +203,7 @@ pub(super) fn apply(
                 policy.stale.clear();
             } else {
                 for value in &node.args {
-                    ensure!(
-                        [
-                            "error", "timeout", "http_500", "http_502", "http_503", "http_504",
-                            "http_403", "http_404", "http_429"
-                        ]
-                        .contains(&value.as_str()),
-                        "unsupported cache stale condition {value}"
-                    );
+                    validate_stale(value)?;
                 }
                 policy.stale = node.args.clone();
             }
@@ -228,6 +213,35 @@ pub(super) fn apply(
     policy.configured = true;
     Ok(true)
 }
+pub(crate) fn validate_key(value: &str, max_len: usize) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.len() <= max_len && !value.chars().any(char::is_control),
+        "invalid cache key template"
+    );
+    super::validate_variables(value)
+}
+
+pub(crate) fn validate_lock_timeout(raw: &str) -> Result<Duration> {
+    let d = super::duration(raw)?;
+    ensure!(
+        d <= Duration::from_secs(60),
+        "cache lock timeout must be 0..60s"
+    );
+    Ok(d)
+}
+
+pub(crate) fn validate_stale(cond: &str) -> Result<()> {
+    ensure!(
+        [
+            "error", "timeout", "http_500", "http_502", "http_503", "http_504", "http_403",
+            "http_404", "http_429",
+        ]
+        .contains(&cond),
+        "unsupported cache stale condition {cond}"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_condition(value: &str, upstream: bool) -> Result<()> {
     let mut value = value.to_owned();
     if upstream {

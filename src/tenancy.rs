@@ -115,14 +115,7 @@ impl Policy {
             "at most 1024 namespace policies"
         );
         for (name, quota) in &policy.namespaces {
-            ensure!(
-                !name.is_empty()
-                    && name.len() <= 63
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "invalid namespace name"
-            );
+            ensure!(namespace_name(name), "invalid namespace name");
             quota.validate()?;
         }
         if let Some(quota) = &policy.default {

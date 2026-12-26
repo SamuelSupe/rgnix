@@ -382,16 +382,7 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
     );
 
     // B81: Ingress & Gateway checkpoint restore enforces UID, class/gateway UID, and size bounds.
-    let opts = ingress::Options {
-        class: "rgnix".into(),
-        namespaces: vec![],
-        publish_namespace: "rgnix-system".into(),
-        publish_service: "rgnix".into(),
-        identity: "pod-0".into(),
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-    };
+    let opts = ingress::Options::for_test();
     let accepted = ingress::checkpoint::Accepted {
         schema: 1,
         class: "rgnix".into(),
@@ -446,20 +437,13 @@ fn prop_b79_b86_endpoint_slice_uid_filtering_and_checkpoint_binding() {
     );
 
     // Gateway checkpoint gateway_uid mismatch rejection.
-    let gw_opts = gateway::Options {
-        namespace: "gw-ns".into(),
-        name: "main".into(),
-        namespaces: vec![],
-        publish_namespace: "rgnix-system".into(),
-        publish_service: "rgnix".into(),
-        identity: "pod-0".into(),
-        http_port: 80,
-        https_port: 443,
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-        artifact_policy: Default::default(),
-    };
+    let mut gw_opts = gateway::Options::for_test();
+    gw_opts.namespace = "gw-ns".into();
+    gw_opts.name = "main".into();
+    gw_opts.namespaces.clear();
+    gw_opts.publish_namespace = "rgnix-system".into();
+    gw_opts.publish_service = "rgnix".into();
+    gw_opts.identity = "pod-0".into();
     let route_obj: DynamicObject = serde_json::from_value(json!({
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "HTTPRoute",

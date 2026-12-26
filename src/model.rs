@@ -40,6 +40,18 @@ impl Listener {
     pub fn same_bindings(a: &[Self], b: &[Self]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_binding(y))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(addr: &str, tls: bool) -> Self {
+        Self {
+            address: addr.parse().unwrap(),
+            tls,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
@@ -1171,6 +1183,25 @@ pub struct Route {
     pub allowed_backends: BTreeMap<String, String>,
 }
 
+#[cfg(test)]
+impl Route {
+    pub(crate) fn for_test(id: &str, matcher: PathMatch) -> Self {
+        Self {
+            metrics: Default::default(),
+            id: id.into(),
+            namespace: None,
+            tenant: None,
+            rollout: None,
+            matcher,
+            action: Action::Unavailable,
+            settings: Settings::default(),
+            script: None,
+            plugin_config: None,
+            allowed_backends: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VirtualHost {
     pub listener: SocketAddr,
@@ -1266,91 +1297,78 @@ impl RuntimeSnapshot {
         }
     }
     pub fn fingerprint(&self) -> Result<String> {
-        use std::io::Write;
-        #[derive(Debug)]
-        struct HashWriter(Sha256);
-        impl Write for HashWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.update(buf);
-                Ok(buf.len())
+        sha256_json_stream(|out| {
+            if let Some(bundle) = &self.source_bundle {
+                serde_json::to_writer(&mut *out, bundle)?;
+                return Ok(());
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut out = std::io::BufWriter::with_capacity(8192, HashWriter(Sha256::new()));
-        if let Some(bundle) = &self.source_bundle {
-            serde_json::to_writer(&mut out, bundle)?;
-            out.flush()?;
-            return Ok(format!("{:x}", out.into_inner()?.0.finalize()));
-        }
-        // Stream canonical fields directly into Sha256 without materializing a DOM tree.
-        serde_json::to_writer(&mut out, &self.gateway)?;
-        serde_json::to_writer(&mut out, &self.listeners)?;
-        for h in &self.hosts {
-            serde_json::to_writer(
-                &mut out,
-                &(h.listener, &h.names, h.default, h.ingress, &h.rewrites),
-            )?;
-            for r in &h.routes {
+            // Stream canonical fields directly into Sha256 without materializing a DOM tree.
+            serde_json::to_writer(&mut *out, &self.gateway)?;
+            serde_json::to_writer(&mut *out, &self.listeners)?;
+            for h in &self.hosts {
                 serde_json::to_writer(
-                    &mut out,
+                    &mut *out,
+                    &(h.listener, &h.names, h.default, h.ingress, &h.rewrites),
+                )?;
+                for r in &h.routes {
+                    serde_json::to_writer(
+                        &mut *out,
+                        &(
+                            &r.id,
+                            &r.matcher,
+                            &r.action,
+                            &r.settings,
+                            r.script.as_ref().map(|s| &s.digest),
+                            r.plugin_config.as_ref().map(|c| &c.digest),
+                            &r.allowed_backends,
+                            r.rollout.as_ref().map(|rollout| &rollout.policy),
+                            r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),
+                        ),
+                    )?;
+                }
+            }
+            for (name, b) in &self.backends {
+                serde_json::to_writer(
+                    &mut *out,
                     &(
-                        &r.id,
-                        &r.matcher,
-                        &r.action,
-                        &r.settings,
-                        r.script.as_ref().map(|s| &s.digest),
-                        r.plugin_config.as_ref().map(|c| &c.digest),
-                        &r.allowed_backends,
-                        r.rollout.as_ref().map(|rollout| &rollout.policy),
-                        r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),
+                        name,
+                        &b.endpoints,
+                        b.tls,
+                        &b.hostname,
+                        &b.host_header,
+                        &b.options,
+                        &b.origins,
+                        &b.ca_pem,
+                        &b.profile,
                     ),
                 )?;
             }
-        }
-        for (name, b) in &self.backends {
-            serde_json::to_writer(
-                &mut out,
-                &(
-                    name,
-                    &b.endpoints,
-                    b.tls,
-                    &b.hostname,
-                    &b.host_header,
-                    &b.options,
-                    &b.origins,
-                    &b.ca_pem,
-                    &b.profile,
-                ),
-            )?;
-        }
-        for c in &self.certificates {
-            let digest = if let Some(cert) = &c.certificate {
-                let mut certificate = Sha256::new();
-                certificate.update(cert.leaf.to_der()?);
-                for intermediate in &cert.chain {
-                    certificate.update(intermediate.to_der()?);
-                }
-                Some(format!("{:x}", certificate.finalize()))
-            } else {
-                None
-            };
-            serde_json::to_writer(
-                &mut out,
-                &(
-                    c.listener,
-                    &c.name,
-                    c.ingress,
-                    c.default,
-                    digest,
-                    &c.client_auth,
-                ),
-            )?;
-        }
-        serde_json::to_writer(&mut out, &(&self.log_rotation, &self.default_access_log))?;
-        out.flush()?;
-        Ok(format!("{:x}", out.into_inner()?.0.finalize()))
+            for c in &self.certificates {
+                let digest = if let Some(cert) = &c.certificate {
+                    let mut certificate = Sha256::new();
+                    certificate.update(cert.leaf.to_der()?);
+                    for intermediate in &cert.chain {
+                        certificate.update(intermediate.to_der()?);
+                    }
+                    Some(format!("{:x}", certificate.finalize()))
+                } else {
+                    None
+                };
+                serde_json::to_writer(
+                    &mut *out,
+                    &(
+                        c.listener,
+                        &c.name,
+                        c.ingress,
+                        c.default,
+                        digest,
+                        &c.client_auth,
+                    ),
+                )?;
+            }
+            serde_json::to_writer(&mut *out, &(&self.log_rotation, &self.default_access_log))?;
+            Ok(())
+        })
     }
     pub fn reindex(&mut self) {
         self.routing = crate::routing::Index::build(&self.hosts);
@@ -1508,6 +1526,29 @@ impl RuntimeSnapshot {
             .max_by_key(|(rank, _)| *rank)
             .map(|(_, c)| c)
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct HashWriter(pub Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn sha256_json_stream(
+    f: impl FnOnce(&mut std::io::BufWriter<HashWriter>) -> Result<()>,
+) -> Result<String> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::with_capacity(8192, HashWriter(Sha256::new()));
+    f(&mut out)?;
+    out.flush()?;
+    Ok(format!("{:x}", out.into_inner()?.0.finalize()))
 }
 
 pub(crate) fn host_rank(pattern: &str, host: &str, ingress: bool) -> Option<usize> {

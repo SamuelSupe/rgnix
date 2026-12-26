@@ -285,20 +285,11 @@ pub(crate) fn parse(
             }
             "proxy-request-buffering" => {
                 settings.proxy_request.configured = true;
-                settings.proxy_request.buffering = match value.as_str() {
-                    "on" | "true" => true,
-                    "off" | "false" => false,
-                    _ => bail!("proxy-request-buffering expects on or off"),
-                };
+                settings.proxy_request.buffering = parse_bool_switch(key, value)?;
             }
             "client-body-buffer-size" => {
-                let bytes = usize::try_from(crate::config::size(value)?)?;
-                ensure!(
-                    bytes <= 64 * 1024 * 1024,
-                    "client-body-buffer-size must be 0..=64m"
-                );
+                settings.proxy_request.buffer_size = crate::config::validate_buffer_size(value)?;
                 settings.proxy_request.configured = true;
-                settings.proxy_request.buffer_size = bytes;
             }
             "proxy-next-upstream" => {
                 let parts: Vec<&str> = value
@@ -313,34 +304,15 @@ pub(crate) fn parse(
                 settings.proxy_request.configured = true;
                 settings.proxy_request.next.clear();
                 for cond in parts {
-                    ensure!(
-                        [
-                            "off",
-                            "error",
-                            "timeout",
-                            "invalid_header",
-                            "non_idempotent",
-                            "http_500",
-                            "http_502",
-                            "http_503",
-                            "http_504",
-                            "http_403",
-                            "http_404",
-                            "http_429",
-                        ]
-                        .contains(&cond),
-                        "unsupported retry condition {cond}"
-                    );
                     if cond != "off" {
+                        crate::config::validate_next_upstream(cond)?;
                         settings.proxy_request.next.insert(cond.to_owned());
                     }
                 }
             }
             "proxy-next-upstream-tries" => {
-                let tries: usize = value.parse()?;
-                ensure!(tries <= 1024, "proxy-next-upstream-tries must be 0..=1024");
+                settings.proxy_request.tries = crate::config::validate_retry_tries(value.parse()?)?;
                 settings.proxy_request.configured = true;
-                settings.proxy_request.tries = tries;
             }
             "proxy-next-upstream-timeout" => {
                 settings.proxy_request.configured = true;
@@ -348,11 +320,7 @@ pub(crate) fn parse(
             }
             "proxy-buffering" => {
                 settings.proxy.configured = true;
-                settings.proxy.buffering = match value.as_str() {
-                    "on" | "true" => true,
-                    "off" | "false" => false,
-                    _ => bail!("proxy-buffering expects on or off"),
-                };
+                settings.proxy.buffering = parse_bool_switch(key, value)?;
             }
             "proxy-cache-valid" => {
                 settings.proxy.configured = true;
@@ -360,16 +328,11 @@ pub(crate) fn parse(
                 settings.proxy.valid.clear();
                 for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     if let Some((code_str, dur_str)) = entry.split_once('=') {
-                        let dur = crate::config::duration(dur_str.trim())?;
-                        if code_str.trim() == "any" {
-                            for code in [200u16, 301, 302, 307, 308, 404] {
-                                settings.proxy.valid.insert(code, dur);
-                            }
-                        } else {
-                            let code: u16 = code_str.trim().parse()?;
-                            ensure!((200..=599).contains(&code), "invalid cache status code");
-                            settings.proxy.valid.insert(code, dur);
-                        }
+                        insert_cache_valid(
+                            &mut settings.proxy.valid,
+                            code_str.trim(),
+                            dur_str.trim(),
+                        )?;
                     } else {
                         let dur = crate::config::duration(entry)?;
                         for code in [200u16, 301, 302] {
@@ -379,32 +342,17 @@ pub(crate) fn parse(
                 }
             }
             "proxy-cache-key" => {
-                ensure!(
-                    !value.is_empty()
-                        && value.len() <= 2048
-                        && !value.chars().any(char::is_control),
-                    "invalid proxy-cache-key"
-                );
-                crate::config::validate_variables(value)?;
+                crate::config::validate_cache_key(value, 2048)?;
                 settings.proxy.configured = true;
                 settings.proxy.key = value.clone();
             }
             "proxy-cache-lock" => {
                 settings.proxy.configured = true;
-                settings.proxy.lock = match value.as_str() {
-                    "on" | "true" => true,
-                    "off" | "false" => false,
-                    _ => bail!("proxy-cache-lock expects on or off"),
-                };
+                settings.proxy.lock = parse_bool_switch(key, value)?;
             }
             "proxy-cache-lock-timeout" => {
-                let d = crate::config::duration(value)?;
-                ensure!(
-                    d <= Duration::from_secs(60),
-                    "proxy-cache-lock-timeout must be <= 60s"
-                );
+                settings.proxy.lock_timeout = crate::config::validate_cache_lock_timeout(value)?;
                 settings.proxy.configured = true;
-                settings.proxy.lock_timeout = d;
             }
             "proxy-cache-use-stale" => {
                 let parts: Vec<&str> = value
@@ -414,15 +362,8 @@ pub(crate) fn parse(
                 settings.proxy.configured = true;
                 settings.proxy.stale.clear();
                 for cond in parts {
-                    ensure!(
-                        [
-                            "off", "error", "timeout", "http_500", "http_502", "http_503",
-                            "http_504", "http_403", "http_404", "http_429",
-                        ]
-                        .contains(&cond),
-                        "unsupported cache stale condition {cond}"
-                    );
                     if cond != "off" {
+                        crate::config::validate_cache_stale(cond)?;
                         settings.proxy.stale.push(cond.to_owned());
                     }
                 }
@@ -651,7 +592,36 @@ pub(crate) fn dependencies(
         services.insert((namespace.into(), backend.name));
     }
 }
-fn secret_indexed<'a>(
+fn parse_bool_switch(name: &str, value: &str) -> Result<bool> {
+    match value {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => bail!("{name} expects on or off"),
+    }
+}
+
+pub(crate) fn insert_cache_valid(
+    valid: &mut BTreeMap<u16, Duration>,
+    code_str: &str,
+    dur_str: &str,
+) -> Result<()> {
+    let dur = crate::config::duration(dur_str)?;
+    if code_str == "any" {
+        for code in [200u16, 301, 302, 307, 308, 404] {
+            valid.insert(code, dur);
+        }
+    } else {
+        let code: u16 = code_str.parse().context("invalid cache status code")?;
+        ensure!(
+            (200..=599).contains(&code),
+            "cache status code must be 200..=599"
+        );
+        valid.insert(code, dur);
+    }
+    Ok(())
+}
+
+pub(crate) fn secret_indexed<'a>(
     resources: &'a Resources,
     backends: &super::BackendResources<'a>,
     namespace: &str,

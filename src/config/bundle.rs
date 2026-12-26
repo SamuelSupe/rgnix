@@ -99,6 +99,14 @@ impl Bundle {
             asset_bytes: &mut usize,
             seen: &mut BTreeMap<(PathBuf, String), String>,
         ) -> Result<String> {
+            let ext = if !ext.is_empty()
+                && ext.len() <= 16
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                ext
+            } else {
+                "bin"
+            };
             let key_path = original
                 .canonicalize()
                 .unwrap_or_else(|_| original.to_path_buf());
@@ -152,7 +160,8 @@ impl Bundle {
                     && node.args.len() == 1
                     && node.args[0] != "off"
                 {
-                    let original = base.join(&node.args[0]);
+                    let joined = base.join(&node.args[0]);
+                    let original = joined.canonicalize().unwrap_or(joined);
                     let name = match bundle.defense_files.entry(original) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -538,6 +547,63 @@ http {
                 .unwrap()
                 .ca_pem
                 .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rgnix_script_off_disables_inherited_script_and_defense_relative_paths_deduplicate()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("route.rgl"),
+            "function on_request() return route.pass() end\n",
+        )?;
+        std::fs::write(
+            dir.path().join("defense.json"),
+            serde_json::to_vec(&crate::defense::DefensePolicy {
+                mode: crate::defense::DefenseMode::Observe,
+                ..Default::default()
+            })?,
+        )?;
+        let conf_path = dir.path().join("rgnix.conf");
+        std::fs::write(
+            &conf_path,
+            r#"
+events {}
+http {
+    server {
+        listen 127.0.0.1:18086;
+        rgnix_script route.rgl;
+        rgnix_defense_policy ./defense.json;
+        location /with { return 200 on; }
+        location /without {
+            rgnix_script off;
+            rgnix_defense_policy defense.json;
+            return 200 off;
+        }
+    }
+}
+"#,
+        )?;
+        let bundle = Arc::new(Bundle::capture(&conf_path)?);
+        // Only 2 distinct assets (route.rgl + defense.json), proving ./defense.json deduplicated.
+        assert_eq!(bundle.assets.len(), 2);
+        let snap = bundle.compile(&Compiler::new()?, 1)?;
+        let with_route = snap.hosts[0]
+            .routes
+            .iter()
+            .find(|r| r.matcher.path() == "/with")
+            .unwrap();
+        let without_route = snap.hosts[0]
+            .routes
+            .iter()
+            .find(|r| r.matcher.path() == "/without")
+            .unwrap();
+        assert!(with_route.script.is_some());
+        assert!(
+            without_route.script.is_none(),
+            "rgnix_script off; must disable inherited server script"
         );
         Ok(())
     }

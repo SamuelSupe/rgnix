@@ -56,39 +56,14 @@ rules:
     resources: [namespaces]
     verbs: [get, list, watch]
   {{- if not .Values.watchNamespaces }}
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways, httproutes, grpcroutes, referencegrants, backendtlspolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
-    verbs: [get, patch]
-  - apiGroups: [rgnix.io]
-    resources: [routepolicies, securitypolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [rgnix.io]
-    resources: [routepolicies/status, securitypolicies/status]
-    verbs: [get, patch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [httproutes, grpcroutes]
-    verbs: [patch]
+  {{- include "rgnix.gatewayRbacRules" . | nindent 2 }}
   {{- end }}
   {{- end }}
   - apiGroups: [networking.k8s.io]
     resources: [ingressclasses]
     verbs: [get, list, watch]
   {{- if not .Values.watchNamespaces }}
-  - apiGroups: [networking.k8s.io]
-    resources: [ingresses, ingresses/status]
-    verbs: [get, list, watch, patch]
-  - apiGroups: [""]
-    resources: [services, secrets, configmaps]
-    verbs: [get, list, watch]
-  - apiGroups: [discovery.k8s.io]
-    resources: [endpointslices]
-    verbs: [get, list, watch]
-  - apiGroups: [""]
-    resources: [events]
-    verbs: [create]
+  {{- include "rgnix.namespaceDataRbacRules" . | nindent 2 }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -112,34 +87,9 @@ metadata:
   namespace: {{ . | quote }}
 rules:
   {{- if eq $.Values.mode "gateway" }}
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways, httproutes, grpcroutes, referencegrants, backendtlspolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
-    verbs: [get, patch]
-  - apiGroups: [rgnix.io]
-    resources: [routepolicies, securitypolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [rgnix.io]
-    resources: [routepolicies/status, securitypolicies/status]
-    verbs: [get, patch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [httproutes, grpcroutes]
-    verbs: [patch]
+  {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
   {{- end }}
-  - apiGroups: [networking.k8s.io]
-    resources: [ingresses, ingresses/status]
-    verbs: [get, list, watch, patch]
-  - apiGroups: [""]
-    resources: [services, secrets, configmaps]
-    verbs: [get, list, watch]
-  - apiGroups: [discovery.k8s.io]
-    resources: [endpointslices]
-    verbs: [get, list, watch]
-  - apiGroups: [""]
-    resources: [events]
-    verbs: [create]
+  {{- include "rgnix.namespaceDataRbacRules" $ | nindent 2 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -162,21 +112,7 @@ metadata:
   name: {{ .Release.Name }}-leader
 rules:
   {{- if eq .Values.mode "gateway" }}
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways, httproutes, grpcroutes, referencegrants, backendtlspolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
-    verbs: [get, patch]
-  - apiGroups: [rgnix.io]
-    resources: [routepolicies, securitypolicies]
-    verbs: [get, list, watch]
-  - apiGroups: [rgnix.io]
-    resources: [routepolicies/status, securitypolicies/status]
-    verbs: [get, patch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [httproutes, grpcroutes]
-    verbs: [patch]
+  {{- include "rgnix.gatewayRbacRules" . | nindent 2 }}
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, watch]
@@ -514,7 +450,7 @@ spec:
             - name: {{ .name }}
               containerPort: {{ default .port .containerPort }}
             {{- if and $hyper.http3 (eq (lower (default "http" .protocol)) "https") }}
-            - name: {{ .name }}-udp
+            - name: {{ include "rgnix.udpPortName" .name }}
               containerPort: {{ default .port .containerPort }}
               protocol: UDP
             {{- end }}
@@ -710,6 +646,13 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
+  {{- with .Values.service.ipFamilyPolicy }}
+  ipFamilyPolicy: {{ . }}
+  {{- end }}
+  {{- with .Values.service.ipFamilies }}
+  ipFamilies:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- if or (eq .Values.service.type "LoadBalancer") (eq .Values.service.type "NodePort") }}
   externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
   {{- end }}
@@ -741,9 +684,9 @@ spec:
       port: {{ .port }}
       targetPort: {{ .name }}
     {{- if and $hyper.http3 (eq (lower (default "http" .protocol)) "https") }}
-    - name: {{ .name }}-udp
+    - name: {{ include "rgnix.udpPortName" .name }}
       port: {{ .port }}
-      targetPort: {{ .name }}-udp
+      targetPort: {{ include "rgnix.udpPortName" .name }}
       protocol: UDP
     {{- end }}
     {{- end }}
@@ -832,16 +775,27 @@ webhooks:
       caBundle: {{ required "admission.caBundle is required" .Values.admission.caBundle | quote }}
       {{- end }}
     rules:
-      - apiGroups: [{{ if eq .Values.mode "gateway" }}gateway.networking.k8s.io{{ else }}networking.k8s.io{{ end }}]
+      {{- if eq .Values.mode "gateway" }}
+      - apiGroups: [gateway.networking.k8s.io]
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
-        resources: {{ if eq .Values.mode "gateway" }}[gateways, httproutes, grpcroutes]{{ else }}[ingresses]{{ end }}
+        resources: [gateways, httproutes]
         scope: Namespaced
-      {{- if eq .Values.mode "gateway" }}
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: [v1, v1alpha2]
+        operations: [CREATE, UPDATE]
+        resources: [grpcroutes]
+        scope: Namespaced
       - apiGroups: [rgnix.io]
         apiVersions: [v1beta1, v1alpha1]
         operations: [CREATE, UPDATE]
         resources: [routepolicies, securitypolicies]
+        scope: Namespaced
+      {{- else }}
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [ingresses]
         scope: Namespaced
       {{- end }}
 {{- end }}

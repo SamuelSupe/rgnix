@@ -378,6 +378,7 @@ async fn reconcile(
                         client,
                         shared,
                         &update.kind,
+                        version_for(versions, &update.kind),
                         &update.object,
                         &route_policies,
                         acquired,

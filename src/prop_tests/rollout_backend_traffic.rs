@@ -297,25 +297,10 @@ fn prop_b54_b58_backend_selection_pool_key_and_pem_normalization() {
     assert_ne!(t_sni_a.pool_key(), t_sni_b.pool_key());
 
     // B56: Transport::set_identity normalizes PKCS#1 RSA private keys to PKCS#8 PEM.
-    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-    let pkcs1_key = String::from_utf8(rsa.private_key_to_pem().unwrap()).unwrap();
-    let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
-    let mut builder = openssl::x509::X509::builder().unwrap();
-    builder.set_version(2).unwrap();
-    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "client.test").unwrap();
-    let name = name.build();
-    builder.set_subject_name(&name).unwrap();
-    builder.set_issuer_name(&name).unwrap();
-    builder.set_pubkey(&pkey).unwrap();
-    let not_before = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
-    let not_after = openssl::asn1::Asn1Time::days_from_now(30).unwrap();
-    builder.set_not_before(&not_before).unwrap();
-    builder.set_not_after(&not_after).unwrap();
-    builder
-        .sign(&pkey, openssl::hash::MessageDigest::sha256())
-        .unwrap();
-    let cert_pem = String::from_utf8(builder.build().to_pem().unwrap()).unwrap();
+    let (cert, pkey, _) =
+        crate::certificates::test_self_signed("client.test", &["client.test"], &[], 30);
+    let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+    let pkcs1_key = String::from_utf8(pkey.rsa().unwrap().private_key_to_pem().unwrap()).unwrap();
     let mut transport = Transport::default();
     transport.set_identity(cert_pem, pkcs1_key).unwrap();
     let (_, stored_key) = transport.identity_pem.as_ref().unwrap();

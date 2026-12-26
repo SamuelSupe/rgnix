@@ -72,37 +72,31 @@ pub struct Policy {
 impl Policy {
     pub fn parse(value: &str) -> Result<Self> {
         let policy: Self = serde_json::from_str(value)?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
         ensure!(
-            !policy.revision.is_empty() && policy.revision.len() <= 64,
+            !self.revision.is_empty() && self.revision.len() <= 64,
             "traffic revision requires 1..64 bytes"
         );
         ensure!(
-            (1..=8).contains(&policy.backends.len())
-                && policy.backends.iter().all(|b| b.weight <= 10000)
-                && policy.backends.iter().map(|b| b.weight).sum::<u32>() > 0,
+            (1..=8).contains(&self.backends.len())
+                && self.backends.iter().all(|b| b.weight <= 10000)
+                && self.backends.iter().map(|b| b.weight).sum::<u32>() > 0,
             "traffic requires 1..8 backends and positive total weight"
         );
         let mut unique = std::collections::BTreeSet::new();
-        for backend in &policy.backends {
+        for backend in &self.backends {
             ensure!(unique.insert(&backend.service), "duplicate traffic backend");
         }
-        if let Some(m) = &policy.mirror {
-            ensure!(
-                m.percent <= 100
-                    && m.max_body_bytes <= 1024 * 1024
-                    && (1..=10000).contains(&m.timeout_ms),
-                "invalid mirror percentage/body/timeout"
-            );
-        }
         ensure!(
-            policy.mirrors.len() <= 4,
+            self.mirrors.len() <= 4,
             "at most 4 traffic mirror targets are supported"
         );
         let mut mirror_services = std::collections::BTreeSet::new();
-        if let Some(m) = &policy.mirror {
-            mirror_services.insert(&m.service);
-        }
-        for m in &policy.mirrors {
+        for m in self.all_mirrors() {
             ensure!(
                 mirror_services.insert(&m.service),
                 "duplicate traffic mirror service {}",
@@ -115,30 +109,25 @@ impl Policy {
                 "invalid mirror percentage/body/timeout"
             );
         }
-        if let Some(exp) = &policy.expires_at {
+        if let Some(exp) = &self.expires_at {
             crate::model::parse_rfc3339_unix(exp)?;
         }
-        if let Some(id) = &policy.experiment_id {
-            ensure!(
-                !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-                "invalid experiment_id"
-            );
+        for (label, value) in [
+            ("experiment_id", &self.experiment_id),
+            ("agent_task_id", &self.agent_task_id),
+        ] {
+            if let Some(id) = value {
+                ensure!(
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                    "invalid {label}"
+                );
+            }
         }
-        if let Some(task) = &policy.agent_task_id {
-            ensure!(
-                !task.is_empty()
-                    && task.len() <= 128
-                    && task
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-                "invalid agent_task_id"
-            );
-        }
-        if let Some(r) = &policy.rollback {
+        if let Some(r) = &self.rollback {
             ensure!(
                 unique.contains(&r.fallback)
                     && (1..=10000).contains(&r.min_requests)
@@ -148,35 +137,35 @@ impl Policy {
                 "invalid rollback thresholds or fallback"
             );
         }
-        if let Some(key) = &policy.cohort {
+        if let Some(key) = &self.cohort {
             let key = crate::traffic::Key::parse(key)?;
             ensure!(
                 !matches!(key, crate::traffic::Key::Route),
                 "cohort requires a client-specific key"
             );
         } else {
-            ensure!(policy.cohort_hash.is_none(), "cohort_hash requires cohort");
+            ensure!(self.cohort_hash.is_none(), "cohort_hash requires cohort");
         }
         ensure!(
-            policy.steps.len() <= 16 && policy.metric_gates.len() <= 8,
+            self.steps.len() <= 16 && self.metric_gates.len() <= 8,
             "at most 16 rollout stages and 8 metric gates"
         );
         ensure!(
-            policy.metric_gates.is_empty()
-                || !policy.steps.is_empty()
-                || policy.metric_rollback.is_some(),
+            self.metric_gates.is_empty()
+                || !self.steps.is_empty()
+                || self.metric_rollback.is_some(),
             "metric gates require rollout steps or metric rollback"
         );
-        if let Some(rule) = &policy.metric_rollback {
+        if let Some(rule) = &self.metric_rollback {
             ensure!(
-                policy.rollback.is_some() && !policy.metric_gates.is_empty(),
+                self.rollback.is_some() && !self.metric_gates.is_empty(),
                 "metric rollback requires metric gates and a rollback fallback"
             );
             rule.validate()?;
         }
-        for step in &policy.steps {
+        for step in &self.steps {
             ensure!(
-                policy.rollback.is_some(),
+                self.rollback.is_some(),
                 "staged rollouts require rollback thresholds and fallback"
             );
             ensure!(
@@ -193,13 +182,13 @@ impl Policy {
                 "stage weights must cover every declared target with positive total weight"
             );
         }
-        if policy.cohort_hash == Some(CohortHash::Mod10000) {
+        if self.cohort_hash == Some(CohortHash::Mod10000) {
             ensure!(
-                policy.all_stages_reachable_in_mod10000(),
+                self.all_stages_reachable_in_mod10000(),
                 "mod10000 cohort_hash cannot represent all positive weights; use full64"
             );
         }
-        Ok(policy)
+        Ok(())
     }
     fn stage_entries(&self, stage: usize) -> Vec<(String, u32)> {
         if let Some(step) = self.steps.get(stage) {

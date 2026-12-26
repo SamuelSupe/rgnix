@@ -17,7 +17,7 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
     - name: metrics
-      port: 9090
+      port: {{ last (splitList ":" (default "0.0.0.0:9090" .Values.adminListen)) | int }}
       targetPort: admin
 {{- if .Values.metrics.serviceMonitor.enabled }}
 ---

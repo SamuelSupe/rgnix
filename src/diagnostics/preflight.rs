@@ -293,32 +293,14 @@ http {{
         let addr: SocketAddr = "127.0.0.1:18083".parse()?;
         let build_gw_snap = |hdr_a: &str, hdr_b: &str| {
             let mut snap = RuntimeSnapshot::empty(vec![]);
-            let route_a = Arc::new(Route {
-                metrics: Default::default(),
-                id: "default/demo:gateway:HTTPRoute:0:0:0".into(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: crate::model::PathMatch::IngressPrefix("/".into()),
-                action: crate::model::Action::Unavailable,
-                settings: crate::model::Settings::default(),
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::new(),
-            });
-            let route_b = Arc::new(Route {
-                metrics: Default::default(),
-                id: "default/demo:gateway:HTTPRoute:0:1:0".into(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: crate::model::PathMatch::IngressPrefix("/".into()),
-                action: crate::model::Action::Unavailable,
-                settings: crate::model::Settings::default(),
-                script: None,
-                plugin_config: None,
-                allowed_backends: BTreeMap::new(),
-            });
+            let route_a = Arc::new(Route::for_test(
+                "default/demo:gateway:HTTPRoute:0:0:0",
+                crate::model::PathMatch::IngressPrefix("/".into()),
+            ));
+            let route_b = Arc::new(Route::for_test(
+                "default/demo:gateway:HTTPRoute:0:1:0",
+                crate::model::PathMatch::IngressPrefix("/".into()),
+            ));
             let entry = |hdr: &str, idx: usize, route: Arc<Route>| crate::gateway::routes::Entry {
                 hostname: "demo.test".into(),
                 matcher: crate::gateway::spec::Match {

@@ -4,9 +4,9 @@
 //! targeting `HTTPRoute` or `GRPCRoute` resources in the same namespace.
 
 use super::{
-    CONTROLLER, GROUP,
+    GROUP,
     controller::{Options, Resources},
-    references::{find, objects, text},
+    references::{ancestor_status, find, is_same_ns_route_target, objects, text},
     status::{Update, condition},
 };
 use crate::{backend, model::Settings, rollout, traffic};
@@ -465,80 +465,68 @@ fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
     );
 
     let rollout = if let Some(t) = &spec.traffic {
-        let mut raw = json!({
-            "revision": t.revision,
-            "backends": t.backends,
-            "metric_gates": t.metric_gates,
-        });
-        if let Some(c) = &t.cohort {
-            raw["cohort"] = json!(c);
-        }
-        if let Some(h) = t.cohort_hash {
-            raw["cohort_hash"] = json!(h);
-        }
-        if let Some(m) = &t.mirror {
-            raw["mirror"] = json!({
-                "service": m.service,
-                "percent": m.percent,
-                "max_body_bytes": m.max_body_bytes,
-                "timeout_ms": m.timeout_ms,
-            });
-        }
-        if !t.mirrors.is_empty() {
-            raw["mirrors"] = json!(
-                t.mirrors
-                    .iter()
-                    .map(|m| json!({
-                        "service": m.service,
-                        "percent": m.percent,
-                        "max_body_bytes": m.max_body_bytes,
-                        "timeout_ms": m.timeout_ms,
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
-        if let Some(exp) = &t.expires_at {
-            raw["expires_at"] = json!(exp);
-        }
-        if t.force_trace_sample {
-            raw["force_trace_sample"] = json!(true);
-        }
-        if let Some(id) = &t.experiment_id {
-            raw["experiment_id"] = json!(id);
-        }
-        if let Some(task) = &t.agent_task_id {
-            raw["agent_task_id"] = json!(task);
-        }
-        if let Some(r) = &t.rollback {
-            raw["rollback"] = json!({
-                "fallback": r.fallback,
-                "min_requests": r.min_requests,
-                "error_percent": r.error_percent,
-                "window_seconds": r.window_seconds,
-                "max_p95_ms": r.max_p95_ms,
-            });
-        }
-        if !t.steps.is_empty() {
-            raw["steps"] = json!(
-                t.steps
-                    .iter()
-                    .map(|s| json!({
-                        "weights": s.weights,
-                        "duration_seconds": s.duration_seconds,
-                        "min_requests": s.min_requests,
-                        "approval": s.approval,
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
-        if let Some(mr) = &t.metric_rollback {
-            raw["metric_rollback"] = json!({
-                "consecutive_failures": mr.consecutive_failures,
-                "failure_seconds": mr.failure_seconds,
-                "unavailable": mr.unavailable.as_deref().unwrap_or("pause"),
-            });
-        }
-        let parsed = rollout::Policy::parse(&raw.to_string())?;
+        let to_mirror = |m: &TrafficMirror| rollout::Mirror {
+            service: m.service.clone(),
+            percent: m.percent,
+            max_body_bytes: m.max_body_bytes,
+            timeout_ms: m.timeout_ms,
+        };
+        let metric_rollback = t
+            .metric_rollback
+            .as_ref()
+            .map(|mr| -> Result<rollout::metrics::Rollback> {
+                let unavailable = match mr.unavailable.as_deref().unwrap_or("pause") {
+                    "pause" => rollout::metrics::Unavailable::Pause,
+                    "rollback" => rollout::metrics::Unavailable::Rollback,
+                    other => bail!("invalid metricRollback unavailable mode {other}"),
+                };
+                Ok(rollout::metrics::Rollback {
+                    consecutive_failures: u32::try_from(mr.consecutive_failures)
+                        .context("invalid consecutiveFailures")?,
+                    failure_seconds: mr.failure_seconds,
+                    unavailable,
+                })
+            })
+            .transpose()?;
+        let parsed = rollout::Policy {
+            revision: t.revision.clone(),
+            backends: t
+                .backends
+                .iter()
+                .map(|b| rollout::Target {
+                    service: b.service.clone(),
+                    weight: b.weight,
+                })
+                .collect(),
+            mirror: t.mirror.as_ref().map(to_mirror),
+            mirrors: t.mirrors.iter().map(to_mirror).collect(),
+            rollback: t.rollback.as_ref().map(|r| rollout::Rollback {
+                fallback: r.fallback.clone(),
+                min_requests: r.min_requests,
+                error_percent: r.error_percent,
+                window_seconds: r.window_seconds,
+                max_p95_ms: r.max_p95_ms,
+            }),
+            steps: t
+                .steps
+                .iter()
+                .map(|s| rollout::Step {
+                    weights: s.weights.clone(),
+                    duration_seconds: s.duration_seconds,
+                    min_requests: s.min_requests,
+                    approval: s.approval,
+                })
+                .collect(),
+            cohort: t.cohort.clone(),
+            cohort_hash: t.cohort_hash,
+            metric_gates: t.metric_gates.clone(),
+            metric_rollback,
+            expires_at: t.expires_at.clone(),
+            force_trace_sample: t.force_trace_sample,
+            experiment_id: t.experiment_id.clone(),
+            agent_task_id: t.agent_task_id.clone(),
+        };
+        parsed.validate()?;
         Some(parsed)
     } else {
         None
@@ -751,12 +739,7 @@ fn apply_spec_fields(
         settings.proxy_request.configured = true;
         settings.proxy_request.buffering = req.buffering;
         if let Some(size) = &req.buffer_size {
-            let bytes = usize::try_from(crate::config::size(size)?)?;
-            ensure!(
-                bytes <= 64 * 1024 * 1024,
-                "request bufferSize must be 0..=64m"
-            );
-            settings.proxy_request.buffer_size = bytes;
+            settings.proxy_request.buffer_size = crate::config::validate_buffer_size(size)?;
         }
         if let Some(dir) = upload_temp_dir {
             settings.proxy_request.temp_path = dir.to_path_buf();
@@ -764,29 +747,12 @@ fn apply_spec_fields(
         if !req.next_upstream.is_empty() {
             settings.proxy_request.next.clear();
             for cond in &req.next_upstream {
-                ensure!(
-                    [
-                        "error",
-                        "timeout",
-                        "invalid_header",
-                        "non_idempotent",
-                        "http_500",
-                        "http_502",
-                        "http_503",
-                        "http_504",
-                        "http_403",
-                        "http_404",
-                        "http_429",
-                    ]
-                    .contains(&cond.as_str()),
-                    "unsupported retry condition {cond}"
-                );
+                crate::config::validate_next_upstream(cond)?;
                 settings.proxy_request.next.insert(cond.clone());
             }
         }
         if let Some(tries) = req.tries {
-            ensure!(tries <= 1024, "request tries must be 0..=1024");
-            settings.proxy_request.tries = tries;
+            settings.proxy_request.tries = crate::config::validate_retry_tries(tries)?;
         }
         if let Some(timeout) = &req.timeout {
             settings.proxy_request.timeout = crate::config::duration(timeout)?;
@@ -804,70 +770,44 @@ fn apply_spec_fields(
             settings.proxy.buffering = buffering;
         }
         if let Some(key) = &cache.key {
-            ensure!(
-                !key.is_empty() && key.len() <= 2048 && !key.chars().any(char::is_control),
-                "invalid cache key"
-            );
-            crate::config::validate_variables(key)?;
+            crate::config::validate_cache_key(key, 2048)?;
             settings.proxy.key = key.clone();
         }
         if !cache.valid.is_empty() {
             settings.proxy.valid.clear();
             for (code_str, dur_str) in &cache.valid {
-                let dur = crate::config::duration(dur_str)?;
-                if code_str == "any" {
-                    for code in [200u16, 301, 302, 307, 308, 404] {
-                        settings.proxy.valid.insert(code, dur);
-                    }
-                } else {
-                    let code: u16 = code_str.parse().context("invalid cache status code")?;
-                    ensure!(
-                        (200..=599).contains(&code),
-                        "cache status code must be 200..=599"
-                    );
-                    settings.proxy.valid.insert(code, dur);
-                }
+                crate::ingress::policy::insert_cache_valid(
+                    &mut settings.proxy.valid,
+                    code_str,
+                    dur_str,
+                )?;
             }
         }
         ensure!(
             cache.bypass.len() <= 16 && cache.no_cache.len() <= 16,
             "cache bypass and noCache support at most 16 entries each"
         );
-        for v in &cache.bypass {
-            ensure!(
-                !v.is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control),
-                "invalid cache bypass condition"
-            );
-            crate::config::validate_cache_condition(v, false)?;
-        }
-        for v in &cache.no_cache {
-            ensure!(
-                !v.is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control),
-                "invalid cache noCache condition"
-            );
-            crate::config::validate_cache_condition(v, true)?;
+        for (list, upstream, label) in [
+            (&cache.bypass, false, "bypass"),
+            (&cache.no_cache, true, "noCache"),
+        ] {
+            for v in list {
+                ensure!(
+                    !v.is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control),
+                    "invalid cache {label} condition"
+                );
+                crate::config::validate_cache_condition(v, upstream)?;
+            }
         }
         settings.proxy.bypass = cache.bypass.clone();
         settings.proxy.no_cache = cache.no_cache.clone();
         settings.proxy.lock = cache.lock;
         if let Some(lt) = &cache.lock_timeout {
-            let d = crate::config::duration(lt)?;
-            ensure!(
-                d <= Duration::from_secs(60),
-                "cache lockTimeout must be <= 60s"
-            );
-            settings.proxy.lock_timeout = d;
+            settings.proxy.lock_timeout = crate::config::validate_cache_lock_timeout(lt)?;
         }
         if !cache.use_stale.is_empty() {
             for cond in &cache.use_stale {
-                ensure!(
-                    [
-                        "error", "timeout", "http_500", "http_502", "http_503", "http_504",
-                        "http_403", "http_404", "http_429",
-                    ]
-                    .contains(&cond.as_str()),
-                    "unsupported cache stale condition {cond}"
-                );
+                crate::config::validate_cache_stale(cond)?;
             }
             settings.proxy.stale = cache.use_stale.clone();
         }
@@ -1014,26 +954,21 @@ fn apply_spec_fields(
                     .is_none_or(|c| (1..=1024).contains(&c)),
                 "mirrorGuard.maxConcurrency must be 1..=1024"
             );
-            ensure!(
-                guard.strip_headers.len() <= 32,
-                "mirrorGuard.stripHeaders allows at most 32 entries"
-            );
-            let mut strip = Vec::with_capacity(guard.strip_headers.len());
-            for h in &guard.strip_headers {
-                http::header::HeaderName::from_bytes(h.as_bytes())
-                    .with_context(|| format!("invalid mirrorGuard stripHeader {h:?}"))?;
-                strip.push(h.to_ascii_lowercase());
-            }
-            ensure!(
-                guard.allow_headers.len() <= 32,
-                "mirrorGuard.allowHeaders allows at most 32 entries"
-            );
-            let mut allow_headers = Vec::with_capacity(guard.allow_headers.len());
-            for h in &guard.allow_headers {
-                http::header::HeaderName::from_bytes(h.as_bytes())
-                    .with_context(|| format!("invalid mirrorGuard allowHeader {h:?}"))?;
-                allow_headers.push(h.to_ascii_lowercase());
-            }
+            let validate_headers = |list: &[String], label: &str| -> Result<Vec<String>> {
+                ensure!(
+                    list.len() <= 32,
+                    "mirrorGuard.{label} allows at most 32 entries"
+                );
+                list.iter()
+                    .map(|h| {
+                        http::header::HeaderName::from_bytes(h.as_bytes())
+                            .with_context(|| format!("invalid mirrorGuard {label} {h:?}"))?;
+                        Ok(h.to_ascii_lowercase())
+                    })
+                    .collect()
+            };
+            let strip = validate_headers(&guard.strip_headers, "stripHeaders")?;
+            let allow_headers = validate_headers(&guard.allow_headers, "allowHeaders")?;
             ensure!(
                 guard.allowed_methods.len() <= 16,
                 "mirrorGuard.allowedMethods allows at most 16 entries"
@@ -1166,14 +1101,7 @@ pub(crate) fn effective_traffic_policy<'a>(
                     .into_iter()
                     .flatten()
                     .any(|target| {
-                        let same_ns_route = target
-                            .get("namespace")
-                            .is_none_or(serde_json::Value::is_null)
-                            && target
-                                .get("sectionName")
-                                .is_none_or(serde_json::Value::is_null)
-                            && target.get("port").is_none_or(serde_json::Value::is_null);
-                        same_ns_route
+                        is_same_ns_route_target(target)
                             && text(target, "group", GROUP) == GROUP
                             && text(target, "kind", "") == kind
                             && text(target, "name", "") == name
@@ -1233,14 +1161,7 @@ impl Policies {
                 let group = text(target, "group", GROUP);
                 let kind = text(target, "kind", "");
                 let name = text(target, "name", "");
-                let same_ns_route = target
-                    .get("namespace")
-                    .is_none_or(serde_json::Value::is_null)
-                    && target
-                        .get("sectionName")
-                        .is_none_or(serde_json::Value::is_null)
-                    && target.get("port").is_none_or(serde_json::Value::is_null);
-                if same_ns_route
+                if is_same_ns_route_target(target)
                     && group == GROUP
                     && matches!(kind, "HTTPRoute" | "GRPCRoute")
                     && !name.is_empty()
@@ -1279,16 +1200,10 @@ impl Policies {
             updates.push(Update::new(
                 POLICY_KIND,
                 object,
-                json!({"ancestors": [{
-                    "ancestorRef": {
-                        "group": GROUP,
-                        "kind": "Gateway",
-                        "namespace": options.namespace,
-                        "name": options.name,
-                    },
-                    "controllerName": CONTROLLER,
-                    "conditions": [condition(object, "Accepted", accepted, reason, message)],
-                }]}),
+                ancestor_status(
+                    options,
+                    json!([condition(object, "Accepted", accepted, reason, message)]),
+                ),
             ));
         }
         Self(targets)
@@ -1353,27 +1268,15 @@ impl Policies {
             && let Some(ca_name) = &ext.ca_secret
             && let Some(external_rate) = settings.traffic.external_rate.as_mut()
         {
-            let secret = dependencies
-                .1
-                .secret(namespace, ca_name)
-                .or_else(|| {
-                    dependencies
-                        .0
-                        .secrets
-                        .iter()
-                        .find(|s| {
-                            s.metadata.namespace.as_deref() == Some(namespace)
-                                && s.name_any() == *ca_name
-                        })
-                        .map(std::sync::Arc::as_ref)
-                })
-                .with_context(|| format!("external rateLimit caSecret {ca_name} missing"))?;
-            let bytes = secret
-                .data
-                .as_ref()
-                .and_then(|d| d.get("ca.crt"))
-                .with_context(|| format!("external rateLimit caSecret {ca_name} missing ca.crt"))?;
-            let pem = String::from_utf8(bytes.0.clone())
+            let bytes = crate::ingress::policy::secret_indexed(
+                dependencies.0,
+                dependencies.1,
+                namespace,
+                ca_name,
+                "ca.crt",
+            )
+            .with_context(|| format!("external rateLimit caSecret {ca_name} missing ca.crt"))?;
+            let pem = String::from_utf8(bytes.to_vec())
                 .context("external rateLimit caSecret ca.crt must be UTF-8 PEM")?;
             external_rate.ca_pem = Some(pem);
             external_rate.validate()?;
@@ -1383,37 +1286,20 @@ impl Policies {
             && let Some(rep) = &guard_spec.replace_header_from_secret
             && let Some(guard) = settings.experiment.mirror_guard.as_mut()
         {
-            let secret = dependencies
-                .1
-                .secret(namespace, &rep.secret_ref)
-                .or_else(|| {
-                    dependencies
-                        .0
-                        .secrets
-                        .iter()
-                        .find(|s| {
-                            s.metadata.namespace.as_deref() == Some(namespace)
-                                && s.name_any() == rep.secret_ref
-                        })
-                        .map(std::sync::Arc::as_ref)
-                })
-                .with_context(|| {
-                    format!(
-                        "mirrorGuard replaceHeaderFromSecret Secret {} missing",
-                        rep.secret_ref
-                    )
-                })?;
-            let bytes = secret
-                .data
-                .as_ref()
-                .and_then(|d| d.get(&rep.key))
-                .with_context(|| {
-                    format!(
-                        "mirrorGuard replaceHeaderFromSecret Secret {} missing key {}",
-                        rep.secret_ref, rep.key
-                    )
-                })?;
-            let val = String::from_utf8(bytes.0.clone())
+            let bytes = crate::ingress::policy::secret_indexed(
+                dependencies.0,
+                dependencies.1,
+                namespace,
+                &rep.secret_ref,
+                &rep.key,
+            )
+            .with_context(|| {
+                format!(
+                    "mirrorGuard replaceHeaderFromSecret Secret {} missing key {}",
+                    rep.secret_ref, rep.key
+                )
+            })?;
+            let val = String::from_utf8(bytes.to_vec())
                 .context("mirrorGuard replaceHeaderFromSecret value must be UTF-8")?;
             let trimmed = val.trim().to_owned();
             ensure!(
@@ -1479,19 +1365,43 @@ impl Policies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::references::test_fixtures::dyn_spec;
     use kube::core::DynamicObject;
     use std::sync::Arc;
 
     fn dyn_obj(kind: &str, ns: &str, name: &str, spec: serde_json::Value) -> Arc<DynamicObject> {
-        Arc::new(
-            serde_json::from_value(json!({
-                "apiVersion": if kind == POLICY_KIND { "rgnix.io/v1alpha1" } else { "gateway.networking.k8s.io/v1" },
-                "kind": kind,
-                "metadata": {"name": name, "namespace": ns},
-                "spec": spec
-            }))
-            .unwrap(),
-        )
+        let api = if kind == POLICY_KIND {
+            "rgnix.io/v1alpha1"
+        } else {
+            "gateway.networking.k8s.io/v1"
+        };
+        dyn_spec(api, kind, ns, name, spec)
+    }
+
+    fn apply_empty(
+        policies: &Policies,
+        target: (&str, &str, &str),
+        options: &Options,
+    ) -> Result<(Settings, backend::Options, Option<rollout::Policy>)> {
+        let (mut settings, mut upstream, mut rollout) =
+            (Settings::default(), backend::Options::default(), None);
+        let deps = crate::ingress::Resources {
+            ingresses: vec![],
+            classes: vec![],
+            services: vec![],
+            slices: vec![],
+            secrets: vec![],
+            maps: vec![],
+        };
+        policies.apply(
+            target,
+            &mut settings,
+            &mut upstream,
+            &mut rollout,
+            (&deps, &crate::ingress::BackendResources::new(&[], &[])),
+            options,
+        )?;
+        Ok((settings, upstream, rollout))
     }
 
     #[test]
@@ -1544,20 +1454,7 @@ mod tests {
                 ),
             ],
         );
-        let options = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec!["app".into()],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "test".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let options = Options::for_test();
         let mut updates = vec![];
         let policies = Policies::build(&resources, &options, &mut updates);
         assert_eq!(updates.len(), 2);
@@ -1569,27 +1466,8 @@ mod tests {
             updates[1].status["ancestors"][0]["conditions"][0]["reason"],
             "Conflicted"
         );
-        let mut settings = Settings::default();
-        let mut upstream = backend::Options::default();
-        let mut rollout = None;
-        let deps = crate::ingress::Resources {
-            ingresses: vec![],
-            classes: vec![],
-            services: vec![],
-            slices: vec![],
-            secrets: vec![],
-            maps: vec![],
-        };
-        policies
-            .apply(
-                ("app", "HTTPRoute", "checkout"),
-                &mut settings,
-                &mut upstream,
-                &mut rollout,
-                (&deps, &crate::ingress::BackendResources::new(&[], &[])),
-                &options,
-            )
-            .unwrap();
+        let (settings, _, _) =
+            apply_empty(&policies, ("app", "HTTPRoute", "checkout"), &options).unwrap();
         assert_eq!(settings.traffic.rate.as_ref().unwrap().per_second, 50);
         assert_eq!(
             settings.traffic.external_rate.as_ref().unwrap().domain,
@@ -1614,88 +1492,51 @@ mod tests {
         let mut resources = Resources::new();
         resources.insert(
             "HTTPRoute".into(),
-            vec![
-                dyn_obj("HTTPRoute", "app", "canary-ok", json!({})),
-                dyn_obj("HTTPRoute", "app", "canary-float", json!({})),
-                dyn_obj("HTTPRoute", "app", "canary-zero", json!({})),
-            ],
+            ["canary-ok", "canary-float", "canary-zero"]
+                .into_iter()
+                .map(|name| dyn_obj("HTTPRoute", "app", name, json!({})))
+                .collect(),
         );
+        let rollback_policy = |name: &str,
+                               target: &str,
+                               rev: &str,
+                               backends: serde_json::Value,
+                               err_pct: serde_json::Value| {
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                name,
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": target}],
+                    "traffic": {
+                        "revision": rev,
+                        "backends": backends,
+                        "rollback": {
+                            "fallback": "stable:80",
+                            "minRequests": 10,
+                            "errorPercent": err_pct,
+                            "windowSeconds": 60
+                        }
+                    }
+                }),
+            )
+        };
+        let stable_only = json!([{"service": "stable:80", "weight": 100}]);
         resources.insert(
             POLICY_KIND.into(),
             vec![
-                dyn_obj(
-                    POLICY_KIND,
-                    "app",
+                rollback_policy(
                     "p-ok",
-                    json!({
-                        "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "canary-ok"}],
-                        "traffic": {
-                            "revision": "rev-1",
-                            "backends": [
-                                {"service": "stable:80", "weight": 80},
-                                {"service": "canary:80", "weight": 20}
-                            ],
-                            "rollback": {
-                                "fallback": "stable:80",
-                                "minRequests": 10,
-                                "errorPercent": 50,
-                                "windowSeconds": 60
-                            }
-                        }
-                    }),
+                    "canary-ok",
+                    "rev-1",
+                    json!([{"service": "stable:80", "weight": 80}, {"service": "canary:80", "weight": 20}]),
+                    json!(50),
                 ),
-                dyn_obj(
-                    POLICY_KIND,
-                    "app",
-                    "p-float",
-                    json!({
-                        "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "canary-float"}],
-                        "traffic": {
-                            "revision": "rev-2",
-                            "backends": [{"service": "stable:80", "weight": 100}],
-                            "rollback": {
-                                "fallback": "stable:80",
-                                "minRequests": 10,
-                                "errorPercent": 50.5,
-                                "windowSeconds": 60
-                            }
-                        }
-                    }),
-                ),
-                dyn_obj(
-                    POLICY_KIND,
-                    "app",
-                    "p-zero",
-                    json!({
-                        "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "canary-zero"}],
-                        "traffic": {
-                            "revision": "rev-3",
-                            "backends": [{"service": "stable:80", "weight": 100}],
-                            "rollback": {
-                                "fallback": "stable:80",
-                                "minRequests": 10,
-                                "errorPercent": 0,
-                                "windowSeconds": 60
-                            }
-                        }
-                    }),
-                ),
+                rollback_policy("p-float", "canary-float", "rev-2", stable_only.clone(), json!(50.5)),
+                rollback_policy("p-zero", "canary-zero", "rev-3", stable_only, json!(0)),
             ],
         );
-        let options = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec!["app".into()],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "test".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let options = Options::for_test();
         let mut updates = vec![];
         let policies = Policies::build(&resources, &options, &mut updates);
         let reason_of = |name: &str| {
@@ -1712,27 +1553,8 @@ mod tests {
         assert_eq!(reason_of("p-float"), "Invalid");
         assert_eq!(reason_of("p-zero"), "Invalid");
 
-        let mut settings = Settings::default();
-        let mut upstream = backend::Options::default();
-        let mut rollout = None;
-        let deps = crate::ingress::Resources {
-            ingresses: vec![],
-            classes: vec![],
-            services: vec![],
-            slices: vec![],
-            secrets: vec![],
-            maps: vec![],
-        };
-        policies
-            .apply(
-                ("app", "HTTPRoute", "canary-ok"),
-                &mut settings,
-                &mut upstream,
-                &mut rollout,
-                (&deps, &crate::ingress::BackendResources::new(&[], &[])),
-                &options,
-            )
-            .unwrap();
+        let (_, _, rollout) =
+            apply_empty(&policies, ("app", "HTTPRoute", "canary-ok"), &options).unwrap();
         let rollback = rollout.unwrap().rollback.unwrap();
         assert_eq!(rollback.fallback, "stable:80");
         assert_eq!(rollback.error_percent, 50);
@@ -1743,80 +1565,38 @@ mod tests {
         let mut resources = Resources::new();
         resources.insert(
             "HTTPRoute".into(),
-            vec![Arc::new(
-                serde_json::from_value(json!({
-                    "apiVersion": "gateway.networking.k8s.io/v1",
-                    "kind": "HTTPRoute",
-                    "metadata": {"name": "api", "namespace": "app", "uid": "rt-1"},
-                    "spec": {
-                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
-                        "rules": [{"backendRefs": [{"name": "svc", "port": 80}]}]
-                    }
-                }))
-                .unwrap(),
+            vec![dyn_obj(
+                "HTTPRoute",
+                "app",
+                "api",
+                json!({
+                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                    "rules": [{"backendRefs": [{"name": "svc", "port": 80}]}]
+                }),
             )],
         );
         resources.insert(
             POLICY_KIND.into(),
-            vec![Arc::new(
-                serde_json::from_value(json!({
-                    "apiVersion": POLICY_API_VERSION,
-                    "kind": POLICY_KIND,
-                    "metadata": {"name": "dotted.policy.v1", "namespace": "app", "uid": "rp-1"},
-                    "spec": {
-                        "targetRefs": [{"kind": "HTTPRoute", "name": "api"}],
-                        "rateLimit": {
-                            "external": {
-                                "endpoint": "https://rls.app.svc:8081",
-                                "domain": "api",
-                                "caSecret": "kube-root-ca.crt"
-                            }
-                        },
-                        "security": {
-                            "jwt": {
-                                "secretName": "jwt.keys.v1",
-                                "issuer": "https://issuer.example.com",
-                                "audience": "api"
-                            }
-                        },
-                        "upstream": {
-                            "caSecret": "upstream.ca.bundle.pem",
-                            "clientSecret": "api.prod.example.com-tls"
-                        },
-                        "script": {
-                            "configMapRef": "router.script.v2",
-                            "key": "route.rgl"
-                        },
-                        "traffic": {
-                            "revision": "rev-1",
-                            "backends": [{"service": "svc:80", "weight": 100}],
-                            "mirrorGuard": {
-                                "replaceHeaderFromSecret": {
-                                    "header": "x-api-key",
-                                    "secretRef": "shadow.creds.v1",
-                                    "key": "token"
-                                }
-                            }
-                        }
+            vec![dyn_spec(
+                POLICY_API_VERSION,
+                POLICY_KIND,
+                "app",
+                "dotted.policy.v1",
+                json!({
+                    "targetRefs": [{"kind": "HTTPRoute", "name": "api"}],
+                    "rateLimit": {"external": {"endpoint": "https://rls.app.svc:8081", "domain": "api", "caSecret": "kube-root-ca.crt"}},
+                    "security": {"jwt": {"secretName": "jwt.keys.v1", "issuer": "https://issuer.example.com", "audience": "api"}},
+                    "upstream": {"caSecret": "upstream.ca.bundle.pem", "clientSecret": "api.prod.example.com-tls"},
+                    "script": {"configMapRef": "router.script.v2", "key": "route.rgl"},
+                    "traffic": {
+                        "revision": "rev-1",
+                        "backends": [{"service": "svc:80", "weight": 100}],
+                        "mirrorGuard": {"replaceHeaderFromSecret": {"header": "x-api-key", "secretRef": "shadow.creds.v1", "key": "token"}}
                     }
-                }))
-                .unwrap(),
+                }),
             )],
         );
-        let options = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec!["app".into()],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "test".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let options = Options::for_test();
         let mut updates = vec![];
         let _ = Policies::build(&resources, &options, &mut updates);
         let status = &updates

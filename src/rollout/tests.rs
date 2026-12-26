@@ -352,11 +352,30 @@ fn cohort_hashing_reaches_every_positive_weight_including_10000_to_1() {
     );
 }
 
+fn user_req(user: &str) -> crate::script::RequestData {
+    crate::script::RequestData {
+        headers: crate::script::RequestHeaders::from_multi(BTreeMap::from([(
+            "x-user".into(),
+            vec![user.into()],
+        )])),
+        ..Default::default()
+    }
+}
+
+fn legacy_mod10000_choice(revision: &str, user: &str) -> &'static str {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(revision.as_bytes());
+    digest.update([0]);
+    digest.update(user.as_bytes());
+    let hash: [u8; 32] = digest.finalize().into();
+    let legacy_n = u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * 2 / 10000;
+    if legacy_n == 0 { "stable" } else { "canary" }
+}
+
 #[test]
 fn cohort_hashing_preserves_legacy_v1_assignments_across_rolling_upgrade_and_supports_full64_opt_in()
  {
-    use sha2::{Digest, Sha256};
-
     let policy = Policy::parse(
         &serde_json::json!({
             "revision": "release-v1",
@@ -384,23 +403,9 @@ fn cohort_hashing_preserves_legacy_v1_assignments_across_rolling_upgrade_and_sup
     let state = Rollouts::default().get("ns/upgrade", "uid", policy.clone(), backends.clone());
     for i in 0..120 {
         let user = format!("cohort-user-{i}");
-        let req = crate::script::RequestData {
-            headers: crate::script::RequestHeaders::from_multi(BTreeMap::from([(
-                "x-user".into(),
-                vec![user.clone()],
-            )])),
-            ..Default::default()
-        };
-        let mut digest = Sha256::new();
-        digest.update(b"release-v1");
-        digest.update([0]);
-        digest.update(user.as_bytes());
-        let hash: [u8; 32] = digest.finalize().into();
-        let legacy_n = u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * 2 / 10000;
-        let expected = if legacy_n == 0 { "stable" } else { "canary" };
         assert_eq!(
-            state.select_at(&req, 0),
-            expected,
+            state.select_at(&user_req(&user), 0),
+            legacy_mod10000_choice("release-v1", &user),
             "cohort user {user} drifted from v1.0.0 assignment during rolling upgrade"
         );
     }
@@ -443,8 +448,6 @@ fn cohort_hashing_preserves_legacy_v1_assignments_across_rolling_upgrade_and_sup
 
 #[test]
 fn cohort_hashing_preserves_current_stage_assignments_when_later_stage_has_larger_weights() {
-    use sha2::{Digest, Sha256};
-
     let policy = Policy::parse(
         &serde_json::json!({
             "revision": "release-staged-v1",
@@ -491,23 +494,9 @@ fn cohort_hashing_preserves_current_stage_assignments_when_later_stage_has_large
     let state = Rollouts::default().get("ns/staged", "uid", policy, backends.clone());
     for i in 0..120 {
         let user = format!("staged-user-{i}");
-        let req = crate::script::RequestData {
-            headers: crate::script::RequestHeaders::from_multi(BTreeMap::from([(
-                "x-user".into(),
-                vec![user.clone()],
-            )])),
-            ..Default::default()
-        };
-        let mut digest = Sha256::new();
-        digest.update(b"release-staged-v1");
-        digest.update([0]);
-        digest.update(user.as_bytes());
-        let hash: [u8; 32] = digest.finalize().into();
-        let legacy_n = u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * 2 / 10000;
-        let expected = if legacy_n == 0 { "stable" } else { "canary" };
         assert_eq!(
-            state.select_at(&req, 0),
-            expected,
+            state.select_at(&user_req(&user), 0),
+            legacy_mod10000_choice("release-staged-v1", &user),
             "stage 0 (1:1) drifted due to later stage (6000:6000) for {user}"
         );
     }
@@ -552,20 +541,9 @@ fn cohort_hashing_preserves_current_stage_assignments_when_later_stage_has_large
     let mixed_state = Rollouts::default().get("ns/mixed", "uid", mixed, backends);
     for i in 0..120 {
         let user = format!("mixed-user-{i}");
-        let req = crate::script::RequestData {
-            headers: crate::script::RequestHeaders::from_multi(BTreeMap::from([(
-                "x-user".into(),
-                vec![user.clone()],
-            )])),
-            ..Default::default()
-        };
-        let mut digest = Sha256::new();
-        digest.update(b"release-mixed-v1");
-        digest.update([0]);
-        digest.update(user.as_bytes());
-        let hash: [u8; 32] = digest.finalize().into();
-        let legacy_n = u64::from_be_bytes(hash[..8].try_into().unwrap()) % 10000 * 2 / 10000;
-        let expected = if legacy_n == 0 { "stable" } else { "canary" };
-        assert_eq!(mixed_state.select_at(&req, 0), expected);
+        assert_eq!(
+            mixed_state.select_at(&user_req(&user), 0),
+            legacy_mod10000_choice("release-mixed-v1", &user)
+        );
     }
 }

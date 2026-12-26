@@ -48,6 +48,9 @@ service:
   httpPort: 80
   httpsPort: 443
   externalTrafficPolicy: Cluster
+  # Optional dual-stack / IPv6 settings (e.g. PreferDualStack / [IPv4, IPv6]).
+  ipFamilyPolicy: ""
+  ipFamilies: []
 podAnnotations: {}
 nodeSelector: {}
 tolerations: []

@@ -38,6 +38,24 @@ pub struct Options {
 }
 
 impl Options {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec!["app".into()],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "test".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        }
+    }
+
     /// Returns true if `namespace` is in this Gateway controller's effective watch scope
     /// (aligned with `controller.rs` and Helm `ValidatingWebhookConfiguration`, which always
     /// include `options.namespace` alongside explicit `watchNamespaces`).
@@ -875,36 +893,56 @@ mod tests {
         assert_ne!(expected, digest(watched));
     }
 
-    #[tokio::test]
-    async fn route_policy_discovery_retries_transient_503_before_becoming_ready() {
+    fn empty_shared() -> Arc<Shared> {
         let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
         initial.reindex();
-        let shared = Shared::for_test(initial);
+        Shared::for_test(initial)
+    }
+
+    async fn discover_fast<F, Fut>(
+        kind: &'static str,
+        probe: F,
+        shared: &Shared,
+    ) -> Option<Option<&'static str>>
+    where
+        F: FnMut(&'static str) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<PolicyProbeOutcome, String>>,
+    {
         let (_tx, rx) = tokio::sync::watch::channel(false);
+        discover_policy_version_with(
+            kind,
+            probe,
+            rx,
+            shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn route_policy_discovery_retries_transient_503_before_becoming_ready() {
+        let shared = empty_shared();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen_versions = Arc::new(Mutex::new(Vec::new()));
 
         let calls_probe = calls.clone();
         let versions_probe = seen_versions.clone();
-        let discovered = discover_policy_version_with(
+        let discovered = discover_fast(
             POLICY_KIND,
             move |version| {
                 let calls_probe = calls_probe.clone();
                 let versions_probe = versions_probe.clone();
                 async move {
                     versions_probe.lock().unwrap().push(version);
-                    let attempt = calls_probe.fetch_add(1, Ordering::SeqCst);
-                    if attempt < 2 {
+                    if calls_probe.fetch_add(1, Ordering::SeqCst) < 2 {
                         Err("503 Service Unavailable".into())
                     } else {
                         Ok(PolicyProbeOutcome::Found)
                     }
                 }
             },
-            rx,
             &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
         )
         .await;
 
@@ -927,14 +965,11 @@ mod tests {
     #[tokio::test]
     async fn route_policy_discovery_falls_back_to_v1alpha1_only_on_unavailable_and_retries_transient()
      {
-        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
-        initial.reindex();
-        let shared = Shared::for_test(initial);
-        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let shared = empty_shared();
         let v1alpha1_calls = Arc::new(AtomicUsize::new(0));
         let probe_calls = v1alpha1_calls.clone();
 
-        let discovered = discover_policy_version_with(
+        let discovered = discover_fast(
             POLICY_KIND,
             move |version| {
                 let probe_calls = probe_calls.clone();
@@ -948,10 +983,7 @@ mod tests {
                     }
                 }
             },
-            rx,
             &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
         )
         .await;
 
@@ -964,18 +996,11 @@ mod tests {
 
     #[tokio::test]
     async fn route_policy_discovery_skips_when_both_versions_absent_and_respects_shutdown() {
-        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
-        initial.reindex();
-        let shared = Shared::for_test(initial);
-
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let absent = discover_policy_version_with(
+        let shared = empty_shared();
+        let absent = discover_fast(
             POLICY_KIND,
             |_| async { Ok(PolicyProbeOutcome::Unavailable) },
-            rx,
             &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
         )
         .await;
         assert_eq!(absent, Some(None));
@@ -1046,18 +1071,11 @@ mod tests {
 
             let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
             let client = kube::Client::try_from(config).unwrap();
-            let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
-            initial.reindex();
-            let shared = Shared::for_test(initial);
-            let (_tx, rx) = tokio::sync::watch::channel(false);
-
-            let discovered = discover_policy_version_with(
+            let shared = empty_shared();
+            let discovered = discover_fast(
                 kind,
                 |version| probe_policy_version(&client, "default", kind, version),
-                rx,
                 &shared,
-                Duration::from_millis(10),
-                Duration::from_millis(20),
             )
             .await;
             assert_eq!(
@@ -1074,81 +1092,30 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_api_version_discovery_handles_v1_0_to_v1_3_clusters_and_403_rbac_errors() {
-        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
-        initial.reindex();
-        let shared = Shared::for_test(initial);
+        let shared = empty_shared();
 
         // BackendTLSPolicy: v1 -> 404, v1alpha3 -> 200 (Gateway API v1.2/v1.3 experimental).
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let discovered = discover_policy_version_with(
-            "BackendTLSPolicy",
-            |version| async move {
-                if version == "v1" {
-                    Ok(PolicyProbeOutcome::Unavailable)
-                } else if version == "v1alpha3" {
-                    Ok(PolicyProbeOutcome::Found)
-                } else {
-                    Ok(PolicyProbeOutcome::Unavailable)
-                }
-            },
-            rx,
-            &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
-        )
-        .await;
-        assert_eq!(discovered, Some(Some("v1alpha3")));
-
-        // BackendTLSPolicy absent (Standard Channel v1.0-v1.3): skips cleanly instead of deadlocking.
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let absent = discover_policy_version_with(
-            "BackendTLSPolicy",
-            |_| async { Ok(PolicyProbeOutcome::Unavailable) },
-            rx,
-            &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
-        )
-        .await;
-        assert_eq!(absent, Some(None));
-
-        // ReferenceGrant: v1 -> 404, v1beta1 -> 200 (Gateway API v1.0-v1.3).
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let rg = discover_policy_version_with(
-            "ReferenceGrant",
-            |version| async move {
-                if version == "v1beta1" {
-                    Ok(PolicyProbeOutcome::Found)
-                } else {
-                    Ok(PolicyProbeOutcome::Unavailable)
-                }
-            },
-            rx,
-            &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
-        )
-        .await;
-        assert_eq!(rg, Some(Some("v1beta1")));
-
-        // GRPCRoute: v1 -> 404, v1alpha2 -> 200 (Gateway API v1.0) and optional skip if absent.
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let grpc = discover_policy_version_with(
-            "GRPCRoute",
-            |version| async move {
-                if version == "v1alpha2" {
-                    Ok(PolicyProbeOutcome::Found)
-                } else {
-                    Ok(PolicyProbeOutcome::Unavailable)
-                }
-            },
-            rx,
-            &shared,
-            Duration::from_millis(5),
-            Duration::from_millis(20),
-        )
-        .await;
-        assert_eq!(grpc, Some(Some("v1alpha2")));
+        // ReferenceGrant: v1 -> 404, v1beta1 -> 200; GRPCRoute: v1 -> 404, v1alpha2 -> 200.
+        for (kind, found_ver, expected) in [
+            ("BackendTLSPolicy", Some("v1alpha3"), Some(Some("v1alpha3"))),
+            ("BackendTLSPolicy", None, Some(None)),
+            ("ReferenceGrant", Some("v1beta1"), Some(Some("v1beta1"))),
+            ("GRPCRoute", Some("v1alpha2"), Some(Some("v1alpha2"))),
+        ] {
+            let discovered = discover_fast(
+                kind,
+                |version| async move {
+                    if Some(version) == found_ver {
+                        Ok(PolicyProbeOutcome::Found)
+                    } else {
+                        Ok(PolicyProbeOutcome::Unavailable)
+                    }
+                },
+                &shared,
+            )
+            .await;
+            assert_eq!(discovered, expected, "kind={kind} found={found_ver:?}");
+        }
 
         // 403 Forbidden MUST NOT be conflated with 404 NotFound: it surfaces degraded error and retries.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

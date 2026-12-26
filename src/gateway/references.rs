@@ -54,6 +54,34 @@ pub(super) fn compare_objects(a: &DynamicObject, b: &DynamicObject) -> std::cmp:
         .then_with(|| a_name.cmp(b_name))
 }
 
+pub(super) fn is_same_ns_route_target(target: &Value) -> bool {
+    target.get("namespace").is_none_or(Value::is_null)
+        && target.get("sectionName").is_none_or(Value::is_null)
+        && target.get("port").is_none_or(Value::is_null)
+}
+
+pub(super) fn parse_parent_refs(route: &DynamicObject) -> Vec<super::spec::Reference> {
+    <Vec<super::spec::Reference> as serde::Deserialize>::deserialize(
+        &route.data["spec"]["parentRefs"],
+    )
+    .unwrap_or_default()
+}
+
+pub(super) fn ancestor_status(options: &super::Options, conditions: Value) -> Value {
+    serde_json::json!({
+        "ancestors": [{
+            "ancestorRef": {
+                "group": GROUP,
+                "kind": "Gateway",
+                "namespace": options.namespace,
+                "name": options.name,
+            },
+            "controllerName": super::CONTROLLER,
+            "conditions": conditions,
+        }]
+    })
+}
+
 pub(super) fn policy_target(candidate: &DynamicObject) -> Option<(String, String)> {
     let targets = candidate.data["spec"]["targetRefs"].as_array()?;
     if targets.len() != 1 {
@@ -66,13 +94,7 @@ pub(super) fn policy_target(candidate: &DynamicObject) -> Option<(String, String
     if group == super::GROUP
         && matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
         && !name.is_empty()
-        && target
-            .get("namespace")
-            .is_none_or(serde_json::Value::is_null)
-        && target
-            .get("sectionName")
-            .is_none_or(serde_json::Value::is_null)
-        && target.get("port").is_none_or(serde_json::Value::is_null)
+        && is_same_ns_route_target(target)
     {
         Some((kind.to_owned(), name.to_owned()))
     } else {
@@ -97,11 +119,7 @@ pub(super) fn policy_in_scope(
     let Some(route) = find(resources, &kind, &ns, &name) else {
         return true;
     };
-    let parents: Vec<super::spec::Reference> =
-        <Vec<super::spec::Reference> as serde::Deserialize>::deserialize(
-            &route.data["spec"]["parentRefs"],
-        )
-        .unwrap_or_default();
+    let parents = parse_parent_refs(route);
     parents.is_empty()
         || parents
             .iter()
@@ -332,4 +350,93 @@ pub(super) fn certificate(
     })();
     snapshot.certificates.push(tls_host);
     result
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use super::super::{CONTROLLER, GROUP, controller::Resources};
+    use kube::core::DynamicObject;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    pub(crate) fn obj(value: Value) -> Arc<DynamicObject> {
+        Arc::new(serde_json::from_value(value).unwrap())
+    }
+
+    pub(crate) fn dyn_spec(
+        api_version: &str,
+        kind: &str,
+        ns: &str,
+        name: &str,
+        spec: Value,
+    ) -> Arc<DynamicObject> {
+        obj(json!({
+            "apiVersion": api_version,
+            "kind": kind,
+            "metadata": {"name": name, "namespace": ns},
+            "spec": spec,
+        }))
+    }
+
+    pub(crate) fn gateway_class(name: &str) -> Arc<DynamicObject> {
+        obj(json!({
+            "apiVersion": format!("{GROUP}/v1"),
+            "kind": "GatewayClass",
+            "metadata": {"name": name, "generation": 1},
+            "spec": {"controllerName": CONTROLLER},
+        }))
+    }
+
+    pub(crate) fn service(ns: &str, name: &str, port: u16) -> Arc<DynamicObject> {
+        dyn_spec(
+            "v1",
+            "Service",
+            ns,
+            name,
+            json!({"ports": [{"port": port, "targetPort": port}]}),
+        )
+    }
+
+    pub(crate) fn endpoint_slice(ns: &str, svc: &str, addr: &str, port: u16) -> Arc<DynamicObject> {
+        obj(json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {"name": format!("{svc}-1"), "namespace": ns, "labels": {"kubernetes.io/service-name": svc}},
+            "addressType": "IPv4",
+            "endpoints": [{"addresses": [addr], "conditions": {"ready": true}}],
+            "ports": [{"port": port}],
+        }))
+    }
+
+    pub(crate) fn config_map(ns: &str, name: &str, data: Value) -> Arc<DynamicObject> {
+        obj(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": name, "namespace": ns, "uid": format!("cm-{ns}-{name}")},
+            "data": data,
+        }))
+    }
+
+    pub(crate) fn basic_gateway_resources(ns: &str, svc: &str, addr: &str) -> Resources {
+        let mut resources = Resources::new();
+        resources.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+        resources.insert(
+            "Gateway".into(),
+            vec![obj(json!({
+                "apiVersion": format!("{GROUP}/v1"),
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "edge", "generation": 1},
+                "spec": {
+                    "gatewayClassName": "rgnix",
+                    "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+                }
+            }))],
+        );
+        resources.insert("Service".into(), vec![service(ns, svc, 80)]);
+        resources.insert(
+            "EndpointSlice".into(),
+            vec![endpoint_slice(ns, svc, addr, 8080)],
+        );
+        resources
+    }
 }

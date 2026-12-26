@@ -169,87 +169,19 @@ pub(crate) mod tls;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway::{Options, PreviewInput, controller::Resources};
+    use crate::gateway::{
+        Options, PreviewInput,
+        controller::Resources,
+        references::test_fixtures::{basic_gateway_resources, obj as dyn_obj},
+    };
     use crate::model::{Listener, RuntimeSnapshot};
-    use kube::core::DynamicObject;
-    use std::net::SocketAddr;
-
-    fn dyn_obj(value: Value) -> Arc<DynamicObject> {
-        Arc::new(serde_json::from_value(value).unwrap())
-    }
 
     fn setup_gateway_parts() -> (Arc<Shared>, Resources, Options) {
-        let listeners = vec![
-            Listener {
-                address: "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
-                tls: false,
-                http2: true,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            },
-            Listener {
-                address: "127.0.0.1:8443".parse::<SocketAddr>().unwrap(),
-                tls: true,
-                http2: true,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            },
-        ];
-        let shared = Shared::for_test(RuntimeSnapshot::empty(listeners));
-        let mut resources = Resources::new();
-        resources.insert(
-            "GatewayClass".into(),
-            vec![dyn_obj(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "GatewayClass",
-                "metadata": {"name": "edge", "uid": "gc-1"},
-                "spec": {"controllerName": "rgnix.io/gateway-controller"}
-            }))],
-        );
-        resources.insert(
-            "Gateway".into(),
-            vec![dyn_obj(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "Gateway",
-                "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
-                "spec": {
-                    "gatewayClassName": "edge",
-                    "listeners": [{
-                        "name": "http",
-                        "protocol": "HTTP",
-                        "port": 80,
-                        "allowedRoutes": {"namespaces": {"from": "All"}}
-                    }]
-                }
-            }))],
-        );
-        resources.insert(
-            "Service".into(),
-            vec![dyn_obj(json!({
-                "apiVersion": "v1",
-                "kind": "Service",
-                "metadata": {"name": "app", "namespace": "app", "uid": "svc-1"},
-                "spec": {"ports": [{"port": 80, "targetPort": 8080}]}
-            }))],
-        );
-        resources.insert(
-            "EndpointSlice".into(),
-            vec![dyn_obj(json!({
-                "apiVersion": "discovery.k8s.io/v1",
-                "kind": "EndpointSlice",
-                "metadata": {
-                    "name": "app-abc",
-                    "namespace": "app",
-                    "labels": {"kubernetes.io/service-name": "app"},
-                    "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "app", "uid": "svc-1"}]
-                },
-                "addressType": "IPv4",
-                "ports": [{"port": 8080}],
-                "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": true}}]
-            }))],
-        );
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![
+            Listener::for_test("127.0.0.1:8080", false),
+            Listener::for_test("127.0.0.1:8443", true),
+        ]));
+        let mut resources = basic_gateway_resources("app", "app", "10.0.0.10");
         resources.insert(
             "HTTPRoute".into(),
             vec![
@@ -273,20 +205,7 @@ mod tests {
                 })),
             ],
         );
-        let options = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec!["app".into()],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "test".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let options = Options::for_test();
         *shared.gateway_preview.lock().unwrap() =
             Some(PreviewInput::for_test(options.clone(), resources.clone()));
         (shared, resources, options)
@@ -526,7 +445,7 @@ mod tests {
         kill_res.upsert("Gateway", dyn_obj(json!({
             "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
             "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1", "annotations": {"rgnix.io/experiments-disabled": "true"}},
-            "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
+            "spec": {"gatewayClassName": "rgnix", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
         })));
         let mut kill_hist = crate::gateway::build::History::default();
         kill_hist.strict.insert("rt-query".into());

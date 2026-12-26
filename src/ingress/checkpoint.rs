@@ -1,18 +1,17 @@
 use super::{
     Options,
     k8s::{
-        CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_TIMEOUT as TIMEOUT,
-        checkpoint_binary_data_matches, decode_checkpoint_from_configmap, delete_configmap_guarded,
-        encode_checkpoint_binary_data, short_digest as digest, upsert_checkpoint_configmap,
+        checkpoint_binary_data_matches, configmap_has_plugin_key, decode_checkpoint_from_configmap,
+        delete_configmap_guarded, encode_accepted_binary_data, short_digest as digest,
+        sync_checkpoint_configmaps, upsert_checkpoint_configmap,
     },
 };
-use anyhow::{Context, Result, ensure};
-use futures::{StreamExt, stream};
+use anyhow::Result;
 use k8s_openapi::api::{
     core::v1::ConfigMap,
     networking::v1::{Ingress, IngressSpec},
 };
-use kube::{Api, Client, ResourceExt, api::ListParams};
+use kube::{Api, Client, ResourceExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -64,16 +63,9 @@ impl Accepted {
         }
     }
     pub(crate) fn encode_binary_data(&self) -> Result<BTreeMap<String, Vec<u8>>> {
-        if self.format.is_wasm() && !self.source_b64.is_empty() {
-            let wasm = crate::script::decode_base64(&self.source_b64)?;
-            let mut meta = self.clone();
-            meta.source_b64.clear();
-            let meta_json = serde_json::to_vec(&meta)?;
-            encode_checkpoint_binary_data(&meta_json, Some(&wasm))
-        } else {
-            let meta_json = serde_json::to_vec(self)?;
-            encode_checkpoint_binary_data(&meta_json, None)
-        }
+        encode_accepted_binary_data(self, self.format, &self.source_b64, |m| {
+            m.source_b64.clear()
+        })
     }
     pub(crate) fn check_size(&self) -> Result<()> {
         self.encode_binary_data().map(|_| ())
@@ -131,68 +123,24 @@ pub(super) async fn persist(
 ) -> Result<()> {
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     let label = digest(&options.class);
-    let existing = tokio::time::timeout(
-        TIMEOUT,
-        api.list(&ListParams::default().labels(&format!("{LABEL}={label}"))),
+    sync_checkpoint_configmaps(
+        &api,
+        &super::k8s::CheckpointScope {
+            kind_label: "Ingress",
+            label_key: LABEL,
+            label_value: &label,
+            name_prefix: "rgnix-state-",
+        },
+        desired,
+        |accepted| name(&options.class, &accepted.uid),
+        |accepted, previous| persist_one(&client, &api, options, &label, accepted, previous),
+        |map| {
+            let key = map.name_any();
+            let (client, api) = (&client, &api);
+            async move { prune_one(client, api, &key, map).await }
+        },
     )
     .await
-    .context("listing Ingress checkpoints timed out")??;
-    let mut stale: BTreeMap<_, _> = existing
-        .into_iter()
-        .filter(|map| {
-            map.labels().get(LABEL) == Some(&label) && map.name_any().starts_with("rgnix-state-")
-        })
-        .map(|map| (map.name_any(), map))
-        .collect();
-    let writes: Vec<_> = desired
-        .values()
-        .map(|accepted| {
-            let key = name(&options.class, &accepted.uid);
-            let previous = stale.remove(&key);
-            let (client, api, label) = (&client, &api, &label);
-            async move {
-                let result = tokio::time::timeout(
-                    TIMEOUT,
-                    persist_one(client, api, options, label, accepted, previous),
-                )
-                .await
-                .context("checkpoint write timed out")
-                .and_then(|r| r);
-                (key, result)
-            }
-        })
-        .collect();
-    let mut failures = 0;
-    // A rejected or stalled tenant must not cancel the remaining writes or cleanup.
-    let mut writes = stream::iter(writes).buffer_unordered(CONCURRENCY);
-    while let Some((key, result)) = writes.next().await {
-        if let Err(error) = result {
-            failures += 1;
-            log::warn!("Ingress checkpoint {key}: {error:#}");
-        }
-    }
-    let mut deletes = stream::iter(stale.into_iter().map(|(key, map)| {
-        let (client, api) = (&client, &api);
-        async move {
-            let result = tokio::time::timeout(TIMEOUT, prune_one(client, api, &key, map))
-                .await
-                .context("checkpoint cleanup timed out")
-                .and_then(|r| r);
-            (key, result)
-        }
-    }))
-    .buffer_unordered(CONCURRENCY);
-    while let Some((key, result)) = deletes.next().await {
-        if let Err(error) = result {
-            failures += 1;
-            log::warn!("Ingress checkpoint cleanup {key}: {error:#}");
-        }
-    }
-    ensure!(
-        failures == 0,
-        "{failures} Ingress checkpoint operations failed"
-    );
-    Ok(())
 }
 
 async fn persist_one(
@@ -265,9 +213,10 @@ async fn persist_one(
 async fn prune_one(client: &Client, api: &Api<ConfigMap>, key: &str, map: ConfigMap) -> Result<()> {
     if let Some(accepted) = decode_checkpoint_from_configmap(&map, |a: &mut Accepted, wasm| {
         a.source_b64 = crate::script::encode_base64(&wasm);
-    }) && let Some(ingress) = Api::<Ingress>::namespaced(client.clone(), &accepted.namespace)
-        .get_opt(&accepted.name)
-        .await?
+    }) && accepted.is_valid_schema()
+        && let Some(ingress) = Api::<Ingress>::namespaced(client.clone(), &accepted.namespace)
+            .get_opt(&accepted.name)
+            .await?
         && ingress.uid().as_deref() == Some(&accepted.uid)
     {
         if accepted.plugin_uid == "builtin"
@@ -280,15 +229,12 @@ async fn prune_one(client: &Client, api: &Api<ConfigMap>, key: &str, map: Config
             && let Some(source) = Api::<ConfigMap>::namespaced(client.clone(), &accepted.namespace)
                 .get_opt(map_name)
                 .await?
-            && source.uid().as_deref() == Some(&accepted.plugin_uid)
-            && (source
-                .data
-                .as_ref()
-                .is_some_and(|d| d.contains_key(map_key))
-                || source
-                    .binary_data
-                    .as_ref()
-                    .is_some_and(|d| d.contains_key(map_key)))
+            && configmap_has_plugin_key(
+                &source,
+                &accepted.plugin_uid,
+                map_key,
+                accepted.format.is_wasm(),
+            )
         {
             // This replica may not have observed the latest Ingress yet.
             return Ok(());
@@ -303,124 +249,115 @@ mod tests {
     use k8s_openapi::{ByteString, apimachinery::pkg::apis::meta::v1::ObjectMeta};
     use std::sync::Arc;
 
-    fn sample_options() -> Options {
-        Options {
-            class: "rgnix".into(),
-            namespaces: vec![],
-            publish_namespace: "edge".into(),
-            publish_service: "rgnix".into(),
-            identity: "pod-0".into(),
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
+    fn base_accepted(
+        options: &Options,
+        uid: &str,
+        name: &str,
+        reference: &str,
+        plugin_uid: &str,
+        format: crate::script::PluginFormat,
+    ) -> Accepted {
+        Accepted {
+            schema: 2,
+            class: options.class.clone(),
+            uid: uid.into(),
+            namespace: "app".into(),
+            name: name.into(),
+            reference: reference.into(),
+            plugin_uid: plugin_uid.into(),
+            source: String::new(),
+            format,
+            source_b64: String::new(),
+            config_json: None,
+            spec: IngressSpec::default(),
+            body_policy: Default::default(),
+            policy: BTreeMap::new(),
         }
+    }
+
+    fn restore_single(
+        options: &Options,
+        accepted: &Accepted,
+        data: Option<BTreeMap<String, String>>,
+        binary_data: Option<BTreeMap<String, ByteString>>,
+    ) -> Option<Accepted> {
+        let cm_name = name(&options.class, &accepted.uid);
+        let cm = Arc::new(ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(cm_name.clone()),
+                namespace: Some(options.publish_namespace.clone()),
+                labels: Some(BTreeMap::from([(LABEL.into(), digest(&options.class))])),
+                ..Default::default()
+            },
+            data,
+            binary_data,
+            ..Default::default()
+        });
+        let index =
+            std::collections::HashMap::from([((options.publish_namespace.clone(), cm_name), &cm)]);
+        restore_indexed(&index, options, &accepted.uid, &accepted.plugin_uid)
     }
 
     #[test]
     fn compressed_binary_data_checkpoint_handles_1mib_wasm_and_restores_legacy_data() {
-        let options = sample_options();
+        let options = Options::for_test();
         // 1 MiB synthetic Wasm payload (previously expanded to 1.33 MiB base64 > 900 KiB cap).
         let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
         while wasm.len() < 1024 * 1024 {
             wasm.extend_from_slice(b"wasm-section-payload-0123456789abcdef");
         }
         wasm.truncate(1024 * 1024);
-        let accepted = Accepted {
-            schema: 2,
-            class: options.class.clone(),
-            uid: "ing-uid-1".into(),
-            namespace: "app".into(),
-            name: "web".into(),
-            reference: "plugin-cm/router.wasm".into(),
-            plugin_uid: "cm-uid-1".into(),
-            source: String::new(),
-            format: crate::script::PluginFormat::Wasm,
-            source_b64: crate::script::encode_base64(&wasm),
-            config_json: None,
-            spec: IngressSpec::default(),
-            body_policy: Default::default(),
-            policy: BTreeMap::new(),
-        };
+        let mut accepted = base_accepted(
+            &options,
+            "ing-uid-1",
+            "web",
+            "plugin-cm/router.wasm",
+            "cm-uid-1",
+            crate::script::PluginFormat::Wasm,
+        );
+        accepted.source_b64 = crate::script::encode_base64(&wasm);
         let encoded = accepted
             .encode_binary_data()
             .expect("1 MiB Wasm should fit compressed");
         assert!(encoded.contains_key(super::super::k8s::CHECKPOINT_BINARY_DATA));
         assert!(encoded.contains_key(super::super::k8s::CHECKPOINT_WASM_GZ));
 
-        let cm = Arc::new(ConfigMap {
-            metadata: ObjectMeta {
-                name: Some(name(&options.class, &accepted.uid)),
-                namespace: Some(options.publish_namespace.clone()),
-                labels: Some(BTreeMap::from([(LABEL.into(), digest(&options.class))])),
-                ..Default::default()
-            },
-            binary_data: Some(
+        let restored = restore_single(
+            &options,
+            &accepted,
+            None,
+            Some(
                 encoded
                     .into_iter()
                     .map(|(k, v)| (k, ByteString(v)))
                     .collect(),
             ),
-            ..Default::default()
-        });
-        let mut index = std::collections::HashMap::new();
-        index.insert(
-            (
-                options.publish_namespace.clone(),
-                name(&options.class, &accepted.uid),
-            ),
-            &cm,
-        );
-        let restored = restore_indexed(&index, &options, &accepted.uid, &accepted.plugin_uid)
-            .expect("compressed binaryData checkpoint must restore");
+        )
+        .expect("compressed binaryData checkpoint must restore");
         assert!(restored == accepted);
         assert_eq!(restored.decode_bytes().unwrap(), wasm);
 
         // Legacy uncompressed `data["accepted.json"]` checkpoint must remain readable.
-        let legacy_accepted = Accepted {
-            schema: 2,
-            class: options.class.clone(),
-            uid: "ing-uid-legacy".into(),
-            namespace: "app".into(),
-            name: "legacy".into(),
-            reference: "plugin-cm/script.rgl".into(),
-            plugin_uid: "cm-uid-legacy".into(),
-            source: "function on_request() return route.pass() end".into(),
-            format: crate::script::PluginFormat::Rgl,
-            source_b64: String::new(),
-            config_json: None,
-            spec: IngressSpec::default(),
-            body_policy: Default::default(),
-            policy: BTreeMap::new(),
-        };
-        let legacy_cm = Arc::new(ConfigMap {
-            metadata: ObjectMeta {
-                name: Some(name(&options.class, &legacy_accepted.uid)),
-                namespace: Some(options.publish_namespace.clone()),
-                labels: Some(BTreeMap::from([(LABEL.into(), digest(&options.class))])),
-                ..Default::default()
-            },
-            data: Some(BTreeMap::from([(
-                super::super::k8s::CHECKPOINT_DATA.into(),
-                serde_json::to_string(&legacy_accepted).unwrap(),
-            )])),
-            ..Default::default()
-        });
-        let mut legacy_index = std::collections::HashMap::new();
-        legacy_index.insert(
-            (
-                options.publish_namespace.clone(),
-                name(&options.class, &legacy_accepted.uid),
-            ),
-            &legacy_cm,
-        );
-        let restored_legacy = restore_indexed(
-            &legacy_index,
+        let mut legacy = base_accepted(
             &options,
-            &legacy_accepted.uid,
-            &legacy_accepted.plugin_uid,
+            "ing-uid-legacy",
+            "legacy",
+            "plugin-cm/script.rgl",
+            "cm-uid-legacy",
+            crate::script::PluginFormat::Rgl,
+        );
+        legacy.source = "function on_request() return route.pass() end".into();
+        let restored_legacy = restore_single(
+            &options,
+            &legacy,
+            Some(BTreeMap::from([(
+                super::super::k8s::CHECKPOINT_DATA.into(),
+                serde_json::to_string(&legacy).unwrap(),
+            )])),
+            None,
         )
         .expect("legacy data checkpoint must remain readable");
-        assert!(restored_legacy == legacy_accepted);
+        assert!(restored_legacy == legacy);
 
         // Truly incompressible >960 KiB payload fails `check_size()` cleanly (both preview & live).
         let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;

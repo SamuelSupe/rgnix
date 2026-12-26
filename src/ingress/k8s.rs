@@ -2,7 +2,8 @@
 //! checkpoint ConfigMap CAS/pruning, Lease leader election, and preflight response framing.
 
 use crate::{model::RuntimeSnapshot, runtime::Shared, telemetry::Telemetry};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use futures::{StreamExt, stream};
 use k8s_openapi::{
     ByteString,
     api::{
@@ -14,7 +15,7 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Client, ResourceExt,
-    api::{DeleteParams, PostParams, Preconditions},
+    api::{DeleteParams, ListParams, PostParams, Preconditions},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,56 @@ pub(crate) fn encode_checkpoint_binary_data(
     Ok(out)
 }
 
+pub(crate) fn encode_accepted_binary_data<T: Clone + serde::Serialize>(
+    accepted: &T,
+    format: crate::script::PluginFormat,
+    source_b64: &str,
+    clear_b64: impl FnOnce(&mut T),
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    if format.is_wasm() && !source_b64.is_empty() {
+        let wasm = crate::script::decode_base64(source_b64)?;
+        let mut meta = accepted.clone();
+        clear_b64(&mut meta);
+        let meta_json = serde_json::to_vec(&meta)?;
+        encode_checkpoint_binary_data(&meta_json, Some(&wasm))
+    } else {
+        let meta_json = serde_json::to_vec(accepted)?;
+        encode_checkpoint_binary_data(&meta_json, None)
+    }
+}
+
+fn decode_checkpoint_parts<T: serde::de::DeserializeOwned>(
+    binary_total: usize,
+    meta_gz: Option<&[u8]>,
+    wasm_gz: Option<&[u8]>,
+    wasm_raw: Option<&[u8]>,
+    legacy_json: Option<&str>,
+    attach_wasm: impl FnOnce(&mut T, Vec<u8>),
+) -> Option<T> {
+    if let Some(meta_gz) = meta_gz {
+        if binary_total > 1024 * 1024 {
+            return None;
+        }
+        let meta_bytes = gunzip_bounded(meta_gz, CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES).ok()?;
+        let mut accepted: T = serde_json::from_slice(&meta_bytes).ok()?;
+        if let Some(wasm_gz) = wasm_gz {
+            let wasm = gunzip_bounded(wasm_gz, CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES).ok()?;
+            attach_wasm(&mut accepted, wasm);
+        } else if let Some(wasm_raw) = wasm_raw {
+            if wasm_raw.len() > CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES {
+                return None;
+            }
+            attach_wasm(&mut accepted, wasm_raw.to_vec());
+        }
+        return Some(accepted);
+    }
+    let raw = legacy_json?;
+    if raw.len() > CHECKPOINT_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
 pub(crate) fn decode_checkpoint_from_configmap<T: serde::de::DeserializeOwned>(
     map: &ConfigMap,
     attach_wasm: impl FnOnce(&mut T, Vec<u8>),
@@ -83,27 +134,26 @@ pub(crate) fn decode_checkpoint_from_configmap<T: serde::de::DeserializeOwned>(
         && let Some(meta_gz) = bin.get(CHECKPOINT_BINARY_DATA)
     {
         let total: usize = bin.values().map(|v| v.0.len()).sum();
-        if total > 1024 * 1024 {
-            return None;
-        }
-        let meta_bytes = gunzip_bounded(&meta_gz.0, CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES).ok()?;
-        let mut accepted: T = serde_json::from_slice(&meta_bytes).ok()?;
-        if let Some(wasm_gz) = bin.get(CHECKPOINT_WASM_GZ) {
-            let wasm = gunzip_bounded(&wasm_gz.0, CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES).ok()?;
-            attach_wasm(&mut accepted, wasm);
-        } else if let Some(wasm_raw) = bin.get(CHECKPOINT_WASM_RAW) {
-            if wasm_raw.0.len() > CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES {
-                return None;
-            }
-            attach_wasm(&mut accepted, wasm_raw.0.clone());
-        }
-        return Some(accepted);
+        return decode_checkpoint_parts(
+            total,
+            Some(&meta_gz.0),
+            bin.get(CHECKPOINT_WASM_GZ).map(|v| v.0.as_slice()),
+            bin.get(CHECKPOINT_WASM_RAW).map(|v| v.0.as_slice()),
+            None,
+            attach_wasm,
+        );
     }
-    let raw = map.data.as_ref()?.get(CHECKPOINT_DATA)?;
-    if raw.len() > CHECKPOINT_MAX_BYTES {
-        return None;
-    }
-    serde_json::from_str(raw).ok()
+    decode_checkpoint_parts(
+        0,
+        None,
+        None,
+        None,
+        map.data
+            .as_ref()
+            .and_then(|d| d.get(CHECKPOINT_DATA))
+            .map(String::as_str),
+        attach_wasm,
+    )
 }
 
 pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
@@ -113,35 +163,149 @@ pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
     if let Some(bin) = map.data.get("binaryData").and_then(Value::as_object)
         && let Some(meta_b64) = bin.get(CHECKPOINT_BINARY_DATA).and_then(Value::as_str)
     {
-        let meta_gz = crate::script::decode_base64(meta_b64).ok()?;
-        let mut total = meta_gz.len();
-        let meta_bytes = gunzip_bounded(&meta_gz, CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES).ok()?;
-        let mut accepted: T = serde_json::from_slice(&meta_bytes).ok()?;
-        if let Some(wasm_b64) = bin.get(CHECKPOINT_WASM_GZ).and_then(Value::as_str) {
-            let wasm_gz = crate::script::decode_base64(wasm_b64).ok()?;
-            total = total.saturating_add(wasm_gz.len());
-            if total > 1024 * 1024 {
+        // Reject oversized binaryData maps upfront before decoding or gunzipping any payload.
+        let mut total = 0usize;
+        for v in bin.values() {
+            let encoded = v.as_str()?;
+            total = total.saturating_add(encoded.len().div_ceil(4) * 3);
+            if total > 1024 * 1024 + 4096 {
                 return None;
             }
-            let wasm = gunzip_bounded(&wasm_gz, CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES).ok()?;
-            attach_wasm(&mut accepted, wasm);
-        } else if let Some(wasm_b64) = bin.get(CHECKPOINT_WASM_RAW).and_then(Value::as_str) {
-            let wasm_raw = crate::script::decode_base64(wasm_b64).ok()?;
-            total = total.saturating_add(wasm_raw.len());
-            if total > 1024 * 1024 || wasm_raw.len() > CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES {
-                return None;
-            }
-            attach_wasm(&mut accepted, wasm_raw);
-        } else if total > 1024 * 1024 {
-            return None;
         }
-        return Some(accepted);
+        let meta_gz = crate::script::decode_base64(meta_b64).ok()?;
+        let wasm_gz = bin
+            .get(CHECKPOINT_WASM_GZ)
+            .and_then(Value::as_str)
+            .map(crate::script::decode_base64)
+            .transpose()
+            .ok()?;
+        let wasm_raw = if wasm_gz.is_none() {
+            bin.get(CHECKPOINT_WASM_RAW)
+                .and_then(Value::as_str)
+                .map(crate::script::decode_base64)
+                .transpose()
+                .ok()?
+        } else {
+            None
+        };
+        let mut exact_total = meta_gz.len()
+            + wasm_gz.as_ref().map_or(0, Vec::len)
+            + wasm_raw.as_ref().map_or(0, Vec::len);
+        for (k, v) in bin {
+            if !matches!(
+                k.as_str(),
+                CHECKPOINT_BINARY_DATA | CHECKPOINT_WASM_GZ | CHECKPOINT_WASM_RAW
+            ) {
+                let extra = crate::script::decode_base64(v.as_str()?).ok()?;
+                exact_total = exact_total.saturating_add(extra.len());
+            }
+        }
+        return decode_checkpoint_parts(
+            exact_total,
+            Some(&meta_gz),
+            wasm_gz.as_deref(),
+            wasm_raw.as_deref(),
+            None,
+            attach_wasm,
+        );
     }
-    let raw = map.data["data"][CHECKPOINT_DATA].as_str()?;
-    if raw.len() > CHECKPOINT_MAX_BYTES {
-        return None;
+    decode_checkpoint_parts(
+        0,
+        None,
+        None,
+        None,
+        map.data["data"][CHECKPOINT_DATA].as_str(),
+        attach_wasm,
+    )
+}
+
+pub(crate) struct CheckpointScope<'a> {
+    pub kind_label: &'static str,
+    pub label_key: &'a str,
+    pub label_value: &'a str,
+    pub name_prefix: &'a str,
+}
+
+pub(crate) async fn sync_checkpoint_configmaps<'a, A: 'a, KFn, WFn, WFut, PFn, PFut>(
+    api: &Api<ConfigMap>,
+    scope: &CheckpointScope<'_>,
+    desired: &'a BTreeMap<String, A>,
+    key_for: KFn,
+    write_one: WFn,
+    prune_one: PFn,
+) -> Result<()>
+where
+    KFn: Fn(&A) -> String,
+    WFn: Fn(&'a A, Option<ConfigMap>) -> WFut,
+    WFut: std::future::Future<Output = Result<()>>,
+    PFn: Fn(ConfigMap) -> PFut,
+    PFut: std::future::Future<Output = Result<()>>,
+{
+    let CheckpointScope {
+        kind_label,
+        label_key,
+        label_value,
+        name_prefix,
+    } = *scope;
+    let existing = tokio::time::timeout(
+        CHECKPOINT_TIMEOUT,
+        api.list(&ListParams::default().labels(&format!("{label_key}={label_value}"))),
+    )
+    .await
+    .with_context(|| format!("listing {kind_label} checkpoints timed out"))??;
+    let mut stale: BTreeMap<_, _> = existing
+        .into_iter()
+        .filter(|map| {
+            map.labels().get(label_key).map(String::as_str) == Some(label_value)
+                && map.name_any().starts_with(name_prefix)
+        })
+        .map(|map| (map.name_any(), map))
+        .collect();
+    let writes: Vec<_> = desired
+        .values()
+        .map(|accepted| {
+            let key = key_for(accepted);
+            let previous = stale.remove(&key);
+            let fut = write_one(accepted, previous);
+            async move {
+                let res = tokio::time::timeout(CHECKPOINT_TIMEOUT, fut)
+                    .await
+                    .context("checkpoint write timed out")
+                    .and_then(|r| r);
+                (key, res)
+            }
+        })
+        .collect();
+    let mut failures = 0usize;
+    let mut writes = stream::iter(writes).buffer_unordered(CHECKPOINT_CONCURRENCY);
+    while let Some((key, result)) = writes.next().await {
+        if let Err(error) = result {
+            failures += 1;
+            log::warn!("{kind_label} checkpoint write {key}: {error:#}");
+        }
     }
-    serde_json::from_str(raw).ok()
+    let mut deletes = stream::iter(stale.into_iter().map(|(key, map)| {
+        let fut = prune_one(map);
+        async move {
+            let res = tokio::time::timeout(CHECKPOINT_TIMEOUT, fut)
+                .await
+                .context("checkpoint cleanup timed out")
+                .and_then(|r| r);
+            (key, res)
+        }
+    }))
+    .buffer_unordered(CHECKPOINT_CONCURRENCY);
+    while let Some((key, result)) = deletes.next().await {
+        if let Err(error) = result {
+            failures += 1;
+            log::warn!("{kind_label} checkpoint cleanup {key}: {error:#}");
+        }
+    }
+    ensure!(
+        failures == 0,
+        "{failures} {kind_label} checkpoint operations failed"
+    );
+    Ok(())
 }
 
 pub(crate) fn checkpoint_binary_data_matches(
@@ -524,5 +688,42 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let _ = shutdown_tx.send(true);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn dynamic_checkpoint_rejects_oversized_binary_data_and_zip_bombs() {
+        let valid_meta = gzip_bytes(br#"{"ok":true}"#).unwrap();
+        let bloated_extra = vec![b'z'; 1024 * 1024 + 16];
+        let dyn_bloated: kube::core::DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "cp", "namespace": "edge"},
+            "binaryData": {
+                CHECKPOINT_BINARY_DATA: crate::script::encode_base64(&valid_meta),
+                "extra.bin": crate::script::encode_base64(&bloated_extra)
+            }
+        }))
+        .unwrap();
+        assert!(
+            decode_checkpoint_from_dynamic::<Value>(&dyn_bloated, |_, _| {}).is_none(),
+            "dynamic binaryData exceeding 1 MiB across all keys must be rejected upfront"
+        );
+
+        let zip_bomb =
+            gzip_bytes(&vec![b'0'; CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES + 128]).unwrap();
+        assert!(zip_bomb.len() < 64 * 1024);
+        let dyn_bomb: kube::core::DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "cp", "namespace": "edge"},
+            "binaryData": {
+                CHECKPOINT_BINARY_DATA: crate::script::encode_base64(&zip_bomb)
+            }
+        }))
+        .unwrap();
+        assert!(
+            decode_checkpoint_from_dynamic::<Value>(&dyn_bomb, |_, _| {}).is_none(),
+            "decompressed JSON exceeding anti-zip-bomb ceiling must be rejected"
+        );
     }
 }

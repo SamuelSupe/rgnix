@@ -1,8 +1,12 @@
 pub mod bundle;
 mod cache;
-pub(crate) use cache::validate_condition as validate_cache_condition;
+pub(crate) use cache::{
+    validate_condition as validate_cache_condition, validate_key as validate_cache_key,
+    validate_lock_timeout as validate_cache_lock_timeout, validate_stale as validate_cache_stale,
+};
 mod policy;
 mod request;
+pub(crate) use request::{validate_buffer_size, validate_next_upstream, validate_retry_tries};
 mod security;
 pub(crate) mod syntax;
 mod upstream;
@@ -195,17 +199,8 @@ pub(super) fn read_asset_string(
     assets: Option<&BTreeMap<String, Vec<u8>>>,
     path: &Path,
 ) -> Result<String> {
-    if let Some(map) = assets {
-        let key = path
-            .to_str()
-            .with_context(|| format!("invalid UTF-8 asset name {}", path.display()))?;
-        let bytes = map
-            .get(key)
-            .with_context(|| format!("missing bundle asset {key}"))?;
-        return String::from_utf8(bytes.clone())
-            .with_context(|| format!("bundle asset {key} must be valid UTF-8"));
-    }
-    std::fs::read_to_string(path).with_context(|| path.display().to_string())
+    String::from_utf8(read_asset_bytes(assets, path)?)
+        .with_context(|| format!("asset {} must be valid UTF-8", path.display()))
 }
 
 pub(super) fn resolve_asset_path(
@@ -726,17 +721,12 @@ fn build_route(
         .script
         .as_ref()
         .map(|p| {
-            if let Some(map) = assets {
-                let key = p
-                    .to_str()
-                    .with_context(|| format!("invalid script asset {}", p.display()))?;
-                let bytes = map
-                    .get(key)
-                    .with_context(|| format!("missing script asset {key}"))?;
+            if assets.is_some() {
+                let bytes = read_asset_bytes(assets, p)?;
                 let wasm = p.extension().is_some_and(|s| s == "wasm");
                 compiler
-                    .from_bytes(bytes, wasm)
-                    .with_context(|| key.to_owned())
+                    .from_bytes(&bytes, wasm)
+                    .with_context(|| p.display().to_string())
             } else {
                 compiler.load(p)
             }
@@ -756,18 +746,14 @@ fn build_route(
             raw.as_bytes(),
         )?),
         Some(ScriptConfigInput::File(path)) => {
-            let bytes = if let Some(map) = assets {
-                let key = path
-                    .to_str()
-                    .with_context(|| format!("invalid script config asset {}", path.display()))?;
-                let raw = map
-                    .get(key)
-                    .with_context(|| format!("missing script config asset {key}"))?;
+            let bytes = if assets.is_some() {
+                let raw = read_asset_bytes(assets, path)?;
                 ensure!(
                     raw.len() <= crate::script::config::MAX_PLUGIN_CONFIG_BYTES,
-                    "script config asset {key} exceeds limit"
+                    "script config asset {} exceeds limit",
+                    path.display()
                 );
-                raw.clone()
+                raw
             } else {
                 crate::controls::read_bounded(path, crate::script::config::MAX_PLUGIN_CONFIG_BYTES)?
             };
@@ -1074,41 +1060,32 @@ fn apply(
                 s.settings.body_policy.timeout =
                     crate::body::BodyPolicy::parse_timeout(&n.args[0])?;
             }
-            "proxy_connect_timeout" => {
-                one(n)?;
-                s.settings.connect_timeout = duration(&n.args[0])?;
-            }
-            "proxy_read_timeout" => {
-                one(n)?;
-                s.settings.read_timeout = duration(&n.args[0])?;
-            }
-            "proxy_send_timeout" => {
-                one(n)?;
-                s.settings.write_timeout = duration(&n.args[0])?;
-            }
-            "keepalive_timeout" => {
-                one(n)?;
-                s.settings.keepalive = duration(&n.args[0])?;
-            }
-            "client_header_timeout" => {
+            "proxy_connect_timeout"
+            | "proxy_read_timeout"
+            | "proxy_send_timeout"
+            | "keepalive_timeout"
+            | "client_header_timeout"
+            | "client_body_timeout"
+            | "send_timeout" => {
                 one(n)?;
                 ensure!(
-                    context != "location",
+                    n.name != "client_header_timeout" || context != "location",
                     "client_header_timeout belongs in http or server"
                 );
-                s.settings.client_header_timeout = duration(&n.args[0])?;
+                let d = duration(&n.args[0])?;
+                match n.name.as_str() {
+                    "proxy_connect_timeout" => s.settings.connect_timeout = d,
+                    "proxy_read_timeout" => s.settings.read_timeout = d,
+                    "proxy_send_timeout" => s.settings.write_timeout = d,
+                    "keepalive_timeout" => s.settings.keepalive = d,
+                    "client_header_timeout" => s.settings.client_header_timeout = d,
+                    "client_body_timeout" => s.settings.client_body_timeout = d,
+                    _ => s.settings.send_timeout = d,
+                }
             }
             "rgnix_client_body_total_timeout" => {
                 one(n)?;
                 s.settings.client_body_total_timeout = upload_timeout(&n.args[0])?;
-            }
-            "client_body_timeout" => {
-                one(n)?;
-                s.settings.client_body_timeout = duration(&n.args[0])?;
-            }
-            "send_timeout" => {
-                one(n)?;
-                s.settings.send_timeout = duration(&n.args[0])?;
             }
             "rgnix_connect" => {
                 one(n)?;
@@ -1159,7 +1136,8 @@ fn apply(
                     context != "http",
                     "rgnix_script belongs to server or location"
                 );
-                s.script = Some(resolve_asset_path(assets, base, &n.args[0]));
+                s.script =
+                    (n.args[0] != "off").then(|| resolve_asset_path(assets, base, &n.args[0]));
             }
             "rgnix_script_config" => {
                 one(n)?;
@@ -1376,28 +1354,11 @@ mod pqc_tests {
     use crate::tls_policy::{KxGroup, PqcMode};
 
     fn self_signed_files(dir: &Path) -> (PathBuf, PathBuf) {
-        let key =
-            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut builder = openssl::x509::X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder
-            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        builder
-            .sign(&key, openssl::hash::MessageDigest::sha256())
-            .unwrap();
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("localhost", &["localhost"], &[], 1);
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
-        std::fs::write(&cert_path, builder.build().to_pem().unwrap()).unwrap();
+        std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
         std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
         (cert_path, key_path)
     }
@@ -1406,34 +1367,25 @@ mod pqc_tests {
     fn parses_pqc_directives_and_enforces_cross_engine_and_port_consistency() {
         let dir = tempfile::tempdir().unwrap();
         let (cert, key) = self_signed_files(dir.path());
-        let conf = dir.path().join("nginx.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                r#"
-events {{}}
-http {{
-    ssl_pqc required;
-    ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768;
-    upstream up {{ server 127.0.0.1:8443; }}
-    server {{
-        listen 127.0.0.1:8443 ssl;
-        ssl_certificate {};
-        ssl_certificate_key {};
-        add_header X-Curve $ssl_curve;
-        location / {{
-            proxy_pass https://up;
-            proxy_ssl_pqc off;
-            proxy_ssl_groups X25519:P-256;
-        }}
-    }}
-}}
-"#,
-                cert.display(),
-                key.display(),
+        let tls = format!(
+            "ssl_certificate {}; ssl_certificate_key {};",
+            cert.display(),
+            key.display()
+        );
+        let write_conf = |name: &str, http_body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("events {{}}\nhttp {{\n{http_body}\n}}\n")).unwrap();
+            path
+        };
+        let conf = write_conf(
+            "nginx.conf",
+            &format!(
+                "ssl_pqc required; ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768;\n\
+                 upstream up {{ server 127.0.0.1:8443; }}\n\
+                 server {{ listen 127.0.0.1:8443 ssl; {tls} add_header X-Curve $ssl_curve;\n\
+                   location / {{ proxy_pass https://up; proxy_ssl_pqc off; proxy_ssl_groups X25519:P-256; }} }}"
             ),
-        )
-        .unwrap();
+        );
         let compiler = Compiler::new().unwrap();
         let snap = load(&conf, &compiler, 1).unwrap();
         assert_eq!(snap.listeners[0].tls_policy.pqc, PqcMode::Required);
@@ -1451,64 +1403,24 @@ http {{
         assert!(diag["tls"]["rustls_pqc_capable"].as_bool().unwrap());
 
         // Mismatched ssl_pqc across shared-port server blocks must fail.
-        let conflict_conf = dir.path().join("conflict.conf");
-        std::fs::write(
-            &conflict_conf,
-            format!(
-                r#"
-events {{}}
-http {{
-    server {{
-        listen 127.0.0.1:8443 ssl;
-        ssl_pqc required;
-        ssl_certificate {};
-        ssl_certificate_key {};
-        return 200 a;
-    }}
-    server {{
-        listen 127.0.0.1:8443 ssl;
-        server_name alt.test;
-        ssl_pqc off;
-        ssl_certificate {};
-        ssl_certificate_key {};
-        return 200 b;
-    }}
-}}
-"#,
-                cert.display(),
-                key.display(),
-                cert.display(),
-                key.display(),
+        let conflict_conf = write_conf(
+            "conflict.conf",
+            &format!(
+                "server {{ listen 127.0.0.1:8443 ssl; ssl_pqc required; {tls} return 200 a; }}\n\
+                 server {{ listen 127.0.0.1:8443 ssl; server_name alt.test; ssl_pqc off; {tls} return 200 b; }}"
             ),
-        )
-        .unwrap();
+        );
         assert!(load(&conflict_conf, &compiler, 1).is_err());
 
         // HTTP/3 listener with OpenSSL-only SecP384r1MLKEM1024 must be rejected cleanly.
         #[cfg(feature = "http3")]
         {
-            let h3_conflict = dir.path().join("h3_conflict.conf");
-            std::fs::write(
-                &h3_conflict,
-                format!(
-                    r#"
-events {{}}
-http {{
-    server {{
-        listen 127.0.0.1:8443 ssl;
-        http3 on;
-        ssl_ecdh_curve SecP384r1MLKEM1024:X25519;
-        ssl_certificate {};
-        ssl_certificate_key {};
-        return 200 ok;
-    }}
-}}
-"#,
-                    cert.display(),
-                    key.display(),
+            let h3_conflict = write_conf(
+                "h3_conflict.conf",
+                &format!(
+                    "server {{ listen 127.0.0.1:8443 ssl; http3 on; ssl_ecdh_curve SecP384r1MLKEM1024:X25519; {tls} return 200 ok; }}"
                 ),
-            )
-            .unwrap();
+            );
             assert!(load(&h3_conflict, &compiler, 1).is_err());
         }
     }

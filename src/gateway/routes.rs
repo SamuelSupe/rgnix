@@ -72,6 +72,11 @@ impl Policy {
         if host.trim().is_empty() {
             return None;
         }
+        let formatted_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            std::borrow::Cow::Owned(format!("[{host}]"))
+        } else {
+            std::borrow::Cow::Borrowed(host)
+        };
         let port = redirect.port.unwrap_or_else(|| {
             if redirect.scheme.is_some() {
                 if scheme == "https" { 443 } else { 80 }
@@ -80,9 +85,9 @@ impl Policy {
             }
         });
         let authority = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
-            host.to_owned()
+            formatted_host.into_owned()
         } else {
-            format!("{host}:{port}")
+            format!("{formatted_host}:{port}")
         };
         let path = redirect.path.as_ref().map_or_else(
             || {
@@ -104,6 +109,20 @@ impl Policy {
             redirect.status_code.unwrap_or(302),
             format!("{scheme}://{authority}{path}{query}"),
         ))
+    }
+}
+
+impl CompiledHeaders {
+    fn apply(&self, map: &mut http::HeaderMap) {
+        for name in &self.remove {
+            map.remove(name);
+        }
+        for (name, value) in &self.set {
+            map.insert(name.clone(), value.clone());
+        }
+        for (name, value) in &self.add {
+            map.append(name.clone(), value.clone());
+        }
     }
 }
 
@@ -136,28 +155,27 @@ impl Headers {
                 ensure!(names.insert(lower.to_owned()), "duplicate header operation");
                 Ok(parsed)
             };
-        let mut compiled = CompiledHeaders {
-            remove: Vec::with_capacity(self.remove.len()),
-            set: Vec::with_capacity(self.set.len()),
-            add: Vec::with_capacity(self.add.len()),
+        let mut parse_pair = |h: &Header| -> Result<(http::header::HeaderName, http::HeaderValue)> {
+            let name = check_name(&h.name, &mut names)?;
+            ensure!(h.value.len() <= 8192, "header value exceeds 8 KiB");
+            Ok((name, http::HeaderValue::from_str(&h.value)?))
         };
-        for h in &self.set {
-            let name = check_name(&h.name, &mut names)?;
-            ensure!(h.value.len() <= 8192, "header value exceeds 8 KiB");
-            let value = http::HeaderValue::from_str(&h.value)?;
-            compiled.set.push((name, value));
-        }
-        for h in &self.add {
-            let name = check_name(&h.name, &mut names)?;
-            ensure!(h.value.len() <= 8192, "header value exceeds 8 KiB");
-            let value = http::HeaderValue::from_str(&h.value)?;
-            compiled.add.push((name, value));
-        }
-        for raw in &self.remove {
-            let name = check_name(raw, &mut names)?;
-            compiled.remove.push(name);
-        }
-        Ok(compiled)
+        let set = self
+            .set
+            .iter()
+            .map(&mut parse_pair)
+            .collect::<Result<Vec<_>>>()?;
+        let add = self
+            .add
+            .iter()
+            .map(&mut parse_pair)
+            .collect::<Result<Vec<_>>>()?;
+        let remove = self
+            .remove
+            .iter()
+            .map(|raw| check_name(raw, &mut names))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(CompiledHeaders { remove, set, add })
     }
     pub fn validate(&self) -> Result<()> {
         self.compile().map(|_| ())
@@ -176,16 +194,7 @@ impl Headers {
             return Ok(());
         }
         if let Some(compiled) = &self.compiled {
-            let map = headers.headers_mut();
-            for name in &compiled.remove {
-                map.remove(name);
-            }
-            for (name, value) in &compiled.set {
-                map.insert(name.clone(), value.clone());
-            }
-            for (name, value) in &compiled.add {
-                map.append(name.clone(), value.clone());
-            }
+            compiled.apply(headers.headers_mut());
             return Ok(());
         }
         for name in &self.remove {
@@ -207,15 +216,7 @@ impl Headers {
             return;
         }
         if let Some(compiled) = &self.compiled {
-            for name in &compiled.remove {
-                headers.remove(name);
-            }
-            for (name, value) in &compiled.set {
-                headers.insert(name.clone(), value.clone());
-            }
-            for (name, value) in &compiled.add {
-                headers.append(name.clone(), value.clone());
-            }
+            compiled.apply(headers);
             return;
         }
         for name in &self.remove {
@@ -345,30 +346,32 @@ fn raw_path_from_uri(original_uri: &str) -> &str {
     "/"
 }
 
+fn is_single_dot(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+fn is_double_dot(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case("%2e%2e")
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+}
+
 fn normalize_raw_path(raw_path: &str) -> std::borrow::Cow<'_, str> {
     let has_dots = raw_path.contains("//")
-        || raw_path.split('/').any(|seg| {
-            seg == "."
-                || seg == ".."
-                || seg.eq_ignore_ascii_case("%2e")
-                || seg.eq_ignore_ascii_case("%2e%2e")
-                || seg.eq_ignore_ascii_case(".%2e")
-                || seg.eq_ignore_ascii_case("%2e.")
-        });
+        || raw_path
+            .split('/')
+            .any(|seg| is_single_dot(seg) || is_double_dot(seg));
     if !has_dots {
         return std::borrow::Cow::Borrowed(raw_path);
     }
     let trailing_slash = raw_path.len() > 1 && raw_path.ends_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw_path.split('/') {
-        if seg.is_empty() || seg == "." || seg.eq_ignore_ascii_case("%2e") {
+        if seg.is_empty() || is_single_dot(seg) {
             continue;
         }
-        if seg == ".."
-            || seg.eq_ignore_ascii_case("%2e%2e")
-            || seg.eq_ignore_ascii_case(".%2e")
-            || seg.eq_ignore_ascii_case("%2e.")
-        {
+        if is_double_dot(seg) {
             parts.pop();
             continue;
         }

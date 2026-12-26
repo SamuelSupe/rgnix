@@ -34,6 +34,26 @@ fn backend(value: &Value, ns: &str, objects: &[Value]) -> Result<Value> {
     Ok(json!({"name":name,"port":number}))
 }
 
+fn push_finding(
+    findings: &mut Vec<Value>,
+    severity: &str,
+    resource: impl AsRef<str>,
+    message: impl AsRef<str>,
+) {
+    findings.push(json!({
+        "severity": severity,
+        "resource": resource.as_ref(),
+        "message": message.as_ref(),
+    }));
+}
+
+fn parse_csv_cidrs(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub(super) fn convert(
     path: &Path,
     output: Option<&Path>,
@@ -111,14 +131,27 @@ pub(super) fn convert(
                     .to_owned(),
                 );
                 if !claims.insert(claim) {
-                    findings.push(json!({"severity":"blocker","resource":format!("{ns}/{}", ingress["metadata"]["name"].as_str().unwrap_or_default()),"message":"Conflicting source routes need explicit precedence; source creation order cannot be copied to new resources"}));
+                    push_finding(
+                        &mut findings,
+                        "blocker",
+                        format!(
+                            "{ns}/{}",
+                            ingress["metadata"]["name"].as_str().unwrap_or_default()
+                        ),
+                        "Conflicting source routes need explicit precedence; source creation order cannot be copied to new resources",
+                    );
                 }
             }
         }
     }
     for (ns, count) in defaults {
         if count > 1 || hostless.contains(&ns) {
-            findings.push(json!({"severity":"blocker","resource":ns,"message":"Default-backend fallback overlaps other default or hostless rules; assign explicit Gateway precedence manually"}));
+            push_finding(
+                &mut findings,
+                "blocker",
+                ns,
+                "Default-backend fallback overlaps other default or hostless rules; assign explicit Gateway precedence manually",
+            );
         }
     }
     for ingress in &ingresses {
@@ -156,12 +189,10 @@ pub(super) fn convert(
                         if emit_policy_crd && key == "rgnix.io/client-max-body-size" {
                             policy_crd_spec.insert("maxBodySize".into(), value.clone());
                         } else if emit_policy_crd && key == "rgnix.io/allow-cidrs" {
-                            let cidrs: Vec<String> = val_str
-                                .split(',')
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            policy_crd_spec.insert("security".into(), json!({"allowCidrs": cidrs}));
+                            policy_crd_spec.insert(
+                                "security".into(),
+                                json!({"allowCidrs": parse_csv_cidrs(val_str)}),
+                            );
                         } else {
                             annotations.insert(key.clone(), value.clone());
                         }
@@ -172,7 +203,14 @@ pub(super) fn convert(
                             "ingress-nginx rewrite-target with capture groups ($1, etc.) requires an RGL script or manual review"
                         );
                         rewrite_target = Some(val_str.to_owned());
-                        findings.push(json!({"severity":"review","resource":identity,"message":format!("Converted nginx.ingress.kubernetes.io/rewrite-target={val_str} to Gateway URLRewrite ReplacePrefixMatch; verify exact path behavior")}));
+                        push_finding(
+                            &mut findings,
+                            "review",
+                            &identity,
+                            format!(
+                                "Converted nginx.ingress.kubernetes.io/rewrite-target={val_str} to Gateway URLRewrite ReplacePrefixMatch; verify exact path behavior"
+                            ),
+                        );
                     }
                     "nginx.ingress.kubernetes.io/proxy-body-size" => {
                         if emit_policy_crd {
@@ -181,7 +219,12 @@ pub(super) fn convert(
                             annotations
                                 .insert("rgnix.io/client-max-body-size".into(), json!(val_str));
                         }
-                        findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/proxy-body-size"}));
+                        push_finding(
+                            &mut findings,
+                            "review",
+                            &identity,
+                            "Converted nginx.ingress.kubernetes.io/proxy-body-size",
+                        );
                     }
                     "nginx.ingress.kubernetes.io/proxy-connect-timeout"
                     | "nginx.ingress.kubernetes.io/proxy-read-timeout"
@@ -205,47 +248,63 @@ pub(super) fn convert(
                         } else {
                             annotations.insert(format!("rgnix.io/{suffix}"), json!(normalized));
                         }
-                        findings.push(json!({"severity":"review","resource":identity,"message":format!("Converted {key}")}));
+                        push_finding(
+                            &mut findings,
+                            "review",
+                            &identity,
+                            format!("Converted {key}"),
+                        );
                     }
                     "nginx.ingress.kubernetes.io/whitelist-source-range" => {
                         if emit_policy_crd {
-                            let cidrs: Vec<String> = val_str
-                                .split(',')
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty())
-                                .collect();
                             let sec = policy_crd_spec
                                 .entry("security")
                                 .or_insert_with(|| json!({}));
-                            sec["allowCidrs"] = json!(cidrs);
+                            sec["allowCidrs"] = json!(parse_csv_cidrs(val_str));
                         } else {
                             annotations.insert("rgnix.io/allow-cidrs".into(), json!(val_str));
                         }
-                        findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/whitelist-source-range to allow-cidrs"}));
+                        push_finding(
+                            &mut findings,
+                            "review",
+                            &identity,
+                            "Converted nginx.ingress.kubernetes.io/whitelist-source-range to allow-cidrs",
+                        );
                     }
                     "nginx.ingress.kubernetes.io/ssl-redirect" => {
                         annotations.insert("rgnix.io/ssl-redirect".into(), json!(val_str));
-                        findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/ssl-redirect"}));
+                        push_finding(
+                            &mut findings,
+                            "review",
+                            &identity,
+                            "Converted nginx.ingress.kubernetes.io/ssl-redirect",
+                        );
                     }
                     k if k.starts_with("helm.sh/")
                         || k.starts_with("meta.helm.sh/")
                         || k.starts_with("argocd.argoproj.io/")
                         || k.starts_with("kubectl.kubernetes.io/") =>
                     {
-                        findings.push(json!({
-                            "severity": "warning",
-                            "resource": identity,
-                            "message": format!("Ignored non-routing Kubernetes/GitOps metadata annotation {key}")
-                        }));
+                        push_finding(
+                            &mut findings,
+                            "warning",
+                            &identity,
+                            format!(
+                                "Ignored non-routing Kubernetes/GitOps metadata annotation {key}"
+                            ),
+                        );
                     }
                     k if k.starts_with("cert-manager.io/")
                         || k.starts_with("external-dns.alpha.kubernetes.io/") =>
                     {
-                        findings.push(json!({
-                            "severity": "warning",
-                            "resource": identity,
-                            "message": format!("Non-routing controller annotation {key} ignored; re-apply on the generated Gateway/HTTPRoute if required")
-                        }));
+                        push_finding(
+                            &mut findings,
+                            "warning",
+                            &identity,
+                            format!(
+                                "Non-routing controller annotation {key} ignored; re-apply on the generated Gateway/HTTPRoute if required"
+                            ),
+                        );
                     }
                     _ => anyhow::bail!(
                         "annotation {key} has no verified conversion; translate its behavior manually"
@@ -268,9 +327,7 @@ pub(super) fn convert(
                         !host.starts_with("*."),
                         "wildcard Ingress matches one DNS label; Gateway wildcard also matches deeper subdomains"
                     );
-                    use sha2::{Digest, Sha256};
-                    let listener_name =
-                        format!("tls-{:x}", Sha256::digest(host.as_bytes()))[..20].to_owned();
+                    let listener_name = format!("tls-{}", crate::ingress::k8s::short_digest(host));
                     let listener = json!({"name":listener_name,"hostname":host,"protocol":"HTTPS","port":443,"tls":{"mode":"Terminate","certificateRefs":[{"name":secret}]},"allowedRoutes":{"namespaces":{"from":"Same"}}});
                     if let Some(previous) = ns_listeners.get(&listener_name) {
                         ensure!(*previous == listener, "conflicting TLS Secrets for {host}");
@@ -324,8 +381,7 @@ pub(super) fn convert(
                 if !host.is_empty() {
                     spec["hostnames"] = json!([host]);
                 }
-                use sha2::{Digest, Sha256};
-                let identity_hash = format!("{:x}", Sha256::digest(identity.as_bytes()));
+                let identity_hash = crate::ingress::k8s::short_digest(&identity);
                 let route_name = format!(
                     "{}-{}-{index}",
                     name.chars()

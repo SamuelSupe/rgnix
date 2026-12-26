@@ -1,4 +1,7 @@
-use super::{Scope, duration, one, read_asset_string, resolve_asset_path, syntax::Directive};
+use super::{
+    Scope, duration, one, read_asset_bytes, read_asset_string, resolve_asset_path,
+    syntax::Directive,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -59,16 +62,12 @@ pub(super) fn apply(
                         _ => bail!("unknown JWT option {key}"),
                     };
                 }
-                s.settings.security.jwt = Some(
-                    if let (Some(map), Some(asset_key)) = (assets, local_jwks_asset) {
-                        let bytes = map
-                            .get(&asset_key)
-                            .with_context(|| format!("missing JWKS asset {asset_key}"))?;
-                        crate::security::jwt::Jwt::from_bytes(spec, bytes)?
-                    } else {
-                        crate::security::jwt::Jwt::load(spec)?
-                    },
-                );
+                s.settings.security.jwt = Some(if let Some(asset_key) = local_jwks_asset {
+                    let bytes = read_asset_bytes(assets, Path::new(&asset_key))?;
+                    crate::security::jwt::Jwt::from_bytes(spec, &bytes)?
+                } else {
+                    crate::security::jwt::Jwt::load(spec)?
+                });
             }
         }
         "rgnix_auth_request" => {
@@ -107,14 +106,9 @@ pub(super) fn apply(
                 );
                 s.defense_policy = None;
             } else {
-                let (parsed, _) = if let Some(map) = assets {
-                    let raw_bytes = map
-                        .get(&n.args[0])
-                        .with_context(|| format!("missing defense policy asset {}", n.args[0]))?;
-                    let raw = std::str::from_utf8(raw_bytes).with_context(|| {
-                        format!("defense policy asset {} must be UTF-8", n.args[0])
-                    })?;
-                    crate::defense::cli::parse_policy_document(raw)
+                let (parsed, _) = if assets.is_some() {
+                    let raw = read_asset_string(assets, Path::new(&n.args[0]))?;
+                    crate::defense::cli::parse_policy_document(&raw)
                         .with_context(|| format!("parse rgnix_defense_policy {}", n.args[0]))?
                 } else {
                     let path = base.join(&n.args[0]);

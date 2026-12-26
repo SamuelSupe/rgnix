@@ -21,6 +21,20 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) fn load_ca_certs(ca_path: &Path, label: &str) -> Result<Vec<reqwest::Certificate>> {
+    use anyhow::Context;
+    let pem = read_bounded(ca_path, 1024 * 1024)
+        .with_context(|| format!("read {label} CA file {}", ca_path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .with_context(|| format!("invalid {label} CA bundle {}", ca_path.display()))?;
+    ensure!(
+        !certs.is_empty(),
+        "{label} CA bundle {} contains no certificates",
+        ca_path.display()
+    );
+    Ok(certs)
+}
+
 pub(crate) fn write_atomic(
     path: &Path,
     bytes: &[u8],
@@ -86,9 +100,33 @@ impl Controls {
         .into_iter()
         .flatten()
         {
+            let bytes = read_bounded(path, 1024 * 1024)?;
             digest.update(path.as_os_str().as_encoded_bytes());
             digest.update([0]);
-            digest.update(read_bounded(path, 1024 * 1024)?);
+            digest.update(&bytes);
+            if limits.rollout_metrics_file.as_ref() == Some(path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(gates) = val.get("gates").and_then(serde_json::Value::as_object)
+            {
+                let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+                let mut ca_paths = std::collections::BTreeSet::new();
+                for gate in gates.values() {
+                    if let Some(raw) = gate.get("ca_file").and_then(serde_json::Value::as_str) {
+                        let ca = Path::new(raw);
+                        let resolved = if ca.is_relative() {
+                            base_dir.map_or_else(|| ca.to_path_buf(), |dir| dir.join(ca))
+                        } else {
+                            ca.to_path_buf()
+                        };
+                        ca_paths.insert(resolved);
+                    }
+                }
+                for ca_path in ca_paths {
+                    digest.update(ca_path.as_os_str().as_encoded_bytes());
+                    digest.update([0]);
+                    digest.update(read_bounded(&ca_path, 1024 * 1024)?);
+                }
+            }
         }
         Ok(format!("{:x}", digest.finalize()))
     }
@@ -167,5 +205,52 @@ impl BackgroundService for Watch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_gate_ca_file_rotation_triggers_controls_refresh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ca_path = dir.path().join("ca.pem");
+        let metrics_path = dir.path().join("metrics.json");
+        let audit_path = dir.path().join("audit.log");
+        let (cert1, _, _) = crate::certificates::test_self_signed("ca-v1", &[], &[], 1);
+        let (cert2, _, _) = crate::certificates::test_self_signed("ca-v2", &[], &[], 1);
+        std::fs::write(&ca_path, cert1.to_pem()?)?;
+        std::fs::write(
+            &metrics_path,
+            serde_json::json!({
+                "gates": {
+                    "orders": {
+                        "url": "https://metrics.internal/query",
+                        "pointer": "/val",
+                        "max": 100.0,
+                        "ca_file": "ca.pem"
+                    }
+                }
+            })
+            .to_string(),
+        )?;
+        let limits = crate::runtime::Limits {
+            rollout_metrics_file: Some(metrics_path),
+            ..crate::runtime::Limits::for_test()
+        };
+        let controls = Controls::new(crate::diagnostics::Options::default(), limits)?;
+        let audit = crate::audit::Audit::open(&audit_path)?;
+        let initial_digest = controls.active.load().digest.clone();
+        assert!(!controls.refresh(&audit, 1)?);
+
+        // Rotate ca.pem in place without changing metrics.json.
+        std::fs::write(&ca_path, cert2.to_pem()?)?;
+        assert!(
+            controls.refresh(&audit, 1)?,
+            "in-place metric gate ca_file rotation must trigger controls reload"
+        );
+        assert_ne!(controls.active.load().digest, initial_digest);
+        Ok(())
     }
 }

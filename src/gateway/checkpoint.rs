@@ -7,17 +7,15 @@ use super::{
 };
 use crate::{
     ingress::k8s::{
-        CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_TIMEOUT as TIMEOUT,
         checkpoint_binary_data_matches, decode_checkpoint_from_configmap,
-        decode_checkpoint_from_dynamic, delete_configmap_guarded, encode_checkpoint_binary_data,
-        short_digest, upsert_checkpoint_configmap,
+        decode_checkpoint_from_dynamic, delete_configmap_guarded, encode_accepted_binary_data,
+        short_digest, sync_checkpoint_configmaps, upsert_checkpoint_configmap,
     },
     runtime::Shared,
 };
 use anyhow::{Result, ensure};
-use futures::{StreamExt, stream};
 use k8s_openapi::api::core::v1::ConfigMap;
-use kube::{Api, Client, ResourceExt, api::ListParams, core::DynamicObject};
+use kube::{Api, Client, ResourceExt, core::DynamicObject};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
@@ -51,16 +49,9 @@ pub(crate) struct Accepted {
 }
 impl Accepted {
     pub(crate) fn encode_binary_data(&self) -> Result<BTreeMap<String, Vec<u8>>> {
-        if self.format.is_wasm() && !self.source_b64.is_empty() {
-            let wasm = crate::script::decode_base64(&self.source_b64)?;
-            let mut meta = self.clone();
-            meta.source_b64.clear();
-            let meta_json = serde_json::to_vec(&meta)?;
-            encode_checkpoint_binary_data(&meta_json, Some(&wasm))
-        } else {
-            let meta_json = serde_json::to_vec(self)?;
-            encode_checkpoint_binary_data(&meta_json, None)
-        }
+        encode_accepted_binary_data(self, self.format, &self.source_b64, |m| {
+            m.source_b64.clear()
+        })
     }
     pub fn check_size(&self) -> Result<()> {
         self.encode_binary_data().map(|_| ())
@@ -305,49 +296,21 @@ async fn persist(
     desired: &Desired,
 ) -> Result<()> {
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
-    let maps = tokio::time::timeout(
-        TIMEOUT,
-        api.list(&ListParams::default().labels(&format!("{LABEL}={}", scope(options)))),
+    let label = scope(options);
+    sync_checkpoint_configmaps(
+        &api,
+        &crate::ingress::k8s::CheckpointScope {
+            kind_label: "Gateway",
+            label_key: LABEL,
+            label_value: &label,
+            name_prefix: "rgnix-gw-",
+        },
+        desired,
+        |accepted| name(options, &accepted.uid),
+        |accepted, previous| write(client, options, versions, accepted, previous),
+        |map| prune(client, options, versions, map),
     )
-    .await??;
-    let mut stale: BTreeMap<_, _> = maps
-        .into_iter()
-        .filter(|m| m.name_any().starts_with("rgnix-gw-"))
-        .map(|m| (m.name_any(), m))
-        .collect();
-    let writes: Vec<_> = desired
-        .values()
-        .map(|accepted| {
-            let previous = stale.remove(&name(options, &accepted.uid));
-            async move {
-                tokio::time::timeout(
-                    TIMEOUT,
-                    write(client, options, versions, accepted, previous),
-                )
-                .await
-            }
-        })
-        .collect();
-    let mut failed = 0;
-    let mut writes = stream::iter(writes).buffer_unordered(CONCURRENCY);
-    while let Some(result) = writes.next().await {
-        if !matches!(result, Ok(Ok(()))) {
-            failed += 1;
-            log::warn!("Gateway checkpoint write: {result:?}");
-        }
-    }
-    let mut deletes = stream::iter(stale.into_values().map(|map| async move {
-        tokio::time::timeout(TIMEOUT, prune(client, options, versions, map)).await
-    }))
-    .buffer_unordered(CONCURRENCY);
-    while let Some(result) = deletes.next().await {
-        if !matches!(result, Ok(Ok(()))) {
-            failed += 1;
-            log::warn!("Gateway checkpoint cleanup: {result:?}");
-        }
-    }
-    ensure!(failed == 0, "{failed} Gateway checkpoint operations failed");
-    Ok(())
+    .await
 }
 pub(super) async fn run(
     client: Client,
@@ -367,110 +330,29 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::references::test_fixtures::obj;
     use serde_json::json;
 
     #[test]
     fn gateway_checkpoint_stores_1mib_wasm_compressed_and_restores_legacy_data() {
-        let options = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec![],
-            publish_namespace: "edge".into(),
-            publish_service: "rgnix".into(),
-            identity: "pod-0".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let mut options = Options::for_test();
+        options.namespaces.clear();
         let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
         while wasm.len() < 1024 * 1024 {
             wasm.extend_from_slice(b"gateway-wasm-module-chunk-0123456789abcdef");
         }
         wasm.truncate(1024 * 1024);
-        let accepted = Accepted {
+        let base_accepted = |uid: &str, name: &str, reference: &str, cm_uid: &str| Accepted {
             schema: 2,
             gateway_uid: "gw-uid-1".into(),
             namespace: "app".into(),
-            name: "api".into(),
+            name: name.into(),
             kind: "HTTPRoute".into(),
-            uid: "rt-uid-1".into(),
-            reference: "plugin-cm/router.wasm".into(),
-            configmap_uid: "cm-uid-1".into(),
+            uid: uid.into(),
+            reference: reference.into(),
+            configmap_uid: cm_uid.into(),
             source: String::new(),
             format: crate::script::PluginFormat::Wasm,
-            source_b64: crate::script::encode_base64(&wasm),
-            artifact_url: String::new(),
-            artifact_sha256: String::new(),
-            config_json: Some(r#"{"mode":"canary"}"#.into()),
-            spec: RouteSpec {
-                parent_refs: vec![],
-                hostnames: vec![],
-                rules: vec![],
-            },
-            annotations: BTreeMap::new(),
-        };
-        let encoded = accepted
-            .encode_binary_data()
-            .expect("1 MiB Wasm gateway checkpoint should fit compressed");
-        let binary_data_json: serde_json::Map<String, serde_json::Value> = encoded
-            .into_iter()
-            .map(|(k, v)| (k, json!(crate::script::encode_base64(&v))))
-            .collect();
-
-        let mut resources = Resources::new();
-        resources.insert(
-            "Gateway".into(),
-            vec![Arc::new(
-                serde_json::from_value(json!({
-                    "apiVersion": "gateway.networking.k8s.io/v1",
-                    "kind": "Gateway",
-                    "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-uid-1"}
-                }))
-                .unwrap(),
-            )],
-        );
-        resources.insert(
-            "ConfigMap".into(),
-            vec![Arc::new(
-                serde_json::from_value(json!({
-                    "apiVersion": "v1",
-                    "kind": "ConfigMap",
-                    "metadata": {
-                        "name": name(&options, &accepted.uid),
-                        "namespace": options.publish_namespace,
-                        "labels": {LABEL: scope(&options)}
-                    },
-                    "binaryData": binary_data_json
-                }))
-                .unwrap(),
-            )],
-        );
-        let route: DynamicObject = serde_json::from_value(json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "HTTPRoute",
-            "metadata": {"name": "api", "namespace": "app", "uid": "rt-uid-1"}
-        }))
-        .unwrap();
-        let restored = restore(&resources, &options, &route, "HTTPRoute")
-            .expect("compressed Gateway checkpoint must restore");
-        assert!(restored == accepted);
-        assert_eq!(restored.decode_bytes().unwrap(), wasm);
-
-        // Legacy `data["accepted.json"]` checkpoint must also restore cleanly.
-        let legacy = Accepted {
-            schema: 2,
-            gateway_uid: "gw-uid-1".into(),
-            namespace: "app".into(),
-            name: "legacy".into(),
-            kind: "HTTPRoute".into(),
-            uid: "rt-uid-legacy".into(),
-            reference: "plugin-cm/router.rgl".into(),
-            configmap_uid: "cm-uid-2".into(),
-            source: "function on_request() return route.pass() end".into(),
-            format: crate::script::PluginFormat::Rgl,
             source_b64: String::new(),
             artifact_url: String::new(),
             artifact_sha256: String::new(),
@@ -482,30 +364,86 @@ mod tests {
             },
             annotations: BTreeMap::new(),
         };
+        let mut accepted = base_accepted("rt-uid-1", "api", "plugin-cm/router.wasm", "cm-uid-1");
+        accepted.source_b64 = crate::script::encode_base64(&wasm);
+        accepted.config_json = Some(r#"{"mode":"canary"}"#.into());
+        let encoded = accepted
+            .encode_binary_data()
+            .expect("1 MiB Wasm gateway checkpoint should fit compressed");
+        let binary_data_json: serde_json::Map<String, serde_json::Value> = encoded
+            .into_iter()
+            .map(|(k, v)| (k, json!(crate::script::encode_base64(&v))))
+            .collect();
+
+        let mut resources = Resources::new();
+        resources.insert(
+            "Gateway".into(),
+            vec![obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-uid-1"}
+            }))],
+        );
+        resources.insert(
+            "ConfigMap".into(),
+            vec![obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": name(&options, &accepted.uid),
+                    "namespace": options.publish_namespace,
+                    "labels": {LABEL: scope(&options)}
+                },
+                "binaryData": binary_data_json
+            }))],
+        );
+        let route_obj = |rname: &str, ruid: &str| {
+            (*obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": rname, "namespace": "app", "uid": ruid}
+            })))
+            .clone()
+        };
+        let restored = restore(
+            &resources,
+            &options,
+            &route_obj("api", "rt-uid-1"),
+            "HTTPRoute",
+        )
+        .expect("compressed Gateway checkpoint must restore");
+        assert!(restored == accepted);
+        assert_eq!(restored.decode_bytes().unwrap(), wasm);
+
+        // Legacy `data["accepted.json"]` checkpoint must also restore cleanly.
+        let mut legacy = base_accepted(
+            "rt-uid-legacy",
+            "legacy",
+            "plugin-cm/router.rgl",
+            "cm-uid-2",
+        );
+        legacy.format = crate::script::PluginFormat::Rgl;
+        legacy.source = "function on_request() return route.pass() end".into();
         resources.push(
             "ConfigMap",
-            Arc::new(
-                serde_json::from_value(json!({
-                    "apiVersion": "v1",
-                    "kind": "ConfigMap",
-                    "metadata": {
-                        "name": name(&options, &legacy.uid),
-                        "namespace": options.publish_namespace,
-                        "labels": {LABEL: scope(&options)}
-                    },
-                    "data": {crate::ingress::k8s::CHECKPOINT_DATA: serde_json::to_string(&legacy).unwrap()}
-                }))
-                .unwrap(),
-            ),
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": name(&options, &legacy.uid),
+                    "namespace": options.publish_namespace,
+                    "labels": {LABEL: scope(&options)}
+                },
+                "data": {crate::ingress::k8s::CHECKPOINT_DATA: serde_json::to_string(&legacy).unwrap()}
+            })),
         );
-        let legacy_route: DynamicObject = serde_json::from_value(json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "HTTPRoute",
-            "metadata": {"name": "legacy", "namespace": "app", "uid": "rt-uid-legacy"}
-        }))
-        .unwrap();
-        let restored_legacy = restore(&resources, &options, &legacy_route, "HTTPRoute")
-            .expect("legacy Gateway checkpoint must restore");
+        let restored_legacy = restore(
+            &resources,
+            &options,
+            &route_obj("legacy", "rt-uid-legacy"),
+            "HTTPRoute",
+        )
+        .expect("legacy Gateway checkpoint must restore");
         assert!(restored_legacy == legacy);
     }
 }

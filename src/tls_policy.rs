@@ -71,18 +71,40 @@ pub enum KxGroup {
 }
 
 impl KxGroup {
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "x25519mlkem768" => Ok(Self::X25519MLKEM768),
-            "secp256r1mlkem768" => Ok(Self::SecP256r1MLKEM768),
-            "secp384r1mlkem1024" => Ok(Self::SecP384r1MLKEM1024),
-            "mlkem768" => Ok(Self::MLKEM768),
-            "mlkem1024" => Ok(Self::MLKEM1024),
-            "x25519" => Ok(Self::X25519),
-            "secp256r1" | "p-256" | "prime256v1" => Ok(Self::SecP256r1),
-            "secp384r1" | "p-384" => Ok(Self::SecP384r1),
-            other => bail!("unsupported TLS key exchange group `{other}`"),
+    pub fn from_ascii_name(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("x25519mlkem768") {
+            Some(Self::X25519MLKEM768)
+        } else if trimmed.eq_ignore_ascii_case("secp256r1mlkem768") {
+            Some(Self::SecP256r1MLKEM768)
+        } else if trimmed.eq_ignore_ascii_case("secp384r1mlkem1024") {
+            Some(Self::SecP384r1MLKEM1024)
+        } else if trimmed.eq_ignore_ascii_case("mlkem768") {
+            Some(Self::MLKEM768)
+        } else if trimmed.eq_ignore_ascii_case("mlkem1024") {
+            Some(Self::MLKEM1024)
+        } else if trimmed.eq_ignore_ascii_case("x25519") {
+            Some(Self::X25519)
+        } else if trimmed.eq_ignore_ascii_case("secp256r1")
+            || trimmed.eq_ignore_ascii_case("p-256")
+            || trimmed.eq_ignore_ascii_case("prime256v1")
+        {
+            Some(Self::SecP256r1)
+        } else if trimmed.eq_ignore_ascii_case("secp384r1") || trimmed.eq_ignore_ascii_case("p-384")
+        {
+            Some(Self::SecP384r1)
+        } else {
+            None
         }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        Self::from_ascii_name(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported TLS key exchange group `{}`",
+                raw.trim().to_ascii_lowercase()
+            )
+        })
     }
 
     pub const fn is_pqc(self) -> bool {
@@ -468,23 +490,17 @@ impl CryptoCapabilities {
     }
 
     pub fn pqc_groups(&self) -> Vec<&'static str> {
-        let mut groups = Vec::new();
-        if self.openssl_x25519_mlkem768 {
-            groups.push("X25519MLKEM768");
-        }
-        if self.openssl_secp256r1_mlkem768 {
-            groups.push("SecP256r1MLKEM768");
-        }
-        if self.openssl_secp384r1_mlkem1024 {
-            groups.push("SecP384r1MLKEM1024");
-        }
-        if self.openssl_mlkem768 {
-            groups.push("MLKEM768");
-        }
-        if self.openssl_mlkem1024 {
-            groups.push("MLKEM1024");
-        }
-        groups
+        [
+            KxGroup::X25519MLKEM768,
+            KxGroup::SecP256r1MLKEM768,
+            KxGroup::SecP384r1MLKEM1024,
+            KxGroup::MLKEM768,
+            KxGroup::MLKEM1024,
+        ]
+        .into_iter()
+        .filter(|&g| self.supports_openssl_group(g))
+        .map(KxGroup::canonical_name)
+        .collect()
     }
 }
 
@@ -512,36 +528,11 @@ pub fn init_crypto_provider() {
 
 /// Normalize any OpenSSL or rustls group name to a bounded telemetry label (cardinality <= 9).
 pub fn normalize_kx_group_label(raw: &str) -> &'static str {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("x25519mlkem768") {
-        "X25519MLKEM768"
-    } else if trimmed.eq_ignore_ascii_case("secp256r1mlkem768") {
-        "SecP256r1MLKEM768"
-    } else if trimmed.eq_ignore_ascii_case("secp384r1mlkem1024") {
-        "SecP384r1MLKEM1024"
-    } else if trimmed.eq_ignore_ascii_case("mlkem768") {
-        "MLKEM768"
-    } else if trimmed.eq_ignore_ascii_case("mlkem1024") {
-        "MLKEM1024"
-    } else if trimmed.eq_ignore_ascii_case("x25519") {
-        "X25519"
-    } else if trimmed.eq_ignore_ascii_case("secp256r1")
-        || trimmed.eq_ignore_ascii_case("p-256")
-        || trimmed.eq_ignore_ascii_case("prime256v1")
-    {
-        "secp256r1"
-    } else if trimmed.eq_ignore_ascii_case("secp384r1") || trimmed.eq_ignore_ascii_case("p-384") {
-        "secp384r1"
-    } else {
-        "other"
-    }
+    KxGroup::from_ascii_name(raw).map_or("other", KxGroup::canonical_name)
 }
 
 pub fn is_pqc_group_label(normalized: &str) -> bool {
-    matches!(
-        normalized,
-        "X25519MLKEM768" | "SecP256r1MLKEM768" | "SecP384r1MLKEM1024" | "MLKEM768" | "MLKEM1024"
-    )
+    KxGroup::from_ascii_name(normalized).is_some_and(KxGroup::is_pqc)
 }
 
 pub fn rustls_group_label(group: NamedGroup) -> &'static str {

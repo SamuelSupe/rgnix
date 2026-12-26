@@ -15,7 +15,6 @@ use kube::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -321,18 +320,6 @@ impl State {
 }
 
 pub(crate) fn source_digest<T: Serialize>(source: &T, controls: &str) -> Result<String> {
-    use std::io::Write;
-    #[derive(Debug)]
-    struct HashWriter(Sha256);
-    impl Write for HashWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.update(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut value = serde_json::to_value(source)?;
     fn clean(value: &mut Value) {
         match value {
@@ -359,10 +346,10 @@ pub(crate) fn source_digest<T: Serialize>(source: &T, controls: &str) -> Result<
         }
     }
     clean(&mut value);
-    let mut out = std::io::BufWriter::with_capacity(8192, HashWriter(Sha256::new()));
-    serde_json::to_writer(&mut out, &(value, controls))?;
-    out.flush()?;
-    Ok(format!("{:x}", out.into_inner()?.0.finalize()))
+    crate::model::sha256_json_stream(|out| {
+        serde_json::to_writer(&mut *out, &(value, controls))?;
+        Ok(())
+    })
 }
 
 pub(crate) fn start(
@@ -428,11 +415,7 @@ pub(crate) fn start(
                 return;
             }
         }
-        let scope = format!(
-            "{:x}",
-            Sha256::digest(format!("{namespace}/{service}/{group}"))
-        )[..32]
-            .to_owned();
+        let scope = crate::ingress::k8s::short_digest(&format!("{namespace}/{service}/{group}"));
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -501,46 +484,39 @@ pub(crate) fn start(
     });
 }
 
-async fn list_active_pods(api: &Api<Pod>, selector: &str) -> Result<Vec<Pod>> {
-    let mut items = Vec::new();
-    let mut continue_token: Option<String> = None;
-    loop {
-        let mut params = ListParams::default()
-            .labels(selector)
-            .fields("status.phase!=Failed,status.phase!=Succeeded")
-            .limit(POD_LIST_PAGE_SIZE);
-        if let Some(token) = continue_token.take() {
-            params = params.continue_token(&token);
-        }
-        let page = api.list(&params).await?;
-        items.extend(page.items);
-        ensure!(
-            items.len() <= MAX_ACTIVE_PODS,
-            "replica reporting supports at most {MAX_ACTIVE_PODS} active selected Pods"
-        );
-        match page.metadata.continue_.filter(|t| !t.is_empty()) {
-            Some(next) => continue_token = Some(next),
-            None => return Ok(items),
-        }
-    }
+fn replica_lease_name(scope: &str, uid: &str) -> String {
+    format!(
+        "rgnix-replica-{}",
+        crate::ingress::k8s::short_digest(&format!("{scope}/{uid}"))
+    )
 }
 
-async fn list_fleet_leases(api: &Api<Lease>, label_selector: &str) -> Result<Vec<Lease>> {
+async fn list_paginated<K>(
+    api: &Api<K>,
+    label_selector: &str,
+    field_selector: Option<&str>,
+    page_size: u32,
+    max_items: usize,
+    overflow_msg: &str,
+) -> Result<Vec<K>>
+where
+    K: Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
     let mut items = Vec::new();
     let mut continue_token: Option<String> = None;
     loop {
         let mut params = ListParams::default()
             .labels(label_selector)
-            .limit(LEASE_LIST_PAGE_SIZE);
+            .limit(page_size);
+        if let Some(fields) = field_selector {
+            params = params.fields(fields);
+        }
         if let Some(token) = continue_token.take() {
             params = params.continue_token(&token);
         }
         let page = api.list(&params).await?;
         items.extend(page.items);
-        ensure!(
-            items.len() <= MAX_RETAINED_LEASES,
-            "too many retained replica Leases"
-        );
+        ensure!(items.len() <= max_items, "{overflow_msg}");
         match page.metadata.continue_.filter(|t| !t.is_empty()) {
             Some(next) => continue_token = Some(next),
             None => return Ok(items),
@@ -548,56 +524,70 @@ async fn list_fleet_leases(api: &Api<Lease>, label_selector: &str) -> Result<Vec
     }
 }
 
-async fn prune_expired_leases(
-    api: &Api<Lease>,
+fn expired_lease_candidates(
     leases: &[Lease],
     active_uids: &BTreeSet<&str>,
     own_lease_name: &str,
     now: i64,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    leases
+        .iter()
+        .filter(|lease| {
+            let lease_name = lease.name_any();
+            lease_name != own_lease_name
+                && lease_name.starts_with("rgnix-replica-")
+                && !lease
+                    .spec
+                    .as_ref()
+                    .and_then(|s| s.holder_identity.as_deref())
+                    .is_some_and(|uid| active_uids.contains(uid))
+                && lease
+                    .spec
+                    .as_ref()
+                    .and_then(|s| s.renew_time.as_ref())
+                    .is_none_or(|t| now.saturating_sub(t.0.timestamp()) > LEASE_PRUNE_AFTER_SECONDS)
+        })
+        .take(MAX_LEASE_PRUNES_PER_TICK)
+        .map(|lease| (lease.name_any(), lease.resource_version(), lease.uid()))
+        .collect()
+}
+
+async fn prune_expired_leases(
+    api: &Api<Lease>,
+    candidates: Vec<(String, Option<String>, Option<String>)>,
 ) {
-    let mut deleted = 0usize;
-    for lease in leases {
-        if deleted >= MAX_LEASE_PRUNES_PER_TICK {
-            break;
-        }
-        let lease_name = lease.name_any();
-        if lease_name == own_lease_name || !lease_name.starts_with("rgnix-replica-") {
-            continue;
-        }
-        let holder = lease
-            .spec
-            .as_ref()
-            .and_then(|s| s.holder_identity.as_deref());
-        if holder.is_some_and(|uid| active_uids.contains(uid)) {
-            continue;
-        }
-        let expired = lease
-            .spec
-            .as_ref()
-            .and_then(|s| s.renew_time.as_ref())
-            .is_none_or(|t| now.saturating_sub(t.0.timestamp()) > LEASE_PRUNE_AFTER_SECONDS);
-        if !expired {
-            continue;
-        }
-        let params = DeleteParams {
-            preconditions: Some(Preconditions {
-                resource_version: lease.resource_version(),
-                uid: lease.uid(),
-            }),
-            ..Default::default()
-        };
-        match api.delete(&lease_name, &params).await {
-            Ok(_) => deleted += 1,
-            Err(kube::Error::Api(e)) if matches!(e.code, 404 | 409) => {}
-            Err(kube::Error::Api(e)) if e.code == 403 => {
-                log::debug!("fleet expired Lease cleanup skipped (RBAC 403): {e}");
-                break;
-            }
-            Err(error) => {
-                log::warn!("fleet expired Lease cleanup {lease_name}: {error}");
-            }
-        }
+    use futures::{StreamExt, stream};
+    if candidates.is_empty() {
+        return;
     }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+        let mut deletes = stream::iter(candidates.into_iter().map(
+            |(lease_name, resource_version, uid)| async move {
+                let params = DeleteParams {
+                    preconditions: Some(Preconditions {
+                        resource_version,
+                        uid,
+                    }),
+                    ..Default::default()
+                };
+                let res = api.delete(&lease_name, &params).await;
+                (lease_name, res)
+            },
+        ))
+        .buffer_unordered(8);
+        while let Some((lease_name, result)) = deletes.next().await {
+            match result {
+                Ok(_) => {}
+                Err(kube::Error::Api(e)) if matches!(e.code, 404 | 409) => {}
+                Err(kube::Error::Api(e)) if e.code == 403 => {
+                    log::debug!("fleet expired Lease cleanup skipped (RBAC 403): {e}");
+                    break;
+                }
+                Err(error) => log::warn!("fleet expired Lease cleanup {lease_name}: {error}"),
+            }
+        }
+    })
+    .await;
 }
 
 async fn observe(
@@ -622,7 +612,15 @@ async fn observe(
         .collect::<Vec<_>>()
         .join(",");
     let pod_api = Api::<Pod>::namespaced(client.clone(), namespace);
-    let pod_items = list_active_pods(&pod_api, &selector).await?;
+    let pod_items = list_paginated(
+        &pod_api,
+        &selector,
+        Some("status.phase!=Failed,status.phase!=Succeeded"),
+        POD_LIST_PAGE_SIZE,
+        MAX_ACTIVE_PODS,
+        &format!("replica reporting supports at most {MAX_ACTIVE_PODS} active selected Pods"),
+    )
+    .await?;
     let own = pod_items
         .iter()
         .find(|p| p.name_any() == identity)
@@ -642,10 +640,7 @@ async fn observe(
         "replica report exceeds 192 KiB; staged rollout paused"
     );
     let api = Api::<Lease>::namespaced(client.clone(), namespace);
-    let name = format!(
-        "rgnix-replica-{}",
-        &format!("{:x}", Sha256::digest(format!("{scope}/{uid}")))[..32]
-    );
+    let name = replica_lease_name(scope, &uid);
     let previous = api.get_opt(&name).await?;
     ensure!(
         previous.as_ref().is_none_or(|l| l
@@ -683,59 +678,68 @@ async fn observe(
     } else {
         api.create(&PostParams::default(), &lease).await?;
     }
-    let lease_items = list_fleet_leases(&api, &format!("{LABEL}={scope}")).await?;
+    let lease_items = list_paginated(
+        &api,
+        &format!("{LABEL}={scope}"),
+        None,
+        LEASE_LIST_PAGE_SIZE,
+        MAX_RETAINED_LEASES,
+        "too many retained replica Leases",
+    )
+    .await?;
     let now = Utc::now().timestamp();
-    let active_pods: Vec<&Pod> = pod_items
-        .iter()
-        .filter(|p| {
-            p.metadata.deletion_timestamp.is_none()
-                && !p
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.phase.as_deref())
-                    .is_some_and(|v| v == "Failed" || v == "Succeeded")
-        })
-        .collect();
-    let active_uids: BTreeSet<&str> = active_pods
-        .iter()
-        .filter_map(|p| p.metadata.uid.as_deref())
-        .collect();
-    let lease_by_name: std::collections::HashMap<String, &Lease> = lease_items
-        .iter()
-        .map(|lease| (lease.name_any(), lease))
-        .collect();
-    let peers: Vec<_> = active_pods
-        .iter()
-        .map(|pod| {
-            let peer = pod.metadata.uid.as_deref().and_then(|uid| {
-                let expected_lease = format!(
-                    "rgnix-replica-{}",
-                    &format!("{:x}", Sha256::digest(format!("{scope}/{uid}")))[..32]
-                );
-                let lease = lease_by_name.get(&expected_lease)?;
-                let spec = lease.spec.as_ref()?;
-                if spec.holder_identity.as_deref() != Some(uid) {
-                    return None;
-                }
-                let text = lease.annotations().get(REPORT)?;
-                if text.len() > 192 * 1024 { return None; }
-                let peer: Report = serde_json::from_str(text).ok()?;
-                if peer.pod_uid != uid { return None; }
-                Some((peer, now.checked_sub(spec.renew_time.as_ref()?.0.timestamp())?))
-            });
-            let ready = pod.status.as_ref().and_then(|s| s.conditions.as_ref()).is_some_and(|cs| cs.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
-            let state = match &peer {
-                None => "missing",
-                Some((_, age)) if !(-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(age) => "stale",
-                Some((p, _)) if !ready || !p.ready => "unready",
-                Some((p, _)) if p.rejected > 0 => "rejected",
-                Some((p, _)) if p.local.desired_sha256.is_empty() || p.local.desired_sha256 != p.local.observed_sha256 => "reconciling",
-                Some((p, _)) if p.active_sha256 != report.active_sha256 || p.controls_sha256 != report.controls_sha256 || p.local.desired_sha256 != report.local.desired_sha256 => "drifted",
-                Some(_) => "converged",
-            };
-            json!({"pod":pod.name_any(),"uid":pod.uid(),"node":pod.spec.as_ref().and_then(|s|s.node_name.as_deref()),"state":state,"heartbeat_age_seconds":peer.as_ref().map(|(_, age)| *age),"report":peer.map(|(p,_)|p)})
-        }).collect();
-    prune_expired_leases(&api, &lease_items, &active_uids, &name, now).await;
+    let (peers, stale_leases) = {
+        let active_pods: Vec<&Pod> = pod_items
+            .iter()
+            .filter(|p| {
+                p.metadata.deletion_timestamp.is_none()
+                    && !p
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.phase.as_deref())
+                        .is_some_and(|v| v == "Failed" || v == "Succeeded")
+            })
+            .collect();
+        let active_uids: BTreeSet<&str> = active_pods
+            .iter()
+            .filter_map(|p| p.metadata.uid.as_deref())
+            .collect();
+        let lease_by_name: std::collections::HashMap<String, &Lease> = lease_items
+            .iter()
+            .map(|lease| (lease.name_any(), lease))
+            .collect();
+        let peers: Vec<_> = active_pods
+            .iter()
+            .map(|pod| {
+                let peer = pod.metadata.uid.as_deref().and_then(|uid| {
+                    let lease = lease_by_name.get(&replica_lease_name(scope, uid))?;
+                    let spec = lease.spec.as_ref()?;
+                    if spec.holder_identity.as_deref() != Some(uid) {
+                        return None;
+                    }
+                    let text = lease.annotations().get(REPORT)?;
+                    if text.len() > 192 * 1024 { return None; }
+                    let peer: Report = serde_json::from_str(text).ok()?;
+                    if peer.pod_uid != uid { return None; }
+                    Some((peer, now.checked_sub(spec.renew_time.as_ref()?.0.timestamp())?))
+                });
+                let ready = pod.status.as_ref().and_then(|s| s.conditions.as_ref()).is_some_and(|cs| cs.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+                let state = match &peer {
+                    None => "missing",
+                    Some((_, age)) if !(-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(age) => "stale",
+                    Some((p, _)) if !ready || !p.ready => "unready",
+                    Some((p, _)) if p.rejected > 0 => "rejected",
+                    Some((p, _)) if p.local.desired_sha256.is_empty() || p.local.desired_sha256 != p.local.observed_sha256 => "reconciling",
+                    Some((p, _)) if p.active_sha256 != report.active_sha256 || p.controls_sha256 != report.controls_sha256 || p.local.desired_sha256 != report.local.desired_sha256 => "drifted",
+                    Some(_) => "converged",
+                };
+                json!({"pod":pod.name_any(),"uid":pod.uid(),"node":pod.spec.as_ref().and_then(|s|s.node_name.as_deref()),"state":state,"heartbeat_age_seconds":peer.as_ref().map(|(_, age)| *age),"report":peer.map(|(p,_)|p)})
+            }).collect();
+        let stale_leases = expired_lease_candidates(&lease_items, &active_uids, &name, now);
+        (peers, stale_leases)
+    };
+    // Bound best-effort expired Lease GC so stalled DELETEs never fail fleet convergence.
+    prune_expired_leases(&api, stale_leases).await;
     let rollout_samples_truncated = peers
         .iter()
         .filter_map(|p| p["report"]["rollout_samples_truncated"].as_u64())
@@ -795,12 +799,7 @@ impl WaitOptions {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5));
         if let Some(ca_path) = &self.ca_file {
-            let pem = crate::controls::read_bounded(ca_path, 1024 * 1024)
-                .with_context(|| format!("read admin CA file {}", ca_path.display()))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                .context("invalid admin CA certificate bundle")?;
-            ensure!(!certs.is_empty(), "admin CA bundle has no certificates");
-            for cert in certs {
+            for cert in crate::controls::load_ca_certs(ca_path, "admin")? {
                 builder = builder.add_root_certificate(cert);
             }
         }
@@ -964,32 +963,35 @@ mod tests {
         report.local.observed_sha256 = desired.into();
     }
 
+    fn synced_rollout(
+        shared: &Shared,
+        owner: &str,
+        uid: &str,
+        policy: Policy,
+    ) -> (Arc<crate::rollout::State>, Progress) {
+        let state = shared
+            .rollouts
+            .get_for("HTTPRoute", owner, uid, policy.clone(), backend_map());
+        let progress = Progress {
+            revision: policy.revision,
+            policy_hash: state.policy_hash(),
+            stage: 0,
+            started_at: 100,
+            ..Default::default()
+        };
+        state
+            .sync_progress(Some(&serde_json::to_string(&progress).unwrap()))
+            .unwrap();
+        (state, progress)
+    }
+
     #[test]
     fn failed_publication_replica_reports_unready_and_rejected_peers_cannot_promote() {
         let leader = ready_shared(None);
         let failed = ready_shared(None);
         let policy = staged_policy("rev-1", 1);
-        let rollout = leader.rollouts.get_for(
-            "HTTPRoute",
-            "default/app",
-            "uid-1",
-            policy.clone(),
-            backend_map(),
-        );
-        let failed_rollout =
-            failed
-                .rollouts
-                .get_for("HTTPRoute", "default/app", "uid-1", policy, backend_map());
-        let progress = Progress {
-            revision: "rev-1".into(),
-            policy_hash: rollout.policy_hash(),
-            stage: 0,
-            started_at: 100,
-            ..Default::default()
-        };
-        let progress_json = serde_json::to_string(&progress).unwrap();
-        rollout.sync_progress(Some(&progress_json)).unwrap();
-        failed_rollout.sync_progress(Some(&progress_json)).unwrap();
+        let (rollout, progress) = synced_rollout(&leader, "default/app", "uid-1", policy.clone());
+        let (failed_rollout, _) = synced_rollout(&failed, "default/app", "uid-1", policy);
 
         assert!(!failed_rollout.completed("svc-canary", false, Duration::from_millis(5), 0));
         failed.reject_controller_publication("Gateway", &anyhow::anyhow!("invalid config"));
@@ -1297,30 +1299,9 @@ mod tests {
         let leader = ready_shared(Some(h1.clone()));
         let drifted = ready_shared(Some(h2.clone()));
         let policy = staged_policy("rev-drift", 4);
-        let leader_rollout = leader.rollouts.get_for(
-            "HTTPRoute",
-            "default/app",
-            "uid-drift",
-            policy.clone(),
-            backend_map(),
-        );
-        let drifted_rollout = drifted.rollouts.get_for(
-            "HTTPRoute",
-            "default/app",
-            "uid-drift",
-            policy,
-            backend_map(),
-        );
-        let progress = Progress {
-            revision: "rev-drift".into(),
-            policy_hash: leader_rollout.policy_hash(),
-            stage: 0,
-            started_at: 100,
-            ..Default::default()
-        };
-        let pj = serde_json::to_string(&progress).unwrap();
-        leader_rollout.sync_progress(Some(&pj)).unwrap();
-        drifted_rollout.sync_progress(Some(&pj)).unwrap();
+        let (leader_rollout, progress) =
+            synced_rollout(&leader, "default/app", "uid-drift", policy.clone());
+        let (drifted_rollout, _) = synced_rollout(&drifted, "default/app", "uid-drift", policy);
         for _ in 0..4 {
             assert!(!drifted_rollout.completed("svc-canary", false, Duration::from_millis(5), 0));
         }
@@ -1422,27 +1403,9 @@ mod tests {
                 .complete(Some("HTTPRoute qa/jwt generation 1: InvalidSecret".into()));
         }
         let policy = staged_policy("rev-multi-tenant", 4);
-        let leader_rollout = leader.rollouts.get_for(
-            "HTTPRoute",
-            "qa/release",
-            "uid-rel",
-            policy.clone(),
-            backend_map(),
-        );
-        let follower_rollout =
-            follower
-                .rollouts
-                .get_for("HTTPRoute", "qa/release", "uid-rel", policy, backend_map());
-        let progress = Progress {
-            revision: "rev-multi-tenant".into(),
-            policy_hash: leader_rollout.policy_hash(),
-            stage: 0,
-            started_at: 100,
-            ..Default::default()
-        };
-        let pj = serde_json::to_string(&progress).unwrap();
-        leader_rollout.sync_progress(Some(&pj)).unwrap();
-        follower_rollout.sync_progress(Some(&pj)).unwrap();
+        let (leader_rollout, progress) =
+            synced_rollout(&leader, "qa/release", "uid-rel", policy.clone());
+        let (follower_rollout, _) = synced_rollout(&follower, "qa/release", "uid-rel", policy);
         for _ in 0..4 {
             assert!(!follower_rollout.completed("svc-canary", false, Duration::from_millis(5), 0));
         }
@@ -1624,13 +1587,9 @@ mod tests {
         let deleted_leases = Arc::new(Mutex::new(Vec::<String>::new()));
         let queries_srv = seen_pod_queries.clone();
         let deletes_srv = deleted_leases.clone();
-        let scope =
-            format!("{:x}", Sha256::digest(b"edge/rgnix/gateway:edge/edge"))[..32].to_owned();
+        let scope = crate::ingress::k8s::short_digest("edge/rgnix/gateway:edge/edge");
         let own_uid = "uid-pod-0";
-        let own_lease_name = format!(
-            "rgnix-replica-{}",
-            &format!("{:x}", Sha256::digest(format!("{scope}/{own_uid}")))[..32]
-        );
+        let own_lease_name = replica_lease_name(&scope, own_uid);
         let expired_lease_name = "rgnix-replica-deadbeefdeadbeefdeadbeefdeadbeef".to_owned();
         let own_lease_srv = own_lease_name.clone();
         let expired_lease_srv = expired_lease_name.clone();
@@ -1830,6 +1789,53 @@ mod tests {
             *deleted_leases.lock().unwrap(),
             vec![expired_lease_name],
             "expected expired orphan Lease to be pruned"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn prune_expired_leases_bounds_stalled_delete_without_failing_caller() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Server intentionally stalls every Lease DELETE for 15s (exceeding the 2s prune cap).
+        let srv = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                });
+            }
+        });
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = kube::Client::try_from(config).unwrap();
+        let api: Api<Lease> = Api::namespaced(client, "edge");
+        let stale = Lease {
+            metadata: ObjectMeta {
+                name: Some("rgnix-replica-deadbeef".into()),
+                namespace: Some("edge".into()),
+                ..Default::default()
+            },
+            spec: Some(LeaseSpec {
+                holder_identity: Some("gone-uid".into()),
+                renew_time: Some(MicroTime(
+                    Utc::now() - k8s_openapi::chrono::TimeDelta::seconds(300),
+                )),
+                lease_duration_seconds: Some(20),
+                ..Default::default()
+            }),
+        };
+        let candidates = expired_lease_candidates(
+            &[stale],
+            &BTreeSet::new(),
+            "rgnix-replica-own",
+            Utc::now().timestamp(),
+        );
+        assert_eq!(candidates.len(), 1);
+        let started = std::time::Instant::now();
+        prune_expired_leases(&api, candidates).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "stalled Lease DELETE must be bounded by timeout, took {:?}",
+            started.elapsed()
         );
         srv.abort();
     }

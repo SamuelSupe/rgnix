@@ -531,12 +531,8 @@ enum DefenseCommand {
     },
     /// Query recent redacted forensic hit events from the live in-memory ring buffer.
     Events {
-        #[arg(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
-        #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
-        token_file: Option<PathBuf>,
-        #[arg(long)]
-        ca_file: Option<PathBuf>,
+        #[command(flatten)]
+        admin: AdminClientArgs,
         #[arg(long, default_value_t = 50)]
         limit: usize,
         #[arg(long)]
@@ -548,27 +544,29 @@ enum DefenseCommand {
     },
 }
 
+#[derive(clap::Args)]
+struct AdminClientArgs {
+    #[arg(long, default_value = "http://127.0.0.1:9090")]
+    admin_url: String,
+    #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+    #[arg(long)]
+    ca_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum DefenseTaintCommand {
     /// List top active tainted/trapped/banned sources.
     List {
-        #[arg(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
-        #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
-        token_file: Option<PathBuf>,
-        #[arg(long)]
-        ca_file: Option<PathBuf>,
+        #[command(flatten)]
+        admin: AdminClientArgs,
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
     /// Emergency untaint/unban a false-positive IP (or all entries) via Admin API.
     Clear {
-        #[arg(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
-        #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
-        token_file: Option<PathBuf>,
-        #[arg(long)]
-        ca_file: Option<PathBuf>,
+        #[command(flatten)]
+        admin: AdminClientArgs,
         #[arg(long)]
         ip: Option<String>,
         #[arg(long)]
@@ -648,21 +646,11 @@ fn main() -> Result<()> {
             let compiler = Compiler::new()?;
             let before = rgnix::config::load(&against, &compiler, 1)?;
             let after = rgnix::config::load(&config, &compiler, 1)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rgnix::diagnostics::preflight::diff(
-                    &before, &after
-                ))?
-            );
-            Ok(())
+            print_json(&rgnix::diagnostics::preflight::diff(&before, &after))
         }
         Command::Dump { config: path } => {
             let snapshot = config::load(&path, &Compiler::new()?, 1)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rgnix::diagnostics::describe(&snapshot))?
-            );
-            Ok(())
+            print_json(&rgnix::diagnostics::describe(&snapshot))
         }
         Command::Explain {
             config: path,
@@ -674,13 +662,9 @@ fn main() -> Result<()> {
             let listener = listener
                 .or_else(|| snapshot.listeners.first().map(|l| l.address))
                 .context("missing listener")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rgnix::diagnostics::explain(
-                    &snapshot, listener, &host, &uri
-                )?)?
-            );
-            Ok(())
+            print_json(&rgnix::diagnostics::explain(
+                &snapshot, listener, &host, &uri,
+            )?)
         }
         Command::Simulate {
             config: path,
@@ -693,17 +677,13 @@ fn main() -> Result<()> {
                 bytes.len() <= 1024 * 1024,
                 "simulation fixture exceeds 1 MiB"
             );
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&tokio::runtime::Runtime::new()?.block_on(
-                    rgnix::diagnostics::simulate(
-                        &snapshot,
-                        serde_json::from_slice(&bytes)?,
-                        live_auth,
-                    )
-                )?)?
-            );
-            Ok(())
+            print_json(
+                &tokio::runtime::Runtime::new()?.block_on(rgnix::diagnostics::simulate(
+                    &snapshot,
+                    serde_json::from_slice(&bytes)?,
+                    live_auth,
+                ))?,
+            )
         }
         Command::Compile { source, output } => {
             let text = script::read_source(&source)?;
@@ -845,8 +825,7 @@ fn main() -> Result<()> {
                 } else {
                     anyhow::bail!("provide --k8s-namespace, --manifest, or --admin-url");
                 };
-                println!("{}", serde_json::to_string_pretty(&contract)?);
-                Ok(())
+                print_json(&contract)
             }
             RglCommand::Verify {
                 source,
@@ -912,7 +891,7 @@ fn main() -> Result<()> {
                         })
                         .transpose()?,
                 })?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_json(&report)?;
                 anyhow::ensure!(report.ok, "RGL verification failed");
                 Ok(())
             }
@@ -930,8 +909,7 @@ fn main() -> Result<()> {
                     replicas,
                     timeout_seconds,
                 )?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
-                Ok(())
+                print_json(&res)
             }
         },
         Command::Check {
@@ -1029,22 +1007,24 @@ fn main() -> Result<()> {
     }
 }
 
+fn print_json(v: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
 fn parse_enum<T: serde::de::DeserializeOwned>(s: &str, lbl: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(s.to_ascii_lowercase()))
         .with_context(|| format!("invalid {lbl}"))
 }
 
 fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
+    use print_json as out;
     use rgnix::defense::{
         DefenseMode,
         cli::{self, PatchOp, WriteGuard},
         deception::DecoySpec,
         rules::{CustomRuleSpec, ExclusionSpec},
     };
-    fn out(v: &impl serde::Serialize) -> Result<()> {
-        println!("{}", serde_json::to_string_pretty(v)?);
-        Ok(())
-    }
     let (t, op) = match cmd {
         DefenseCommand::Inspect {
             k8s_namespace,
@@ -1185,28 +1165,21 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
         }
         DefenseCommand::Taint { command } => {
             let v = match command {
-                DefenseTaintCommand::List {
-                    admin_url,
-                    token_file,
-                    ca_file,
-                    limit,
-                } => cli::admin_taint_list(
-                    &admin_url,
-                    token_file.as_deref(),
-                    ca_file.as_deref(),
+                DefenseTaintCommand::List { admin, limit } => cli::admin_taint_list(
+                    &admin.admin_url,
+                    admin.token_file.as_deref(),
+                    admin.ca_file.as_deref(),
                     limit,
                 )?,
                 DefenseTaintCommand::Clear {
-                    admin_url,
-                    token_file,
-                    ca_file,
+                    admin,
                     ip,
                     route_hash,
                     all,
                 } => cli::admin_taint_clear(
-                    &admin_url,
-                    token_file.as_deref(),
-                    ca_file.as_deref(),
+                    &admin.admin_url,
+                    admin.token_file.as_deref(),
+                    admin.ca_file.as_deref(),
                     ip.as_deref(),
                     route_hash,
                     all,
@@ -1215,18 +1188,16 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
             return out(&v);
         }
         DefenseCommand::Events {
-            admin_url,
-            token_file,
-            ca_file,
+            admin,
             limit,
             route,
             action,
             ip,
         } => {
             return out(&cli::admin_defense_events(
-                &admin_url,
-                token_file.as_deref(),
-                ca_file.as_deref(),
+                &admin.admin_url,
+                admin.token_file.as_deref(),
+                admin.ca_file.as_deref(),
                 limit,
                 route.as_deref(),
                 action.as_deref(),

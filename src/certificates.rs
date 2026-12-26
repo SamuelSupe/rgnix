@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-struct FastBuildHasher {
+pub(crate) struct FastBuildHasher {
     seed: u64,
 }
 
@@ -23,7 +23,7 @@ impl Default for FastBuildHasher {
     }
 }
 
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
 
 impl FastHasher {
     const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -65,6 +65,16 @@ impl Hasher for FastHasher {
             self.mix(u64::from(last));
         }
     }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
 }
 
 impl BuildHasher for FastBuildHasher {
@@ -75,7 +85,7 @@ impl BuildHasher for FastBuildHasher {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 #[derive(Clone, Default)]
 pub(crate) struct TlsIndex {

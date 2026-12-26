@@ -1,12 +1,12 @@
 use crate::model::Certificate;
 use crate::runtime::{BackgroundService, ShutdownWatch};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use openssl::ssl::SslRef;
 use prometheus::{IntCounter, IntGauge, Registry};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub(crate) struct ReloadingCertificate {
@@ -61,16 +61,10 @@ impl ReloadingCertificate {
         cert: &std::path::Path,
         key: &std::path::Path,
     ) -> Result<([u8; 32], Certificate)> {
-        fn read(kind: &str, path: &std::path::Path) -> Result<Vec<u8>> {
-            let mut data = Vec::new();
-            std::fs::File::open(path)?
-                .take(1024 * 1024 + 1)
-                .read_to_end(&mut data)?;
-            ensure!(data.len() <= 1024 * 1024, "{kind} TLS file exceeds 1 MiB");
-            Ok(data)
-        }
-        let cert = read(kind, cert)?;
-        let key = read(kind, key)?;
+        let cert = crate::controls::read_bounded(cert, 1024 * 1024)
+            .map_err(|e| anyhow::anyhow!("{kind} TLS cert: {e}"))?;
+        let key = crate::controls::read_bounded(key, 1024 * 1024)
+            .map_err(|e| anyhow::anyhow!("{kind} TLS key: {e}"))?;
         let mut hash = Sha256::new();
         hash.update(&cert);
         hash.update(&key);

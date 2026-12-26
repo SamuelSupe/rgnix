@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -499,15 +499,7 @@ pub struct Gate {
 }
 
 fn build_ca_client(ca_path: &Path) -> Result<reqwest::Client> {
-    let pem = crate::controls::read_bounded(ca_path, 1024 * 1024)
-        .with_context(|| format!("read metric gate CA file {}", ca_path.display()))?;
-    let certs = reqwest::Certificate::from_pem_bundle(&pem)
-        .with_context(|| format!("invalid metric gate CA bundle {}", ca_path.display()))?;
-    ensure!(
-        !certs.is_empty(),
-        "metric gate CA bundle {} contains no certificates",
-        ca_path.display()
-    );
+    let certs = crate::controls::load_ca_certs(ca_path, "metric gate")?;
     crate::tls_policy::init_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .no_proxy()

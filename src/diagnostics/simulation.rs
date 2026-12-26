@@ -125,9 +125,15 @@ pub async fn simulate(
     let taint_table = crate::defense::taint::TaintTable::new(128);
     let mut permits = Vec::new();
     let mut results = Vec::new();
-    let auth_client = crate::upstream::Transport::default()
-        .client_builder()?
-        .build()?;
+    let auth_client = if live_auth && route.settings.security.external.is_some() {
+        Some(
+            crate::upstream::Transport::default()
+                .client_builder()?
+                .build()?,
+        )
+    } else {
+        None
+    };
     let tls = snapshot
         .listeners
         .iter()
@@ -154,14 +160,14 @@ pub async fn simulate(
             continue;
         }
         let mut held = Vec::new();
-        let admitted = async {
+        let admitted: std::result::Result<(), (u16, Option<&'static str>)> = async {
             if !route.settings.identity.allows(client)
                 || !route.settings.security.mtls.authorize(certificate.as_ref())
             {
-                return Err(403u16);
+                return Err((403, None));
             }
             if route.settings.max_body > 0 && input.body.len() as u64 > route.settings.max_body {
-                return Err(413);
+                return Err((413, None));
             }
             if let Some(quota) = route.tenant.as_ref().map(|t| t.quota.load_full()) {
                 if input.hold_permits
@@ -171,49 +177,56 @@ pub async fn simulate(
                         .count()
                         >= quota.max_inflight
                 {
-                    return Err(503);
+                    return Err((503, None));
                 }
-                limiter.acquire(
-                    "_namespace",
-                    &crate::traffic::Policy {
-                        rate: Some(crate::traffic::Rate {
-                            per_second: quota.requests_per_second,
-                            burst: quota.burst,
-                            key: crate::traffic::Key::Route,
-                        }),
-                        concurrency: None,
-                        external_rate: None,
-                    },
-                    &run,
-                    &run.claims,
-                )?;
+                limiter
+                    .acquire(
+                        "_namespace",
+                        &crate::traffic::Policy {
+                            rate: Some(crate::traffic::Rate {
+                                per_second: quota.requests_per_second,
+                                burst: quota.burst,
+                                key: crate::traffic::Key::Route,
+                            }),
+                            concurrency: None,
+                            external_rate: None,
+                        },
+                        &run,
+                        &run.claims,
+                    )
+                    .map_err(|s| (s, None))?;
             }
-            held.extend(limiter.acquire(
-                &route.id,
-                &route.settings.traffic.phase(true),
-                &run,
-                &run.claims,
-            )?);
+            held.extend(
+                limiter
+                    .acquire(
+                        &route.id,
+                        &route.settings.traffic.phase(true),
+                        &run,
+                        &run.claims,
+                    )
+                    .map_err(|s| (s, None))?,
+            );
             if let Some(jwt) = &route.settings.security.jwt {
                 let token = run
                     .headers
                     .get("authorization")
                     .and_then(|s| s.strip_prefix("Bearer "))
-                    .ok_or(401u16)?;
-                run.claims = jwt.verify_arc(token).map_err(|_| 401u16)?.into();
+                    .ok_or((401, None))?;
+                run.claims = jwt.verify_arc(token).map_err(|_| (401, None))?.into();
             }
             if let Some(auth) = &route.settings.security.external {
                 for name in &auth.response_headers {
                     run.headers.remove(name);
                 }
-                let identity = if live_auth {
-                    auth.authorize(&auth_client, &run, &input.path, None, None)
-                        .await?
+                let identity = if let Some(client) = &auth_client {
+                    auth.authorize(client, &run, &input.path, None, None)
+                        .await
+                        .map_err(|s| (s, None))?
                 } else if let Some(fixture) = &input.external_auth {
                     match fixture.status {
                         200..=299 => {}
-                        401 | 403 => return Err(fixture.status),
-                        _ => return Err(503),
+                        401 | 403 => return Err((fixture.status, None)),
+                        _ => return Err((503, None)),
                     }
                     fixture
                         .headers
@@ -222,7 +235,10 @@ pub async fn simulate(
                         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
                         .collect()
                 } else {
-                    return Err(424);
+                    return Err((
+                        424,
+                        Some("external_auth fixture required; use CLI --live-auth for a real auth call"),
+                    ));
                 };
                 run.headers.extend(identity);
             }
@@ -230,35 +246,37 @@ pub async fn simulate(
                 if let Some(fixture) = &input.external_rate_limit {
                     match fixture.code.as_str() {
                         "ok" => {}
-                        "over_limit" => return Err(429),
+                        "over_limit" => return Err((429, None)),
                         "error" => match ext.failure {
-                            crate::traffic::FailureMode::Closed => return Err(503),
+                            crate::traffic::FailureMode::Closed => return Err((503, None)),
                             crate::traffic::FailureMode::Open
                             | crate::traffic::FailureMode::Local => {}
                         },
-                        _ => return Err(400),
+                        _ => return Err((400, None)),
                     }
                 } else {
-                    return Err(424);
+                    return Err((424, Some("external_rate_limit fixture required")));
                 }
             }
-            held.extend(limiter.acquire(
-                &route.id,
-                &route.settings.traffic.phase(false),
-                &run,
-                &run.claims,
-            )?);
+            held.extend(
+                limiter
+                    .acquire(
+                        &route.id,
+                        &route.settings.traffic.phase(false),
+                        &run,
+                        &run.claims,
+                    )
+                    .map_err(|s| (s, None))?,
+            );
             Ok(())
         }
         .await;
         let mut result = json!({"route":route.id,"action":route.action,"normalized_path":path,"mode":"isolated admission and RGL simulation; upstream I/O is not executed","external_auth":if live_auth {"live"} else {"fixture"}});
-        if let Err(status) = admitted {
+        if let Err((status, detail)) = admitted {
             result["status"] = json!(status);
             result["admitted"] = json!(false);
-            if status == 424 {
-                result["error"] = json!(
-                    "external_auth fixture required; use CLI --live-auth for a real auth call"
-                );
+            if let Some(message) = detail {
+                result["error"] = json!(message);
             }
         } else {
             result["admitted"] = json!(true);

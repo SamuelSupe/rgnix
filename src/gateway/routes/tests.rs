@@ -1,5 +1,4 @@
 use super::*;
-use crate::model::{Action, Settings};
 use serde_json::json;
 
 #[test]
@@ -298,19 +297,7 @@ fn entry(id: &str, hostname: &str, matcher: serde_json::Value) -> Entry {
         grpc: false,
         order: ("2026-01-01".into(), "test".into(), id.into(), 0, 0),
         route_id: id.into(),
-        route: Arc::new(Route {
-            metrics: Default::default(),
-            id: id.into(),
-            namespace: None,
-            tenant: None,
-            rollout: None,
-            matcher: path,
-            action: Action::Unavailable,
-            settings: Settings::default(),
-            script: None,
-            plugin_config: None,
-            allowed_backends: Default::default(),
-        }),
+        route: Arc::new(Route::for_test(id, path)),
     }
 }
 #[test]
@@ -494,21 +481,9 @@ fn linear_route(
 #[test]
 fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let make_entry = |id: &str, matcher: Match, grpc: bool, rule_idx: usize| {
-        let pm = matcher.path_match(grpc).unwrap();
-        let route = Arc::new(Route {
-            id: id.into(),
-            metrics: Default::default(),
-            namespace: None,
-            tenant: None,
-            rollout: None,
-            matcher: pm,
-            action: crate::model::Action::Unavailable,
-            settings: Default::default(),
-            script: None,
-            plugin_config: None,
-            allowed_backends: Default::default(),
-        });
+    let make_entry = |id: &str, matcher: serde_json::Value, grpc: bool, rule_idx: usize| {
+        let matcher: Match = serde_json::from_value(matcher).unwrap();
+        let path = matcher.path_match(grpc).unwrap();
         Entry {
             hostname: "api.example.test".into(),
             matcher,
@@ -521,7 +496,7 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
                 0,
             ),
             route_id: id.into(),
-            route,
+            route: Arc::new(Route::for_test(id, path)),
         }
     };
     let mut routing = Routing {
@@ -531,72 +506,35 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
             entries: vec![
                 make_entry(
                     "prefix",
-                    Match {
-                        path: Some(Path {
-                            type_: "PathPrefix".into(),
-                            value: "/api".into(),
-                        }),
-                        ..Default::default()
-                    },
+                    json!({"path": {"type": "PathPrefix", "value": "/api"}}),
                     false,
                     0,
                 ),
                 make_entry(
                     "regex-path",
-                    Match {
-                        path: Some(Path {
-                            type_: "RegularExpression".into(),
-                            value: r"^/orders/[0-9]+$".into(),
-                        }),
-                        ..Default::default()
-                    },
+                    json!({"path": {"type": "RegularExpression", "value": r"^/orders/[0-9]+$"}}),
                     false,
                     1,
                 ),
                 make_entry(
                     "regex-header",
-                    Match {
-                        path: Some(Path {
-                            type_: "RegularExpression".into(),
-                            value: r"^/orders/[0-9]+$".into(),
-                        }),
-                        headers: vec![NamedMatch {
-                            type_: "RegularExpression".into(),
-                            name: "x-region".into(),
-                            value: r"^(us|eu)-.*$".into(),
-                        }],
-                        query_params: vec![NamedMatch {
-                            type_: "RegularExpression".into(),
-                            name: "ver".into(),
-                            value: r"^v[12]$".into(),
-                        }],
-                        ..Default::default()
-                    },
+                    json!({
+                        "path": {"type": "RegularExpression", "value": r"^/orders/[0-9]+$"},
+                        "headers": [{"type": "RegularExpression", "name": "x-region", "value": r"^(us|eu)-.*$"}],
+                        "queryParams": [{"type": "RegularExpression", "name": "ver", "value": r"^v[12]$"}]
+                    }),
                     false,
                     2,
                 ),
                 make_entry(
                     "exact",
-                    Match {
-                        path: Some(Path {
-                            type_: "Exact".into(),
-                            value: "/orders/999".into(),
-                        }),
-                        ..Default::default()
-                    },
+                    json!({"path": {"type": "Exact", "value": "/orders/999"}}),
                     false,
                     3,
                 ),
                 make_entry(
                     "grpc-regex",
-                    Match {
-                        method: Some(serde_json::json!({
-                            "type": "RegularExpression",
-                            "service": "^payments\\..*$",
-                            "method": "^Charge.*$"
-                        })),
-                        ..Default::default()
-                    },
+                    json!({"method": {"type": "RegularExpression", "service": "^payments\\..*$", "method": "^Charge.*$"}}),
                     true,
                     4,
                 ),
@@ -606,24 +544,22 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
     };
     routing.reindex();
 
-    let req = |path: &str, query: &str, hdrs: &[(&str, &str)]| {
-        let mut h = std::collections::BTreeMap::new();
-        for (k, v) in hdrs {
-            h.insert((*k).to_owned(), (*v).to_owned());
-        }
-        RequestData {
-            method: "GET".into(),
-            host: "api.example.test".into(),
-            path: path.into(),
-            query: query.into(),
-            headers: h.into(),
-            ..Default::default()
-        }
+    let req = |method: &str, path: &str, query: &str, hdrs: &[(&str, &str)]| RequestData {
+        method: method.into(),
+        host: "api.example.test".into(),
+        path: path.into(),
+        query: query.into(),
+        headers: hdrs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
+        ..Default::default()
     };
     // Exact beats RegularExpression
     assert_eq!(
         routing
-            .route(addr, &req("/orders/999", "", &[]))
+            .route(addr, &req("GET", "/orders/999", "", &[]))
             .unwrap()
             .id,
         "exact"
@@ -633,7 +569,7 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
         routing
             .route(
                 addr,
-                &req("/orders/42", "ver=v2", &[("x-region", "eu-west")])
+                &req("GET", "/orders/42", "ver=v2", &[("x-region", "eu-west")])
             )
             .unwrap()
             .id,
@@ -641,26 +577,81 @@ fn gateway_regex_path_header_query_and_grpc_follow_v161_precedence() {
     );
     // Plain regex matches when header/query don't match
     assert_eq!(
-        routing.route(addr, &req("/orders/42", "", &[])).unwrap().id,
+        routing
+            .route(addr, &req("GET", "/orders/42", "", &[]))
+            .unwrap()
+            .id,
         "regex-path"
     );
     // PathPrefix beats RegularExpression when both match
     assert_eq!(
-        routing.route(addr, &req("/api/v1", "", &[])).unwrap().id,
+        routing
+            .route(addr, &req("GET", "/api/v1", "", &[]))
+            .unwrap()
+            .id,
         "prefix"
     );
     // gRPC regex matching
-    let mut grpc_headers = std::collections::BTreeMap::new();
-    grpc_headers.insert(
-        "content-type".into(),
-        "Application/GRPC+proto; charset=utf-8".into(),
+    assert_eq!(
+        routing
+            .route(
+                addr,
+                &req(
+                    "POST",
+                    "/payments.v1.Billing/ChargeCard",
+                    "",
+                    &[("content-type", "Application/GRPC+proto; charset=utf-8")]
+                )
+            )
+            .unwrap()
+            .id,
+        "grpc-regex"
     );
-    let grpc_req = RequestData {
-        method: "POST".into(),
-        host: "api.example.test".into(),
-        path: "/payments.v1.Billing/ChargeCard".into(),
-        headers: grpc_headers.into(),
+}
+
+#[test]
+fn gateway_redirect_brackets_bare_ipv6_request_host() {
+    let policy = Policy {
+        listener_port: 8080,
+        redirect: Some(Redirect {
+            scheme: Some("https".into()),
+            hostname: None,
+            port: Some(8443),
+            path: None,
+            status_code: Some(301),
+        }),
         ..Default::default()
     };
-    assert_eq!(routing.route(addr, &grpc_req).unwrap().id, "grpc-regex");
+    let req = RequestData {
+        host: "2001:db8::1".into(),
+        path: "/v1/items".into(),
+        query: "a=1".into(),
+        ..Default::default()
+    };
+    let (status, loc) = policy
+        .location(
+            "/v1/items?a=1",
+            &req,
+            &PathMatch::GatewayPrefix("/".into()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(status, 301);
+    assert_eq!(loc, "https://[2001:db8::1]:8443/v1/items?a=1");
+
+    let default_port = Policy {
+        listener_port: 80,
+        redirect: Some(Redirect {
+            scheme: Some("https".into()),
+            hostname: None,
+            port: None,
+            path: None,
+            status_code: Some(302),
+        }),
+        ..Default::default()
+    };
+    let (_, loc2) = default_port
+        .location("/ok", &req, &PathMatch::GatewayPrefix("/".into()), false)
+        .unwrap();
+    assert_eq!(loc2, "https://[2001:db8::1]/ok?a=1");
 }

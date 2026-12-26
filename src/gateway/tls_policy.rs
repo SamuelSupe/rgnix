@@ -1,7 +1,6 @@
 use super::{
-    CONTROLLER, GROUP,
     controller::{Options, Resources},
-    references::{find, objects, text},
+    references::{ancestor_status, find, objects, text},
     status::{Update, condition},
 };
 use crate::upstream::Transport;
@@ -193,11 +192,23 @@ impl Policies {
                 } else {
                     "Backend TLS policy evaluated"
                 });
-            updates.push(Update::new("BackendTLSPolicy", object, json!({"ancestors":[{
-                "ancestorRef":{"group":GROUP,"kind":"Gateway","namespace":options.namespace,"name":options.name},
-                "controllerName":CONTROLLER,"conditions":[condition(object,"Accepted",accepted,reason,message),
-                    condition(object,"ResolvedRefs",ref_reason.is_none(),ref_reason.unwrap_or("ResolvedRefs"),message)]
-            }]})));
+            updates.push(Update::new(
+                "BackendTLSPolicy",
+                object,
+                ancestor_status(
+                    options,
+                    json!([
+                        condition(object, "Accepted", accepted, reason, message),
+                        condition(
+                            object,
+                            "ResolvedRefs",
+                            ref_reason.is_none(),
+                            ref_reason.unwrap_or("ResolvedRefs"),
+                            message
+                        )
+                    ]),
+                ),
+            ));
         }
         Self(targets)
     }
@@ -236,57 +247,39 @@ impl Policies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::references::test_fixtures::dyn_spec;
     use crate::tls_policy::{KxGroup, PqcMode, TlsPolicy};
-    use kube::core::DynamicObject;
-    use std::sync::Arc;
 
     #[test]
     fn backend_tls_policy_preserves_upstream_pqc_policy() {
         let mut resources = Resources::new();
         resources.insert(
             "Service".into(),
-            vec![Arc::new(
-                serde_json::from_value::<DynamicObject>(json!({
-                    "apiVersion": "v1",
-                    "kind": "Service",
-                    "metadata": {"name": "api", "namespace": "app"},
-                    "spec": {"ports": [{"name": "https", "port": 443}]}
-                }))
-                .unwrap(),
+            vec![dyn_spec(
+                "v1",
+                "Service",
+                "app",
+                "api",
+                json!({"ports": [{"name": "https", "port": 443}]}),
             )],
         );
         resources.insert(
             "BackendTLSPolicy".into(),
-            vec![Arc::new(
-                serde_json::from_value::<DynamicObject>(json!({
-                    "apiVersion": "gateway.networking.k8s.io/v1",
-                    "kind": "BackendTLSPolicy",
-                    "metadata": {"name": "api-tls", "namespace": "app"},
-                    "spec": {
-                        "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
-                        "validation": {
-                            "hostname": "api.internal.example.com",
-                            "wellKnownCACertificates": "System"
-                        }
+            vec![dyn_spec(
+                "gateway.networking.k8s.io/v1",
+                "BackendTLSPolicy",
+                "app",
+                "api-tls",
+                json!({
+                    "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+                    "validation": {
+                        "hostname": "api.internal.example.com",
+                        "wellKnownCACertificates": "System"
                     }
-                }))
-                .unwrap(),
+                }),
             )],
         );
-        let options = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec!["app".into()],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "test".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let options = Options::for_test();
         let mut updates = vec![];
         let policies = Policies::build(&resources, &options, &mut updates);
         let mut backend =

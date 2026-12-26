@@ -269,10 +269,7 @@ impl Admin {
                     json!({"error":"defense taint inspection requires global scope"}),
                 );
             }
-            let args: BTreeMap<_, _> =
-                url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-                    .into_owned()
-                    .collect();
+            let args = query_params(uri.query());
             return match session.req_header().method {
                 http::Method::GET => {
                     let limit = args
@@ -406,10 +403,7 @@ impl Admin {
             "/v1/history" if principal.global() => self.shared.history(),
             "/v1/history" => return (403, json!({"error":"history requires global scope"})),
             "/v1/defense/events" if principal.global() => {
-                let args: BTreeMap<_, _> =
-                    url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-                        .into_owned()
-                        .collect();
+                let args = query_params(uri.query());
                 let limit = args
                     .get("limit")
                     .and_then(|v| v.parse::<usize>().ok())
@@ -433,37 +427,7 @@ impl Admin {
                 );
             }
             "/v1/explain" => {
-                let args: BTreeMap<_, _> =
-                    url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-                        .into_owned()
-                        .collect();
-                let Some(listener) = args
-                    .get("listener")
-                    .and_then(|v| v.parse().ok())
-                    .or_else(|| snapshot.listeners.first().map(|l| l.address))
-                else {
-                    return (400, json!({"error":"missing listener"}));
-                };
-                let host = args.get("host").map_or("", String::as_str);
-                let path = args.get("path").map_or("/", String::as_str);
-                if !principal.global()
-                    && crate::proxy::normalized_path(path.split('?').next().unwrap_or("/"))
-                        .ok()
-                        .and_then(|path| current.route(listener, host, &path))
-                        .as_ref()
-                        .is_none_or(|r| !principal.route(r))
-                {
-                    return (403, json!({"error":"route is outside identity scope"}));
-                }
-                match explain(
-                    &snapshot,
-                    listener,
-                    args.get("host").map_or("", String::as_str),
-                    args.get("path").map_or("/", String::as_str),
-                ) {
-                    Ok(value) => value,
-                    Err(e) => return (400, json!({"error":e.to_string()})),
-                }
+                return explain_query(&current, &snapshot, principal, uri.query());
             }
             _ => return (404, json!({"error":"not found"})),
         };
@@ -560,6 +524,46 @@ fn backends(snapshot: &RuntimeSnapshot) -> Value {
             .collect::<BTreeMap<_, _>>()
     )
 }
+fn query_params(query: Option<&str>) -> BTreeMap<String, String> {
+    url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
+        .into_owned()
+        .collect()
+}
+
+fn explain_query(
+    current: &RuntimeSnapshot,
+    snapshot: &RuntimeSnapshot,
+    principal: &auth::Principal,
+    query: Option<&str>,
+) -> (u16, Value) {
+    let args = query_params(query);
+    let listener = match args.get("listener") {
+        Some(raw) => match raw.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(_) => return (400, json!({"error":"invalid listener parameter"})),
+        },
+        None => match snapshot.listeners.first() {
+            Some(l) => l.address,
+            None => return (400, json!({"error":"missing listener"})),
+        },
+    };
+    let host = args.get("host").map_or("", String::as_str);
+    let path = args.get("path").map_or("/", String::as_str);
+    if !principal.global()
+        && crate::proxy::normalized_path(path.split('?').next().unwrap_or("/"))
+            .ok()
+            .and_then(|p| current.route(listener, host, &p))
+            .as_ref()
+            .is_none_or(|r| !principal.route(r))
+    {
+        return (403, json!({"error":"route is outside identity scope"}));
+    }
+    match explain(snapshot, listener, host, path) {
+        Ok(value) => (200, value),
+        Err(e) => (400, json!({"error":e.to_string()})),
+    }
+}
+
 pub fn explain(
     snapshot: &RuntimeSnapshot,
     listener: SocketAddr,
@@ -599,4 +603,126 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
     .await
     .map_err(|_| (408, json!({"error":"request body deadline exceeded"})))??;
     serde_json::from_slice(&bytes).map_err(|_| (400, json!({"error":"invalid request JSON"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Listener, MirrorGuard, PathMatch, Route, VirtualHost};
+
+    #[tokio::test]
+    async fn simulation_honors_mirror_guard_append_header_and_rate_limit_424_reason() -> Result<()>
+    {
+        let addr: SocketAddr = "127.0.0.1:18091".parse()?;
+        let mut snap = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:18091", false)]);
+        snap.backends.insert(
+            "primary".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![],
+                false,
+                "primary.svc".into(),
+                "primary.svc".into(),
+            )),
+        );
+        let mut route = Route::for_test("app/demo:0", PathMatch::GatewayPrefix("/".into()));
+        let gw = crate::gateway::routes::Policy {
+            backends: vec![(Some("primary".into()), 1)],
+            mirror: Some(crate::gateway::routes::MirrorPolicy {
+                backend: Some("shadow".into()),
+                numerator: 1,
+                denominator: 1,
+            }),
+            ..Default::default()
+        };
+        route.settings.gateway = Some(gw);
+        route.settings.experiment.mirror_guard = Some(MirrorGuard {
+            max_body_bytes: 128 * 1024,
+            ..Default::default()
+        });
+        let route_arc = Arc::new(route);
+        let preview = outbound::Preview {
+            snapshot: &snap,
+            listener: addr,
+            route: &route_arc,
+            request: &RequestData {
+                method: "POST".into(),
+                host: "demo.test".into(),
+                path: "/".into(),
+                headers: BTreeMap::from([("x-forwarded-for".into(), "10.0.0.1".into())]).into(),
+                ..Default::default()
+            },
+            edits: &crate::script::Edits {
+                headers: vec![crate::script::HeaderOp::Append(
+                    "x-forwarded-for".into(),
+                    "10.0.0.2".into(),
+                )],
+                ..Default::default()
+            },
+            backend: None,
+            original_uri: "/",
+            original_peer: "10.0.0.1",
+            scheme: "http",
+            body_len: 100 * 1024,
+            sample: 0,
+        }
+        .finish()?;
+        assert_eq!(preview["mirror"]["eligible"], true);
+        assert_eq!(preview["headers"]["x-forwarded-for"], "10.0.0.1, 10.0.0.2");
+
+        // Missing external_rate_limit fixture must report external_rate_limit (not external_auth).
+        let mut rl_route = Route::for_test("app/rl:0", PathMatch::IngressPrefix("/".into()));
+        rl_route.settings.traffic.external_rate =
+            Some(crate::traffic::ExternalRateLimit::parse_args(&[
+                "http://rls.app.svc:8081",
+                "domain=demo",
+            ])?);
+        snap.hosts.push(VirtualHost {
+            listener: addr,
+            names: vec!["rl.test".into()],
+            default: true,
+            ingress: false,
+            routes: vec![Arc::new(rl_route)],
+            rewrites: vec![],
+        });
+        snap.reindex();
+        let sim_out = simulate(
+            &snap,
+            serde_json::from_value(json!({"host": "rl.test", "path": "/"})).unwrap(),
+            false,
+        )
+        .await?;
+        assert_eq!(sim_out["status"], 424);
+        assert!(
+            sim_out["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("external_rate_limit"),
+            "unexpected 424 detail: {sim_out}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explain_rejects_malformed_listener_query_parameter() {
+        let mut snap = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:18092", false)]);
+        snap.reindex();
+        let principal = auth::Principal {
+            name: "reader".into(),
+            role: auth::Role::Reader,
+            namespaces: None,
+        };
+        let (status, body) = explain_query(
+            &snap,
+            &snap,
+            &principal,
+            Some("listener=not-an-addr&host=example.test&path=/"),
+        );
+        assert_eq!(status, 400, "malformed listener must return 400: {body}");
+        let (ok_status, ok_body) =
+            explain_query(&snap, &snap, &principal, Some("host=example.test&path=/"));
+        assert_eq!(
+            ok_status, 200,
+            "omitted listener defaults to first: {ok_body}"
+        );
+    }
 }

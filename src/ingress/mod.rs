@@ -43,6 +43,22 @@ pub struct Options {
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
 }
+
+#[cfg(test)]
+impl Options {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            class: "rgnix".into(),
+            namespaces: vec![],
+            publish_namespace: "edge".into(),
+            publish_service: "rgnix".into(),
+            identity: "pod-0".into(),
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+        }
+    }
+}
 struct Stores {
     ingresses: Vec<Store<Ingress>>,
     classes: Store<IngressClass>,
@@ -139,36 +155,49 @@ where
     });
     store
 }
-fn observe_namespaced<K>(
+struct WatchScope {
     client: Client,
-    namespaces: &[String],
     changed: watch::Sender<()>,
     shutdown: crate::runtime::ShutdownWatch,
     telemetry: Arc<crate::telemetry::Telemetry>,
-) -> Vec<Store<K>>
-where
-    K: Clone
-        + Debug
-        + DeserializeOwned
-        + Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope>
-        + Send
-        + Sync
-        + 'static,
-{
-    if namespaces.is_empty() {
-        return vec![observe(Api::all(client), changed, shutdown, telemetry)];
+}
+impl WatchScope {
+    fn watch_all<K>(&self) -> Store<K>
+    where
+        K: Clone + Debug + DeserializeOwned + Resource<DynamicType = ()> + Send + Sync + 'static,
+    {
+        observe(
+            Api::all(self.client.clone()),
+            self.changed.clone(),
+            self.shutdown.clone(),
+            self.telemetry.clone(),
+        )
     }
-    namespaces
-        .iter()
-        .map(|ns| {
-            observe(
-                Api::namespaced(client.clone(), ns),
-                changed.clone(),
-                shutdown.clone(),
-                telemetry.clone(),
-            )
-        })
-        .collect()
+    fn watch_ns<K>(&self, namespaces: &[String]) -> Vec<Store<K>>
+    where
+        K: Clone
+            + Debug
+            + DeserializeOwned
+            + Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if namespaces.is_empty() {
+            return vec![self.watch_all()];
+        }
+        namespaces
+            .iter()
+            .map(|ns| {
+                observe(
+                    Api::namespaced(self.client.clone(), ns),
+                    self.changed.clone(),
+                    self.shutdown.clone(),
+                    self.telemetry.clone(),
+                )
+            })
+            .collect()
+    }
 }
 impl Stores {
     async fn ready(&self) -> Result<()> {
@@ -215,48 +244,19 @@ pub async fn run(
     if !with_controller.is_empty() && !with_controller.contains(&options.publish_namespace) {
         with_controller.push(options.publish_namespace.clone());
     }
+    let scope = WatchScope {
+        client: client.clone(),
+        changed: tx,
+        shutdown: shutdown.clone(),
+        telemetry: shared.telemetry.clone(),
+    };
     let stores = Stores {
-        ingresses: observe_namespaced(
-            client.clone(),
-            &options.namespaces,
-            tx.clone(),
-            shutdown.clone(),
-            shared.telemetry.clone(),
-        ),
-        classes: observe(
-            Api::all(client.clone()),
-            tx.clone(),
-            shutdown.clone(),
-            shared.telemetry.clone(),
-        ),
-        services: observe_namespaced(
-            client.clone(),
-            &with_controller,
-            tx.clone(),
-            shutdown.clone(),
-            shared.telemetry.clone(),
-        ),
-        slices: observe_namespaced(
-            client.clone(),
-            &options.namespaces,
-            tx.clone(),
-            shutdown.clone(),
-            shared.telemetry.clone(),
-        ),
-        secrets: observe_namespaced(
-            client.clone(),
-            &options.namespaces,
-            tx.clone(),
-            shutdown.clone(),
-            shared.telemetry.clone(),
-        ),
-        maps: observe_namespaced(
-            client.clone(),
-            &with_controller,
-            tx,
-            shutdown.clone(),
-            shared.telemetry.clone(),
-        ),
+        ingresses: scope.watch_ns(&options.namespaces),
+        classes: scope.watch_all(),
+        services: scope.watch_ns(&with_controller),
+        slices: scope.watch_ns(&options.namespaces),
+        secrets: scope.watch_ns(&options.namespaces),
+        maps: scope.watch_ns(&with_controller),
     };
     tokio::select! {_=shutdown.changed()=>return Ok(()),ready=stores.ready()=>ready?}
     let mut history = Arc::new(History::default());
@@ -275,41 +275,19 @@ pub async fn run(
         shared.telemetry.clone(),
         shutdown.clone(),
     ));
-    let (accepted_tx, mut accepted_rx) = watch::channel(BTreeMap::new());
+    let (accepted_tx, accepted_rx) = watch::channel(BTreeMap::new());
     let persist_options = options.clone();
-    let persist_telemetry = shared.telemetry.clone();
-    let mut persist_shutdown = shutdown.clone();
     let checkpoint_client = client.clone();
-    tokio::spawn(async move {
-        let client = checkpoint_client;
-        // Wait for a complete initial reconciliation before deleting obsolete checkpoints.
-        if accepted_rx.changed().await.is_err() {
-            return;
-        }
-        let mut ticker = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            let accepted = accepted_rx.borrow_and_update().clone();
-            let result = tokio::select! {
-                _=persist_shutdown.changed()=>break,
-                result=accepted_rx.changed()=>{
-                    if result.is_err() { break; }
-                    continue;
-                },
-                result=checkpoint::persist(client.clone(), &persist_options, &accepted)=>result,
-            };
-            let failed = result.is_err();
-            persist_telemetry.checkpoint_healthy.set(i64::from(!failed));
-            if failed {
-                persist_telemetry.checkpoint_errors.inc();
-                log::warn!("Ingress checkpoint persistence: {result:?}");
-            }
-            tokio::select! {
-                _=persist_shutdown.changed()=>break,
-                result=accepted_rx.changed()=>if result.is_err(){break;},
-                _=ticker.tick()=>{},
-            }
-        }
-    });
+    tokio::spawn(k8s::run_checkpoint_sync(
+        "Ingress",
+        accepted_rx,
+        shared.clone(),
+        shutdown.clone(),
+        move |accepted| {
+            let (client, options) = (checkpoint_client.clone(), persist_options.clone());
+            Box::pin(async move { checkpoint::persist(client, &options, &accepted).await })
+        },
+    ));
     let mut bootstrapped = false;
     let mut checkpoint_state_sent = false;
     let mut previous_input = None;
@@ -480,6 +458,19 @@ pub async fn run(
     }
 }
 
+fn push_diag(
+    out: &mut Vec<Diagnostic>,
+    ingress: &Arc<Ingress>,
+    reason: &'static str,
+    message: impl Into<String>,
+) {
+    out.push(Diagnostic {
+        ingress: ingress.clone(),
+        reason,
+        message: message.into(),
+    });
+}
+
 type Built = Result<(RuntimeSnapshot, Vec<Diagnostic>, Vec<Arc<Ingress>>)>;
 fn build(
     shared: &Shared,
@@ -512,14 +503,7 @@ fn build(
             .annotations()
             .get("ingressclass.kubernetes.io/is-default-class")
             .is_some_and(|s| s == "true");
-        resources.ingresses.sort_by_key(|i| {
-            (
-                i.creation_timestamp().is_none(),
-                i.creation_timestamp(),
-                i.namespace(),
-                i.name_any(),
-            )
-        });
+        resources::sort_ingresses(&mut resources.ingresses);
         let mut groups: BTreeMap<(std::net::SocketAddr, String), Vec<Arc<Route>>> = BTreeMap::new();
         let mut group_matchers: std::collections::HashMap<
             (std::net::SocketAddr, String),
@@ -556,11 +540,12 @@ fn build(
             let ns = ingress.namespace().unwrap_or_default();
             let quota = tenant_policy.and_then(|p| p.quota(&ns));
             if tenant_policy.is_some() && quota.is_none() {
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "NamespaceDenied",
-                    message: "namespace is not admitted by administrator policy".into(),
-                });
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "NamespaceDenied",
+                    "namespace is not admitted by administrator policy",
+                );
                 continue;
             }
             if let Some(quota) = quota {
@@ -582,30 +567,10 @@ fn build(
                     .get(&resource_uid)
                     .or_else(|| restored.as_ref().map(|a| &a.spec));
                 let counts = namespace_counts.entry(ns.clone()).or_default();
-                let references: Vec<_> = spec
-                    .default_backend
-                    .iter()
-                    .chain(
-                        spec.rules
-                            .iter()
-                            .flatten()
-                            .flat_map(|r| r.http.iter())
-                            .flat_map(|h| &h.paths)
-                            .map(|p| &p.backend),
-                    )
-                    .collect();
+                let references: Vec<_> = resources::ingress_backends(spec).collect();
                 let retained_references: Vec<_> = retained
                     .into_iter()
-                    .flat_map(|s| {
-                        s.default_backend.iter().chain(
-                            s.rules
-                                .iter()
-                                .flatten()
-                                .flat_map(|r| r.http.iter())
-                                .flat_map(|h| &h.paths)
-                                .map(|p| &p.backend),
-                        )
-                    })
+                    .flat_map(resources::ingress_backends)
                     .collect();
                 let route_count = references.len().max(retained_references.len());
                 let mut new_backends = BTreeSet::new();
@@ -674,11 +639,12 @@ fn build(
                         && !quota.allow_scripts)
                     || script_limit_exceeded
                 {
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "NamespaceQuota",
-                        message: "namespace ingress/route/backend/script ceiling exceeded".into(),
-                    });
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "NamespaceQuota",
+                        "namespace ingress/route/backend/script ceiling exceeded",
+                    );
                     continue;
                 }
                 counts.0 += 1;
@@ -720,6 +686,32 @@ fn build(
                     (!policy_values.is_empty() || history.accepted.contains_key(&uid))
                         .then(String::new)
                 });
+            let reject_plugin = |history: &mut History,
+                                 diagnostics: &mut Vec<Diagnostic>,
+                                 reuse_routes: &mut bool,
+                                 invalid: &mut bool,
+                                 reason: &'static str,
+                                 count_error: bool,
+                                 message: String|
+             -> Option<Arc<CompiledScript>> {
+                history.proposals.remove(&uid);
+                if !preview && count_error {
+                    shared.telemetry.reload_errors.inc();
+                }
+                push_diag(diagnostics, ingress, reason, message);
+                let previous = history.scripts.get(&uid).cloned();
+                *reuse_routes = previous.is_some();
+                if previous.is_none() {
+                    *invalid = true;
+                    push_diag(
+                        diagnostics,
+                        ingress,
+                        "UnrecoverablePlugin",
+                        "no accepted plugin version; route disabled",
+                    );
+                }
+                previous
+            };
             let script = if let Some(reference) = reference {
                 let script_source = if reference.is_empty() {
                     Some(Ok((
@@ -785,13 +777,12 @@ fn build(
                                     if error.is::<crate::script::PendingCompilation>()
                                         && !history.scripts.contains_key(&uid) =>
                                 {
-                                    diagnostics.push(Diagnostic {
-                                    ingress: ingress.clone(),
-                                    reason: "PendingRestore",
-                                    message:
-                                        "waiting for the accepted plugin before initial readiness"
-                                            .into(),
-                                });
+                                    push_diag(
+                                        &mut diagnostics,
+                                        ingress,
+                                        "PendingRestore",
+                                        "waiting for the accepted plugin before initial readiness",
+                                    );
                                 }
                                 Err(_) => {}
                             }
@@ -839,27 +830,15 @@ fn build(
                                     candidate.check_size()
                                 };
                                 if let Err(size_err) = size_check {
-                                    history.proposals.remove(&uid);
-                                    if !preview {
-                                        shared.telemetry.reload_errors.inc();
-                                    }
-                                    diagnostics.push(Diagnostic {
-                                        ingress: ingress.clone(),
-                                        reason: "InvalidPlugin",
-                                        message: format!("plugin rejected: {size_err:#}"),
-                                    });
-                                    let previous = history.scripts.get(&uid).cloned();
-                                    reuse_routes = previous.is_some();
-                                    if previous.is_none() {
-                                        invalid = true;
-                                        diagnostics.push(Diagnostic {
-                                            ingress: ingress.clone(),
-                                            reason: "UnrecoverablePlugin",
-                                            message: "no accepted plugin version; route disabled"
-                                                .into(),
-                                        });
-                                    }
-                                    previous
+                                    reject_plugin(
+                                        &mut history,
+                                        &mut diagnostics,
+                                        &mut reuse_routes,
+                                        &mut invalid,
+                                        "InvalidPlugin",
+                                        true,
+                                        format!("plugin rejected: {size_err:#}"),
+                                    )
                                 } else if preview || durable.as_ref() == Some(&candidate) {
                                     history.scripts.insert(uid.clone(), script.clone());
                                     history.accepted.insert(uid.clone(), candidate);
@@ -871,88 +850,64 @@ fn build(
                                     let previous = history.scripts.get(&uid).cloned();
                                     reuse_routes = previous.is_some();
                                     invalid = previous.is_none();
-                                    diagnostics.push(Diagnostic {
-                                    ingress: ingress.clone(),
-                                    reason: if invalid {
-                                        "UnrecoverablePlugin"
-                                    } else {
-                                        "PendingCheckpoint"
-                                    },
-                                    message:
-                                        "waiting for durable plugin checkpoint before publication"
-                                            .into(),
-                                });
+                                    push_diag(
+                                        &mut diagnostics,
+                                        ingress,
+                                        if invalid {
+                                            "UnrecoverablePlugin"
+                                        } else {
+                                            "PendingCheckpoint"
+                                        },
+                                        "waiting for durable plugin checkpoint before publication",
+                                    );
                                     previous
                                 }
                             }
                             Err(e) => {
-                                history.proposals.remove(&uid);
                                 let pending = e.is::<crate::script::PendingCompilation>();
-                                if !preview && !pending {
-                                    shared.telemetry.reload_errors.inc();
-                                }
-                                diagnostics.push(Diagnostic {
-                                    ingress: ingress.clone(),
-                                    reason: if pending {
+                                reject_plugin(
+                                    &mut history,
+                                    &mut diagnostics,
+                                    &mut reuse_routes,
+                                    &mut invalid,
+                                    if pending {
                                         "PendingCompilation"
                                     } else {
                                         "InvalidPlugin"
                                     },
-                                    message: format!("plugin rejected: {e:#}"),
-                                });
-                                let previous = history.scripts.get(&uid).cloned();
-                                reuse_routes = previous.is_some();
-                                if previous.is_none() {
-                                    invalid = true;
-                                    diagnostics.push(Diagnostic {
-                                        ingress: ingress.clone(),
-                                        reason: "UnrecoverablePlugin",
-                                        message: "no accepted plugin version; route disabled"
-                                            .into(),
-                                    });
-                                }
-                                previous
+                                    !pending,
+                                    format!("plugin rejected: {e:#}"),
+                                )
                             }
                         }
                     }
-                    Some(Err(err)) => {
-                        history.proposals.remove(&uid);
-                        if !preview {
-                            shared.telemetry.reload_errors.inc();
-                        }
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "InvalidPlugin",
-                            message: format!("plugin rejected: {err:#}"),
-                        });
-                        let previous = history.scripts.get(&uid).cloned();
-                        reuse_routes = previous.is_some();
-                        if previous.is_none() {
-                            invalid = true;
-                            diagnostics.push(Diagnostic {
-                                ingress: ingress.clone(),
-                                reason: "UnrecoverablePlugin",
-                                message: "no accepted plugin version; route disabled".into(),
-                            });
-                        }
-                        previous
-                    }
+                    Some(Err(err)) => reject_plugin(
+                        &mut history,
+                        &mut diagnostics,
+                        &mut reuse_routes,
+                        &mut invalid,
+                        "InvalidPlugin",
+                        true,
+                        format!("plugin rejected: {err:#}"),
+                    ),
                     None => {
                         invalid = true;
                         history.scripts.remove(&uid);
                         history.accepted.remove(&uid);
                         history.proposals.remove(&uid);
                         history.revoked.insert(uid.clone());
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "UnrecoverablePlugin",
-                            message: "plugin withdrawn; route disabled".into(),
-                        });
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "MissingPlugin",
-                            message: "plugin ConfigMap/key missing; routes disabled".into(),
-                        });
+                        push_diag(
+                            &mut diagnostics,
+                            ingress,
+                            "UnrecoverablePlugin",
+                            "plugin withdrawn; route disabled",
+                        );
+                        push_diag(
+                            &mut diagnostics,
+                            ingress,
+                            "MissingPlugin",
+                            "plugin ConfigMap/key missing; routes disabled",
+                        );
                         None
                     }
                 }
@@ -984,21 +939,23 @@ fn build(
                 && let Err(error) = ext.validate_kubernetes_namespace(&ns)
             {
                 invalid = true;
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "UnavailablePolicyResource",
-                    message: format!("route disabled: {error:#}"),
-                });
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "UnavailablePolicyResource",
+                    format!("route disabled: {error:#}"),
+                );
             }
             if let Err(error) =
                 policy::apply_resources(&mut settings, effective_policy, &resources, &backends, &ns)
             {
                 invalid = true;
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "UnavailablePolicyResource",
-                    message: format!("route disabled: {error:#}"),
-                });
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "UnavailablePolicyResource",
+                    format!("route disabled: {error:#}"),
+                );
             }
             if let Some(quota) = quota {
                 quota.constrain(&mut settings);
@@ -1011,11 +968,12 @@ fn build(
                     a.source_len() > limit || (!a.reference.is_empty() && !quota.allow_scripts)
                 }) {
                     invalid = true;
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "NamespaceQuota",
-                        message: "retained plugin exceeds administrator ceiling".into(),
-                    });
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "NamespaceQuota",
+                        "retained plugin exceeds administrator ceiling",
+                    );
                 }
             }
             let tenant = quota.map(|q| shared.tenants.tenant(&ns, q));
@@ -1025,11 +983,12 @@ fn build(
                 options.upload_temp_dir.as_deref(),
             ) {
                 invalid = true;
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "InvalidCachePolicy",
-                    message: error.to_string(),
-                });
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "InvalidCachePolicy",
+                    error.to_string(),
+                );
             }
             settings.identity.trusted = options.identity_policy.trusted.clone();
             settings.identity.header = options.identity_policy.header.clone();
@@ -1057,11 +1016,7 @@ fn build(
                 tenant_policy.and_then(|p| p.domains.as_ref()),
                 &mut domain_owners,
             ) {
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "DomainDenied",
-                    message: error.to_string(),
-                });
+                push_diag(&mut diagnostics, ingress, "DomainDenied", error.to_string());
                 continue;
             }
             let traffic = effective_policy
@@ -1080,11 +1035,12 @@ fn build(
                 Ok(None) => (None, Vec::new()),
                 Err(error) => {
                     invalid = true;
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "InvalidPolicy",
-                        message: format!("traffic policy rejected: {error:#}"),
-                    });
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "InvalidPolicy",
+                        format!("traffic policy rejected: {error:#}"),
+                    );
                     (None, Vec::new())
                 }
             };
@@ -1092,38 +1048,42 @@ fn build(
                 && quota.is_some_and(|q| !q.allow_mirroring)
             {
                 invalid = true;
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "NamespaceQuota",
-                    message: "administrator policy forbids mirroring".into(),
-                });
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "NamespaceQuota",
+                    "administrator policy forbids mirroring",
+                );
             }
             if !invalid {
                 match policy::parse_listener_tls_policy(effective_policy) {
                     Ok(Some(tls_policy)) => {
                         if tenant_policy.is_some() {
                             invalid = true;
-                            diagnostics.push(Diagnostic {
-                                ingress: ingress.clone(),
-                                reason: "InvalidTLSPolicy",
-                                message: "tenant Ingress cannot override cluster-wide listener TLS/PQC policy".into(),
-                            });
+                            push_diag(
+                                &mut diagnostics,
+                                ingress,
+                                "InvalidTLSPolicy",
+                                "tenant Ingress cannot override cluster-wide listener TLS/PQC policy",
+                            );
                         } else if let Err(error) = tls_policy.validate(false) {
                             invalid = true;
-                            diagnostics.push(Diagnostic {
-                                ingress: ingress.clone(),
-                                reason: "InvalidTLSPolicy",
-                                message: format!("route disabled: {error:#}"),
-                            });
+                            push_diag(
+                                &mut diagnostics,
+                                ingress,
+                                "InvalidTLSPolicy",
+                                format!("route disabled: {error:#}"),
+                            );
                         } else {
                             match &listener_tls_policy {
                                 Some(existing) if existing != &tls_policy => {
                                     invalid = true;
-                                    diagnostics.push(Diagnostic {
-                                        ingress: ingress.clone(),
-                                        reason: "TLSPolicyConflict",
-                                        message: "conflicting rgnix.io/ssl-pqc or rgnix.io/ssl-groups listener policy owned by an earlier Ingress".into(),
-                                    });
+                                    push_diag(
+                                        &mut diagnostics,
+                                        ingress,
+                                        "TLSPolicyConflict",
+                                        "conflicting rgnix.io/ssl-pqc or rgnix.io/ssl-groups listener policy owned by an earlier Ingress",
+                                    );
                                 }
                                 None => listener_tls_policy = Some(tls_policy),
                                 Some(_) => {}
@@ -1133,11 +1093,12 @@ fn build(
                     Ok(None) => {}
                     Err(error) => {
                         invalid = true;
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "InvalidTLSPolicy",
-                            message: format!("route disabled: {error:#}"),
-                        });
+                        push_diag(
+                            &mut diagnostics,
+                            ingress,
+                            "InvalidTLSPolicy",
+                            format!("route disabled: {error:#}"),
+                        );
                     }
                 }
             }
@@ -1151,11 +1112,12 @@ fn build(
                 if let Some(service) = &backend.service {
                     declared.push(service.clone())
                 } else {
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "UnsupportedBackend",
-                        message: "resource backends are unsupported".into(),
-                    });
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "UnsupportedBackend",
+                        "resource backends are unsupported",
+                    );
                 }
             }
             for rule in routing.rules.iter().flatten() {
@@ -1186,11 +1148,12 @@ fn build(
                     (Arc::new(backend), warning)
                 });
                 if let Some(message) = warning {
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "UnavailableBackend",
-                        message: message.clone(),
-                    });
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "UnavailableBackend",
+                        message.clone(),
+                    );
                 }
                 snapshot.backends.insert(key.clone(), backend.clone());
                 allowed.insert(alias, key);
@@ -1215,11 +1178,12 @@ fn build(
                         .map(String::as_str),
                 )
             {
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "InvalidRolloutProgress",
-                    message: error.to_string(),
-                });
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "InvalidRolloutProgress",
+                    error.to_string(),
+                );
             }
             if let Some(rollout) = &rollout
                 && ingress
@@ -1228,14 +1192,15 @@ fn build(
                     .is_some_and(|r| r == &rollout.policy.revision)
             {
                 rollout.force_rollback();
-                diagnostics.push(Diagnostic {
-                    ingress: ingress.clone(),
-                    reason: "TrafficRolledBack",
-                    message: format!(
+                push_diag(
+                    &mut diagnostics,
+                    ingress,
+                    "TrafficRolledBack",
+                    format!(
                         "traffic revision {} uses its fallback backend",
                         rollout.policy.revision
                     ),
-                });
+                );
             }
             let mut route_specs = vec![];
             if let Some(backend) = &routing.default_backend {
@@ -1265,11 +1230,12 @@ fn build(
                                 },
                         ),
                         _ => {
-                            diagnostics.push(Diagnostic {
-                                ingress: ingress.clone(),
-                                reason: "UnsupportedPath",
-                                message: format!("unsupported path type {}", path.path_type),
-                            });
+                            push_diag(
+                                &mut diagnostics,
+                                ingress,
+                                "UnsupportedPath",
+                                format!("unsupported path type {}", path.path_type),
+                            );
                             continue;
                         }
                     };
@@ -1318,18 +1284,15 @@ fn build(
                     let key = (listener.address, host.clone());
                     let seen = group_matchers.entry(key.clone()).or_default();
                     if !seen.insert(matcher.identity_key()) {
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "RouteConflict",
-                            message: if matches!(matcher, PathMatch::IngressDefault) {
-                                "default backend is owned by an earlier Ingress".into()
-                            } else {
-                                format!(
-                                    "route {host}{} is owned by an earlier Ingress",
-                                    matcher.path()
-                                )
-                            },
-                        });
+                        let msg = if matches!(matcher, PathMatch::IngressDefault) {
+                            "default backend is owned by an earlier Ingress".into()
+                        } else {
+                            format!(
+                                "route {host}{} is owned by an earlier Ingress",
+                                matcher.path()
+                            )
+                        };
+                        push_diag(&mut diagnostics, ingress, "RouteConflict", msg);
                     } else {
                         groups.entry(key).or_default().push(route.clone());
                     }
@@ -1341,11 +1304,12 @@ fn build(
                     let normalized = name.trim_end_matches('.').to_ascii_lowercase();
                     if normalized.is_empty() || !crate::gateway::routes::valid_hostname(&normalized)
                     {
-                        diagnostics.push(Diagnostic {
-                            ingress: ingress.clone(),
-                            reason: "InvalidTLS",
-                            message: format!("invalid TLS host {name:?} ignored"),
-                        });
+                        push_diag(
+                            &mut diagnostics,
+                            ingress,
+                            "InvalidTLS",
+                            format!("invalid TLS host {name:?} ignored"),
+                        );
                     } else {
                         valid_hosts.push(normalized);
                     }
@@ -1362,13 +1326,14 @@ fn build(
                         if cert_names.insert((*listener, name.clone())) {
                             true
                         } else {
-                            diagnostics.push(Diagnostic {
-                                ingress: ingress.clone(),
-                                reason: "TLSConflict",
-                                message: format!(
+                            push_diag(
+                                &mut diagnostics,
+                                ingress,
+                                "TLSConflict",
+                                format!(
                                     "TLS host {name} is owned by an earlier Ingress declaration"
                                 ),
-                            });
+                            );
                             false
                         }
                     })
@@ -1397,22 +1362,23 @@ fn build(
                 let certificate = if invalid {
                     // Fail closed on TLS when Ingress policy annotations are invalid so
                     // an invalid mTLS configuration cannot silently downgrade to Mode::Off.
-                    diagnostics.push(Diagnostic {
-                        ingress: ingress.clone(),
-                        reason: "InvalidTLS",
-                        message: "TLS host disabled because Ingress policy annotations are invalid"
-                            .into(),
-                    });
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "InvalidTLS",
+                        "TLS host disabled because Ingress policy annotations are invalid",
+                    );
                     None
                 } else {
                     match cert {
                         Ok(cert) => Some(Arc::new(cert)),
                         Err(e) => {
-                            diagnostics.push(Diagnostic {
-                                ingress: ingress.clone(),
-                                reason: "InvalidTLS",
-                                message: format!("TLS host disabled: {e:#}"),
-                            });
+                            push_diag(
+                                &mut diagnostics,
+                                ingress,
+                                "InvalidTLS",
+                                format!("TLS host disabled: {e:#}"),
+                            );
                             None
                         }
                     }

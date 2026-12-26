@@ -7,7 +7,7 @@ use crate::{
         routes::{Entry, ListenerRoutes, Policy, Routing},
         spec::{Match as RouteMatch, NamedMatch, PathModifier as PathRewrite},
     },
-    model::{Action, PathMatch, Route, Settings, VirtualHost},
+    model::{Action, PathMatch, Route, VirtualHost},
     routing::Index,
     script::RequestData,
 };
@@ -15,22 +15,12 @@ use serde_json::json;
 use std::{cmp::Ordering, collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 fn dummy_route(id: &str, matcher: PathMatch) -> Arc<Route> {
-    Arc::new(Route {
-        id: id.into(),
-        matcher,
-        action: Action::Return {
-            status: 200,
-            text: id.into(),
-        },
-        settings: Settings::default(),
-        script: None,
-        plugin_config: None,
-        allowed_backends: BTreeMap::new(),
-        namespace: None,
-        tenant: None,
-        rollout: None,
-        metrics: Default::default(),
-    })
+    let mut route = Route::for_test(id, matcher);
+    route.action = Action::Return {
+        status: 200,
+        text: id.into(),
+    };
+    Arc::new(route)
 }
 
 fn linear_vhost_route(

@@ -114,14 +114,7 @@ impl Resources {
                 })
         });
         // Timestamped cluster Ingresses strictly sort ahead of untimestamped drafts (CE-20).
-        self.ingresses.sort_by_key(|i| {
-            (
-                i.creation_timestamp().is_none(),
-                i.creation_timestamp(),
-                i.namespace(),
-                i.name_any(),
-            )
-        });
+        sort_ingresses(&mut self.ingresses);
         let mut services = BTreeSet::new();
         let mut secrets = BTreeSet::new();
         let mut maps = BTreeSet::new();
@@ -222,16 +215,32 @@ impl Resources {
     }
 }
 
-fn service_dependencies(spec: &IngressSpec, ns: &str, names: &mut BTreeSet<(String, String)>) {
-    let backends = spec.default_backend.iter().chain(
+pub(super) fn sort_ingresses(ingresses: &mut [Arc<k8s_openapi::api::networking::v1::Ingress>]) {
+    ingresses.sort_by_key(|i| {
+        (
+            i.creation_timestamp().is_none(),
+            i.creation_timestamp(),
+            i.namespace(),
+            i.name_any(),
+        )
+    });
+}
+
+pub(super) fn ingress_backends(
+    spec: &IngressSpec,
+) -> impl Iterator<Item = &k8s_openapi::api::networking::v1::IngressBackend> {
+    spec.default_backend.iter().chain(
         spec.rules
             .iter()
             .flatten()
             .flat_map(|r| r.http.iter())
             .flat_map(|h| &h.paths)
             .map(|p| &p.backend),
-    );
-    for service in backends.filter_map(|b| b.service.as_ref()) {
+    )
+}
+
+fn service_dependencies(spec: &IngressSpec, ns: &str, names: &mut BTreeSet<(String, String)>) {
+    for service in ingress_backends(spec).filter_map(|b| b.service.as_ref()) {
         names.insert((ns.into(), service.name.clone()));
     }
 }
@@ -291,16 +300,7 @@ mod tests {
 
     #[test]
     fn prepare_digest_detects_in_place_configmap_binary_data_updates() {
-        let options = Options {
-            class: "rgnix".into(),
-            namespaces: vec![],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "test".into(),
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-        };
+        let options = Options::for_test();
         let make_resources = |wasm_bytes: &[u8], rv: &str| {
             let class = Arc::new(
                 serde_json::from_value(json!({
