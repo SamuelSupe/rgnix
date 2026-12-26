@@ -59,6 +59,7 @@ nav:
       - 性能与复现: performance.md
       - PGO 构建: pgo.md
   - 版本发布:
+      - v2.1.2: releases/v2.1.2.md
       - v2.1.1: releases/v2.1.1.md
       - v2.1.0: releases/v2.1.0.md
       - v2.0.0: releases/v2.0.0.md

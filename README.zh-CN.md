@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v2.1.1.zh-CN.md"><img src="https://img.shields.io/badge/version-v2.1.1-0f766e" alt="v2.1.1"></a>
+  <a href="docs/releases/v2.1.2.zh-CN.md"><img src="https://img.shields.io/badge/version-v2.1.2-0f766e" alt="v2.1.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -67,7 +67,7 @@
 
 ## 3 分钟快速上手
 
-在 [v2.1.1 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.1) 下载 Linux amd64/arm64 二进制包、双 AI Agent 插件包（`rgnix-traffic-experiment-plugin.tar.gz` 与 `rgnix-waf-defense-plugin.tar.gz`）及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:2.1.1`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `2.1.1`。[安装与校验](docs/install-binary.md) · [v2.1.1 发布说明](docs/releases/v2.1.1.zh-CN.md) · [WAF 与主动蜜罐指南](docs/waf-honeypot.zh-CN.md) · [Agent 原生网关指南](docs/agent-gateway.zh-CN.md)
+在 [v2.1.2 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.2) 下载 Linux amd64/arm64 二进制包、双 AI Agent 插件包（`rgnix-traffic-experiment-plugin.tar.gz` 与 `rgnix-waf-defense-plugin.tar.gz`）及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:2.1.2`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `2.1.2`。[安装与校验](docs/install-binary.md) · [v2.1.2 发布说明](docs/releases/v2.1.2.zh-CN.md) · [WAF 与主动蜜罐指南](docs/waf-honeypot.zh-CN.md) · [Agent 原生网关指南](docs/agent-gateway.zh-CN.md)
 
 ### 方式一：Kubernetes Gateway API（流量实验 + 内建 WAF 与主动蜜罐）
 
@@ -79,7 +79,7 @@ kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_routepolicies.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.1.1 -n edge --create-namespace \
+  --version 2.1.2 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -251,7 +251,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.zh-CN.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](https://samuelsupe.github.io/rgnix/zh/route-policy/#wasm-plugin-delivery) |
-| **性能与发布** | [v2.1.1 发布说明](docs/releases/v2.1.1.zh-CN.md) · [v2.1.0 发布说明](docs/releases/v2.1.0.zh-CN.md) · [v2.0.0 发布说明](docs/releases/v2.0.0.zh-CN.md) · [v1.1.0 发布说明](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 2.0 指南](docs/upgrade-2.0.zh-CN.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) |
+| **性能与发布** | [v2.1.2 发布说明](docs/releases/v2.1.2.zh-CN.md) · [v2.1.1 发布说明](docs/releases/v2.1.1.zh-CN.md) · [v2.1.0 发布说明](docs/releases/v2.1.0.zh-CN.md) · [v2.0.0 发布说明](docs/releases/v2.0.0.zh-CN.md) · [v1.1.0 发布说明](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 2.0 指南](docs/upgrade-2.0.zh-CN.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.zh-CN.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

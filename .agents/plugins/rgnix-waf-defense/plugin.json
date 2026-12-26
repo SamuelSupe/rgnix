@@ -1,7 +1,7 @@
 {
   "name": "rgnix-waf-defense",
   "displayName": "rgnix WAF & Active Honeypot Defense",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "SecOps bundle for operating rgnix's built-in Fast-Path OWASP WAF, active honeypot/decoy deception, dual-scope TTL taint tracking, canary virtual patching, and emergency untaint via rgnix MCP.",
   "logo": "assets/logo.svg",
   "author": {

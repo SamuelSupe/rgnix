@@ -1,6 +1,6 @@
 # 生产验收与发布门禁
 
-[v2.1.1 发布说明](releases/v2.1.1.md)列出本次稳定性、安全与数据面性能优化（基于 v2.1.0 内建高速 OWASP WAF 与主动蜜罐防御子系统）以及升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.1.1+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v2.1.2 发布说明](releases/v2.1.2.md)列出本次生产级逻辑加固、Z3 形式化验证修复、架构模块化重构与数据面性能优化（基于 v2.1.0 内建高速 OWASP WAF 与主动蜜罐防御子系统）以及升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.1.2+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
 吞吐量实测、Cachegrind 指令数基线与 Kubernetes 长测摘要见[性能记录与复现](performance.md)以及 [v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)；历史测试结果请结合对应构建、硬件与负载条件解读。
 

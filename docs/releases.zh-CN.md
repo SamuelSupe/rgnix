@@ -1,6 +1,6 @@
 # 发行流程与签名
 
-当前稳定版为 [v2.1.1](releases/v2.1.1.md)。可以[下载 Linux 安装包、Helm Chart、双 AI Agent 插件包和校验文件](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.1)，也可以查看[该标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.1.1+event%3Apush)。
+当前稳定版为 [v2.1.2](releases/v2.1.2.md)。可以[下载 Linux 安装包、Helm Chart、双 AI Agent 插件包和校验文件](https://github.com/SamuelSupe/rgnix/releases/tag/v2.1.2)，也可以查看[该标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.1.2+event%3Apush)。
 
 `Release` 工作流会构建 Linux amd64 和 arm64 原生安装包、多平台容器镜像、OCI Helm Chart 以及可移植的 `rgnix-traffic-experiment-plugin.tar.gz` 与 `rgnix-waf-defense-plugin.tar.gz` AI Agent 插件包。
 
