@@ -152,7 +152,7 @@ pub(crate) fn prepare(
             .unwrap()
             .route(proxy.listener, route);
         for (name, value, always) in &prepared.response_headers {
-            if *always || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&ctx.status) {
+            if *always || crate::proxy::ADD_HEADER_STATUSES.contains(&ctx.status) {
                 let value = value.expand(ctx, "")?;
                 if !value.is_empty() {
                     response.headers_mut().append(name.clone(), value);
@@ -189,6 +189,62 @@ pub(crate) fn prepare(
     }
     *response = Response::from_parts(head, body);
     Ok(())
+}
+
+pub(super) fn opened_non_file_reply(
+    opened: static_files::Opened,
+    path: &str,
+    query: Option<&str>,
+) -> Result<static_files::StaticFile, Box<Response<Payload>>> {
+    match opened {
+        static_files::Opened::File(file) => Ok(file),
+        static_files::Opened::Status(status) => Err(Box::new(reply(status, String::new(), None))),
+        static_files::Opened::NotFound => Err(Box::new(reply(404, "not found\n".into(), None))),
+        static_files::Opened::Forbidden => Err(Box::new(reply(403, "forbidden\n".into(), None))),
+        static_files::Opened::Directory => {
+            let query = query.unwrap_or("");
+            let q = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            };
+            Err(Box::new(reply(
+                301,
+                String::new(),
+                Some(format!("{}/{q}", crate::proxy::encode_path(path))),
+            )))
+        }
+    }
+}
+
+pub(super) fn static_file_body(
+    file: std::fs::File,
+    start: u64,
+    length: u64,
+    empty: bool,
+    sendfile: bool,
+    initial: Option<Bytes>,
+) -> Payload {
+    if empty {
+        Payload::Full(Full::new(Bytes::new()))
+    } else if let Some(initial) = initial {
+        Payload::Full(Full::new(initial))
+    } else if cfg!(target_os = "linux") && sendfile {
+        #[cfg(target_os = "linux")]
+        {
+            Payload::SendFile(hyper::ext::SendFile {
+                file: Arc::new(file),
+                offset: start,
+                length,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unreachable!()
+        }
+    } else {
+        super::buffering::file_payload_std(file, start, length, ())
+    }
 }
 
 pub(super) async fn file(
@@ -229,49 +285,23 @@ pub(super) async fn file(
     .await
     .map_err(|e| error(500, e.to_string()))?
     .map_err(|_| error(500, "file access failed"))?;
-    let file = match opened {
-        static_files::Opened::File(file) => file,
-        static_files::Opened::Status(status) => return Ok(reply(status, String::new(), None)),
-        static_files::Opened::NotFound => return Ok(reply(404, "not found\n".into(), None)),
-        static_files::Opened::Forbidden => return Ok(reply(403, "forbidden\n".into(), None)),
-        static_files::Opened::Directory => {
-            let query = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
-            let query = if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{query}")
-            };
-            return Ok(reply(
-                301,
-                String::new(),
-                Some(format!("{}/{query}", crate::proxy::encode_path(&path))),
-            ));
-        }
+    let query = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
+    let file = match opened_non_file_reply(opened, &path, Some(query)) {
+        Ok(file) => file,
+        Err(resp) => return Ok(*resp),
     };
     let selected = static_files::select(&file, &ctx.request.headers)?;
     let empty = ctx.request.method == "HEAD"
         || selected.response.status == http::StatusCode::NOT_MODIFIED
         || selected.length == 0;
-    let body = if empty {
-        Payload::Full(Full::new(Bytes::new()))
-    } else if cfg!(target_os = "linux") && sendfile {
-        #[cfg(target_os = "linux")]
-        {
-            Payload::SendFile(hyper::ext::SendFile {
-                file: Arc::new(file.file),
-                offset: selected.start,
-                length: selected.length,
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            unreachable!()
-        }
-    } else if let Some(initial) = initial {
-        Payload::Full(Full::new(initial))
-    } else {
-        super::buffering::file_payload_std(file.file, selected.start, selected.length, ())
-    };
+    let body = static_file_body(
+        file.file,
+        selected.start,
+        selected.length,
+        empty,
+        sendfile,
+        initial,
+    );
     let mut response = Response::new(body);
     *response.status_mut() = selected.response.status;
     *response.headers_mut() = selected.response.headers.clone();

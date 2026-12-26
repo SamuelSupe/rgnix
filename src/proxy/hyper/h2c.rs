@@ -166,23 +166,20 @@ pub(crate) fn upgrade(
         parts.version = http::Version::HTTP_2;
         parts.extensions.insert(InitialBodyReceived);
         // Preserve trailers as well as bytes when replaying the bounded body.
-        // Keep bodiless GET/HEAD requests end-of-stream so chunked TE is never injected.
+        // Keep trailer-less bodies as Payload::Full to preserve exact Content-Length
+        // without injecting chunked Transfer-Encoding or boxing a StreamBody.
         let trailers = collected.trailers().cloned();
         let bytes = collected.to_bytes();
-        let payload = if bytes.is_empty() && trailers.is_none() {
-            Payload::Full(http_body_util::Full::new(Bytes::new()))
-        } else {
+        let payload = if let Some(trailers) = trailers {
             let frames = std::iter::once(Ok::<_, super::body::BoxError>(hyper::body::Frame::data(
                 bytes,
             )))
-            .chain(
-                trailers
-                    .into_iter()
-                    .map(|h| Ok(hyper::body::Frame::trailers(h))),
-            );
+            .chain(std::iter::once(Ok(hyper::body::Frame::trailers(trailers))));
             Payload::Stream(Box::pin(http_body_util::StreamBody::new(
                 futures::stream::iter(frames),
             )))
+        } else {
+            Payload::Full(http_body_util::Full::new(bytes))
         };
         let request = Request::from_parts(parts, payload);
         // Isolate HTTP/2 stream-state mutation until the upgrade succeeds so a non-2xx
@@ -225,17 +222,18 @@ pub(crate) fn upgrade(
         super::request::strip_hop_headers(&mut parts.headers);
         let response = Arc::new(Mutex::new(Some(Response::from_parts(parts, body))));
         let task_state = state.clone();
+        let preface_timeout = super::tls::handshake_timeout(header_timeout);
         let task = tokio::spawn(async move {
             let result = async {
-            let upgraded = tokio::time::timeout(Duration::from_secs(10), downstream).await??;
+            let upgraded = tokio::time::timeout(preface_timeout, downstream).await??;
             task_state.multiplexed.store(true, Ordering::Relaxed);
             let mut stream = hyper_util::rt::TokioIo::new(upgraded);
             let mut preface = [0; 24];
-            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut preface)).await??;
+            tokio::time::timeout(preface_timeout, stream.read_exact(&mut preface)).await??;
             if &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return Err("invalid HTTP/2 preface".into()); }
             let stream = super::h2_headers::HeaderIo::new(
                 Prefixed { prefix: Bytes::from(initial), stream }, header_timeout, Some(task_state.failure.clone()),
-            );
+            ).with_shared_block(task_state.h2_header_block.clone());
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 let listener = listener.clone(); let state = task_state.clone();
                 let first = if request.headers().get("x-rgnix-upgrade-initial").is_some_and(|v| v.as_bytes() == marker.as_bytes()) {

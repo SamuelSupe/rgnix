@@ -114,26 +114,29 @@ impl ServerSession {
     }
 }
 
+fn box_quic_keys(keys: rustls::quic::Keys) -> Keys {
+    Keys {
+        header: KeyPair {
+            local: Box::new(keys.local.header),
+            remote: Box::new(keys.remote.header),
+        },
+        packet: KeyPair {
+            local: Box::new(keys.local.packet),
+            remote: Box::new(keys.remote.packet),
+        },
+    }
+}
+
 impl crypto::Session for ServerSession {
     fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
-        let keys = self.suite.keys(
+        box_quic_keys(self.suite.keys(
             dst_cid,
             match side {
                 Side::Client => rustls::Side::Client,
                 Side::Server => rustls::Side::Server,
             },
             self.version,
-        );
-        Keys {
-            header: KeyPair {
-                local: Box::new(keys.local.header),
-                remote: Box::new(keys.remote.header),
-            },
-            packet: KeyPair {
-                local: Box::new(keys.local.packet),
-                remote: Box::new(keys.remote.packet),
-            },
-        }
+        ))
     }
 
     fn handshake_data(&self) -> Option<Box<dyn Any>> {
@@ -221,16 +224,7 @@ impl crypto::Session for ServerSession {
                 keys
             }
         };
-        Some(Keys {
-            header: KeyPair {
-                local: Box::new(keys.local.header),
-                remote: Box::new(keys.remote.header),
-            },
-            packet: KeyPair {
-                local: Box::new(keys.local.packet),
-                remote: Box::new(keys.remote.packet),
-            },
-        })
+        Some(box_quic_keys(keys))
     }
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
@@ -308,7 +302,9 @@ pub(super) fn derive_max_idle_timeout(
             .keepalive
             .max(s.read_timeout)
             .max(s.send_timeout)
-            .max(s.client_header_timeout);
+            .max(s.client_header_timeout)
+            .max(s.client_body_timeout)
+            .max(s.write_timeout);
         if let Some(gw) = &s.gateway {
             if let Some(req) = gw.timeouts.request {
                 route_max = route_max.max(req);
@@ -386,11 +382,15 @@ pub(super) fn config(
         builder.with_no_client_auth()
     };
     let mut tls = builder.with_cert_resolver(Arc::new(Certificates { certificates, keys }));
-    // TLS state is reused only while certificate, SNI and client-CA policy match.
-    // Credential changes invalidate previous tickets, and connection/request paths
-    // revalidate peer identity against the active host policy. Never allow 0-RTT.
-    tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
-    tls.send_tls13_tickets = 2;
+    // Match TCP TLS mTLS policy: disable session tickets/resumption on listeners
+    // with any mTLS host so client certificates are freshly verified per handshake.
+    if has_mtls {
+        tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        tls.send_tls13_tickets = 0;
+    } else {
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
+        tls.send_tls13_tickets = 2;
+    }
     tls.max_early_data_size = 0;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = ServerCrypto::new(tls)?;
@@ -426,30 +426,41 @@ mod tests {
         (model_cert, roots)
     }
 
-    async fn quic_handshake_pair(
-        server_policy: TlsPolicy,
-        client_policy: TlsPolicy,
-    ) -> anyhow::Result<NamedGroup> {
-        let (cert, roots) = test_cert_and_root();
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    fn test_tls_snapshot(
+        addr: SocketAddr,
+        tls_policy: TlsPolicy,
+        cert: Option<crate::model::Certificate>,
+    ) -> (crate::model::Listener, crate::model::RuntimeSnapshot) {
         let listener = crate::model::Listener {
             address: addr,
             tls: true,
             http2: true,
             proxy_protocol: false,
             proxy_trusted: vec![],
-            tls_policy: server_policy,
+            tls_policy,
         };
         let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-        snapshot.certificates.push(crate::model::TlsHost {
-            listener: addr,
-            name: "localhost".into(),
-            ingress: false,
-            default: true,
-            certificate: Some(Arc::new(cert)),
-            client_auth: crate::security::mtls::Policy::default(),
-        });
+        if let Some(cert) = cert {
+            snapshot.certificates.push(crate::model::TlsHost {
+                listener: addr,
+                name: "localhost".into(),
+                ingress: false,
+                default: true,
+                certificate: Some(Arc::new(cert)),
+                client_auth: crate::security::mtls::Policy::default(),
+            });
+        }
         snapshot.reindex();
+        (listener, snapshot)
+    }
+
+    async fn quic_handshake_pair(
+        server_policy: TlsPolicy,
+        client_policy: TlsPolicy,
+    ) -> anyhow::Result<NamedGroup> {
+        let (cert, roots) = test_cert_and_root();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (listener, snapshot) = test_tls_snapshot(addr, server_policy, Some(cert));
         let server_cfg = config(
             snapshot.tls_names(addr).unwrap().clone(),
             &listener,
@@ -534,24 +545,7 @@ mod tests {
     fn h3_initial_keys_rejects_unsupported_quic_version_without_panic() {
         let (cert, _) = test_cert_and_root();
         let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let listener = crate::model::Listener {
-            address: addr,
-            tls: true,
-            http2: true,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: TlsPolicy::default(),
-        };
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-        snapshot.certificates.push(crate::model::TlsHost {
-            listener: addr,
-            name: "localhost".into(),
-            ingress: false,
-            default: true,
-            certificate: Some(Arc::new(cert)),
-            client_auth: crate::security::mtls::Policy::default(),
-        });
-        snapshot.reindex();
+        let (listener, snapshot) = test_tls_snapshot(addr, TlsPolicy::default(), Some(cert));
         let hosts = snapshot.tls_names(addr).unwrap().clone();
         let provider = listener.tls_policy.rustls_provider().unwrap();
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -574,15 +568,7 @@ mod tests {
     #[test]
     fn derive_quic_idle_timeout_follows_configured_route_timeouts() {
         let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let listener = crate::model::Listener {
-            address: addr,
-            tls: true,
-            http2: true,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: TlsPolicy::default(),
-        };
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener]);
+        let (_, mut snapshot) = test_tls_snapshot(addr, TlsPolicy::default(), None);
         // No routes -> defaults to 75s.
         assert_eq!(
             derive_max_idle_timeout(&snapshot, addr, true),

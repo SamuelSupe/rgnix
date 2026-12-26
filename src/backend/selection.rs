@@ -126,6 +126,39 @@ impl Backend {
         swrr_choose_vec(&mut pool.swrr_subsets[0].1, eligible)
     }
 
+    fn ready_excluding(
+        &self,
+        pool: &Pool,
+        excluded: &[SocketAddr],
+    ) -> (Vec<(Endpoint, Arc<State>)>, bool) {
+        let mut ready = Vec::with_capacity(pool.endpoints.len());
+        let mut expires = None;
+        for entry in pool.endpoints.iter() {
+            if !excluded.contains(&entry.0.address) && self.ready(entry, &mut expires) {
+                ready.push(entry.clone());
+            }
+        }
+        let equal_weights = ready.first().is_some_and(|(first, _)| {
+            first.weight > 0 && ready.iter().all(|(e, _)| e.weight == first.weight)
+        });
+        (ready, equal_weights)
+    }
+
+    fn choose_excluding<'a>(
+        &self,
+        pool: &mut Pool,
+        eligible: &'a [(Endpoint, Arc<State>)],
+        equal_weights: bool,
+        key: &str,
+    ) -> Option<&'a (Endpoint, Arc<State>)> {
+        let revision = self.counters.health_revision.load(Ordering::Acquire);
+        if matches!(self.options.balance, Balance::RoundRobin) {
+            self.swrr_choose_subset(pool, eligible, revision)
+        } else {
+            self.choose_eligible(eligible, equal_weights, None, key)
+        }
+    }
+
     pub fn replace_lease_excluding(
         self: &Arc<Self>,
         mut current: Lease,
@@ -133,20 +166,8 @@ impl Backend {
         excluded: &[SocketAddr],
     ) -> std::result::Result<Lease, Lease> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let endpoints = pool
-            .endpoints
-            .iter()
-            .filter(|(e, _)| !excluded.contains(&e.address))
-            .cloned()
-            .collect::<Vec<_>>();
-        let revision = self.counters.health_revision.load(Ordering::Acquire);
-        let selection = Selection::new(self, &endpoints, revision);
-        let chosen = if matches!(self.options.balance, Balance::RoundRobin) {
-            self.swrr_choose_subset(&mut pool, &selection.endpoints, revision)
-        } else {
-            self.choose(&selection, key)
-        };
-        let Some(chosen) = chosen else {
+        let (eligible, equal_weights) = self.ready_excluding(&pool, excluded);
+        let Some(chosen) = self.choose_excluding(&mut pool, &eligible, equal_weights, key) else {
             return Err(current);
         };
         chosen.1.active.inc_slot(current.slot);
@@ -172,19 +193,8 @@ impl Backend {
             return self.select(key);
         }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let endpoints = pool
-            .endpoints
-            .iter()
-            .filter(|(e, _)| !excluded.contains(&e.address))
-            .cloned()
-            .collect::<Vec<_>>();
-        let revision = self.counters.health_revision.load(Ordering::Acquire);
-        let selection = Selection::new(self, &endpoints, revision);
-        let chosen = if matches!(self.options.balance, Balance::RoundRobin) {
-            self.swrr_choose_subset(&mut pool, &selection.endpoints, revision)?
-        } else {
-            self.choose(&selection, key)?
-        };
+        let (eligible, equal_weights) = self.ready_excluding(&pool, excluded);
+        let chosen = self.choose_excluding(&mut pool, &eligible, equal_weights, key)?;
         self.lease(chosen)
     }
     pub fn select(self: &Arc<Self>, key: &str) -> Option<Lease> {
@@ -315,7 +325,21 @@ impl Backend {
         selection: &'a Selection,
         key: &str,
     ) -> Option<&'a (Endpoint, Arc<State>)> {
-        let eligible = &selection.endpoints;
+        self.choose_eligible(
+            &selection.endpoints,
+            selection.equal_weights,
+            Some(&selection.hash_cache),
+            key,
+        )
+    }
+
+    fn choose_eligible<'a>(
+        &self,
+        eligible: &'a [(Endpoint, Arc<State>)],
+        equal_weights: bool,
+        hash_cache: Option<&[HashCacheShard; HASH_CACHE_SHARDS]>,
+        key: &str,
+    ) -> Option<&'a (Endpoint, Arc<State>)> {
         if eligible.is_empty() {
             return None;
         }
@@ -344,9 +368,10 @@ impl Backend {
             }
             Balance::Hash(_) | Balance::Sticky(_) => {
                 let shard = hash_cache_shard(key);
-                if eligible.len() > 1
+                if let Some(cache_shards) = hash_cache
+                    && eligible.len() > 1
                     && key.len() <= 256
-                    && let Some(&idx) = selection.hash_cache[shard]
+                    && let Some(&idx) = cache_shards[shard]
                         .0
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
@@ -357,7 +382,7 @@ impl Backend {
                 let mut prefix = Sha256::new();
                 prefix.update(key.as_bytes());
                 prefix.update([0]);
-                let chosen_idx = if selection.equal_weights {
+                let chosen_idx = if equal_weights {
                     // For equal positive weights, -ln((u + 1) / (2^64 + 1)) / w is strictly
                     // decreasing in u, so minimizing score is identical to maximizing u.
                     eligible
@@ -374,8 +399,11 @@ impl Backend {
                         .min_by(|(_, a), (_, b)| a.total_cmp(b))
                         .map(|(idx, _)| idx)?
                 };
-                if eligible.len() > 1 && key.len() <= 256 {
-                    let mut cache = selection.hash_cache[shard]
+                if let Some(cache_shards) = hash_cache
+                    && eligible.len() > 1
+                    && key.len() <= 256
+                {
+                    let mut cache = cache_shards[shard]
                         .0
                         .write()
                         .unwrap_or_else(|e| e.into_inner());

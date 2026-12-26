@@ -73,6 +73,43 @@ pub(crate) fn validate_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Builds a validated upstream `http://` or `https://` URL targeting `address`
+/// and `uri`, verifying that TLS `server_name` is either a valid DNS hostname or
+/// an IP literal matching `address.ip()` and contains no URL userinfo.
+pub(crate) fn endpoint_url(
+    tls: bool,
+    server_name: &str,
+    address: std::net::SocketAddr,
+    uri: &str,
+) -> Result<String> {
+    if !tls {
+        return Ok(format!("http://{address}{uri}"));
+    }
+    let host = match server_name.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            ensure!(
+                ip == address.ip(),
+                "TLS server_name IP mismatches target endpoint"
+            );
+            match ip {
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+            }
+        }
+        Err(_) => {
+            validate_server_name(server_name)?;
+            server_name.to_owned()
+        }
+    };
+    let formatted = format!("https://{host}:{}{uri}", address.port());
+    let parsed = url::Url::parse(&formatted)?;
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "upstream URL must not contain userinfo"
+    );
+    Ok(formatted)
+}
+
 impl Transport {
     pub fn set_identity(&mut self, cert: String, key: String) -> Result<()> {
         ensure!(

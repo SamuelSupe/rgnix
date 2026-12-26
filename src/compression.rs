@@ -5,15 +5,28 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const MAX_CONCURRENT_BROTLI: usize = 64;
+const DEFAULT_MAX_CONCURRENT_BROTLI: usize = 64;
 static ACTIVE_BROTLI: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn max_concurrent_brotli() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("RGNIX_MAX_CONCURRENT_BROTLI")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_BROTLI)
+    })
+}
 
 pub(crate) struct BrotliPermit;
 impl BrotliPermit {
     pub(crate) fn try_acquire() -> Option<Self> {
+        let limit = max_concurrent_brotli();
         let mut cur = ACTIVE_BROTLI.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_CONCURRENT_BROTLI {
+            if cur >= limit {
                 return None;
             }
             match ACTIVE_BROTLI.compare_exchange_weak(
@@ -351,7 +364,7 @@ pub(crate) fn selected_encoding(
         return None;
     }
     let mut encoding = negotiated_encoding(headers, policy)?;
-    if encoding == "br" && ACTIVE_BROTLI.load(Ordering::Relaxed) >= MAX_CONCURRENT_BROTLI {
+    if encoding == "br" && ACTIVE_BROTLI.load(Ordering::Relaxed) >= max_concurrent_brotli() {
         if policy.gzip > 0 && accepts_gzip(headers) {
             encoding = "gzip";
         } else {
@@ -395,7 +408,7 @@ fn negotiated_encoding(headers: &http::HeaderMap, policy: &Compression) -> Optio
             };
             let index = if name.eq_ignore_ascii_case("br") {
                 0
-            } else if name.eq_ignore_ascii_case("gzip") {
+            } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
                 1
             } else if name == "*" {
                 2
@@ -494,5 +507,18 @@ mod tests {
                 ["Origin", "Accept-Encoding"]
             );
         }
+        // RFC 9110 §8.4.1.3: x-gzip alias negotiates gzip encoding.
+        let mut req = http::HeaderMap::new();
+        req.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("x-gzip"),
+        );
+        let mut head = crate::headers::response(200).unwrap();
+        head.insert_header("Content-Type", "text/plain").unwrap();
+        head.insert_header("Content-Length", "4096").unwrap();
+        assert_eq!(
+            selected_encoding(&http::Method::GET, &req, &head, &policy),
+            Some("gzip")
+        );
     }
 }

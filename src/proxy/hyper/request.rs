@@ -131,6 +131,34 @@ pub(super) async fn serve_upgrade(
     .await
 }
 
+#[inline]
+pub(super) fn ensure_h1_get_head_chunked<B: Body>(request: &mut Request<B>) {
+    // RFC 9112 §6.3: When forwarding a GET/HEAD request with an unknown-length body or
+    // trailers over HTTP/1.1 without Content-Length, explicitly set Transfer-Encoding: chunked
+    // so hyper's H1 client encoder does not silently drop the body/trailers.
+    if matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+        && (!request.body().is_end_stream() || request.headers().contains_key(header::TRAILER))
+        && !request.headers().contains_key(header::CONTENT_LENGTH)
+        && !request.headers().contains_key(header::TRANSFER_ENCODING)
+    {
+        request.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+    }
+}
+
+#[inline]
+fn route_rw_timeouts(guard: &RequestGuard) -> (Duration, Duration) {
+    guard
+        .ctx
+        .route
+        .as_ref()
+        .map_or((Duration::from_secs(60), Duration::from_secs(60)), |r| {
+            (r.settings.client_body_timeout, r.settings.send_timeout)
+        })
+}
+
 #[cold]
 fn publication_pending(connection: Arc<Connection>) -> Response<ResponseBody> {
     failure_response(&error(503, "configuration publication pending"))
@@ -281,12 +309,7 @@ fn serve_full<'a>(
         {
             // An expired operation still owes the client its error response. Bound
             // that delivery by send_timeout instead of reusing the expired clock.
-            let timeout = guard
-                .ctx
-                .route
-                .as_ref()
-                .map_or(Duration::from_secs(60), |r| r.settings.send_timeout);
-            guard.error_deadline = Instant::now().checked_add(timeout);
+            guard.error_deadline = Instant::now().checked_add(route_rw_timeouts(&guard).1);
         }
         if guard.ctx.request.method == "HEAD" || [204, 304].contains(&guard.ctx.status) {
             *response.body_mut() = Payload::Full(Full::new(Bytes::new()));
@@ -319,18 +342,10 @@ fn serve_full<'a>(
                 response.extensions_mut().insert(deadline.clone());
                 guard.h2_deadline = Some(deadline);
             }
-            response.extensions_mut().insert(hyper::ext::H2Timeouts {
-                read: guard
-                    .ctx
-                    .route
-                    .as_ref()
-                    .map_or(Duration::from_secs(60), |r| r.settings.client_body_timeout),
-                write: guard
-                    .ctx
-                    .route
-                    .as_ref()
-                    .map_or(Duration::from_secs(60), |r| r.settings.send_timeout),
-            });
+            let (read, write) = route_rw_timeouts(&guard);
+            response
+                .extensions_mut()
+                .insert(hyper::ext::H2Timeouts { read, write });
         }
         #[allow(unused_mut)]
         let (mut parts, body) = response.into_parts();
@@ -392,33 +407,14 @@ async fn forward(
         http::Version::HTTP_10 | http::Version::HTTP_11
     ) {
         crate::proxy::validate_request_transfer_encoding(request.headers())?;
-    } else if request.headers().contains_key(header::CONTENT_LENGTH) {
+    } else if let Some(len) = crate::proxy::parse_validated_content_length(request.headers())
+        .map_err(|m| error(400, m))?
+    {
         // Validate and deduplicate Content-Length on HTTP/2 and HTTP/3 requests so
         // conflicting/malformed CL headers cannot be forwarded onto pooled HTTP/1.1 upstreams.
-        let mut parsed_cl: Option<u64> = None;
-        for val in request.headers().get_all(header::CONTENT_LENGTH) {
-            let s = val
-                .to_str()
-                .map_err(|_| error(400, "invalid Content-Length header"))?;
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(error(400, "invalid Content-Length header"));
-            }
-            let n = s
-                .parse::<u64>()
-                .map_err(|_| error(400, "invalid Content-Length header"))?;
-            if let Some(prev) = parsed_cl {
-                if prev != n {
-                    return Err(error(400, "conflicting Content-Length headers"));
-                }
-            } else {
-                parsed_cl = Some(n);
-            }
-        }
-        if let Some(len) = parsed_cl {
-            request
-                .headers_mut()
-                .insert(header::CONTENT_LENGTH, len.into());
-        }
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, len.into());
     }
     ctx.request.host =
         request_host_parts(request.headers(), request.uri(), request.version())?.into_owned();
@@ -533,17 +529,7 @@ async fn forward(
         http::Version::HTTP_2 | http::Version::HTTP_3
     ) {
         let settings = &ctx.route.as_ref().unwrap().settings;
-        connection.read_timeout_ms.store(
-            settings
-                .client_body_timeout
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        connection.write_timeout_ms.store(
-            settings.send_timeout.as_millis().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        connection.set_timeouts(settings.client_body_timeout, settings.send_timeout);
     }
     let deadline = guard.deadline;
     if deadline.is_some_and(|at| Instant::now() >= at) {
@@ -947,6 +933,24 @@ async fn run_defense(
     }
 }
 
+async fn inspect_request_body(
+    request: &mut Request<RequestBody>,
+    guard: &RequestGuard,
+    settings: &crate::model::Settings,
+    shared: &mut Option<Option<crate::body::BodyView>>,
+) -> crate::error::Result<Option<crate::body::BodyView>> {
+    if let Some(pre) = shared.take() {
+        return Ok(pre);
+    }
+    let started = Instant::now();
+    let res = request.body_mut().inspect(settings.body_policy).await;
+    guard.proxy.observe_inspection(&guard.ctx, started, &res);
+    if settings.body_policy.inspection != crate::body::Inspection::Off {
+        request.headers_mut().remove(header::EXPECT);
+    }
+    res
+}
+
 async fn dispatch_request(
     listener: &Listener,
     mut request: Request<RequestBody>,
@@ -1034,17 +1038,9 @@ async fn dispatch_request(
         request.headers_mut().remove(*name);
     }
     if settings.gateway.is_some() {
-        for name in [
-            "x-rgnix-traffic-type",
-            "x-rgnix-variant",
-            "x-rgnix-service-version",
-            "x-rgnix-exp-id",
-            "x-rgnix-pair-id",
-            "x-rgnix-warmup",
-            "x-rgnix-mirror-readonly",
-        ] {
+        for name in crate::proxy::policy::STAINING_HEADERS {
             ctx.request.headers.remove(name);
-            request.headers_mut().remove(name);
+            request.headers_mut().remove(*name);
         }
     }
 
@@ -1073,48 +1069,38 @@ async fn dispatch_request(
     }
     let ctx = &mut guard.ctx;
 
+    let record_bypassed = |ctx: &mut crate::proxy::Context| {
+        ctx.staining.script_decision = Some("bypassed");
+        let route_label = listener.shared.telemetry.label("route", &route.id);
+        listener
+            .shared
+            .telemetry
+            .plugin_evaluations
+            .with_label_values(&[route_label, "bypassed"])
+            .inc();
+    };
     if !defense_diverted_to_honeypot
         && let Some(decl) = route.settings.experiment.declarative.as_ref()
     {
         if guard.proxy.should_bypass_script(&route) {
-            ctx.staining.script_decision = Some("bypassed");
-            let route_label = listener.shared.telemetry.label("route", &route.id);
-            listener
-                .shared
-                .telemetry
-                .plugin_evaluations
-                .with_label_values(&[route_label, "bypassed"])
-                .inc();
+            record_bypassed(ctx);
         } else {
             let inspected = if decl.needs_body {
-                if let Some(pre) = shared_inspected_body.take() {
-                    pre
-                } else {
-                    let started = Instant::now();
-                    let res = request.body_mut().inspect(settings.body_policy).await;
-                    guard.proxy.observe_inspection(ctx, started, &res);
-                    if settings.body_policy.inspection != crate::body::Inspection::Off {
-                        request.headers_mut().remove(header::EXPECT);
-                    }
-                    res?
-                }
+                inspect_request_body(&mut request, guard, settings, &mut shared_inspected_body)
+                    .await?
             } else {
                 None
             };
-            if let Some(plugin_reply) = guard.proxy.run_declarative_experiment(ctx, inspected)? {
+            if let Some(plugin_reply) = guard
+                .proxy
+                .run_declarative_experiment(&mut guard.ctx, inspected)?
+            {
                 return Ok(responses::reply_structured(plugin_reply));
             }
         }
     } else if !defense_diverted_to_honeypot && let Some(plugin) = route.script.as_ref() {
         if guard.proxy.should_bypass_script(&route) {
-            ctx.staining.script_decision = Some("bypassed");
-            let route_label = listener.shared.telemetry.label("route", &route.id);
-            listener
-                .shared
-                .telemetry
-                .plugin_evaluations
-                .with_label_values(&[route_label, "bypassed"])
-                .inc();
+            record_bypassed(ctx);
         } else {
             let native_fast_plan = plugin.abi == script::PluginAbi::V1
                 && !plugin.has_response_hook
@@ -1138,33 +1124,28 @@ async fn dispatch_request(
                     && !route.allowed_backends.is_empty()
                     && let Some(snap) = ctx.snapshot.as_ref()
                 {
-                    let mut health = std::collections::BTreeMap::new();
-                    for (alias, key) in &route.allowed_backends {
-                        let healthy = snap
-                            .backends
-                            .get(key)
-                            .is_some_and(|b| b.is_healthy_for_routing());
-                        health.insert(alias.clone(), healthy);
-                    }
-                    ctx.request.backend_health = health;
+                    ctx.request.backend_health = route
+                        .allowed_backends
+                        .iter()
+                        .map(|(alias, key)| {
+                            let healthy = snap
+                                .backends
+                                .get(key)
+                                .is_some_and(|b| b.is_healthy_for_routing());
+                            (alias.clone(), healthy)
+                        })
+                        .collect();
                 }
-                let inspected = if let Some(pre) = shared_inspected_body.take() {
-                    Ok(pre)
-                } else {
-                    let started = Instant::now();
-                    let res = request.body_mut().inspect(settings.body_policy).await;
-                    guard.proxy.observe_inspection(ctx, started, &res);
-                    res
-                };
-                if let Some(plugin_reply) = guard.proxy.request_plugin(ctx, inspected?)? {
+                let inspected =
+                    inspect_request_body(&mut request, guard, settings, &mut shared_inspected_body)
+                        .await?;
+                if let Some(plugin_reply) = guard.proxy.request_plugin(&mut guard.ctx, inspected)? {
                     return Ok(responses::reply_structured(plugin_reply));
-                }
-                if settings.body_policy.inspection != crate::body::Inspection::Off {
-                    request.headers_mut().remove(header::EXPECT);
                 }
             }
         }
     }
+    let ctx = &mut guard.ctx;
     let sendfile = cfg!(target_os = "linux")
         && guard.version == http::Version::HTTP_11
         && !connection.tls
@@ -1243,6 +1224,7 @@ async fn dispatch_request(
         }
     })?;
     if let super::upload::Replay::Buffered(stored) = &upload {
+        let mut set_content_length = true;
         if let Some(trailers) = &stored.trailers {
             let blocked_slice = blocked_trailers.as_deref().map_or(&[][..], Vec::as_slice);
             let names = trailers
@@ -1258,20 +1240,15 @@ async fn dispatch_request(
                         .parse()
                         .map_err(|_| error(400, "invalid request trailer names"))?,
                 );
+                set_content_length = false;
             } else {
                 trailer = None;
-                if stored.length > 0
-                    || request.headers().contains_key(header::CONTENT_LENGTH)
-                    || request.headers().contains_key(header::TRANSFER_ENCODING)
-                {
-                    request
-                        .headers_mut()
-                        .insert(header::CONTENT_LENGTH, stored.length.into());
-                }
             }
-        } else if stored.length > 0
-            || request.headers().contains_key(header::CONTENT_LENGTH)
-            || request.headers().contains_key(header::TRANSFER_ENCODING)
+        }
+        if set_content_length
+            && (stored.length > 0
+                || request.headers().contains_key(header::CONTENT_LENGTH)
+                || request.headers().contains_key(header::TRANSFER_ENCODING))
         {
             request
                 .headers_mut()
@@ -1605,19 +1582,8 @@ async fn dispatch_request(
     if let Some(trailer) = trailer {
         request.headers_mut().insert(header::TRAILER, trailer);
     }
-    // RFC 9112 §6.3: When forwarding a GET/HEAD request with an unknown-length body or
-    // trailers over HTTP/1.1 without Content-Length, explicitly set Transfer-Encoding: chunked
-    // so hyper's H1 client encoder does not silently drop the body/trailers.
-    if transport.protocol == crate::upstream::Protocol::Http1
-        && matches!(*request.method(), http::Method::GET | http::Method::HEAD)
-        && (!request.body().is_end_stream() || request.headers().contains_key(header::TRAILER))
-        && !request.headers().contains_key(header::CONTENT_LENGTH)
-        && !request.headers().contains_key(header::TRANSFER_ENCODING)
-    {
-        request.headers_mut().insert(
-            header::TRANSFER_ENCODING,
-            http::HeaderValue::from_static("chunked"),
-        );
+    if transport.protocol == crate::upstream::Protocol::Http1 {
+        ensure_h1_get_head_chunked(&mut request);
     }
     let handshake = if websocket {
         Some(super::websocket::Handshake::prepare(
@@ -1832,18 +1798,14 @@ async fn dispatch_request(
         }
         None => None,
     };
-    if response.body().is_end_stream() {
+    let writer = if response.body().is_end_stream() {
         if let Some(writer) = writer {
             let _ = writer.finish().await;
         }
-        return Ok(super::buffering::wrap(
-            response,
-            &settings.proxy,
-            settings.read_timeout,
-            guard.response_deadline(),
-            None,
-        ));
-    }
+        None
+    } else {
+        writer
+    };
     Ok(super::buffering::wrap(
         response,
         &settings.proxy,
@@ -1942,6 +1904,53 @@ mod tests {
 
     fn test_listener(address: SocketAddr) -> crate::model::Listener {
         test_listener_h2(address, false)
+    }
+
+    fn pp_listener_cfg(address: SocketAddr, trusted: &str) -> crate::model::Listener {
+        crate::model::Listener {
+            address,
+            tls: false,
+            http2: false,
+            proxy_protocol: true,
+            proxy_trusted: vec![trusted.parse().unwrap()],
+            tls_policy: Default::default(),
+        }
+    }
+
+    fn return_route(
+        id: &str,
+        matcher: PathMatch,
+        status: u16,
+        text: &str,
+        settings: crate::model::Settings,
+    ) -> Arc<crate::model::Route> {
+        test_route(
+            id,
+            matcher,
+            Action::Return {
+                status,
+                text: text.into(),
+            },
+            settings,
+        )
+    }
+
+    #[track_caller]
+    fn assert_cache_body(resp: &str, state: &str, suffix: &str) {
+        let lower = resp.to_ascii_lowercase();
+        let needle = format!("x-cache: {}", state.to_ascii_lowercase());
+        assert!(
+            lower.contains(&needle) && resp.ends_with(suffix),
+            "expected {needle} and suffix {suffix:?}, got: {resp}"
+        );
+    }
+
+    async fn stop_real_listener(
+        stop_tx: tokio::sync::watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    ) {
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 
     fn test_listener_h2(address: SocketAddr, http2: bool) -> crate::model::Listener {
@@ -2080,18 +2089,186 @@ mod tests {
         }
     }
 
-    fn test_snapshot(
-        listen_addr: SocketAddr,
+    fn rr_backend(addrs: &[SocketAddr], host: &str) -> Arc<crate::backend::Backend> {
+        test_backend_with_origins(addrs, host, host, crate::backend::Balance::RoundRobin)
+    }
+
+    fn snapshot_with_listener(
+        listener_cfg: crate::model::Listener,
         backends: Vec<(&str, Arc<crate::backend::Backend>)>,
         routes: Vec<Arc<crate::model::Route>>,
     ) -> crate::model::RuntimeSnapshot {
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![test_listener(listen_addr)]);
+        let listen_addr = listener_cfg.address;
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg]);
         for (name, backend) in backends {
             snapshot.backends.insert(name.into(), backend);
         }
         snapshot.hosts.push(default_vhost(listen_addr, routes));
         snapshot.reindex();
         snapshot
+    }
+
+    fn test_snapshot(
+        listen_addr: SocketAddr,
+        backends: Vec<(&str, Arc<crate::backend::Backend>)>,
+        routes: Vec<Arc<crate::model::Route>>,
+    ) -> crate::model::RuntimeSnapshot {
+        snapshot_with_listener(test_listener(listen_addr), backends, routes)
+    }
+
+    fn script_route(
+        id: &str,
+        matcher: PathMatch,
+        action: Action,
+        settings: crate::model::Settings,
+        script: Arc<crate::script::CompiledScript>,
+        allowed_backends: Option<BTreeMap<String, String>>,
+    ) -> Arc<crate::model::Route> {
+        let mut raw = test_route_raw(id, matcher, action, settings);
+        raw.script = Some(script);
+        if let Some(allowed) = allowed_backends {
+            raw.allowed_backends = allowed;
+        }
+        Arc::new(raw)
+    }
+
+    fn build_v2_wasm(
+        imports: &[(
+            &str,
+            &str,
+            Vec<wasm_encoder::ValType>,
+            Vec<wasm_encoder::ValType>,
+        )],
+        exports: &[&str],
+        bodies: Vec<wasm_encoder::Function>,
+        mem: &[u8],
+    ) -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
+            FunctionSection, ImportSection, MemorySection, MemoryType, Module as WasmModule,
+            TypeSection, ValType,
+        };
+        let mut wm = WasmModule::new();
+        let mut ts = TypeSection::new();
+        for (_, _, p, r) in imports {
+            ts.ty().function(p.clone(), r.clone());
+        }
+        let fn_ty = imports.len() as u32;
+        ts.ty().function([], [ValType::I32]);
+        wm.section(&ts);
+        let mut isec = ImportSection::new();
+        for (idx, (m, n, _, _)) in imports.iter().enumerate() {
+            isec.import(m, n, EntityType::Function(idx as u32));
+        }
+        wm.section(&isec);
+        let mut fsec = FunctionSection::new();
+        for _ in &bodies {
+            fsec.function(fn_ty);
+        }
+        wm.section(&fsec);
+        let mut msec = MemorySection::new();
+        msec.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(2),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        wm.section(&msec);
+        let mut esec = ExportSection::new();
+        esec.export("memory", ExportKind::Memory, 0);
+        for (i, name) in exports.iter().enumerate() {
+            esec.export(name, ExportKind::Func, fn_ty + i as u32);
+        }
+        wm.section(&esec);
+        let mut csec = CodeSection::new();
+        for f in &bodies {
+            csec.function(f);
+        }
+        wm.section(&csec);
+        if !mem.is_empty() {
+            let mut dsec = DataSection::new();
+            dsec.active(
+                0,
+                &wasm_encoder::ConstExpr::i32_const(0),
+                mem.iter().copied(),
+            );
+            wm.section(&dsec);
+        }
+        wm.section(&CustomSection {
+            name: "rgnix.abi".into(),
+            data: b"2".as_slice().into(),
+        });
+        wm.finish()
+    }
+
+    async fn spawn_h2c_mock<F, Fut>(
+        max_header_list_size: Option<u32>,
+        handler: F,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    {
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = sock.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| {
+                        let handler = handler.clone();
+                        async move { Ok::<_, Infallible>(handler(req).await) }
+                    });
+                    let mut h2 = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    );
+                    if let Some(limit) = max_header_list_size {
+                        h2.max_header_list_size(limit);
+                    }
+                    let _ = h2
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    async fn connect_h2(
+        addr: SocketAddr,
+        max_header_list_size: Option<u32>,
+    ) -> (
+        hyper::client::conn::http2::SendRequest<http_body_util::Empty<Bytes>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut builder =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+        if let Some(limit) = max_header_list_size {
+            builder.max_header_list_size(limit);
+        }
+        let (sender, conn) = builder
+            .handshake::<_, http_body_util::Empty<Bytes>>(hyper_util::rt::TokioIo::new(tcp))
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, task)
+    }
+
+    async fn wait_log_line(path: &std::path::Path) -> String {
+        for _ in 0..40 {
+            if let Ok(s) = std::fs::read_to_string(path)
+                && !s.trim().is_empty()
+            {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        std::fs::read_to_string(path).unwrap_or_default()
     }
 
     fn gw_path_match(prefix: &str) -> crate::gateway::spec::Match {
@@ -2433,8 +2610,7 @@ mod tests {
     ) -> (tempfile::TempDir, SocketAddr, Arc<Listener>) {
         let cache_dir = tempfile::tempdir().unwrap();
         let settings = test_cache_settings(test_cache_zone(zone_name, &cache_dir), configure_cache);
-        let backend =
-            test_backend_with_origins(&[upstream], "up", "up", crate::backend::Balance::RoundRobin);
+        let backend = rr_backend(&[upstream], "up");
         let route = test_route(
             zone_name,
             PathMatch::NginxPrefix(prefix.into()),
@@ -2571,15 +2747,9 @@ mod tests {
         .await;
 
         let g1 = test_get(proxy_addr, "/catalog", "shop.test").await;
-        assert!(
-            g1.contains("x-cache: MISS") && g1.ends_with("version1"),
-            "{g1}"
-        );
+        assert_cache_body(&g1, "MISS", "version1");
         let g2 = test_get(proxy_addr, "/catalog", "shop.test").await;
-        assert!(
-            g2.contains("x-cache: HIT") && g2.ends_with("version1"),
-            "{g2}"
-        );
+        assert_cache_body(&g2, "HIT", "version1");
 
         let put = test_req(proxy_addr, "PUT", "/catalog", "shop.test", "", "v2").await;
         assert!(put.starts_with("HTTP/1.1 204"), "{put}");
@@ -2617,11 +2787,7 @@ mod tests {
     #[tokio::test]
     async fn v2_two_phase_plugin_does_not_exhaust_pool_on_slow_upstream_and_plain_fast_path_works()
     {
-        use wasm_encoder::{
-            CodeSection, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
-            Function, FunctionSection, ImportSection, Instruction as I, MemorySection, MemoryType,
-            Module as WasmModule, TypeSection, ValType,
-        };
+        use wasm_encoder::{Function, Instruction as I, ValType};
 
         // Build a slow upstream that delays response headers by 150ms across 8 concurrent requests.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2644,63 +2810,6 @@ mod tests {
                     .await;
             }
         });
-
-        let build_v2_wasm = |imports: &[(&str, &str, Vec<ValType>, Vec<ValType>)],
-                             exports: &[&str],
-                             bodies: Vec<Function>,
-                             mem: &[u8]|
-         -> Vec<u8> {
-            let mut wm = WasmModule::new();
-            let mut ts = TypeSection::new();
-            for (_, _, p, r) in imports {
-                ts.ty().function(p.clone(), r.clone());
-            }
-            let fn_ty = imports.len() as u32;
-            ts.ty().function([], [ValType::I32]);
-            wm.section(&ts);
-            let mut isec = ImportSection::new();
-            for (idx, (m, n, _, _)) in imports.iter().enumerate() {
-                isec.import(m, n, EntityType::Function(idx as u32));
-            }
-            wm.section(&isec);
-            let mut fsec = FunctionSection::new();
-            for _ in &bodies {
-                fsec.function(fn_ty);
-            }
-            wm.section(&fsec);
-            let mut msec = MemorySection::new();
-            msec.memory(MemoryType {
-                minimum: 1,
-                maximum: Some(2),
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            });
-            wm.section(&msec);
-            let mut esec = ExportSection::new();
-            esec.export("memory", ExportKind::Memory, 0);
-            for (i, name) in exports.iter().enumerate() {
-                esec.export(name, ExportKind::Func, fn_ty + i as u32);
-            }
-            wm.section(&esec);
-            let mut csec = CodeSection::new();
-            for f in &bodies {
-                csec.function(f);
-            }
-            wm.section(&csec);
-            let mut dsec = DataSection::new();
-            dsec.active(
-                0,
-                &wasm_encoder::ConstExpr::i32_const(0),
-                mem.iter().copied(),
-            );
-            wm.section(&dsec);
-            wm.section(&CustomSection {
-                name: "rgnix.abi".into(),
-                data: b"2".as_slice().into(),
-            });
-            wm.finish()
-        };
 
         // V2 plugin with BOTH on_request (phase_ctx_set("x-phase"), decide_pass) AND on_response (phase_ctx_get -> resp_edit_header("x-phase", ...)).
         let mut mem = [0u8; 128];
@@ -2804,27 +2913,25 @@ mod tests {
         let two_phase_script = shared.compiler.from_bytes(&two_phase_bytes, true).unwrap();
         let plain_script = shared.compiler.from_bytes(&plain_bytes, true).unwrap();
 
-        let r_slow = Arc::new(crate::model::Route {
-            script: Some(two_phase_script),
-            ..test_route_raw(
-                "slow-two-phase",
-                PathMatch::NginxPrefix("/slow".into()),
-                proxy_action("slow"),
-                no_log_settings(),
-            )
-        });
-        let r_plain = Arc::new(crate::model::Route {
-            script: Some(plain_script),
-            ..test_route_raw(
-                "plain-script",
-                PathMatch::NginxPrefix("/fast".into()),
-                Action::Return {
-                    status: 200,
-                    text: "plain-ok".into(),
-                },
-                no_log_settings(),
-            )
-        });
+        let r_slow = script_route(
+            "slow-two-phase",
+            PathMatch::NginxPrefix("/slow".into()),
+            proxy_action("slow"),
+            no_log_settings(),
+            two_phase_script,
+            None,
+        );
+        let r_plain = script_route(
+            "plain-script",
+            PathMatch::NginxPrefix("/fast".into()),
+            Action::Return {
+                status: 200,
+                text: "plain-ok".into(),
+            },
+            no_log_settings(),
+            plain_script,
+            None,
+        );
         assert!(
             super::super::plain::Action::prepare(
                 &r_plain,
@@ -2906,42 +3013,12 @@ mod tests {
         retry_settings.proxy_request.tries = 2;
         let plain_settings = no_log_settings();
 
-        let mk_script_route =
-            |id: &str, prefix: &str, settings, script| -> Arc<crate::model::Route> {
-                Arc::new(crate::model::Route {
-                    script: Some(script),
-                    allowed_backends: all_allowed.clone(),
-                    ..test_route_raw(
-                        id,
-                        PathMatch::NginxPrefix(prefix.into()),
-                        proxy_action("single"),
-                        settings,
-                    )
-                })
-            };
-
         let listen_addr = addr("127.0.0.1:18251");
         let snapshot = test_snapshot(
             listen_addr,
             vec![
-                (
-                    "single",
-                    test_backend_with_origins(
-                        &[single_addr],
-                        "127.0.0.1",
-                        "127.0.0.1",
-                        crate::backend::Balance::RoundRobin,
-                    ),
-                ),
-                (
-                    "dual",
-                    test_backend_with_origins(
-                        &[bad_addr, good_addr],
-                        "127.0.0.1",
-                        "127.0.0.1",
-                        crate::backend::Balance::RoundRobin,
-                    ),
-                ),
+                ("single", rr_backend(&[single_addr], "127.0.0.1")),
+                ("dual", rr_backend(&[bad_addr, good_addr], "127.0.0.1")),
                 (
                     "sticky",
                     test_backend_with_origins(
@@ -2953,14 +3030,30 @@ mod tests {
                 ),
             ],
             vec![
-                mk_script_route("retry-override", "/retry", retry_settings, retry_script),
-                mk_script_route(
+                script_route(
+                    "retry-override",
+                    PathMatch::NginxPrefix("/retry".into()),
+                    proxy_action("single"),
+                    retry_settings,
+                    retry_script,
+                    Some(all_allowed.clone()),
+                ),
+                script_route(
                     "sticky-override",
-                    "/sticky",
+                    PathMatch::NginxPrefix("/sticky".into()),
+                    proxy_action("single"),
                     plain_settings.clone(),
                     sticky_script,
+                    Some(all_allowed.clone()),
                 ),
-                mk_script_route("pass-only", "/pass", plain_settings, pass_script),
+                script_route(
+                    "pass-only",
+                    PathMatch::NginxPrefix("/pass".into()),
+                    proxy_action("single"),
+                    plain_settings,
+                    pass_script,
+                    Some(all_allowed),
+                ),
             ],
         );
         let mut shared = (*crate::runtime::Shared::for_test(snapshot)).preview();
@@ -3133,14 +3226,7 @@ mod tests {
         })
         .await;
 
-        let mk_pair = || {
-            test_backend_with_origins(
-                &[ep1, ep2],
-                "127.0.0.1",
-                "127.0.0.1",
-                crate::backend::Balance::RoundRobin,
-            )
-        };
+        let mk_pair = || rr_backend(&[ep1, ep2], "127.0.0.1");
         let mk_retry_route = |id: &str, prefix: &str, backend: &str, timeout, backoff| {
             let mut settings = crate::model::Settings::default();
             settings.proxy_request.next = BTreeSet::from(["http_503".into()]);
@@ -3226,50 +3312,34 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_retry_transfers_the_unread_upload_before_backoff() {
-        use hyper_util::rt::{TokioExecutor, TokioIo};
-
-        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (first_addr, t1) = spawn_h2c_mock(None, |req| async move {
+            // HTTP/2 permits a final response while the upload pipe is still polling.
+            tokio::spawn(req.into_body().collect());
+            Response::builder()
+                .status(503)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await;
+        let (second_addr, t2) = spawn_h2c_mock(None, |req| async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            Response::new(Full::new(body))
+        })
+        .await;
         let (_dir, mut snapshot) = load_inline_config(
             "stream.conf",
             &format!(
                 "http {{
-                upstream pair {{ server {}; server {}; }}
+                upstream pair {{ server {first_addr}; server {second_addr}; }}
                 server {{ listen 127.0.0.1:18267; location / {{
                     proxy_pass http://pair;
                     proxy_http_version 2;
                     proxy_request_buffering off;
                     proxy_next_upstream http_503;
                 }} }}
-            }}",
-                first.local_addr().unwrap(),
-                second.local_addr().unwrap()
+            }}"
             ),
         );
-        for (listener, early) in [(first, true), (second, false)] {
-            tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let service = hyper::service::service_fn(
-                    move |req: Request<hyper::body::Incoming>| async move {
-                        let response = if early {
-                            // HTTP/2 permits a final response while the upload pipe is still polling.
-                            tokio::spawn(req.into_body().collect());
-                            Response::builder()
-                                .status(503)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap()
-                        } else {
-                            let body = req.into_body().collect().await?.to_bytes();
-                            Response::new(Full::new(body))
-                        };
-                        Ok::<_, hyper::Error>(response)
-                    },
-                );
-                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(socket), service)
-                    .await;
-            });
-        }
         let address = snapshot.listeners[0].address;
         let route = Arc::make_mut(&mut snapshot.hosts[0].routes[0]);
         route.settings.proxy_request.backoff = Duration::from_millis(200);
@@ -3299,6 +3369,8 @@ mod tests {
             response.starts_with("HTTP/1.1 200") && response.ends_with("upload"),
             "{response}"
         );
+        t1.abort();
+        t2.abort();
     }
 
     #[tokio::test]
@@ -3525,26 +3597,17 @@ mod tests {
             replacement: "/orders/$1?v=2".into(),
             flag: crate::model::RewriteFlag::Break,
         });
-        let route = Arc::new(crate::model::Route {
-            script: Some(pass_script),
-            ..test_route_raw(
-                "rewrite-pass-script",
-                PathMatch::NginxPrefix("/with/".into()),
-                proxy_action("api"),
-                settings,
-            )
-        });
+        let route = script_route(
+            "rewrite-pass-script",
+            PathMatch::NginxPrefix("/with/".into()),
+            proxy_action("api"),
+            settings,
+            pass_script,
+            None,
+        );
         let (proxy_addr, _listener) = start_routes_proxy(
             addr("127.0.0.1:18256"),
-            vec![(
-                "api",
-                test_backend_with_origins(
-                    &[upstream],
-                    "127.0.0.1",
-                    "127.0.0.1",
-                    crate::backend::Balance::RoundRobin,
-                ),
-            )],
+            vec![("api", rr_backend(&[upstream], "127.0.0.1"))],
             vec![route],
         )
         .await;
@@ -3596,26 +3659,17 @@ mod tests {
             ("X-Format".into(), "csv".into()),
             ("X-Legacy".into(), "yes".into()),
         ];
-        let route = Arc::new(crate::model::Route {
-            script: Some(script),
-            ..test_route_raw(
-                "script-headers",
-                PathMatch::NginxPrefix("/".into()),
-                proxy_action("app"),
-                settings,
-            )
-        });
+        let route = script_route(
+            "script-headers",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("app"),
+            settings,
+            script,
+            None,
+        );
         let (proxy_addr, listener) = start_routes_proxy(
             addr("127.0.0.1:18257"),
-            vec![(
-                "app",
-                test_backend_with_origins(
-                    &[upstream],
-                    "app",
-                    "app",
-                    crate::backend::Balance::RoundRobin,
-                ),
-            )],
+            vec![("app", rr_backend(&[upstream], "app"))],
             vec![route],
         )
         .await;
@@ -3688,24 +3742,22 @@ mod tests {
             addr("127.0.0.1:18258"),
             vec![],
             vec![
-                Arc::new(crate::model::Route {
-                    script: Some(pass_script),
-                    ..test_route_raw(
-                        "static-pass",
-                        PathMatch::NginxPrefix("/files/".into()),
-                        Action::Static,
-                        settings.clone(),
-                    )
-                }),
-                Arc::new(crate::model::Route {
-                    script: Some(rewrite_script),
-                    ..test_route_raw(
-                        "static-rewrite",
-                        PathMatch::NginxPrefix("/rewrite/".into()),
-                        Action::Static,
-                        settings,
-                    )
-                }),
+                script_route(
+                    "static-pass",
+                    PathMatch::NginxPrefix("/files/".into()),
+                    Action::Static,
+                    settings.clone(),
+                    pass_script,
+                    None,
+                ),
+                script_route(
+                    "static-rewrite",
+                    PathMatch::NginxPrefix("/rewrite/".into()),
+                    Action::Static,
+                    settings,
+                    rewrite_script,
+                    None,
+                ),
             ],
         )
         .await;
@@ -4068,28 +4120,13 @@ http {{
         .await;
 
         let en1 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: en\r\n").await;
-        assert!(
-            en1.contains("x-cache: MISS") && en1.ends_with("\r\n\r\nen"),
-            "{en1}"
-        );
-
+        assert_cache_body(&en1, "MISS", "\r\n\r\nen");
         let fr1 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: fr\r\n").await;
-        assert!(
-            fr1.contains("x-cache: MISS") && fr1.ends_with("\r\n\r\nfr"),
-            "fr request wrongly hit en variant: {fr1}"
-        );
-
+        assert_cache_body(&fr1, "MISS", "\r\n\r\nfr");
         let en2 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: en\r\n").await;
-        assert!(
-            en2.contains("x-cache: HIT") && en2.ends_with("\r\n\r\nen"),
-            "{en2}"
-        );
-
+        assert_cache_body(&en2, "HIT", "\r\n\r\nen");
         let fr2 = test_get_headers(proxy_addr, "/doc", "localhost", "X-Site: fr\r\n").await;
-        assert!(
-            fr2.contains("x-cache: HIT") && fr2.ends_with("\r\n\r\nfr"),
-            "{fr2}"
-        );
+        assert_cache_body(&fr2, "HIT", "\r\n\r\nfr");
     }
 
     #[tokio::test]
@@ -4197,15 +4234,15 @@ http {{
         .await;
 
         // Warm both zone and HTTP/1.1 fast-path worker cache with version1.
-        let g1 = test_get(proxy_addr, "/item", "localhost").await;
-        assert!(
-            g1.contains("x-cache: MISS") && g1.ends_with("version1"),
-            "{g1}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "localhost").await,
+            "MISS",
+            "version1",
         );
-        let g2 = test_get(proxy_addr, "/item", "localhost").await;
-        assert!(
-            g2.contains("x-cache: HIT") && g2.ends_with("version1"),
-            "{g2}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "localhost").await,
+            "HIT",
+            "version1",
         );
 
         // Error response (500) to PUT must NOT invalidate cache.
@@ -4219,25 +4256,25 @@ http {{
         )
         .await;
         assert!(put_err.starts_with("HTTP/1.1 500"), "{put_err}");
-        let g_still = test_get(proxy_addr, "/item", "localhost").await;
-        assert!(
-            g_still.contains("x-cache: HIT") && g_still.ends_with("version1"),
-            "{g_still}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "localhost").await,
+            "HIT",
+            "version1",
         );
 
         // Successful PUT (204) must invalidate both zone and worker hot cache.
         let put_ok = test_req(proxy_addr, "PUT", "/item", "localhost", "", "version2").await;
         assert!(put_ok.starts_with("HTTP/1.1 204"), "{put_ok}");
 
-        let g3 = test_get(proxy_addr, "/item", "localhost").await;
-        assert!(
-            g3.contains("x-cache: MISS") && g3.ends_with("version2"),
-            "GET after PUT 204 returned stale cache: {g3}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "localhost").await,
+            "MISS",
+            "version2",
         );
-        let g4 = test_get(proxy_addr, "/item", "localhost").await;
-        assert!(
-            g4.contains("x-cache: HIT") && g4.ends_with("version2"),
-            "{g4}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "localhost").await,
+            "HIT",
+            "version2",
         );
     }
 
@@ -4429,41 +4466,13 @@ http {{
         )
         .await;
 
-        let en1 = test_get_headers(
-            proxy_addr,
-            "/catalog",
-            "localhost",
-            "Accept-Language: en\r\n",
-        )
-        .await;
-        assert!(
-            en1.contains("x-cache: MISS") && en1.ends_with("en-v1"),
-            "{en1}"
-        );
-        let fr1 = test_get_headers(
-            proxy_addr,
-            "/catalog",
-            "localhost",
-            "Accept-Language: fr\r\n",
-        )
-        .await;
-        assert!(
-            fr1.contains("x-cache: MISS") && fr1.ends_with("fr-v1"),
-            "{fr1}"
-        );
-
-        // Confirm both variants are cached.
-        let en_hit = test_get_headers(
-            proxy_addr,
-            "/catalog",
-            "localhost",
-            "Accept-Language: en\r\n",
-        )
-        .await;
-        assert!(
-            en_hit.contains("x-cache: HIT") && en_hit.ends_with("en-v1"),
-            "{en_hit}"
-        );
+        let get_lang = |lang: &str| {
+            let hdr = format!("Accept-Language: {lang}\r\n");
+            async move { test_get_headers(proxy_addr, "/catalog", "localhost", &hdr).await }
+        };
+        assert_cache_body(&get_lang("en").await, "MISS", "en-v1");
+        assert_cache_body(&get_lang("fr").await, "MISS", "fr-v1");
+        assert_cache_body(&get_lang("en").await, "HIT", "en-v1");
 
         // PUT with Accept-Language: fr must invalidate BOTH fr and en cached variants.
         let put = test_req(
@@ -4477,29 +4486,8 @@ http {{
         .await;
         assert!(put.starts_with("HTTP/1.1 204"), "{put}");
 
-        let fr2 = test_get_headers(
-            proxy_addr,
-            "/catalog",
-            "localhost",
-            "Accept-Language: fr\r\n",
-        )
-        .await;
-        assert!(
-            fr2.contains("x-cache: MISS") && fr2.ends_with("fr-v2"),
-            "{fr2}"
-        );
-
-        let en2 = test_get_headers(
-            proxy_addr,
-            "/catalog",
-            "localhost",
-            "Accept-Language: en\r\n",
-        )
-        .await;
-        assert!(
-            en2.contains("x-cache: MISS") && en2.ends_with("en-v2"),
-            "en variant remained stale after fr PUT: {en2}"
-        );
+        assert_cache_body(&get_lang("fr").await, "MISS", "fr-v2");
+        assert_cache_body(&get_lang("en").await, "MISS", "en-v2");
     }
 
     #[tokio::test]
@@ -4555,26 +4543,22 @@ http {{
         let mut vhost = default_vhost(
             listen_addr,
             vec![
-                test_route(
+                return_route(
                     "default-small",
                     PathMatch::NginxPrefix("/".into()),
-                    Action::Return {
-                        status: 200,
-                        text: "default".into(),
-                    },
+                    200,
+                    "default",
                     crate::model::Settings {
                         max_body: 4,
                         access_log: None,
                         ..Default::default()
                     },
                 ),
-                test_route(
+                return_route(
                     "upload-large",
                     PathMatch::NginxPrefix("/upload".into()),
-                    Action::Return {
-                        status: 200,
-                        text: "uploaded".into(),
-                    },
+                    200,
+                    "uploaded",
                     crate::model::Settings {
                         max_body: 512 * 1024,
                         access_log: None,
@@ -4759,40 +4743,12 @@ http {{
             async move { test_get_headers(proxy_addr, "/catalog", "shop.test", &hdr).await }
         };
 
-        let r1 = req("retail").await;
-        assert!(
-            r1.contains("x-cache: MISS") && r1.ends_with("shop.test/retail"),
-            "{r1}"
-        );
-        let r2 = req("retail").await;
-        assert!(
-            r2.contains("x-cache: HIT") && r2.ends_with("shop.test/retail"),
-            "{r2}"
-        );
-
-        // Wholesale rule rewrites the same /catalog to /wholesale and must not hit /retail cache.
-        let w1 = req("wholesale").await;
-        assert!(
-            w1.contains("x-cache: MISS") && w1.ends_with("shop.test/wholesale"),
-            "wholesale must not receive cached retail response: {w1}"
-        );
-        let w2 = req("wholesale").await;
-        assert!(
-            w2.contains("x-cache: HIT") && w2.ends_with("shop.test/wholesale"),
-            "{w2}"
-        );
-
-        // Hostname-only rewrites on the same /catalog and Service must also be isolated.
-        let ha = req("host-a").await;
-        assert!(
-            ha.contains("x-cache: MISS") && ha.ends_with("a.internal/catalog"),
-            "{ha}"
-        );
-        let hb = req("host-b").await;
-        assert!(
-            hb.contains("x-cache: MISS") && hb.ends_with("b.internal/catalog"),
-            "host-b must not receive cached host-a response: {hb}"
-        );
+        assert_cache_body(&req("retail").await, "MISS", "shop.test/retail");
+        assert_cache_body(&req("retail").await, "HIT", "shop.test/retail");
+        assert_cache_body(&req("wholesale").await, "MISS", "shop.test/wholesale");
+        assert_cache_body(&req("wholesale").await, "HIT", "shop.test/wholesale");
+        assert_cache_body(&req("host-a").await, "MISS", "a.internal/catalog");
+        assert_cache_body(&req("host-b").await, "MISS", "b.internal/catalog");
     }
 
     #[tokio::test]
@@ -5249,15 +5205,7 @@ http {{
         )
         .await;
 
-        let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                .handshake(hyper_util::rt::TokioIo::new(tcp))
-                .await
-                .unwrap();
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let (mut sender, conn_task) = connect_h2(proxy_addr, None).await;
 
         let send_h2 = |sender: &mut hyper::client::conn::http2::SendRequest<
             http_body_util::Empty<bytes::Bytes>,
@@ -5338,76 +5286,54 @@ http {{
         let cache_dir = tempfile::tempdir().unwrap();
         let zone = test_cache_zone("ns-plain-iso", &cache_dir);
         let listen_addr = addr("127.0.0.1:18283");
-        let backend = test_backend_with_origins(
-            &[up_addr],
-            "shared-up",
-            "shared-up",
-            crate::backend::Balance::RoundRobin,
-        );
+        let backend = rr_backend(&[up_addr], "shared-up");
 
-        let make_ns_route = |id: &str, ns: Option<&str>| {
+        let make_ns_vhost = |name: &str, default: bool, id: &str, ns: Option<&str>| {
             let mut settings = test_cache_settings(zone.clone(), |_| {});
             settings.access_log = None;
-            Arc::new(crate::model::Route {
-                id: id.into(),
-                metrics: Default::default(),
-                namespace: ns.map(str::to_owned),
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/item".into()),
-                action: proxy_action("shared-up"),
+            let mut raw = test_route_raw(
+                id,
+                PathMatch::NginxPrefix("/item".into()),
+                proxy_action("shared-up"),
                 settings,
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })
+            );
+            raw.namespace = ns.map(str::to_owned);
+            crate::model::VirtualHost {
+                listener: listen_addr,
+                names: vec![name.into()],
+                ingress: false,
+                default,
+                rewrites: vec![],
+                routes: vec![Arc::new(raw)],
+            }
         };
 
         let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![test_listener(listen_addr)]);
         snapshot.backends.insert("shared-up".into(), backend);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec!["a.test".into()],
-            ingress: false,
-            default: false,
-            rewrites: vec![],
-            routes: vec![make_ns_route("r-a", Some("ns-a"))],
-        });
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec!["b.test".into()],
-            ingress: false,
-            default: false,
-            rewrites: vec![],
-            routes: vec![make_ns_route("r-b", Some("ns-b"))],
-        });
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen_addr,
-            names: vec!["plain.test".into()],
-            ingress: false,
-            default: true,
-            rewrites: vec![],
-            routes: vec![make_ns_route("r-plain", None)],
-        });
+        snapshot.hosts = vec![
+            make_ns_vhost("a.test", false, "r-a", Some("ns-a")),
+            make_ns_vhost("b.test", false, "r-b", Some("ns-b")),
+            make_ns_vhost("plain.test", true, "r-plain", None),
+        ];
         snapshot.reindex();
 
         let (proxy_addr, listener) =
             start_test_proxy(crate::runtime::Shared::for_test(snapshot), listen_addr).await;
 
         // Warm ns-a and confirm plain fast path hits for ns-a.
-        let a1 = test_get(proxy_addr, "/item", "a.test").await;
-        assert!(
-            a1.contains("x-cache: MISS") && a1.ends_with("resp-1"),
-            "{a1}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "a.test").await,
+            "MISS",
+            "resp-1",
         );
         assert!(
             is_plain_fast_path(&listener, "/item", "a.test"),
             "warm namespaced cache route must hit plain fast path"
         );
-        let a2 = test_get(proxy_addr, "/item", "a.test").await;
-        assert!(
-            a2.contains("x-cache: HIT") && a2.ends_with("resp-1"),
-            "{a2}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "a.test").await,
+            "HIT",
+            "resp-1",
         );
 
         // ns-b shares the cache zone, backend, and URI, so it must NOT see ns-a's cached body.
@@ -5415,103 +5341,60 @@ http {{
             !is_plain_fast_path(&listener, "/item", "b.test"),
             "unwarmed ns-b must miss plain fast path instead of leaking ns-a"
         );
-        let b1 = test_get(proxy_addr, "/item", "b.test").await;
-        assert!(
-            b1.contains("x-cache: MISS") && b1.ends_with("resp-2"),
-            "{b1}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "b.test").await,
+            "MISS",
+            "resp-2",
         );
         assert!(is_plain_fast_path(&listener, "/item", "b.test"));
-        let b2 = test_get(proxy_addr, "/item", "b.test").await;
-        assert!(
-            b2.contains("x-cache: HIT") && b2.ends_with("resp-2"),
-            "{b2}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "b.test").await,
+            "HIT",
+            "resp-2",
         );
 
         // Unscoped route (namespace: None) must also remain isolated from ns-a and ns-b.
-        let p1 = test_get(proxy_addr, "/item", "plain.test").await;
-        assert!(
-            p1.contains("x-cache: MISS") && p1.ends_with("resp-3"),
-            "{p1}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "plain.test").await,
+            "MISS",
+            "resp-3",
         );
         assert!(is_plain_fast_path(&listener, "/item", "plain.test"));
-        let p2 = test_get(proxy_addr, "/item", "plain.test").await;
-        assert!(
-            p2.contains("x-cache: HIT") && p2.ends_with("resp-3"),
-            "{p2}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "plain.test").await,
+            "HIT",
+            "resp-3",
         );
 
         // Re-verify ns-a still serves its own cached entry.
-        let a3 = test_get(proxy_addr, "/item", "a.test").await;
-        assert!(
-            a3.contains("x-cache: HIT") && a3.ends_with("resp-1"),
-            "{a3}"
+        assert_cache_body(
+            &test_get(proxy_addr, "/item", "a.test").await,
+            "HIT",
+            "resp-1",
         );
     }
 
     #[tokio::test]
     async fn failing_v2_response_plugin_runs_once_per_request_with_and_without_cache() {
-        use wasm_encoder::{
-            CodeSection, CustomSection, ExportKind, ExportSection, Function, FunctionSection,
-            ImportSection, Instruction as I, MemorySection, MemoryType, Module, TypeSection,
-            ValType,
-        };
+        use wasm_encoder::{Function, Instruction as I, ValType};
 
         let up_addr = spawn_http_mock(|_, _| {
             http_resp("200 OK", "Cache-Control: max-age=60\r\n", "origin-ok")
         })
         .await;
 
-        let mut wm = Module::new();
-        let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I32]);
-        wm.section(&types);
-
-        let mut imports = ImportSection::new();
-        imports.import(
-            "rgnix_v2",
-            "decide_pass",
-            wasm_encoder::EntityType::Function(0),
-        );
-        wm.section(&imports);
-
-        let mut funcs = FunctionSection::new();
-        funcs.function(0); // on_request
-        funcs.function(0); // on_response
-        wm.section(&funcs);
-
-        let mut mems = MemorySection::new();
-        mems.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(1),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
-        });
-        wm.section(&mems);
-
-        let mut exports = ExportSection::new();
-        exports.export("memory", ExportKind::Memory, 0);
-        exports.export("on_request", ExportKind::Func, 1);
-        exports.export("on_response", ExportKind::Func, 2);
-        wm.section(&exports);
-
-        let mut code = CodeSection::new();
         let mut on_req = Function::new([]);
         on_req.instruction(&I::Call(0));
         on_req.instruction(&I::End);
-        code.function(&on_req);
-
         let mut on_resp = Function::new([]);
         on_resp.instruction(&I::Unreachable);
         on_resp.instruction(&I::End);
-        code.function(&on_resp);
-        wm.section(&code);
-
-        wm.section(&CustomSection {
-            name: "rgnix.abi".into(),
-            data: b"2".as_slice().into(),
-        });
-        let wasm_bytes = wm.finish();
+        let wasm_bytes = build_v2_wasm(
+            &[("rgnix_v2", "decide_pass", vec![], vec![ValType::I32])],
+            &["on_request", "on_response"],
+            vec![on_req, on_resp],
+            &[],
+        );
 
         let listen_addr = addr("127.0.0.1:18284");
         let cache_dir = tempfile::tempdir().unwrap();
@@ -5519,15 +5402,7 @@ http {{
 
         let mut snapshot = test_snapshot(
             listen_addr,
-            vec![(
-                "up",
-                test_backend_with_origins(
-                    &[up_addr],
-                    "up",
-                    "up",
-                    crate::backend::Balance::RoundRobin,
-                ),
-            )],
+            vec![("up", rr_backend(&[up_addr], "up"))],
             vec![],
         );
         let shared = crate::runtime::Shared::for_test_plugins(snapshot.clone(), 4);
@@ -5539,32 +5414,22 @@ http {{
         cached_settings.script_policy.on_error = crate::model::ScriptErrorMode::FailClosed;
 
         snapshot.hosts[0].routes = vec![
-            Arc::new(crate::model::Route {
-                id: "v2-trap-plain".into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/plain".into()),
-                action: proxy_action("up"),
-                settings: plain_settings,
-                script: Some(trap_script.clone()),
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            }),
-            Arc::new(crate::model::Route {
-                id: "v2-trap-cached".into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/cached".into()),
-                action: proxy_action("up"),
-                settings: cached_settings,
-                script: Some(trap_script),
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            }),
+            script_route(
+                "v2-trap-plain",
+                PathMatch::NginxPrefix("/plain".into()),
+                proxy_action("up"),
+                plain_settings,
+                trap_script.clone(),
+                None,
+            ),
+            script_route(
+                "v2-trap-cached",
+                PathMatch::NginxPrefix("/cached".into()),
+                proxy_action("up"),
+                cached_settings,
+                trap_script,
+                None,
+            ),
         ];
         snapshot.reindex();
         shared.publish(snapshot).unwrap();
@@ -5615,22 +5480,18 @@ http {{
         json_settings.log_policy.json = true;
 
         let routes = vec![
-            test_route(
+            return_route(
                 "r-combined",
                 PathMatch::Exact("/combined".into()),
-                Action::Return {
-                    status: 200,
-                    text: "ok-combined".into(),
-                },
+                200,
+                "ok-combined",
                 combined_settings,
             ),
-            test_route(
+            return_route(
                 "r-json",
                 PathMatch::Exact("/json".into()),
-                Action::Return {
-                    status: 201,
-                    text: "ok-json".into(),
-                },
+                201,
+                "ok-json",
                 json_settings,
             ),
         ];
@@ -5669,18 +5530,7 @@ http {{
             "{r2}"
         );
 
-        let wait_log = |p: std::path::PathBuf| async move {
-            for _ in 0..40 {
-                if let Ok(s) = std::fs::read_to_string(&p)
-                    && !s.trim().is_empty()
-                {
-                    return s;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            std::fs::read_to_string(&p).unwrap_or_default()
-        };
-        let combined_line = wait_log(combined_path).await;
+        let combined_line = wait_log_line(&combined_path).await;
         assert!(
             combined_line.contains("\"GET /combined?token=[REDACTED]&x=1 HTTP/1.1\" 200 11")
                 && combined_line.contains("\"https://ref.test/?api_key=[REDACTED]\"")
@@ -5688,7 +5538,7 @@ http {{
                 && combined_line.contains("route=\"r-combined\""),
             "unexpected combined log line: {combined_line}"
         );
-        let json_line = wait_log(json_path).await;
+        let json_line = wait_log_line(&json_path).await;
         let parsed: serde_json::Value =
             serde_json::from_str(json_line.trim()).expect("valid JSON access log");
         assert_eq!(parsed["method"], "GET");
@@ -5729,18 +5579,14 @@ http {{
         let mut settings = no_log_settings();
         settings.client_header_timeout = Duration::from_millis(200);
         settings.keepalive = Duration::from_millis(200);
-        let route = test_route(
+        let route = return_route(
             "h2-idle",
             PathMatch::NginxPrefix("/".into()),
-            Action::Return {
-                status: 200,
-                text: "pong".into(),
-            },
+            200,
+            "pong",
             settings,
         );
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-        snapshot.hosts.push(default_vhost(listen_addr, vec![route]));
-        snapshot.reindex();
+        let snapshot = snapshot_with_listener(listener_cfg.clone(), vec![], vec![route]);
         let shared = crate::runtime::Shared::for_test(snapshot);
         let (bound, stop_tx, task) = start_real_listener(shared.clone(), listener_cfg).await;
 
@@ -5823,43 +5669,27 @@ http {{
             drop(sender);
         }
 
-        let _ = stop_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        stop_real_listener(stop_tx, task).await;
     }
 
     #[tokio::test]
     async fn h2_server_and_h2_upstream_accept_headers_above_16k_up_to_64k() {
         // Start an h2c upstream server that accepts 64 KiB headers and echoes a ~28 KiB response header.
-        let up_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = up_sock.local_addr().unwrap();
-        let up_task = tokio::spawn(async move {
-            let Ok((stream, _)) = up_sock.accept().await else {
-                return;
-            };
-            let svc =
-                hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
-                    let count = req
-                        .headers()
-                        .iter()
-                        .filter(|(k, _)| k.as_str().starts_with("x-req-big-"))
-                        .count();
-                    let mut builder = Response::builder().status(200);
-                    for i in 0..28 {
-                        builder = builder.header(format!("x-resp-big-{i:02}"), "r".repeat(900));
-                    }
-                    Ok::<_, std::convert::Infallible>(
-                        builder
-                            .body(Full::new(Bytes::from(format!("hdrs={count}"))))
-                            .unwrap(),
-                    )
-                });
-            let mut h2 =
-                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
-            h2.max_header_list_size(65536);
-            let _ = h2
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                .await;
-        });
+        let (up_addr, up_task) = spawn_h2c_mock(Some(65536), |req| async move {
+            let count = req
+                .headers()
+                .iter()
+                .filter(|(k, _)| k.as_str().starts_with("x-req-big-"))
+                .count();
+            let mut builder = Response::builder().status(200);
+            for i in 0..28 {
+                builder = builder.header(format!("x-resp-big-{i:02}"), "r".repeat(900));
+            }
+            builder
+                .body(Full::new(Bytes::from(format!("hdrs={count}"))))
+                .unwrap()
+        })
+        .await;
 
         let listen_addr = addr("127.0.0.1:18302");
         let listener_cfg = test_listener_h2(listen_addr, true);
@@ -5881,24 +5711,15 @@ http {{
             proxy_action("up"),
             settings,
         );
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-        snapshot.backends.insert("up".into(), Arc::new(backend));
-        snapshot.hosts.push(default_vhost(listen_addr, vec![route]));
-        snapshot.reindex();
+        let snapshot = snapshot_with_listener(
+            listener_cfg.clone(),
+            vec![("up", Arc::new(backend))],
+            vec![route],
+        );
         let shared = crate::runtime::Shared::for_test(snapshot);
         let (bound, stop_tx, task) = start_real_listener(shared, listener_cfg).await;
 
-        let stream =
-            hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(bound).await.unwrap());
-        let (mut sender, conn) =
-            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                .max_header_list_size(65536)
-                .handshake::<_, http_body_util::Empty<Bytes>>(stream)
-                .await
-                .unwrap();
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let (mut sender, conn_task) = connect_h2(bound, Some(65536)).await;
         let mut req_builder = Request::builder().uri("http://up.test/big");
         // ~26 KiB request headers (> 16 KiB hyper default, < 64 KiB configured limit).
         for i in 0..28 {
@@ -5932,26 +5753,15 @@ http {{
     #[tokio::test]
     async fn proxy_trusted_pp_listener_exempts_lb_and_rekeys_admission_on_real_client_ip() {
         let listen_addr = addr("127.0.0.1:18303");
-        let listener_cfg = crate::model::Listener {
-            address: listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: true,
-            proxy_trusted: vec!["127.0.0.1/32".parse().unwrap()],
-            tls_policy: Default::default(),
-        };
-        let route = test_route(
+        let listener_cfg = pp_listener_cfg(listen_addr, "127.0.0.1/32");
+        let route = return_route(
             "pp-adm",
             PathMatch::NginxPrefix("/".into()),
-            Action::Return {
-                status: 200,
-                text: "ok".into(),
-            },
+            200,
+            "ok",
             no_log_settings(),
         );
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-        snapshot.hosts.push(default_vhost(listen_addr, vec![route]));
-        snapshot.reindex();
+        let snapshot = snapshot_with_listener(listener_cfg.clone(), vec![], vec![route]);
         let mut limits = super::super::admission::test_limits();
         limits.hyper_max_connections = 10;
         limits.hyper_max_connections_per_ip = 1;
@@ -6009,8 +5819,7 @@ http {{
         );
 
         drop((c1, c2, c3));
-        let _ = stop_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        stop_real_listener(stop_tx, task).await;
     }
 
     #[tokio::test]
@@ -6068,33 +5877,20 @@ http {{
         let log_dir = tempfile::tempdir().unwrap();
         let json_log = log_dir.path().join("pp-plain.log");
         let pp_listen_addr = addr("127.0.0.1:18305");
-        let pp_listener_cfg = crate::model::Listener {
-            address: pp_listen_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: true,
-            proxy_trusted: vec!["127.0.0.1/32".parse().unwrap()],
-            tls_policy: Default::default(),
-        };
+        let pp_listener_cfg = pp_listener_cfg(pp_listen_addr, "127.0.0.1/32");
         let mut log_settings = crate::model::Settings {
             access_log: Some(json_log.clone()),
             ..Default::default()
         };
         log_settings.log_policy.json = true;
-        let pp_route = test_route(
+        let pp_route = return_route(
             "pp-log",
             PathMatch::Exact("/pp".into()),
-            Action::Return {
-                status: 200,
-                text: "pp-ok".into(),
-            },
+            200,
+            "pp-ok",
             log_settings,
         );
-        let mut pp_snap = crate::model::RuntimeSnapshot::empty(vec![pp_listener_cfg.clone()]);
-        pp_snap
-            .hosts
-            .push(default_vhost(pp_listen_addr, vec![pp_route]));
-        pp_snap.reindex();
+        let pp_snap = snapshot_with_listener(pp_listener_cfg.clone(), vec![], vec![pp_route]);
         let pp_shared = crate::runtime::Shared::for_test(pp_snap);
         let (pp_bound, pp_stop, pp_task) = start_real_listener(pp_shared, pp_listener_cfg).await;
         {
@@ -6106,24 +5902,14 @@ http {{
             s.read_to_string(&mut resp).await.unwrap();
             assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         }
-        let mut line = String::new();
-        for _ in 0..40 {
-            if let Ok(s) = std::fs::read_to_string(&json_log)
-                && !s.trim().is_empty()
-            {
-                line = s;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        let line = wait_log_line(&json_log).await;
         let parsed: serde_json::Value =
             serde_json::from_str(line.trim()).expect("valid JSON access log");
         assert_eq!(
             parsed["client"], "203.0.113.77",
             "plain access log must record real PROXY protocol client IP"
         );
-        let _ = pp_stop.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), pp_task).await;
+        stop_real_listener(pp_stop, pp_task).await;
 
         // (b), (c), (d): script bypass ("enabled": "false"), on_error FailOpen/Fallback,
         // and protected x-rgnix-* header enforcement on H1 routes.
@@ -6133,24 +5919,8 @@ http {{
         let mut snapshot = test_snapshot(
             listen_addr,
             vec![
-                (
-                    "primary",
-                    test_backend_with_origins(
-                        &[primary_addr],
-                        "primary",
-                        "primary",
-                        crate::backend::Balance::RoundRobin,
-                    ),
-                ),
-                (
-                    "fallback",
-                    test_backend_with_origins(
-                        &[fallback_addr],
-                        "fallback",
-                        "fallback",
-                        crate::backend::Balance::RoundRobin,
-                    ),
-                ),
+                ("primary", rr_backend(&[primary_addr], "primary")),
+                ("fallback", rr_backend(&[fallback_addr], "fallback")),
             ],
             vec![],
         );
@@ -6189,62 +5959,43 @@ http {{
         fallback_settings.script_policy.on_error = crate::model::ScriptErrorMode::Fallback;
         fallback_settings.script_policy.fallback_backend = Some("fallback".into());
 
+        let mut disabled_route = test_route_raw(
+            "bypass-disabled",
+            PathMatch::Exact("/disabled".into()),
+            proxy_action("primary"),
+            no_log_settings(),
+        );
+        disabled_route.script = Some(deny_script);
+        disabled_route.plugin_config = Some(disabled_cfg);
         snapshot.hosts[0].routes = vec![
-            Arc::new(crate::model::Route {
-                id: "bypass-disabled".into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::Exact("/disabled".into()),
-                action: proxy_action("primary"),
-                settings: no_log_settings(),
-                script: Some(deny_script),
-                plugin_config: Some(disabled_cfg),
-                allowed_backends: BTreeMap::from([("primary".into(), "primary".into())]),
-            }),
-            Arc::new(crate::model::Route {
-                id: "fail-open".into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::Exact("/failopen".into()),
-                action: proxy_action("primary"),
-                settings: fail_open_settings,
-                script: Some(bad_backend_script.clone()),
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("primary".into(), "primary".into())]),
-            }),
-            Arc::new(crate::model::Route {
-                id: "fallback-route".into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::Exact("/fallback".into()),
-                action: proxy_action("primary"),
-                settings: fallback_settings,
-                script: Some(bad_backend_script),
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([
+            Arc::new(disabled_route),
+            script_route(
+                "fail-open",
+                PathMatch::Exact("/failopen".into()),
+                proxy_action("primary"),
+                fail_open_settings,
+                bad_backend_script.clone(),
+                None,
+            ),
+            script_route(
+                "fallback-route",
+                PathMatch::Exact("/fallback".into()),
+                proxy_action("primary"),
+                fallback_settings,
+                bad_backend_script,
+                Some(BTreeMap::from([
                     ("primary".into(), "primary".into()),
                     ("fallback".into(), "fallback".into()),
-                ]),
-            }),
-            Arc::new(crate::model::Route {
-                id: "protected-hdr".into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::Exact("/protected".into()),
-                action: proxy_action("primary"),
-                settings: no_log_settings(),
-                script: Some(protected_hdr_script),
-                plugin_config: None,
-                allowed_backends: BTreeMap::from([("primary".into(), "primary".into())]),
-            }),
+                ])),
+            ),
+            script_route(
+                "protected-hdr",
+                PathMatch::Exact("/protected".into()),
+                proxy_action("primary"),
+                no_log_settings(),
+                protected_hdr_script,
+                None,
+            ),
         ];
         snapshot.reindex();
         shared.publish(snapshot).unwrap();
@@ -6274,42 +6025,23 @@ http {{
 
     #[tokio::test]
     async fn h2c_traffic_mirror_preserves_logical_authority() {
-        let h2c_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let h2c_addr = h2c_sock.local_addr().unwrap();
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let srv_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = h2c_sock.accept().await else {
-                    break;
-                };
-                let auth_tx = auth_tx.clone();
-                tokio::spawn(async move {
-                    let svc =
-                        hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let auth_tx = auth_tx.clone();
-                            async move {
-                                let auth = req
-                                    .uri()
-                                    .authority()
-                                    .map(|a| a.as_str().to_owned())
-                                    .unwrap_or_default();
-                                let _ = auth_tx.send(auth);
-                                Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(200)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap(),
-                                )
-                            }
-                        });
-                    let _ = hyper::server::conn::http2::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                    .await;
-                });
+        let (h2c_addr, srv_task) = spawn_h2c_mock(None, move |req| {
+            let auth_tx = auth_tx.clone();
+            async move {
+                let auth = req
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().to_owned())
+                    .unwrap_or_default();
+                let _ = auth_tx.send(auth);
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
             }
-        });
+        })
+        .await;
 
         let up_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "ok")).await;
         let listen_addr = addr("127.0.0.1:18307");
@@ -6323,12 +6055,7 @@ http {{
             "shadow.internal.svc:8080".into(),
         );
         mirror_backend.profile.protocol = crate::upstream::Protocol::Http2;
-        let primary_backend = test_backend_with_origins(
-            &[up_addr],
-            "primary",
-            "primary",
-            crate::backend::Balance::RoundRobin,
-        );
+        let primary_backend = rr_backend(&[up_addr], "primary");
 
         // Route 1 (rollout mirror -> preserve_host=false): sends backend host_header ("shadow.internal.svc:8080").
         // Route 2 (gateway mirror -> preserve_host=true): sends client Host ("api.example.com").
@@ -6494,5 +6221,130 @@ http {{
         assert!(bad.starts_with("HTTP/1.1 403"), "{bad}");
 
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_single_packet_headers_do_not_falsely_idle_timeout_slow_upstream() {
+        let up_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_sock.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_sock.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    let _ = s
+                        .write_all(http_resp("200 OK", "", "slow-ok").as_bytes())
+                        .await;
+                });
+            }
+        });
+
+        let listen_addr = addr("127.0.0.1:18309");
+        let listener_cfg = test_listener_h2(listen_addr, true);
+        let mut settings = no_log_settings();
+        settings.client_header_timeout = Duration::from_millis(150);
+        settings.keepalive = Duration::from_millis(150);
+        let route = test_route(
+            "h2-slow-upstream",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("slow"),
+            settings,
+        );
+        let snapshot = snapshot_with_listener(
+            listener_cfg.clone(),
+            vec![("slow", rr_backend(&[up_addr], "slow"))],
+            vec![route],
+        );
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (bound, stop_tx, task) = start_real_listener(shared, listener_cfg).await;
+
+        let (mut sender, conn_task) = connect_h2(bound, None).await;
+        // Wait 100ms, then send a single-packet HEADERS+END_HEADERS GET whose upstream takes 320ms
+        // (> client_header_timeout=150ms & keepalive=150ms). TrackedIo must disarm its idle timer!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let req = Request::builder()
+            .uri("http://slow/work")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), sender.send_request(req))
+            .await
+            .expect("single-packet H2 request must not falsely idle-timeout")
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"slow-ok");
+
+        drop(sender);
+        let _ = stop_tx.send(true);
+        conn_task.abort();
+        up_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_rejects_untrusted_peer_before_consuming_admission_slots() {
+        let listen_addr = addr("127.0.0.1:18310");
+        let listener_cfg = pp_listener_cfg(listen_addr, "10.99.0.1/32");
+        let route = return_route(
+            "pp-untrusted",
+            PathMatch::NginxPrefix("/".into()),
+            200,
+            "ok",
+            no_log_settings(),
+        );
+        let snapshot = snapshot_with_listener(listener_cfg.clone(), vec![], vec![route]);
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (bound, stop_tx, task) = start_real_listener(shared.clone(), listener_cfg).await;
+
+        let mut conn = tokio::net::TcpStream::connect(bound).await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(1), conn.read_to_end(&mut buf))
+            .await
+            .expect("untrusted peer must be closed immediately before reading PROXY header")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(shared.telemetry.traffic.hyper_pending.get(), 0);
+
+        stop_real_listener(stop_tx, task).await;
+    }
+
+    #[tokio::test]
+    async fn small_cache_zone_below_64k_caches_responses_with_content_length() {
+        let up_addr = spawn_http_mock(|idx, _| {
+            http_resp(
+                "200 OK",
+                "Cache-Control: max-age=60\r\n",
+                &format!("small-zone-{}", idx + 1),
+            )
+        })
+        .await;
+        let cache_dir = tempfile::tempdir().unwrap();
+        let mut zone = test_cache_zone("tiny-zone", &cache_dir);
+        zone.max_size = 32 * 1024; // Previously <= 64 KiB + 8 silently skipped every Content-Length response!
+        let settings = test_cache_settings(zone, |_| {});
+        let route = test_route(
+            "tiny-cache",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("up"),
+            settings,
+        );
+        let (proxy_addr, _listener) = start_routes_proxy(
+            addr("127.0.0.1:18311"),
+            vec![("up", rr_backend(&[up_addr], "up"))],
+            vec![route],
+        )
+        .await;
+
+        let r1 = test_get(proxy_addr, "/small", "tiny.test").await;
+        assert!(
+            r1.contains("x-cache: MISS") && r1.ends_with("small-zone-1"),
+            "{r1}"
+        );
+        let r2 = test_get(proxy_addr, "/small", "tiny.test").await;
+        assert!(
+            r2.contains("x-cache: HIT") && r2.ends_with("small-zone-1"),
+            "32 KiB cache zone must cache small Content-Length responses: {r2}"
+        );
     }
 }

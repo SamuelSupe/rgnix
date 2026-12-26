@@ -113,50 +113,66 @@ fn hashed_selection_preserves_health_and_lease_limits() {
     assert_eq!(backend.counters.active.load(), 0);
 }
 
-#[tokio::test]
-async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases() -> Result<()> {
+async fn spawn_mock_dns(
+    ttl: u32,
+    cache_size: Option<u64>,
+    lookup: impl Fn(&str) -> u8 + Send + Sync + 'static,
+) -> Result<(hickory_resolver::TokioResolver, tokio::task::JoinHandle<()>)> {
     use hickory_resolver::{
         config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
         net::runtime::TokioRuntimeProvider,
     };
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let address = socket.local_addr()?;
-    let generation = Arc::new(AtomicUsize::new(1));
-    let answer = generation.clone();
+    let ttl_bytes = ttl.to_be_bytes();
     let task = tokio::spawn(async move {
         let mut buffer = [0; 512];
         loop {
             let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
                 break;
             };
-            let mut end = 12;
-            while buffer[end] != 0 {
-                end += 1 + usize::from(buffer[end]);
+            let mut pos = 12;
+            let mut labels = Vec::new();
+            while pos < length && buffer[pos] != 0 {
+                let len = usize::from(buffer[pos]);
+                pos += 1;
+                if pos + len > length {
+                    break;
+                }
+                labels.push(String::from_utf8_lossy(&buffer[pos..pos + len]).into_owned());
+                pos += len;
             }
-            end += 5;
+            let end = pos + 5;
             if end > length {
                 continue;
             }
+            let qname = labels.join(".").to_ascii_lowercase();
             let mut response = buffer[..end].to_vec();
-            response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-            response.extend_from_slice(&[
-                0xc0,
-                0x0c,
-                0,
-                1,
-                0,
-                1,
-                0,
-                0,
-                0,
-                1,
-                0,
-                4,
-                127,
-                0,
-                0,
-                answer.load(Ordering::Relaxed) as u8,
-            ]);
+            let octet = lookup(&qname);
+            if octet == 0 {
+                // NXDOMAIN (rcode = 3)
+                response[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+            } else {
+                response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                response.extend_from_slice(&[
+                    0xc0,
+                    0x0c,
+                    0,
+                    1,
+                    0,
+                    1,
+                    ttl_bytes[0],
+                    ttl_bytes[1],
+                    ttl_bytes[2],
+                    ttl_bytes[3],
+                    0,
+                    4,
+                    127,
+                    0,
+                    0,
+                    octet,
+                ]);
+            }
             let _ = socket.send_to(&response, peer).await;
         }
     });
@@ -168,7 +184,18 @@ async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases()
     let mut builder =
         hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
-    let resolver = builder.build()?;
+    if let Some(size) = cache_size {
+        builder.options_mut().cache_size = size;
+    }
+    Ok((builder.build()?, task))
+}
+
+#[tokio::test]
+async fn dns_ttl_refresh_replaces_endpoints_without_invalidating_active_leases() -> Result<()> {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let answer = generation.clone();
+    let (resolver, task) =
+        spawn_mock_dns(1, None, move |_| answer.load(Ordering::Relaxed) as u8).await?;
     let mut backend = Backend::new(vec![], false, "backend.test".into(), "backend.test".into());
     backend.origins = vec![Origin {
         host: "backend.test".into(),
@@ -237,82 +264,16 @@ async fn changing_dns() -> Result<(
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<()>,
 )> {
-    use hickory_resolver::{
-        config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
-        net::runtime::TokioRuntimeProvider,
-    };
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let address = socket.local_addr()?;
     // 0 = NXDOMAIN for failing.test, >0 = 127.0.0.<v>
     let failing_ip = Arc::new(AtomicUsize::new(1));
     let failing_srv = failing_ip.clone();
-    let task = tokio::spawn(async move {
-        let mut buffer = [0; 512];
-        loop {
-            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
-                break;
-            };
-            let mut pos = 12;
-            let mut labels = Vec::new();
-            while pos < length && buffer[pos] != 0 {
-                let len = usize::from(buffer[pos]);
-                pos += 1;
-                if pos + len > length {
-                    break;
-                }
-                labels.push(String::from_utf8_lossy(&buffer[pos..pos + len]).into_owned());
-                pos += len;
-            }
-            let end = pos + 5;
-            if end > length {
-                continue;
-            }
-            let qname = labels.join(".").to_ascii_lowercase();
-            let mut response = buffer[..end].to_vec();
-            let ip_octet = if qname == "failing.test" {
-                failing_srv.load(Ordering::Relaxed)
-            } else if qname == "healthy.test" {
-                2
-            } else {
-                0
-            };
-            if ip_octet == 0 {
-                // NXDOMAIN (rcode = 3)
-                response[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
-            } else {
-                response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-                response.extend_from_slice(&[
-                    0xc0,
-                    0x0c,
-                    0,
-                    1,
-                    0,
-                    1,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    4,
-                    127,
-                    0,
-                    0,
-                    ip_octet as u8,
-                ]);
-            }
-            let _ = socket.send_to(&response, peer).await;
-        }
-    });
-    let mut udp = ConnectionConfig::udp();
-    udp.port = address.port();
-    let mut ns = NameServerConfig::udp(address.ip());
-    ns.connections = vec![udp];
-    let config = ResolverConfig::from_name_servers(vec![ns]);
-    let mut builder =
-        hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
-    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
-    builder.options_mut().cache_size = 0;
-    Ok((builder.build()?, failing_ip, task))
+    let (resolver, task) = spawn_mock_dns(1, Some(0), move |qname| match qname {
+        "failing.test" => failing_srv.load(Ordering::Relaxed) as u8,
+        "healthy.test" => 2,
+        _ => 0,
+    })
+    .await?;
+    Ok((resolver, failing_ip, task))
 }
 
 #[tokio::test]
@@ -1002,69 +963,13 @@ fn equal_weight_hash_matches_weighted_log_formula_exactly() {
 #[tokio::test]
 async fn dns_ttl_ge_60s_retains_stale_endpoints_on_transient_error_and_expires_after_grace()
 -> Result<()> {
-    use hickory_resolver::{
-        config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
-        net::runtime::TokioRuntimeProvider,
-    };
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let address = socket.local_addr()?;
     // 0 = NXDOMAIN, >0 = 127.0.0.<v> with TTL = 300s (>> 60s stale grace window!)
     let octet = Arc::new(AtomicUsize::new(1));
     let srv_octet = octet.clone();
-    let task = tokio::spawn(async move {
-        let mut buffer = [0; 512];
-        loop {
-            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
-                break;
-            };
-            let mut end = 12;
-            while end < length && buffer[end] != 0 {
-                end += 1 + usize::from(buffer[end]);
-            }
-            end += 5;
-            if end > length {
-                continue;
-            }
-            let mut response = buffer[..end].to_vec();
-            let ip_octet = srv_octet.load(Ordering::Relaxed);
-            if ip_octet == 0 {
-                // NXDOMAIN
-                response[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
-            } else {
-                // TTL = 300s (0x0000012c)
-                response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-                response.extend_from_slice(&[
-                    0xc0,
-                    0x0c,
-                    0,
-                    1,
-                    0,
-                    1,
-                    0,
-                    0,
-                    0x01,
-                    0x2c,
-                    0,
-                    4,
-                    127,
-                    0,
-                    0,
-                    ip_octet as u8,
-                ]);
-            }
-            let _ = socket.send_to(&response, peer).await;
-        }
-    });
-    let mut udp = ConnectionConfig::udp();
-    udp.port = address.port();
-    let mut ns = NameServerConfig::udp(address.ip());
-    ns.connections = vec![udp];
-    let config = ResolverConfig::from_name_servers(vec![ns]);
-    let mut builder =
-        hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
-    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
-    builder.options_mut().cache_size = 0;
-    let resolver = builder.build()?;
+    let (resolver, task) = spawn_mock_dns(300, Some(0), move |_| {
+        srv_octet.load(Ordering::Relaxed) as u8
+    })
+    .await?;
 
     let mut backend = Backend::new(vec![], false, "ttl300.test".into(), "ttl300.test".into());
     backend.origins = vec![Origin {
@@ -1126,6 +1031,52 @@ async fn dns_ttl_ge_60s_retains_stale_endpoints_on_transient_error_and_expires_a
     assert_eq!(backend.observation().endpoints, 0);
 
     task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_health_probe_supports_cleartext_h2c_backends() -> Result<()> {
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = origin.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (socket, _) = origin.accept().await.unwrap();
+        let io = hyper_util::rt::TokioIo::new(socket);
+        let svc =
+            hyper::service::service_fn(|req: http::Request<hyper::body::Incoming>| async move {
+                assert_eq!(req.version(), http::Version::HTTP_2);
+                assert_eq!(req.uri().path(), "/healthz");
+                Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Empty::<
+                    bytes::Bytes,
+                >::new()))
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(io, svc)
+            .await;
+    });
+    let mut backend = Backend::new(
+        vec![Endpoint { address, weight: 1 }],
+        false,
+        "grpc.internal".into(),
+        "grpc.internal".into(),
+    );
+    backend.profile.protocol = crate::upstream::Protocol::Http2;
+    backend.options.health = Some(HealthCheck {
+        path: "/healthz".into(),
+        interval: Duration::from_secs(60),
+        timeout: Duration::from_secs(2),
+        status: 200,
+    });
+    let backend = Arc::new(backend);
+    assert!(backend.select("").is_none());
+    backend.maintain_health(None, 1).await;
+    assert_eq!(
+        backend
+            .select("")
+            .expect("h2c active health probe must mark endpoint healthy")
+            .address,
+        address
+    );
+    server.abort();
     Ok(())
 }
 

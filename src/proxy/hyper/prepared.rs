@@ -89,14 +89,15 @@ struct Clients {
     keepalive: std::time::Duration,
 }
 
+#[inline]
+fn worker_slot(len: usize, worker: usize) -> usize {
+    if len <= 1 { 0 } else { worker % len }
+}
+
 impl PreparedTarget {
     pub fn inline(&self, worker: usize) -> &Arc<super::inline::Client> {
         let clients = &self.clients;
-        let idx = if clients.inline.len() <= 1 {
-            0
-        } else {
-            worker % clients.inline.len()
-        };
+        let idx = worker_slot(clients.inline.len(), worker);
         clients.inline[idx].get_or_init(|| {
             super::inline::Client::new_with_siblings(
                 clients.connector.clone(),
@@ -111,11 +112,7 @@ impl PreparedTarget {
     pub fn websocket_client(&self, worker: usize) -> &ProxyClient {
         match &self.clients.websocket_connector {
             Some(connector) => {
-                let idx = if self.clients.websocket_workers.len() <= 1 {
-                    0
-                } else {
-                    worker % self.clients.websocket_workers.len()
-                };
+                let idx = worker_slot(self.clients.websocket_workers.len(), worker);
                 self.clients.websocket_workers[idx]
                     .get_or_init(|| self.clients.builder.build(connector.clone()))
             }
@@ -125,11 +122,7 @@ impl PreparedTarget {
     pub fn client(&self, worker: usize) -> &ProxyClient {
         // HTTP/1 pools stay on their reactor; HTTP/2 and ALPN auto retain one
         // shared multiplexer. Transport validation stays on the control plane.
-        let worker = if self.clients.workers.len() <= 1 {
-            0
-        } else {
-            worker % self.clients.workers.len()
-        };
+        let worker = worker_slot(self.clients.workers.len(), worker);
         self.clients.workers[worker]
             .get_or_init(|| self.clients.builder.build(self.clients.connector.clone()))
     }
@@ -350,11 +343,16 @@ impl Prepared {
                             } else {
                                 1
                             };
+                        let per_worker_pool = if pool_size == 0 {
+                            0
+                        } else {
+                            (pool_size / client_workers).max(1)
+                        };
                         let mut builder = Client::builder(TokioExecutor::new());
                         builder
                             .pool_timer(TokioTimer::new())
                             .pool_idle_timeout(settings.keepalive)
-                            .pool_max_idle_per_host(pool_size / client_workers)
+                            .pool_max_idle_per_host(per_worker_pool)
                             .shared_idle_budget(idle_budget.clone())
                             .retry_canceled_requests(false)
                             .http2_only(transport.protocol == crate::upstream::Protocol::Http2)
@@ -406,7 +404,7 @@ impl Prepared {
                             observer,
                             idle_budget: idle_budget.clone(),
                             worker_siblings: worker_siblings[..client_workers].to_vec(),
-                            maximum: pool_size / client_workers,
+                            maximum: per_worker_pool,
                             keepalive: settings.keepalive,
                             builder,
                             connector,
@@ -454,17 +452,10 @@ impl Prepared {
                     full_blocked.push(name.clone());
                 }
                 if let Some(gw) = &settings.gateway {
-                    for h in [
-                        "x-rgnix-traffic-type",
-                        "x-rgnix-variant",
-                        "x-rgnix-service-version",
-                        "x-rgnix-exp-id",
-                        "x-rgnix-pair-id",
-                        "x-rgnix-warmup",
-                        "x-rgnix-mirror-readonly",
-                        "x-rgnix-mirror",
-                        "baggage",
-                    ] {
+                    for h in crate::proxy::policy::STAINING_HEADERS
+                        .iter()
+                        .chain(&["x-rgnix-mirror", "baggage"])
+                    {
                         full_blocked.push(HeaderName::from_static(h));
                     }
                     for h in gw
@@ -639,12 +630,7 @@ impl Prepared {
         &self,
         worker: usize,
     ) -> &std::sync::Mutex<super::plain::WorkerCache> {
-        let idx = if self.worker_caches.len() <= 1 {
-            0
-        } else {
-            worker % self.worker_caches.len()
-        };
-        &self.worker_caches[idx]
+        &self.worker_caches[worker_slot(self.worker_caches.len(), worker)]
     }
 
     pub(in crate::proxy) fn backend_metrics(

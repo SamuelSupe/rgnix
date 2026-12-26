@@ -129,6 +129,67 @@ pub struct Context {
     tls_cipher: Option<&'static str>,
     tls_group: Option<&'static str>,
 }
+pub(crate) const ADD_HEADER_STATUSES: &[u16] = &[200, 201, 204, 206, 301, 302, 303, 304, 307, 308];
+
+const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'?')
+    .add(b'<')
+    .add(b'>')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+fn validate_percent_escapes(bytes: &[u8]) -> anyhow::Result<()> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            anyhow::ensure!(
+                i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit(),
+                "invalid percent escape"
+            );
+            i += 2;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Parses and validates all `Content-Length` headers (RFC 9110 §8.6 / RFC 9114 §4.1.2),
+/// rejecting non-numeric, empty, or conflicting duplicate values.
+pub(crate) fn parse_validated_content_length(
+    headers: &http::HeaderMap,
+) -> std::result::Result<Option<u64>, &'static str> {
+    let mut expected: Option<u64> = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        let s = value
+            .to_str()
+            .map_err(|_| "invalid Content-Length header")?;
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid Content-Length header");
+        }
+        let parsed = s
+            .parse::<u64>()
+            .map_err(|_| "invalid Content-Length header")?;
+        if let Some(prev) = expected {
+            if prev != parsed {
+                return Err("conflicting Content-Length headers");
+            }
+        } else {
+            expected = Some(parsed);
+        }
+    }
+    Ok(expected)
+}
+
 fn error(status: u16, message: impl Into<String>) -> Box<crate::error::Error> {
     crate::error::Error::explain(crate::error::ErrorType::HTTPStatus(status), message.into())
 }
@@ -173,20 +234,7 @@ pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Co
         // dot-segment traversal or empty-slash ambiguity across proxy/backend parsers.
         for seg in path.split('/') {
             let seg_dec = if seg.as_bytes().contains(&b'%') {
-                let mut i = 0;
-                let sb = seg.as_bytes();
-                while i < sb.len() {
-                    if sb[i] == b'%' {
-                        anyhow::ensure!(
-                            i + 2 < sb.len()
-                                && sb[i + 1].is_ascii_hexdigit()
-                                && sb[i + 2].is_ascii_hexdigit(),
-                            "invalid percent escape"
-                        );
-                        i += 2;
-                    }
-                    i += 1;
-                }
+                validate_percent_escapes(seg.as_bytes())?;
                 percent_encoding::percent_decode_str(seg).decode_utf8()?
             } else {
                 std::borrow::Cow::Borrowed(seg)
@@ -200,19 +248,7 @@ pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Co
         }
     }
     let decoded = if bytes.contains(&b'%') {
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                anyhow::ensure!(
-                    i + 2 < bytes.len()
-                        && bytes[i + 1].is_ascii_hexdigit()
-                        && bytes[i + 2].is_ascii_hexdigit(),
-                    "invalid percent escape"
-                );
-                i += 2;
-            }
-            i += 1;
-        }
+        validate_percent_escapes(bytes)?;
         percent_encoding::percent_decode_str(path).decode_utf8()?
     } else {
         std::borrow::Cow::Borrowed(path)
@@ -394,10 +430,13 @@ pub(crate) fn is_forbidden_response_trailer(name: &http::HeaderName) -> bool {
         )
 }
 
-pub(crate) fn filter_response_trailer_map(trailers: &mut http::HeaderMap) {
+fn filter_header_map_by(
+    trailers: &mut http::HeaderMap,
+    is_blocked: impl Fn(&http::HeaderName) -> bool,
+) {
     let drop_names: Vec<http::HeaderName> = trailers
         .keys()
-        .filter(|name| is_forbidden_response_trailer(name))
+        .filter(|name| is_blocked(name))
         .cloned()
         .collect();
     for name in drop_names {
@@ -405,8 +444,9 @@ pub(crate) fn filter_response_trailer_map(trailers: &mut http::HeaderMap) {
     }
 }
 
-pub(crate) fn filter_response_trailer_header(
+fn filter_trailer_header_by(
     headers: &http::HeaderMap,
+    is_blocked: impl Fn(&http::HeaderName) -> bool,
 ) -> Option<http::HeaderValue> {
     let mut kept = Vec::new();
     for value in headers.get_all(http::header::TRAILER) {
@@ -418,10 +458,7 @@ pub(crate) fn filter_response_trailer_header(
             let Ok(name) = http::header::HeaderName::from_bytes(tok) else {
                 continue;
             };
-            if is_forbidden_response_trailer(&name) {
-                continue;
-            }
-            if !kept.contains(&name) {
+            if !is_blocked(&name) && !kept.contains(&name) {
                 kept.push(name);
             }
         }
@@ -435,6 +472,16 @@ pub(crate) fn filter_response_trailer_header(
         .collect::<Vec<_>>()
         .join(", ");
     http::HeaderValue::from_str(&joined).ok()
+}
+
+pub(crate) fn filter_response_trailer_map(trailers: &mut http::HeaderMap) {
+    filter_header_map_by(trailers, is_forbidden_response_trailer);
+}
+
+pub(crate) fn filter_response_trailer_header(
+    headers: &http::HeaderMap,
+) -> Option<http::HeaderValue> {
+    filter_trailer_header_by(headers, is_forbidden_response_trailer)
 }
 
 /// RFC 9110 §6.5.1 forbidden trailer field names that must never be forwarded
@@ -459,47 +506,18 @@ pub(crate) fn is_forbidden_trailer(name: &http::HeaderName) -> bool {
 }
 
 pub(crate) fn filter_trailer_map(trailers: &mut http::HeaderMap, blocked: &[http::HeaderName]) {
-    let drop_names: Vec<http::HeaderName> = trailers
-        .keys()
-        .filter(|name| is_forbidden_trailer(name) || blocked.contains(name))
-        .cloned()
-        .collect();
-    for name in drop_names {
-        trailers.remove(name);
-    }
+    filter_header_map_by(trailers, |name| {
+        is_forbidden_trailer(name) || blocked.contains(name)
+    });
 }
 
 pub(crate) fn filter_trailer_header_values(
     headers: &http::HeaderMap,
     blocked: &[http::HeaderName],
 ) -> Option<http::HeaderValue> {
-    let mut kept = Vec::new();
-    for value in headers.get_all(http::header::TRAILER) {
-        for raw in value.as_bytes().split(|&b| b == b',') {
-            let tok = raw.trim_ascii();
-            if tok.is_empty() {
-                continue;
-            }
-            let Ok(name) = http::header::HeaderName::from_bytes(tok) else {
-                continue;
-            };
-            if is_forbidden_trailer(&name) || blocked.contains(&name) {
-                continue;
-            }
-            if !kept.contains(&name) {
-                kept.push(name);
-            }
-        }
-    }
-    if kept.is_empty() {
-        return None;
-    }
-    let joined = kept
-        .iter()
-        .map(http::HeaderName::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    http::HeaderValue::from_str(&joined).ok()
+    filter_trailer_header_by(headers, |name| {
+        is_forbidden_trailer(name) || blocked.contains(name)
+    })
 }
 
 /// Verifies RFC 9110 §15.5.21 / RFC 9113 §9.1.1 SNI-to-Host binding on TLS listeners.
@@ -668,39 +686,11 @@ pub(crate) fn request_authority_str<'a>(
 }
 
 pub(crate) fn encode_path(path: &str) -> String {
-    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-        .add(b' ')
-        .add(b'"')
-        .add(b'#')
-        .add(b'%')
-        .add(b'?')
-        .add(b'<')
-        .add(b'>')
-        .add(b'\\')
-        .add(b'^')
-        .add(b'`')
-        .add(b'{')
-        .add(b'|')
-        .add(b'}');
-    percent_encoding::utf8_percent_encode(path, ESCAPE).to_string()
+    percent_encoding::utf8_percent_encode(path, PATH_ESCAPE).to_string()
 }
 
 /// Encodes a configured URI path while preserving valid `%XX` escape triplets.
 pub(crate) fn encode_configured_path(path: &str) -> String {
-    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-        .add(b' ')
-        .add(b'"')
-        .add(b'#')
-        .add(b'%')
-        .add(b'?')
-        .add(b'<')
-        .add(b'>')
-        .add(b'\\')
-        .add(b'^')
-        .add(b'`')
-        .add(b'{')
-        .add(b'|')
-        .add(b'}');
     let bytes = path.as_bytes();
     let mut out = String::with_capacity(path.len());
     let mut i = 0;
@@ -718,12 +708,13 @@ pub(crate) fn encode_configured_path(path: &str) -> String {
         let next = i + ch.len_utf8();
         out.extend(percent_encoding::utf8_percent_encode(
             &path[i..next],
-            ESCAPE,
+            PATH_ESCAPE,
         ));
         i = next;
     }
     out
 }
+
 pub(crate) const HOP_HEADER_NAMES: [&str; 9] = [
     "connection",
     "proxy-connection",
@@ -739,6 +730,18 @@ pub(crate) const HOP_HEADER_NAMES: [&str; 9] = [
 pub(crate) static PROXY_CONNECTION: http::HeaderName =
     http::HeaderName::from_static("proxy-connection");
 pub(crate) static KEEP_ALIVE: http::HeaderName = http::HeaderName::from_static("keep-alive");
+
+static HOP_HEADERS: [http::HeaderName; 9] = [
+    http::header::CONNECTION,
+    http::HeaderName::from_static("proxy-connection"),
+    http::HeaderName::from_static("keep-alive"),
+    http::header::PROXY_AUTHENTICATE,
+    http::header::PROXY_AUTHORIZATION,
+    http::header::TE,
+    http::header::TRAILER,
+    http::header::TRANSFER_ENCODING,
+    http::header::UPGRADE,
+];
 
 #[inline]
 pub(crate) fn hop_header_index(name: &http::HeaderName) -> Option<usize> {
@@ -767,18 +770,6 @@ pub(crate) fn hop_header_index(name: &http::HeaderName) -> Option<usize> {
 }
 
 pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present: u16) {
-    use http::header;
-    static HOP_HEADERS: [http::HeaderName; 9] = [
-        header::CONNECTION,
-        http::HeaderName::from_static("proxy-connection"),
-        http::HeaderName::from_static("keep-alive"),
-        header::PROXY_AUTHENTICATE,
-        header::PROXY_AUTHORIZATION,
-        header::TE,
-        header::TRAILER,
-        header::TRANSFER_ENCODING,
-        header::UPGRADE,
-    ];
     if (present & 1) != 0 {
         let mut names: Vec<http::HeaderName> = Vec::new();
         let mut push_token = |raw: &[u8]| {
@@ -792,7 +783,7 @@ pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present:
                 names.push(name);
             }
         };
-        for value in headers.get_all(header::CONNECTION) {
+        for value in headers.get_all(http::header::CONNECTION) {
             let bytes = value.as_bytes();
             if !bytes.contains(&b',') {
                 push_token(bytes);
@@ -814,20 +805,8 @@ pub(crate) fn strip_hop_headers_mask(headers: &mut http::HeaderMap, mut present:
 }
 
 pub(crate) fn strip_hop_headers(headers: &mut http::HeaderMap) {
-    use http::header;
-    static HOP_HEADERS: [http::HeaderName; 9] = [
-        header::CONNECTION,
-        http::HeaderName::from_static("proxy-connection"),
-        http::HeaderName::from_static("keep-alive"),
-        header::PROXY_AUTHENTICATE,
-        header::PROXY_AUTHORIZATION,
-        header::TE,
-        header::TRAILER,
-        header::TRANSFER_ENCODING,
-        header::UPGRADE,
-    ];
     if headers.len() > 16 {
-        if headers.contains_key(header::CONNECTION) {
+        if headers.contains_key(http::header::CONNECTION) {
             strip_hop_headers_mask(headers, 0x1ff);
         } else {
             for name in &HOP_HEADERS[1..] {

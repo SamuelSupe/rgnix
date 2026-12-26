@@ -106,23 +106,29 @@ impl ExternalRateLimit {
         Ok(policy)
     }
 
-    pub fn endpoints(&self) -> Result<Vec<http::Uri>> {
-        let raw_list: Vec<&str> = self
-            .endpoint
+    fn parse_endpoint_urls(&self) -> Result<Vec<(&str, url::Url)>> {
+        self.endpoint
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .collect();
+            .map(|raw| {
+                let parsed = url::Url::parse(raw).map_err(|e| {
+                    anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
+                })?;
+                Ok((raw, parsed))
+            })
+            .collect()
+    }
+
+    pub fn endpoints(&self) -> Result<Vec<http::Uri>> {
+        let raw_list = self.parse_endpoint_urls()?;
         ensure!(
             !raw_list.is_empty() && raw_list.len() <= 16,
             "external rate-limit requires 1..=16 endpoints"
         );
         let mut out = Vec::with_capacity(raw_list.len());
         let mut expected_scheme: Option<&str> = None;
-        for raw in raw_list {
-            let parsed_url = url::Url::parse(raw).map_err(|e| {
-                anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
-            })?;
+        for (raw, parsed_url) in raw_list {
             ensure!(
                 matches!(parsed_url.scheme(), "http" | "https")
                     && parsed_url.host_str().is_some()
@@ -158,15 +164,7 @@ impl ExternalRateLimit {
     /// annotations or RoutePolicy CRDs), preventing SSRF against loopback,
     /// link-local IMDS, or arbitrary internal pod/node IPs.
     pub fn validate_kubernetes(&self) -> Result<()> {
-        for raw in self
-            .endpoint
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let parsed_url = url::Url::parse(raw).map_err(|e| {
-                anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
-            })?;
+        for (_, parsed_url) in self.parse_endpoint_urls()? {
             match parsed_url.host() {
                 Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
                     bail!(
@@ -213,15 +211,7 @@ impl ExternalRateLimit {
     /// domain (which could resolve to internal ClusterIPs/pods) in multi-tenant mode.
     pub fn validate_kubernetes_namespace(&self, ns: &str) -> Result<()> {
         self.validate_kubernetes()?;
-        for raw in self
-            .endpoint
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let parsed_url = url::Url::parse(raw).map_err(|e| {
-                anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
-            })?;
+        for (_, parsed_url) in self.parse_endpoint_urls()? {
             let Some(url::Host::Domain(domain)) = parsed_url.host() else {
                 bail!("external rate-limit endpoint must use a DNS Service hostname");
             };
@@ -729,18 +719,17 @@ impl Limiter {
             .map(|r| hash_bucket_key(route, 2, policy, &r.key.value_ref(request, claims)));
         let mut guards = ShardLock::lock(&self.shards, conc_id, rate_id);
         let now = Instant::now();
-        let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
-        let need_rate = rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
-        let mut needed = usize::from(need_conc) + usize::from(need_rate);
+        let needed_for = |g: &ShardLock<'_>| {
+            usize::from(conc_id.is_some_and(|id| !g.contains(id)))
+                + usize::from(rate_id.is_some_and(|id| Some(id) != conc_id && !g.contains(id)))
+        };
+        let mut needed = needed_for(&guards);
         if needed > 0 && !self.try_reserve_slots(needed, capacity) {
             let freed = guards.evict_locked(now);
             if freed > 0 {
                 self.total.fetch_sub(freed, Ordering::AcqRel);
                 // Recompute needed slots because evict_locked may have evicted conc_id/rate_id.
-                let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
-                let need_rate =
-                    rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
-                needed = usize::from(need_conc) + usize::from(need_rate);
+                needed = needed_for(&guards);
             }
             if !self.try_reserve_slots(needed, capacity) {
                 // Drop held shard locks before sweeping other shards one-by-one to prevent
@@ -760,10 +749,7 @@ impl Limiter {
                     }
                 }
                 guards = ShardLock::lock(&self.shards, conc_id, rate_id);
-                let need_conc = conc_id.is_some_and(|id| !guards.contains(id));
-                let need_rate =
-                    rate_id.is_some_and(|id| Some(id) != conc_id && !guards.contains(id));
-                needed = usize::from(need_conc) + usize::from(need_rate);
+                needed = needed_for(&guards);
                 if needed > 0 && !self.try_reserve_slots(needed, capacity) {
                     return Err(503);
                 }
@@ -881,6 +867,13 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn req_ip(ip: impl Into<String>) -> RequestData {
+        RequestData {
+            remote_addr: ip.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn evicts_full_refilled_rate_buckets_under_capacity_pressure_without_503() {
         let limiter = Arc::new(Limiter::default());
@@ -897,11 +890,11 @@ mod tests {
         let claims = BTreeMap::new();
         // Saturate capacity with 32 distinct IPs (1 token consumed each -> refills to burst in 5ms).
         for i in 0..32 {
-            let req = RequestData {
-                remote_addr: format!("10.1.0.{i}"),
-                ..Default::default()
-            };
-            assert!(limiter.acquire("r1", &policy, &req, &claims).is_ok());
+            assert!(
+                limiter
+                    .acquire("r1", &policy, &req_ip(format!("10.1.0.{i}")), &claims)
+                    .is_ok()
+            );
         }
         assert_eq!(limiter.observation(), (32, 32));
 
@@ -910,12 +903,10 @@ mod tests {
 
         // New unique clients must evict the full-refilled idle buckets instead of returning 503.
         for i in 32..64 {
-            let req = RequestData {
-                remote_addr: format!("10.1.0.{i}"),
-                ..Default::default()
-            };
             assert_eq!(
-                limiter.acquire("r1", &policy, &req, &claims).err(),
+                limiter
+                    .acquire("r1", &policy, &req_ip(format!("10.1.0.{i}")), &claims)
+                    .err(),
                 None,
                 "new IP {i} should evict refilled bucket rather than failing closed with 503"
             );
@@ -937,18 +928,9 @@ mod tests {
             external_rate: None,
         };
         let claims = BTreeMap::new();
-        let abuser = RequestData {
-            remote_addr: "198.51.100.1".into(),
-            ..Default::default()
-        };
-        let peer2 = RequestData {
-            remote_addr: "198.51.100.2".into(),
-            ..Default::default()
-        };
-        let peer3 = RequestData {
-            remote_addr: "198.51.100.3".into(),
-            ..Default::default()
-        };
+        let abuser = req_ip("198.51.100.1");
+        let peer2 = req_ip("198.51.100.2");
+        let peer3 = req_ip("198.51.100.3");
         assert!(
             limiter
                 .acquire("r1", &slow_policy, &abuser, &claims)
@@ -980,67 +962,27 @@ mod tests {
         };
         let claims = BTreeMap::new();
         let p1 = limiter
-            .acquire(
-                "r1",
-                &policy,
-                &RequestData {
-                    remote_addr: "10.2.0.1".into(),
-                    ..Default::default()
-                },
-                &claims,
-            )
+            .acquire("r1", &policy, &req_ip("10.2.0.1"), &claims)
             .unwrap();
         let p2 = limiter
-            .acquire(
-                "r1",
-                &policy,
-                &RequestData {
-                    remote_addr: "10.2.0.2".into(),
-                    ..Default::default()
-                },
-                &claims,
-            )
+            .acquire("r1", &policy, &req_ip("10.2.0.2"), &claims)
             .unwrap();
         // Both active -> 3rd IP must fail 503.
         assert_eq!(
             limiter
-                .acquire(
-                    "r1",
-                    &policy,
-                    &RequestData {
-                        remote_addr: "10.2.0.3".into(),
-                        ..Default::default()
-                    },
-                    &claims,
-                )
+                .acquire("r1", &policy, &req_ip("10.2.0.3"), &claims)
                 .err(),
             Some(503)
         );
         // Drop p2 -> its idle concurrency bucket carries zero state and is immediately evictable.
         drop(p2);
         let p3 = limiter
-            .acquire(
-                "r1",
-                &policy,
-                &RequestData {
-                    remote_addr: "10.2.0.3".into(),
-                    ..Default::default()
-                },
-                &claims,
-            )
+            .acquire("r1", &policy, &req_ip("10.2.0.3"), &claims)
             .unwrap();
         // Active p1 must still enforce its concurrency limit of 1.
         assert_eq!(
             limiter
-                .acquire(
-                    "r1",
-                    &policy,
-                    &RequestData {
-                        remote_addr: "10.2.0.1".into(),
-                        ..Default::default()
-                    },
-                    &claims,
-                )
+                .acquire("r1", &policy, &req_ip("10.2.0.1"), &claims)
                 .err(),
             Some(503)
         );

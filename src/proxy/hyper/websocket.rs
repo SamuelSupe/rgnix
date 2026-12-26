@@ -34,7 +34,9 @@ impl Handshake {
             if decoded.len() != 16 {
                 return Err(error(400, "invalid WebSocket key length"));
             }
-            websocket_key = Some(raw_key.clone());
+            websocket_key = Some(
+                HeaderValue::from_str(key_str).map_err(|_| error(400, "invalid WebSocket key"))?,
+            );
         }
         if *protocol == Protocol::Http2 {
             *request.method_mut() = http::Method::CONNECT;
@@ -110,7 +112,8 @@ impl Handshake {
                 *response.status_mut() = http::StatusCode::OK;
                 strip_hop_headers(response.headers_mut());
                 response.headers_mut().remove("sec-websocket-accept");
-            } else if self.upstream_h2 {
+            } else {
+                // RFC 9110 §7.8: strip non-WebSocket hop-by-hop and framing headers on 101.
                 *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
                 strip_hop_headers(response.headers_mut());
                 response.headers_mut().remove(header::CONTENT_LENGTH);
@@ -121,24 +124,15 @@ impl Handshake {
                 response
                     .headers_mut()
                     .insert(header::UPGRADE, http::HeaderValue::from_static("websocket"));
-                let key = self
-                    .key
-                    .as_ref()
-                    .ok_or_else(|| error(400, "WebSocket key missing"))?;
-                response
-                    .headers_mut()
-                    .insert("sec-websocket-accept", websocket_accept(key)?);
-            } else {
-                // RFC 9110 §7.8: strip non-WebSocket hop-by-hop and framing headers on 101.
-                strip_hop_headers(response.headers_mut());
-                response.headers_mut().remove(header::CONTENT_LENGTH);
-                response.headers_mut().insert(
-                    header::CONNECTION,
-                    http::HeaderValue::from_static("upgrade"),
-                );
-                response
-                    .headers_mut()
-                    .insert(header::UPGRADE, http::HeaderValue::from_static("websocket"));
+                if self.upstream_h2 {
+                    let key = self
+                        .key
+                        .as_ref()
+                        .ok_or_else(|| error(400, "WebSocket key missing"))?;
+                    response
+                        .headers_mut()
+                        .insert("sec-websocket-accept", websocket_accept(key)?);
+                }
             }
         }
         Ok(upstream_websocket)

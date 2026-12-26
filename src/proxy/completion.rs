@@ -437,107 +437,158 @@ impl Proxy {
                 _ => "HTTP/1.1",
             };
             let mut upstream_buf = StackFmt::<64>::new();
-            let upstream_str = match ctx.upstream_address {
-                Some(addr) => {
-                    let _ = std::fmt::Write::write_fmt(&mut upstream_buf, format_args!("{addr}"));
-                    upstream_buf.as_str()
-                }
-                None => "-",
-            };
-            let trace_id = ctx.trace.as_ref().map_or_else(
-                || std::borrow::Cow::Borrowed("-"),
-                |t| std::borrow::Cow::Owned(crate::otlp::trace::hex(&t.trace_id)),
+            let upstream_str = format_upstream_addr(&mut upstream_buf, ctx.upstream_address);
+            let trace_id = hex_or_dash(ctx.trace.as_ref().map(|t| t.trace_id.as_slice()));
+            let span_id = hex_or_dash(ctx.trace.as_ref().map(|t| t.span_id.as_slice()));
+            let parent_span_id = hex_or_dash(
+                ctx.trace
+                    .as_ref()
+                    .filter(|t| t.enabled && t.parent != [0; 8])
+                    .map(|t| t.parent.as_slice()),
             );
-            let span_id = ctx.trace.as_ref().map_or_else(
-                || std::borrow::Cow::Borrowed("-"),
-                |t| std::borrow::Cow::Owned(crate::otlp::trace::hex(&t.span_id)),
-            );
-            let parent_span_id = ctx
-                .trace
-                .as_ref()
-                .filter(|t| t.enabled && t.parent != [0; 8])
-                .map_or_else(
-                    || std::borrow::Cow::Borrowed("-"),
-                    |t| std::borrow::Cow::Owned(crate::otlp::trace::hex(&t.parent)),
-                );
             let upstream_span_id = ctx
                 .trace
                 .as_ref()
                 .filter(|t| t.enabled)
                 .and_then(|t| t.upstream.as_ref())
-                .map_or_else(
-                    || std::borrow::Cow::Borrowed("-"),
-                    |s| std::borrow::Cow::Owned(s.id()),
-                );
+                .map_or(std::borrow::Cow::Borrowed("-"), |s| {
+                    std::borrow::Cow::Owned(s.id())
+                });
             let trace_sampled = ctx.trace.as_ref().is_some_and(|t| t.sampled);
-            let line = with_cached_access_timestamp(|timestamp| {
-                if !policy.json {
-                    policy.render_combined(
-                        timestamp,
-                        &ctx.request.remote_addr,
-                        &ctx.request.method,
-                        &ctx.original_uri,
-                        protocol,
-                        status,
-                        response_bytes,
-                        ctx.request.headers.get("referer").unwrap_or("-"),
-                        ctx.request.headers.get("user-agent").unwrap_or("-"),
-                        route_id,
-                        ctx.backend.as_deref().unwrap_or("-"),
-                        upstream_str,
-                        ctx.snapshot
-                            .as_ref()
-                            .map_or("-", |s| s.content_hash.as_str()),
-                        &trace_id,
-                        &span_id,
-                        &parent_span_id,
-                        &upstream_span_id,
-                        trace_sampled,
-                    )
-                } else {
-                    policy.render_json(&AccessJsonFields {
-                        timestamp,
-                        client: &ctx.request.remote_addr,
-                        method: &ctx.request.method,
-                        uri: &ctx.original_uri,
-                        protocol,
-                        status,
-                        bytes: response_bytes,
-                        referer: ctx.request.headers.get("referer").unwrap_or("-"),
-                        user_agent: ctx.request.headers.get("user-agent").unwrap_or("-"),
-                        route: route_id,
-                        backend: ctx.backend.as_deref().unwrap_or("-"),
-                        upstream: upstream_str,
-                        config: ctx
-                            .snapshot
-                            .as_ref()
-                            .map_or("-", |s| s.content_hash.as_str()),
-                        trace_id: trace_id.as_ref(),
-                        span_id: span_id.as_ref(),
-                        parent_span_id: parent_span_id.as_ref(),
-                        upstream_span_id: upstream_span_id.as_ref(),
-                        trace_sampled,
-                        grpc_status,
-                        ssl_protocol: ctx.tls_protocol.unwrap_or("-"),
-                        ssl_cipher: ctx.tls_cipher.unwrap_or("-"),
-                        ssl_curve: ctx.tls_group.unwrap_or("-"),
-                        traffic_type: if ctx.staining.traffic_type.is_empty() {
-                            "-"
-                        } else {
-                            ctx.staining.traffic_type
-                        },
-                        variant: ctx.staining.variant.as_deref().unwrap_or("-"),
-                        service_version: ctx.staining.version.as_deref().unwrap_or("-"),
-                        exp_id: ctx.staining.experiment_id.as_deref().unwrap_or("-"),
-                        pair_id: ctx.staining.pair_id.as_deref().unwrap_or("-"),
-                        script_decision: ctx.staining.script_decision.unwrap_or("-"),
-                        script_reason: ctx.staining.script_reason.as_deref().unwrap_or("-"),
-                    })
-                }
-            });
+            let line = render_access_line(
+                policy,
+                AccessJsonFields {
+                    client: &ctx.request.remote_addr,
+                    method: &ctx.request.method,
+                    uri: &ctx.original_uri,
+                    protocol,
+                    status,
+                    bytes: response_bytes,
+                    referer: ctx.request.headers.get("referer").unwrap_or("-"),
+                    user_agent: ctx.request.headers.get("user-agent").unwrap_or("-"),
+                    route: route_id,
+                    backend: ctx.backend.as_deref().unwrap_or("-"),
+                    upstream: upstream_str,
+                    config: ctx
+                        .snapshot
+                        .as_ref()
+                        .map_or("-", |s| s.content_hash.as_str()),
+                    trace_id: trace_id.as_ref(),
+                    span_id: span_id.as_ref(),
+                    parent_span_id: parent_span_id.as_ref(),
+                    upstream_span_id: upstream_span_id.as_ref(),
+                    trace_sampled,
+                    grpc_status,
+                    ssl_protocol: ctx.tls_protocol.unwrap_or("-"),
+                    ssl_cipher: ctx.tls_cipher.unwrap_or("-"),
+                    ssl_curve: ctx.tls_group.unwrap_or("-"),
+                    traffic_type: if ctx.staining.traffic_type.is_empty() {
+                        "-"
+                    } else {
+                        ctx.staining.traffic_type
+                    },
+                    variant: ctx.staining.variant.as_deref().unwrap_or("-"),
+                    service_version: ctx.staining.version.as_deref().unwrap_or("-"),
+                    exp_id: ctx.staining.experiment_id.as_deref().unwrap_or("-"),
+                    pair_id: ctx.staining.pair_id.as_deref().unwrap_or("-"),
+                    script_decision: ctx.staining.script_decision.unwrap_or("-"),
+                    script_reason: ctx.staining.script_reason.as_deref().unwrap_or("-"),
+                    ..empty_access_fields()
+                },
+            );
             self.shared.telemetry.access(path.to_path_buf(), line);
         }
     }
+}
+
+#[inline]
+fn hex_or_dash(bytes: Option<&[u8]>) -> std::borrow::Cow<'static, str> {
+    match bytes {
+        Some(b) => std::borrow::Cow::Owned(crate::otlp::trace::hex(b)),
+        None => std::borrow::Cow::Borrowed("-"),
+    }
+}
+
+#[inline]
+const fn empty_access_fields() -> AccessJsonFields<'static> {
+    AccessJsonFields {
+        timestamp: "",
+        client: "-",
+        method: "-",
+        uri: "-",
+        protocol: "HTTP/1.1",
+        status: 0,
+        bytes: 0,
+        referer: "-",
+        user_agent: "-",
+        route: "-",
+        backend: "-",
+        upstream: "-",
+        config: "-",
+        trace_id: "-",
+        span_id: "-",
+        parent_span_id: "-",
+        upstream_span_id: "-",
+        trace_sampled: false,
+        grpc_status: None,
+        ssl_protocol: "-",
+        ssl_cipher: "-",
+        ssl_curve: "-",
+        traffic_type: "-",
+        variant: "-",
+        service_version: "-",
+        exp_id: "-",
+        pair_id: "-",
+        script_decision: "-",
+        script_reason: "-",
+    }
+}
+
+#[inline]
+fn format_upstream_addr(buf: &mut StackFmt<64>, upstream: Option<std::net::SocketAddr>) -> &str {
+    match upstream {
+        Some(addr) => {
+            let _ = std::fmt::Write::write_fmt(buf, format_args!("{addr}"));
+            buf.as_str()
+        }
+        None => "-",
+    }
+}
+
+#[inline]
+fn render_access_line(
+    policy: &crate::logging::access::Policy,
+    fields: AccessJsonFields<'_>,
+) -> String {
+    with_cached_access_timestamp(|timestamp| {
+        if !policy.json {
+            policy.render_combined(
+                timestamp,
+                fields.client,
+                fields.method,
+                fields.uri,
+                fields.protocol,
+                fields.status,
+                fields.bytes,
+                fields.referer,
+                fields.user_agent,
+                fields.route,
+                fields.backend,
+                fields.upstream,
+                fields.config,
+                fields.trace_id,
+                fields.span_id,
+                fields.parent_span_id,
+                fields.upstream_span_id,
+                fields.trace_sampled,
+            )
+        } else {
+            policy.render_json(&AccessJsonFields {
+                timestamp,
+                ..fields
+            })
+        }
+    })
 }
 
 struct StackFmt<const N: usize> {
@@ -603,71 +654,27 @@ pub(in crate::proxy) fn log_plain_access(
         "-"
     };
     let mut upstream_buf = StackFmt::<64>::new();
-    let upstream_str = match upstream {
-        Some(addr) => {
-            let _ = std::fmt::Write::write_fmt(&mut upstream_buf, format_args!("{addr}"));
-            upstream_buf.as_str()
-        }
-        None => "-",
-    };
-    let referer = info.referer.as_deref().unwrap_or("-");
-    let user_agent = info.user_agent.as_deref().unwrap_or("-");
-    let line = with_cached_access_timestamp(|timestamp| {
-        if !policy.json {
-            policy.render_combined(
-                timestamp,
-                client,
-                info.method.as_str(),
-                &info.uri,
-                "HTTP/1.1",
-                status,
-                response_bytes,
-                referer,
-                user_agent,
-                route_id,
-                backend,
-                upstream_str,
-                config_hash,
-                "-",
-                "-",
-                "-",
-                "-",
-                false,
-            )
-        } else {
-            policy.render_json(&AccessJsonFields {
-                timestamp,
-                client,
-                method: info.method.as_str(),
-                uri: &info.uri,
-                protocol: "HTTP/1.1",
-                status,
-                bytes: response_bytes,
-                referer,
-                user_agent,
-                route: route_id,
-                backend,
-                upstream: upstream_str,
-                config: config_hash,
-                trace_id: "-",
-                span_id: "-",
-                parent_span_id: "-",
-                upstream_span_id: "-",
-                trace_sampled: false,
-                grpc_status: None,
-                ssl_protocol: info.tls_protocol.unwrap_or("-"),
-                ssl_cipher: info.tls_cipher.unwrap_or("-"),
-                ssl_curve: info.tls_group.unwrap_or("-"),
-                traffic_type: "-",
-                variant: "-",
-                service_version: "-",
-                exp_id: "-",
-                pair_id: "-",
-                script_decision: "-",
-                script_reason: "-",
-            })
-        }
-    });
+    let upstream_str = format_upstream_addr(&mut upstream_buf, upstream);
+    let line = render_access_line(
+        policy,
+        AccessJsonFields {
+            client,
+            method: info.method.as_str(),
+            uri: &info.uri,
+            status,
+            bytes: response_bytes,
+            referer: info.referer.as_deref().unwrap_or("-"),
+            user_agent: info.user_agent.as_deref().unwrap_or("-"),
+            route: route_id,
+            backend,
+            upstream: upstream_str,
+            config: config_hash,
+            ssl_protocol: info.tls_protocol.unwrap_or("-"),
+            ssl_cipher: info.tls_cipher.unwrap_or("-"),
+            ssl_curve: info.tls_group.unwrap_or("-"),
+            ..empty_access_fields()
+        },
+    );
     telemetry.access(path.to_path_buf(), line);
 }
 
@@ -697,9 +704,26 @@ fn with_cached_access_timestamp<R>(f: impl FnOnce(&str) -> R) -> R {
 mod tests {
     use super::*;
 
+    fn fields_to_json(f: &AccessJsonFields<'_>) -> serde_json::Value {
+        serde_json::json!({
+            "timestamp": f.timestamp, "client": f.client, "method": f.method,
+            "uri": f.uri, "protocol": f.protocol, "status": f.status, "bytes": f.bytes,
+            "referer": f.referer, "user_agent": f.user_agent, "route": f.route,
+            "backend": f.backend, "upstream": f.upstream, "config": f.config,
+            "trace_id": f.trace_id, "span_id": f.span_id, "parent_span_id": f.parent_span_id,
+            "upstream_span_id": f.upstream_span_id, "trace_sampled": f.trace_sampled,
+            "grpc_status": f.grpc_status, "ssl_protocol": f.ssl_protocol,
+            "ssl_cipher": f.ssl_cipher, "ssl_curve": f.ssl_curve,
+            "traffic_type": f.traffic_type, "variant": f.variant,
+            "service_version": f.service_version, "exp_id": f.exp_id,
+            "pair_id": f.pair_id, "script_decision": f.script_decision,
+            "script_reason": f.script_reason,
+        })
+    }
+
     #[test]
     fn render_access_json_matches_serde_value_render_exactly() {
-        let mut policies = vec![
+        let policies = [
             crate::logging::access::Policy {
                 json: true,
                 ..Default::default()
@@ -722,12 +746,12 @@ mod tests {
                 ],
                 ..Default::default()
             },
+            crate::logging::access::Policy {
+                json: true,
+                query: false,
+                ..Default::default()
+            },
         ];
-        policies.push(crate::logging::access::Policy {
-            json: true,
-            query: false,
-            ..Default::default()
-        });
         for policy in &policies {
             for (grpc_status, trace_sampled) in [(None, false), (Some(14), true)] {
                 let fields = AccessJsonFields {
@@ -761,39 +785,10 @@ mod tests {
                     script_decision: "pass",
                     script_reason: "ok",
                 };
-                let direct = policy.render_json(&fields);
-                let reference = policy.render(serde_json::json!({
-                    "timestamp": "25/Dec/2026:12:00:00 +0000",
-                    "client": "192.0.2.10",
-                    "method": "POST",
-                    "uri": "/api/v1/items?token=secret123&q=a\"b\\c\n\x07",
-                    "protocol": "HTTP/1.1",
-                    "status": 201,
-                    "bytes": 4096,
-                    "referer": "https://ref.test/page?api_key=topsecret&x=1",
-                    "user_agent": "curl/8.0 \"test\" \t\r\n",
-                    "route": "r-api",
-                    "backend": "up-1",
-                    "upstream": "10.0.0.1:8080",
-                    "config": "abc123",
-                    "trace_id": "0123456789abcdef0123456789abcdef",
-                    "span_id": "0123456789abcdef",
-                    "parent_span_id": "-",
-                    "upstream_span_id": "fedcba9876543210",
-                    "trace_sampled": trace_sampled,
-                    "grpc_status": grpc_status,
-                    "ssl_protocol": "TLSv1.3",
-                    "ssl_cipher": "TLS_AES_256_GCM_SHA384",
-                    "ssl_curve": "X25519",
-                    "traffic_type": "canary",
-                    "variant": "v2",
-                    "service_version": "2.1.0",
-                    "exp_id": "exp-42",
-                    "pair_id": "pair-99",
-                    "script_decision": "pass",
-                    "script_reason": "ok",
-                }));
-                assert_eq!(direct, reference);
+                assert_eq!(
+                    policy.render_json(&fields),
+                    policy.render(fields_to_json(&fields))
+                );
             }
         }
     }
@@ -805,80 +800,32 @@ mod tests {
             json: true,
             ..Default::default()
         };
+        let fields = AccessJsonFields {
+            timestamp: "25/Dec/2026:12:00:00 +0000",
+            client: "127.0.0.1",
+            method: "GET",
+            uri: "/api/v1/items",
+            status: 200,
+            bytes: 1024,
+            user_agent: "wrk/4.2.0",
+            route: "r-api",
+            backend: "up-1",
+            upstream: "127.0.0.1:8081",
+            config: "deadbeef",
+            ..empty_access_fields()
+        };
         let iters = 100_000usize;
         let t0 = Instant::now();
         let mut bytes_direct = 0usize;
         for _ in 0..iters {
-            let s = policy.render_json(&AccessJsonFields {
-                timestamp: "25/Dec/2026:12:00:00 +0000",
-                client: "127.0.0.1",
-                method: "GET",
-                uri: "/api/v1/items",
-                protocol: "HTTP/1.1",
-                status: 200,
-                bytes: 1024,
-                referer: "-",
-                user_agent: "wrk/4.2.0",
-                route: "r-api",
-                backend: "up-1",
-                upstream: "127.0.0.1:8081",
-                config: "deadbeef",
-                trace_id: "-",
-                span_id: "-",
-                parent_span_id: "-",
-                upstream_span_id: "-",
-                trace_sampled: false,
-                grpc_status: None,
-                ssl_protocol: "-",
-                ssl_cipher: "-",
-                ssl_curve: "-",
-                traffic_type: "-",
-                variant: "-",
-                service_version: "-",
-                exp_id: "-",
-                pair_id: "-",
-                script_decision: "-",
-                script_reason: "-",
-            });
-            bytes_direct += s.len();
+            bytes_direct += policy.render_json(&fields).len();
         }
         let d_direct = t0.elapsed();
 
         let t1 = Instant::now();
         let mut bytes_dom = 0usize;
         for _ in 0..iters {
-            let s = policy.render(serde_json::json!({
-                "timestamp": "25/Dec/2026:12:00:00 +0000",
-                "client": "127.0.0.1",
-                "method": "GET",
-                "uri": "/api/v1/items",
-                "protocol": "HTTP/1.1",
-                "status": 200,
-                "bytes": 1024,
-                "referer": "-",
-                "user_agent": "wrk/4.2.0",
-                "route": "r-api",
-                "backend": "up-1",
-                "upstream": "127.0.0.1:8081",
-                "config": "deadbeef",
-                "trace_id": "-",
-                "span_id": "-",
-                "parent_span_id": "-",
-                "upstream_span_id": "-",
-                "trace_sampled": false,
-                "grpc_status": Option::<u16>::None,
-                "ssl_protocol": "-",
-                "ssl_cipher": "-",
-                "ssl_curve": "-",
-                "traffic_type": "-",
-                "variant": "-",
-                "service_version": "-",
-                "exp_id": "-",
-                "pair_id": "-",
-                "script_decision": "-",
-                "script_reason": "-",
-            }));
-            bytes_dom += s.len();
+            bytes_dom += policy.render(fields_to_json(&fields)).len();
         }
         let d_dom = t1.elapsed();
         assert_eq!(bytes_direct, bytes_dom);

@@ -588,37 +588,14 @@ async fn send_single_target(
             drop(response);
             return anyhow::Ok(());
         }
-        let (url, sni) = if backend.tls {
-            let name = transport
+        let sni = backend.tls.then(|| {
+            transport
                 .server_name
                 .as_deref()
-                .unwrap_or(&backend.hostname);
-            let host = match name.parse::<std::net::IpAddr>() {
-                Ok(ip) => {
-                    anyhow::ensure!(
-                        ip == lease.address.ip(),
-                        "mirror TLS server_name IP mismatches target endpoint"
-                    );
-                    match ip {
-                        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-                        std::net::IpAddr::V4(v4) => v4.to_string(),
-                    }
-                }
-                Err(_) => {
-                    crate::upstream::validate_server_name(name)?;
-                    name.to_owned()
-                }
-            };
-            let formatted = format!("https://{host}:{}{uri}", lease.address.port());
-            let parsed = url::Url::parse(&formatted)?;
-            anyhow::ensure!(
-                parsed.username().is_empty() && parsed.password().is_none(),
-                "mirror URL must not contain userinfo"
-            );
-            (formatted, Some(name))
-        } else {
-            (format!("http://{}{uri}", lease.address), None)
-        };
+                .unwrap_or(&backend.hostname)
+        });
+        let url =
+            crate::upstream::endpoint_url(backend.tls, sni.unwrap_or(""), lease.address, uri)?;
         let client = backend.mirror_client(transport, sni, lease.address)?;
         let mut req = client
             .request(header.method.clone(), url)

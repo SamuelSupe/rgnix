@@ -126,6 +126,13 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
         }
     }
     for host in &snapshot.hosts {
+        const FRAMING_HEADERS: &[&str] = &[
+            "connection",
+            "upgrade",
+            "content-length",
+            "transfer-encoding",
+            "trailer",
+        ];
         for route in &host.routes {
             let s = &route.settings;
             s.upstream.tls_policy.validate(false)?;
@@ -136,26 +143,16 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
                 route.id
             );
             ensure!(
-                s.request_headers.iter().all(|(k, _)| ![
-                    "connection",
-                    "upgrade",
-                    "content-length",
-                    "transfer-encoding",
-                    "trailer"
-                ]
-                .contains(&k.to_ascii_lowercase().as_str())),
+                s.request_headers
+                    .iter()
+                    .all(|(k, _)| !FRAMING_HEADERS.contains(&k.to_ascii_lowercase().as_str())),
                 "Hyper cannot override request framing headers: {}",
                 route.id
             );
             ensure!(
-                s.response_headers.iter().all(|h| ![
-                    "connection",
-                    "upgrade",
-                    "content-length",
-                    "transfer-encoding",
-                    "trailer"
-                ]
-                .contains(&h.name.to_ascii_lowercase().as_str())),
+                s.response_headers
+                    .iter()
+                    .all(|h| !FRAMING_HEADERS.contains(&h.name.to_ascii_lowercase().as_str())),
                 "Hyper cannot override response framing headers: {}",
                 route.id
             );
@@ -382,6 +379,9 @@ impl BackgroundService for Listener {
                             backoff = Duration::from_millis(25);
                             let peer_ip = crate::identity::canonical_ip(peer.ip());
                             let trusted_proxy = self.config.proxy_trusted.iter().any(|n| n.contains(&peer_ip));
+                            if self.config.proxy_protocol && !trusted_proxy {
+                                continue;
+                            }
                             let lease = if trusted_proxy {
                                 self.shared.hyper_admission.acquire_trusted(self.address)
                             } else {
@@ -428,7 +428,6 @@ impl BackgroundService for Listener {
                                     }
                                 };
                                 if listener.config.proxy_protocol {
-                                    if !trusted_proxy { return; }
                                     match tokio::time::timeout(Duration::from_secs(2), crate::proxy_protocol::read(&mut plain_stream)).await {
                                         Ok(Ok(address)) => {
                                             let real_addr = address.map(|a| SocketAddr::new(crate::identity::canonical_ip(a.ip()), a.port()));
@@ -452,7 +451,7 @@ impl BackgroundService for Listener {
                                         log::error!("Hyper TLS listener received non-tokio stream");
                                         return;
                                     };
-                                    match tls::accept(acceptor, stream).await {
+                                    match tls::accept(acceptor, stream, tls::handshake_timeout(header_timeout)).await {
                                         Ok(stream) => {
                                             let ssl = stream.ssl();
                                             let sni = ssl
@@ -491,19 +490,11 @@ impl BackgroundService for Listener {
                                         }
                                         Err(error) => {
                                             listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
-                                            if !listener.config.proxy_protocol {
-                                                let ip = crate::identity::canonical_ip(peer.ip());
-                                                if !listener
-                                                    .config
-                                                    .proxy_trusted
-                                                    .iter()
-                                                    .any(|n| n.contains(&ip))
-                                                {
-                                                    listener
-                                                        .shared
-                                                        .ban_client
-                                                        .record_tls_handshake_failure(ip);
-                                                }
+                                            if !listener.config.proxy_protocol && !trusted_proxy {
+                                                listener
+                                                    .shared
+                                                    .ban_client
+                                                    .record_tls_handshake_failure(peer_ip);
                                             }
                                             log::debug!("Hyper TLS handshake: {error:#}");
                                             return;
@@ -520,20 +511,16 @@ impl BackgroundService for Listener {
                                     let service = hyper::service::service_fn(move |request| {
                                         let listener = request_listener.clone();
                                         let state = request_state.clone();
-                                        let upgrade_stop = &upgrade_stop;
-                                        let stop = (!listener.config.tls
+                                        let is_h2c_upgrade = !listener.config.tls
                                             && listener.config.http2
-                                            && request.version() == http::Version::HTTP_11)
-                                            .then(|| {
-                                                request
-                                                    .headers()
-                                                    .get(http::header::UPGRADE)
-                                                    .is_some_and(|v| {
-                                                        v.as_bytes().eq_ignore_ascii_case(b"h2c")
-                                                    })
-                                                    .then(|| upgrade_stop.clone())
-                                            })
-                                            .flatten();
+                                            && request.version() == http::Version::HTTP_11
+                                            && request
+                                                .headers()
+                                                .get(http::header::UPGRADE)
+                                                .is_some_and(|v| {
+                                                    v.as_bytes().eq_ignore_ascii_case(b"h2c")
+                                                });
+                                        let stop = is_h2c_upgrade.then(|| upgrade_stop.clone());
                                         async move {
                                             if let Some(lease) = &state.admission { lease.established(); }
                                             if let Some(stop) = stop {

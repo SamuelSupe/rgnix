@@ -149,11 +149,7 @@ impl RequestGuard {
             self.error = Some(super::super::error(504, "request deadline exceeded"));
         }
         if !delivered && self.error.is_none() {
-            let kind = match self.io_failure.load(Ordering::Relaxed) {
-                1 => crate::error::ErrorType::ReadTimedout,
-                2 | super::io::DELIVERY_TIMEOUT => crate::error::ErrorType::WriteTimedout,
-                _ => crate::error::ErrorType::ConnectionClosed,
-            };
+            let kind = super::io::io_failure_error_type(self.io_failure.load(Ordering::Relaxed));
             self.error = Some(
                 crate::error::Error::explain(kind, "downstream did not complete response")
                     .into_down(),
@@ -396,20 +392,40 @@ impl Upload {
             let mut total = 0usize;
             let mut complete = self.inner.is_end_stream();
             let mut ended_with_data = false;
+            fn record_data(
+                data: &[u8],
+                at_end: bool,
+                full: bool,
+                limit: usize,
+                total: &mut usize,
+                ended_with_data: &mut bool,
+                visible: &mut bytes::BytesMut,
+            ) -> crate::error::Result<()> {
+                if !data.is_empty() {
+                    *ended_with_data = at_end;
+                }
+                *total = total.saturating_add(data.len());
+                if full && *total > limit {
+                    return Err(super::super::error(
+                        413,
+                        "request body exceeds full inspection limit",
+                    ));
+                }
+                visible.extend_from_slice(&data[..data.len().min(limit - visible.len())]);
+                Ok(())
+            }
             // Include any frames already buffered in `self.replay` (e.g. from `probe_empty`).
             for (idx, frame) in self.replay.iter().enumerate() {
                 if let Some(data) = frame.data_ref() {
-                    if !data.is_empty() {
-                        ended_with_data = complete && idx + 1 == self.replay.len();
-                    }
-                    total = total.saturating_add(data.len());
-                    if full && total > limit {
-                        return Err(super::super::error(
-                            413,
-                            "request body exceeds full inspection limit",
-                        ));
-                    }
-                    visible.extend_from_slice(&data[..data.len().min(limit - visible.len())]);
+                    record_data(
+                        data,
+                        complete && idx + 1 == self.replay.len(),
+                        full,
+                        limit,
+                        &mut total,
+                        &mut ended_with_data,
+                        &mut visible,
+                    )?;
                 }
             }
             while !complete && (full || total < limit) {
@@ -422,17 +438,15 @@ impl Upload {
                     .map_err(|_| self.counts.request_error(false, "incomplete request body"))?;
                 complete = self.inner.is_end_stream();
                 if let Some(data) = frame.data_ref() {
-                    if !data.is_empty() {
-                        ended_with_data = complete;
-                    }
-                    total = total.saturating_add(data.len());
-                    if full && total > limit {
-                        return Err(super::super::error(
-                            413,
-                            "request body exceeds full inspection limit",
-                        ));
-                    }
-                    visible.extend_from_slice(&data[..data.len().min(limit - visible.len())]);
+                    record_data(
+                        data,
+                        complete,
+                        full,
+                        limit,
+                        &mut total,
+                        &mut ended_with_data,
+                        &mut visible,
+                    )?;
                 }
                 self.replay.push_back(frame);
             }
@@ -816,14 +830,19 @@ impl Body for ResponseBody {
     }
 }
 impl ResponseBody {
-    pub(super) fn rebind_connection(&mut self, connection: Arc<Connection>) {
+    fn rebind_inner(&mut self, connection: Arc<Connection>, downgrade_h1: bool) {
         if let Some(ResponseGuard::Full(guard)) = &mut self.guard {
             if matches!(guard.version, http::Version::HTTP_2 | http::Version::HTTP_3)
                 && let Some(old) = guard.connection.upgrade()
                 && !Arc::ptr_eq(&old, &connection)
             {
                 old.finish_stream(guard.keepalive);
-                connection.add_stream();
+                if !downgrade_h1 {
+                    connection.add_stream();
+                }
+            }
+            if downgrade_h1 {
+                guard.version = http::Version::HTTP_11;
             }
             guard.connection = Arc::downgrade(&connection);
             guard.io_failure = connection.failure.clone();
@@ -831,19 +850,12 @@ impl ResponseBody {
         self.connection = connection;
     }
 
+    pub(super) fn rebind_connection(&mut self, connection: Arc<Connection>) {
+        self.rebind_inner(connection, false);
+    }
+
     pub(super) fn rebind_failed_upgrade(&mut self, connection: Arc<Connection>) {
-        if let Some(ResponseGuard::Full(guard)) = &mut self.guard {
-            if matches!(guard.version, http::Version::HTTP_2 | http::Version::HTTP_3)
-                && let Some(old) = guard.connection.upgrade()
-                && !Arc::ptr_eq(&old, &connection)
-            {
-                old.finish_stream(guard.keepalive);
-            }
-            guard.version = http::Version::HTTP_11;
-            guard.connection = Arc::downgrade(&connection);
-            guard.io_failure = connection.failure.clone();
-        }
-        self.connection = connection;
+        self.rebind_inner(connection, true);
     }
 }
 impl Drop for ResponseBody {

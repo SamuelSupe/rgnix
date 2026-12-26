@@ -62,25 +62,53 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 pub(super) async fn run(tunnel: Tunnel, mut guard: Box<RequestGuard>) {
     let deadline = guard.response_deadline();
-    let settings = &guard.ctx.route.as_ref().unwrap().settings;
-    let (client_read, client_write, upstream_read, upstream_write) = (
-        settings.client_body_timeout,
-        settings.send_timeout,
-        settings.read_timeout,
-        settings.write_timeout,
-    );
+    let default_timeout = std::time::Duration::from_secs(60);
+    let (client_read, client_write, upstream_read, upstream_write) = match guard.ctx.route.as_ref()
+    {
+        Some(route) => {
+            let s = &route.settings;
+            (
+                s.client_body_timeout,
+                s.send_timeout,
+                s.read_timeout,
+                s.write_timeout,
+            )
+        }
+        None => (
+            default_timeout,
+            default_timeout,
+            default_timeout,
+            default_timeout,
+        ),
+    };
+    let upgrade_timeout = client_read.max(client_write);
     let transfer = async {
         #[cfg(feature = "http3")]
         let mut delivered = None;
         #[cfg(feature = "http3")]
         let mut write_shutdown = None;
         let downstream: Box<dyn Io> = match tunnel.downstream {
-            Downstream::Hyper(upgrade) => Box::new(hyper_util::rt::TokioIo::new(upgrade.await?)),
+            Downstream::Hyper(upgrade) => {
+                let upgraded = tokio::time::timeout(upgrade_timeout, upgrade)
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "downstream upgrade timed out")
+                    })??;
+                Box::new(hyper_util::rt::TokioIo::new(upgraded))
+            }
             #[cfg(feature = "http3")]
             Downstream::H3(upgrade) => {
                 delivered = Some(upgrade.delivered);
                 write_shutdown = Some(upgrade.write_shutdown);
-                Box::new(upgrade.ready.await?)
+                let duplex = tokio::time::timeout(upgrade_timeout, upgrade.ready)
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP/3 tunnel acceptance timed out",
+                        )
+                    })??;
+                Box::new(duplex)
             }
         };
         let mut downstream = UpstreamIo::new(
@@ -96,8 +124,13 @@ pub(super) async fn run(tunnel: Tunnel, mut guard: Box<RequestGuard>) {
         );
         let result = match tunnel.upstream {
             Peer::Upgrade(upstream) => {
+                let upgraded = tokio::time::timeout(upstream_read, upstream)
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "upstream upgrade timed out")
+                    })??;
                 let mut upstream = UpstreamIo::new(
-                    hyper_util::rt::TokioIo::new(upstream.await?),
+                    hyper_util::rt::TokioIo::new(upgraded),
                     upstream_read,
                     upstream_write,
                     false,
@@ -112,10 +145,15 @@ pub(super) async fn run(tunnel: Tunnel, mut guard: Box<RequestGuard>) {
         drop(downstream);
         result?;
         #[cfg(feature = "http3")]
-        if let Some(delivered) = delivered
-            && !tokio::time::timeout(client_write, delivered).await??
-        {
-            return Err("HTTP/3 tunnel response was not delivered".into());
+        if let Some(delivered) = delivered {
+            let ok = tokio::time::timeout(client_write, delivered)
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "HTTP/3 tunnel delivery timed out")
+                })??;
+            if !ok {
+                return Err("HTTP/3 tunnel response was not delivered".into());
+            }
         }
         Ok::<_, super::body::BoxError>(())
     };

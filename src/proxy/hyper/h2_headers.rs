@@ -22,6 +22,8 @@ pub(super) struct HeaderIo<T> {
     header_bytes: usize,
     remaining: usize,
     block: bool,
+    completed_block: bool,
+    shared_block: Option<Arc<std::sync::atomic::AtomicBool>>,
     timer: Option<Pin<Box<Sleep>>>,
     started: Option<Instant>,
     timeout: Duration,
@@ -38,11 +40,17 @@ impl<T> HeaderIo<T> {
             header_bytes: 0,
             remaining: 0,
             block: false,
+            completed_block: false,
+            shared_block: None,
             timer: None,
             started: None,
             timeout,
             failure,
         }
+    }
+    pub fn with_shared_block(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.shared_block = Some(flag);
+        self
     }
     #[inline]
     pub fn is_h2(&self) -> bool {
@@ -51,6 +59,10 @@ impl<T> HeaderIo<T> {
     #[inline]
     pub fn in_header_block(&self) -> bool {
         !self.disabled && self.block
+    }
+    #[inline]
+    pub fn take_completed_header_block(&mut self) -> bool {
+        std::mem::replace(&mut self.completed_block, false)
     }
     fn start(&mut self) {
         if self.started.is_none() {
@@ -117,6 +129,9 @@ impl<T> HeaderIo<T> {
                     | self.frame[2] as usize;
                 if matches!(self.frame[3], 1 | 5) {
                     self.block = true;
+                    if let Some(flag) = &self.shared_block {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                 }
                 if !self.block {
                     self.clear();
@@ -130,6 +145,10 @@ impl<T> HeaderIo<T> {
                 // its deadline. The HTTP/2 engine retains ownership of validation.
                 if matches!(self.frame[3], 1 | 5 | 9) && self.frame[4] & 4 != 0 {
                     self.block = false;
+                    self.completed_block = true;
+                    if let Some(flag) = &self.shared_block {
+                        flag.store(false, Ordering::Relaxed);
+                    }
                     self.clear();
                 }
                 self.header_bytes = 0;

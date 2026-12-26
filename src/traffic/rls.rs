@@ -258,6 +258,21 @@ impl Default for Client {
     }
 }
 
+fn evict_oldest_if_full<K: Clone + Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    limit: usize,
+    ts: impl Fn(&V) -> Instant,
+) {
+    if map.len() >= limit
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| ts(v))
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
 impl Client {
     pub fn new() -> Self {
         Self::with_max_inflight(DEFAULT_MAX_INFLIGHT_RPCS)
@@ -384,20 +399,18 @@ impl Client {
         };
         let built = Arc::new(
             HyperClient::builder(TokioExecutor::new())
+                .timer(hyper_util::rt::TokioTimer::new())
+                .pool_timer(hyper_util::rt::TokioTimer::new())
                 .http2_only(true)
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .pool_max_idle_per_host(16)
                 .build(RlsConnector { tls: tls_cfg }),
         );
         let mut guard = self.pools.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_CACHED_CLIENTS
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.created)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
-        }
+        evict_oldest_if_full(&mut guard, MAX_CACHED_CLIENTS, |v| v.created);
         guard.insert(
             key,
             CachedClient {
@@ -436,14 +449,7 @@ impl Client {
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % resolved.len();
         let chosen = resolved[idx];
         let mut guard = self.dns.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_CACHED_DNS
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.fetched)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
-        }
+        evict_oldest_if_full(&mut guard, MAX_CACHED_DNS, |v| v.fetched);
         guard.insert(
             cache_key,
             CachedAddrs {
@@ -498,28 +504,57 @@ impl Client {
         traces: Option<&crate::otlp::Exporter>,
     ) -> Verdict {
         let endpoints = self.cached_endpoints(policy);
-        let selected = endpoints.as_ref().ok().and_then(|list| {
-            if list.is_empty() {
-                None
-            } else {
-                let idx = self.rr.fetch_add(1, Ordering::Relaxed) % list.len();
-                Some(list[idx].clone())
-            }
-        });
-        let host = selected
+        let (start_idx, list_len) = match &endpoints {
+            Ok(list) if !list.is_empty() => (
+                self.rr.fetch_add(1, Ordering::Relaxed) % list.len(),
+                list.len(),
+            ),
+            _ => (0, 0),
+        };
+        let host = endpoints
             .as_ref()
+            .ok()
+            .and_then(|list| list.get(start_idx))
             .map(|e| e.host.as_str())
             .filter(|h| !h.is_empty())
             .unwrap_or("ratelimit");
         let mut span = trace.map(|t| t.client("POST", host, "rate_limit"));
-        let rpc = match selected {
-            Some(endpoint) => {
-                self.call_rpc(policy, &endpoint, route_id, request, claims, span.as_ref())
-                    .await
+        let rpc = match &endpoints {
+            Ok(list) if list_len > 0 => {
+                let deadline = Instant::now() + policy.timeout;
+                let first = self
+                    .call_rpc(
+                        policy,
+                        &list[start_idx],
+                        route_id,
+                        request,
+                        claims,
+                        span.as_ref(),
+                        deadline,
+                    )
+                    .await;
+                // Only retry another endpoint on pre-dispatch DNS/connect error (no hit counted).
+                match first {
+                    Err((err, true)) if list_len > 1 && Instant::now() < deadline => {
+                        let next_idx = (start_idx + 1) % list_len;
+                        self.call_rpc(
+                            policy,
+                            &list[next_idx],
+                            route_id,
+                            request,
+                            claims,
+                            span.as_ref(),
+                            deadline,
+                        )
+                        .await
+                        .map_err(|(e, _)| e)
+                        .or(Err(err))
+                    }
+                    other => other.map_err(|(e, _)| e),
+                }
             }
-            None => Err(endpoints
-                .err()
-                .unwrap_or_else(|| anyhow::anyhow!("invalid rate-limit service URI"))),
+            Err(err) => Err(anyhow::anyhow!("{err:#}")),
+            Ok(_) => Err(anyhow::anyhow!("invalid rate-limit service URI")),
         };
         if let (Some(span), Some(exporter)) = (&mut span, traces) {
             let error = match &rpc {
@@ -563,6 +598,7 @@ impl Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_rpc(
         &self,
         policy: &ExternalRateLimit,
@@ -571,12 +607,14 @@ impl Client {
         request: &RequestData,
         claims: &BTreeMap<String, String>,
         span: Option<&crate::otlp::trace::ClientSpan>,
-    ) -> Result<RateLimitResponse> {
-        let _permit = self
-            .inflight
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("external rate-limit concurrency budget exhausted"))?;
+        deadline: Instant,
+    ) -> std::result::Result<RateLimitResponse, (anyhow::Error, bool)> {
+        let _permit = self.inflight.try_acquire().map_err(|_| {
+            (
+                anyhow::anyhow!("external rate-limit concurrency budget exhausted"),
+                false,
+            )
+        })?;
         let scheme = endpoint.scheme;
         let https = endpoint.https;
         let key_value = policy.key.value(request, claims);
@@ -599,53 +637,83 @@ impl Client {
         let frame = encode_grpc_frame(&req_msg);
 
         // Apply a single end-to-end deadline across DNS resolution, TLS/TCP connect, and RPC response.
-        tokio::time::timeout(policy.timeout, async {
-            let addr = self.resolve_endpoint(endpoint).await?;
-            let client = self.client_for(
-                https,
-                &endpoint.host,
-                &endpoint.sni_lower,
-                policy.ca_pem.as_deref(),
-            )?;
+        tokio::time::timeout_at(deadline.into(), async {
+            let addr = self
+                .resolve_endpoint(endpoint)
+                .await
+                .map_err(|e| (e, true))?;
+            let client = self
+                .client_for(
+                    https,
+                    &endpoint.host,
+                    &endpoint.sni_lower,
+                    policy.ca_pem.as_deref(),
+                )
+                .map_err(|e| (e, true))?;
             let target_uri: Uri = format!("{scheme}://{addr}{GRPC_PATH}")
                 .parse()
-                .context("build target RLS RPC URI")?;
+                .context("build target RLS RPC URI")
+                .map_err(|e| (e, true))?;
             let mut http_req = Request::post(target_uri)
                 .header("content-type", "application/grpc")
                 .header("te", "trailers")
-                .body(Full::new(frame))?;
+                .body(Full::new(frame))
+                .map_err(|e| (anyhow::Error::from(e), false))?;
             if let Some(span) = span {
                 span.inject(http_req.headers_mut());
             }
-            let response = client
-                .request(http_req)
-                .await
-                .context("rate-limit service transport error")?;
-            ensure!(
-                response.status() == http::StatusCode::OK,
-                "rate-limit service returned HTTP {}",
-                response.status()
-            );
-            let header_grpc_status = extract_grpc_status(response.headers());
+            let response = client.request(http_req).await.map_err(|e| {
+                let retryable = e.is_connect();
+                (
+                    anyhow::Error::from(e).context("rate-limit service transport error"),
+                    retryable,
+                )
+            })?;
+            if response.status() != http::StatusCode::OK {
+                return Err((
+                    anyhow::anyhow!("rate-limit service returned HTTP {}", response.status()),
+                    false,
+                ));
+            }
+            if let Some(ct) = response.headers().get(http::header::CONTENT_TYPE)
+                && !crate::headers::has_grpc_prefix(ct.as_bytes())
+            {
+                return Err((
+                    anyhow::anyhow!("rate-limit service returned non-gRPC content-type"),
+                    false,
+                ));
+            }
+            let header_grpc_status =
+                parse_grpc_status(response.headers()).map_err(|e| (e, false))?;
             // Cap response collection before buffering so a rogue or broken RLS server
             // cannot OOM the proxy with an unbounded body stream (CE-21a).
             let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES + 5)
                 .collect()
                 .await
                 .map_err(|e| {
-                    anyhow::anyhow!("rate-limit service body error or limit exceeded: {e}")
+                    (
+                        anyhow::anyhow!("rate-limit service body error or limit exceeded: {e}"),
+                        false,
+                    )
                 })?;
-            let trailer_grpc_status = collected.trailers().and_then(extract_grpc_status);
+            let trailer_grpc_status = collected
+                .trailers()
+                .map(parse_grpc_status)
+                .transpose()
+                .map_err(|e| (e, false))?
+                .flatten();
             let grpc_status = trailer_grpc_status.or(header_grpc_status).unwrap_or(0);
-            ensure!(
-                grpc_status == 0,
-                "rate-limit service returned grpc-status {grpc_status}"
-            );
+            if grpc_status != 0 {
+                return Err((
+                    anyhow::anyhow!("rate-limit service returned grpc-status {grpc_status}"),
+                    false,
+                ));
+            }
             let bytes = collected.to_bytes();
-            decode_grpc_frame(&bytes)
+            decode_grpc_frame(&bytes).map_err(|e| (e, false))
         })
         .await
-        .context("rate-limit service RPC timed out")?
+        .map_err(|_| (anyhow::anyhow!("rate-limit service RPC timed out"), false))?
     }
 }
 
@@ -667,23 +735,35 @@ pub fn decode_grpc_frame<M: Message + Default>(bytes: &[u8]) -> Result<M> {
     );
     let len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
     ensure!(
-        len <= MAX_RESPONSE_BYTES && bytes.len() >= 5 + len,
+        len <= MAX_RESPONSE_BYTES && bytes.len() == 5 + len,
         "invalid or oversized gRPC rate-limit payload"
     );
     M::decode(&bytes[5..5 + len]).context("invalid RateLimitResponse protobuf")
 }
 
-fn extract_grpc_status(headers: &HeaderMap) -> Option<i32> {
-    headers
-        .get("grpc-status")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<i32>().ok())
+fn parse_grpc_status(headers: &HeaderMap) -> Result<Option<i32>> {
+    let mut parsed: Option<i32> = None;
+    for value in headers.get_all("grpc-status") {
+        let s = value
+            .to_str()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 grpc-status header"))?
+            .trim();
+        let code = s
+            .parse::<i32>()
+            .map_err(|_| anyhow::anyhow!("malformed grpc-status header `{s}`"))?;
+        if let Some(prev) = parsed {
+            ensure!(prev == code, "conflicting grpc-status headers");
+        } else {
+            parsed = Some(code);
+        }
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, String)> {
     headers
         .iter()
-        .take(16)
+        .take(128)
         .filter_map(|h| {
             let name = h.key.to_ascii_lowercase();
             let allowed = name == "retry-after" || name.starts_with("x-ratelimit-");
@@ -694,6 +774,7 @@ pub(crate) fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, Str
             HeaderValue::from_str(&h.value).ok()?;
             Some((name, h.value.clone()))
         })
+        .take(16)
         .collect()
 }
 
@@ -705,8 +786,78 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
 
+    async fn spawn_rls_h2<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req| {
+                                let handler = handler.clone();
+                                async move { Ok::<_, std::convert::Infallible>(handler(req).await) }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    fn rls_msg(
+        overall_code: i32,
+        response_headers_to_add: Vec<(&str, &str)>,
+        request_headers_to_add: Vec<(&str, &str)>,
+    ) -> RateLimitResponse {
+        let to_hdrs = |v: Vec<(&str, &str)>| {
+            v.into_iter()
+                .map(|(k, val)| EnvoyHeaderValue {
+                    key: k.into(),
+                    value: val.into(),
+                })
+                .collect()
+        };
+        RateLimitResponse {
+            overall_code,
+            statuses: vec![],
+            response_headers_to_add: to_hdrs(response_headers_to_add),
+            request_headers_to_add: to_hdrs(request_headers_to_add),
+        }
+    }
+
+    fn grpc_ok_response(resp_msg: &RateLimitResponse) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(Full::new(encode_grpc_frame(resp_msg)))
+            .unwrap()
+    }
+
+    fn test_policy(endpoint: String, failure: FailureMode) -> ExternalRateLimit {
+        ExternalRateLimit {
+            endpoint,
+            domain: "payments".into(),
+            timeout: Duration::from_secs(1),
+            failure,
+            key: Key::Header("x-tenant".into()),
+            descriptor_key: "tenant".into(),
+            headers_passthrough: true,
+            ca_pem: None,
+        }
+    }
+
     #[test]
-    fn grpc_frame_roundtrip_matches_envoy_v3_wire_format() {
+    fn grpc_frame_roundtrip_and_strict_trailing_bytes_and_sanitize_order() {
         let req = RateLimitRequest {
             domain: "payments".into(),
             descriptors: vec![RateLimitDescriptor {
@@ -721,77 +872,72 @@ mod tests {
         assert_eq!(framed[0], 0);
         let decoded: RateLimitRequest = decode_grpc_frame(&framed).unwrap();
         assert_eq!(decoded, req);
+
+        // Trailing garbage bytes after a unary gRPC message must be rejected.
+        let mut trailing = framed.to_vec();
+        trailing.push(0x99);
+        assert!(decode_grpc_frame::<RateLimitRequest>(&trailing).is_err());
+
+        // Safe rate-limit headers after >16 disallowed headers must still be preserved (up to 16).
+        let mut raw: Vec<EnvoyHeaderValue> = (0..20)
+            .map(|i| EnvoyHeaderValue {
+                key: format!("X-Ignored-{i}"),
+                value: "v".into(),
+            })
+            .collect();
+        raw.push(EnvoyHeaderValue {
+            key: "Retry-After".into(),
+            value: "30".into(),
+        });
+        raw.push(EnvoyHeaderValue {
+            key: "X-RateLimit-Remaining".into(),
+            value: "5".into(),
+        });
+        assert_eq!(
+            sanitize_headers(&raw),
+            vec![
+                ("retry-after".into(), "30".into()),
+                ("x-ratelimit-remaining".into(), "5".into()),
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn envoy_rls_client_handles_ok_over_limit_and_failure_modes() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                        .serve_connection(
-                            TokioIo::new(stream),
-                            service_fn(|req: Request<hyper::body::Incoming>| async move {
-                                assert_eq!(req.uri().path(), GRPC_PATH);
-                                let body = req.into_body().collect().await.unwrap().to_bytes();
-                                let parsed: RateLimitRequest = decode_grpc_frame(&body).unwrap();
-                                let tenant = parsed.descriptors[0]
-                                    .entries
-                                    .iter()
-                                    .find(|e| e.key == "tenant")
-                                    .map(|e| e.value.as_str())
-                                    .unwrap_or("");
-                                let resp_msg = if tenant == "blocked" {
-                                    RateLimitResponse {
-                                        overall_code: CODE_OVER_LIMIT,
-                                        statuses: vec![],
-                                        response_headers_to_add: vec![
-                                            EnvoyHeaderValue {
-                                                key: "X-RateLimit-Remaining".into(),
-                                                value: "0".into(),
-                                            },
-                                            EnvoyHeaderValue {
-                                                key: "Set-Cookie".into(),
-                                                value: "evil=1".into(),
-                                            },
-                                        ],
-                                        request_headers_to_add: vec![],
-                                    }
-                                } else {
-                                    RateLimitResponse {
-                                        overall_code: CODE_OK,
-                                        statuses: vec![],
-                                        response_headers_to_add: vec![],
-                                        request_headers_to_add: vec![],
-                                    }
-                                };
-                                let resp = Response::builder()
-                                    .status(200)
-                                    .header("content-type", "application/grpc")
-                                    .header("grpc-status", "0")
-                                    .body(Full::new(encode_grpc_frame(&resp_msg)))
-                                    .unwrap();
-                                Ok::<_, std::convert::Infallible>(resp)
-                            }),
-                        )
-                        .await;
-                });
+    async fn envoy_rls_client_handles_ok_over_limit_malformed_grpc_status_and_failure_modes() {
+        let (addr, server) = spawn_rls_h2(|req| async move {
+            assert_eq!(req.uri().path(), GRPC_PATH);
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let parsed: RateLimitRequest = decode_grpc_frame(&body).unwrap();
+            let tenant = parsed.descriptors[0]
+                .entries
+                .iter()
+                .find(|e| e.key == "tenant")
+                .map(|e| e.value.as_str())
+                .unwrap_or("");
+            if tenant == "bad-status" {
+                let resp_msg = rls_msg(CODE_OK, vec![], vec![]);
+                return Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "not-a-number")
+                    .body(Full::new(encode_grpc_frame(&resp_msg)))
+                    .unwrap();
             }
-        });
+            let resp_msg = if tenant == "blocked" {
+                rls_msg(
+                    CODE_OVER_LIMIT,
+                    vec![("X-RateLimit-Remaining", "0"), ("Set-Cookie", "evil=1")],
+                    vec![],
+                )
+            } else {
+                rls_msg(CODE_OK, vec![], vec![])
+            };
+            grpc_ok_response(&resp_msg)
+        })
+        .await;
 
         let client = Client::new();
-        let policy = ExternalRateLimit {
-            endpoint: format!("http://{addr}"),
-            domain: "payments".into(),
-            timeout: Duration::from_secs(1),
-            failure: FailureMode::Local,
-            key: Key::Header("x-tenant".into()),
-            descriptor_key: "tenant".into(),
-            headers_passthrough: true,
-            ca_pem: None,
-        };
+        let policy = test_policy(format!("http://{addr}"), FailureMode::Local);
         let mut req_ok = RequestData::default();
         req_ok.headers.insert("x-tenant".into(), "vip".into());
         assert_eq!(
@@ -807,7 +953,6 @@ mod tests {
         req_blocked
             .headers
             .insert("x-tenant".into(), "blocked".into());
-        // Unsafe Set-Cookie is stripped; safe x-ratelimit-remaining is kept.
         assert_eq!(
             client
                 .check(
@@ -824,8 +969,26 @@ mod tests {
             }
         );
 
+        // Malformed grpc-status header must fail closed/fallback, never silently default to 0.
+        let mut req_bad_status = RequestData::default();
+        req_bad_status
+            .headers
+            .insert("x-tenant".into(), "bad-status".into());
+        assert_eq!(
+            client
+                .check(
+                    &policy,
+                    "route-1",
+                    &req_bad_status,
+                    &BTreeMap::new(),
+                    None,
+                    None
+                )
+                .await,
+            Verdict::FallbackLocal
+        );
+
         server.abort();
-        // After server stops, unreachable endpoint honors failure mode.
         let closed = ExternalRateLimit {
             endpoint: "http://127.0.0.1:1".into(),
             timeout: Duration::from_millis(100),
@@ -879,23 +1042,11 @@ mod tests {
                             .serve_connection(
                                 TokioIo::new(tls),
                                 service_fn(|_req: Request<hyper::body::Incoming>| async move {
-                                    let resp_msg = RateLimitResponse {
-                                        overall_code: CODE_OK,
-                                        statuses: vec![],
-                                        response_headers_to_add: vec![],
-                                        request_headers_to_add: vec![EnvoyHeaderValue {
-                                            key: "X-RateLimit-Remaining".into(),
-                                            value: "42".into(),
-                                        }],
-                                    };
-                                    Ok::<_, std::convert::Infallible>(
-                                        Response::builder()
-                                            .status(200)
-                                            .header("content-type", "application/grpc")
-                                            .header("grpc-status", "0")
-                                            .body(Full::new(encode_grpc_frame(&resp_msg)))
-                                            .unwrap(),
-                                    )
+                                    Ok::<_, std::convert::Infallible>(grpc_ok_response(&rls_msg(
+                                        CODE_OK,
+                                        vec![],
+                                        vec![("X-RateLimit-Remaining", "42")],
+                                    )))
                                 }),
                             )
                             .await;
@@ -933,7 +1084,6 @@ mod tests {
             }
         );
 
-        // Missing custom CA against self-signed server must fail closed.
         let untrusted = ExternalRateLimit {
             ca_pem: None,
             ..policy
@@ -955,59 +1105,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn envoy_rls_client_distributes_across_multiple_endpoints() {
-        async fn spawn_rls() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
+    async fn envoy_rls_client_distributes_across_multiple_endpoints_and_fails_over_on_connect() {
+        async fn spawn_counting_rls() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+        {
             let hits = Arc::new(AtomicUsize::new(0));
             let hits_srv = hits.clone();
-            let handle = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    let hits_conn = hits_srv.clone();
-                    tokio::spawn(async move {
-                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                            .serve_connection(
-                                TokioIo::new(stream),
-                                service_fn(move |_req: Request<hyper::body::Incoming>| {
-                                    let hits_req = hits_conn.clone();
-                                    async move {
-                                        hits_req.fetch_add(1, Ordering::Relaxed);
-                                        let resp_msg = RateLimitResponse {
-                                            overall_code: CODE_OK,
-                                            statuses: vec![],
-                                            response_headers_to_add: vec![],
-                                            request_headers_to_add: vec![],
-                                        };
-                                        Ok::<_, std::convert::Infallible>(
-                                            Response::builder()
-                                                .status(200)
-                                                .header("content-type", "application/grpc")
-                                                .header("grpc-status", "0")
-                                                .body(Full::new(encode_grpc_frame(&resp_msg)))
-                                                .unwrap(),
-                                        )
-                                    }
-                                }),
-                            )
-                            .await;
-                    });
+            let (addr, handle) = spawn_rls_h2(move |_| {
+                let hits_req = hits_srv.clone();
+                async move {
+                    hits_req.fetch_add(1, Ordering::Relaxed);
+                    grpc_ok_response(&rls_msg(CODE_OK, vec![], vec![]))
                 }
-            });
+            })
+            .await;
             (addr, hits, handle)
         }
 
-        let (a1, h1, t1) = spawn_rls().await;
-        let (a2, h2, t2) = spawn_rls().await;
+        let (a1, h1, t1) = spawn_counting_rls().await;
+        let (a2, h2, t2) = spawn_counting_rls().await;
         let client = Client::new();
         let policy = ExternalRateLimit {
-            endpoint: format!("http://{a1},http://{a2}"),
-            domain: "multi".into(),
-            timeout: Duration::from_secs(1),
-            failure: FailureMode::Closed,
-            key: Key::Ip,
-            descriptor_key: "remote_address".into(),
             headers_passthrough: false,
-            ca_pem: None,
+            ..test_policy(format!("http://{a1},http://{a2}"), FailureMode::Closed)
         };
         policy.validate().unwrap();
         for _ in 0..8 {
@@ -1029,6 +1148,32 @@ mod tests {
         }
         assert_eq!(h1.load(Ordering::Relaxed), 4);
         assert_eq!(h2.load(Ordering::Relaxed), 4);
+
+        // If one endpoint is dead (connection refused), connect failover hits the healthy peer.
+        let failover_policy = ExternalRateLimit {
+            headers_passthrough: false,
+            ..test_policy(
+                format!("http://127.0.0.1:1,http://{a1}"),
+                FailureMode::Closed,
+            )
+        };
+        for _ in 0..4 {
+            assert_eq!(
+                client
+                    .check(
+                        &failover_policy,
+                        "route-failover",
+                        &RequestData::default(),
+                        &BTreeMap::new(),
+                        None,
+                        None,
+                    )
+                    .await,
+                Verdict::Allowed {
+                    request_headers: vec![]
+                }
+            );
+        }
         t1.abort();
         t2.abort();
     }

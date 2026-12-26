@@ -215,6 +215,15 @@ impl hyper::rt::Timer for CoarseHyperTimer {
 
 pub(super) const DELIVERY_TIMEOUT: u8 = 3;
 
+#[inline]
+pub(super) fn io_failure_error_type(code: u8) -> crate::error::ErrorType {
+    match code {
+        1 => crate::error::ErrorType::ReadTimedout,
+        2 | DELIVERY_TIMEOUT => crate::error::ErrorType::WriteTimedout,
+        _ => crate::error::ErrorType::ConnectionClosed,
+    }
+}
+
 pub(crate) struct Connection {
     pub admission: Option<Arc<super::admission::Lease>>,
     pub tls: bool,
@@ -230,6 +239,7 @@ pub(crate) struct Connection {
     has_pending: AtomicBool,
     delivery_active: AtomicBool,
     pub failure: Arc<AtomicU8>,
+    pub h2_header_block: Arc<AtomicBool>,
     pub read_timeout_ms: AtomicU64,
     pub write_timeout_ms: AtomicU64,
     pub multiplexed: AtomicBool,
@@ -262,6 +272,7 @@ impl Default for Connection {
             has_pending: AtomicBool::new(false),
             delivery_active: AtomicBool::new(false),
             failure: Arc::new(AtomicU8::new(0)),
+            h2_header_block: Arc::new(AtomicBool::new(false)),
             read_timeout_ms: AtomicU64::new(60_000),
             write_timeout_ms: AtomicU64::new(60_000),
             multiplexed: AtomicBool::new(false),
@@ -289,6 +300,18 @@ impl Connection {
         self.informational
             .as_ref()
             .and_then(hyper::ext::SendInformational::current_async)
+    }
+
+    #[inline]
+    pub fn set_timeouts(&self, read: Duration, write: Duration) {
+        let read_ms = read.as_millis().min(u64::MAX as u128) as u64;
+        if self.read_timeout_ms.load(Ordering::Relaxed) != read_ms {
+            self.read_timeout_ms.store(read_ms, Ordering::Relaxed);
+        }
+        let write_ms = write.as_millis().min(u64::MAX as u128) as u64;
+        if self.write_timeout_ms.load(Ordering::Relaxed) != write_ms {
+            self.write_timeout_ms.store(write_ms, Ordering::Relaxed);
+        }
     }
 
     pub fn start_stream(&self) {
@@ -393,11 +416,7 @@ impl Connection {
                         ));
                     }
                 }
-                let single = pending.single.take();
-                let requests = std::mem::take(&mut pending.requests);
-                pending.deadline = None;
-                self.has_pending.store(false, Ordering::Release);
-                self.delivery_active.store(false, Ordering::Release);
+                let (single, requests) = self.take_pending(pending);
                 Some((single, requests))
             } else {
                 None
@@ -414,6 +433,20 @@ impl Connection {
             ));
         }
         Ok(())
+    }
+    #[inline]
+    fn take_pending(
+        &self,
+        pending: &mut Pending,
+    ) -> (Option<ResponseGuard>, VecDeque<ResponseGuard>) {
+        let single = pending.single.take();
+        let requests = std::mem::take(&mut pending.requests);
+        pending.deadline = None;
+        self.has_pending.store(false, Ordering::Release);
+        if self.delivery_active.load(Ordering::Relaxed) {
+            self.delivery_active.store(false, Ordering::Release);
+        }
+        (single, requests)
     }
     #[inline]
     fn finish_pending_request(&self, mut request: ResponseGuard) {
@@ -439,18 +472,9 @@ impl Connection {
         }
         let (single, requests) = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let pending = &mut *pending;
-            pending.deadline = None;
-            self.has_pending.store(false, Ordering::Release);
-            if self.delivery_active.load(Ordering::Relaxed) {
-                self.delivery_active.store(false, Ordering::Release);
-            }
-            (pending.single.take(), std::mem::take(&mut pending.requests))
+            self.take_pending(&mut pending)
         };
-        if let Some(request) = single {
-            self.finish_pending_request(request);
-        }
-        for request in requests {
+        for request in single.into_iter().chain(requests) {
             self.finish_pending_request(request);
         }
     }
@@ -462,19 +486,11 @@ impl Connection {
         }
         let (single, requests, failure) = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let pending = &mut *pending;
             let failure = self.failure.load(Ordering::Relaxed);
-            let single = pending.single.take();
-            let requests = std::mem::take(&mut pending.requests);
-            pending.deadline = None;
-            self.has_pending.store(false, Ordering::Release);
-            self.delivery_active.store(false, Ordering::Release);
+            let (single, requests) = self.take_pending(&mut pending);
             (single, requests, failure)
         };
-        if let Some(mut request) = single {
-            request.finish(false, failure);
-        }
-        for mut request in requests {
+        for mut request in single.into_iter().chain(requests) {
             request.finish(false, failure);
         }
     }
@@ -644,10 +660,31 @@ impl TrackedIo {
             seen_stream_activity,
         }
     }
-    fn poll_write_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    #[inline]
+    fn poll_write_pending<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
         self.state.read_waker.register(cx.waker());
         let timeout = Duration::from_millis(self.state.write_timeout_ms.load(Ordering::Relaxed));
-        self.write.check(cx, timeout)
+        match self.write.check(cx, timeout) {
+            Poll::Ready(Err(error)) => {
+                self.state.failure.store(2, Ordering::Relaxed);
+                Poll::Ready(Err(error))
+            }
+            _ => Poll::Pending,
+        }
+    }
+    #[inline]
+    fn finish_write_poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        res: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match res {
+            Poll::Pending => self.poll_write_pending(cx),
+            ready => {
+                self.write.clear();
+                ready
+            }
+        }
     }
     #[inline]
     fn is_h2(&self) -> bool {
@@ -666,7 +703,6 @@ impl AsyncRead for TrackedIo {
             self.seen_stream_activity = activity;
             self.read.clear();
         }
-        let was_in_header_block = self.stream.in_header_block();
         let before = buf.filled().len();
         match Pin::new(&mut self.stream).poll_read(cx, buf) {
             Poll::Pending => {
@@ -681,7 +717,10 @@ impl AsyncRead for TrackedIo {
                     self.read.clear();
                     return Poll::Pending;
                 }
-                if is_h2 && self.stream.in_header_block() {
+                if is_h2
+                    && (self.stream.in_header_block()
+                        || self.state.h2_header_block.load(Ordering::Relaxed))
+                {
                     // HeaderIo enforces client_header_timeout on in-progress HEADERS/CONTINUATION.
                     return Poll::Pending;
                 }
@@ -701,8 +740,10 @@ impl AsyncRead for TrackedIo {
                     self.state.read_waiting.store(false, Ordering::Relaxed);
                 }
                 if self.is_h2() {
+                    let completed_headers = self.stream.take_completed_header_block();
                     if self.state.active_streams.load(Ordering::Relaxed) > 0
-                        || (was_in_header_block && !self.stream.in_header_block())
+                        || completed_headers
+                        || self.state.h2_header_block.load(Ordering::Relaxed)
                     {
                         self.read.clear();
                     } else if matches!(ready, Poll::Ready(Ok(())))
@@ -737,19 +778,8 @@ impl AsyncWrite for TrackedIo {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         self.state.check_delivery(cx)?;
-        match Pin::new(&mut self.stream).poll_write_vectored(cx, bufs) {
-            Poll::Pending => match self.poll_write_deadline(cx) {
-                Poll::Ready(Err(error)) => {
-                    self.state.failure.store(2, Ordering::Relaxed);
-                    Poll::Ready(Err(error))
-                }
-                _ => Poll::Pending,
-            },
-            ready => {
-                self.write.clear();
-                ready
-            }
-        }
+        let res = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.finish_write_poll(cx, res)
     }
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -757,32 +787,13 @@ impl AsyncWrite for TrackedIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.state.check_delivery(cx)?;
-        match Pin::new(&mut self.stream).poll_write(cx, buf) {
-            Poll::Pending => match self.poll_write_deadline(cx) {
-                Poll::Ready(Err(error)) => {
-                    self.state.failure.store(2, Ordering::Relaxed);
-                    Poll::Ready(Err(error))
-                }
-                _ => Poll::Pending,
-            },
-            ready => {
-                self.write.clear();
-                ready
-            }
-        }
+        let res = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.finish_write_poll(cx, res)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.state.check_delivery(cx)?;
-        let result = Pin::new(&mut self.stream).poll_flush(cx);
-        if result.is_pending() {
-            self.state.read_waker.register(cx.waker());
-            if let Poll::Ready(Err(error)) = self.poll_write_deadline(cx) {
-                self.state.failure.store(2, Ordering::Relaxed);
-                return Poll::Ready(Err(error));
-            }
-            return Poll::Pending;
-        }
-        self.write.clear();
+        let res = Pin::new(&mut self.stream).poll_flush(cx);
+        let result = self.finish_write_poll(cx, res);
         if matches!(result, Poll::Ready(Ok(()))) {
             self.state.flushed();
         }
@@ -790,19 +801,8 @@ impl AsyncWrite for TrackedIo {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.state.check_delivery(cx)?;
-        match Pin::new(&mut self.stream).poll_shutdown(cx) {
-            Poll::Pending => match self.poll_write_deadline(cx) {
-                Poll::Ready(Err(error)) => {
-                    self.state.failure.store(2, Ordering::Relaxed);
-                    Poll::Ready(Err(error))
-                }
-                _ => Poll::Pending,
-            },
-            ready => {
-                self.write.clear();
-                ready
-            }
-        }
+        let res = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.finish_write_poll(cx, res)
     }
 }
 impl Drop for TrackedIo {
@@ -874,15 +874,7 @@ impl hyper::rt::Write for TrackedIo {
                     socket.poll_flush_inflight(cx)
                 };
                 match flush_or_poll {
-                    Poll::Pending => {
-                        return match self.poll_write_deadline(cx) {
-                            Poll::Ready(Err(error)) => {
-                                self.state.failure.store(2, Ordering::Relaxed);
-                                Poll::Ready(Err(error))
-                            }
-                            _ => Poll::Pending,
-                        };
-                    }
+                    Poll::Pending => return self.poll_write_pending(cx),
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Ready(Ok(())) => {}
                 }
@@ -910,15 +902,7 @@ impl hyper::rt::Write for TrackedIo {
                         socket.poll_write_ready(cx)
                     };
                     match wait {
-                        Poll::Pending => {
-                            return match self.poll_write_deadline(cx) {
-                                Poll::Ready(Err(error)) => {
-                                    self.state.failure.store(2, Ordering::Relaxed);
-                                    Poll::Ready(Err(error))
-                                }
-                                _ => Poll::Pending,
-                            };
-                        }
+                        Poll::Pending => return self.poll_write_pending(cx),
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                         Poll::Ready(Ok(())) => continue,
                     }
@@ -934,15 +918,7 @@ impl hyper::rt::Write for TrackedIo {
                 socket.poll_write_ready(cx)
             };
             match ready {
-                Poll::Pending => {
-                    return match self.poll_write_deadline(cx) {
-                        Poll::Ready(Err(error)) => {
-                            self.state.failure.store(2, Ordering::Relaxed);
-                            Poll::Ready(Err(error))
-                        }
-                        _ => Poll::Pending,
-                    };
-                }
+                Poll::Pending => return self.poll_write_pending(cx),
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {}
             }

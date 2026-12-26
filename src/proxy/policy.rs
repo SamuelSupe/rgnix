@@ -1,7 +1,7 @@
 use super::*;
 use crate::headers::HeaderExt;
 
-pub(super) const STAINING_HEADERS: &[&str] = &[
+pub(crate) const STAINING_HEADERS: &[&str] = &[
     "x-rgnix-traffic-type",
     "x-rgnix-variant",
     "x-rgnix-service-version",
@@ -79,6 +79,128 @@ fn classify_plugin_error(err: &anyhow::Error) -> &'static str {
     } else {
         "other"
     }
+}
+
+pub(crate) fn record_plugin_logs_and_metrics(
+    telemetry: &crate::telemetry::Telemetry,
+    route: &Route,
+    logs: &[(u8, String)],
+    dropped_logs: u64,
+    metrics: &[(String, u64)],
+) {
+    if dropped_logs > 0 {
+        telemetry.plugin_logs_dropped.inc_by(dropped_logs);
+    }
+    let ns = route.tenant.as_ref().map_or("default", |t| t.name.as_str());
+    for (level, msg) in logs {
+        if !telemetry.allow_plugin_log(ns) {
+            telemetry.plugin_logs_dropped.inc();
+            continue;
+        }
+        match *level {
+            0 => log::error!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+            1 => log::warn!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+            2 => log::info!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+            _ => log::debug!(target: "rgnix::plugin", "[{}] {msg}", route.id),
+        }
+    }
+    for (name, delta) in metrics {
+        if *delta > 0
+            && route
+                .plugin_config
+                .as_ref()
+                .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
+        {
+            let scoped = match &route.tenant {
+                Some(tenant) => std::borrow::Cow::Owned(format!("{}:{name}", tenant.name)),
+                None => std::borrow::Cow::Borrowed(name.as_str()),
+            };
+            let label = telemetry.label("plugin_metric", &scoped);
+            telemetry
+                .plugin_metrics
+                .with_label_values(&[label])
+                .inc_by(*delta);
+        }
+    }
+}
+
+#[inline]
+fn backend_health_lookup<'a>(
+    snap: Option<&'a crate::model::RuntimeSnapshot>,
+    route: &'a Route,
+) -> impl Fn(&str) -> bool + 'a {
+    move |alias: &str| {
+        snap.and_then(|s| {
+            route
+                .allowed_backends
+                .get(alias)
+                .and_then(|key| s.backends.get(key))
+        })
+        .is_some_and(|b| b.is_healthy_for_routing())
+    }
+}
+
+#[inline]
+fn apply_header_ops(headers: &mut impl HeaderExt, ops: &[script::HeaderOp]) -> Result<()> {
+    for op in ops {
+        match op {
+            script::HeaderOp::Set(name, value) => {
+                headers.insert_header(name.clone(), value.as_str())?
+            }
+            script::HeaderOp::Append(name, value) => {
+                headers.append_header(name.clone(), value.as_str())?
+            }
+            script::HeaderOp::Remove(name) => {
+                headers.remove_header(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn append_route_response_headers(
+    response: &mut crate::headers::ResponseHeader,
+    route: &Route,
+    ctx: &Context,
+    tls: bool,
+    status: u16,
+) -> Result<()> {
+    if let Some(policy) = &route.settings.gateway {
+        policy.response_headers.response(response)?;
+    }
+    let default_status = crate::proxy::ADD_HEADER_STATUSES.contains(&status);
+    for header in &route.settings.response_headers {
+        if header.always || default_status {
+            let value = expand(&header.value, ctx, tls, "");
+            if !value.is_empty() {
+                response.append_header(header.name.clone(), value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn resolve_experiment_tag(
+    route: &Route,
+    key: &str,
+    exp_val: &Option<String>,
+    rollout_val: impl FnOnce(&crate::rollout::State) -> Option<String>,
+) -> Option<String> {
+    route
+        .plugin_config
+        .as_ref()
+        .and_then(|c| c.lookup(key).map(str::to_owned))
+        .or_else(|| exp_val.clone())
+        .or_else(|| route.rollout.as_deref().and_then(rollout_val))
+}
+
+#[inline]
+fn release_plugin_state(ctx: &mut Context) {
+    ctx.execution = None;
+    ctx.plugin_permit.take();
+    ctx.tenant_plugin.take();
 }
 
 pub(super) struct PluginReply {
@@ -292,6 +414,34 @@ impl Proxy {
                 error(status, message)
             })
     }
+    fn acquire_tenant_resource(
+        &self,
+        route: &Route,
+        resource: crate::tenancy::Resource,
+        metric_label: &str,
+        message: &'static str,
+    ) -> Result<Option<crate::tenancy::Permit>> {
+        let Some(tenant) = &route.tenant else {
+            return Ok(None);
+        };
+        tenant.acquire(resource).map(Some).map_err(|s| {
+            self.shared
+                .telemetry
+                .namespace_rejected(&tenant.name, metric_label);
+            error(s, message)
+        })
+    }
+
+    fn record_script_decision(&self, ctx: &mut Context, route: &Route, decision: &'static str) {
+        let route_label = self.shared.telemetry.label("route", &route.id);
+        ctx.staining.script_decision = Some(decision);
+        self.shared
+            .telemetry
+            .plugin_evaluations
+            .with_label_values(&[route_label, decision])
+            .inc();
+    }
+
     pub(super) async fn authorize(
         &self,
         headers: &http::HeaderMap,
@@ -305,15 +455,13 @@ impl Proxy {
                 "client certificate required or no longer trusted",
             ));
         }
+        ctx.tenant_request = self.acquire_tenant_resource(
+            &route,
+            crate::tenancy::Resource::Request,
+            "request",
+            "namespace request quota exhausted",
+        )?;
         if let Some(tenant) = &route.tenant {
-            ctx.tenant_request = Some(tenant.acquire(crate::tenancy::Resource::Request).map_err(
-                |s| {
-                    self.shared
-                        .telemetry
-                        .namespace_rejected(&tenant.name, "request");
-                    error(s, "namespace request quota exhausted")
-                },
-            )?);
             tenant.rate(&ctx.request).map_err(|s| {
                 self.shared
                     .telemetry
@@ -343,17 +491,12 @@ impl Proxy {
                 .into();
         }
         if let Some(auth) = &route.settings.security.external {
-            let _auth_budget = route
-                .tenant
-                .as_ref()
-                .map(|t| t.acquire(crate::tenancy::Resource::Auth))
-                .transpose()
-                .map_err(|s| {
-                    self.shared
-                        .telemetry
-                        .namespace_rejected(&route.tenant.as_ref().unwrap().name, "auth");
-                    error(s, "namespace authentication quota exhausted")
-                })?;
+            let _auth_budget = self.acquire_tenant_resource(
+                &route,
+                crate::tenancy::Resource::Auth,
+                "auth",
+                "namespace authentication quota exhausted",
+            )?;
             for name in &auth.response_headers {
                 ctx.request.headers.remove(name);
                 ctx.edits.remove_header(name.clone());
@@ -392,17 +535,12 @@ impl Proxy {
     }
     pub(super) fn acquire_plugin(&self, ctx: &mut Context) -> Result<()> {
         let route = ctx.route.as_ref().unwrap();
-        ctx.tenant_plugin = route
-            .tenant
-            .as_ref()
-            .map(|t| t.acquire(crate::tenancy::Resource::Plugin))
-            .transpose()
-            .map_err(|s| {
-                self.shared
-                    .telemetry
-                    .namespace_rejected(&route.tenant.as_ref().unwrap().name, "plugin");
-                error(s, "namespace plugin quota exhausted")
-            })?;
+        ctx.tenant_plugin = self.acquire_tenant_resource(
+            route,
+            crate::tenancy::Resource::Plugin,
+            "plugin",
+            "namespace plugin quota exhausted",
+        )?;
         ctx.plugin_permit = Some(self.shared.plugins.clone().try_acquire_owned().map_err(
             |_| {
                 self.shared
@@ -462,47 +600,10 @@ impl Proxy {
         trace_attrs: &[(String, String)],
         metrics: &[(String, u64)],
     ) {
-        if dropped_logs > 0 {
-            self.shared
-                .telemetry
-                .plugin_logs_dropped
-                .inc_by(dropped_logs);
-        }
-        let ns = route.tenant.as_ref().map_or("default", |t| t.name.as_str());
-        for (level, msg) in logs {
-            if !self.shared.telemetry.allow_plugin_log(ns) {
-                self.shared.telemetry.plugin_logs_dropped.inc();
-                continue;
-            }
-            match *level {
-                0 => log::error!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-                1 => log::warn!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-                2 => log::info!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-                _ => log::debug!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-            }
-        }
+        record_plugin_logs_and_metrics(&self.shared.telemetry, route, logs, dropped_logs, metrics);
         if let Some(trace) = ctx.trace.as_mut() {
             for (k, v) in trace_attrs {
                 trace.push_custom_attribute(k, v);
-            }
-        }
-        for (name, delta) in metrics {
-            if *delta > 0
-                && route
-                    .plugin_config
-                    .as_ref()
-                    .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
-            {
-                let scoped = match &route.tenant {
-                    Some(tenant) => std::borrow::Cow::Owned(format!("{}:{name}", tenant.name)),
-                    None => std::borrow::Cow::Borrowed(name.as_str()),
-                };
-                let label = self.shared.telemetry.label("plugin_metric", &scoped);
-                self.shared
-                    .telemetry
-                    .plugin_metrics
-                    .with_label_values(&[label])
-                    .inc_by(*delta);
             }
         }
     }
@@ -522,24 +623,16 @@ impl Proxy {
             && let Some(fast_plan) = plugin.fast_request.as_deref()
         {
             ctx.request.body = inspected;
-            let snap = ctx.snapshot.as_deref();
-            let health_lookup = |alias: &str| -> bool {
-                snap.and_then(|s| {
-                    route
-                        .allowed_backends
-                        .get(alias)
-                        .and_then(|k| s.backends.get(k))
-                })
-                .is_some_and(|b| b.is_healthy_for_routing())
+            let outcome = {
+                let health_lookup = backend_health_lookup(ctx.snapshot.as_deref(), &route);
+                fast_plan.eval_request_with_config(
+                    &ctx.request,
+                    route.plugin_config.as_deref(),
+                    Some(&health_lookup),
+                )
             };
-            let outcome = fast_plan.eval_request_with_config(
-                &ctx.request,
-                route.plugin_config.as_deref(),
-                Some(&health_lookup),
-            );
             ctx.request.body = None;
-            ctx.plugin_permit.take();
-            ctx.tenant_plugin.take();
+            release_plugin_state(ctx);
             return self.finish_request_plugin(ctx, &route, outcome);
         }
         let mut plugin_request = std::mem::take(&mut ctx.request);
@@ -558,8 +651,7 @@ impl Proxy {
             };
             // Always release V2 / stateless V1 instance permits immediately after on_request;
             // V2 on_response re-acquires briefly with ctx.phase_ctx so slow upstreams hold 0 slots.
-            ctx.plugin_permit.take();
-            ctx.tenant_plugin.take();
+            release_plugin_state(ctx);
             ctx.request = Arc::unwrap_or_clone(plugin_request);
             ctx.request.body = None;
             return self.finish_request_plugin(ctx, &route, outcome);
@@ -573,8 +665,7 @@ impl Proxy {
                 ctx.execution = Some(execution);
             } else {
                 drop(execution);
-                ctx.plugin_permit.take();
-                ctx.tenant_plugin.take();
+                release_plugin_state(ctx);
             }
             outcome
         });
@@ -596,16 +687,7 @@ impl Proxy {
             return Ok(None);
         };
         ctx.request.body = inspected;
-        let snap = ctx.snapshot.as_deref();
-        let health_lookup = |alias: &str| -> bool {
-            snap.and_then(|s| {
-                route
-                    .allowed_backends
-                    .get(alias)
-                    .and_then(|key| s.backends.get(key))
-            })
-            .is_some_and(|b| b.is_healthy_for_routing())
-        };
+        let health_lookup = backend_health_lookup(ctx.snapshot.as_deref(), &route);
         let outcome = decl.evaluate(&ctx.request, health_lookup, rand::random::<u32>);
         ctx.request.body = None;
         ctx.staining.script_digest = Some(decl.digest.clone());
@@ -644,21 +726,12 @@ impl Proxy {
             .inc();
         match route.settings.script_policy.on_error {
             crate::model::ScriptErrorMode::FailOpen => {
-                ctx.execution = None;
-                ctx.plugin_permit.take();
-                ctx.tenant_plugin.take();
-                ctx.staining.script_decision = Some("fail_open");
-                self.shared
-                    .telemetry
-                    .plugin_evaluations
-                    .with_label_values(&[route_label, "fail_open"])
-                    .inc();
+                release_plugin_state(ctx);
+                self.record_script_decision(ctx, route, "fail_open");
                 Ok(())
             }
             crate::model::ScriptErrorMode::Fallback => {
-                ctx.execution = None;
-                ctx.plugin_permit.take();
-                ctx.tenant_plugin.take();
+                release_plugin_state(ctx);
                 if allow_fallback_backend
                     && let Some(fb) = route
                         .settings
@@ -669,12 +742,7 @@ impl Proxy {
                 {
                     ctx.backend = Some(fb.clone());
                 }
-                ctx.staining.script_decision = Some("fallback");
-                self.shared
-                    .telemetry
-                    .plugin_evaluations
-                    .with_label_values(&[route_label, "fallback"])
-                    .inc();
+                self.record_script_decision(ctx, route, "fallback");
                 Ok(())
             }
             crate::model::ScriptErrorMode::FailClosed => {
@@ -706,7 +774,6 @@ impl Proxy {
         if let Some(plugin) = &route.script {
             ctx.staining.script_digest = Some(plugin.digest.clone());
         }
-        let route_label = self.shared.telemetry.label("route", &route.id);
         let validated: anyhow::Result<script::RequestOutcome> = result.and_then(|outcome| {
             route
                 .settings
@@ -750,25 +817,13 @@ impl Proxy {
                     }
                 }
                 match outcome.decision {
-                    script::Decision::Pass => {
-                        ctx.staining.script_decision = Some("pass");
-                        self.shared
-                            .telemetry
-                            .plugin_evaluations
-                            .with_label_values(&[route_label, "pass"])
-                            .inc();
-                    }
+                    script::Decision::Pass => self.record_script_decision(ctx, route, "pass"),
                     script::Decision::Proxy(name) => {
                         let Some(key) = route.allowed_backends.get(&name) else {
                             return Err(error(500, "plugin selected undeclared backend"));
                         };
                         ctx.backend = Some(key.clone());
-                        ctx.staining.script_decision = Some("proxy");
-                        self.shared
-                            .telemetry
-                            .plugin_evaluations
-                            .with_label_values(&[route_label, "proxy"])
-                            .inc();
+                        self.record_script_decision(ctx, route, "proxy");
                     }
                     script::Decision::Reply {
                         status,
@@ -776,12 +831,7 @@ impl Proxy {
                         body,
                         reason: _,
                     } => {
-                        ctx.staining.script_decision = Some("reply");
-                        self.shared
-                            .telemetry
-                            .plugin_evaluations
-                            .with_label_values(&[route_label, "reply"])
-                            .inc();
+                        self.record_script_decision(ctx, route, "reply");
                         return Ok(Some(PluginReply {
                             status,
                             headers,
@@ -943,19 +993,7 @@ impl Proxy {
                 request.insert_header(name.clone(), value)?;
             }
         }
-        for op in &ctx.edits.headers {
-            match op {
-                script::HeaderOp::Set(name, value) => {
-                    request.insert_header(name.clone(), value.as_str())?;
-                }
-                script::HeaderOp::Append(name, value) => {
-                    request.append_header(name.clone(), value.as_str())?;
-                }
-                script::HeaderOp::Remove(name) => {
-                    request.remove_header(name);
-                }
-            }
-        }
+        apply_header_ops(request, &ctx.edits.headers)?;
         if let Some(gw) = route.settings.gateway.as_ref() {
             let has_experiment_context = ctx.defense_exempt
                 || !ctx.staining.traffic_type.is_empty()
@@ -1009,28 +1047,18 @@ impl Proxy {
                 ctx.staining.commit = backend.tags.commit.clone();
                 if active_experiment {
                     ctx.staining.warmup = route.settings.experiment.is_warming_up_now();
-                    ctx.staining.experiment_id = route
-                        .plugin_config
-                        .as_ref()
-                        .and_then(|c| c.lookup("experiment_id").map(str::to_owned))
-                        .or_else(|| route.settings.experiment.experiment_id.clone())
-                        .or_else(|| {
-                            route
-                                .rollout
-                                .as_ref()
-                                .and_then(|r| r.policy.experiment_id.clone())
-                        });
-                    ctx.staining.agent_task_id = route
-                        .plugin_config
-                        .as_ref()
-                        .and_then(|c| c.lookup("agent_task_id").map(str::to_owned))
-                        .or_else(|| route.settings.experiment.agent_task_id.clone())
-                        .or_else(|| {
-                            route
-                                .rollout
-                                .as_ref()
-                                .and_then(|r| r.policy.agent_task_id.clone())
-                        });
+                    ctx.staining.experiment_id = resolve_experiment_tag(
+                        route,
+                        "experiment_id",
+                        &route.settings.experiment.experiment_id,
+                        |r| r.policy.experiment_id.clone(),
+                    );
+                    ctx.staining.agent_task_id = resolve_experiment_tag(
+                        route,
+                        "agent_task_id",
+                        &route.settings.experiment.agent_task_id,
+                        |r| r.policy.agent_task_id.clone(),
+                    );
                 }
                 if is_canary
                     && (route.settings.experiment.force_trace_sample
@@ -1099,16 +1127,20 @@ impl Proxy {
                 || !g.response_headers.add.is_empty()
                 || !g.response_headers.remove.is_empty()
         });
+        const CACHE_AFFECTING_HEADERS: &[&str] = &[
+            "cache-control",
+            "set-cookie",
+            "vary",
+            "expires",
+            "x-accel-expires",
+            "x-accel-buffering",
+            "age",
+            "content-type",
+        ];
         let has_cache_affecting_add = route.settings.response_headers.iter().any(|h| {
-            let name = h.name.as_str();
-            name.eq_ignore_ascii_case("cache-control")
-                || name.eq_ignore_ascii_case("set-cookie")
-                || name.eq_ignore_ascii_case("vary")
-                || name.eq_ignore_ascii_case("expires")
-                || name.eq_ignore_ascii_case("x-accel-expires")
-                || name.eq_ignore_ascii_case("x-accel-buffering")
-                || name.eq_ignore_ascii_case("age")
-                || name.eq_ignore_ascii_case("content-type")
+            CACHE_AFFECTING_HEADERS
+                .iter()
+                .any(|c| h.name.eq_ignore_ascii_case(c))
         });
         let has_affinity = ctx.affinity_cookie.is_some();
         if !has_plugin && !has_gateway_resp && !has_cache_affecting_add && !has_affinity {
@@ -1119,34 +1151,11 @@ impl Proxy {
         preview.status =
             http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
         preview.headers = upstream_headers.clone();
-        if let Some(policy) = &route.settings.gateway {
-            policy.response_headers.response(&mut preview)?;
-        }
-        for header in &route.settings.response_headers {
-            if header.always || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&status)
-            {
-                let value = expand(&header.value, ctx, self.tls, "");
-                if !value.is_empty() {
-                    preview.append_header(header.name.clone(), value)?;
-                }
-            }
-        }
+        append_route_response_headers(&mut preview, &route, ctx, self.tls, status)?;
         if has_plugin {
             let edits = self.run_response_plugin(&preview.headers, ctx)?;
             ctx.response_plugin_ran = true;
-            for op in &edits {
-                match op {
-                    script::HeaderOp::Set(key, value) => {
-                        preview.insert_header(key.clone(), value.as_str())?
-                    }
-                    script::HeaderOp::Append(key, value) => {
-                        preview.append_header(key.clone(), value.as_str())?
-                    }
-                    script::HeaderOp::Remove(key) => {
-                        preview.remove_header(key);
-                    }
-                }
-            }
+            apply_header_ops(&mut preview, &edits)?;
             ctx.pending_response_edits = Some(edits);
         }
         if let Some(cookie) = &ctx.affinity_cookie {
@@ -1164,9 +1173,7 @@ impl Proxy {
             return Ok(Vec::new());
         };
         if self.should_bypass_script(&route) {
-            ctx.execution = None;
-            ctx.plugin_permit.take();
-            ctx.tenant_plugin.take();
+            release_plugin_state(ctx);
             ctx.response_plugin_ran = true;
             return Ok(Vec::new());
         }
@@ -1178,8 +1185,7 @@ impl Proxy {
                 execution.response_headers(ctx.status, headers)
             };
             drop(execution);
-            ctx.plugin_permit.take();
-            ctx.tenant_plugin.take();
+            release_plugin_state(ctx);
             Some(result)
         } else if let Some(plugin) = &route.script
             && plugin.abi == script::PluginAbi::V2
@@ -1200,8 +1206,7 @@ impl Proxy {
                     route.plugin_config.clone(),
                 )
             };
-            ctx.plugin_permit.take();
-            ctx.tenant_plugin.take();
+            release_plugin_state(ctx);
             Some(result)
         } else {
             None
@@ -1259,19 +1264,7 @@ impl Proxy {
         }
         ctx.status = response.status.as_u16();
         if let Some(route) = &ctx.route {
-            if let Some(policy) = &route.settings.gateway {
-                policy.response_headers.response(response)?;
-            }
-            for header in &route.settings.response_headers {
-                if header.always
-                    || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&ctx.status)
-                {
-                    let value = expand(&header.value, ctx, self.tls, "");
-                    if !value.is_empty() {
-                        response.append_header(header.name.clone(), value)?;
-                    }
-                }
-            }
+            append_route_response_headers(response, route, ctx, self.tls, ctx.status)?;
         }
         let edits = if let Some(pending) = ctx.pending_response_edits.take() {
             pending
@@ -1280,15 +1273,7 @@ impl Proxy {
         } else {
             self.run_response_plugin(&response.headers, ctx)?
         };
-        for op in edits {
-            match op {
-                script::HeaderOp::Set(key, value) => response.insert_header(key, value)?,
-                script::HeaderOp::Append(key, value) => response.append_header(key, value)?,
-                script::HeaderOp::Remove(key) => {
-                    response.remove_header(&key);
-                }
-            }
-        }
+        apply_header_ops(response, &edits)?;
         if let Some(cookie) = ctx.affinity_cookie.take() {
             response.append_header("Set-Cookie", cookie)?;
         }
@@ -1301,53 +1286,27 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
 
-    #[test]
-    fn gateway_honeypot_diversion_injects_staining_headers_on_single_backend_route() {
-        let listen: SocketAddr = "127.0.0.1:18080".parse().unwrap();
-        let primary_ep: SocketAddr = "127.0.0.1:19001".parse().unwrap();
-        let honeypot_ep: SocketAddr = "127.0.0.1:19002".parse().unwrap();
-        let primary = Arc::new(crate::backend::Backend::new(
-            vec![crate::model::Endpoint {
-                address: primary_ep,
-                weight: 1,
-            }],
-            false,
-            "app.svc".into(),
-            "app.svc".into(),
-        ));
-        let honeypot = Arc::new(crate::backend::Backend::new(
-            vec![crate::model::Endpoint {
-                address: honeypot_ep,
-                weight: 1,
-            }],
-            false,
-            "honeypot.svc".into(),
-            "honeypot.svc".into(),
-        ));
-        let gw = crate::gateway::Policy {
-            backends: vec![(Some("gw:app".into()), 1)],
-            listener_port: 80,
-            ..Default::default()
-        };
-        let route = Arc::new(Route {
-            id: "gw-single".into(),
+    fn test_route(id: &str, action: Action, settings: crate::model::Settings) -> Arc<Route> {
+        Arc::new(Route {
+            id: id.into(),
             metrics: Default::default(),
             namespace: None,
             tenant: None,
             rollout: None,
             matcher: crate::model::PathMatch::IngressPrefix("/api".into()),
-            action: Action::Proxy {
-                backend: "gw:app".into(),
-                uri: None,
-            },
-            settings: crate::model::Settings {
-                gateway: Some(gw),
-                ..Default::default()
-            },
+            action,
+            settings,
             script: None,
             plugin_config: None,
             allowed_backends: Default::default(),
-        });
+        })
+    }
+
+    fn test_proxy(
+        listen: SocketAddr,
+        backends: Vec<(&str, &str, &str)>,
+        route: Option<Arc<Route>>,
+    ) -> Proxy {
         let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
             address: listen,
             tls: false,
@@ -1356,42 +1315,90 @@ mod tests {
             proxy_trusted: Vec::new(),
             tls_policy: Default::default(),
         }]);
-        snapshot.backends.insert("gw:app".into(), primary);
-        snapshot.backends.insert("gw:honeypot".into(), honeypot);
-        snapshot.hosts.push(crate::model::VirtualHost {
-            listener: listen,
-            names: vec!["api.test".into()],
-            ingress: false,
-            default: true,
-            rewrites: vec![],
-            routes: vec![route.clone()],
-        });
-        snapshot.reindex();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let snap = shared.snapshot.load_full();
-        let proxy = Proxy {
-            shared,
+        for (key, ep, host) in backends {
+            snapshot.backends.insert(
+                key.into(),
+                Arc::new(crate::backend::Backend::new(
+                    vec![crate::model::Endpoint {
+                        address: ep.parse().unwrap(),
+                        weight: 1,
+                    }],
+                    false,
+                    host.into(),
+                    host.into(),
+                )),
+            );
+        }
+        if let Some(route) = route {
+            snapshot.hosts.push(crate::model::VirtualHost {
+                listener: listen,
+                names: vec!["api.test".into()],
+                ingress: false,
+                default: true,
+                rewrites: vec![],
+                routes: vec![route],
+            });
+            snapshot.reindex();
+        }
+        Proxy {
+            shared: crate::runtime::Shared::for_test(snapshot),
             listener: listen,
             tls: false,
+        }
+    }
+
+    #[test]
+    fn gateway_honeypot_diversion_injects_staining_headers_on_single_backend_route() {
+        let listen: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let gw = crate::gateway::Policy {
+            backends: vec![(Some("gw:app".into()), 1)],
+            listener_port: 80,
+            ..Default::default()
+        };
+        let route = test_route(
+            "gw-single",
+            Action::Proxy {
+                backend: "gw:app".into(),
+                uri: None,
+            },
+            crate::model::Settings {
+                gateway: Some(gw),
+                ..Default::default()
+            },
+        );
+        let proxy = test_proxy(
+            listen,
+            vec![
+                ("gw:app", "127.0.0.1:19001", "app.svc"),
+                ("gw:honeypot", "127.0.0.1:19002", "honeypot.svc"),
+            ],
+            Some(route.clone()),
+        );
+        let snap = proxy.shared.snapshot.load_full();
+        let run = |path: &str, backend: &str, hp: bool| {
+            let mut ctx = proxy.new_ctx();
+            ctx.snapshot = Some(snap.clone());
+            ctx.route = Some(route.clone());
+            ctx.backend = Some(backend.into());
+            if hp {
+                ctx.defense_exempt = true;
+                ctx.staining.traffic_type = "honeypot";
+            }
+            ctx.original_uri = path.into();
+            ctx.request.path = path.into();
+            ctx.request.host = "api.test".into();
+            let (mut req, _) = http::Request::builder()
+                .uri(path)
+                .header(http::header::HOST, "api.test")
+                .body(())
+                .unwrap()
+                .into_parts();
+            proxy.upstream_headers(&mut req, &mut ctx).unwrap();
+            (ctx, req)
         };
 
         // Case 1: Honeypot diversion on a 1-backend Gateway route must still emit staining headers.
-        let mut hp_ctx = proxy.new_ctx();
-        hp_ctx.snapshot = Some(snap.clone());
-        hp_ctx.route = Some(route.clone());
-        hp_ctx.backend = Some("gw:honeypot".into());
-        hp_ctx.defense_exempt = true;
-        hp_ctx.staining.traffic_type = "honeypot";
-        hp_ctx.original_uri = "/api/login".into();
-        hp_ctx.request.path = "/api/login".into();
-        hp_ctx.request.host = "api.test".into();
-        let (mut hp_req, _) = http::Request::builder()
-            .uri("/api/login")
-            .header(http::header::HOST, "api.test")
-            .body(())
-            .unwrap()
-            .into_parts();
-        proxy.upstream_headers(&mut hp_req, &mut hp_ctx).unwrap();
+        let (_, hp_req) = run("/api/login", "gw:honeypot", true);
         assert_eq!(
             hp_req
                 .headers
@@ -1417,22 +1424,7 @@ mod tests {
         );
 
         // Case 2: Normal single-backend Gateway route with no experiment/defense context skips staining.
-        let mut plain_ctx = proxy.new_ctx();
-        plain_ctx.snapshot = Some(snap);
-        plain_ctx.route = Some(route);
-        plain_ctx.backend = Some("gw:app".into());
-        plain_ctx.original_uri = "/api/items".into();
-        plain_ctx.request.path = "/api/items".into();
-        plain_ctx.request.host = "api.test".into();
-        let (mut plain_req, _) = http::Request::builder()
-            .uri("/api/items")
-            .header(http::header::HOST, "api.test")
-            .body(())
-            .unwrap()
-            .into_parts();
-        proxy
-            .upstream_headers(&mut plain_req, &mut plain_ctx)
-            .unwrap();
+        let (plain_ctx, plain_req) = run("/api/items", "gw:app", false);
         assert!(plain_ctx.staining.variant.is_none());
         assert!(!plain_req.headers.contains_key("x-rgnix-variant"));
     }
@@ -1451,11 +1443,8 @@ mod tests {
         };
         let jwks = serde_json::json!({
             "keys": [{
-                "kty": "RSA",
-                "kid": "k1",
-                "alg": "RS256",
-                "n": b64(&rsa.n().to_vec()),
-                "e": b64(&rsa.e().to_vec()),
+                "kty": "RSA", "kid": "k1", "alg": "RS256",
+                "n": b64(&rsa.n().to_vec()), "e": b64(&rsa.e().to_vec()),
             }]
         });
         let jwt = crate::security::jwt::Jwt::from_bytes(
@@ -1478,54 +1467,29 @@ mod tests {
         let token = jsonwebtoken::encode(
             &hdr,
             &serde_json::json!({
-                "iss": "https://iss.test",
-                "aud": "api.test",
-                "sub": "user-42",
-                "role": "admin",
-                "exp": exp,
+                "iss": "https://iss.test", "aud": "api.test",
+                "sub": "user-42", "role": "admin", "exp": exp,
             }),
             &enc_key,
         )
         .unwrap();
         let cached = jwt.verify_arc(&token).unwrap();
 
-        let listen: SocketAddr = "127.0.0.1:18081".parse().unwrap();
-        let route = Arc::new(Route {
-            id: "jwt-route".into(),
-            metrics: Default::default(),
-            namespace: None,
-            tenant: None,
-            rollout: None,
-            matcher: crate::model::PathMatch::IngressPrefix("/api".into()),
-            action: Action::Return {
+        let route = test_route(
+            "jwt-route",
+            Action::Return {
                 status: 200,
                 text: "ok".into(),
             },
-            settings: crate::model::Settings {
+            crate::model::Settings {
                 security: crate::security::Security {
-                    jwt: Some(jwt.clone()),
+                    jwt: Some(jwt),
                     ..Default::default()
                 },
                 ..Default::default()
             },
-            script: None,
-            plugin_config: None,
-            allowed_backends: Default::default(),
-        });
-        let snapshot = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener {
-            address: listen,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: Vec::new(),
-            tls_policy: Default::default(),
-        }]);
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let proxy = Proxy {
-            shared,
-            listener: listen,
-            tls: false,
-        };
+        );
+        let proxy = test_proxy("127.0.0.1:18081".parse().unwrap(), vec![], None);
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::AUTHORIZATION,

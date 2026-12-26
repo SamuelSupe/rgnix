@@ -97,12 +97,15 @@ impl Replay {
         let mut disk: Option<Arc<SpoolFile>> = None;
         let mut disk_written = 0u64;
         let mut length = 0;
-        let mut trailers = None;
+        let mut trailers: Option<http::HeaderMap> = None;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| counts.request_error(true, "incomplete request body"))?;
             if frame.is_trailers() {
                 if let Ok(values) = frame.into_trailers() {
-                    trailers = Some(values);
+                    match &mut trailers {
+                        Some(existing) => existing.extend(values),
+                        None => trailers = Some(values),
+                    }
                 }
                 continue;
             }
@@ -220,6 +223,14 @@ impl Replay {
         let (payload, counts) = match self {
             Self::Empty => return RequestBody::empty(),
             Self::Buffered(stored) => {
+                if stored.trailers.is_none()
+                    && let Data::Memory(bytes) = &stored.data
+                {
+                    return RequestBody::replayed(
+                        Payload::Full(http_body_util::Full::new(bytes.clone())),
+                        stored.counts.clone(),
+                    );
+                }
                 let stream = futures::stream::try_unfold(
                     (stored.clone(), 0, false),
                     |(stored, offset, sent_trailers)| async move {

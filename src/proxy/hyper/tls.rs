@@ -11,22 +11,44 @@ use tokio::{
     net::TcpStream,
 };
 
-pub(super) fn acceptor(
-    certificates: Arc<TlsHosts>,
-    listener: &ListenerConfig,
-) -> Result<SslAcceptor> {
-    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+fn apply_common_openssl_opts(
+    builder: &mut openssl::ssl::SslContextBuilder,
+    policy: &crate::tls_policy::TlsPolicy,
+    is_client: bool,
+) -> Result<()> {
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    listener.tls_policy.apply_openssl(
-        &mut builder,
-        false,
+    policy.apply_openssl(
+        builder,
+        is_client,
         crate::tls_policy::CryptoCapabilities::detect(),
     )?;
     builder.set_read_ahead(true);
     // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames.
     #[cfg(target_os = "linux")]
     builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
-    disable_release_buffers(&mut builder);
+    disable_release_buffers(builder);
+    Ok(())
+}
+
+pub(super) fn handshake_timeout(header_timeout: Duration) -> Duration {
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    if let Some(override_dur) = *ENV_OVERRIDE.get_or_init(|| {
+        std::env::var("RGNIX_TLS_HANDSHAKE_TIMEOUT")
+            .ok()
+            .and_then(|raw| crate::config::duration(raw.trim()).ok())
+            .filter(|d| !d.is_zero())
+    }) {
+        return override_dur;
+    }
+    header_timeout.clamp(Duration::from_secs(1), Duration::from_secs(10))
+}
+
+pub(super) fn acceptor(
+    certificates: Arc<TlsHosts>,
+    listener: &ListenerConfig,
+) -> Result<SslAcceptor> {
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+    apply_common_openssl_opts(&mut builder, &listener.tls_policy, false)?;
     if !certificates.hosts.is_empty()
         && certificates
             .hosts
@@ -203,9 +225,13 @@ fn install_certificate(ssl: &mut SslRef, certificates: &TlsHosts) -> Result<()> 
     Ok(())
 }
 
-pub(super) async fn accept(acceptor: &SslAcceptor, socket: TcpStream) -> Result<SslStream> {
+pub(super) async fn accept(
+    acceptor: &SslAcceptor,
+    socket: TcpStream,
+    timeout: Duration,
+) -> Result<SslStream> {
     let ssl = Ssl::new(acceptor.context())?;
-    accept_ssl(ssl, socket, Duration::from_secs(10)).await
+    accept_ssl(ssl, socket, timeout).await
 }
 
 pub(crate) async fn accept_ssl(
@@ -221,17 +247,7 @@ pub(crate) async fn accept_ssl(
 
 pub(crate) fn connector(transport: &Transport) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
-    builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    transport.tls_policy.apply_openssl(
-        &mut builder,
-        true,
-        crate::tls_policy::CryptoCapabilities::detect(),
-    )?;
-    builder.set_read_ahead(true);
-    // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames.
-    #[cfg(target_os = "linux")]
-    builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
-    disable_release_buffers(&mut builder);
+    apply_common_openssl_opts(&mut builder, &transport.tls_policy, true)?;
     if let Some(certs) = &transport.ca {
         let mut store = openssl::x509::store::X509StoreBuilder::new()?;
         for certificate in certs.iter() {
@@ -325,15 +341,22 @@ mod socket {
             written: *mut usize,
         ) -> libc::c_int;
         fn SSL_get_error(ssl: *mut libc::c_void, ret: libc::c_int) -> libc::c_int;
+        fn SSL_has_pending(ssl: *const libc::c_void) -> libc::c_int;
     }
 
     pub(crate) struct SocketSslStream {
         // Drop `Ssl` before `TcpStream` so OpenSSL frees state while the fd is still open.
         ssl: Ssl,
         tcp: TcpStream,
+        // Persist the last blocked OpenSSL I/O direction per operation so waking on a
+        // cross-direction event (e.g. WANT_WRITE during accept/read, WANT_READ during
+        // connect/write) never re-enters `try_io` on the opposite cleared interest and deadlocks.
+        handshake_want: Option<Want>,
+        read_want: Option<Want>,
+        write_want: Option<Want>,
     }
 
-    #[derive(Copy, Clone)]
+    #[derive(Copy, Clone, PartialEq, Eq)]
     enum Want {
         Read,
         Write,
@@ -405,7 +428,13 @@ mod socket {
         pub(super) fn new(ssl: Ssl, tcp: TcpStream) -> Result<Self> {
             let rc = unsafe { SSL_set_fd(ssl_ptr(&ssl), tcp.as_raw_fd()) };
             ensure!(rc == 1, "SSL_set_fd failed");
-            Ok(Self { ssl, tcp })
+            Ok(Self {
+                ssl,
+                tcp,
+                handshake_want: None,
+                read_want: None,
+                write_want: None,
+            })
         }
 
         pub fn ssl(&self) -> &SslRef {
@@ -416,47 +445,78 @@ mod socket {
             &self.tcp
         }
 
-        fn drive<T>(
-            &self,
+        fn drive_inner<T>(
+            ssl: &SslRef,
+            tcp: &TcpStream,
+            saved_want: &mut Option<Want>,
             cx: &mut Context<'_>,
-            mut wait_write: bool,
+            default_want: Want,
             mut op: impl FnMut(&SslRef, Interest) -> io::Result<Step<T>>,
         ) -> Poll<io::Result<Option<T>>> {
+            let mut wait_write = saved_want.unwrap_or(default_want) == Want::Write;
             loop {
                 let interest = if wait_write {
                     Interest::WRITABLE
                 } else {
                     Interest::READABLE
                 };
-                match self.tcp.try_io(interest, || {
+                match tcp.try_io(interest, || {
                     clear_errors();
-                    op(&self.ssl, interest)
+                    op(ssl, interest)
                 }) {
-                    Ok(Step::Done(v)) => return Poll::Ready(Ok(Some(v))),
-                    Ok(Step::ZeroReturn) => return Poll::Ready(Ok(None)),
-                    Ok(Step::Want(Want::Read)) => match self.tcp.poll_read_ready(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Ok(Step::Done(v)) => {
+                        *saved_want = None;
+                        return Poll::Ready(Ok(Some(v)));
+                    }
+                    Ok(Step::ZeroReturn) => {
+                        *saved_want = None;
+                        return Poll::Ready(Ok(None));
+                    }
+                    Ok(Step::Want(Want::Read)) => match tcp.poll_read_ready(cx) {
+                        Poll::Pending => {
+                            *saved_want = Some(Want::Read);
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            *saved_want = None;
+                            return Poll::Ready(Err(e));
+                        }
                         Poll::Ready(Ok(())) => wait_write = false,
                     },
-                    Ok(Step::Want(Want::Write)) => match self.tcp.poll_write_ready(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Ok(Step::Want(Want::Write)) => match tcp.poll_write_ready(cx) {
+                        Poll::Pending => {
+                            *saved_want = Some(Want::Write);
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            *saved_want = None;
+                            return Poll::Ready(Err(e));
+                        }
                         Poll::Ready(Ok(())) => wait_write = true,
                     },
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         let ready = if wait_write {
-                            self.tcp.poll_write_ready(cx)
+                            tcp.poll_write_ready(cx)
                         } else {
-                            self.tcp.poll_read_ready(cx)
+                            tcp.poll_read_ready(cx)
                         };
                         match ready {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => {
+                                *saved_want =
+                                    Some(if wait_write { Want::Write } else { Want::Read });
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                *saved_want = None;
+                                return Poll::Ready(Err(e));
+                            }
                             Poll::Ready(Ok(())) => {}
                         }
                     }
-                    Err(e) => return Poll::Ready(Err(e)),
+                    Err(e) => {
+                        *saved_want = None;
+                        return Poll::Ready(Err(e));
+                    }
                 }
             }
         }
@@ -465,10 +525,18 @@ mod socket {
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<io::Result<()>> {
-            match self.drive(cx, false, |ssl, interest| {
-                let ret = unsafe { SSL_accept(ssl_ptr(ssl)) };
-                classify(ssl, ret, (), interest)
-            }) {
+            let this = self.get_mut();
+            match Self::drive_inner(
+                &this.ssl,
+                &this.tcp,
+                &mut this.handshake_want,
+                cx,
+                Want::Read,
+                |ssl, interest| {
+                    let ret = unsafe { SSL_accept(ssl_ptr(ssl)) };
+                    classify(ssl, ret, (), interest)
+                },
+            ) {
                 Poll::Ready(Ok(Some(()))) => Poll::Ready(Ok(())),
                 Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -480,10 +548,18 @@ mod socket {
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<io::Result<()>> {
-            match self.drive(cx, true, |ssl, interest| {
-                let ret = unsafe { SSL_connect(ssl_ptr(ssl)) };
-                classify(ssl, ret, (), interest)
-            }) {
+            let this = self.get_mut();
+            match Self::drive_inner(
+                &this.ssl,
+                &this.tcp,
+                &mut this.handshake_want,
+                cx,
+                Want::Write,
+                |ssl, interest| {
+                    let ret = unsafe { SSL_connect(ssl_ptr(ssl)) };
+                    classify(ssl, ret, (), interest)
+                },
+            ) {
                 Poll::Ready(Ok(Some(()))) => Poll::Ready(Ok(())),
                 Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -499,79 +575,52 @@ mod socket {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
             let unfilled = unsafe { buf.unfilled_mut() };
             if unfilled.is_empty() {
                 return Poll::Ready(Ok(()));
             }
-            if self.ssl.pending() > 0 {
+            let ptr = unfilled.as_mut_ptr().cast();
+            let cap = unfilled.len();
+            // Drain both already-decrypted bytes and unread `read_ahead` records
+            // buffered inside OpenSSL without requiring a fresh kernel readability edge.
+            if this.read_want.is_none() && unsafe { SSL_has_pending(ssl_ptr(&this.ssl)) } != 0 {
                 clear_errors();
                 let mut nread = 0usize;
-                let ret = unsafe {
-                    SSL_read_ex(
-                        ssl_ptr(&self.ssl),
-                        unfilled.as_mut_ptr().cast(),
-                        unfilled.len(),
-                        &mut nread,
-                    )
-                };
-                if ret > 0 {
-                    unsafe { buf.assume_init(nread) };
-                    buf.advance(nread);
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            let cap = unfilled.len();
-            let mut wait_write = false;
-            loop {
-                let interest = if wait_write {
-                    Interest::WRITABLE
-                } else {
-                    Interest::READABLE
-                };
-                match self.tcp.try_io(interest, || {
-                    clear_errors();
-                    let mut nread = 0usize;
-                    let ret = unsafe {
-                        SSL_read_ex(
-                            ssl_ptr(&self.ssl),
-                            unfilled.as_mut_ptr().cast(),
-                            cap,
-                            &mut nread,
-                        )
-                    };
-                    // A short TLS record can leave another record queued on the socket.
-                    classify(&self.ssl, ret, nread, interest)
-                }) {
-                    Ok(Step::Done(nread)) => {
-                        unsafe { buf.assume_init(nread) };
-                        buf.advance(nread);
+                let ret = unsafe { SSL_read_ex(ssl_ptr(&this.ssl), ptr, cap, &mut nread) };
+                match classify(&this.ssl, ret, nread, Interest::READABLE) {
+                    Ok(Step::Done(n)) => {
+                        unsafe { buf.assume_init(n) };
+                        buf.advance(n);
                         return Poll::Ready(Ok(()));
                     }
                     Ok(Step::ZeroReturn) => return Poll::Ready(Ok(())),
-                    Ok(Step::Want(Want::Read)) => match self.tcp.poll_read_ready(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => wait_write = false,
-                    },
-                    Ok(Step::Want(Want::Write)) => match self.tcp.poll_write_ready(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => wait_write = true,
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        let ready = if wait_write {
-                            self.tcp.poll_write_ready(cx)
-                        } else {
-                            self.tcp.poll_read_ready(cx)
-                        };
-                        match ready {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {}
-                        }
-                    }
+                    Ok(Step::Want(Want::Write)) => this.read_want = Some(Want::Write),
+                    Ok(Step::Want(Want::Read)) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => return Poll::Ready(Err(e)),
                 }
+            }
+            match Self::drive_inner(
+                &this.ssl,
+                &this.tcp,
+                &mut this.read_want,
+                cx,
+                Want::Read,
+                |ssl, interest| {
+                    let mut nread = 0usize;
+                    let ret = unsafe { SSL_read_ex(ssl_ptr(ssl), ptr, cap, &mut nread) };
+                    classify(ssl, ret, nread, interest)
+                },
+            ) {
+                Poll::Ready(Ok(Some(nread))) => {
+                    unsafe { buf.assume_init(nread) };
+                    buf.advance(nread);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
             }
         }
     }
@@ -586,13 +635,21 @@ mod socket {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            match self.drive(cx, true, |ssl, interest| {
-                let mut written = 0usize;
-                let ret = unsafe {
-                    SSL_write_ex(ssl_ptr(ssl), buf.as_ptr().cast(), buf.len(), &mut written)
-                };
-                classify(ssl, ret, written, interest)
-            }) {
+            let this = self.get_mut();
+            match Self::drive_inner(
+                &this.ssl,
+                &this.tcp,
+                &mut this.write_want,
+                cx,
+                Want::Write,
+                |ssl, interest| {
+                    let mut written = 0usize;
+                    let ret = unsafe {
+                        SSL_write_ex(ssl_ptr(ssl), buf.as_ptr().cast(), buf.len(), &mut written)
+                    };
+                    classify(ssl, ret, written, interest)
+                },
+            ) {
                 Poll::Ready(Ok(Some(n))) => Poll::Ready(Ok(n)),
                 Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -605,16 +662,24 @@ mod socket {
             Pin::new(&mut self.tcp).poll_flush(cx)
         }
 
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            match self.drive(cx, true, |ssl, interest| {
-                let ret = unsafe { SSL_shutdown(ssl_ptr(ssl)) };
-                if ret >= 0 {
-                    Ok(Step::Done(()))
-                } else {
-                    classify(ssl, ret, (), interest)
-                }
-            }) {
-                Poll::Ready(Ok(_)) => Pin::new(&mut self.tcp).poll_shutdown(cx),
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            match Self::drive_inner(
+                &this.ssl,
+                &this.tcp,
+                &mut this.handshake_want,
+                cx,
+                Want::Write,
+                |ssl, interest| {
+                    let ret = unsafe { SSL_shutdown(ssl_ptr(ssl)) };
+                    if ret >= 0 {
+                        Ok(Step::Done(()))
+                    } else {
+                        classify(ssl, ret, (), interest)
+                    }
+                },
+            ) {
+                Poll::Ready(Ok(_)) => Pin::new(&mut this.tcp).poll_shutdown(cx),
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 Poll::Pending => Poll::Pending,
             }
@@ -800,42 +865,47 @@ mod tests {
         task::{Context, Poll},
     };
 
-    #[tokio::test]
-    async fn unrelated_crypto_error_does_not_close_a_waiting_tls_connection() {
-        let key =
-            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut certificate = openssl::x509::X509::builder().unwrap();
-        certificate.set_version(2).unwrap();
-        certificate.set_subject_name(&name).unwrap();
-        certificate.set_issuer_name(&name).unwrap();
-        certificate.set_pubkey(&key).unwrap();
-        certificate
-            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        certificate
-            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        certificate
-            .sign(&key, openssl::hash::MessageDigest::sha256())
-            .unwrap();
-        let certificate = certificate.build();
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        acceptor.set_certificate(&certificate).unwrap();
-        acceptor.set_private_key(&key).unwrap();
-        let acceptor = acceptor.build();
-        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
-        connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        let connector = connector.build();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    fn simple_acceptor(
+        cert: &openssl::x509::X509,
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        read_ahead: bool,
+        groups: Option<&str>,
+    ) -> SslAcceptor {
+        let mut acc = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        if read_ahead {
+            acc.set_read_ahead(true);
+        }
+        acc.set_certificate(cert).unwrap();
+        acc.set_private_key(key).unwrap();
+        if let Some(g) = groups {
+            acc.set_groups_list(g).unwrap();
+        }
+        acc.build()
+    }
+
+    fn insecure_connector() -> SslConnector {
+        let mut conn = SslConnector::builder(SslMethod::tls()).unwrap();
+        conn.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        conn.build()
+    }
+
+    #[tokio::test]
+    async fn unrelated_crypto_error_does_not_close_a_waiting_tls_connection() {
+        let (certificate, key, _) = localhost_cert();
+        let (socket, client) = tcp_pair().await;
+        let acceptor = simple_acceptor(&certificate, &key, false, None);
+        let connector = insecure_connector();
         let (server, client) = tokio::join!(
-            accept(&acceptor, socket),
+            accept(&acceptor, socket, Duration::from_secs(5)),
             connect(&connector, "localhost", client, false)
         );
         let mut stream = Stream::Tls(Box::new(server.unwrap()));
@@ -855,6 +925,53 @@ mod tests {
         let result = Pin::new(&mut stream).poll_read(&mut cx, &mut read);
         assert!(matches!(result, Poll::Pending), "{result:?}");
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn tls_accept_and_read_ahead_handle_multi_record_and_small_socket_buffers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cert, key, _) = localhost_cert();
+        let (server_tcp, client_tcp) = tcp_pair().await;
+        // Force small socket buffers to stress WANT_WRITE during handshake and back-to-back records.
+        let srv_sock = socket2::SockRef::from(&server_tcp);
+        let _ = srv_sock.set_send_buffer_size(4096);
+        let cli_sock = socket2::SockRef::from(&client_tcp);
+        let _ = cli_sock.set_recv_buffer_size(4096);
+
+        let acceptor = simple_acceptor(&cert, &key, true, None);
+        let connector = insecure_connector();
+        let (srv, cli) = tokio::join!(
+            accept(&acceptor, server_tcp, Duration::from_secs(5)),
+            connect(&connector, "localhost", client_tcp, false)
+        );
+        let mut srv = srv.unwrap();
+        let mut cli = cli.unwrap();
+        // Write two distinct small TLS records back-to-back so read_ahead buffers the second.
+        cli.write_all(b"first-record").await.unwrap();
+        cli.write_all(b"second-record").await.unwrap();
+        let mut a = [0u8; 12];
+        let mut b = [0u8; 13];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            srv.read_exact(&mut a).await.unwrap();
+            srv.read_exact(&mut b).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(&a, b"first-record");
+        assert_eq!(&b, b"second-record");
+        // Verify handshake_timeout respects tight header_timeout and caps default 60s at 10s.
+        assert_eq!(
+            handshake_timeout(Duration::from_secs(60)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            handshake_timeout(Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            handshake_timeout(Duration::from_millis(200)),
+            Duration::from_secs(1)
+        );
     }
 
     fn localhost_cert() -> (
@@ -891,10 +1008,7 @@ mod tests {
         });
         snapshot.reindex();
         let acceptor = acceptor(snapshot.tls_names(addr).unwrap().clone(), &listener_cfg)?;
-        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bound = sock.local_addr().unwrap();
-        let client_tcp = TcpStream::connect(bound).await.unwrap();
-        let (server_tcp, _) = sock.accept().await.unwrap();
+        let (server_tcp, client_tcp) = tcp_pair().await;
 
         let mut conn_builder = SslConnector::builder(SslMethod::tls())?;
         conn_builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
@@ -904,7 +1018,7 @@ mod tests {
         }
         let connector = conn_builder.build();
         let (srv, cli) = tokio::join!(
-            accept(&acceptor, server_tcp),
+            accept(&acceptor, server_tcp, Duration::from_secs(5)),
             connect(&connector, "localhost", client_tcp, false)
         );
         let srv = srv?;
@@ -996,18 +1110,10 @@ mod tests {
             ("X25519MLKEM768:X25519", "X25519MLKEM768"),
             ("X25519", "X25519"),
         ] {
-            let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let cli_tcp = TcpStream::connect(sock.local_addr().unwrap())
-                .await
-                .unwrap();
-            let (srv_tcp, _) = sock.accept().await.unwrap();
-            let mut srv_b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-            srv_b.set_certificate(&cert).unwrap();
-            srv_b.set_private_key(&key).unwrap();
-            srv_b.set_groups_list(srv_groups).unwrap();
-            let srv_a = srv_b.build();
+            let (srv_tcp, cli_tcp) = tcp_pair().await;
+            let srv_a = simple_acceptor(&cert, &key, false, Some(srv_groups));
             let (srv, cli) = tokio::join!(
-                accept(&srv_a, srv_tcp),
+                accept(&srv_a, srv_tcp, Duration::from_secs(5)),
                 connect(&upstream_conn, "localhost", cli_tcp, false)
             );
             let _ = srv.unwrap();
@@ -1106,11 +1212,7 @@ mod tests {
             prev: Option<&SslSession>,
         ) -> (bool, Option<SslSession>, Vec<u8>) {
             *captured.lock().unwrap() = None;
-            let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let cli_tcp = TcpStream::connect(sock.local_addr().unwrap())
-                .await
-                .unwrap();
-            let (srv_tcp, _) = sock.accept().await.unwrap();
+            let (srv_tcp, cli_tcp) = tcp_pair().await;
 
             let mut ssl = cli_conn.configure().unwrap().into_ssl(sni).unwrap();
             if let Some(sess) = prev {
@@ -1118,7 +1220,9 @@ mod tests {
             }
             let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
             let srv_fut = async move {
-                let mut srv = accept(srv_acceptor, srv_tcp).await.unwrap();
+                let mut srv = accept(srv_acceptor, srv_tcp, Duration::from_secs(5))
+                    .await
+                    .unwrap();
                 srv.write_all(b"ok").await.unwrap();
                 let mut eof = [0u8; 8];
                 let _ = srv.read(&mut eof).await;

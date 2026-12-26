@@ -142,6 +142,15 @@ fn expand_default_key(ctx: &Context, target: &Target<'_>) -> String {
     }
 }
 
+#[inline]
+fn scan_var_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    end
+}
+
 fn expand_cache_key(policy: &Policy, ctx: &mut Context, target: &Target<'_>) -> String {
     let raw = if policy.key == "$scheme$proxy_host$request_uri" {
         expand_default_key(ctx, target)
@@ -152,14 +161,8 @@ fn expand_cache_key(policy: &Policy, ctx: &mut Context, target: &Target<'_>) -> 
             let mut i = 0;
             while i < bytes.len() {
                 if bytes[i] == b'$' {
-                    let start = i + 1;
-                    let mut end = start;
-                    while end < bytes.len()
-                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                    {
-                        end += 1;
-                    }
-                    if let Some(header) = policy.key[start..end].strip_prefix("http_") {
+                    let end = scan_var_end(bytes, i + 1);
+                    if let Some(header) = policy.key[i + 1..end].strip_prefix("http_") {
                         let name = header.replace('_', "-").to_ascii_lowercase();
                         if ctx.request.headers.has_non_utf8(&name) {
                             return String::new();
@@ -227,25 +230,6 @@ fn client_resource_key(tenant: Option<&str>, scheme: &str, host: &str, uri: &str
     ))
 }
 
-fn forbids_stale(headers: &HeaderMap) -> bool {
-    headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
-        if v.to_str().is_err() {
-            return true;
-        }
-        v.as_bytes().split(|&b| b == b',').any(|part| {
-            let directive = part
-                .splitn(2, |&b| b == b'=')
-                .next()
-                .unwrap_or(b"")
-                .trim_ascii();
-            directive.eq_ignore_ascii_case(b"must-revalidate")
-                || directive.eq_ignore_ascii_case(b"proxy-revalidate")
-                || directive.eq_ignore_ascii_case(b"s-maxage")
-                || directive.eq_ignore_ascii_case(b"no-cache")
-        })
-    })
-}
-
 fn resolve_same_origin_uri(
     value: &str,
     scheme: &str,
@@ -305,30 +289,55 @@ pub(super) async fn begin(
         ctx.request.method.as_str(),
         "GET" | "HEAD" | "OPTIONS" | "TRACE"
     );
-    let make_session_meta = |ctx: &Context| {
+    let make_session = |ctx: &Context,
+                        zone: Option<Arc<Zone>>,
+                        invalidate_zones: Vec<Arc<Zone>>,
+                        key: String,
+                        headers: HeaderMap,
+                        expired: bool,
+                        lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+                        store: bool,
+                        invalidate: bool| {
         let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
         let outbound_host = target
             .outbound_host
             .or(target.rewritten_host)
             .unwrap_or(target.proxy_host);
         let ns = tenant_scope(ctx);
-        (
-            resource_key(
+        let fill = store
+            .then(|| zone.as_ref().map(|z| z.begin_fill()))
+            .flatten();
+        Session {
+            zone,
+            invalidate_zones,
+            key,
+            resource: resource_key(
                 ns,
                 &ctx.scheme,
                 outbound_host,
                 target.proxy_host,
                 outbound_uri,
             ),
-            client_resource_key(ns, &ctx.scheme, &ctx.request.host, &ctx.original_uri),
-            target
+            client_resource: client_resource_key(
+                ns,
+                &ctx.scheme,
+                &ctx.request.host,
+                &ctx.original_uri,
+            ),
+            request_authority: target
                 .request_authority
                 .filter(|a| !a.is_empty())
                 .unwrap_or(&ctx.request.host)
                 .to_owned(),
-            outbound_uri.to_owned(),
-            outbound_host.to_owned(),
-        )
+            outbound_uri: outbound_uri.to_owned(),
+            outbound_host: outbound_host.to_owned(),
+            headers,
+            expired,
+            lock,
+            store,
+            invalidate,
+            fill,
+        }
     };
     if !upgrade && unsafe_method {
         let mut invalidate_zones: Vec<Arc<Zone>> = all_zones.to_vec();
@@ -353,24 +362,17 @@ pub(super) async fn begin(
         } else {
             String::new()
         };
-        let (resource, client_resource, request_authority, outbound_uri, outbound_host) =
-            make_session_meta(ctx);
-        return Decision::Forward(Some(Session {
-            zone: zone.cloned(),
+        return Decision::Forward(Some(make_session(
+            ctx,
+            zone.cloned(),
             invalidate_zones,
             key,
-            resource,
-            client_resource,
-            request_authority,
-            outbound_uri,
-            outbound_host,
-            headers: HeaderMap::new(),
-            expired: false,
-            lock: None,
-            store: false,
-            invalidate: true,
-            fill: None,
-        }));
+            HeaderMap::new(),
+            false,
+            None,
+            false,
+            true,
+        )));
     }
     let Some(zone) = zone else {
         return Decision::Forward(None);
@@ -398,24 +400,17 @@ pub(super) async fn begin(
     if conditions(&policy.bypass, ctx, target.proxy_host, None) {
         ctx.cache_status = Some("BYPASS");
         let store = ctx.request.method == "GET";
-        let (resource, client_resource, request_authority, outbound_uri, outbound_host) =
-            make_session_meta(ctx);
-        return Decision::Forward(Some(Session {
-            zone: Some(zone.clone()),
-            invalidate_zones: Vec::new(),
+        return Decision::Forward(Some(make_session(
+            ctx,
+            Some(zone.clone()),
+            Vec::new(),
             key,
-            resource,
-            client_resource,
-            request_authority,
-            outbound_uri,
-            outbound_host,
-            headers: vary_headers.clone(),
-            expired: false,
-            lock: None,
+            vary_headers.clone(),
+            false,
+            None,
             store,
-            invalidate: false,
-            fill: store.then(|| zone.begin_fill()),
-        }));
+            false,
+        )));
     }
     if let Some((_, mem_hit)) = zone.lookup_in_memory(&key, vary_headers) {
         ctx.cache_status = Some("HIT");
@@ -459,24 +454,17 @@ pub(super) async fn begin(
         None
     };
     ctx.cache_status = Some(if expired { "EXPIRED" } else { "MISS" });
-    let (resource, client_resource, request_authority, outbound_uri, outbound_host) =
-        make_session_meta(ctx);
-    Decision::Forward(Some(Session {
-        zone: Some(zone.clone()),
-        invalidate_zones: Vec::new(),
+    Decision::Forward(Some(make_session(
+        ctx,
+        Some(zone.clone()),
+        Vec::new(),
         key,
-        resource,
-        client_resource,
-        request_authority,
-        outbound_uri,
-        outbound_host,
-        headers: vary_headers.clone(),
+        vary_headers.clone(),
         expired,
         lock,
         store,
-        invalidate: false,
-        fill: store.then(|| zone.begin_fill()),
-    }))
+        false,
+    )))
 }
 
 pub(crate) fn conditions(
@@ -494,12 +482,7 @@ pub(crate) fn conditions(
         while i < bytes.len() {
             if bytes[i] == b'$' {
                 let start = i + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
+                let end = scan_var_end(bytes, start);
                 if end > start {
                     let name = &value[start..end];
                     if let Some(header) = name.strip_prefix("upstream_http_") {
@@ -580,11 +563,7 @@ impl Session {
         failure: bool,
     ) -> Option<Hit> {
         let mut status_buf = *b"http_000";
-        let s = status.min(999);
-        status_buf[5] = b'0' + (s / 100) as u8;
-        status_buf[6] = b'0' + ((s / 10) % 10) as u8;
-        status_buf[7] = b'0' + (s % 10) as u8;
-        let status = std::str::from_utf8(&status_buf).unwrap();
+        let status = super::retry::status_condition(status, &mut status_buf);
         let allowed = policy
             .stale
             .iter()
@@ -594,7 +573,9 @@ impl Session {
         }
         self.expired = false;
         let hit = self.zone.as_ref()?.lookup(&self.key, &self.headers).await?;
-        if !hit.fresh && (hit.metadata.forbids_stale || forbids_stale(&hit.headers)) {
+        if !hit.fresh
+            && (hit.metadata.forbids_stale || crate::cache::storage::forbids_stale(&hit.headers))
+        {
             return None;
         }
         Some(hit)
@@ -738,9 +719,14 @@ impl Session {
         let expected = headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok());
-        if expected.is_some_and(|size| size > zone.max_size().saturating_sub(64 * 1024 + 8)) {
-            return None;
+            .and_then(|v| v.parse::<u64>().ok());
+        // Pre-check against actual serialized metadata size (+ 28B length headroom + footer)
+        // rather than a hardcoded 64 KiB cap so small cache zones (<= 64 KiB) still cache entries.
+        if let Some(size) = expected {
+            let meta_overhead = serde_json::to_vec(&metadata).ok()?.len() as u64 + 28;
+            if size.saturating_add(meta_overhead) > zone.max_size() {
+                return None;
+            }
         }
         match zone
             .writer_with_fill(metadata, self.lock.take(), self.fill.take())
@@ -758,10 +744,23 @@ impl Session {
     }
 }
 
+#[inline]
+fn finish_cached_response(
+    status: u16,
+    mut headers: HeaderMap,
+    length: u64,
+    stored: u64,
+    body: Payload,
+) -> Response<Payload> {
+    sanitize_cached_headers(&mut headers, length, stored);
+    let mut response = Response::new(body);
+    *response.status_mut() = http::StatusCode::from_u16(status).expect("validated cache status");
+    *response.headers_mut() = headers;
+    response
+}
+
 pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Response<Payload> {
     let length = hit.metadata.length;
-    let mut headers = (*hit.headers).clone();
-    sanitize_cached_headers(&mut headers, length, hit.metadata.stored);
     let body = if ctx.request.method == "HEAD" || length == 0 {
         Payload::Full(http_body_util::Full::new(Bytes::new()))
     } else if cfg!(target_os = "linux") && sendfile {
@@ -785,27 +784,29 @@ pub(super) async fn response(hit: Hit, ctx: &mut Context, sendfile: bool) -> Res
     } else {
         super::buffering::file_payload(hit.file, length, hit.lease)
     };
-    let mut response = Response::new(body);
-    *response.status_mut() =
-        http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
-    *response.headers_mut() = headers;
-    response
+    finish_cached_response(
+        hit.metadata.status,
+        (*hit.headers).clone(),
+        length,
+        hit.metadata.stored,
+        body,
+    )
 }
 
 pub(super) fn memory_response(hit: MemoryHit, method: &str) -> Response<Payload> {
     let length = hit.metadata.length;
-    let mut headers = (*hit.headers).clone();
-    sanitize_cached_headers(&mut headers, length, hit.metadata.stored);
     let body = if method == "HEAD" || length == 0 {
         Payload::Full(http_body_util::Full::new(Bytes::new()))
     } else {
         Payload::Full(http_body_util::Full::new(hit.body))
     };
-    let mut response = Response::new(body);
-    *response.status_mut() =
-        http::StatusCode::from_u16(hit.metadata.status).expect("validated cache status");
-    *response.headers_mut() = headers;
-    response
+    finish_cached_response(
+        hit.metadata.status,
+        (*hit.headers).clone(),
+        length,
+        hit.metadata.stored,
+        body,
+    )
 }
 
 pub(super) fn sanitize_cached_headers_base(

@@ -922,43 +922,17 @@ impl Backend {
             .server_name
             .as_deref()
             .unwrap_or(&self.hostname);
-        let url = if self.tls {
-            let host = match name.parse::<std::net::IpAddr>() {
-                Ok(ip) => {
-                    if ip != address.ip() {
-                        return false;
-                    }
-                    match ip {
-                        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-                        std::net::IpAddr::V4(v4) => v4.to_string(),
-                    }
-                }
-                Err(_) => {
-                    if crate::upstream::validate_server_name(name).is_err() {
-                        return false;
-                    }
-                    name.to_owned()
-                }
-            };
-            let formatted = format!("https://{host}:{}{}", address.port(), check.path);
-            let Ok(parsed) = url::Url::parse(&formatted) else {
-                return false;
-            };
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                return false;
-            }
-            formatted
-        } else {
-            format!("http://{address}{}", check.path)
+        let Ok(url) = crate::upstream::endpoint_url(self.tls, name, address, &check.path) else {
+            return false;
         };
         let Some(client) = self.probe_client(name, address) else {
             return false;
         };
-        client
-            .get(url)
-            .header("Host", &self.host_header)
-            .timeout(check.timeout)
-            .send()
+        let mut req = client.get(url).timeout(check.timeout);
+        if self.profile.protocol != crate::upstream::Protocol::Http2 {
+            req = req.header("Host", &self.host_header);
+        }
+        req.send()
             .await
             .is_ok_and(|r| r.status().as_u16() == check.status)
     }
@@ -977,6 +951,9 @@ impl Backend {
             // HTTPS needs the configured DNS name for SNI and verification, while
             // the resolver override keeps this probe pinned on the selected endpoint.
             client = client.resolve(name, address);
+        }
+        if !self.tls && self.profile.protocol == crate::upstream::Protocol::Http2 {
+            client = client.http2_prior_knowledge();
         }
         let client = client.build().ok()?;
         if !self.tls {

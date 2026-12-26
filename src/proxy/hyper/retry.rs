@@ -16,7 +16,7 @@ use std::{
 };
 
 #[inline]
-fn status_condition(status: u16, buf: &mut [u8; 8]) -> &str {
+pub(super) fn status_condition(status: u16, buf: &mut [u8; 8]) -> &str {
     let s = status.min(999);
     buf[5] = b'0' + (s / 100) as u8;
     buf[6] = b'0' + ((s / 10) % 10) as u8;

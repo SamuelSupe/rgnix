@@ -48,17 +48,6 @@ impl Default for IdleBuckets {
 }
 
 impl IdleBuckets {
-    #[cfg(test)]
-    fn len_for(&self, address: SocketAddr) -> usize {
-        match self {
-            Self::Small(v) => v
-                .iter()
-                .find(|(addr, _)| *addr == address)
-                .map_or(0, |(_, e)| e.len()),
-            Self::Large(m) => m.get(&address).map_or(0, Vec::len),
-        }
-    }
-
     #[inline]
     fn pop_for(&mut self, address: SocketAddr) -> Option<Idle> {
         match self {
@@ -71,7 +60,14 @@ impl IdleBuckets {
                         .and_then(|i| v[i].1.pop())
                 }
             }
-            Self::Large(m) => m.get_mut(&address).and_then(Vec::pop),
+            Self::Large(m) => {
+                let entry = m.get_mut(&address)?;
+                let item = entry.pop();
+                if entry.is_empty() {
+                    m.remove(&address);
+                }
+                item
+            }
         }
     }
 
@@ -170,6 +166,9 @@ impl IdleBuckets {
                     .min_by_key(|(_, _, time)| *time);
                 if let Some((bucket, entry, exp)) = oldest {
                     v[bucket].1.swap_remove(entry);
+                    if v[bucket].1.is_empty() {
+                        v.swap_remove(bucket);
+                    }
                     Some(exp)
                 } else {
                     None
@@ -188,6 +187,9 @@ impl IdleBuckets {
                 if let Some((addr, entry, exp)) = oldest {
                     if let Some(entries) = m.get_mut(&addr) {
                         entries.swap_remove(entry);
+                        if entries.is_empty() {
+                            m.remove(&addr);
+                        }
                     }
                     Some(exp)
                 } else {
@@ -214,7 +216,7 @@ pub(crate) struct Client {
 impl Client {
     #[cfg(test)]
     pub(crate) fn idle_count(&self, address: SocketAddr) -> usize {
-        self.idle.lock().unwrap().len_for(address)
+        self.idle.lock().unwrap().count_for(address)
     }
 
     #[cfg(test)]
@@ -363,11 +365,8 @@ impl Client {
             return;
         }
         let mut permit = self.budget.acquire();
-        if permit.is_none() {
-            // Evict this client's oldest idle entry first before consulting sibling clients.
-            if idle.evict_one_oldest().is_some() {
-                permit = self.budget.acquire();
-            }
+        if permit.is_none() && idle.evict_one_oldest().is_some() {
+            permit = self.budget.acquire();
         }
         if permit.is_none() {
             // Local idle buckets are empty while a sibling client holds the shared worker budget.
@@ -379,7 +378,7 @@ impl Client {
             let Some(permit) = permit else {
                 return;
             };
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             if idle.count_for(address) >= self.maximum {
                 return;
             }
@@ -393,15 +392,12 @@ impl Client {
             );
             return;
         }
-        let Some(permit) = permit else {
-            return;
-        };
         idle.push_for(
             address,
             Idle {
                 exchange,
                 expires,
-                _permit: permit,
+                _permit: permit.unwrap(),
             },
         );
     }

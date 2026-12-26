@@ -144,9 +144,10 @@ impl Listener {
                     let listener = self.next_worker_listener();
                     let headers = self.headers.clone();
                     let stop = shutdown.clone();
+                    let hs_timeout = super::tls::handshake_timeout(header_timeout);
                     tasks.spawn(async move {
                         let _lease = lease.clone();
-                        match tokio::time::timeout(Duration::from_secs(10), connecting).await {
+                        match tokio::time::timeout(hs_timeout, connecting).await {
                             Ok(Ok(connection)) => {
                                 lease.established();
                                 if let Err(error) = serve(connection, listener, headers, header_timeout, stop).await { log::debug!("HTTP/3 connection: {error:#}"); }
@@ -250,8 +251,15 @@ async fn serve(
     let idle_deadline = tokio::time::sleep(header_timeout);
     tokio::pin!(idle_deadline);
     loop {
+        if draining && streams.is_empty() {
+            connection.close(0u32.into(), b"shutdown");
+            break;
+        }
         tokio::select! {
-            _ = shutdown.changed(), if !draining => { server.shutdown(0).await?; draining = true; }
+            _ = shutdown.changed(), if !draining => {
+                let _ = server.shutdown(0).await;
+                draining = true;
+            }
             _ = &mut idle_deadline, if streams.is_empty() && !draining => {
                 let _ = server.shutdown(0).await;
                 connection.close(0u32.into(), b"idle timeout");
@@ -300,28 +308,7 @@ async fn serve(
 /// Parses HTTP/3 `Content-Length` headers per RFC 9114 §4.1.2, rejecting
 /// non-numeric values or conflicting duplicate `Content-Length` fields.
 pub(crate) fn parse_h3_content_length(headers: &http::HeaderMap) -> Result<Option<u64>> {
-    let mut expected: Option<u64> = None;
-    for value in headers.get_all(http::header::CONTENT_LENGTH) {
-        let s = value
-            .to_str()
-            .map_err(|_| anyhow::anyhow!("invalid HTTP/3 Content-Length"))?;
-        anyhow::ensure!(
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
-            "invalid HTTP/3 Content-Length"
-        );
-        let parsed = s
-            .parse::<u64>()
-            .map_err(|_| anyhow::anyhow!("invalid HTTP/3 Content-Length"))?;
-        if let Some(prev) = expected {
-            anyhow::ensure!(
-                prev == parsed,
-                "conflicting duplicate HTTP/3 Content-Length headers"
-            );
-        } else {
-            expected = Some(parsed);
-        }
-    }
-    Ok(expected)
+    crate::proxy::parse_validated_content_length(headers).map_err(anyhow::Error::msg)
 }
 
 async fn handle(

@@ -32,76 +32,7 @@ static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparen
 const STATIC_CACHE_MAX_BYTES: u64 = 128 * 1024;
 const WORKER_CACHE_LIMIT: usize = 4096;
 
-struct CachedDir {
-    dir: Dir,
-    root: PathBuf,
-    #[cfg(unix)]
-    root_cstr: Option<std::ffi::CString>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl CachedDir {
-    fn open(root: &std::path::Path) -> Option<Arc<Self>> {
-        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
-        #[cfg(unix)]
-        let (root_cstr, dev, ino) = {
-            use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // Safety: valid directory fd from cap_std::Dir and valid stat out-ptr.
-            if unsafe { libc::fstat(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-                return None;
-            }
-            let st = unsafe { st.assume_init() };
-            #[allow(clippy::unnecessary_cast)]
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-                return None;
-            }
-            let root_cstr = std::ffi::CString::new(root.as_os_str().as_bytes()).ok();
-            #[allow(clippy::unnecessary_cast)]
-            (root_cstr, st.st_dev as u64, st.st_ino as u64)
-        };
-        Some(Arc::new(Self {
-            dir,
-            root: root.to_path_buf(),
-            #[cfg(unix)]
-            root_cstr,
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-        }))
-    }
-
-    fn is_current(&self) -> bool {
-        #[cfg(unix)]
-        {
-            if let Some(cstr) = &self.root_cstr {
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                // Safety: valid NUL-terminated path CString and valid stat out-ptr.
-                if unsafe { libc::stat(cstr.as_ptr(), st.as_mut_ptr()) } != 0 {
-                    return false;
-                }
-                let st = unsafe { st.assume_init() };
-                #[allow(clippy::unnecessary_cast)]
-                return (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-                    && st.st_dev as u64 == self.dev
-                    && st.st_ino as u64 == self.ino;
-            }
-            use std::os::unix::fs::MetadataExt;
-            let Ok(meta) = std::fs::metadata(&self.root) else {
-                return false;
-            };
-            meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::metadata(&self.root).is_ok_and(|meta| meta.is_dir())
-        }
-    }
-}
+use static_files::CachedRootDir as CachedDir;
 
 struct BoundedMap<V> {
     map: HashMap<Box<str>, V>,
@@ -817,17 +748,30 @@ impl Guard {
         &self.snapshot.hyper.as_ref().unwrap().routes[self.prepared_route].route
     }
 
+    #[inline]
+    fn resolve_target(&self) -> Option<(&str, &PreparedTarget)> {
+        let prepared = &self.snapshot.hyper.as_ref()?.routes[self.prepared_route];
+        if let Some(name) = self.selected_backend.as_deref() {
+            return Some((name, prepared.targets.get(name)?));
+        }
+        let RouteAction::Proxy { backend, .. } = &prepared.route.action else {
+            return None;
+        };
+        match prepared.plain.as_ref()? {
+            Action::Proxy(target) | Action::CacheProxy { target, .. } => {
+                Some((backend.as_str(), target))
+            }
+            _ => None,
+        }
+    }
+
     pub fn finish(&mut self, delivered: bool, io_failure: u8) {
         if self.finished {
             return;
         }
         self.finished = true;
         if !delivered && self.error.is_none() {
-            let kind = match io_failure {
-                1 => crate::error::ErrorType::ReadTimedout,
-                2 => crate::error::ErrorType::WriteTimedout,
-                _ => crate::error::ErrorType::ConnectionClosed,
-            };
+            let kind = super::io::io_failure_error_type(io_failure);
             self.error = Some(
                 crate::error::Error::explain(kind, "downstream did not complete response")
                     .into_down(),
@@ -842,18 +786,9 @@ impl Guard {
                 _ => None,
             });
         let telemetry = &self.shared().telemetry;
-        let metrics = backend.and_then(|name| {
-            let prepared = &self.snapshot.hyper.as_ref()?.routes[self.prepared_route];
-            let target = if self.selected_backend.is_some() {
-                prepared.targets.get(name)?
-            } else {
-                match prepared.plain.as_ref()? {
-                    Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
-                    _ => return None,
-                }
-            };
-            target.backend.metrics(telemetry, name)
-        });
+        let metrics = self
+            .resolve_target()
+            .and_then(|(name, target)| target.backend.metrics(telemetry, name));
         let label = backend.map(|b| {
             if metrics.is_some() {
                 b
@@ -1050,7 +985,7 @@ fn finish_response(
     guard.status = response.status().as_u16();
     let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
     for (name, value, always) in &prepared.response_headers {
-        if *always || [200, 201, 204, 206, 301, 302, 303, 304, 307, 308].contains(&guard.status) {
+        if *always || crate::proxy::ADD_HEADER_STATUSES.contains(&guard.status) {
             match value {
                 Value::Constant(value) if !value.is_empty() => {
                     response.headers_mut().append(name.clone(), value.clone());
@@ -1084,6 +1019,23 @@ fn finish_response(
     Response::from_parts(parts, ResponseBody::plain(body, guard, connection))
 }
 
+#[inline]
+fn ready_response(
+    guard: Guard,
+    connection: &Arc<Connection>,
+    resp: Response<Payload>,
+    head: bool,
+    is_cache_hit: bool,
+) -> PlainFuture {
+    PlainFuture::ready(finish_response(
+        guard,
+        connection.clone(),
+        resp,
+        head,
+        is_cache_hit,
+    ))
+}
+
 #[cold]
 #[inline(never)]
 fn fail_ready(
@@ -1094,15 +1046,7 @@ fn fail_ready(
 ) -> PlainFuture {
     let resp = failure_response(&failure);
     guard.error = Some(failure);
-    PlainFuture {
-        state: PlainFutureState::Ready(Some(finish_response(
-            guard,
-            connection.clone(),
-            resp,
-            head,
-            false,
-        ))),
-    }
+    ready_response(guard, connection, resp, head, false)
 }
 
 #[cold]
@@ -1169,6 +1113,22 @@ enum PlainScriptOutcome<'a> {
     Reply(Response<Payload>),
 }
 
+fn script_proxy_outcome<'a>(
+    listener: &Listener,
+    route: &'a Route,
+    name: &str,
+    header_ops: PlainScriptHeaderOps,
+) -> std::result::Result<PlainScriptOutcome<'a>, Box<crate::error::Error>> {
+    let Some(key) = route.allowed_backends.get(name) else {
+        listener.shared.telemetry.plugin_errors.inc();
+        return Err(error(500, "plugin selected an undeclared backend"));
+    };
+    Ok(PlainScriptOutcome::ProxyTargetKey {
+        key: std::borrow::Cow::Borrowed(key.as_str()),
+        header_ops,
+    })
+}
+
 #[inline(never)]
 fn eval_plain_script<'a>(
     listener: &Listener,
@@ -1220,14 +1180,7 @@ fn eval_plain_script<'a>(
                 header_ops,
             }),
             crate::script::fast::FastDecisionRef::Proxy(name) => {
-                let Some(key) = route.allowed_backends.get(name) else {
-                    listener.shared.telemetry.plugin_errors.inc();
-                    return Err(error(500, "plugin selected an undeclared backend"));
-                };
-                Ok(PlainScriptOutcome::ProxyTargetKey {
-                    key: std::borrow::Cow::Borrowed(key.as_str()),
-                    header_ops,
-                })
+                script_proxy_outcome(listener, route, name, header_ops)
             }
             crate::script::fast::FastDecisionRef::Reply { status, body } => {
                 Ok(PlainScriptOutcome::Reply(
@@ -1292,44 +1245,13 @@ fn eval_plain_script<'a>(
         log::error!("plugin {}: {e:#}", route.id);
         return Err(error(500, "plugin violated capability policy"));
     }
-    if outcome.dropped_logs > 0 {
-        listener
-            .shared
-            .telemetry
-            .plugin_logs_dropped
-            .inc_by(outcome.dropped_logs);
-    }
-    for (level, msg) in &outcome.logs {
-        if !listener.shared.telemetry.allow_plugin_log("default") {
-            listener.shared.telemetry.plugin_logs_dropped.inc();
-            continue;
-        }
-        match *level {
-            0 => log::error!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-            1 => log::warn!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-            2 => log::info!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-            _ => log::debug!(target: "rgnix::plugin", "[{}] {msg}", route.id),
-        }
-    }
-    for (name, delta) in &outcome.metrics {
-        if *delta > 0
-            && route
-                .plugin_config
-                .as_ref()
-                .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
-        {
-            let label = listener
-                .shared
-                .telemetry
-                .label("plugin_metric", name.as_str());
-            listener
-                .shared
-                .telemetry
-                .plugin_metrics
-                .with_label_values(&[label])
-                .inc_by(*delta);
-        }
-    }
+    crate::proxy::policy::record_plugin_logs_and_metrics(
+        &listener.shared.telemetry,
+        route,
+        &outcome.logs,
+        outcome.dropped_logs,
+        &outcome.metrics,
+    );
     let mut rewritten_path = None;
     if outcome.edits.path.is_some() || outcome.edits.query.is_some() {
         let encoded = match outcome.edits.path.as_deref() {
@@ -1367,14 +1289,7 @@ fn eval_plain_script<'a>(
             header_ops,
         }),
         crate::script::Decision::Proxy(name) => {
-            let Some(key) = route.allowed_backends.get(&name) else {
-                listener.shared.telemetry.plugin_errors.inc();
-                return Err(error(500, "plugin selected an undeclared backend"));
-            };
-            Ok(PlainScriptOutcome::ProxyTargetKey {
-                key: std::borrow::Cow::Borrowed(key.as_str()),
-                header_ops,
-            })
+            script_proxy_outcome(listener, route, &name, header_ops)
         }
         crate::script::Decision::Reply {
             status,
@@ -1457,26 +1372,8 @@ pub(super) fn serve_h1(
         status: 499,
         finished: false,
     };
-    let read_ms = guard
-        .route()
-        .settings
-        .client_body_timeout
-        .as_millis()
-        .min(u64::MAX as u128) as u64;
-    if connection.read_timeout_ms.load(Ordering::Relaxed) != read_ms {
-        connection.read_timeout_ms.store(read_ms, Ordering::Relaxed);
-    }
-    let write_ms = guard
-        .route()
-        .settings
-        .send_timeout
-        .as_millis()
-        .min(u64::MAX as u128) as u64;
-    if connection.write_timeout_ms.load(Ordering::Relaxed) != write_ms {
-        connection
-            .write_timeout_ms
-            .store(write_ms, Ordering::Relaxed);
-    }
+    let settings = &guard.route().settings;
+    connection.set_timeouts(settings.client_body_timeout, settings.send_timeout);
     let head = request.method() == http::Method::HEAD;
     if let Some(hit) = cache_hit {
         let mut resp = Response::new(if head || hit.body.is_empty() {
@@ -1490,15 +1387,7 @@ pub(super) fn serve_h1(
             .initial_age
             .saturating_add(crate::cache::now().saturating_sub(hit.stored) / 1000);
         resp.headers_mut().insert(header::AGE, age.into());
-        return PlainFuture {
-            state: PlainFutureState::Ready(Some(finish_response(
-                guard,
-                connection.clone(),
-                resp,
-                head,
-                true,
-            ))),
-        };
+        return ready_response(guard, connection, resp, head, true);
     }
 
     let max_body = guard.route().settings.max_body;
@@ -1528,11 +1417,6 @@ pub(super) fn serve_h1(
                     if !static_path.is_empty()
                         && let Some(rewritten) = rewritten_path
                     {
-                        if small_req_headers
-                            && let Err(failure) = check_max_body(&request, max_body)
-                        {
-                            return fail_ready(guard, connection, failure, head);
-                        }
                         return serve_h1_rewritten_static(
                             listener, request, connection, guard, head, rewritten,
                         );
@@ -1543,15 +1427,7 @@ pub(super) fn serve_h1(
                     (Some(key), header_ops)
                 }
                 Ok(PlainScriptOutcome::Reply(resp)) => {
-                    return PlainFuture {
-                        state: PlainFutureState::Ready(Some(finish_response(
-                            guard,
-                            connection.clone(),
-                            resp,
-                            head,
-                            false,
-                        ))),
-                    };
+                    return ready_response(guard, connection, resp, head, false);
                 }
                 Err(failure) => return fail_ready(guard, connection, failure, head),
             }
@@ -1569,59 +1445,29 @@ pub(super) fn serve_h1(
         } else {
             match prepared.plain.as_ref().unwrap() {
                 Action::Static => {
-                    if small_req_headers && let Err(failure) = check_max_body(&request, max_body) {
-                        return fail_ready(guard, connection, failure, head);
-                    }
                     if let Some(hit) = static_hit {
-                        return PlainFuture {
-                            state: PlainFutureState::Ready(Some(finish_response(
-                                guard,
-                                connection.clone(),
-                                build_static_hit_response(hit, head),
-                                head,
-                                false,
-                            ))),
-                        };
+                        return ready_response(
+                            guard,
+                            connection,
+                            build_static_hit_response(hit, head),
+                            head,
+                            false,
+                        );
                     }
                     if let Some(resp) = serve_static_cache_hit(listener, head, &static_path, &guard)
                     {
-                        return PlainFuture {
-                            state: PlainFutureState::Ready(Some(finish_response(
-                                guard,
-                                connection.clone(),
-                                resp,
-                                head,
-                                false,
-                            ))),
-                        };
+                        return ready_response(guard, connection, resp, head, false);
                     }
-                    let query = request.uri().query().map(str::to_owned);
-                    let shared_listener = detached_listener(listener);
-                    let connection = connection.clone();
-                    return PlainFuture::from_slow(Box::pin(async move {
-                        let resp = match serve_static_plain(
-                            &shared_listener,
-                            head,
-                            query,
-                            static_path,
-                            &mut guard,
-                        )
-                        .await
-                        {
-                            Ok(resp) => resp,
-                            Err(failure) => {
-                                let resp = failure_response(&failure);
-                                guard.error = Some(failure);
-                                resp
-                            }
-                        };
-                        Ok(finish_response(guard, connection, resp, head, false))
-                    }));
+                    return serve_h1_rewritten_static(
+                        listener,
+                        request,
+                        connection,
+                        guard,
+                        head,
+                        static_path,
+                    );
                 }
                 Action::Reply { status, workers } => {
-                    if small_req_headers && let Err(failure) = check_max_body(&request, max_body) {
-                        return fail_ready(guard, connection, failure, head);
-                    }
                     let w = &workers[listener.worker % workers.len()];
                     let mut resp_headers = std::mem::take(request.headers_mut());
                     resp_headers.clear();
@@ -1631,15 +1477,7 @@ pub(super) fn serve_h1(
                     let mut resp = Response::new(Payload::Full(Full::new(w.body.clone())));
                     *resp.status_mut() = *status;
                     *resp.headers_mut() = resp_headers;
-                    return PlainFuture {
-                        state: PlainFutureState::Ready(Some(finish_response(
-                            guard,
-                            connection.clone(),
-                            resp,
-                            head,
-                            false,
-                        ))),
-                    };
+                    return ready_response(guard, connection, resp, head, false);
                 }
                 Action::Proxy(target) | Action::CacheProxy { target, .. } => target,
             }
@@ -1796,16 +1634,7 @@ pub(super) fn serve_h1(
     if let Some(trailer) = filtered_trailer {
         request.headers_mut().insert(header::TRAILER, trailer);
     }
-    if matches!(*request.method(), http::Method::GET | http::Method::HEAD)
-        && (!request.body().is_end_stream() || request.headers().contains_key(header::TRAILER))
-        && !request.headers().contains_key(header::CONTENT_LENGTH)
-        && !request.headers().contains_key(header::TRANSFER_ENCODING)
-    {
-        request.headers_mut().insert(
-            header::TRANSFER_ENCODING,
-            http::HeaderValue::from_static("chunked"),
-        );
-    }
+    super::request::ensure_h1_get_head_chunked(&mut request);
     let informational = if !request.extensions().is_empty()
         && let Some(mut sender) = request
             .extensions_mut()
@@ -1929,23 +1758,12 @@ fn static_entry_valid_in_dir(entry: &StaticEntry) -> bool {
         }
     }
     // Reject paths with any symlink segment cleanly via relative component metadata.
-    let mut prefix_end = 0;
-    while let Some(slash) = entry.rel[prefix_end..].find('/') {
-        let dir_rel = &entry.rel[..prefix_end + slash];
-        let Ok(meta) = entry.dir.dir.symlink_metadata(dir_rel) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return false;
-        }
-        prefix_end += slash + 1;
+    if !no_symlink_components(&entry.dir.dir, &entry.rel) {
+        return false;
     }
     let Ok(meta) = entry.dir.dir.symlink_metadata(&entry.rel) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
-    }
     let Ok(modified) = meta.modified() else {
         return false;
     };
@@ -2096,7 +1914,7 @@ fn serve_static_plain<'a>(
                     if file.length <= STATIC_CACHE_MAX_BYTES && !rel.is_empty() {
                         let dir = match cached_dir {
                             Some(d) if d.is_current() => Some(d),
-                            _ => CachedDir::open(&route_clone.settings.root),
+                            _ => CachedDir::open(&route_clone.settings.root).ok(),
                         };
                         if let Some(ref d) = dir
                             && d.is_current()
@@ -2150,30 +1968,9 @@ fn serve_static_plain<'a>(
             .map_err(|e| error(500, e.to_string()))?
             .map_err(|_| error(500, "file access failed"))?;
 
-        let file = match opened {
-            static_files::Opened::File(file) => file,
-            static_files::Opened::Status(status) => {
-                return Ok(super::responses::reply(status, String::new(), None));
-            }
-            static_files::Opened::NotFound => {
-                return Ok(super::responses::reply(404, "not found\n".into(), None));
-            }
-            static_files::Opened::Forbidden => {
-                return Ok(super::responses::reply(403, "forbidden\n".into(), None));
-            }
-            static_files::Opened::Directory => {
-                let query = query.as_deref().unwrap_or("");
-                let q = if query.is_empty() {
-                    String::new()
-                } else {
-                    format!("?{query}")
-                };
-                return Ok(super::responses::reply(
-                    301,
-                    String::new(),
-                    Some(format!("{}/{q}", crate::proxy::encode_path(path))),
-                ));
-            }
+        let file = match super::responses::opened_non_file_reply(opened, path, query.as_deref()) {
+            Ok(file) => file,
+            Err(reply) => return Ok(*reply),
         };
 
         static EMPTY_HEADERS: std::sync::LazyLock<crate::script::RequestHeaders> =
@@ -2227,26 +2024,14 @@ fn serve_static_plain<'a>(
         }
 
         let empty = head || selected.length == 0;
-        let body = if empty {
-            Payload::Full(Full::new(Bytes::new()))
-        } else if let Some(bytes) = initial {
-            Payload::Full(Full::new(bytes))
-        } else if cfg!(target_os = "linux") && !guard.tls {
-            #[cfg(target_os = "linux")]
-            {
-                Payload::SendFile(hyper::ext::SendFile {
-                    file: Arc::new(file.file),
-                    offset: selected.start,
-                    length: selected.length,
-                })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                unreachable!()
-            }
-        } else {
-            super::buffering::file_payload_std(file.file, selected.start, selected.length, ())
-        };
+        let body = super::responses::static_file_body(
+            file.file,
+            selected.start,
+            selected.length,
+            empty,
+            !guard.tls,
+            initial,
+        );
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
@@ -2262,26 +2047,13 @@ fn finish_upstream_response(
 ) -> crate::error::Result<Response<Payload>> {
     let elapsed = received.saturating_duration_since(guard.started);
     let telemetry = &guard.shared().telemetry;
-    let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
-    let (name, target) = if let Some(override_name) = guard.selected_backend.as_deref() {
-        let target = prepared
-            .targets
-            .get(override_name)
-            .ok_or_else(|| error(503, "backend unavailable"))?;
-        (override_name, target)
-    } else {
-        let RouteAction::Proxy { backend: name, .. } = &guard.route().action else {
-            return Err(error(
-                500,
-                "unexpected upstream response for non-proxy route",
-            ));
-        };
-        let target = match prepared.plain.as_ref() {
-            Some(Action::Proxy(target) | Action::CacheProxy { target, .. }) => target,
-            _ => return Err(error(500, "missing prepared proxy target")),
-        };
-        (name.as_str(), target)
-    };
+    let (name, target) = guard.resolve_target().ok_or_else(|| {
+        if guard.selected_backend.is_some() {
+            error(503, "backend unavailable")
+        } else {
+            error(500, "missing prepared proxy target")
+        }
+    })?;
     match target.backend.metrics(telemetry, name) {
         Some(metrics) => {
             metrics

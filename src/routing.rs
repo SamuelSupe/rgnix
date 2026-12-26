@@ -237,6 +237,23 @@ impl Index {
 }
 
 impl Paths {
+    #[inline]
+    fn match_prefix_at(&self, path: &str, bytes: &[u8], end: usize) -> Option<(usize, bool)> {
+        let entry = self.prefixes.get(&path[..end])?;
+        if let Some(route) = entry.nginx_priority {
+            return Some((route, true));
+        }
+        if let Some(route) = entry.nginx {
+            return Some((route, false));
+        }
+        if (end == bytes.len() || bytes[end] == b'/')
+            && let Some(route) = entry.ingress
+        {
+            return Some((route, false));
+        }
+        None
+    }
+
     fn route(&self, path: &str) -> Option<usize> {
         if !self.exact.is_empty()
             && let Some(&route) = self.exact.get(path)
@@ -252,44 +269,26 @@ impl Paths {
             let candidates = &self.prefix_lengths[start..];
             if candidates.len() <= path_len {
                 for &end in candidates {
-                    if !path.is_char_boundary(end) {
-                        continue;
-                    }
-                    if let Some(entry) = self.prefixes.get(&path[..end]) {
-                        // Preferential prefix (^~) stops regex search immediately on longest match.
-                        if let Some(route) = entry.nginx_priority {
+                    if path.is_char_boundary(end)
+                        && let Some((route, priority)) = self.match_prefix_at(path, bytes, end)
+                    {
+                        if priority {
                             return Some(route);
                         }
-                        if let Some(route) = entry.nginx {
-                            longest_prefix = Some(route);
-                            break;
-                        }
-                        if (end == path_len || bytes[end] == b'/')
-                            && let Some(route) = entry.ingress
-                        {
-                            longest_prefix = Some(route);
-                            break;
-                        }
+                        longest_prefix = Some(route);
+                        break;
                     }
                 }
             } else {
                 for end in
                     std::iter::once(path_len).chain(path.char_indices().rev().map(|(i, _)| i))
                 {
-                    if let Some(entry) = self.prefixes.get(&path[..end]) {
-                        if let Some(route) = entry.nginx_priority {
+                    if let Some((route, priority)) = self.match_prefix_at(path, bytes, end) {
+                        if priority {
                             return Some(route);
                         }
-                        if let Some(route) = entry.nginx {
-                            longest_prefix = Some(route);
-                            break;
-                        }
-                        if (end == path_len || bytes[end] == b'/')
-                            && let Some(route) = entry.ingress
-                        {
-                            longest_prefix = Some(route);
-                            break;
-                        }
+                        longest_prefix = Some(route);
+                        break;
                     }
                 }
             }
@@ -318,26 +317,32 @@ mod tests {
     use crate::model::Route;
     use std::sync::Arc;
 
+    fn test_route(
+        id: impl Into<String>,
+        matcher: PathMatch,
+        text: impl Into<String>,
+    ) -> Arc<Route> {
+        Arc::new(Route {
+            id: id.into(),
+            metrics: Default::default(),
+            namespace: None,
+            tenant: None,
+            rollout: None,
+            matcher,
+            action: crate::model::Action::Return {
+                status: 200,
+                text: text.into(),
+            },
+            settings: Default::default(),
+            script: None,
+            plugin_config: None,
+            allowed_backends: Default::default(),
+        })
+    }
+
     #[test]
     fn configured_prefix_lengths_preserve_longest_match_and_segment_boundaries() {
-        let route = |id: &str, matcher| {
-            Arc::new(Route {
-                id: id.into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher,
-                action: crate::model::Action::Return {
-                    status: 200,
-                    text: id.into(),
-                },
-                settings: Default::default(),
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })
-        };
+        let route = |id: &str, matcher| test_route(id, matcher, id);
         let listener = "127.0.0.1:8080".parse().unwrap();
         let hosts = vec![VirtualHost {
             listener,
@@ -383,24 +388,7 @@ mod tests {
 
     #[test]
     fn nginx_location_precedence_honors_exact_priority_prefix_regex_order_and_plain_prefix() {
-        let route = |id: &str, matcher| {
-            Arc::new(Route {
-                id: id.into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher,
-                action: crate::model::Action::Return {
-                    status: 200,
-                    text: id.into(),
-                },
-                settings: Default::default(),
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })
-        };
+        let route = |id: &str, matcher| test_route(id, matcher, id);
         let listener = "127.0.0.1:8080".parse().unwrap();
         let hosts = vec![VirtualHost {
             listener,
@@ -547,24 +535,7 @@ mod tests {
 
     #[test]
     fn small_and_large_listener_maps_and_unified_prefix_precedence() {
-        let make_route = |id: &str, matcher| {
-            Arc::new(Route {
-                id: id.into(),
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher,
-                action: crate::model::Action::Return {
-                    status: 200,
-                    text: id.into(),
-                },
-                settings: Default::default(),
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })
-        };
+        let make_route = |id: &str, matcher| test_route(id, matcher, id);
         // Exceed SMALL_LISTENERS (8) to exercise Small -> Large HashMap promotion.
         let mut hosts = Vec::new();
         for port in 18000u16..18012 {
@@ -622,24 +593,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_routing_1k_routes_and_hosts() {
-        let make_route = |id: String, matcher| {
-            Arc::new(Route {
-                id,
-                metrics: Default::default(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher,
-                action: crate::model::Action::Return {
-                    status: 200,
-                    text: String::new(),
-                },
-                settings: Default::default(),
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })
-        };
+        let make_route = |id: String, matcher| test_route(id, matcher, "");
         let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let mut routes = Vec::with_capacity(1000);
         routes.push(make_route(

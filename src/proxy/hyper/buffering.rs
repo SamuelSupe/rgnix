@@ -279,9 +279,10 @@ fn spawn_buffered_response(
     length: Option<u64>,
 ) -> Response<Payload> {
     let response_buf_policy = policy.clone();
-    let buffer_size = policy.buffer_size.max(1);
+    let buffer_size = policy.buffer_size.max(1).min(u32::MAX as usize);
+    let has_budget = policy.buffers > 0 || policy.max_temp_file_size > 0;
     // Queue metadata is bounded independently of disk bytes and upstream frame sizes.
-    let slots = if enabled {
+    let slots = if enabled && has_budget {
         (policy.max_temp_file_size / buffer_size as u64 + policy.buffers as u64).clamp(2, 16384)
             as usize
     } else {
@@ -365,6 +366,130 @@ fn spawn_buffered_response(
     Response::from_parts(parts, stream_payload(stream, length))
 }
 
+enum Coalesced {
+    Complete(http::response::Parts, Bytes),
+    Incomplete {
+        parts: http::response::Parts,
+        body: Payload,
+        pre: Prebuffered,
+    },
+    InlineError {
+        parts: http::response::Parts,
+        prefix: Option<Bytes>,
+        err: BoxError,
+    },
+    InlineTrailers {
+        parts: http::response::Parts,
+        prefix: Option<Bytes>,
+        trailers: http::HeaderMap,
+    },
+}
+
+#[inline]
+fn finish_coalesced_complete(mut parts: http::response::Parts, bytes: Bytes) -> Response<Payload> {
+    if !bytes.is_empty() && parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+        parts
+            .headers
+            .insert(http::header::CONTENT_LENGTH, bytes.len().into());
+    }
+    Response::from_parts(parts, Payload::Full(Full::new(bytes)))
+}
+
+#[inline]
+fn finish_coalesced_trailers(
+    parts: http::response::Parts,
+    prefix: Option<Bytes>,
+    trailers: http::HeaderMap,
+    length: Option<u64>,
+) -> Response<Payload> {
+    let stream = futures::stream::iter(
+        prefix
+            .into_iter()
+            .map(|b| Ok(Frame::data(b)))
+            .chain(std::iter::once(Ok(Frame::trailers(trailers)))),
+    );
+    Response::from_parts(parts, stream_payload(stream, length))
+}
+
+#[inline]
+fn coalesce_sync_body(
+    parts: http::response::Parts,
+    mut body: Payload,
+    mem_budget: usize,
+    expected_hint: usize,
+) -> Coalesced {
+    use hyper::body::Body;
+    let mut first: Option<Bytes> = None;
+    let mut buf = Vec::new();
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    let finish_prefix = |first: Option<Bytes>, buf: Vec<u8>| -> Option<Bytes> {
+        first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)))
+    };
+    loop {
+        match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    return Coalesced::InlineTrailers {
+                        parts,
+                        prefix: finish_prefix(first, buf),
+                        trailers: trailers.clone(),
+                    };
+                }
+                if let Ok(data) = frame.into_data()
+                    && !data.is_empty()
+                {
+                    let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
+                    if current_len.saturating_add(data.len()) > mem_budget {
+                        return Coalesced::Incomplete {
+                            parts,
+                            body,
+                            pre: Prebuffered {
+                                initial: finish_prefix(first, buf),
+                                overflow: Some(data),
+                            },
+                        };
+                    }
+                    if first.is_none() && buf.is_empty() {
+                        if body.is_end_stream() {
+                            return Coalesced::Complete(parts, data);
+                        }
+                        first = Some(data);
+                    } else {
+                        if let Some(prev) = first.take() {
+                            buf.reserve(expected_hint.max(prev.len() + data.len()));
+                            buf.extend_from_slice(&prev);
+                        }
+                        buf.extend_from_slice(&data);
+                    }
+                }
+                if body.is_end_stream() {
+                    return Coalesced::Complete(parts, first.unwrap_or_else(|| Bytes::from(buf)));
+                }
+            }
+            Poll::Ready(None) => {
+                return Coalesced::Complete(parts, first.unwrap_or_else(|| Bytes::from(buf)));
+            }
+            Poll::Ready(Some(Err(err))) => {
+                return Coalesced::InlineError {
+                    parts,
+                    prefix: finish_prefix(first, buf),
+                    err,
+                };
+            }
+            Poll::Pending => {
+                return Coalesced::Incomplete {
+                    parts,
+                    body,
+                    pre: Prebuffered {
+                        initial: finish_prefix(first, buf),
+                        overflow: None,
+                    },
+                };
+            }
+        }
+    }
+}
+
 pub(crate) fn wrap(
     mut response: Response<Payload>,
     policy: &crate::cache::Policy,
@@ -379,75 +504,43 @@ pub(crate) fn wrap(
     if (!enabled && writer.is_none()) || response.body().is_end_stream() {
         return response;
     }
-    let (parts, mut body) = response.into_parts();
+    let (parts, body) = response.into_parts();
     let length = response_content_length(&parts);
     let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
-    let mut first: Option<Bytes> = None;
-    let mut initial = Vec::new();
-    let mut pending_overflow: Option<Bytes> = None;
-    let mut pending_trailer: Option<http::HeaderMap> = None;
     if enabled
         && writer.is_none()
         && mem_budget > 0
         && length.is_none_or(|l| l <= mem_budget as u64)
     {
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        loop {
-            match Pin::new(&mut body).poll_frame(&mut cx) {
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Some(trailers) = frame.trailers_ref() {
-                        pending_trailer = Some(trailers.clone());
-                        break;
-                    }
-                    if let Ok(data) = frame.into_data()
-                        && !data.is_empty()
-                    {
-                        let current_len = first.as_ref().map_or(initial.len(), Bytes::len);
-                        if current_len.saturating_add(data.len()) > mem_budget {
-                            pending_overflow = Some(data);
-                            break;
-                        }
-                        if first.is_none() && initial.is_empty() {
-                            if body.is_end_stream() {
-                                return Response::from_parts(parts, Payload::Full(Full::new(data)));
-                            }
-                            first = Some(data);
-                        } else {
-                            if let Some(prev) = first.take() {
-                                initial.reserve(
-                                    length.unwrap_or(0).max((prev.len() + data.len()) as u64)
-                                        as usize,
-                                );
-                                initial.extend_from_slice(&prev);
-                            }
-                            initial.extend_from_slice(&data);
-                        }
-                    }
-                    if body.is_end_stream() {
-                        let bytes = first.unwrap_or_else(|| Bytes::from(initial));
-                        return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
-                    }
-                }
-                Poll::Ready(None) => {
-                    let bytes = first.unwrap_or_else(|| Bytes::from(initial));
-                    return Response::from_parts(parts, Payload::Full(Full::new(bytes)));
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    let prefix =
-                        first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
-                    let stream = futures::stream::iter(
-                        prefix
-                            .into_iter()
-                            .map(|b| Ok(Frame::data(b)))
-                            .chain(std::iter::once(Err(err))),
-                    );
-                    return Response::from_parts(parts, stream_payload(stream, length));
-                }
-                Poll::Pending => break,
+        return match coalesce_sync_body(parts, body, mem_budget, length.unwrap_or(0) as usize) {
+            Coalesced::Complete(parts, bytes) => finish_coalesced_complete(parts, bytes),
+            Coalesced::InlineTrailers {
+                parts,
+                prefix,
+                trailers,
+            } => finish_coalesced_trailers(parts, prefix, trailers, length),
+            Coalesced::InlineError { parts, prefix, err } => {
+                let stream = futures::stream::iter(
+                    prefix
+                        .into_iter()
+                        .map(|b| Ok(Frame::data(b)))
+                        .chain(std::iter::once(Err(err))),
+                );
+                Response::from_parts(parts, stream_payload(stream, length))
             }
-        }
+            Coalesced::Incomplete { parts, body, pre } => spawn_buffered_response(
+                parts,
+                body,
+                policy,
+                true,
+                read_timeout,
+                deadline,
+                None,
+                pre,
+                length,
+            ),
+        };
     }
-    let initial_bytes = first.or_else(|| (!initial.is_empty()).then(|| Bytes::from(initial)));
     spawn_buffered_response(
         parts,
         body,
@@ -457,16 +550,15 @@ pub(crate) fn wrap(
         deadline,
         writer,
         Prebuffered {
-            initial: initial_bytes,
-            overflow: pending_overflow,
-            trailer: pending_trailer,
+            initial: None,
+            overflow: None,
         },
         length,
     )
 }
 
 pub(super) fn try_coalesce_sync(
-    mut response: Response<Payload>,
+    response: Response<Payload>,
     policy: &crate::cache::Policy,
     read_timeout: Duration,
     has_accel_buffering: bool,
@@ -479,132 +571,53 @@ pub(super) fn try_coalesce_sync(
         policy.buffering
     };
     let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
-    let length = (response.version() < http::Version::HTTP_2
-        && !response.headers().contains_key(http::header::TRAILER))
-    .then(|| {
-        response
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-    })
-    .flatten();
+    let (parts, body) = response.into_parts();
+    let length = response_content_length(&parts);
     if !enabled
-        || response.body().is_end_stream()
+        || body.is_end_stream()
         || mem_budget == 0
         || length.is_none_or(|l| l > mem_budget as u64)
     {
-        return Ok(wrap(response, policy, read_timeout, None, None));
+        return Ok(wrap(
+            Response::from_parts(parts, body),
+            policy,
+            read_timeout,
+            None,
+            None,
+        ));
     }
+    let mut parts = parts;
     if has_accel_buffering {
-        response.headers_mut().remove("x-accel-buffering");
+        parts.headers.remove("x-accel-buffering");
     }
     if has_accel_expires {
-        response.headers_mut().remove("x-accel-expires");
+        parts.headers.remove("x-accel-expires");
     }
-    let (mut parts, mut body) = response.into_parts();
-    let expected = length.unwrap_or(0) as usize;
-    let mut first: Option<Bytes> = None;
-    let mut buf = Vec::new();
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    loop {
-        let Poll::Ready(next) = Pin::new(&mut body).poll_frame(&mut cx) else {
-            let initial = first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
-            return Ok(spawn_buffered_response(
-                parts,
-                body,
-                policy,
-                true,
-                read_timeout,
-                None,
-                None,
-                Prebuffered {
-                    initial,
-                    overflow: None,
-                    trailer: None,
-                },
-                length,
-            ));
-        };
-        let Some(frame) = next else {
-            let bytes = first.unwrap_or_else(|| Bytes::from(buf));
-            if !bytes.is_empty() && parts.headers.contains_key(http::header::CONTENT_LENGTH) {
-                parts
-                    .headers
-                    .insert(http::header::CONTENT_LENGTH, bytes.len().into());
-            }
-            return Ok(Response::from_parts(parts, Payload::Full(Full::new(bytes))));
-        };
-        let frame = frame?;
-        if let Some(trailers) = frame.trailers_ref() {
-            let trailers = trailers.clone();
-            let prefix = first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
-            let stream = futures::stream::iter(
-                prefix
-                    .into_iter()
-                    .map(|b| Ok(Frame::data(b)))
-                    .chain(std::iter::once(Ok(Frame::trailers(trailers)))),
-            );
-            return Ok(Response::from_parts(parts, stream_payload(stream, length)));
-        }
-        if let Ok(data) = frame.into_data()
-            && !data.is_empty()
-        {
-            let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
-            if current_len.saturating_add(data.len()) > mem_budget {
-                let initial = first.or_else(|| (!buf.is_empty()).then(|| Bytes::from(buf)));
-                return Ok(spawn_buffered_response(
-                    parts,
-                    body,
-                    policy,
-                    true,
-                    read_timeout,
-                    None,
-                    None,
-                    Prebuffered {
-                        initial,
-                        overflow: Some(data),
-                        trailer: None,
-                    },
-                    length,
-                ));
-            }
-            if first.is_none() && buf.is_empty() {
-                if body.is_end_stream() {
-                    if parts.headers.contains_key(http::header::CONTENT_LENGTH) {
-                        parts
-                            .headers
-                            .insert(http::header::CONTENT_LENGTH, data.len().into());
-                    }
-                    return Ok(Response::from_parts(parts, Payload::Full(Full::new(data))));
-                }
-                first = Some(data);
-            } else {
-                if let Some(prev) = first.take() {
-                    buf.reserve(expected.max(prev.len() + data.len()));
-                    buf.extend_from_slice(&prev);
-                }
-                buf.extend_from_slice(&data);
-                if body.is_end_stream() {
-                    if parts.headers.contains_key(http::header::CONTENT_LENGTH) {
-                        parts
-                            .headers
-                            .insert(http::header::CONTENT_LENGTH, buf.len().into());
-                    }
-                    return Ok(Response::from_parts(
-                        parts,
-                        Payload::Full(Full::new(Bytes::from(buf))),
-                    ));
-                }
-            }
-        }
+    match coalesce_sync_body(parts, body, mem_budget, length.unwrap_or(0) as usize) {
+        Coalesced::Complete(parts, bytes) => Ok(finish_coalesced_complete(parts, bytes)),
+        Coalesced::InlineTrailers {
+            parts,
+            prefix,
+            trailers,
+        } => Ok(finish_coalesced_trailers(parts, prefix, trailers, length)),
+        Coalesced::InlineError { err, .. } => Err(err),
+        Coalesced::Incomplete { parts, body, pre } => Ok(spawn_buffered_response(
+            parts,
+            body,
+            policy,
+            true,
+            read_timeout,
+            None,
+            None,
+            pre,
+            length,
+        )),
     }
 }
 
 struct Prebuffered {
     initial: Option<Bytes>,
     overflow: Option<Bytes>,
-    trailer: Option<http::HeaderMap>,
 }
 
 pub(crate) fn file_payload<T: Send + 'static>(
@@ -738,8 +751,10 @@ async fn pump_with_prefix(
     send: &mpsc::Sender<Chunk>,
     pre: &mut Prebuffered,
 ) -> Result<(), BoxError> {
+    let mem_budget = policy.buffers.saturating_mul(policy.buffer_size);
     let mut queue = Queue {
-        memory: Arc::new(Semaphore::new(policy.buffers * policy.buffer_size)),
+        memory: Arc::new(Semaphore::new(mem_budget)),
+        mem_budget,
         spool: None,
         disk_written: 0,
     };
@@ -749,13 +764,6 @@ async fn pump_with_prefix(
     }
     if let Some(bytes) = pre.overflow.take() {
         queue.send(bytes, policy, buffering, send).await?;
-    }
-    if let Some(trailers) = pre.trailer.take() {
-        drop(writer.take());
-        send.send(Chunk::Trailers(trailers))
-            .await
-            .map_err(|_| "downstream cancelled")?;
-        return Ok(());
     }
     loop {
         let frame = if read_timeout.is_zero() {
@@ -818,10 +826,131 @@ async fn pump_with_prefix(
 }
 struct Queue {
     memory: Arc<Semaphore>,
+    mem_budget: usize,
     spool: Option<(SpoolWriterFile, Arc<SpoolReservation>)>,
     disk_written: u64,
 }
 impl Queue {
+    async fn try_spool(
+        &mut self,
+        bytes: &mut Bytes,
+        policy: &crate::cache::Policy,
+        send: &mpsc::Sender<Chunk>,
+    ) -> Result<bool, BoxError> {
+        // Disk I/O need not use the smaller memory-buffer granularity.
+        // Publish each completed write before allowing its reader to run.
+        let disk_len = bytes
+            .len()
+            .min(64 * 1024)
+            .min((policy.max_temp_file_size - self.disk_written) as usize);
+        let mut first = None;
+        let can_spool = if let Some((_, ref res)) = self.spool {
+            res.try_reserve(disk_len as u64)
+        } else {
+            // Reserve/check global spool budget BEFORE spawning a blocking filesystem
+            // task so an exhausted global spool limit never churns tempfile create/unlink
+            // cycles on every chunk and starves the worker blocking pool.
+            #[cfg(unix)]
+            let pre_reservation = {
+                let res = SpoolReservation::new();
+                res.try_reserve(disk_len as u64).then_some(res)
+            };
+            #[cfg(unix)]
+            let budget_ok = pre_reservation.is_some();
+            #[cfg(not(unix))]
+            let budget_ok = GLOBAL_SPOOL_USED
+                .load(Ordering::Acquire)
+                .saturating_add(disk_len as u64)
+                <= max_global_response_spool();
+            if !budget_ok {
+                false
+            } else {
+                let path = policy.temp_path.clone();
+                let created = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    std::fs::create_dir_all(&path)?;
+                    let temporary = tempfile::Builder::new()
+                        .prefix(".rgnix-buffer-")
+                        .tempfile_in(path)?;
+                    let reader = temporary.reopen()?;
+                    #[cfg(unix)]
+                    let file = {
+                        // Unlink once and disarm NamedTempFile so only 2 FDs stay open
+                        // and Drop cannot race-unlink a future temp file with the same name.
+                        std::fs::remove_file(temporary.path())?;
+                        temporary.keep().map_err(|e| e.error)?.0
+                    };
+                    #[cfg(unix)]
+                    return Ok((file, reader));
+                    #[cfg(not(unix))]
+                    {
+                        let file = temporary.reopen()?;
+                        Ok((file, reader, SpoolReservation::new(temporary)))
+                    }
+                })
+                .await??;
+                #[cfg(unix)]
+                let (file, reader, reservation, reserved) = {
+                    let (file, reader) = created;
+                    (file, reader, pre_reservation.unwrap(), true)
+                };
+                #[cfg(not(unix))]
+                let (file, reader, reservation, reserved) = {
+                    let (file, reader, reservation) = created;
+                    let ok = reservation.try_reserve(disk_len as u64);
+                    (file, reader, reservation, ok)
+                };
+                if reserved {
+                    #[cfg(unix)]
+                    let (writer_file, reader_file) = (
+                        SpoolWriterFile::Positional(Arc::new(SpoolFile {
+                            file,
+                            _reservation: reservation.clone(),
+                        })),
+                        SpoolReaderFile::Positional(Arc::new(SpoolFile {
+                            file: reader,
+                            _reservation: reservation.clone(),
+                        })),
+                    );
+                    #[cfg(not(unix))]
+                    let (writer_file, reader_file) = (
+                        SpoolWriterFile::Tokio(tokio::fs::File::from_std(file)),
+                        SpoolReaderFile::Tokio(tokio::fs::File::from_std(reader)),
+                    );
+                    first = Some((reader_file, reservation.clone()));
+                    self.spool = Some((writer_file, reservation));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !can_spool {
+            return Ok(false);
+        }
+        let chunk = bytes.split_to(disk_len);
+        let offset = self.disk_written;
+        match &mut self.spool.as_mut().unwrap().0 {
+            #[cfg(unix)]
+            SpoolWriterFile::Positional(file) => {
+                crate::io_uring::fs::write_all_at(file.clone(), offset, chunk).await?;
+            }
+            #[cfg(not(unix))]
+            SpoolWriterFile::Tokio(file) => {
+                file.write_all(&chunk).await?;
+                file.flush().await?;
+            }
+        }
+        self.disk_written += disk_len as u64;
+        send.send(Chunk::Disk {
+            offset,
+            length: disk_len,
+            first,
+        })
+        .await
+        .map_err(|_| "downstream cancelled")?;
+        Ok(true)
+    }
+
     async fn send(
         &mut self,
         mut bytes: Bytes,
@@ -829,7 +958,7 @@ impl Queue {
         buffering: bool,
         send: &mpsc::Sender<Chunk>,
     ) -> Result<(), BoxError> {
-        let buffer_size = policy.buffer_size.max(1);
+        let buffer_size = policy.buffer_size.max(1).min(u32::MAX as usize);
         while !bytes.is_empty() {
             let length = bytes.len().min(buffer_size);
             if !buffering {
@@ -839,143 +968,42 @@ impl Queue {
                     .map_err(|_| "downstream cancelled")?;
                 continue;
             }
-            if let Ok(permit) = self.memory.clone().try_acquire_many_owned(length as u32) {
+            if self.mem_budget >= length
+                && let Ok(permit) = self.memory.clone().try_acquire_many_owned(length as u32)
+            {
                 let bytes = bytes.split_to(length);
                 send.send(Chunk::Memory(bytes, Some(permit)))
                     .await
                     .map_err(|_| "downstream cancelled")?;
-            } else if self.disk_written < policy.max_temp_file_size {
-                // Disk I/O need not use the smaller memory-buffer granularity.
-                // Publish each completed write before allowing its reader to run.
-                let disk_len = bytes
-                    .len()
-                    .min(64 * 1024)
-                    .min((policy.max_temp_file_size - self.disk_written) as usize);
-                let mut first = None;
-                let can_spool = if let Some((_, ref res)) = self.spool {
-                    res.try_reserve(disk_len as u64)
-                } else {
-                    // Reserve/check global spool budget BEFORE spawning a blocking filesystem
-                    // task so an exhausted global spool limit never churns tempfile create/unlink
-                    // cycles on every chunk and starves the worker blocking pool.
-                    #[cfg(unix)]
-                    let pre_reservation = {
-                        let res = SpoolReservation::new();
-                        res.try_reserve(disk_len as u64).then_some(res)
-                    };
-                    #[cfg(unix)]
-                    let budget_ok = pre_reservation.is_some();
-                    #[cfg(not(unix))]
-                    let budget_ok = GLOBAL_SPOOL_USED
-                        .load(Ordering::Acquire)
-                        .saturating_add(disk_len as u64)
-                        <= max_global_response_spool();
-                    if !budget_ok {
-                        false
-                    } else {
-                        let path = policy.temp_path.clone();
-                        let created = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                            std::fs::create_dir_all(&path)?;
-                            let temporary = tempfile::Builder::new()
-                                .prefix(".rgnix-buffer-")
-                                .tempfile_in(path)?;
-                            let reader = temporary.reopen()?;
-                            #[cfg(unix)]
-                            let file = {
-                                // Unlink once and disarm NamedTempFile so only 2 FDs stay open
-                                // and Drop cannot race-unlink a future temp file with the same name.
-                                std::fs::remove_file(temporary.path())?;
-                                temporary.keep().map_err(|e| e.error)?.0
-                            };
-                            #[cfg(unix)]
-                            return Ok((file, reader));
-                            #[cfg(not(unix))]
-                            {
-                                let file = temporary.reopen()?;
-                                Ok((file, reader, SpoolReservation::new(temporary)))
-                            }
-                        })
-                        .await??;
-                        #[cfg(unix)]
-                        let (file, reader, reservation, reserved) = {
-                            let (file, reader) = created;
-                            (file, reader, pre_reservation.unwrap(), true)
-                        };
-                        #[cfg(not(unix))]
-                        let (file, reader, reservation, reserved) = {
-                            let (file, reader, reservation) = created;
-                            let ok = reservation.try_reserve(disk_len as u64);
-                            (file, reader, reservation, ok)
-                        };
-                        if reserved {
-                            #[cfg(unix)]
-                            let (writer_file, reader_file) = (
-                                SpoolWriterFile::Positional(Arc::new(SpoolFile {
-                                    file,
-                                    _reservation: reservation.clone(),
-                                })),
-                                SpoolReaderFile::Positional(Arc::new(SpoolFile {
-                                    file: reader,
-                                    _reservation: reservation.clone(),
-                                })),
-                            );
-                            #[cfg(not(unix))]
-                            let (writer_file, reader_file) = (
-                                SpoolWriterFile::Tokio(tokio::fs::File::from_std(file)),
-                                SpoolReaderFile::Tokio(tokio::fs::File::from_std(reader)),
-                            );
-                            first = Some((reader_file, reservation.clone()));
-                            self.spool = Some((writer_file, reservation));
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                };
-                if can_spool {
-                    let bytes = bytes.split_to(disk_len);
-                    let offset = self.disk_written;
-                    match &mut self.spool.as_mut().unwrap().0 {
-                        #[cfg(unix)]
-                        SpoolWriterFile::Positional(file) => {
-                            crate::io_uring::fs::write_all_at(file.clone(), offset, bytes).await?;
-                        }
-                        #[cfg(not(unix))]
-                        SpoolWriterFile::Tokio(file) => {
-                            file.write_all(&bytes).await?;
-                            file.flush().await?;
-                        }
-                    }
-                    self.disk_written += disk_len as u64;
-                    send.send(Chunk::Disk {
-                        offset,
-                        length: disk_len,
-                        first,
-                    })
-                    .await
-                    .map_err(|_| "downstream cancelled")?;
-                } else {
-                    let permit = self
-                        .memory
+                continue;
+            }
+            if self.disk_written < policy.max_temp_file_size
+                && self.try_spool(&mut bytes, policy, send).await?
+            {
+                continue;
+            }
+            // Guard against zero-permit semaphore deadlock when `buffers == 0` or
+            // `buffer_size == 0`: fall back to bounded channel backpressure instead
+            // of waiting forever for permits that can never exist.
+            let permit = if self.mem_budget >= length {
+                Some(
+                    self.memory
                         .clone()
                         .acquire_many_owned(length as u32)
-                        .await?;
-                    let bytes = bytes.split_to(length);
-                    send.send(Chunk::Memory(Bytes::copy_from_slice(&bytes), Some(permit)))
-                        .await
-                        .map_err(|_| "downstream cancelled")?;
-                }
+                        .await?,
+                )
             } else {
-                let permit = self
-                    .memory
-                    .clone()
-                    .acquire_many_owned(length as u32)
-                    .await?;
-                let bytes = bytes.split_to(length);
-                send.send(Chunk::Memory(Bytes::copy_from_slice(&bytes), Some(permit)))
-                    .await
-                    .map_err(|_| "downstream cancelled")?;
-            }
+                None
+            };
+            let chunk = bytes.split_to(length);
+            let detached = if permit.is_some() {
+                Bytes::copy_from_slice(&chunk)
+            } else {
+                chunk
+            };
+            send.send(Chunk::Memory(detached, permit))
+                .await
+                .map_err(|_| "downstream cancelled")?;
         }
         Ok(())
     }
@@ -1215,5 +1243,31 @@ mod tests {
         assert_eq!(max_global_response_spool(), 32 * 1024 * 1024);
         set_max_global_response_spool(prev);
         assert_eq!(max_global_response_spool(), prev);
+    }
+
+    #[tokio::test]
+    async fn zero_memory_buffers_do_not_deadlock_when_disk_spool_disabled() {
+        let _spool_lock = lock_global_spool_shared_for_test().await;
+        let policy = crate::cache::Policy {
+            buffers: 0,
+            buffer_size: 1024,
+            max_temp_file_size: 0,
+            ..Default::default()
+        };
+        let expected = Bytes::from(vec![b'z'; 4096]);
+        let stream = futures::stream::iter(vec![Ok::<_, BoxError>(Frame::data(expected.clone()))]);
+        let response = wrap(
+            Response::new(Payload::Stream(Box::pin(StreamBody::new(stream)))),
+            &policy,
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        let received = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+            .await
+            .expect("zero-buffer policy must not deadlock")
+            .unwrap()
+            .to_bytes();
+        assert_eq!(received, expected);
     }
 }

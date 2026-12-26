@@ -115,6 +115,22 @@ impl Admission {
             .clone()
     }
 
+    fn release_peer(&self, peer: IpAddr, release_pending: bool) {
+        let mut peers = self.peers[peer_shard_index(peer)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(counts) = peers.get_mut(&peer) {
+            if release_pending {
+                counts.pending = counts.pending.saturating_sub(1);
+            }
+            counts.connections = counts.connections.saturating_sub(1);
+            if counts.connections == 0 {
+                peers.remove(&peer);
+            }
+        }
+    }
+
     fn record_rejection(&self, reason: &'static str) {
         self.telemetry.traffic.hyper_rejected.inc();
         self.telemetry
@@ -258,19 +274,7 @@ impl Lease {
             }
         }
         if let Some(old_peer) = state.peer.replace(new_peer) {
-            let mut peers = self.admission.peers[peer_shard_index(old_peer)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(counts) = peers.get_mut(&old_peer) {
-                if is_pending {
-                    counts.pending = counts.pending.saturating_sub(1);
-                }
-                counts.connections = counts.connections.saturating_sub(1);
-                if counts.connections == 0 {
-                    peers.remove(&old_peer);
-                }
-            }
+            self.admission.release_peer(old_peer, is_pending);
         }
         Ok(())
     }
@@ -316,16 +320,7 @@ impl Drop for Lease {
             .peer
             .take();
         if let Some(peer) = peer {
-            let mut peers = self.admission.peers[peer_shard_index(peer)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(counts) = peers.get_mut(&peer) {
-                counts.connections = counts.connections.saturating_sub(1);
-                if counts.connections == 0 {
-                    peers.remove(&peer);
-                }
-            }
+            self.admission.release_peer(peer, false);
         }
         self.listener_count.fetch_sub(1, Ordering::AcqRel);
         self.admission.telemetry.traffic.hyper_connections.dec();
