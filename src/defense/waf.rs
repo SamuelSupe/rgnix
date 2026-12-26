@@ -332,13 +332,13 @@ fn has_hex_glued_logic(b: &[u8]) -> bool {
             let r = &b[j..];
             if (r.len() >= 3
                 && r[..2].eq_ignore_ascii_case(b"or")
-                && matches!(r[2], b' ' | b'(' | b'"'))
+                && matches!(r[2], b' ' | b'(' | b'"' | b'@'))
                 || (r.len() >= 4
                     && r[..3].eq_ignore_ascii_case(b"xor")
-                    && matches!(r[3], b' ' | b'(' | b'"'))
+                    && matches!(r[3], b' ' | b'(' | b'"' | b'@'))
                 || (r.len() >= 5
                     && r[..4].eq_ignore_ascii_case(b"like")
-                    && matches!(r[4], b' ' | b'(' | b'"'))
+                    && matches!(r[4], b' ' | b'(' | b'"' | b'@'))
             {
                 return true;
             }
@@ -1786,9 +1786,14 @@ impl BuiltinEngine {
                 .build()
                 .expect("re");
             let mut fast_pats: Vec<String> = FAST_KEYWORDS.split('|').map(str::to_owned).collect();
+            for kw in ["or@", "and@", "xor@", "like@"] {
+                fast_pats.push(format!(" {kw}"));
+            }
             for pfx in b"0123456789." {
                 let ch = *pfx as char;
-                for kw in ["or ", "and ", "xor ", "like "] {
+                for kw in [
+                    "or ", "and ", "xor ", "like ", "or@", "and@", "xor@", "like@",
+                ] {
                     fast_pats.push(format!("{ch}{kw}"));
                 }
             }

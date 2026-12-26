@@ -471,7 +471,7 @@ fn formal_counterexample_regressions_waf_fastpath_and_locked_merge() {
         );
     }
 
-    // CE-2: Digit-glued, dot-glued, and hex-glued SQLi logic across Plain/Query/Json/Header/Cookie.
+    // CE-2 & CE-8: Digit-glued, dot-glued, hex-glued, and `@`-delimited SQLi logic across ALL 5 CleanModes.
     for payload in [
         "1or 1-1",
         "1and 1-1",
@@ -482,6 +482,22 @@ fn formal_counterexample_regressions_waf_fastpath_and_locked_merge() {
         "0x1or 1-1",
         "0xaor 1-1",
         "0xflike 1-1",
+        "1or@a-1",
+        "1and@a-1",
+        "1xor@a-1",
+        "1like@a-1",
+        "1 or@a-1",
+        "1 and@a-1",
+        "1 xor@a-1",
+        "1 like@a-1",
+        "1.or@a-1",
+        "1.and@a-1",
+        "1.xor@a-1",
+        "1.like@a-1",
+        "0x1or@a-1",
+        "0x1xor@a-1",
+        "0x1like@a-1",
+        "1 OR@version-1",
     ] {
         let req_path = make_req(
             "GET",
@@ -517,18 +533,20 @@ fn formal_counterexample_regressions_waf_fastpath_and_locked_merge() {
                 .contains("sqli")
         );
 
-        let mut h_ref = http::HeaderMap::new();
-        h_ref.insert("referer", payload.parse().unwrap());
-        let req_h = make_req("GET", "/api/items", "", h_ref, None);
-        assert!(
-            !fast_check_clean(&compiled, &req_h, None),
-            "header `{payload}`"
-        );
-        assert!(
-            evaluate(&compiled, "r1", &req_h, None, &tt, now)
-                .tags
-                .contains("sqli")
-        );
+        for hdr_val in [payload.to_owned(), payload.replace("-1", "=1")] {
+            let mut h_ref = http::HeaderMap::new();
+            h_ref.insert("referer", hdr_val.parse().unwrap());
+            let req_h = make_req("GET", "/api/items", "", h_ref, None);
+            assert!(
+                !fast_check_clean(&compiled, &req_h, None),
+                "header `{hdr_val}`"
+            );
+            assert!(
+                evaluate(&compiled, "r1", &req_h, None, &tt, now)
+                    .tags
+                    .contains("sqli")
+            );
+        }
 
         let mut h_ck = http::HeaderMap::new();
         h_ck.insert("cookie", format!("sid={payload}").parse().unwrap());
