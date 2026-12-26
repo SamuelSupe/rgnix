@@ -1129,8 +1129,9 @@ mod linux_uring_tests {
         assert_eq!(ring.live_slots(), 0);
     }
 
-    /// Bug #5 / Invariant I4: Unconsumed `AcceptMulti` must cap queued fds at `MAX_ACCEPT_QUEUE`
-    /// and cleanly close all accepted fds when dropped.
+    /// Bug #5 / Invariant I4 + P1 #6: Unconsumed `AcceptMulti` pauses at `MAX_ACCEPT_QUEUE`
+    /// WITHOUT silently closing already-accepted in-flight sockets in the CQ batch, stops
+    /// accepting further connections after pausing, and cleanly closes all queued fds on drop.
     #[tokio::test(flavor = "current_thread")]
     async fn prop_accept_multi_caps_queue_and_closes_all_on_drop() {
         if !kernel_net_available() {
@@ -1144,25 +1145,118 @@ mod linux_uring_tests {
 
         let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = std_l.local_addr().unwrap();
-        let listener = net::UringListener::from_std(std_l).unwrap();
+        let mut listener = net::UringListener::from_std(std_l).unwrap();
 
-        // Connect 96 clients without calling accept().
+        // Burst 96 clients (> MAX_ACCEPT_QUEUE = 64) without calling accept() yet.
         let mut clients = Vec::with_capacity(96);
         for _ in 0..96 {
             if let Ok(c) = std::net::TcpStream::connect(addr) {
                 clients.push(c);
             }
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        // Listener paused at MAX_ACCEPT_QUEUE (64) rather than accepting unboundedly.
-        assert!(
-            metrics.accepts.get() <= (driver::MAX_ACCEPT_QUEUE as u64) + 8,
-            "AcceptMulti exceeded queue cap: accepts={}",
-            metrics.accepts.get()
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Zero already-accepted sockets may be silently dropped during a normal >64 burst!
+        assert_eq!(
+            metrics.accept_drops.get(),
+            0,
+            "AcceptMulti must absorb in-flight CQ batch instead of closing client sockets"
+        );
+        let paused_accepts = metrics.accepts.get();
+        assert!(paused_accepts >= driver::MAX_ACCEPT_QUEUE as u64);
+
+        // A second wave of connects AFTER AcceptMulti paused must NOT increase accepts until drained.
+        let mut extra_clients = Vec::with_capacity(16);
+        for _ in 0..16 {
+            if let Ok(c) = std::net::TcpStream::connect(addr) {
+                extra_clients.push(c);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            metrics.accepts.get(),
+            paused_accepts,
+            "AcceptMulti must stay paused once queued >= MAX_ACCEPT_QUEUE"
         );
 
+        // Drain all 96+ burst connections and verify none were silently reset.
+        let mut accepted = Vec::with_capacity(clients.len());
+        for _ in 0..clients.len() {
+            let (s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("accept timed out")
+                .expect("accept failed");
+            accepted.push(s);
+        }
+        assert_eq!(accepted.len(), clients.len());
+
+        drop(accepted);
         drop(listener);
         drop(clients);
+        drop(extra_clients);
+        guard.shutdown().await;
+        assert_eq!(ring.live_slots(), 0);
+    }
+
+    /// P1 #7: `UringTcpStream::from_std` must NOT submit `RecvMulti` before first `poll_read`,
+    /// and a >2 MiB loopback burst after arming `RecvMulti` (exceeding the old 1 MiB RX cap)
+    /// must preserve every byte in exact order with zero ENOMEM stream kills.
+    #[tokio::test(flavor = "current_thread")]
+    async fn prop_recv_multi_lazy_arm_and_large_burst_no_enomem() {
+        if !kernel_net_available() {
+            return;
+        }
+        let cfg = test_net_config(256, 256, false);
+        let metrics = test_metrics();
+        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
+        let ring = guard.ring();
+
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_l.local_addr().unwrap();
+        let mut l = net::UringListener::from_std(std_l).unwrap();
+
+        // 2.5 MiB payload (> old 1 MiB hardcoded MAX_CONN_RX_OWNED_BYTES).
+        let expected: Vec<u8> = (0..(2560 * 1024))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        let send_data = expected.clone();
+        let client = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(&send_data).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let (srv_std, _) = l.accept().await.unwrap();
+        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+
+        // Before first poll_read, NO RecvMulti is armed -> 0 BufRing slots pinned!
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(
+            ring.buf_ring_in_userspace(),
+            0,
+            "UringTcpStream::from_std must not submit RecvMulti before first poll_read"
+        );
+
+        // Read 1 byte to arm RecvMulti, then pause briefly while sender blasts 2.5 MiB.
+        let mut got = vec![0u8; 1];
+        srv.read_exact(&mut got).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            ring.buf_ring_in_userspace() <= driver::MAX_CONN_RX_BUFFERS,
+            "pinned buf ring entries {} exceeded cap {}",
+            ring.buf_ring_in_userspace(),
+            driver::MAX_CONN_RX_BUFFERS
+        );
+
+        srv.read_to_end(&mut got)
+            .await
+            .expect("2.5 MiB burst must NOT fail with ENOMEM");
+        client.await.unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+
+        drop(srv);
+        drop(l);
+        assert_eq!(ring.buf_ring_in_userspace(), 0);
         guard.shutdown().await;
         assert_eq!(ring.live_slots(), 0);
     }

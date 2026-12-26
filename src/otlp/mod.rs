@@ -209,12 +209,28 @@ impl Drop for Exporter {
     }
 }
 
+fn batch_export_budget(per_attempt: Duration) -> Duration {
+    let backoff_slack = if per_attempt >= Duration::from_secs(1) {
+        Duration::from_millis(1500)
+    } else {
+        Duration::ZERO
+    };
+    per_attempt.saturating_mul(3).saturating_add(backoff_slack)
+}
+
+fn retry_backoff(attempt: u32, per_attempt: Duration) -> Duration {
+    let raw = Duration::from_millis((200u64 << attempt) + u64::from(rand::random::<u8>()));
+    let cap = (per_attempt / 4).max(Duration::from_millis(25));
+    raw.min(cap)
+}
+
 async fn run(
     config: config::Config,
     mut receiver: mpsc::Receiver<(Record, usize)>,
     metrics: &Metrics,
     scope_name: &'static str,
 ) {
+    let mut next_allowed_export: Option<tokio::time::Instant> = None;
     while let Some((first, mut size)) = receiver.recv().await {
         let mut records = Vec::with_capacity(config.batch_size.min(64));
         records.push(first);
@@ -280,19 +296,21 @@ async fn run(
             }
             .encode_to_vec(),
         });
-        let result =
-            tokio::time::timeout(config.timeout, export(&config, payload, count, metrics)).await;
+        if let Some(until) = next_allowed_export {
+            if tokio::time::Instant::now() < until {
+                tokio::time::sleep_until(until).await;
+            }
+            next_allowed_export = None;
+        }
+        let result = export(&config, payload, count, metrics, &mut next_allowed_export).await;
         match result {
-            Ok(Some(rejected)) => {
+            Some(rejected) => {
                 metrics.exported.inc_by((count - rejected) as u64);
                 if rejected != 0 {
                     metrics.drop_records(rejected, "remote_rejected");
                 }
             }
-            _ => {
-                if result.is_err() {
-                    metrics.errors.inc();
-                }
+            None => {
                 metrics.drop_records(count, "export_failed");
             }
         }
@@ -311,9 +329,26 @@ async fn export(
     payload: Bytes,
     count: usize,
     metrics: &Metrics,
+    next_allowed_export: &mut Option<tokio::time::Instant>,
 ) -> Option<usize> {
-    for attempt in 0..3 {
-        let result = send(config, payload.clone(), count).await;
+    let batch_deadline = tokio::time::Instant::now() + batch_export_budget(config.timeout);
+    for attempt in 0..3u32 {
+        let now = tokio::time::Instant::now();
+        let remaining = batch_deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            metrics.errors.inc();
+            return None;
+        }
+        let attempt_timeout = config.timeout.min(remaining);
+        let result = match tokio::time::timeout(
+            attempt_timeout,
+            send(config, payload.clone(), count, attempt_timeout),
+        )
+        .await
+        {
+            Ok(attempt_result) => attempt_result,
+            Err(_) => Attempt::Retry(None),
+        };
         match result {
             Attempt::Accepted { rejected, partial } => {
                 if partial {
@@ -321,15 +356,29 @@ async fn export(
                 }
                 return Some(rejected);
             }
-            Attempt::Retry(delay) if attempt < 2 => {
+            Attempt::Retry(retry_after) => {
                 metrics.errors.inc();
-                let delay = delay.unwrap_or_else(|| {
-                    Duration::from_millis((200 << attempt) + u64::from(rand::random::<u8>()))
-                });
+                if let Some(delay) = retry_after {
+                    let until = tokio::time::Instant::now() + delay;
+                    *next_allowed_export =
+                        Some(next_allowed_export.map_or(until, |prev| prev.max(until)));
+                }
+                if attempt >= 2 {
+                    return None;
+                }
+                let delay = retry_after.unwrap_or_else(|| retry_backoff(attempt, config.timeout));
+                let remaining =
+                    batch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if delay >= remaining {
+                    return None;
+                }
                 tokio::time::sleep(delay).await;
+                if next_allowed_export.is_some_and(|u| tokio::time::Instant::now() >= u) {
+                    *next_allowed_export = None;
+                }
                 metrics.retries.inc();
             }
-            _ => {
+            Attempt::Failed => {
                 metrics.errors.inc();
                 return None;
             }
@@ -338,10 +387,26 @@ async fn export(
     None
 }
 
-async fn send(config: &config::Config, payload: Bytes, count: usize) -> Attempt {
+fn is_accepted_otlp_content_type(content_type: Option<&str>) -> bool {
+    match content_type {
+        Some(ct) => {
+            ct.eq_ignore_ascii_case("application/x-protobuf")
+                || ct.eq_ignore_ascii_case("application/protobuf")
+        }
+        None => true,
+    }
+}
+
+async fn send(
+    config: &config::Config,
+    payload: Bytes,
+    count: usize,
+    attempt_timeout: Duration,
+) -> Attempt {
     let response = config
         .client
         .post(config.endpoint.clone())
+        .timeout(attempt_timeout)
         .header("Content-Type", "application/x-protobuf")
         .header("Accept", "application/x-protobuf")
         .body(payload)
@@ -358,6 +423,7 @@ async fn send(config: &config::Config, payload: Bytes, count: usize) -> Attempt 
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| {
+                let v = v.trim();
                 v.parse::<u64>()
                     .ok()
                     .map(|secs| Duration::from_secs(secs.min(3600)))
@@ -371,12 +437,14 @@ async fn send(config: &config::Config, payload: Bytes, count: usize) -> Attempt 
             });
         return Attempt::Retry(delay);
     }
-    if response.status() != reqwest::StatusCode::OK
-        || response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|v| v.split(';').next().unwrap_or("").trim() != "application/x-protobuf")
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_owned());
+    if !matches!(status, 200 | 202 | 204)
+        || !is_accepted_otlp_content_type(content_type.as_deref())
         || response
             .content_length()
             .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
@@ -384,15 +452,26 @@ async fn send(config: &config::Config, payload: Bytes, count: usize) -> Attempt 
         return Attempt::Failed;
     }
     let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
-                body.extend_from_slice(&chunk)
+    if status != 204 {
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
+                    body.extend_from_slice(&chunk)
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => return Attempt::Failed,
+                Err(_) => return Attempt::Retry(None),
             }
-            Ok(None) => break,
-            Ok(Some(_)) => return Attempt::Failed,
-            Err(_) => return Attempt::Retry(None),
         }
+    }
+    if content_type.is_none() && !body.is_empty() {
+        return Attempt::Failed;
+    }
+    if body.is_empty() {
+        return Attempt::Accepted {
+            rejected: 0,
+            partial: false,
+        };
     }
     // OTLP logs and traces share the partial-success wire shape: field 1 is
     // rejected records/spans, field 2 is an optional error message.
@@ -411,5 +490,192 @@ async fn send(config: &config::Config, payload: Bytes, count: usize) -> Attempt 
             }
         }
         Err(_) => Attempt::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start_mock_otlp_server(
+        responses: Vec<(Duration, String)>,
+    ) -> (
+        reqwest::Url,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<std::time::Instant>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let timestamps = Arc::new(Mutex::new(Vec::new()));
+        let hits_bg = hits.clone();
+        let ts_bg = timestamps.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = hits_bg.fetch_add(1, Ordering::SeqCst);
+                ts_bg.lock().unwrap().push(std::time::Instant::now());
+                let (delay, reply) = responses
+                    .get(idx)
+                    .or_else(|| responses.last())
+                    .cloned()
+                    .unwrap_or((
+                        Duration::ZERO,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+                    ));
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (
+            reqwest::Url::parse(&format!("http://{addr}/v1/logs")).unwrap(),
+            hits,
+            timestamps,
+            handle,
+        )
+    }
+
+    fn test_config(endpoint: reqwest::Url, timeout: Duration) -> config::Config {
+        crate::tls_policy::init_crypto_provider();
+        config::Config {
+            signal: config::Signal::Logs,
+            endpoint,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(timeout)
+                .timeout(timeout)
+                .build()
+                .unwrap(),
+            resource: Default::default(),
+            capacity: 32,
+            batch_size: 1,
+            interval: Duration::from_millis(10),
+            timeout,
+        }
+    }
+
+    #[tokio::test]
+    async fn otlp_retries_succeed_after_initial_attempt_timeout_and_enforces_retry_after_backoff() {
+        // 1. Attempt 0 stalls beyond per-attempt timeout (150ms), attempt 1 returns 200 OK.
+        let (url, hits, _, server) = start_mock_otlp_server(vec![
+            (
+                Duration::from_millis(500),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+            (
+                Duration::ZERO,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+        ])
+        .await;
+        let registry = Registry::new();
+        let metrics = Metrics::register(&registry, config::Signal::Logs).unwrap();
+        let cfg = test_config(url, Duration::from_millis(150));
+        let mut next_allowed = None;
+        let res = export(
+            &cfg,
+            Bytes::from_static(b""),
+            1,
+            &metrics,
+            &mut next_allowed,
+        )
+        .await;
+        assert_eq!(
+            res,
+            Some(0),
+            "attempt 1 must run and succeed after attempt 0 times out"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(metrics.retries.get(), 1);
+        server.abort();
+
+        // 2. 429 with Retry-After: 1 exceeds 150ms batch budget -> batch 1 drops immediately,
+        //    AND next_allowed_export delays batch 2 at the worker level before hitting collector.
+        let (url, hits, timestamps, server) = start_mock_otlp_server(vec![
+            (
+                Duration::ZERO,
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+            (
+                Duration::ZERO,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+        ])
+        .await;
+        let registry = Registry::new();
+        let metrics = Metrics::register(&registry, config::Signal::Logs).unwrap();
+        let cfg = test_config(url, Duration::from_millis(150));
+        let (tx, rx) = mpsc::channel(8);
+        let worker_metrics = metrics.clone();
+        let worker = tokio::spawn(async move {
+            run(cfg, rx, &worker_metrics, "rgnix.test").await;
+        });
+        tx.send((Record::Log(LogRecord::default()), 1))
+            .await
+            .unwrap();
+        tx.send((Record::Log(LogRecord::default()), 1))
+            .await
+            .unwrap();
+        drop(tx);
+        worker.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let ts = timestamps.lock().unwrap();
+        assert_eq!(ts.len(), 2);
+        assert!(
+            ts[1].duration_since(ts[0]) >= Duration::from_millis(850),
+            "worker-level Retry-After backoff was not enforced: gap={:?}",
+            ts[1].duration_since(ts[0])
+        );
+        assert_eq!(metrics.exported.get(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn otlp_accepts_200_202_204_and_case_insensitive_protobuf_or_empty_body() {
+        let cases = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: Application/X-Protobuf; charset=utf-8\r\nContent-Length: 0\r\n\r\n",
+                true,
+            ),
+            (
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/protobuf\r\nContent-Length: 0\r\n\r\n",
+                true,
+            ),
+            ("HTTP/1.1 204 No Content\r\n\r\n", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n",
+                false,
+            ),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nblah", false),
+        ];
+        for (reply, expect_ok) in cases {
+            let (url, _, _, server) =
+                start_mock_otlp_server(vec![(Duration::ZERO, reply.into())]).await;
+            let cfg = test_config(url, Duration::from_secs(2));
+            let res = send(&cfg, Bytes::new(), 1, Duration::from_secs(2)).await;
+            assert_eq!(
+                matches!(res, Attempt::Accepted { .. }),
+                expect_ok,
+                "unexpected outcome for response: {reply:?}"
+            );
+            server.abort();
+        }
     }
 }

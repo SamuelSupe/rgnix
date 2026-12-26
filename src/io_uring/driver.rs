@@ -25,8 +25,9 @@ const MAX_DRAIN_WAIT: Duration = Duration::from_millis(500);
 pub(crate) const BUF_GROUP_ID: u16 = 0;
 pub(crate) const BUF_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_CONN_RX_BUFFERS: usize = 4;
-const MAX_CONN_RX_OWNED_BYTES: usize = 1024 * 1024;
+const MIN_CONN_RX_OWNED_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_ACCEPT_QUEUE: usize = 64;
+pub(crate) const MAX_ACCEPT_HARD_CAP: usize = 4096;
 
 thread_local! {
     static WORKER_RING: RefCell<Option<Arc<WorkerRing>>> = const { RefCell::new(None) };
@@ -253,9 +254,11 @@ pub(crate) fn probe_kernel(
     mode: Mode,
     net: Mode,
     entries: u32,
+    buf_ring_entries: u16,
     want_zc: bool,
 ) -> Result<ProbeReport> {
-    let n = entries.min(64);
+    let n = entries;
+    let cq_size = entries.saturating_mul(4).clamp(256, 32768);
     let fail = |r: &'static str, msg: String| -> Result<ProbeReport> {
         if mode == Mode::On || net == Mode::On {
             bail!("{msg}");
@@ -265,9 +268,17 @@ pub(crate) fn probe_kernel(
             if net == Mode::Off { "disabled" } else { r },
         ))
     };
-    let (mut ring, single_issuer) = match IoUring::builder().setup_single_issuer().build(n) {
+    let (mut ring, single_issuer) = match IoUring::builder()
+        .setup_cqsize(cq_size)
+        .setup_single_issuer()
+        .build(n)
+    {
         Ok(ring) => (ring, true),
-        Err(_) => match IoUring::new(n) {
+        Err(_) => match IoUring::builder()
+            .setup_cqsize(cq_size)
+            .build(n)
+            .or_else(|_| IoUring::new(n))
+        {
             Ok(ring) => (ring, false),
             Err(e) => {
                 let r = match e.raw_os_error() {
@@ -287,22 +298,29 @@ pub(crate) fn probe_kernel(
     }
     let has = |c| p.is_supported(c);
     let ok = |res: io::Result<IoUring>| res.is_ok();
-    let (buf_ring, recv_multi_ok) = match BufRing::register(&ring.submitter(), 2, BUF_GROUP_ID) {
-        Ok(mut br) => {
-            let recv_ok = has(opcode::RecvMulti::CODE) && probe_recv_multishot(&mut ring, &br);
-            br.unregister(&ring.submitter());
-            (true, recv_ok)
-        }
-        Err(_) => (false, false),
+    let probe_buf_entries = if net == Mode::Off {
+        2
+    } else {
+        buf_ring_entries
     };
+    let (buf_ring, recv_multi_ok, buf_ring_err) =
+        match BufRing::register(&ring.submitter(), probe_buf_entries, BUF_GROUP_ID) {
+            Ok(mut br) => {
+                let recv_ok = has(opcode::RecvMulti::CODE) && probe_recv_multishot(&mut ring, &br);
+                br.unregister(&ring.submitter());
+                (true, recv_ok, None)
+            }
+            Err(e) => (false, false, Some(e)),
+        };
+    let flag_probe_n = entries.min(64);
     let mut r = ProbeReport {
         single_issuer,
-        coop_taskrun: ok(IoUring::builder().setup_coop_taskrun().build(n)),
+        coop_taskrun: ok(IoUring::builder().setup_coop_taskrun().build(flag_probe_n)),
         defer_taskrun: single_issuer
             && ok(IoUring::builder()
                 .setup_single_issuer()
                 .setup_defer_taskrun()
-                .build(n)),
+                .build(flag_probe_n)),
         op_read: has(opcode::Read::CODE),
         op_write: has(opcode::Write::CODE),
         op_fsync: has(opcode::Fsync::CODE),
@@ -346,7 +364,14 @@ pub(crate) fn probe_kernel(
             r.net_reason = "enabled";
             r.send_zc_active = want_zc && r.op_send_zc;
         }
-        Mode::On => bail!("--io-uring-net on requested, but unsupported"),
+        Mode::On => {
+            if let Some(err) = buf_ring_err {
+                bail!(
+                    "--io-uring-net on requested, but provided buffer ring ({buf_ring_entries} entries) failed: {err}"
+                );
+            }
+            bail!("--io-uring-net on requested, but unsupported")
+        }
         Mode::Auto => r.net_reason = "missing_net_support",
     }
     Ok(r)
@@ -386,6 +411,7 @@ impl MultiState {
         res: i32,
         flags: u32,
         more: bool,
+        max_rx_owned_bytes: usize,
         br: &mut Option<BufRing>,
         m: &IoUringMetrics,
         post: &mut PostActions,
@@ -395,7 +421,9 @@ impl MultiState {
         let mut pause = false;
         if is_acc {
             if res >= 0 {
-                if self.events.len() >= MAX_ACCEPT_QUEUE {
+                if self.events.len() >= MAX_ACCEPT_HARD_CAP {
+                    m.accept_drops.inc();
+                    *errs += 1;
                     post.fds.push(res);
                 } else {
                     m.accepts.inc();
@@ -423,7 +451,7 @@ impl MultiState {
             {
                 m.recv_bytes.inc_by(res as u64);
                 if self.pinned >= MAX_CONN_RX_BUFFERS {
-                    if self.owned_bytes.saturating_add(res as usize) > MAX_CONN_RX_OWNED_BYTES {
+                    if self.owned_bytes.saturating_add(res as usize) > max_rx_owned_bytes {
                         self.events.push_back(MultiEvent::RecvErr(libc::ENOMEM));
                     } else {
                         let data = ring.slice(bid, 0, res as usize).to_vec();
@@ -636,6 +664,7 @@ struct RingCore {
     buf_ring: Option<BufRing>,
     slots: SlotTable,
     max_inflight: usize,
+    max_conn_rx_owned_bytes: usize,
     // Separate persistent multishot ops and SendZc NOTIF tails from one-shot ops so idle
     // connections or unacked zerocopy skbs never deadlock worker one-shot I/O.
     inflight_oneshot: usize,
@@ -878,6 +907,7 @@ impl RingCore {
                         res,
                         flags,
                         more,
+                        self.max_conn_rx_owned_bytes,
                         &mut self.buf_ring,
                         m,
                         post,
@@ -1531,16 +1561,28 @@ impl WorkerGuard {
         let ring = b
             .build(cfg.entries)
             .or_else(|_| IoUring::new(cfg.entries))?;
-        let buf_ring = cfg
-            .net_active
-            .then(|| {
-                BufRing::register(&ring.submitter(), cfg.buf_ring_entries, BUF_GROUP_ID)
-                    .inspect_err(|e| log::warn!("io_uring buf ring failed ({e}); disabling net"))
-                    .ok()
-            })
-            .flatten();
+        let buf_ring = if cfg.net_active {
+            match BufRing::register(&ring.submitter(), cfg.buf_ring_entries, BUF_GROUP_ID) {
+                Ok(br) => Some(br),
+                Err(e) if cfg.net_required => {
+                    bail!(
+                        "io_uring network buf ring registration ({} entries) failed under required mode: {e}",
+                        cfg.buf_ring_entries
+                    );
+                }
+                Err(e) => {
+                    log::warn!("io_uring buf ring failed ({e}); disabling net");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let (net_enabled, buf_ring_bgid) =
             (buf_ring.is_some(), buf_ring.as_ref().map(|br| br.bgid));
+        let max_conn_rx_owned_bytes = (cfg.buf_ring_entries as usize)
+            .saturating_mul(BUF_SIZE)
+            .max(MIN_CONN_RX_OWNED_BYTES);
         let afd = unsafe {
             AsyncFd::register_with_interest(RingFd(ring.as_raw_fd()), Interest::READABLE)
         }
@@ -1551,6 +1593,7 @@ impl WorkerGuard {
                 buf_ring,
                 slots: SlotTable::default(),
                 max_inflight: (cfg.entries as usize).saturating_mul(2).max(64),
+                max_conn_rx_owned_bytes,
                 inflight_oneshot: 0,
                 inflight_multi: 0,
                 inflight_cancels: 0,

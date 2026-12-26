@@ -38,12 +38,24 @@ pub(crate) fn translate_hook(
     dispatcher: Option<&config::Config>,
     hook: HookKind,
 ) -> Result<String> {
+    translate_with_config(source, dispatcher, dispatcher.is_some(), hook)
+}
+pub(crate) fn translate_with_config(
+    source: &str,
+    config: Option<&config::Config>,
+    dispatcher: bool,
+    hook: HookKind,
+) -> Result<String> {
     ensure!(source.len() <= 64 * 1024, "XDP source exceeds 64 KiB");
     let entry_name = match hook {
         HookKind::Xdp => "on_xdp",
         HookKind::TcIngress => "on_tc_ingress",
         HookKind::TcEgress => "on_tc_egress",
     };
+    let syncookie_compiled = config.is_some_and(|c| c.syncookie.enabled);
+    let per_cpu_rates_compiled =
+        !dispatcher && config.is_some_and(|c| matches!(c.rate_mode, RateMode::PerCpu));
+    let dispatcher_cfg = if dispatcher { config } else { None };
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("rgl-xdp-compiler".into())
@@ -58,11 +70,11 @@ pub(crate) fn translate_hook(
                     next_local: 0,
                     rate_slots: 0,
                     nodes: 0,
-                    metadata: Metadata { abi: config::ABI, compiler: env!("CARGO_PKG_VERSION").into(), source_sha256: config::digest(source.as_bytes()), rules: vec![], sets: vec![], keyed_rates: false, rate_ids: vec![], hook, dispatcher_config: dispatcher.cloned() },
+                    metadata: Metadata { abi: config::ABI, compiler: env!("CARGO_PKG_VERSION").into(), source_sha256: config::digest(source.as_bytes()), rules: vec![], sets: vec![], keyed_rates: false, rate_ids: vec![], syncookie_compiled, per_cpu_rates_compiled, hook, dispatcher_config: dispatcher_cfg.cloned() },
                     locations, statement: 0, location: (1, 1), hook,
                 };
                 let body = builder.block(&ast[0].body, &BTreeMap::new(), 0)?;
-                let defaults = if let Some(config) = dispatcher {
+                let defaults = if let Some(config) = dispatcher_cfg {
                     ensure!(builder.metadata.sets.is_empty() && config.sets.is_empty(), "dispatcher artifacts use immutable literal CIDRs; dynamic sets require the managed agent");
                     ensure!(config.event_sample_every == 0, "dispatcher artifacts have no managed OTLP consumer");
                     ensure!(
@@ -81,11 +93,19 @@ pub(crate) fn translate_hook(
                         u8::from(config.observe), action(config.malformed), action(config.unsupported), action(config.fragments), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, rate_mode, config::id(format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes()), u8::from(config.syncookie.enabled), config.syncookie.mss, u8::from(config.dynamic_bans.enabled), encap, config.scope.vxlan_port
                     )
                 } else { String::new() };
+                let mut defines = format!(
+                    "#define KEYED_RATES {}\n#define PER_CPU_RATES {}\n",
+                    u8::from(builder.metadata.keyed_rates),
+                    u8::from(per_cpu_rates_compiled),
+                );
+                if syncookie_compiled {
+                    defines.push_str("#define SYNCOOKIE_ENABLED 1\n");
+                }
                 let metadata = serde_json::to_vec(&builder.metadata)?;
                 let metadata = metadata.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
                 Ok(format!(
-                    "{}\n{}\n{defaults}\n#define KEYED_RATES {}\nstatic __always_inline int policy(struct packet *p, const struct settings *cfg) {{\n{body}return 2;\n}}\n{}\nconst u8 SEC(\"rgnix_meta\") metadata[] = {{{metadata}}};\n",
-                    include_str!("packet.c"), include_str!("policy.c"), u8::from(builder.metadata.keyed_rates), include_str!("entry.c")
+                    "{defines}{}\n{}\n{defaults}\nstatic __always_inline int policy(struct packet *p, const struct settings *cfg) {{\n{body}return 2;\n}}\n{}\nconst u8 SEC(\"rgnix_meta\") metadata[] = {{{metadata}}};\n",
+                    include_str!("packet.c"), include_str!("policy.c"), include_str!("entry.c")
                 ))
             })?
             .join()
@@ -431,9 +451,11 @@ impl Builder {
     }
 }
 
+#[allow(dead_code)]
 pub fn compile(source: &str, clang: &Path) -> Result<Vec<u8>> {
     compile_mode(source, clang, None)
 }
+#[allow(dead_code)]
 pub fn compile_mode(
     source: &str,
     clang: &Path,
@@ -441,32 +463,42 @@ pub fn compile_mode(
 ) -> Result<Vec<u8>> {
     compile_hook(source, clang, dispatcher, HookKind::Xdp)
 }
+#[allow(dead_code)]
 pub fn compile_hook(
     source: &str,
     clang: &Path,
     dispatcher: Option<&config::Config>,
     hook: HookKind,
 ) -> Result<Vec<u8>> {
-    let code = translate_hook(source, dispatcher, hook)?;
+    compile_with_config(source, clang, dispatcher, dispatcher.is_some(), hook)
+}
+pub fn compile_with_config(
+    source: &str,
+    clang: &Path,
+    config: Option<&config::Config>,
+    dispatcher: bool,
+    hook: HookKind,
+) -> Result<Vec<u8>> {
+    let code = translate_with_config(source, config, dispatcher, hook)?;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("policy.c");
     let output = directory.path().join("policy.o");
     let errors = directory.path().join("errors");
     std::fs::write(&input, code)?;
-    let mut child = std::process::Command::new(clang)
-        .args([
-            "-target",
-            "bpfel",
-            "-mcpu=v3",
-            "-O2",
-            "-g",
-            "-fdebug-compilation-dir=.",
-            "-Wall",
-            "-Werror",
-            "-Wno-unused-function",
-            "-fno-stack-protector",
-            "-c",
-        ])
+    let mut cmd = std::process::Command::new(clang);
+    cmd.args([
+        "-target",
+        "bpfel",
+        "-mcpu=v3",
+        "-O2",
+        "-g",
+        "-fdebug-compilation-dir=.",
+        "-Wall",
+    ]);
+    #[cfg(test)]
+    cmd.arg("-Werror");
+    let mut child = cmd
+        .args(["-Wno-unused-function", "-fno-stack-protector", "-c"])
         .current_dir(directory.path())
         .arg("policy.c")
         .arg("-o")
@@ -534,12 +566,276 @@ end
             EncapMode::Gre,
             EncapMode::Vxlan,
         ] {
-            let mut cfg = config::Config::default();
-            cfg.scope.encap = encap;
-            cfg.syncookie.enabled = true;
-            let disp = compile_mode(policy, clang, Some(&cfg))
-                .expect("dispatcher XDP eBPF compile must succeed");
-            assert!(disp.starts_with(b"\x7fELF"));
+            for syncookie in [false, true] {
+                let mut cfg = config::Config::default();
+                cfg.scope.encap = encap;
+                cfg.syncookie.enabled = syncookie;
+                let disp = compile_mode(policy, clang, Some(&cfg))
+                    .expect("dispatcher XDP eBPF compile must succeed");
+                assert!(disp.starts_with(b"\x7fELF"));
+                let managed = compile_with_config(policy, clang, Some(&cfg), false, HookKind::Xdp)
+                    .expect("managed XDP eBPF compile must succeed");
+                assert!(managed.starts_with(b"\x7fELF"));
+                // Verify BPF bytecode helper calls:
+                // - Helper #181 (bpf_loop, Linux 5.17+) must NEVER appear.
+                // - Helpers #204..=207 (tcp_raw_*_syncookie, Linux 6.0+) must ONLY appear when syncookie is enabled.
+                for bytes in [&disp, &managed] {
+                    let calls = bpf_helper_calls(bytes);
+                    assert!(
+                        !calls.contains(&181),
+                        "Linux 5.17+ bpf_loop (#181) must not be emitted (encap={encap:?}, syncookie={syncookie})"
+                    );
+                    let has_sc = (204..=207).any(|id| calls.contains(&id));
+                    assert_eq!(
+                        has_sc, syncookie,
+                        "Linux 6.0+ syncookie helper presence mismatch (encap={encap:?}, syncookie={syncookie}, calls={calls:?})"
+                    );
+                }
+            }
         }
+    }
+
+    fn bpf_helper_calls(elf: &[u8]) -> std::collections::BTreeSet<i32> {
+        use object::{Object, ObjectSection};
+        let file = object::File::parse(elf).expect("parse bpf elf");
+        let mut helpers = std::collections::BTreeSet::new();
+        for section in file.sections() {
+            if !section
+                .name()
+                .is_ok_and(|n| n == "xdp" || n.starts_with(".text"))
+            {
+                continue;
+            }
+            let Ok(data) = section.data() else { continue };
+            for insn in data.as_chunks::<8>().0 {
+                // BPF_JMP | BPF_CALL == 0x85; src_reg == 0 means kernel helper call, imm == helper ID.
+                if insn[0] == 0x85 && (insn[1] >> 4) == 0 {
+                    let imm = i32::from_le_bytes([insn[4], insn[5], insn[6], insn[7]]);
+                    helpers.insert(imm);
+                }
+            }
+        }
+        helpers
+    }
+
+    fn elf_map_names(elf: &[u8]) -> std::collections::BTreeSet<String> {
+        use object::{Object, ObjectSection, ObjectSymbol};
+        let file = object::File::parse(elf).expect("parse bpf elf");
+        let Some(maps_idx) = file.section_by_name(".maps").map(|s| s.index()) else {
+            return Default::default();
+        };
+        file.symbols()
+            .filter(|sym| sym.section_index() == Some(maps_idx))
+            .filter_map(|sym| sym.name().ok().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn xdp_optional_rate_maps_are_omitted_unless_keyed_and_per_cpu_enabled() {
+        let clang = Path::new("clang");
+        if std::process::Command::new(clang)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let plain_policy = "function on_xdp() return xdp.pass() end";
+        let keyed_policy = r#"
+function on_xdp()
+  if not xdp.allow("port_lim", "dst_port", 1000, 1000) then
+    return xdp.drop("rl")
+  end
+  return xdp.pass()
+end
+"#;
+        // 1. No keyed limiters + exact mode -> neither rgnix_keys nor rgnix_keys_pcpu nor rgnix_rates_pcpu.
+        let exact_cfg = config::Config::default();
+        let obj1 = compile_with_config(plain_policy, clang, Some(&exact_cfg), false, HookKind::Xdp)
+            .unwrap();
+        let maps1 = elf_map_names(&obj1);
+        assert!(!maps1.contains("rgnix_keys"));
+        assert!(!maps1.contains("rgnix_keys_pcpu"));
+        assert!(!maps1.contains("rgnix_rates_pcpu"));
+
+        // 2. Keyed limiter + exact mode -> rgnix_keys present, rgnix_keys_pcpu absent.
+        let obj2 = compile_with_config(keyed_policy, clang, Some(&exact_cfg), false, HookKind::Xdp)
+            .unwrap();
+        let maps2 = elf_map_names(&obj2);
+        assert!(maps2.contains("rgnix_keys"));
+        assert!(!maps2.contains("rgnix_keys_pcpu"));
+        assert!(!maps2.contains("rgnix_rates_pcpu"));
+
+        // 3. Keyed limiter + per_cpu mode -> both rgnix_keys and rgnix_keys_pcpu present.
+        let pcpu_cfg = config::Config {
+            rate_mode: RateMode::PerCpu,
+            ..Default::default()
+        };
+        let obj3 = compile_with_config(keyed_policy, clang, Some(&pcpu_cfg), false, HookKind::Xdp)
+            .unwrap();
+        let maps3 = elf_map_names(&obj3);
+        assert!(maps3.contains("rgnix_keys"));
+        assert!(maps3.contains("rgnix_keys_pcpu"));
+        assert!(maps3.contains("rgnix_rates_pcpu"));
+    }
+
+    #[test]
+    fn xdp_vxlan_passes_inner_arp_and_non_vxlan_udp_under_tcp_scope() {
+        let clang = Path::new("clang");
+        if std::process::Command::new(clang)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let packet_c = include_str!("packet.c")
+            .replace(
+                "struct xdp_md { u32 data, data_end, data_meta, ingress_ifindex, rx_queue_index, egress_ifindex; };",
+                "struct xdp_md { unsigned long data, data_end, data_meta; u32 ingress_ifindex, rx_queue_index, egress_ifindex; };",
+            )
+            .replace("#define SEC(name) __attribute__((section(name), used))", "#define SEC(name)")
+            .replace(
+                "static void *(*map_lookup)(void *, const void *) = (void *)1;",
+                "static void *host_map_lookup(void *m, const void *k);\nstatic void *(*map_lookup)(void *, const void *) = host_map_lookup;",
+            )
+            .replace(
+                "static u64 (*ktime_ns)(void) = (void *)5;",
+                "static u64 host_ktime_ns(void) { return 1000000000ULL; }\nstatic u64 (*ktime_ns)(void) = host_ktime_ns;",
+            )
+            .replace("u8 *data = (void *)(unsigned long)ctx->data;", "u8 *data = (u8 *)ctx->data;")
+            .replace("u8 *end = (void *)(unsigned long)ctx->data_end;", "u8 *end = (u8 *)ctx->data_end;")
+            .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
+            .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
+        let policy_c = include_str!("policy.c")
+            .replace(
+                "static u32 (*random_u32)(void) = (void *)7;",
+                "static u32 host_rand(void) { return 1; }\nstatic u32 (*random_u32)(void) = host_rand;",
+            )
+            .replace(
+                "static long (*ring_output)(void *, void *, u64, u64) = (void *)130;",
+                "static long host_ring(void *a, void *b, u64 c, u64 d) { (void)a;(void)b;(void)c;(void)d; return 0; }\nstatic long (*ring_output)(void *, void *, u64, u64) = host_ring;",
+            );
+        let entry_c = include_str!("entry.c")
+            .replace(
+                "u8 *data = (void *)(unsigned long)ctx->data;",
+                "u8 *data = (u8 *)ctx->data;",
+            )
+            .replace(
+                "u8 *end = (void *)(unsigned long)ctx->data_end;",
+                "u8 *end = (u8 *)ctx->data_end;",
+            );
+        let harness = format!(
+            r#"
+#include <stdio.h>
+#include <string.h>
+#define KEYED_RATES 0
+#define PER_CPU_RATES 0
+{packet_c}
+{policy_c}
+static struct owner g_owner = {{ .magic = 0x52474e4958584433ULL, .abi_version = 3 }};
+static struct settings g_cfg = {{
+    .observe = 0,
+    .malformed = 1,
+    .unsupported = 1,
+    .fragments = 0,
+    .protocol_count = 1,
+    .protocols = {{ 6 }},
+    .encap_mode = 3,
+    .vxlan_port = 4789,
+}};
+static u64 g_stats[32];
+static struct rule_count g_rules[408];
+static void *host_map_lookup(void *m, const void *k) {{
+    if (m == &rgnix_owner) return &g_owner;
+    if (m == &rgnix_config) return &g_cfg;
+    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 31];
+    if (m == &rgnix_rules) return &g_rules[*(const u32 *)k % 408];
+    return 0;
+}}
+// Default-drop policy for any in-scope packet (except TCP dst_port 443)
+static __always_inline int policy(struct packet *p, const struct settings *cfg) {{
+    (void)cfg;
+    if (p->protocol == 6 && p->ports && p->dst_port == 443) return 2;
+    return 1;
+}}
+{entry_c}
+static int run_pkt(u8 *buf, size_t len) {{
+    struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};
+    return rgnix_xdp(&ctx);
+}}
+int main(void) {{
+    // 1. VXLAN carrying inner ARP (ethertype 0x0806) -> MUST PASS (2), not drop as unsupported!
+    u8 vxlan_arp[14 + 20 + 8 + 8 + 14 + 28] = {{0}};
+    vxlan_arp[12] = 0x08; vxlan_arp[13] = 0x00; // outer IPv4
+    vxlan_arp[14] = 0x45;
+    u16 ip_tot = 20 + 8 + 8 + 14 + 28;
+    vxlan_arp[16] = ip_tot >> 8; vxlan_arp[17] = ip_tot & 0xff;
+    vxlan_arp[23] = 17; // outer UDP
+    u16 udp_len = 8 + 8 + 14 + 28;
+    vxlan_arp[36] = 4789 >> 8; vxlan_arp[37] = 4789 & 0xff; // VXLAN dst port
+    vxlan_arp[38] = udp_len >> 8; vxlan_arp[39] = udp_len & 0xff;
+    vxlan_arp[42] = 0x08; // VXLAN I flag
+    vxlan_arp[42 + 8 + 12] = 0x08; vxlan_arp[42 + 8 + 13] = 0x06; // inner ARP
+    int v_arp = run_pkt(vxlan_arp, sizeof(vxlan_arp));
+
+    // 2. Non-VXLAN UDP (DNS port 53) under encap=vxlan + scope.protocols=[6] -> MUST PASS (2)!
+    u8 dns[14 + 20 + 8 + 12] = {{0}};
+    dns[12] = 0x08; dns[13] = 0x00;
+    dns[14] = 0x45; dns[17] = 20 + 8 + 12; dns[23] = 17;
+    dns[36] = 0; dns[37] = 53; dns[39] = 8 + 12;
+    int v_dns = run_pkt(dns, sizeof(dns));
+
+    // 3. VXLAN carrying inner TCP dst_port 80 -> decapsulated and DROPPED (1) by policy!
+    u8 vxlan_tcp80[14 + 20 + 8 + 8 + 14 + 20 + 20] = {{0}};
+    vxlan_tcp80[12] = 0x08; vxlan_tcp80[13] = 0x00;
+    vxlan_tcp80[14] = 0x45;
+    u16 ip_tot3 = 20 + 8 + 8 + 14 + 20 + 20;
+    vxlan_tcp80[16] = ip_tot3 >> 8; vxlan_tcp80[17] = ip_tot3 & 0xff;
+    vxlan_tcp80[23] = 17;
+    u16 udp_len3 = 8 + 8 + 14 + 20 + 20;
+    vxlan_tcp80[36] = 4789 >> 8; vxlan_tcp80[37] = 4789 & 0xff;
+    vxlan_tcp80[38] = udp_len3 >> 8; vxlan_tcp80[39] = udp_len3 & 0xff;
+    vxlan_tcp80[42] = 0x08;
+    vxlan_tcp80[42 + 8 + 12] = 0x08; vxlan_tcp80[42 + 8 + 13] = 0x00; // inner IPv4
+    vxlan_tcp80[42 + 8 + 14] = 0x45; vxlan_tcp80[42 + 8 + 17] = 40; vxlan_tcp80[42 + 8 + 23] = 6;
+    vxlan_tcp80[42 + 8 + 36] = 0; vxlan_tcp80[42 + 8 + 37] = 80;
+    vxlan_tcp80[42 + 8 + 46] = 0x50;
+    int v_tcp80 = run_pkt(vxlan_tcp80, sizeof(vxlan_tcp80));
+
+    printf("%d %d %d\n", v_arp, v_dns, v_tcp80);
+    return 0;
+}}
+"#
+        );
+        let c_path = dir.path().join("vxlan_test.c");
+        let bin_path = dir.path().join("vxlan_test");
+        std::fs::write(&c_path, harness).unwrap();
+        let compile_out = std::process::Command::new(clang)
+            .args([
+                "-O1",
+                "-Wall",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap();
+        assert!(
+            compile_out.status.success(),
+            "vxlan host test compile failed: {}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+        let run_out = std::process::Command::new(&bin_path).output().unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "2 2 1");
     }
 }

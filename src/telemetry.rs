@@ -21,6 +21,15 @@ use std::{
     },
 };
 
+const DEFAULT_MAX_LABELS: usize = 2048;
+
+fn configured_max_labels() -> usize {
+    std::env::var("RGNIX_TELEMETRY_MAX_LABELS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_MAX_LABELS, |v| v.clamp(128, 65536))
+}
+
 #[derive(Clone, Default)]
 struct LabelRegistry {
     by_kind: HashMap<&'static str, HashSet<String>>,
@@ -44,6 +53,7 @@ pub struct Telemetry {
     unmatched: std::sync::OnceLock<RouteMetrics>,
     labels: ArcSwap<LabelRegistry>,
     labels_write: std::sync::Mutex<()>,
+    max_labels: usize,
     pub healthy: AtomicBool,
     pub ready: AtomicBool,
     pub(crate) listeners_ready: AtomicBool,
@@ -98,6 +108,14 @@ pub struct Telemetry {
 }
 impl Telemetry {
     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
+        Self::with_workers_and_label_limit(otlp, workers, configured_max_labels())
+    }
+
+    fn with_workers_and_label_limit(
+        otlp: crate::otlp::Options,
+        workers: usize,
+        max_labels: usize,
+    ) -> Result<Arc<Self>> {
         use prometheus::*;
         let workers = workers.max(1);
         let registry = Registry::new();
@@ -256,6 +274,7 @@ impl Telemetry {
             unmatched: Default::default(),
             labels: ArcSwap::from_pointee(LabelRegistry::default()),
             labels_write: std::sync::Mutex::new(()),
+            max_labels: max_labels.clamp(128, 65536),
             data_plane,
             healthy: AtomicBool::new(true),
             draining: ig!("rgnix_draining", "Process has begun connection draining"),
@@ -496,6 +515,52 @@ impl Telemetry {
         self.labels.load().total
     }
     #[inline]
+    pub(crate) fn label_limit(&self) -> usize {
+        self.max_labels
+    }
+    /// Prune retired route, backend, and namespace labels on snapshot reload so
+    /// long-running clusters with churning preview/canary releases never exhaust
+    /// the label registry permanently.
+    pub(crate) fn prune_labels_for_snapshot(&self, snapshot: &crate::model::RuntimeSnapshot) {
+        let mut active_routes: HashSet<&str> = HashSet::new();
+        active_routes.insert("_unmatched");
+        let mut active_namespaces: HashSet<&str> = HashSet::new();
+        for host in &snapshot.hosts {
+            for route in &host.routes {
+                active_routes.insert(route.id.as_str());
+                if let Some(ns) = route.namespace.as_deref() {
+                    active_namespaces.insert(ns);
+                }
+                if let Some(tenant) = route.tenant.as_deref() {
+                    active_namespaces.insert(tenant.name.as_str());
+                }
+            }
+        }
+        let mut active_backends: HashSet<&str> =
+            snapshot.backends.keys().map(String::as_str).collect();
+        active_backends.insert("-");
+
+        let _guard = self.labels_write.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.labels.load();
+        if current.total == 0 {
+            return;
+        }
+        let mut next = (**current).clone();
+        if let Some(routes) = next.by_kind.get_mut("route") {
+            routes.retain(|v| active_routes.contains(v.as_str()));
+        }
+        if let Some(backends) = next.by_kind.get_mut("backend") {
+            backends.retain(|v| active_backends.contains(v.as_str()));
+        }
+        if let Some(namespaces) = next.by_kind.get_mut("namespace") {
+            namespaces.retain(|v| active_namespaces.contains(v.as_str()));
+        }
+        next.total = next.by_kind.values().map(HashSet::len).sum();
+        if next.total != current.total {
+            self.labels.store(Arc::new(next));
+        }
+    }
+    #[inline]
     pub(crate) fn label<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
         let label = self.resolve_label(kind, value);
         if label != value {
@@ -527,7 +592,7 @@ impl Telemetry {
         {
             return value;
         }
-        if current.total < 2048 {
+        if current.total < self.max_labels {
             let mut next = (**current).clone();
             if next
                 .by_kind
@@ -684,6 +749,68 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn label_registry_prunes_retired_labels_on_reload_and_respects_custom_limit() {
+        let telemetry = Telemetry::with_workers_and_label_limit(
+            crate::otlp::Options {
+                otlp_logs_endpoint: None,
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: 0.0,
+            },
+            2,
+            256,
+        )
+        .unwrap();
+        assert_eq!(telemetry.label_limit(), 256);
+
+        // Simulate 10 reloads of 100 ephemeral preview routes each (1000 cumulative > 256 cap).
+        for round in 0..10 {
+            let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+            let mut routes = Vec::new();
+            for i in 0..100 {
+                let id = format!("preview-g{round}-r{i}");
+                routes.push(Arc::new(crate::model::Route {
+                    metrics: Default::default(),
+                    id,
+                    namespace: Some(format!("ns-{round}")),
+                    tenant: None,
+                    rollout: None,
+                    matcher: crate::model::PathMatch::NginxPrefix("/".into()),
+                    action: crate::model::Action::Return {
+                        status: 200,
+                        text: "ok".into(),
+                    },
+                    settings: Default::default(),
+                    script: None,
+                    plugin_config: None,
+                    allowed_backends: Default::default(),
+                }));
+            }
+            snap.hosts.push(crate::model::VirtualHost {
+                listener: "127.0.0.1:8080".parse().unwrap(),
+                names: vec![String::new()],
+                default: true,
+                ingress: false,
+                routes,
+                rewrites: vec![],
+            });
+            telemetry.prune_labels_for_snapshot(&snap);
+            for i in 0..100 {
+                let id = format!("preview-g{round}-r{i}");
+                assert_eq!(
+                    telemetry.label("route", &id),
+                    id,
+                    "active route after reload pruning must never collapse to _overflow"
+                );
+            }
+            assert_eq!(
+                telemetry.label("namespace", &format!("ns-{round}")),
+                format!("ns-{round}")
+            );
+            assert!(telemetry.label_count() <= 105);
+        }
     }
 
     #[ignore]

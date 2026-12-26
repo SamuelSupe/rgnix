@@ -90,19 +90,20 @@ impl Options {
             variable(&exporter)?.is_none_or(|v| v == "otlp"),
             "{exporter} must be otlp or none"
         );
-        ensure!(
-            signal_variable("PROTOCOL")?.is_none_or(|v| v == "http/protobuf"),
-            "OTLP {name} supports only http/protobuf; use a Collector for other transports"
-        );
-        let timeout = Duration::from_millis(number(
+        validate_protocol(
+            variable(&format!("OTEL_EXPORTER_OTLP_{upper}_PROTOCOL"))?.as_deref(),
+            variable("OTEL_EXPORTER_OTLP_PROTOCOL")?.as_deref(),
+            name,
+        )?;
+        let timeout = Duration::from_millis(number_clamped(
             signal_variable("TIMEOUT")?,
             &format!("OTEL_EXPORTER_OTLP_{upper}_TIMEOUT"),
             5000,
             1,
-            30000,
+            300_000,
         )? as u64);
         let mut headers = HeaderMap::new();
-        for (name, value) in pairs(signal_variable("HEADERS")?, "OTLP headers", 8192)? {
+        for (name, value) in pairs(signal_variable("HEADERS")?, "OTLP headers", 8192, 64, false)? {
             let name =
                 HeaderName::from_bytes(name.as_bytes()).context("invalid OTLP header name")?;
             ensure!(
@@ -126,10 +127,12 @@ impl Options {
         let mut builder = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
             .connect_timeout(timeout)
             .timeout(timeout)
             .user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION")));
+        if !proxy_env_configured() {
+            builder = builder.no_proxy();
+        }
         if let Some(path) = signal_variable("CERTIFICATE")? {
             let mut file =
                 std::fs::File::open(path).context("cannot open OTLP CA certificate file")?;
@@ -151,6 +154,8 @@ impl Options {
             variable("OTEL_RESOURCE_ATTRIBUTES")?,
             "OTEL_RESOURCE_ATTRIBUTES",
             1024,
+            128,
+            true,
         )?;
         resource
             .entry("service.name".into())
@@ -162,30 +167,30 @@ impl Options {
             ensure!(name.len() <= 1024, "OTEL_SERVICE_NAME exceeds 1024 bytes");
             resource.insert("service.name".into(), name);
         }
-        let capacity = number(
+        let capacity = number_clamped(
             variable(&format!("{batch_prefix}_MAX_QUEUE_SIZE"))?,
             &format!("{batch_prefix}_MAX_QUEUE_SIZE"),
             2048,
             1,
-            16384,
+            65536,
         )?;
-        let batch_size = number(
+        let batch_size = number_clamped(
             variable(&format!("{batch_prefix}_MAX_EXPORT_BATCH_SIZE"))?,
             &format!("{batch_prefix}_MAX_EXPORT_BATCH_SIZE"),
             256,
             1,
-            512,
+            4096,
         )?;
         ensure!(
             batch_size <= capacity,
             "OTLP batch size must not exceed queue size"
         );
-        let interval = Duration::from_millis(number(
+        let interval = Duration::from_millis(number_clamped(
             variable(&format!("{batch_prefix}_SCHEDULE_DELAY"))?,
             &format!("{batch_prefix}_SCHEDULE_DELAY"),
             1000,
             1,
-            60000,
+            300_000,
         )? as u64);
         Ok(Some(Config {
             signal,
@@ -221,6 +226,55 @@ fn endpoint_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn proxy_env_configured() -> bool {
+    if env::var("RGNIX_OTLP_NO_PROXY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        return false;
+    }
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| env::var(name).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn validate_protocol(
+    signal_proto: Option<&str>,
+    generic_proto: Option<&str>,
+    signal_name: &str,
+) -> Result<()> {
+    if let Some(proto) = signal_proto {
+        ensure!(
+            proto.trim().eq_ignore_ascii_case("http/protobuf"),
+            "OTLP {signal_name} supports only http/protobuf; use a Collector for other transports"
+        );
+        return Ok(());
+    }
+    if let Some(proto) = generic_proto {
+        let trimmed = proto.trim();
+        if trimmed.eq_ignore_ascii_case("http/protobuf") {
+            return Ok(());
+        }
+        if trimmed.eq_ignore_ascii_case("grpc") {
+            log::warn!(
+                "OTEL_EXPORTER_OTLP_PROTOCOL=grpc is unsupported for OTLP {signal_name}; falling back to http/protobuf"
+            );
+            return Ok(());
+        }
+        anyhow::bail!(
+            "OTLP {signal_name} supports only http/protobuf; use a Collector for other transports"
+        );
+    }
+    Ok(())
+}
+
 fn variable(name: &str) -> Result<Option<String>> {
     match env::var(name) {
         Ok(value) if value.is_empty() => Ok(None),
@@ -229,7 +283,7 @@ fn variable(name: &str) -> Result<Option<String>> {
         Err(_) => anyhow::bail!("{name} must be UTF-8"),
     }
 }
-fn number(
+fn number_clamped(
     value: Option<String>,
     name: &str,
     default: usize,
@@ -238,19 +292,40 @@ fn number(
 ) -> Result<usize> {
     let value = match value {
         Some(value) => value
-            .parse()
+            .trim()
+            .parse::<usize>()
             .with_context(|| format!("{name} must be an integer"))?,
         None => default,
     };
-    ensure!((min..=max).contains(&value), "{name} must be {min}..{max}");
+    ensure!(value >= min, "{name} must be >= {min}");
+    if value > max {
+        log::warn!("{name}={value} exceeds maximum {max}; clamping to {max}");
+        return Ok(max);
+    }
     Ok(value)
 }
-fn pairs(value: Option<String>, name: &str, max_value: usize) -> Result<BTreeMap<String, String>> {
+fn pairs(
+    value: Option<String>,
+    name: &str,
+    max_value: usize,
+    max_entries: usize,
+    truncate_excess: bool,
+) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
     if let Some(value) = value {
-        ensure!(value.len() <= 16384, "{name} exceeds 16 KiB");
-        for (index, item) in value.split(',').enumerate() {
-            ensure!(index < 32, "{name} exceeds 32 entries");
+        ensure!(value.len() <= 32768, "{name} exceeds 32 KiB");
+        for item in value.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if entries.len() >= max_entries {
+                if truncate_excess {
+                    log::warn!("{name} exceeds {max_entries} entries; ignoring additional items");
+                    break;
+                }
+                anyhow::bail!("{name} exceeds {max_entries} entries");
+            }
             let (key, value) = item
                 .split_once('=')
                 .with_context(|| format!("{name} requires key=value pairs"))?;
@@ -267,4 +342,88 @@ fn pairs(value: Option<String>, name: &str, max_value: usize) -> Result<BTreeMap
         }
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otlp_config_tolerates_trailing_commas_many_attributes_and_clamps_operator_ranges() {
+        let parsed = pairs(
+            Some("k8s.pod.name=edge-0, k8s.namespace.name=prod, ,".into()),
+            "OTEL_RESOURCE_ATTRIBUTES",
+            1024,
+            128,
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["k8s.pod.name"], "edge-0");
+        assert_eq!(parsed["k8s.namespace.name"], "prod");
+
+        // Standard OTel Operator clusters routinely inject >32 resource attributes.
+        let many = (0..50)
+            .map(|i| format!("attr.{i}=val{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+            + ",";
+        let parsed_many = pairs(Some(many), "OTEL_RESOURCE_ATTRIBUTES", 1024, 128, true).unwrap();
+        assert_eq!(parsed_many.len(), 50);
+
+        // High OTel Operator numeric env values accept or clamp cleanly instead of crash-looping.
+        assert_eq!(
+            number_clamped(
+                Some("60000".into()),
+                "OTEL_EXPORTER_OTLP_TIMEOUT",
+                5000,
+                1,
+                300_000
+            )
+            .unwrap(),
+            60000
+        );
+        assert_eq!(
+            number_clamped(
+                Some("999999".into()),
+                "OTEL_EXPORTER_OTLP_TIMEOUT",
+                5000,
+                1,
+                300_000
+            )
+            .unwrap(),
+            300_000
+        );
+        assert_eq!(
+            number_clamped(
+                Some("32768".into()),
+                "OTEL_BLRP_MAX_QUEUE_SIZE",
+                2048,
+                1,
+                65536
+            )
+            .unwrap(),
+            32768
+        );
+        assert_eq!(
+            number_clamped(
+                Some("1024".into()),
+                "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE",
+                256,
+                1,
+                4096
+            )
+            .unwrap(),
+            1024
+        );
+        assert!(
+            number_clamped(Some("0".into()), "OTEL_BLRP_MAX_QUEUE_SIZE", 2048, 1, 65536).is_err()
+        );
+
+        // Signal-specific grpc still fails, generic OTel Operator grpc warns & falls back.
+        assert!(validate_protocol(Some("grpc"), None, "logs").is_err());
+        assert!(validate_protocol(Some("HTTP/Protobuf"), None, "logs").is_ok());
+        assert!(validate_protocol(None, Some("grpc"), "logs").is_ok());
+        assert!(validate_protocol(None, Some("bogus"), "logs").is_err());
+    }
 }

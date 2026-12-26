@@ -7,7 +7,7 @@ use prometheus::{
     proto::{self, Metric, MetricFamily, MetricType},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
@@ -20,6 +20,93 @@ use std::{
 
 const LOG_SHARDS: usize = 8;
 const SHARD_CAPACITY: usize = 512;
+const TOTAL_CAPACITY: usize = LOG_SHARDS * SHARD_CAPACITY;
+const DEFAULT_MAX_OPEN_FILES: usize = 256;
+const BG_QUEUE_CAPACITY: usize = 256;
+const BG_OVERFLOW_MAX: usize = 1024;
+
+fn configured_max_open_files() -> usize {
+    std::env::var("RGNIX_LOG_MAX_OPEN_FILES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_MAX_OPEN_FILES, |v| v.clamp(16, 65536))
+}
+
+struct LruFiles {
+    entries: HashMap<PathBuf, (FileSink, u64)>,
+    order: BTreeMap<u64, PathBuf>,
+    seq: u64,
+    max_open: usize,
+}
+
+impl LruFiles {
+    fn new(max_open: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            seq: 0,
+            max_open: max_open.max(1),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn touch_mut(&mut self, path: &PathBuf) -> Option<&mut FileSink> {
+        let next = self.next_seq();
+        let (sink, old_seq) = self.entries.get_mut(path)?;
+        let prev = *old_seq;
+        *old_seq = next;
+        self.order.remove(&prev);
+        self.order.insert(next, path.clone());
+        Some(sink)
+    }
+
+    fn insert(&mut self, path: PathBuf, file: FileSink) {
+        if let Some((_, old_seq)) = self.entries.remove(&path) {
+            self.order.remove(&old_seq);
+        }
+        while self.entries.len() >= self.max_open {
+            let Some((&oldest_seq, _)) = self.order.first_key_value() else {
+                break;
+            };
+            if let Some(victim_path) = self.order.remove(&oldest_seq)
+                && let Some((mut victim, _)) = self.entries.remove(&victim_path)
+            {
+                let _ = victim.flush();
+            }
+        }
+        let seq = self.next_seq();
+        self.order.insert(seq, path.clone());
+        self.entries.insert(path, (file, seq));
+    }
+
+    fn remove(&mut self, path: &PathBuf) {
+        if let Some((_, seq)) = self.entries.remove(path) {
+            self.order.remove(&seq);
+        }
+    }
+
+    fn get_mut_no_touch(&mut self, path: &PathBuf) -> Option<&mut FileSink> {
+        self.entries.get_mut(path).map(|(sink, _)| sink)
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&PathBuf, &mut FileSink)> {
+        self.entries.iter_mut().map(|(p, (sink, _))| (p, sink))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, path: &PathBuf) -> bool {
+        self.entries.contains_key(path)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -44,6 +131,7 @@ impl LogShard {
 
 struct LogQueue {
     shards: [LogShard; LOG_SHARDS],
+    total_pending: AtomicUsize,
     open: AtomicBool,
     notified: AtomicBool,
     reopen: Arc<AtomicBool>,
@@ -54,6 +142,7 @@ impl LogQueue {
     fn new(reopen: Arc<AtomicBool>) -> Self {
         Self {
             shards: std::array::from_fn(|_| LogShard::new()),
+            total_pending: AtomicUsize::new(0),
             open: AtomicBool::new(true),
             notified: AtomicBool::new(false),
             reopen,
@@ -72,17 +161,11 @@ impl LogQueue {
     fn has_work(&self) -> bool {
         self.reopen.load(Ordering::SeqCst)
             || !self.open.load(Ordering::SeqCst)
-            || self
-                .shards
-                .iter()
-                .any(|s| s.pending.load(Ordering::SeqCst) > 0)
+            || self.total_pending.load(Ordering::SeqCst) > 0
     }
 
     fn total_pending(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.pending.load(Ordering::Relaxed))
-            .sum()
+        self.total_pending.load(Ordering::Relaxed)
     }
 }
 
@@ -225,14 +308,31 @@ impl FileLogs {
             self.metrics.drop_record(kind);
             return;
         }
+        // Share the 4096-record total queue budget dynamically across active workers
+        // while strictly bounding process-wide pending records to <= TOTAL_CAPACITY.
+        let mut cur = self.queue.total_pending.load(Ordering::Acquire);
+        loop {
+            if cur >= TOTAL_CAPACITY {
+                self.metrics.drop_record(kind);
+                return;
+            }
+            match self.queue.total_pending.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         let idx = crate::telemetry::sharded::worker_slot() & (LOG_SHARDS - 1);
         let shard = &self.queue.shards[idx];
         {
             let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.queue.open.load(Ordering::Acquire)
-                || shard.pending.load(Ordering::Acquire) >= SHARD_CAPACITY
-            {
+            if !self.queue.open.load(Ordering::Acquire) {
                 drop(q);
+                self.queue.total_pending.fetch_sub(1, Ordering::Release);
                 self.metrics.drop_record(kind);
                 return;
             }
@@ -275,7 +375,7 @@ impl Drop for FileLogs {
 fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
     // Dedicated bounded background worker for archive gzip compression and pruning so
     // rotating a large log file never stalls the main `file-logs` writer thread across vhosts.
-    let (bg_tx, bg_rx) = mpsc::sync_channel::<(PathBuf, PathBuf, bool, usize)>(16);
+    let (bg_tx, bg_rx) = mpsc::sync_channel::<(PathBuf, PathBuf, bool, usize)>(BG_QUEUE_CAPACITY);
     let bg_metrics = metrics.clone();
     let bg_worker = std::thread::Builder::new()
         .name("file-logs-bg".into())
@@ -291,37 +391,53 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
             }
         })
         .ok();
-    let mut files: HashMap<PathBuf, FileSink> = HashMap::new();
+    let mut bg_overflow: VecDeque<(PathBuf, PathBuf, bool, usize)> = VecDeque::new();
+    let mut files = LruFiles::new(configured_max_open_files());
     let mut warning = None;
     let mut drained: VecDeque<(PathBuf, String, Kind)> = VecDeque::with_capacity(SHARD_CAPACITY);
     let mut dirty: Vec<PathBuf> = Vec::with_capacity(16);
 
+    let drain_bg_overflow = |bg_overflow: &mut VecDeque<(PathBuf, PathBuf, bool, usize)>| {
+        if bg_worker.is_none() {
+            return;
+        }
+        while let Some(job) = bg_overflow.pop_front() {
+            match bg_tx.try_send(job) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(job)) => {
+                    bg_overflow.push_front(job);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    bg_overflow.clear();
+                    break;
+                }
+            }
+        }
+    };
+
     let process_batch = |batch: &mut VecDeque<(PathBuf, String, Kind)>,
-                         files: &mut HashMap<PathBuf, FileSink>,
+                         files: &mut LruFiles,
                          dirty: &mut Vec<PathBuf>,
+                         bg_overflow: &mut VecDeque<(PathBuf, PathBuf, bool, usize)>,
                          warning: &mut Option<Instant>,
                          current_policy: &Rotation| {
         dirty.clear();
         for (path, line, kind) in batch.drain(..) {
-            if !files.contains_key(&path) {
-                if files.len() >= 128 {
-                    for f in files.values_mut() {
-                        let _ = f.flush();
-                    }
-                    files.clear();
-                }
-                match FileSink::open(&path, current_policy) {
+            let file = match files.touch_mut(&path) {
+                Some(file) => file,
+                None => match FileSink::open(&path, current_policy) {
                     Ok(file) => {
                         files.insert(path.clone(), file);
+                        files.get_mut_no_touch(&path).unwrap()
                     }
                     Err(e) => {
                         report(&metrics, warning, "open", &path, &e);
                         metrics.drop_record(kind);
                         continue;
                     }
-                }
-            }
-            let file = files.get_mut(&path).unwrap();
+                },
+            };
             file.set_policy(current_policy);
             match file.rotate_if_needed(&path, line.len() + 1) {
                 Ok(Some(archive)) => {
@@ -332,9 +448,34 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                         current_policy.gzip,
                         current_policy.keep,
                     );
-                    if (bg_worker.is_none() || bg_tx.try_send(job).is_err())
-                        && let Err(e) = rotation::prune(&path, current_policy.keep)
-                    {
+                    if bg_worker.is_some() {
+                        if bg_overflow.is_empty() {
+                            match bg_tx.try_send(job) {
+                                Ok(()) => {}
+                                Err(mpsc::TrySendError::Full(job)) => {
+                                    bg_overflow.push_back(job);
+                                }
+                                Err(mpsc::TrySendError::Disconnected((p, _, _, keep))) => {
+                                    if let Err(e) = rotation::prune(&p, keep) {
+                                        report(&metrics, warning, "cleanup", &p, &e);
+                                    }
+                                }
+                            }
+                        } else if bg_overflow.len() < BG_OVERFLOW_MAX {
+                            bg_overflow.push_back(job);
+                        } else {
+                            report(
+                                &metrics,
+                                warning,
+                                "compress",
+                                &path,
+                                &std::io::Error::other("background gzip queue overflow"),
+                            );
+                            if let Err(e) = rotation::prune(&path, current_policy.keep) {
+                                report(&metrics, warning, "cleanup", &path, &e);
+                            }
+                        }
+                    } else if let Err(e) = rotation::prune(&path, current_policy.keep) {
                         report(&metrics, warning, "cleanup", &path, &e);
                     }
                 }
@@ -350,7 +491,7 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
             }
         }
         for path in dirty.drain(..) {
-            if let Some(file) = files.get_mut(&path)
+            if let Some(file) = files.get_mut_no_touch(&path)
                 && let Err(e) = file.flush()
             {
                 report(&metrics, warning, "write", &path, &e);
@@ -360,9 +501,10 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
     };
 
     loop {
+        drain_bg_overflow(&mut bg_overflow);
         if queue.reopen.swap(false, Ordering::AcqRel) {
             let current_policy = policy.load();
-            for (path, file) in &mut files {
+            for (path, file) in files.iter_mut() {
                 match FileSink::open(path, &current_policy) {
                     Ok(new) => {
                         *file = new;
@@ -396,10 +538,12 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                 &mut drained,
                 &mut files,
                 &mut dirty,
+                &mut bg_overflow,
                 &mut warning,
                 &current_policy,
             );
             shard.pending.fetch_sub(count, Ordering::Release);
+            queue.total_pending.fetch_sub(count, Ordering::Release);
         }
         if any {
             continue;
@@ -420,10 +564,12 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                         &mut drained,
                         &mut files,
                         &mut dirty,
+                        &mut bg_overflow,
                         &mut warning,
                         &current_policy,
                     );
                     shard.pending.fetch_sub(count, Ordering::Release);
+                    queue.total_pending.fetch_sub(count, Ordering::Release);
                 }
             }
             break;
@@ -431,6 +577,13 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
         queue.notified.store(false, Ordering::SeqCst);
         if !queue.has_work() {
             std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+    if bg_worker.is_some() {
+        while let Some(job) = bg_overflow.pop_front() {
+            if bg_tx.send(job).is_err() {
+                break;
+            }
         }
     }
     drop(bg_tx);
@@ -526,6 +679,71 @@ mod tests {
             "overflow must drop when writer is blocked"
         );
         // Open reader before shutdown so worker unblocks and drains cleanly, then close keepalive for EOF.
+        let mut drain_file = std::fs::File::open(&fifo).unwrap();
+        let drainer = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = drain_file.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        logs.shutdown();
+        drop(_keepalive);
+        let _ = drainer.join();
+    }
+
+    #[test]
+    fn lru_fd_cache_evicts_only_oldest_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Rotation::default();
+        let mut cache = LruFiles::new(3);
+        let p0 = dir.path().join("v0.log");
+        let p1 = dir.path().join("v1.log");
+        let p2 = dir.path().join("v2.log");
+        let p3 = dir.path().join("v3.log");
+        cache.insert(p0.clone(), FileSink::open(&p0, &policy).unwrap());
+        cache.insert(p1.clone(), FileSink::open(&p1, &policy).unwrap());
+        cache.insert(p2.clone(), FileSink::open(&p2, &policy).unwrap());
+        // Touch p0 so p1 becomes the LRU entry.
+        assert!(cache.touch_mut(&p0).is_some());
+        cache.insert(p3.clone(), FileSink::open(&p3, &policy).unwrap());
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains_key(&p0), "hot file p0 must stay cached");
+        assert!(!cache.contains_key(&p1), "LRU file p1 must be evicted");
+        assert!(cache.contains_key(&p2));
+        assert!(cache.contains_key(&p3));
+    }
+
+    #[test]
+    fn single_active_worker_uses_shared_4096_queue_capacity_without_512_cliff() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("shared.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let _keepalive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let registry = Registry::new();
+        let dropped = IntCounter::new("test_shared_cap_dropped", "dropped").unwrap();
+        let logs = FileLogs::start(&registry, dropped.clone()).unwrap();
+
+        // Register a single worker slot and burst 2000 records (> old 512 per-shard cap).
+        crate::telemetry::sharded::register_worker(0);
+        let big = "y".repeat(4096);
+        for _ in 0..2000 {
+            logs.access(fifo.clone(), big.clone());
+        }
+        assert_eq!(
+            dropped.get(),
+            0,
+            "single active worker must burst past 512 using shared 4096 queue budget"
+        );
+        assert!(logs.queue.total_pending() <= TOTAL_CAPACITY);
+
         let mut drain_file = std::fs::File::open(&fifo).unwrap();
         let drainer = std::thread::spawn(move || {
             use std::io::Read;

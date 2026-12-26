@@ -12,12 +12,14 @@ pub trait BackgroundService: Send + Sync {
 pub(crate) struct Service {
     pub name: String,
     pub threads: Option<usize>,
+    pub use_io_uring: bool,
     pub task: Box<dyn BackgroundService>,
 }
 pub(crate) fn background_service(name: &str, task: impl BackgroundService + 'static) -> Service {
     Service {
         name: format!("BG {name}"),
-        threads: None,
+        threads: Some(1),
+        use_io_uring: false,
         task: Box::new(task),
     }
 }

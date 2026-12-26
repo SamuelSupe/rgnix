@@ -47,6 +47,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+pub(crate) fn max_admission_concurrency() -> usize {
+    std::env::var("RGNIX_MAX_ADMISSION_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(32, |v| v.clamp(1, 512))
+}
+
 pub struct Shared {
     shared_id: u64,
     pub(crate) hyper_admission: Arc<crate::proxy::hyper::admission::Admission>,
@@ -145,6 +152,9 @@ pub struct Limits {
     pub max_upload_temp_bytes: u64,
     #[arg(long, default_value_t = 32)]
     pub max_plugin_instances: usize,
+    /// Maximum concurrent background traffic mirror requests process-wide.
+    #[arg(long, env = "RGNIX_MAX_MIRRORS", default_value_t = 64)]
+    pub max_mirrors: usize,
     #[arg(long, default_value_t = 3)]
     pub upstream_max_fails: usize,
     #[arg(long, default_value_t = 10)]
@@ -188,6 +198,53 @@ pub struct Limits {
     #[command(flatten)]
     pub ebpf: crate::xdp::handoff::EbpfHandoffArgs,
 }
+#[cfg(test)]
+impl Limits {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            engine: EngineOptions {
+                engine: Some(Engine::Hyper),
+            },
+            hyper_max_connections: 1024,
+            hyper_max_connections_per_ip: 0,
+            hyper_max_connections_per_listener: 0,
+            hyper_max_handshakes: 0,
+            hyper_max_handshakes_per_ip: 0,
+            hyper_worker_stall_timeout_seconds: 5,
+            hyper_wakeup_probe: false,
+            #[cfg(feature = "http3")]
+            hyper_http3: false,
+            drain_file: None,
+            shutdown_grace_seconds: 5,
+            shutdown_timeout_seconds: 25,
+            report_replicas: false,
+            tenant_policy_file: None,
+            rollout_metrics_file: None,
+            threads: 1,
+            upstream_keepalive_pool_size: 16,
+            max_inflight: 64,
+            max_upload_temp_bytes: 0,
+            max_plugin_instances: 8,
+            max_mirrors: 64,
+            upstream_max_fails: 1,
+            upstream_fail_timeout_secs: 60,
+            require_pqc: false,
+            io_uring: crate::io_uring::Mode::Auto,
+            io_uring_entries: 1024,
+            io_uring_net: crate::io_uring::Mode::Off,
+            io_uring_buf_ring_entries: 256,
+            io_uring_send_zc: false,
+            max_tarpit_concurrent: crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
+            taint_table_capacity: crate::defense::taint::DEFAULT_TAINT_CAPACITY,
+            defense_gossip_bind: None,
+            defense_gossip_port: crate::defense::gossip::DEFAULT_GOSSIP_PORT,
+            defense_gossip_peers: vec![],
+            defense_gossip_secret_file: None,
+            ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
+        }
+    }
+}
+
 pub enum Source {
     File(PathBuf),
     Ingress(ingress::Options),
@@ -280,46 +337,7 @@ impl Shared {
 
     #[cfg(test)]
     pub(crate) fn for_test_plugins(mut snapshot: RuntimeSnapshot, max_plugins: usize) -> Arc<Self> {
-        let limits = Limits {
-            engine: EngineOptions {
-                engine: Some(Engine::Hyper),
-            },
-            hyper_max_connections: 1024,
-            hyper_max_connections_per_ip: 0,
-            hyper_max_connections_per_listener: 0,
-            hyper_max_handshakes: 0,
-            hyper_max_handshakes_per_ip: 0,
-            hyper_worker_stall_timeout_seconds: 5,
-            hyper_wakeup_probe: false,
-            #[cfg(feature = "http3")]
-            hyper_http3: false,
-            drain_file: None,
-            shutdown_grace_seconds: 5,
-            shutdown_timeout_seconds: 25,
-            report_replicas: false,
-            tenant_policy_file: None,
-            rollout_metrics_file: None,
-            threads: 1,
-            upstream_keepalive_pool_size: 16,
-            max_inflight: 64,
-            max_upload_temp_bytes: 0,
-            max_plugin_instances: 8,
-            upstream_max_fails: 1,
-            upstream_fail_timeout_secs: 60,
-            require_pqc: false,
-            io_uring: crate::io_uring::Mode::Auto,
-            io_uring_entries: 1024,
-            io_uring_net: crate::io_uring::Mode::Off,
-            io_uring_buf_ring_entries: 256,
-            io_uring_send_zc: false,
-            max_tarpit_concurrent: crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
-            taint_table_capacity: crate::defense::taint::DEFAULT_TAINT_CAPACITY,
-            defense_gossip_bind: None,
-            defense_gossip_port: crate::defense::gossip::DEFAULT_GOSSIP_PORT,
-            defense_gossip_peers: vec![],
-            defense_gossip_secret_file: None,
-            ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
-        };
+        let limits = Limits::for_test();
         let telemetry = Telemetry::with_workers(
             crate::otlp::Options {
                 otlp_logs_endpoint: None,
@@ -598,7 +616,9 @@ impl Shared {
             }
         }
         snapshot.hyper.as_ref().unwrap().commit_zone_configs();
-        self.snapshot.store(Arc::new(snapshot));
+        let committed = Arc::new(snapshot);
+        self.telemetry.prune_labels_for_snapshot(&committed);
+        self.snapshot.store(committed);
         self.snapshot_seq.fetch_add(1, Ordering::Release);
         self.rcu.advance_and_retire(current);
         self.telemetry.reloads.inc();
@@ -872,6 +892,10 @@ pub fn serve(
         limits.max_plugin_instances > 0 && limits.max_plugin_instances <= limits.max_inflight,
         "max-plugin-instances must be 1..max-inflight"
     );
+    ensure!(
+        (1..=65536).contains(&limits.max_mirrors),
+        "max-mirrors must be 1..65536"
+    );
     #[cfg(feature = "http3")]
     let http3_listeners: std::collections::BTreeSet<_> = snapshot
         .listeners
@@ -890,7 +914,7 @@ pub fn serve(
         .collect();
     #[cfg(feature = "http3")]
     let http3_shards = http3_listeners.len()
-        * (1 + (if threads > 1 { threads } else { 0 }) + (16 / threads).clamp(1, 2));
+        * (1 + (if threads > 1 { threads } else { 0 }) + host::http3_blocking_threads(threads));
     #[cfg(not(feature = "http3"))]
     let http3_shards = 0;
     let metric_workers = snapshot.listeners.len() * threads + http3_shards;
@@ -901,9 +925,11 @@ pub fn serve(
         io_uring_report.net_available,
         io_uring_report.net_reason,
     );
-    let io_uring = crate::io_uring::RuntimeConfig::from_probe(
+    let io_uring = crate::io_uring::RuntimeConfig::from_probe_with_modes(
         limits.io_uring_entries,
         limits.io_uring_buf_ring_entries,
+        limits.io_uring,
+        limits.io_uring_net,
         io_uring_report,
     );
     ensure!(
@@ -1032,9 +1058,9 @@ pub fn serve(
         traffic: Arc::new(crate::traffic::Limiter::default()),
         tenants: Default::default(),
         rollouts: Default::default(),
-        mirrors: Arc::new(tokio::sync::Semaphore::new(16)),
+        mirrors: Arc::new(tokio::sync::Semaphore::new(limits.max_mirrors)),
         simulations: Arc::new(tokio::sync::Semaphore::new(2)),
-        admission_validations: Arc::new(tokio::sync::Semaphore::new(8)),
+        admission_validations: Arc::new(tokio::sync::Semaphore::new(max_admission_concurrency())),
         controls,
         metric_results: Mutex::new(Default::default()),
         publication: Mutex::new(publication),
@@ -1090,10 +1116,12 @@ pub fn serve(
                     listener.address.port() != 0,
                     "HTTP/3 needs a fixed UDP port"
                 );
-                server.add_service(background_service(
+                let mut h3_service = background_service(
                     &format!("http3-{}", listener.address),
                     crate::proxy::hyper::h3::Listener::bind(shared.clone(), &listener, &limits)?,
-                ));
+                );
+                h3_service.threads = Some(limits.threads);
+                server.add_service(h3_service);
             }
             for worker in crate::proxy::hyper::Listener::bind(shared.clone(), &listener, &limits)? {
                 let mut service = background_service(
@@ -1101,6 +1129,7 @@ pub fn serve(
                     worker,
                 );
                 service.threads = Some(1);
+                service.use_io_uring = true;
                 server.add_service(service);
             }
         }
@@ -1242,7 +1271,7 @@ impl BackgroundService for TaintGossipService {
 
 struct BanDispatcher {
     path: PathBuf,
-    rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::xdp::handoff::BanOp>>>,
+    rx: Mutex<Option<crate::xdp::handoff::BanReceiver>>,
 }
 
 #[async_trait]

@@ -143,7 +143,12 @@ impl RuntimeCollector {
     pub fn new(shared: &Arc<Shared>, limits: &Limits) -> Result<Self> {
         Ok(Self {
             shared: Arc::downgrade(shared),
-            limits: [limits.max_inflight, limits.max_plugin_instances, 16, 2],
+            limits: [
+                limits.max_inflight,
+                limits.max_plugin_instances,
+                limits.max_mirrors,
+                2,
+            ],
             descs: gauges()?
                 .values()
                 .flat_map(|g| g.desc().into_iter().cloned())
@@ -375,7 +380,11 @@ impl Collector for RuntimeCollector {
             &[],
             shared.telemetry.label_count() as f64,
         );
-        set("rgnix_metric_label_limit", &[], LIMIT as f64);
+        set(
+            "rgnix_metric_label_limit",
+            &[],
+            shared.telemetry.label_limit() as f64,
+        );
         for host in snapshot.certificates.iter().take(LIMIT) {
             let listener = host.listener.to_string();
             let labels = [listener.as_str(), host.name.as_str()];

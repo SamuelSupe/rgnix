@@ -44,12 +44,48 @@ fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::R
     });
 }
 
+pub(crate) fn http3_blocking_threads(threads: usize) -> usize {
+    (16 / threads.max(1)).clamp(1, 2)
+}
+
+fn parse_env_usize(name: &str, min: usize, max: usize) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(min, max))
+}
+
+fn worker_blocking_threads_with_override(
+    name: &str,
+    threads: usize,
+    use_io_uring: bool,
+    env_override: Option<usize>,
+) -> usize {
+    let base = name.strip_prefix("BG ").unwrap_or(name);
+    if base.starts_with("http3-") {
+        http3_blocking_threads(threads)
+    } else if base.starts_with("hyper-") {
+        env_override.unwrap_or(if use_io_uring { 2 } else { 4 })
+    } else if base == "admission" {
+        super::max_admission_concurrency().clamp(4, 64)
+    } else if base == "control" {
+        4
+    } else {
+        2
+    }
+}
+
+fn should_use_io_uring(name: &str, explicit: bool, threads: usize, io_uring_active: bool) -> bool {
+    let base = name.strip_prefix("BG ").unwrap_or(name);
+    threads == 1 && io_uring_active && (explicit || base.starts_with("hyper-"))
+}
+
 fn metric_service_slots(name: &str, threads: usize) -> usize {
     let name = name.strip_prefix("BG ").unwrap_or(name);
     if name.starts_with("hyper-") {
         1
     } else if name.starts_with("http3-") {
-        1 + (if threads > 1 { threads } else { 0 }) + (16 / threads).clamp(1, 2)
+        1 + (if threads > 1 { threads } else { 0 }) + http3_blocking_threads(threads)
     } else {
         0
     }
@@ -85,9 +121,10 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 .collect();
             crate::telemetry::sharded::register_worker(0);
             let mut next_metric_slot = 0;
+            let blocking_override = parse_env_usize("RGNIX_WORKER_BLOCKING_THREADS", 1, 64);
             for (service, heartbeat) in services.into_iter().zip(heartbeats) {
                 let name = service.name.clone();
-                let threads = service.threads.unwrap_or(limits.threads);
+                let threads = service.threads.unwrap_or(1).max(1);
                 let metric_slots = metric_service_slots(&name, threads);
                 let metric_slot = if metric_slots > 0 {
                     next_metric_slot
@@ -103,7 +140,14 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 let io_uring = shared.io_uring.clone();
                 let io_uring_metrics = shared.telemetry.data_plane.io_uring_metrics();
                 let worker_shared = Arc::downgrade(&shared);
-                let use_io_uring = threads == 1 && io_uring.active && name.starts_with("hyper-");
+                let use_io_uring =
+                    should_use_io_uring(&name, service.use_io_uring, threads, io_uring.active);
+                let blocking_threads = worker_blocking_threads_with_override(
+                    &name,
+                    threads,
+                    use_io_uring,
+                    blocking_override,
+                );
                 let worker =
                     std::thread::Builder::new()
                         .name(name)
@@ -133,15 +177,20 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                             );
                             let runtime = builder
                                 .enable_all()
-                                .max_blocking_threads((16 / threads).clamp(1, 2))
+                                .max_blocking_threads(blocking_threads)
                                 .build()?;
-                            let uring = runtime.block_on(async {
+                            let uring = match runtime.block_on(async {
                                 let uring = if use_io_uring {
                                     match crate::io_uring::WorkerGuard::install(
                                         &io_uring,
                                         io_uring_metrics.clone(),
                                     ) {
                                         Ok(guard) => Some(guard),
+                                        Err(error) if io_uring.required || io_uring.net_required => {
+                                            return Err(error.context(
+                                                "worker io_uring init failed under required mode",
+                                            ));
+                                        }
                                         Err(error) => {
                                             log::warn!(
                                                 "worker io_uring init failed; falling back to blocking file I/O: {error:#}"
@@ -176,8 +225,15 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 if let Some(shared) = worker_shared.upgrade() {
                                     shared.clear_worker_snapshot();
                                 }
-                                uring
-                            });
+                                Ok::<_, anyhow::Error>(uring)
+                            }) {
+                                Ok(uring) => uring,
+                                Err(error) => {
+                                    stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                    runtime.shutdown_timeout(Duration::from_secs(1));
+                                    return Err(error);
+                                }
+                            };
                             stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
                             // A shared H2 client can be driven by a reactor whose
                             // listener has drained before another listener's RPCs.
@@ -332,5 +388,88 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(threads.len() > 1, "the test must exercise a retired worker");
+    }
+
+    #[test]
+    fn bg_prefixed_hyper_worker_enables_io_uring_and_housekeeping_defaults_to_single_thread() {
+        use crate::runtime::{BackgroundService, service::background_service};
+        struct Idle;
+        #[async_trait::async_trait]
+        impl BackgroundService for Idle {}
+
+        let hyper = background_service("hyper-127.0.0.1:8080-0", Idle);
+        assert_eq!(hyper.name, "BG hyper-127.0.0.1:8080-0");
+        assert!(should_use_io_uring(&hyper.name, false, 1, true));
+        assert!(should_use_io_uring(&hyper.name, true, 1, true));
+        assert!(!should_use_io_uring(&hyper.name, true, 1, false));
+        assert!(!should_use_io_uring(&hyper.name, true, 2, true));
+
+        for name in [
+            "connection-drain",
+            "upstream-maintenance",
+            "access-policy-watch",
+            "rollout-metrics",
+            "control",
+            "defense-taint-gossip",
+            "ebpf-bans",
+            "admin-certificates",
+        ] {
+            let svc = background_service(name, Idle);
+            assert_eq!(
+                svc.threads,
+                Some(1),
+                "housekeeping service {name} must default to 1 thread"
+            );
+            assert!(!should_use_io_uring(&svc.name, svc.use_io_uring, 1, true));
+        }
+
+        // Worker blocking pool defaults to >= 4 when io_uring is inactive, and respects override.
+        assert!(
+            worker_blocking_threads_with_override("BG hyper-127.0.0.1:8080-0", 1, false, None) >= 4
+        );
+        assert_eq!(
+            worker_blocking_threads_with_override("BG hyper-127.0.0.1:8080-0", 1, true, None),
+            2
+        );
+        assert_eq!(
+            worker_blocking_threads_with_override("BG hyper-127.0.0.1:8080-0", 1, false, Some(12)),
+            12
+        );
+    }
+
+    #[test]
+    fn required_io_uring_worker_install_failure_fails_fast() {
+        use crate::runtime::{BackgroundService, service::background_service};
+        struct Idle;
+        #[async_trait::async_trait]
+        impl BackgroundService for Idle {}
+
+        let snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        let mut shared_inner = (*crate::runtime::Shared::for_test(snap)).preview();
+        // Invalid entry count (0) causes WorkerGuard::install to fail deterministically on every platform.
+        let probe = crate::io_uring::ProbeReport {
+            available: true,
+            ..Default::default()
+        };
+        shared_inner.io_uring = crate::io_uring::RuntimeConfig::from_probe_with_modes(
+            0,
+            256,
+            crate::io_uring::Mode::On,
+            crate::io_uring::Mode::Off,
+            probe,
+        );
+        let shared = Arc::new(shared_inner);
+        let limits = crate::runtime::Limits::for_test();
+        let mut host = Host::new(shared, &limits);
+        let mut svc = background_service("hyper-127.0.0.1:0-0", Idle);
+        svc.use_io_uring = true;
+        host.add_service(svc);
+        let err = host
+            .run()
+            .expect_err("required io_uring install failure must abort Host::run");
+        assert!(
+            format!("{err:#}").contains("io_uring"),
+            "unexpected error: {err:#}"
+        );
     }
 }

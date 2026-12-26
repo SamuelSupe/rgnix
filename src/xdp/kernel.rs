@@ -28,6 +28,20 @@ pub struct Attachment {
     pub(super) fd: OwnedFd,
 }
 
+fn elf_map_names(object: &[u8]) -> std::collections::BTreeSet<String> {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let Ok(file) = object::File::parse(object) else {
+        return Default::default();
+    };
+    let Some(maps_idx) = file.section_by_name(".maps").map(|s| s.index()) else {
+        return Default::default();
+    };
+    file.symbols()
+        .filter(|sym| sym.section_index() == Some(maps_idx))
+        .filter_map(|sym| sym.name().ok().map(str::to_owned))
+        .collect()
+}
+
 impl Loaded {
     pub fn configured(candidate: Candidate, pins: Option<&Path>) -> Result<Self> {
         ensure!(
@@ -42,6 +56,7 @@ impl Loaded {
                 path.join("rgnix_owner")
             };
             loader.map_pin_path("rgnix_owner", owner_pin);
+            let present_maps = elf_map_names(&candidate.object);
             for name in [
                 "rgnix_rates",
                 "rgnix_keys",
@@ -49,7 +64,9 @@ impl Loaded {
                 "rgnix_keys_pcpu",
                 "rgnix_dynamic_bans",
             ] {
-                loader.map_pin_path(name, path.join(name));
+                if present_maps.is_empty() || present_maps.contains(name) {
+                    loader.map_pin_path(name, path.join(name));
+                }
             }
         }
         let mut bpf = loader

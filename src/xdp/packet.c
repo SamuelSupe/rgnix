@@ -44,6 +44,7 @@ MAP(rgnix_stats, 6, u32, u64, 32, 0);
 MAP(rgnix_legacy, 2, u32, u64, 64, 0);
 static void *(*map_lookup)(void *, const void *) = (void *)1;
 static u64 (*ktime_ns)(void) = (void *)5;
+#ifdef SYNCOOKIE_ENABLED
 static long (*xdp_adjust_tail)(struct xdp_md *, s32) = (void *)65;
 static struct bpf_sock *(*skc_lookup_tcp)(void *, struct bpf_sock_tuple *, u32, u64, u64) = (void *)99;
 static long (*sk_release)(void *) = (void *)86;
@@ -51,7 +52,7 @@ static s64 (*tcp_raw_gen_syncookie_ipv4)(void *, void *, u32) = (void *)204;
 static s64 (*tcp_raw_gen_syncookie_ipv6)(void *, void *, u32) = (void *)205;
 static long (*tcp_raw_check_syncookie_ipv4)(void *, void *) = (void *)206;
 static long (*tcp_raw_check_syncookie_ipv6)(void *, void *) = (void *)207;
-static long (*bpf_loop)(u32, void *, void *, u64) = (void *)181;
+#endif
 char SEC("license") rgnix_license[] = "GPL";
 struct packet {
     u8 src[16], dst[16];
@@ -94,9 +95,7 @@ struct ipv6_ext_ctx {
     u8 seen_frag;
     s8 rc;
 };
-static long parse_ipv6_ext_step(u32 index, void *arg) {
-    (void)index;
-    struct ipv6_ext_ctx *st = (struct ipv6_ext_ctx *)arg;
+static __always_inline long parse_ipv6_ext_step(struct ipv6_ext_ctx *st) {
     struct packet *p = st->p;
     u8 proto = p->protocol;
     if (proto != 44 && proto != 51 && proto != 0 && proto != 43 && proto != 60) {
@@ -183,7 +182,10 @@ static __noinline int parse_ip(struct xdp_md *ctx, struct packet *p, u64 off, u3
             .seen_frag = 0,
             .rc = 1,
         };
-        bpf_loop(8, parse_ipv6_ext_step, &st, 0);
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            if (parse_ipv6_ext_step(&st)) break;
+        }
         if (st.rc <= 0) return st.rc;
         if (st.rc == 1 && (p->protocol == 0 || p->protocol == 43 || p->protocol == 60 || p->protocol == 51 || p->protocol == 44)) return -1;
         p->l4_off = (u32)(off + st.adv);
@@ -246,7 +248,11 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
             if (p->l4_avail < 8 || cursor + 8 > end) return 0;
             u32 udp_len = be16(cursor + 4);
             if (udp_len < 8 || udp_len > p->l4_avail) return 0;
-            if (be16(cursor + 2) == vxlan_port) {
+            u16 dst_port = be16(cursor + 2);
+            if (dst_port == vxlan_port) {
+                p->src_port = be16(cursor);
+                p->dst_port = dst_port;
+                p->ports = 1;
                 if (udp_len < 30 || cursor + 30 > end) return 0;
                 outer_end = l4_off + (u64)udp_len;
                 // RFC 7348 requires VXLAN I flag (bit 3 of byte 0) to be set.
@@ -268,12 +274,29 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
                     inner_type = itype;
                     next_off = l4_off + inner_off;
                 } else {
-                    return -1;
+                    // Non-IP inner VXLAN frames (e.g. ARP 0x0806) pass cleanly rather
+                    // than being dropped as unsupported L2 traffic on overlay networks.
+                    p->encapsulated = 1;
+                    p->version = 0;
+                    p->protocol = 0;
+                    p->fragmented = 0;
+                    p->ports = 0;
+                    p->src_port = 0;
+                    p->dst_port = 0;
+                    p->l4_avail = 0;
+                    __builtin_memset(p->src, 0, 16);
+                    __builtin_memset(p->dst, 0, 16);
+                    p->l3_off = (u32)(l4_off + inner_off);
+                    p->l4_off = p->l3_off;
+                    return 2;
                 }
             }
         }
         if (inner_type) {
             p->encapsulated = 1;
+            p->ports = 0;
+            p->src_port = 0;
+            p->dst_port = 0;
             asm volatile("" : "+r"(next_off));
             next_off &= 0x3ffULL;
             p->l3_off = (u32)next_off;

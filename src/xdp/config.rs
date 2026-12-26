@@ -274,6 +274,10 @@ pub struct Metadata {
     pub keyed_rates: bool,
     pub rate_ids: Vec<u64>,
     #[serde(default)]
+    pub syncookie_compiled: bool,
+    #[serde(default)]
+    pub per_cpu_rates_compiled: bool,
+    #[serde(default)]
     pub hook: HookKind,
     #[serde(default)]
     pub dispatcher_config: Option<Config>,

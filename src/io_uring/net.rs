@@ -105,13 +105,10 @@ impl UringTcpStream {
         let ring = driver::current().ok_or(io::ErrorKind::Unsupported)?;
         stream.set_nonblocking(true)?;
         let fd = Arc::new(OwnedFd::from(stream));
-        let rx_multi = ring
-            .buf_ring_bgid
-            .and_then(|g| ring.submit(OwnedOp::RecvMulti(fd.clone(), g)).ok());
         Ok(Self {
             ring,
             fd,
-            rx_multi,
+            rx_multi: None,
             rx_poll_in: None,
             rx_fallback: false,
             rx_eof: false,

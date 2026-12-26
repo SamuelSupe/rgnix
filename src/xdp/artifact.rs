@@ -65,14 +65,27 @@ impl Inputs {
     }
     pub fn prepare(self, clang: &Path, cached: Option<&Candidate>) -> Result<Candidate> {
         let input_hash = config::digest(&self.bytes);
-        let object = if self.path.extension().is_some_and(|s| s == "o") {
+        let want_syncookie = self.config.syncookie.enabled;
+        let want_per_cpu = matches!(self.config.rate_mode, config::RateMode::PerCpu);
+        let is_precompiled = self.path.extension().is_some_and(|s| s == "o");
+        let object = if is_precompiled {
             Arc::new(self.bytes)
-        } else if let Some(old) = cached.filter(|old| old.metadata.source_sha256 == input_hash) {
+        } else if let Some(old) = cached.filter(|old| {
+            old.metadata.source_sha256 == input_hash
+                && old.metadata.syncookie_compiled == want_syncookie
+                && old.metadata.per_cpu_rates_compiled == want_per_cpu
+        }) {
             old.object.clone()
         } else {
             Arc::new(
-                super::compiler::compile(std::str::from_utf8(&self.bytes)?, clang)
-                    .with_context(|| self.path.display().to_string())?,
+                super::compiler::compile_with_config(
+                    std::str::from_utf8(&self.bytes)?,
+                    clang,
+                    Some(&self.config),
+                    false,
+                    config::HookKind::Xdp,
+                )
+                .with_context(|| self.path.display().to_string())?,
             )
         };
         let object_digest = config::digest(&object);
@@ -92,6 +105,12 @@ impl Inputs {
                 "dispatcher configuration is immutable; recompile to change it"
             );
             effective_config = embedded.clone();
+        }
+        if is_precompiled && effective_config.syncookie.enabled {
+            ensure!(
+                metadata.syncookie_compiled,
+                "precompiled XDP object was built without SYN-cookie support; recompile with --config enabling syncookie"
+            );
         }
         for set in &metadata.sets {
             ensure!(

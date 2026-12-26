@@ -41,7 +41,7 @@ pub enum Command {
         /// Build an immutable libxdp component instead of a managed-agent artifact.
         #[arg(long)]
         dispatcher: bool,
-        #[arg(long, requires = "dispatcher")]
+        #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long, default_value = "clang")]
         clang: PathBuf,
@@ -71,6 +71,8 @@ pub enum Command {
         watch_interval: u64,
         #[arg(long)]
         pin_dir: Option<PathBuf>,
+        #[arg(long, env = "RGNIX_XDP_LOCK_DIR")]
+        lock_dir: Option<PathBuf>,
         #[arg(long)]
         persist: bool,
         #[arg(long)]
@@ -128,6 +130,8 @@ pub enum Command {
         mode: Mode,
         #[arg(long)]
         pin_dir: Option<PathBuf>,
+        #[arg(long, env = "RGNIX_XDP_LOCK_DIR")]
+        lock_dir: Option<PathBuf>,
     },
     /// Atomically point a watched configuration at an immutable saved policy revision.
     Rollback {
@@ -150,11 +154,13 @@ pub fn run(command: Command) -> Result<()> {
             clang,
         } => {
             let settings = config::Config::read(config.as_deref())?;
-            let object = compiler::compile_mode(
+            let object = compiler::compile_with_config(
                 &crate::script::read_source(&source)
                     .with_context(|| source.display().to_string())?,
                 &clang,
-                dispatcher.then_some(&settings),
+                Some(&settings),
+                dispatcher,
+                config::HookKind::Xdp,
             )
             .with_context(|| source.display().to_string())?;
             crate::controls::write_atomic(&output, &object, None, false)?;
@@ -198,6 +204,7 @@ pub fn run(command: Command) -> Result<()> {
             config,
             watch_interval,
             pin_dir,
+            lock_dir,
             persist,
             history_dir,
             otlp,
@@ -212,6 +219,7 @@ pub fn run(command: Command) -> Result<()> {
             config,
             watch_interval,
             pin_dir,
+            lock_dir,
             persist,
             history_dir,
             otlp,
@@ -263,7 +271,16 @@ pub fn run(command: Command) -> Result<()> {
             interface,
             mode,
             pin_dir,
-        } => lifecycle::Pins::open(&interface, mode, pin_dir, true)?.detach(),
+            lock_dir,
+        } => lifecycle::Pins::open_with_options(
+            &interface,
+            mode,
+            pin_dir,
+            lock_dir.as_deref(),
+            true,
+            true,
+        )?
+        .detach(),
         #[cfg(not(target_os = "linux"))]
         _ => anyhow::bail!(
             "XDP execution requires Linux with BPF links and atomics (kernel 5.12+); compilation can run wherever Clang supports bpfel"

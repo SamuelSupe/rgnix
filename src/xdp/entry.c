@@ -1,3 +1,4 @@
+#ifdef SYNCOOKIE_ENABLED
 static __always_inline u16 csum_fold32(u32 sum) {
     sum = (sum & 0xffffU) + (sum >> 16);
     sum = (sum & 0xffffU) + (sum >> 16);
@@ -243,6 +244,7 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
     count(10);
     return 3;
 }
+#endif
 
 SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
 #ifdef DISPATCHER
@@ -261,6 +263,7 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
     int destination = 1;
 #endif
     if (!destination || !in_destination_scope(&packet, cfg)) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
+    if (parsed == 2) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
     if (parsed > 0 && cfg->dynamic_bans_enabled && in_dynamic_ban(&packet)) {
         count(13);
         packet.reason = 8;
@@ -309,6 +312,7 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         if (cfg->observe) { count(4); count(0); return 2; }
         count(1); return 1;
     }
+#ifdef SYNCOOKIE_ENABLED
     if (parsed > 0) {
         if (packet.fragmented) {
             // Fragmented TCP packets cannot be validated by SYN-cookie helpers;
@@ -322,5 +326,6 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
             if (sc > 0) return sc;
         }
     }
+#endif
     record_rule(rule, 0, &packet); count(0); return 2;
 }

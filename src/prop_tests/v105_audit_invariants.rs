@@ -696,7 +696,7 @@ fn script_headers_oci_redirect_ssrf_and_xdp_invariants() {
         "dockerconfigjson credentials for :5000 must not leak to :5001"
     );
 
-    // XDP C source security invariants: strict SYN flags, syncookie_reject, ceiling_rate, IPv6 atomic fragment handling via bpf_loop.
+    // XDP C source security invariants: strict SYN flags, syncookie_reject, ceiling_rate, IPv6 atomic fragment handling via bounded unrolled loop.
     let entry_c = include_str!("../xdp/entry.c");
     let packet_c = include_str!("../xdp/packet.c");
     assert!(entry_c.contains("(p->tcp_flags & 0x17) == 0x02"));
@@ -704,7 +704,8 @@ fn script_headers_oci_redirect_ssrf_and_xdp_invariants() {
     assert!(entry_c.contains("cfg->ceiling_rate"));
     assert!(packet_c.contains("(frag_off_flags & 0xfff9U) != 0"));
     assert!(packet_c.contains("if (st->seen_frag)"));
-    assert!(packet_c.contains("bpf_loop(8, parse_ipv6_ext_step"));
+    assert!(packet_c.contains("parse_ipv6_ext_step(&st)"));
+    assert!(!packet_c.contains("bpf_loop("));
 }
 
 // ===========================================================================

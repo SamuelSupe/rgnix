@@ -3,11 +3,56 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const DEFAULT_TLS_FLOOD_THRESHOLD: u32 = 20;
+const DEFAULT_TLS_FLOOD_WINDOW_SECS: u64 = 10;
+const DEFAULT_TLS_FLOOD_IPV6_PREFIX: u8 = 128;
+const FLOOD_TRACKER_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloodConfig {
+    /// Failures within `window_secs` required to trigger an XDP ban; 0 disables TLS flood auto-banning.
+    pub threshold: u32,
+    pub window_secs: u64,
+    pub ipv6_prefix: u8,
+}
+
+impl Default for FloodConfig {
+    fn default() -> Self {
+        Self {
+            threshold: DEFAULT_TLS_FLOOD_THRESHOLD,
+            window_secs: DEFAULT_TLS_FLOOD_WINDOW_SECS,
+            ipv6_prefix: DEFAULT_TLS_FLOOD_IPV6_PREFIX,
+        }
+    }
+}
+
+impl FloodConfig {
+    pub fn from_env() -> Self {
+        let threshold = std::env::var("RGNIX_XDP_TLS_FLOOD_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_TLS_FLOOD_THRESHOLD);
+        let window_secs = std::env::var("RGNIX_XDP_TLS_FLOOD_WINDOW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_TLS_FLOOD_WINDOW_SECS, |v| v.clamp(1, 3600));
+        let ipv6_prefix = std::env::var("RGNIX_XDP_TLS_FLOOD_IPV6_PREFIX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map_or(DEFAULT_TLS_FLOOD_IPV6_PREFIX, |v| v.clamp(48, 128));
+        Self {
+            threshold,
+            window_secs,
+            ipv6_prefix,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct EbpfHandoffArgs {
@@ -31,62 +76,98 @@ pub enum BanOp {
     Delete { cidr: String },
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct BanReceiver {
+    delete_rx: tokio::sync::mpsc::Receiver<String>,
+    upsert_rx: tokio::sync::mpsc::Receiver<BanOp>,
+}
+
 #[derive(Clone)]
 pub struct BanClient {
-    tx: Option<tokio::sync::mpsc::Sender<BanOp>>,
+    upsert_tx: Option<tokio::sync::mpsc::Sender<BanOp>>,
+    delete_tx: Option<tokio::sync::mpsc::Sender<String>>,
+    ipv6_prefix: u8,
     tracker: Arc<Mutex<FloodTracker>>,
 }
 
 struct FloodEntry {
     window_start: Instant,
+    last_seen: Instant,
+    seq: u64,
     failures: u32,
     last_banned: Option<Instant>,
 }
 
 struct FloodTracker {
     entries: HashMap<IpAddr, FloodEntry>,
+    seq: u64,
+    config: FloodConfig,
 }
 
-fn flood_key(ip: IpAddr) -> IpAddr {
+fn mask_ipv6_prefix(v6: Ipv6Addr, prefix: u8) -> Ipv6Addr {
+    let prefix = prefix.min(128);
+    if prefix == 0 {
+        return Ipv6Addr::UNSPECIFIED;
+    }
+    if prefix == 128 {
+        return v6;
+    }
+    let mask = u128::MAX << (128 - prefix);
+    Ipv6Addr::from(u128::from(v6) & mask)
+}
+
+fn flood_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     match crate::identity::canonical_ip(ip) {
         IpAddr::V4(v4) => IpAddr::V4(v4),
-        // Aggregate IPv6 floods by /64 prefix so rotating host suffixes cannot evade tracking.
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
-            u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
-        )),
+        IpAddr::V6(v6) => IpAddr::V6(mask_ipv6_prefix(v6, ipv6_prefix)),
     }
 }
 
 impl FloodTracker {
-    fn new() -> Self {
+    fn new(config: FloodConfig) -> Self {
         Self {
             entries: HashMap::new(),
+            seq: 0,
+            config,
         }
     }
 
-    fn record_failure(&mut self, ip: IpAddr) -> bool {
-        let ip = flood_key(ip);
-        let now = Instant::now();
-        if self.entries.len() >= 1024 && !self.entries.contains_key(&ip) {
+    fn record_failure_at(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if self.config.threshold == 0 {
+            return false;
+        }
+        let ip = flood_key(ip, self.config.ipv6_prefix);
+        let stale_secs = self.config.window_secs.max(60);
+        if self.entries.len() >= FLOOD_TRACKER_CAPACITY && !self.entries.contains_key(&ip) {
             self.entries
-                .retain(|_, v| now.duration_since(v.window_start).as_secs() < 60);
-            if self.entries.len() >= 1024
-                && let Some(evict) = self.entries.keys().next().copied()
+                .retain(|_, v| now.duration_since(v.last_seen).as_secs() < stale_secs);
+            if self.entries.len() >= FLOOD_TRACKER_CAPACITY
+                && let Some(evict) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| (v.last_seen, v.seq))
+                    .map(|(k, _)| *k)
             {
                 self.entries.remove(&evict);
             }
         }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
         let entry = self.entries.entry(ip).or_insert(FloodEntry {
             window_start: now,
+            last_seen: now,
+            seq,
             failures: 0,
             last_banned: None,
         });
-        if now.duration_since(entry.window_start).as_secs() >= 10 {
+        entry.last_seen = now;
+        entry.seq = seq;
+        if now.duration_since(entry.window_start).as_secs() >= self.config.window_secs {
             entry.window_start = now;
             entry.failures = 0;
         }
         entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= 5 {
+        if entry.failures >= self.config.threshold {
             let cooldown_ok = entry
                 .last_banned
                 .is_none_or(|t| now.duration_since(t).as_secs() >= 30);
@@ -97,54 +178,111 @@ impl FloodTracker {
         }
         false
     }
+
+    fn record_failure(&mut self, ip: IpAddr) -> bool {
+        self.record_failure_at(ip, Instant::now())
+    }
 }
 
 impl BanClient {
     pub fn disabled() -> Self {
         Self {
-            tx: None,
-            tracker: Arc::new(Mutex::new(FloodTracker::new())),
+            upsert_tx: None,
+            delete_tx: None,
+            ipv6_prefix: DEFAULT_TLS_FLOOD_IPV6_PREFIX,
+            tracker: Arc::new(Mutex::new(FloodTracker::new(FloodConfig::default()))),
         }
     }
 
     pub fn spawn(
         socket_path: Option<PathBuf>,
-    ) -> (
-        Arc<Self>,
-        Option<tokio::sync::mpsc::Receiver<BanOp>>,
-        Option<PathBuf>,
-    ) {
+    ) -> (Arc<Self>, Option<BanReceiver>, Option<PathBuf>) {
+        Self::spawn_with_config(socket_path, FloodConfig::from_env())
+    }
+
+    pub fn spawn_with_config(
+        socket_path: Option<PathBuf>,
+        flood_config: FloodConfig,
+    ) -> (Arc<Self>, Option<BanReceiver>, Option<PathBuf>) {
         let Some(socket_path) = socket_path else {
             return (Arc::new(Self::disabled()), None, None);
         };
-        let (tx, rx) = tokio::sync::mpsc::channel::<BanOp>(512);
+        let (upsert_tx, upsert_rx) = tokio::sync::mpsc::channel::<BanOp>(512);
+        let (delete_tx, delete_rx) = tokio::sync::mpsc::channel::<String>(1024);
         let client = Arc::new(Self {
-            tx: Some(tx),
-            tracker: Arc::new(Mutex::new(FloodTracker::new())),
+            upsert_tx: Some(upsert_tx),
+            delete_tx: Some(delete_tx),
+            ipv6_prefix: flood_config.ipv6_prefix.clamp(48, 128),
+            tracker: Arc::new(Mutex::new(FloodTracker::new(flood_config))),
         });
-        (client, Some(rx), Some(socket_path))
+        (
+            client,
+            Some(BanReceiver {
+                delete_rx,
+                upsert_rx,
+            }),
+            Some(socket_path),
+        )
     }
 
-    pub async fn run_dispatcher(socket_path: PathBuf, mut rx: tokio::sync::mpsc::Receiver<BanOp>) {
+    pub async fn run_dispatcher(socket_path: PathBuf, mut rx: BanReceiver) {
         #[cfg(not(unix))]
         {
             let _ = (&socket_path, &mut rx);
         }
         #[cfg(unix)]
-        while let Some(op) = rx.recv().await {
-            let res = match op {
-                BanOp::Upsert(req) => send_ban_unix(&socket_path, &req).await,
-                BanOp::Delete { cidr } => send_unban_unix(&socket_path, &cidr).await,
+        loop {
+            let op = tokio::select! {
+                biased;
+                del = rx.delete_rx.recv() => match del {
+                    Some(cidr) => BanOp::Delete { cidr },
+                    None => match rx.upsert_rx.recv().await {
+                        Some(op) => op,
+                        None => break,
+                    },
+                },
+                op = rx.upsert_rx.recv() => match op {
+                    Some(op) => op,
+                    None => match rx.delete_rx.recv().await {
+                        Some(cidr) => BanOp::Delete { cidr },
+                        None => break,
+                    },
+                },
             };
-            if let Err(err) = res {
-                log::debug!("dynamic ban dispatch failed: {err:#}");
+            match op {
+                BanOp::Upsert(req) => {
+                    if let Err(err) = send_ban_unix(&socket_path, &req).await {
+                        log::warn!(
+                            "dynamic ban dispatch failed for {}: {}",
+                            req.cidr,
+                            err.message
+                        );
+                    }
+                }
+                BanOp::Delete { cidr } => {
+                    for attempt in 0..3u32 {
+                        match send_unban_unix(&socket_path, &cidr).await {
+                            Ok(()) => break,
+                            Err(err) if attempt < 2 && err.retryable => {
+                                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "dynamic unban dispatch failed for {cidr}: {}",
+                                    err.message
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     pub fn record_tls_handshake_failure(&self, ip: IpAddr) {
         let ip = crate::identity::canonical_ip(ip);
-        if self.tx.is_none() || ip.is_loopback() || ip.is_unspecified() {
+        if self.upsert_tx.is_none() || ip.is_loopback() || ip.is_unspecified() {
             return;
         }
         let trigger = self
@@ -158,26 +296,24 @@ impl BanClient {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.tx.is_some()
+        self.upsert_tx.is_some()
     }
 
-    fn ip_to_ban_cidr(ip: IpAddr) -> String {
+    fn ip_to_ban_cidr(&self, ip: IpAddr) -> String {
         match crate::identity::canonical_ip(ip) {
             IpAddr::V4(v4) => format!("{v4}/32"),
             IpAddr::V6(v6) => {
-                let net = std::net::Ipv6Addr::from(
-                    u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
-                );
-                format!("{net}/64")
+                let net = mask_ipv6_prefix(v6, self.ipv6_prefix);
+                format!("{net}/{}", self.ipv6_prefix)
             }
         }
     }
 
     pub fn ban_ip(&self, ip: IpAddr, ttl_secs: u64, reason: &str) {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.upsert_tx else {
             return;
         };
-        let cidr = Self::ip_to_ban_cidr(ip);
+        let cidr = self.ip_to_ban_cidr(ip);
         let _ = tx.try_send(BanOp::Upsert(BanRequest {
             cidr,
             ttl_secs,
@@ -185,47 +321,120 @@ impl BanClient {
         }));
     }
 
-    /// Best-effort asynchronous XDP unban (`DELETE /v1/bans/<cidr>`) paired with live untaint.
+    /// Prioritized asynchronous XDP unban (`DELETE /v1/bans`) using a dedicated delete channel
+    /// so an upsert burst cannot drop operator/untaint unban operations.
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.delete_tx else {
             return false;
         };
-        let cidr = Self::ip_to_ban_cidr(ip);
-        tx.try_send(BanOp::Delete { cidr }).is_ok()
+        let cidr = self.ip_to_ban_cidr(ip);
+        tx.try_send(cidr).is_ok()
     }
 }
 
 #[cfg(unix)]
-async fn send_ban_unix(path: &std::path::Path, req: &BanRequest) -> Result<()> {
+struct DispatchError {
+    message: String,
+    retryable: bool,
+}
+
+#[cfg(unix)]
+impl DispatchError {
+    fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn parse_http_status(raw: &[u8]) -> Option<u16> {
+    let line = raw.split(|b| *b == b'\n').next()?;
+    let text = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+    let mut parts = text.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+#[cfg(unix)]
+async fn send_unix_http(
+    path: &std::path::Path,
+    msg: &[u8],
+    allow_404: bool,
+) -> std::result::Result<(), DispatchError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = serde_json::to_vec(req)?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    .map_err(|_| DispatchError::retryable("ban socket connect timed out"))?
+    .map_err(|e| DispatchError::retryable(format!("ban socket connect failed: {e}")))?;
+    tokio::time::timeout(Duration::from_millis(500), stream.write_all(msg))
+        .await
+        .map_err(|_| DispatchError::retryable("ban socket write timed out"))?
+        .map_err(|e| DispatchError::retryable(format!("ban socket write failed: {e}")))?;
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+        .await
+        .map_err(|_| DispatchError::retryable("ban socket read timed out"))?
+        .map_err(|e| DispatchError::retryable(format!("ban socket read failed: {e}")))?;
+    if n == 0 {
+        return Err(DispatchError::retryable(
+            "ban socket closed connection without HTTP response",
+        ));
+    }
+    let Some(status) = parse_http_status(&buf[..n]) else {
+        return Err(DispatchError::retryable(format!(
+            "invalid HTTP response from ban socket: {:?}",
+            String::from_utf8_lossy(&buf[..n.min(128)])
+        )));
+    };
+    if (200..300).contains(&status) || (allow_404 && status == 404) {
+        return Ok(());
+    }
+    let msg = format!(
+        "ban socket returned HTTP {status}: {}",
+        String::from_utf8_lossy(&buf[..n.min(256)]).trim()
+    );
+    if status >= 500 || status == 429 {
+        Err(DispatchError::retryable(msg))
+    } else {
+        Err(DispatchError::permanent(msg))
+    }
+}
+
+#[cfg(unix)]
+async fn send_ban_unix(
+    path: &std::path::Path,
+    req: &BanRequest,
+) -> std::result::Result<(), DispatchError> {
+    let body = serde_json::to_vec(req)
+        .map_err(|e| DispatchError::permanent(format!("serialize ban request: {e}")))?;
     let mut msg = format!(
         "POST /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
     msg.extend_from_slice(&body);
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        tokio::net::UnixStream::connect(path),
-    )
-    .await
-    .context("ban socket connect timed out")??;
-    tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        stream.write_all(&msg),
-    )
-    .await
-    .context("ban socket write timed out")??;
-    let mut buf = [0u8; 512];
-    let _ =
-        tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;
-    Ok(())
+    send_unix_http(path, &msg, false).await
 }
 
 #[cfg(unix)]
-async fn send_unban_unix(path: &std::path::Path, cidr: &str) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn send_unban_unix(
+    path: &std::path::Path,
+    cidr: &str,
+) -> std::result::Result<(), DispatchError> {
     let body = serde_json::json!({ "cidr": cidr }).to_string();
     let mut msg = format!(
         "DELETE /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -233,22 +442,7 @@ async fn send_unban_unix(path: &std::path::Path, cidr: &str) -> Result<()> {
     )
     .into_bytes();
     msg.extend_from_slice(body.as_bytes());
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        tokio::net::UnixStream::connect(path),
-    )
-    .await
-    .context("ban socket connect timed out")??;
-    tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        stream.write_all(&msg),
-    )
-    .await
-    .context("ban socket write timed out")??;
-    let mut buf = [0u8; 512];
-    let _ =
-        tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await;
-    Ok(())
+    send_unix_http(path, &msg, true).await
 }
 
 pub fn parse_cidr_or_ip(raw: &str) -> Result<IpNet> {
@@ -643,5 +837,145 @@ pub mod ban_server {
         );
         stream.write_all(reply.as_bytes()).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flood_tracker_respects_config_threshold_ipv6_prefix_and_oldest_eviction() {
+        // 1. threshold = 0 disables TLS flood auto-banning completely.
+        let mut disabled = FloodTracker::new(FloodConfig {
+            threshold: 0,
+            window_secs: 10,
+            ipv6_prefix: 128,
+        });
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+        for _ in 0..50 {
+            assert!(!disabled.record_failure(ip));
+        }
+
+        // 2. Default safer /128 IPv6 prefix isolates individual hosts instead of nuking /64.
+        let mut v6_tracker = FloodTracker::new(FloodConfig {
+            threshold: 3,
+            window_secs: 10,
+            ipv6_prefix: 128,
+        });
+        let host_a: IpAddr = "2001:db8::1".parse().unwrap();
+        let host_b: IpAddr = "2001:db8::2".parse().unwrap();
+        assert!(!v6_tracker.record_failure(host_a));
+        assert!(!v6_tracker.record_failure(host_a));
+        assert!(!v6_tracker.record_failure(host_b));
+        assert!(v6_tracker.record_failure(host_a));
+
+        // Configurable /64 aggregates hosts within the same /64 when explicitly requested.
+        let mut v6_64 = FloodTracker::new(FloodConfig {
+            threshold: 3,
+            window_secs: 10,
+            ipv6_prefix: 64,
+        });
+        assert!(!v6_64.record_failure(host_a));
+        assert!(!v6_64.record_failure(host_b));
+        assert!(v6_64.record_failure("2001:db8::3".parse().unwrap()));
+
+        // 3. Oldest-entry eviction when full (1024 entries): oldest IP is evicted, newer ones stay.
+        let mut tracker = FloodTracker::new(FloodConfig {
+            threshold: 10,
+            window_secs: 60,
+            ipv6_prefix: 128,
+        });
+        let t0 = Instant::now();
+        let oldest = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
+        tracker.record_failure_at(oldest, t0);
+        for i in 1..FLOOD_TRACKER_CAPACITY {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0xc633_6400u32 + (i as u32) + 1));
+            tracker.record_failure_at(ip, t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(tracker.entries.len(), FLOOD_TRACKER_CAPACITY);
+        let newest = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 250));
+        tracker.record_failure_at(newest, t0 + Duration::from_secs(2));
+        assert_eq!(tracker.entries.len(), FLOOD_TRACKER_CAPACITY);
+        assert!(
+            !tracker.entries.contains_key(&oldest),
+            "oldest entry must be evicted first"
+        );
+        assert!(tracker.entries.contains_key(&newest));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unban_is_prioritized_over_saturated_upserts_and_retries_transient_503() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("ban.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let del_attempts = Arc::new(AtomicUsize::new(0));
+        let reqs_bg = requests.clone();
+        let del_bg = del_attempts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let is_delete = text.starts_with("DELETE ");
+                reqs_bg.lock().unwrap().push(text);
+                let reply = if is_delete && del_bg.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let (client, rx, path) =
+            BanClient::spawn_with_config(Some(sock_path.clone()), FloodConfig::default());
+        // Saturate the entire 512-slot upsert channel BEFORE starting dispatcher.
+        for i in 0..600u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                198,
+                51,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            client.ban_ip(ip, 60, "burst");
+        }
+        // Even with upsert queue completely full, unban_ip MUST succeed via dedicated delete channel!
+        let target: IpAddr = "2001:db8::42".parse().unwrap();
+        assert!(
+            client.unban_ip(target),
+            "unban_ip must not be dropped when upsert queue is saturated"
+        );
+        assert_eq!(client.ip_to_ban_cidr(target), "2001:db8::42/128");
+
+        let dispatcher = tokio::spawn(BanClient::run_dispatcher(path.unwrap(), rx.unwrap()));
+        // Wait until the DELETE succeeded (after retrying the initial 503).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if del_attempts.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = requests.lock().unwrap().clone();
+        assert!(
+            seen.len() >= 2
+                && seen[0].starts_with("DELETE /v1/bans")
+                && seen[0].contains("2001:db8::42/128")
+                && seen[1].starts_with("DELETE /v1/bans"),
+            "DELETE must run BEFORE queued upserts and retry transient 503; first two={:?}",
+            &seen[..seen.len().min(2)]
+        );
+
+        dispatcher.abort();
+        server.abort();
     }
 }

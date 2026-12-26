@@ -67,7 +67,7 @@ impl Default for Policy {
     }
 }
 impl Policy {
-    pub const ALLOWED_FIELDS: [&'static str; 22] = [
+    pub const ALLOWED_FIELDS: [&'static str; 29] = [
         "timestamp",
         "client",
         "method",
@@ -90,6 +90,13 @@ impl Policy {
         "ssl_protocol",
         "ssl_cipher",
         "ssl_curve",
+        "exp_id",
+        "pair_id",
+        "script_decision",
+        "script_reason",
+        "service_version",
+        "traffic_type",
+        "variant",
     ];
     pub fn validate_fields(&self) -> Result<()> {
         ensure!(
@@ -780,5 +787,77 @@ mod tests {
             }));
             assert_eq!(direct, via_value);
         }
+    }
+
+    #[test]
+    fn allowed_fields_accepts_all_experiment_and_script_json_fields() {
+        let extra = [
+            "exp_id",
+            "pair_id",
+            "script_decision",
+            "script_reason",
+            "service_version",
+            "traffic_type",
+            "variant",
+        ];
+        let policy = Policy {
+            json: true,
+            fields: extra.iter().map(|s| (*s).to_owned()).collect(),
+            ..Policy::default()
+        };
+        policy
+            .validate_fields()
+            .expect("experiment and script fields must be accepted by validate_fields");
+        let rendered = policy.render_json(&AccessJsonFields {
+            timestamp: "25/Dec/2026:12:00:00 +0000",
+            client: "127.0.0.1",
+            method: "GET",
+            uri: "/",
+            protocol: "HTTP/1.1",
+            status: 200,
+            bytes: 12,
+            referer: "-",
+            user_agent: "-",
+            route: "r1",
+            backend: "b1",
+            upstream: "127.0.0.1:80",
+            config: "abc",
+            trace_id: "-",
+            span_id: "-",
+            parent_span_id: "-",
+            upstream_span_id: "-",
+            trace_sampled: false,
+            grpc_status: None,
+            ssl_protocol: "-",
+            ssl_cipher: "-",
+            ssl_curve: "-",
+            traffic_type: "canary",
+            variant: "v2",
+            service_version: "2.1.1",
+            exp_id: "exp-42",
+            pair_id: "pair-7",
+            script_decision: "route",
+            script_reason: "matched",
+        });
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.len(), 7);
+        assert_eq!(obj["exp_id"], "exp-42");
+        assert_eq!(obj["pair_id"], "pair-7");
+        assert_eq!(obj["script_decision"], "route");
+        assert_eq!(obj["script_reason"], "matched");
+        assert_eq!(obj["service_version"], "2.1.1");
+        assert_eq!(obj["traffic_type"], "canary");
+        assert_eq!(obj["variant"], "v2");
+
+        let all = Policy {
+            json: true,
+            fields: Policy::ALLOWED_FIELDS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            ..Policy::default()
+        };
+        all.validate_fields().unwrap();
     }
 }

@@ -23,6 +23,8 @@ pub(crate) struct IoUringMetrics {
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
     pub(crate) accepts: IntCounter,
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
+    pub(crate) accept_drops: IntCounter,
+    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
     pub(crate) recv_bytes: IntCounter,
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
     pub(crate) send_bytes: IntCounter,
@@ -71,6 +73,11 @@ impl IoUringMetrics {
             "Total TCP connections accepted via io_uring multishot accept",
             registry
         )?;
+        let accept_drops = prometheus::register_int_counter_with_registry!(
+            "rgnix_io_uring_accept_drops_total",
+            "Total accepted TCP connections closed due to emergency io_uring accept queue overflow",
+            registry
+        )?;
         let recv_bytes = prometheus::register_int_counter_with_registry!(
             "rgnix_io_uring_recv_bytes_total",
             "Total bytes received via io_uring network recv/recv_multi",
@@ -99,6 +106,7 @@ impl IoUringMetrics {
             cancelled,
             errors,
             accepts,
+            accept_drops,
             recv_bytes,
             send_bytes,
             send_zc,

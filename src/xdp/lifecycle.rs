@@ -19,6 +19,126 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const BPF_FS_MAGIC: u32 = 0xcafe_4a11;
+
+fn is_bpffs_magic(f_type: i64) -> bool {
+    (f_type as u32) == BPF_FS_MAGIC
+        && (f_type == i64::from(BPF_FS_MAGIC) || f_type == i64::from(BPF_FS_MAGIC as i32))
+}
+
+fn path_is_bpffs(path: &Path) -> bool {
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::statfs(cpath.as_ptr(), &mut stat) == 0 && is_bpffs_magic(stat.f_type as i64) }
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn lock_dir_candidates(
+    explicit: Option<&Path>,
+    pin_dir: Option<&Path>,
+    runtime_dir: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+    euid: u32,
+) -> Vec<PathBuf> {
+    if let Some(dir) = explicit {
+        return vec![dir.to_path_buf()];
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = runtime_dir {
+        candidates.push(dir.join("rgnix-xdp"));
+    }
+    if euid == 0 {
+        candidates.push(PathBuf::from("/run/rgnix-xdp"));
+    }
+    if let Some(dir) = xdg_runtime_dir {
+        candidates.push(dir.join("rgnix-xdp"));
+    }
+    if euid != 0 {
+        let run_user = PathBuf::from(format!("/run/user/{euid}"));
+        if run_user.is_dir() {
+            candidates.push(run_user.join("rgnix-xdp"));
+        }
+        candidates.push(PathBuf::from("/run/rgnix-xdp"));
+    }
+    if let Some(parent) = pin_dir.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+        && !path_is_bpffs(parent)
+    {
+        candidates.push(parent.join(".rgnix-xdp-locks"));
+    }
+    candidates.push(std::env::temp_dir().join(format!("rgnix-xdp-{euid}")));
+    candidates
+}
+
+fn lock_owner_allowed(uid: u32, mode: u32, euid: u32, allow_root_override: bool) -> bool {
+    if uid == euid {
+        return true;
+    }
+    allow_root_override && euid == 0 && (mode & 0o022) == 0
+}
+
+fn open_lock_directory(
+    explicit: Option<&Path>,
+    pin_dir: Option<&Path>,
+    euid: u32,
+    allow_root_override: bool,
+) -> Result<(PathBuf, u32)> {
+    let env_lock = non_empty_env_path("RGNIX_XDP_LOCK_DIR");
+    let chosen_explicit = explicit.or(env_lock.as_deref());
+    let runtime_dir = non_empty_env_path("RUNTIME_DIRECTORY");
+    let xdg_runtime_dir = non_empty_env_path("XDG_RUNTIME_DIR");
+    let candidates = lock_dir_candidates(
+        chosen_explicit,
+        pin_dir,
+        runtime_dir.as_deref(),
+        xdg_runtime_dir.as_deref(),
+        euid,
+    );
+    let mut last_err = None;
+    for dir in candidates {
+        match ensure_lock_dir(&dir, euid, allow_root_override) {
+            Ok(owner_uid) => return Ok((dir, owner_uid)),
+            Err(err) => {
+                if chosen_explicit.is_some() {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("unable to initialize XDP lock directory")))
+}
+
+fn ensure_lock_dir(dir: &Path, euid: u32, allow_root_override: bool) -> Result<u32> {
+    if !dir.exists() {
+        std::fs::create_dir(dir)
+            .with_context(|| format!("create XDP lock directory {}", dir.display()))?;
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("stat XDP lock directory {}", dir.display()))?;
+    ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "XDP lock directory {} must be a real directory",
+        dir.display()
+    );
+    ensure!(
+        lock_owner_allowed(meta.uid(), meta.mode(), euid, allow_root_override),
+        "invalid XDP lock directory owner for {}",
+        dir.display()
+    );
+    if meta.uid() == euid {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(meta.uid())
+}
+
 pub struct Pins {
     pub path: PathBuf,
     pub owner: Owner,
@@ -28,7 +148,19 @@ pub struct Pins {
     keep: bool,
 }
 impl Pins {
+    #[allow(dead_code)]
     pub fn open(interface: &str, mode: Mode, path: Option<PathBuf>, persist: bool) -> Result<Self> {
+        Self::open_with_options(interface, mode, path, None, persist, false)
+    }
+
+    pub fn open_with_options(
+        interface: &str,
+        mode: Mode,
+        path: Option<PathBuf>,
+        lock_dir: Option<&Path>,
+        persist: bool,
+        for_detach: bool,
+    ) -> Result<Self> {
         let name = CString::new(interface)?;
         let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
         ensure!(ifindex != 0, "interface {interface} does not exist");
@@ -48,16 +180,11 @@ impl Pins {
                 HookKind::TcEgress => 2,
             },
         };
-        let lock_directory = Path::new("/run/rgnix-xdp");
-        if !lock_directory.exists() {
-            std::fs::create_dir(lock_directory)?;
-        }
-        let lock_metadata = std::fs::symlink_metadata(lock_directory)?;
-        ensure!(
-            lock_metadata.is_dir() && lock_metadata.uid() == unsafe { libc::geteuid() },
-            "invalid XDP lock directory owner"
-        );
-        std::fs::set_permissions(lock_directory, std::fs::Permissions::from_mode(0o700))?;
+        let euid = unsafe { libc::geteuid() };
+        let path =
+            path.unwrap_or_else(|| PathBuf::from(format!("/sys/fs/bpf/rgnix-{netns}-{ifindex}")));
+        let (lock_directory, dir_uid) =
+            open_lock_directory(lock_dir, Some(&path), euid, for_detach)?;
         let lock_path = lock_directory.join(format!("{netns}-{ifindex}.lock"));
         let lock = OpenOptions::new()
             .create(true)
@@ -66,17 +193,18 @@ impl Pins {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(lock_path)?;
+            .open(&lock_path)?;
+        let lock_file_meta = lock.metadata()?;
         ensure!(
-            lock.metadata()?.uid() == unsafe { libc::geteuid() },
+            lock_file_meta.is_file()
+                && (lock_file_meta.uid() == euid
+                    || (for_detach && euid == 0 && lock_file_meta.uid() == dir_uid)),
             "XDP lock owner mismatch"
         );
         ensure!(
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "another XDP agent owns this interface"
         );
-        let path =
-            path.unwrap_or_else(|| PathBuf::from(format!("/sys/fs/bpf/rgnix-{netns}-{ifindex}")));
         if !path.exists() {
             std::fs::create_dir(&path)
                 .context("create XDP pin directory; mount bpffs first or set --pin-dir")?;
@@ -85,7 +213,8 @@ impl Pins {
         let metadata = std::fs::symlink_metadata(&path)?;
         ensure!(
             metadata.is_dir()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && !metadata.file_type().is_symlink()
+                && (metadata.uid() == euid || (for_detach && euid == 0))
                 && metadata.mode() & 0o077 == 0,
             "pin directory must be a private directory owned by this UID"
         );
@@ -93,7 +222,7 @@ impl Pins {
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
         ensure!(
             unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } == 0
-                && stat.f_type as u64 == 0xcafe4a11,
+                && is_bpffs_magic(stat.f_type as i64),
             "pin directory must be on bpffs"
         );
         let mut legacy_owner_id = None;
@@ -473,4 +602,53 @@ fn create_owner(path: &Path, owner: Owner) -> Result<()> {
         },
     )?;
     pin(fd.as_raw_fd(), path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bpffs_magic_accepts_both_64bit_and_32bit_sign_extended_values() {
+        assert!(is_bpffs_magic(0x0000_0000_cafe_4a11_i64));
+        // On 32-bit Linux, statfs.f_type is signed i32, so 0xcafe4a11 sign-extends to -889304559.
+        let sign_extended_32bit = i64::from(0xcafe_4a11_u32 as i32);
+        assert!(sign_extended_32bit < 0);
+        assert!(is_bpffs_magic(sign_extended_32bit));
+        // Unrelated magic or forged upper bits must be rejected.
+        assert!(!is_bpffs_magic(0x0102_1994)); // tmpfs
+        assert!(!is_bpffs_magic(0x1234_0000_cafe_4a11_i64));
+    }
+
+    #[test]
+    fn lock_dir_resolution_and_root_detach_ownership_rules() {
+        let explicit = Path::new("/custom/locks");
+        assert_eq!(
+            lock_dir_candidates(
+                Some(explicit),
+                None,
+                Some(Path::new("/run/svc")),
+                None,
+                1000
+            ),
+            vec![PathBuf::from("/custom/locks")]
+        );
+        let non_root = lock_dir_candidates(
+            None,
+            Some(Path::new("/var/lib/rgnix/pins")),
+            Some(Path::new("/run/rgnix")),
+            Some(Path::new("/run/user/1000")),
+            1000,
+        );
+        assert_eq!(non_root[0], PathBuf::from("/run/rgnix/rgnix-xdp"));
+        assert_eq!(non_root[1], PathBuf::from("/run/user/1000/rgnix-xdp"));
+        assert!(non_root.contains(&PathBuf::from("/var/lib/rgnix/.rgnix-xdp-locks")));
+
+        // Normal run rejects foreign uid; root detach allows non-root private dir but rejects group/world-writable.
+        assert!(!lock_owner_allowed(1000, 0o700, 0, false));
+        assert!(lock_owner_allowed(1000, 0o700, 0, true));
+        assert!(!lock_owner_allowed(1000, 0o770, 0, true));
+        assert!(!lock_owner_allowed(1000, 0o702, 0, true));
+        assert!(!lock_owner_allowed(0, 0o700, 1000, true));
+    }
 }

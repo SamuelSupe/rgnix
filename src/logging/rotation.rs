@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -91,6 +91,59 @@ pub(super) struct FileSink {
     is_regular_file: bool,
     period: u64,
     policy: Rotation,
+    consecutive_rotate_failures: u32,
+    rotate_retry_after: Option<Instant>,
+}
+
+fn hard_link_fallback_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK)
+    )
+}
+
+fn archive_with_fallback(
+    path: &Path,
+    mut sequence: u64,
+    replacement: tempfile::NamedTempFile,
+    allow_hard_link: bool,
+) -> io::Result<PathBuf> {
+    let mut use_rename = !allow_hard_link;
+    let archive = loop {
+        sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("log archive sequence exhausted"))?;
+        let name = archive_path(path, sequence);
+        if !use_rename {
+            match fs::hard_link(path, &name) {
+                Ok(()) => break name,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if hard_link_fallback_error(&e) => {
+                    use_rename = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if name.exists() {
+            continue;
+        }
+        fs::rename(path, &name)?;
+        break name;
+    };
+    // Preserve the old inode before atomically publishing the new file. If publication
+    // fails, restore the active path on rename fallback or remove the extra hard link.
+    if let Err(e) = replacement.persist(path) {
+        if use_rename {
+            let _ = fs::rename(&archive, path);
+        } else {
+            let _ = fs::remove_file(&archive);
+        }
+        return Err(e.error);
+    }
+    Ok(archive)
 }
 
 pub(super) fn open_file(path: &Path) -> io::Result<File> {
@@ -109,6 +162,8 @@ impl FileSink {
             file: io::BufWriter::with_capacity(64 * 1024, file),
             period: policy.period(modified),
             policy: policy.clone(),
+            consecutive_rotate_failures: 0,
+            rotate_retry_after: None,
         })
     }
 
@@ -133,6 +188,8 @@ impl FileSink {
                     .unwrap_or_else(|_| SystemTime::now()),
             );
             self.policy = policy.clone();
+            self.consecutive_rotate_failures = 0;
+            self.rotate_retry_after = None;
         }
     }
 
@@ -143,6 +200,11 @@ impl FileSink {
         incoming: usize,
     ) -> io::Result<Option<PathBuf>> {
         if !self.policy.enabled() || !self.is_regular_file {
+            return Ok(None);
+        }
+        if let Some(until) = self.rotate_retry_after
+            && Instant::now() < until
+        {
             return Ok(None);
         }
         // P26: Fast-path size & time check in memory; avoid fstat(2) on every log line.
@@ -157,6 +219,37 @@ impl FileSink {
         if !size_due_est && !time_due {
             return Ok(None);
         }
+        match self.try_rotate(path, incoming, now, time_due) {
+            Ok(Some(archive)) => {
+                self.consecutive_rotate_failures = 0;
+                self.rotate_retry_after = None;
+                Ok(Some(archive))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                self.consecutive_rotate_failures =
+                    self.consecutive_rotate_failures.saturating_add(1);
+                // Allow the first failure to retry immediately (supporting prompt
+                // directory repair), then back off exponentially up to 5s on
+                // persistent filesystem errors to prevent per-line rotation storms.
+                if self.consecutive_rotate_failures >= 2 {
+                    let shift = (self.consecutive_rotate_failures - 2).min(6);
+                    let backoff =
+                        Duration::from_millis(100u64 << shift).min(Duration::from_secs(5));
+                    self.rotate_retry_after = Some(Instant::now() + backoff);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn try_rotate(
+        &mut self,
+        path: &Path,
+        incoming: usize,
+        now: u64,
+        time_due: bool,
+    ) -> io::Result<Option<PathBuf>> {
         self.file.flush()?;
         let metadata = self.file.get_ref().metadata()?;
         if !metadata.is_file() {
@@ -189,24 +282,8 @@ impl FileSink {
             .set_permissions(metadata.permissions())?;
         let writer = OpenOptions::new().append(true).open(replacement.path())?;
         let archives = archives(path)?;
-        let mut sequence = archives.last_key_value().map_or(0, |(n, _)| *n);
-        let archive = loop {
-            sequence = sequence
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("log archive sequence exhausted"))?;
-            let name = archive_path(path, sequence);
-            match fs::hard_link(path, &name) {
-                Ok(()) => break name,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        // Preserve the old inode before atomically publishing the new file. If publication
-        // fails, the old writer and active pathname still work and no records are truncated.
-        if let Err(e) = replacement.persist(path) {
-            let _ = fs::remove_file(&archive);
-            return Err(e.error);
-        }
+        let sequence = archives.last_key_value().map_or(0, |(n, _)| *n);
+        let archive = archive_with_fallback(path, sequence, replacement, true)?;
         self.file = io::BufWriter::with_capacity(64 * 1024, writer);
         self.bytes_written = 0;
         self.period = now;
@@ -329,5 +406,53 @@ mod tests {
                     .all(|p| p.extension().is_some_and(|e| e == "gz"))
             );
         }
+    }
+
+    #[test]
+    fn rename_fallback_rotates_cleanly_when_hard_link_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fuse.log");
+        fs::write(&path, "first-record\n").unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let archive = archive_with_fallback(&path, 0, replacement, false).unwrap();
+        assert_eq!(fs::read_to_string(&archive).unwrap(), "first-record\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert!(hard_link_fallback_error(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(hard_link_fallback_error(&io::Error::from_raw_os_error(
+            libc::EXDEV
+        )));
+        assert!(hard_link_fallback_error(&io::Error::from_raw_os_error(
+            libc::EOPNOTSUPP
+        )));
+    }
+
+    #[test]
+    fn persistent_rotation_failure_backs_off_after_second_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backoff.log");
+        let policy = Rotation {
+            max_bytes: 16,
+            interval_seconds: 0,
+            keep: 2,
+            gzip: false,
+        };
+        let mut sink = FileSink::open(&path, &policy).unwrap();
+        sink.write("0123456789abcdef0123").unwrap();
+        sink.flush().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        // Failure #1 returns Err and allows immediate retry after repair.
+        let r1 = sink.rotate_if_needed(&path, 20);
+        assert!(r1.is_err());
+        assert!(sink.rotate_retry_after.is_none());
+        // Failure #2 activates exponential backoff so subsequent lines don't storm.
+        let r2 = sink.rotate_if_needed(&path, 20);
+        assert!(r2.is_err());
+        assert!(sink.rotate_retry_after.is_some());
+        // Within backoff window, rotate_if_needed returns Ok(None) immediately without syscalls.
+        assert_eq!(sink.rotate_if_needed(&path, 20).unwrap(), None);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

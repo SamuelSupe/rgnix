@@ -79,8 +79,10 @@ impl ProbeReport {
 #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
 pub(crate) struct RuntimeConfig {
     pub(crate) active: bool,
+    pub(crate) required: bool,
     pub(crate) entries: u32,
     pub(crate) net_active: bool,
+    pub(crate) net_required: bool,
     pub(crate) buf_ring_entries: u16,
     pub(crate) send_zc: bool,
     pub(crate) probe: ProbeReport,
@@ -91,6 +93,7 @@ impl RuntimeConfig {
     pub(crate) fn disabled() -> Self {
         Self::from_probe(1024, 256, ProbeReport::unavailable("disabled"))
     }
+    #[cfg(test)]
     pub(crate) const fn from_probe(
         entries: u32,
         buf_ring_entries: u16,
@@ -98,8 +101,28 @@ impl RuntimeConfig {
     ) -> Self {
         Self {
             active: probe.available,
+            required: false,
             entries,
             net_active: probe.net_available,
+            net_required: false,
+            buf_ring_entries,
+            send_zc: probe.send_zc_active,
+            probe,
+        }
+    }
+    pub(crate) const fn from_probe_with_modes(
+        entries: u32,
+        buf_ring_entries: u16,
+        mode: Mode,
+        net_mode: Mode,
+        probe: ProbeReport,
+    ) -> Self {
+        Self {
+            active: probe.available,
+            required: matches!(mode, Mode::On),
+            entries,
+            net_active: probe.net_available,
+            net_required: matches!(net_mode, Mode::On),
             buf_ring_entries,
             send_zc: probe.send_zc_active,
             probe,
@@ -144,7 +167,7 @@ pub fn probe_with_net(
         return Ok(ProbeReport::unavailable("disabled"));
     }
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
-    return driver::probe_kernel(mode, net_mode, entries, want_send_zc);
+    return driver::probe_kernel(mode, net_mode, entries, buf_ring_entries, want_send_zc);
     #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
     {
         let _ = want_send_zc;

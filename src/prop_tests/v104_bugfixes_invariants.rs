@@ -1594,7 +1594,7 @@ fn prop_a19_h2c_upgrade_filters_non_trailers_te() {
 
 #[test]
 fn prop_a20_access_log_fields_compression_sticky_and_json_null() {
-    // 20a: All 22 valid access log fields accepted simultaneously.
+    // 20a: All 29 valid access log fields (including experiment & script fields) accepted simultaneously.
     let policy = AccessLogPolicy {
         fields: AccessLogPolicy::ALLOWED_FIELDS
             .iter()
@@ -1602,10 +1602,10 @@ fn prop_a20_access_log_fields_compression_sticky_and_json_null() {
             .collect(),
         ..Default::default()
     };
-    assert_eq!(policy.fields.len(), 22);
+    assert_eq!(policy.fields.len(), 29);
     policy
         .validate_fields()
-        .expect("Bug A20a: all 22 allowed access log fields must validate");
+        .expect("Bug A20a: all 29 allowed access log fields must validate");
 
     // 20b: gzip off; gzip_comp_level N keeps gzip == 0; gzip_comp_level N; gzip on sets N.
     let dir = tempfile::tempdir().unwrap();

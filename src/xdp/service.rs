@@ -23,6 +23,7 @@ pub struct Options {
     pub config: Option<PathBuf>,
     pub watch_interval: u64,
     pub pin_dir: Option<PathBuf>,
+    pub lock_dir: Option<PathBuf>,
     pub persist: bool,
     pub history_dir: Option<PathBuf>,
     pub otlp: crate::otlp::Options,
@@ -103,11 +104,13 @@ pub fn run(options: Options) -> Result<()> {
         "dispatcher artifacts must be attached with libxdp/xdp-loader; compile without --dispatcher for rgnix run"
     );
     verify_syncookie_sysctl(&initial.config)?;
-    let mut pins = Pins::open(
+    let mut pins = Pins::open_with_options(
         &options.interface,
         options.mode,
         options.pin_dir.clone(),
+        options.lock_dir.as_deref(),
         options.persist,
+        false,
     )?;
     let loaded = Loaded::configured(initial, Some(&pins.path))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -125,7 +128,8 @@ pub fn run(options: Options) -> Result<()> {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let registry = prometheus::Registry::new();
-        let exporter = crate::otlp::Exporter::start_network(options.otlp.clone(), &registry)?;
+        let exporter = crate::otlp::Exporter::start_network(options.otlp.clone(), &registry)?
+            .map(Arc::new);
         let mut state = State { desired: loaded.candidate.input_digest.clone(), loaded, previous: [0; 32], previous_rules: BTreeMap::new(), generation: 1, reload_failures: 0,
             last_error: None, history_error: None, applied_at: now(), interface: options.interface.clone(), mode: options.mode, persistent: options.persist, rate_entries: 0, dynamic_ban_entries: 0, dynamic_ban_rejected: 0, registry };
         let attachment = pins.attach(&mut state.loaded, &options.interface, options.mode, options.persist)?;
@@ -141,6 +145,7 @@ pub fn run(options: Options) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0u64;
+        let scan_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut attempted = state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -158,15 +163,43 @@ pub fn run(options: Options) -> Result<()> {
                 _ = tick.tick() => {
                     attachment.check()?;
                     ticks += 1;
-                    let mut active = state.lock().unwrap_or_else(|e| e.into_inner());
-                    super::events::export(&mut active.loaded, exporter.as_ref())?;
-                    if ticks.is_multiple_of(25)
-                        && let Ok((entries, _)) = active.loaded.prune_dynamic_bans()
-                    {
-                        active.dynamic_ban_entries = entries;
-                    }
-                    if ticks.is_multiple_of(150) {
-                        active.rate_entries = active.loaded.rate_entries()?;
+                    let do_prune = ticks.is_multiple_of(25);
+                    let do_rate_entries = ticks.is_multiple_of(150);
+                    if do_prune || do_rate_entries {
+                        // Offload large BPF map scans (up to 65k/131k entries) onto the
+                        // blocking pool so the 2-thread Tokio runtime stays responsive for
+                        // /healthz, /readyz, and ban-socket requests.
+                        if !scan_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let bg_state = state.clone();
+                            let bg_exporter = exporter.clone();
+                            let bg_flag = scan_in_flight.clone();
+                            tokio::task::spawn_blocking(move || {
+                                struct Reset(Arc<std::sync::atomic::AtomicBool>);
+                                impl Drop for Reset {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                                let _reset = Reset(bg_flag);
+                                let mut active = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Err(err) = super::events::export(&mut active.loaded, bg_exporter.as_deref()) {
+                                    log::warn!("XDP event export failed: {err:#}");
+                                }
+                                if do_prune
+                                    && let Ok((entries, _)) = active.loaded.prune_dynamic_bans()
+                                {
+                                    active.dynamic_ban_entries = entries;
+                                }
+                                if do_rate_entries {
+                                    match active.loaded.rate_entries() {
+                                        Ok(entries) => active.rate_entries = entries,
+                                        Err(err) => log::warn!("XDP rate_entries scan failed: {err:#}"),
+                                    }
+                                }
+                            });
+                        }
+                    } else if let Ok(mut active) = state.try_lock() {
+                        super::events::export(&mut active.loaded, exporter.as_deref())?;
                     }
                     if options.watch_interval == 0 || !ticks.is_multiple_of(5 * options.watch_interval) { continue; }
                     false
@@ -199,7 +232,12 @@ pub fn run(options: Options) -> Result<()> {
                 tokio::select! {
                     _ = term.recv() => break 'agent,
                     _ = interrupt.recv() => break 'agent,
-                    _ = tick.tick() => { attachment.check()?; super::events::export(&mut state.lock().unwrap_or_else(|e| e.into_inner()).loaded, exporter.as_ref())?; }
+                    _ = tick.tick() => {
+                        attachment.check()?;
+                        if let Ok(mut active) = state.try_lock() {
+                            super::events::export(&mut active.loaded, exporter.as_deref())?;
+                        }
+                    }
                     result = &mut management => { result??; anyhow::bail!("XDP management stopped"); }
                     result = &mut worker => break result.unwrap_or_else(|error| Err(error.into())),
                 }

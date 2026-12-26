@@ -21,12 +21,20 @@ struct event { u64 timestamp; u32 length, rule, reason, observed; u8 src[16], ds
 MAP(rgnix_owner, 2, u32, struct owner, 1, 0);
 MAP(rgnix_config, 2, u32, struct settings, 1, 0);
 MAP(rgnix_rates, 1, u64, u64, 256, 0);
+#if defined(KEYED_RATES) && KEYED_RATES
 MAP(rgnix_keys, 9, struct rate_key, u64, 65536, 0);
+#endif
+#if defined(PER_CPU_RATES) && PER_CPU_RATES
 MAP(rgnix_rates_pcpu, 5, u64, u64, 256, 0);
+#if defined(KEYED_RATES) && KEYED_RATES
 MAP(rgnix_keys_pcpu, 10, struct rate_key, u64, 65536, 0);
+#endif
+#endif
 MAP(rgnix_sets, 11, struct set_key, struct set_value, 16416, 1);
 MAP(rgnix_dynamic_bans, 11, struct ban_key, struct ban_value, 65536, 1);
+#ifdef SYNCOOKIE_ENABLED
 MAP(rgnix_syncookie_state, 2, u32, struct syncookie_state, 1, 0);
+#endif
 MAP(rgnix_rules, 6, u32, struct rule_count, 408, 0);
 struct { int (*type)[27]; int (*max_entries)[262144]; } rgnix_events SEC(".maps");
 static long (*map_update)(void *, const void *, const void *, u64) = (void *)2;
@@ -62,23 +70,24 @@ static __always_inline int bucket_local(u64 *state, u64 now, u32 rate, u32 burst
 }
 static __noinline int token_rate(struct packet *p, const struct settings *cfg, u64 id, u64 flags_cost, u64 rate_burst) {
     u32 kind = (u32)(flags_cost & 0xffU);
-    u32 prefix4 = (u32)((flags_cost >> 8) & 0xffU);
-    u32 prefix6 = (u32)((flags_cost >> 16) & 0xffU);
+    __attribute__((unused)) u32 prefix4 = (u32)((flags_cost >> 8) & 0xffU);
+    __attribute__((unused)) u32 prefix6 = (u32)((flags_cost >> 16) & 0xffU);
     int account = (int)((flags_cost >> 24) & 0x1U);
     u32 cost = (u32)(flags_cost >> 32);
     u32 rate = (u32)(rate_burst >> 32);
     u32 burst = (u32)(rate_burst & 0xffffffffU);
     if (!rate || !burst) { if (account) count(7); p->reason = 7; return 0; }
     u64 now = ktime_ns(), initial = now;
-    u32 per_cpu = cfg && cfg->rate_mode == 1 && account && (kind == 0 || kind == 2);
+#if defined(PER_CPU_RATES) && PER_CPU_RATES
+    u32 div = (cfg && cfg->rate_divisor > 1) ? cfg->rate_divisor : 1;
+    // Global and dst-port budgets are split across RX queues on per-CPU maps when
+    // rate >= div (and burst >= div for packet-rate limiters). Low limits below the
+    // CPU divisor automatically fall back to exact shared accounting so per-CPU
+    // clamping to 1 pps/CPU cannot inflate limits by N CPUs.
+    u32 per_cpu = cfg && cfg->rate_mode == 1 && account && (kind == 0 || kind == 2)
+        && rate >= div && (cost > 1 || burst >= div);
     if (per_cpu) {
-        u32 div = cfg->rate_divisor > 1 ? cfg->rate_divisor : 1;
-        // Global and dst-port budgets are split across RX queues on per-CPU maps;
-        // per-source-IP / subnet buckets (kind 1 or 3) intentionally stay on the
-        // shared atomic map so RSS flow-label/src-port spraying cannot multiply
-        // per-source limits by N CPUs.
         rate = rate / div;
-        if (!rate) rate = 1;
         u32 divided_burst = burst / div;
         if (cost > 1) {
             u32 floor_burst = burst < 9000U ? burst : 9000U;
@@ -91,6 +100,7 @@ static __noinline int token_rate(struct packet *p, const struct settings *cfg, u
             if (!state) { map_update(&rgnix_rates_pcpu, &id, &initial, 1); state = map_lookup(&rgnix_rates_pcpu, &id); }
             return bucket_local(state, now, rate, burst, cost, p, account);
         }
+#if defined(KEYED_RATES) && KEYED_RATES
         struct rate_key key = { .id = id, .version = p->version, .port = p->dst_port };
         u64 *state = map_lookup(&rgnix_keys_pcpu, &key);
         if (!state) {
@@ -98,12 +108,19 @@ static __noinline int token_rate(struct packet *p, const struct settings *cfg, u
             state = map_lookup(&rgnix_keys_pcpu, &key);
         }
         return bucket_local(state, now, rate, burst, cost, p, account);
+#else
+        if (account) count(7);
+        p->reason = 7;
+        return 0;
+#endif
     }
+#endif
     if (!kind) {
         u64 *state = map_lookup(&rgnix_rates, &id);
         if (!state) { map_update(&rgnix_rates, &id, &initial, 1); state = map_lookup(&rgnix_rates, &id); }
         return bucket_cas(state, now, rate, burst, cost, p, account);
     }
+#if defined(KEYED_RATES) && KEYED_RATES
     struct rate_key key = { .id = id, .version = p->version };
     if (kind == 1 || kind == 3) {
         __builtin_memcpy(key.address, p->src, 16);
@@ -117,6 +134,11 @@ static __noinline int token_rate(struct packet *p, const struct settings *cfg, u
         state = map_lookup(&rgnix_keys, &key);
     }
     return bucket_cas(state, now, rate, burst, cost, p, account);
+#else
+    if (account) count(7);
+    p->reason = 7;
+    return 0;
+#endif
 }
 static __always_inline int in_set(struct packet *p, u32 set, u32 destination) {
     if (p->version != 4 && p->version != 6) return 0;
@@ -151,7 +173,10 @@ static __always_inline int is_encap_outer_proto(const struct packet *p, const st
     if (p->encapsulated || !cfg->encap_mode) return 0;
     if (cfg->encap_mode == 1) return p->protocol == 4 || p->protocol == 41;
     if (cfg->encap_mode == 2) return p->protocol == 47;
-    if (cfg->encap_mode == 3) return p->protocol == 17;
+    if (cfg->encap_mode == 3) {
+        u16 vport = cfg->vxlan_port ? cfg->vxlan_port : 4789;
+        return p->protocol == 17 && p->ports && p->dst_port == vport;
+    }
     return 0;
 }
 static __noinline int in_protocol_scope(struct packet *p, const struct settings *cfg) {

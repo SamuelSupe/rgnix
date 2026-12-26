@@ -252,13 +252,26 @@ impl Loaded {
         Ok(())
     }
     pub fn set_rate_divisor(&mut self, divisor: u32) -> Result<()> {
+        let divisor = divisor.max(1);
+        let config = &self.candidate.config;
+        if matches!(config.rate_mode, RateMode::PerCpu)
+            && divisor > 1
+            && (config.ceiling_pps < divisor || config.ceiling_burst < divisor)
+        {
+            log::warn!(
+                "XDP per_cpu rate_mode has global ceiling (pps={}, burst={}) below rate_divisor={}; falling back to exact shared accounting for low-rate limiters",
+                config.ceiling_pps,
+                config.ceiling_burst,
+                divisor
+            );
+        }
         let mut map: Array<_, Settings> = Array::try_from(
             self.bpf
                 .map_mut("rgnix_config")
                 .context("missing settings map")?,
         )?;
         let mut settings = map.get(&0, 0)?;
-        settings.rate_divisor = divisor.max(1);
+        settings.rate_divisor = divisor;
         map.set(0, settings, 0)?;
         Ok(())
     }
@@ -332,20 +345,22 @@ impl Loaded {
         Ok(rows)
     }
     pub fn rate_entries(&self) -> Result<usize> {
-        let shared: HashMap<_, [u8; 32], u64> =
-            HashMap::try_from(self.bpf.map("rgnix_keys").context("missing keyed rates")?)?;
-        // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
-        let mut total = shared
-            .keys()
-            .take(config::RATE_CAPACITY as usize)
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .len();
-        if matches!(self.candidate.config.rate_mode, RateMode::PerCpu) {
-            let map: PerCpuHashMap<_, [u8; 32], u64> = PerCpuHashMap::try_from(
-                self.bpf
-                    .map("rgnix_keys_pcpu")
-                    .context("missing percpu keyed rates")?,
-            )?;
+        let mut total = 0usize;
+        if let Some(shared_map) = self.bpf.map("rgnix_keys") {
+            let shared: HashMap<_, [u8; 32], u64> = HashMap::try_from(shared_map)?;
+            // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
+            total = total.saturating_add(
+                shared
+                    .keys()
+                    .take(config::RATE_CAPACITY as usize)
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .len(),
+            );
+        }
+        if matches!(self.candidate.config.rate_mode, RateMode::PerCpu)
+            && let Some(pcpu_map) = self.bpf.map("rgnix_keys_pcpu")
+        {
+            let map: PerCpuHashMap<_, [u8; 32], u64> = PerCpuHashMap::try_from(pcpu_map)?;
             total = total.saturating_add(
                 map.keys()
                     .take(config::RATE_CAPACITY as usize)
