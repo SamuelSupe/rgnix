@@ -3,7 +3,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
+use hyper::{
+    Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
+};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
@@ -171,8 +173,16 @@ impl Listener {
                 false,
                 crate::tls_policy::CryptoCapabilities::detect(),
             )?;
-            builder.set_alpn_select_callback(|_, offered| {
-                openssl::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered)
+            let alpn_protos: &'static [u8] = if role == "admission" {
+                // Kubernetes admission webhooks run behind a ClusterIP Service:
+                // advertising h2 would pin kube-apiserver to one conntrack-bound
+                // pod connection, defeating endpoint removal and TLS rotation.
+                b"\x08http/1.1"
+            } else {
+                b"\x02h2\x08http/1.1"
+            };
+            builder.set_alpn_select_callback(move |_, offered| {
+                openssl::ssl::select_next_proto(alpn_protos, offered)
                     .ok_or(openssl::ssl::AlpnError::NOACK)
             });
             if let Some(ca_path) = client_ca {
@@ -220,6 +230,7 @@ async fn serve(
     mut shutdown: ShutdownWatch,
     idle_timeout: Duration,
     request_timeout: Duration,
+    persistent: bool,
 ) -> Result<()> {
     let origin = Instant::now();
     let inflight = Arc::new(AtomicUsize::new(0));
@@ -250,6 +261,22 @@ async fn serve(
             Ok::<_, Infallible>(response.map(|body| Full::new(Bytes::from(body))))
         }
     });
+    if !persistent {
+        let conn = http1::Builder::new()
+            .keep_alive(false)
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(5))
+            .serve_connection(TokioIo::new(io), service);
+        tokio::pin!(conn);
+        tokio::select! {
+            res = conn.as_mut() => return res.map_err(|e| anyhow::anyhow!("{e}")),
+            _ = shutdown.changed() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.as_mut()).await;
+                return Ok(());
+            }
+        }
+    }
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -297,6 +324,7 @@ async fn serve_overload(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     status: StatusCode,
     message: &'static str,
+    persistent: bool,
 ) -> Result<()> {
     let served = Arc::new(tokio::sync::Notify::new());
     let notify = served.clone();
@@ -313,6 +341,15 @@ async fn serve_overload(
             Ok::<_, Infallible>(response)
         }
     });
+    if !persistent {
+        return http1::Builder::new()
+            .keep_alive(false)
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(2))
+            .serve_connection(TokioIo::new(io), service)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -429,7 +466,7 @@ impl BackgroundService for Listener {
                             connections.spawn(async move {
                                 let _rpermit = rpermit;
                                 let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                                    if let Some((_, context, certificate)) = tls {
+                                    if let Some((role, context, certificate)) = tls {
                                         let stream = accept_control_tls(
                                             &context,
                                             &certificate,
@@ -441,10 +478,11 @@ impl BackgroundService for Listener {
                                             crate::proxy::hyper::tls::Stream::Tls(Box::new(stream)),
                                             status,
                                             message,
+                                            role != "admission",
                                         )
                                         .await
                                     } else {
-                                        serve_overload(stream, status, message).await
+                                        serve_overload(stream, status, message, true).await
                                     }
                                 })
                                 .await;
@@ -489,11 +527,19 @@ impl BackgroundService for Listener {
                                     conn_shutdown,
                                     idle_timeout,
                                     request_timeout,
+                                    role != "admission",
                                 )
                                 .await
                             } else {
-                                serve(stream, handler, conn_shutdown, idle_timeout, request_timeout)
-                                    .await
+                                serve(
+                                    stream,
+                                    handler,
+                                    conn_shutdown,
+                                    idle_timeout,
+                                    request_timeout,
+                                    true,
+                                )
+                                .await
                             }
                         }
                         .await;
@@ -719,5 +765,147 @@ mod tests {
         drop(sender);
         let _ = stop_tx.send(true);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_tls_listener_disables_h2_and_keepalive_while_admin_tls_retains_both() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("localhost", &["localhost"], &[], 7);
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+
+        let registry = prometheus::Registry::new();
+        let admission_cert = crate::admission::tls::ReloadingCertificate::new_for(
+            cert_path.clone(),
+            key_path.clone(),
+            &registry,
+            "admission",
+        )
+        .unwrap();
+        let admin_cert = crate::admission::tls::ReloadingCertificate::new_for(
+            cert_path, key_path, &registry, "admin",
+        )
+        .unwrap();
+
+        let spawn_tls = |role: &'static str, rc: crate::admission::tls::ReloadingCertificate| {
+            let listener = Listener::bind_with_limits(
+                "127.0.0.1:0".parse().unwrap(),
+                OkHandler,
+                Some((role, rc)),
+                None,
+                None,
+                8,
+                16,
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let addr = listener
+                .socket
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let server = tokio::spawn(async move { listener.start(stop_rx).await });
+            (addr, stop_tx, server)
+        };
+
+        let (adm_addr, adm_stop, adm_server) = spawn_tls("admission", admission_cert);
+        let (admin_addr, admin_stop, admin_server) = spawn_tls("admin", admin_cert);
+
+        // 1. Admission TLS listener: refuses h2 ALPN (negotiates http/1.1) and closes after 1 response.
+        tokio::task::spawn_blocking(move || {
+            let mut connector =
+                openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
+            connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
+            connector.set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
+            let connector = connector.build();
+            let tcp = std::net::TcpStream::connect(adm_addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut tls = connector.connect("localhost", tcp).unwrap();
+            assert_eq!(
+                tls.ssl().selected_alpn_protocol(),
+                Some(&b"http/1.1"[..]),
+                "admission webhook listener must not negotiate h2"
+            );
+            tls.write_all(b"GET /admission HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut resp = Vec::new();
+            match tls.read_to_end(&mut resp) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => panic!("admission listener did not close connection after response: {e}"),
+            }
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK"),
+                "unexpected admission response: {text:?}"
+            );
+            assert!(
+                text.to_ascii_lowercase().contains("connection: close"),
+                "admission listener must disable keep-alive: {text:?}"
+            );
+            assert!(text.ends_with("/admission"));
+        })
+        .await
+        .unwrap();
+
+        // 2. Admin TLS listener: negotiates h2 when offered, and preserves HTTP/1.1 keep-alive.
+        tokio::task::spawn_blocking(move || {
+            let mut h2_conn =
+                openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
+            h2_conn.set_verify(openssl::ssl::SslVerifyMode::NONE);
+            h2_conn.set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
+            let tcp = std::net::TcpStream::connect(admin_addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let tls = h2_conn.build().connect("localhost", tcp).unwrap();
+            assert_eq!(
+                tls.ssl().selected_alpn_protocol(),
+                Some(&b"h2"[..]),
+                "admin TLS listener should retain h2 ALPN"
+            );
+            drop(tls);
+
+            let mut h1_conn =
+                openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
+            h1_conn.set_verify(openssl::ssl::SslVerifyMode::NONE);
+            h1_conn.set_alpn_protos(b"\x08http/1.1").unwrap();
+            let tcp = std::net::TcpStream::connect(admin_addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut tls = h1_conn.build().connect("localhost", tcp).unwrap();
+            assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"http/1.1"[..]));
+            tls.write_all(b"GET /admin-1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut buf = [0u8; 512];
+            let n1 = tls.read(&mut buf).unwrap();
+            let r1 = String::from_utf8_lossy(&buf[..n1]);
+            assert!(r1.starts_with("HTTP/1.1 200 OK") && r1.contains("/admin-1"));
+
+            tls.write_all(b"GET /admin-2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r2_bytes = Vec::new();
+            match tls.read_to_end(&mut r2_bytes) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => panic!("admin listener did not close on Connection: close: {e}"),
+            }
+            let r2 = String::from_utf8_lossy(&r2_bytes);
+            assert!(r2.starts_with("HTTP/1.1 200 OK") && r2.contains("/admin-2"));
+        })
+        .await
+        .unwrap();
+
+        let _ = adm_stop.send(true);
+        let _ = admin_stop.send(true);
+        adm_server.await.unwrap();
+        admin_server.await.unwrap();
     }
 }
