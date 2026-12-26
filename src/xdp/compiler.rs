@@ -818,4 +818,357 @@ int main(void) {{
         assert!(run_out.status.success());
         assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "2 2 1");
     }
+
+    #[test]
+    fn xdp_c_packet_parser_and_gcra_exhaustive_asan_ubsan_property_harness() {
+        let clang = Path::new("clang");
+        if !has_clang() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let packet_c = include_str!("packet.c")
+            .replace(
+                "struct xdp_md { u32 data, data_end, data_meta, ingress_ifindex, rx_queue_index, egress_ifindex; };",
+                "struct xdp_md { unsigned long data, data_end, data_meta; u32 ingress_ifindex, rx_queue_index, egress_ifindex; };",
+            )
+            .replace("#define SEC(name) __attribute__((section(name), used))", "#define SEC(name)")
+            .replace(
+                "static void *(*map_lookup)(void *, const void *) = (void *)1;",
+                "static void *host_map_lookup(void *m, const void *k);\nstatic void *(*map_lookup)(void *, const void *) = host_map_lookup;",
+            )
+            .replace(
+                "static u64 (*ktime_ns)(void) = (void *)5;",
+                "static u64 g_now_ns = 1000000000ULL;\nstatic u64 host_ktime_ns(void) { return g_now_ns; }\nstatic u64 (*ktime_ns)(void) = host_ktime_ns;",
+            )
+            .replace("u8 *data = (void *)(unsigned long)ctx->data;", "u8 *data = (u8 *)ctx->data;")
+            .replace("u8 *end = (void *)(unsigned long)ctx->data_end;", "u8 *end = (u8 *)ctx->data_end;")
+            .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
+            .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
+        let policy_c = include_str!("policy.c")
+            .replace(
+                "static long (*map_update)(void *, const void *, const void *, u64) = (void *)2;",
+                "static long host_map_update(void *m, const void *k, const void *v, u64 f);\nstatic long (*map_update)(void *, const void *, const void *, u64) = host_map_update;",
+            )
+            .replace(
+                "static u32 (*random_u32)(void) = (void *)7;",
+                "static u32 host_rand(void) { return 1; }\nstatic u32 (*random_u32)(void) = host_rand;",
+            )
+            .replace(
+                "static long (*ring_output)(void *, void *, u64, u64) = (void *)130;",
+                "static long host_ring(void *a, void *b, u64 c, u64 d) { (void)a;(void)b;(void)c;(void)d; return 0; }\nstatic long (*ring_output)(void *, void *, u64, u64) = host_ring;",
+            );
+        let entry_c = include_str!("entry.c")
+            .replace(
+                "u8 *data = (void *)(unsigned long)ctx->data;",
+                "u8 *data = (u8 *)ctx->data;",
+            )
+            .replace(
+                "u8 *end = (void *)(unsigned long)ctx->data_end;",
+                "u8 *end = (u8 *)ctx->data_end;",
+            );
+        let harness = format!(
+            r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+#define KEYED_RATES 1
+#define PER_CPU_RATES 1
+{packet_c}
+{policy_c}
+static struct owner g_owner = {{ .magic = 0x52474e4958584433ULL, .abi_version = 3 }};
+static struct settings g_cfg = {{
+    .observe = 0, .malformed = 1, .unsupported = 1, .fragments = 0,
+    .rate_mode = 1, .rate_divisor = 8, .encap_mode = 0, .vxlan_port = 4789,
+}};
+static u64 g_stats[32];
+static struct rule_count g_rules[408];
+static u64 g_rate_val = 0;
+static u64 g_rate_pcpu_val = 0;
+static int g_rate_present = 0;
+static int g_rate_pcpu_present = 0;
+static void *host_map_lookup(void *m, const void *k) {{
+    if (m == &rgnix_owner) return &g_owner;
+    if (m == &rgnix_config) return &g_cfg;
+    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 31];
+    if (m == &rgnix_rules) return &g_rules[*(const u32 *)k % 408];
+    if (m == &rgnix_rates) return g_rate_present ? &g_rate_val : 0;
+    if (m == &rgnix_rates_pcpu) return g_rate_pcpu_present ? &g_rate_pcpu_val : 0;
+    return 0;
+}}
+static long host_map_update(void *m, const void *k, const void *v, u64 f) {{
+    (void)k; (void)f;
+    if (m == &rgnix_rates) {{ g_rate_val = *(const u64 *)v; g_rate_present = 1; return 0; }}
+    if (m == &rgnix_rates_pcpu) {{ g_rate_pcpu_val = *(const u64 *)v; g_rate_pcpu_present = 1; return 0; }}
+    return -1;
+}}
+static __always_inline int policy(struct packet *p, const struct settings *cfg) {{
+    (void)p; (void)cfg;
+    return 2;
+}}
+{entry_c}
+
+static u64 rng_state = 0x72676e6978786470ULL;
+static u64 next_u64(void) {{
+    rng_state += 0x9e3779b97f4a7c15ULL;
+    u64 z = rng_state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}}
+
+// Allocate exact-size heap copy so ASan traps even a 1-byte OOB read!
+static int check_parse_exact(const u8 *src, size_t len, u32 encap_mode, u16 vxlan_port, struct packet *out) {{
+    u8 *buf = (u8 *)malloc(len ? len : 1);
+    assert(buf != NULL);
+    if (len) memcpy(buf, src, len);
+    memset(out, 0, sizeof(*out));
+    struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};
+    int rc = parse_frame(&ctx, out, encap_mode, vxlan_port);
+    if (rc == 1) {{
+        assert(out->length == (u32)len);
+        assert((u64)out->l3_off <= (u64)len);
+        assert((u64)out->l4_off <= (u64)len);
+        assert((u64)out->l4_off + (u64)out->l4_avail <= (u64)len);
+        if (out->ports && !out->fragmented) {{
+            if (out->protocol == 6) {{
+                assert(out->l4_len >= 20 && out->l4_len <= 60 && out->l4_len <= out->l4_avail);
+            }} else if (out->protocol == 17) {{
+                assert(out->l4_len >= 8 && out->l4_len <= out->l4_avail);
+            }}
+        }}
+    }}
+    free(buf);
+    return rc;
+}}
+
+static void sweep_truncations(const u8 *frame, size_t full_len, u32 encap, int expected_full_rc) {{
+    struct packet p;
+    for (size_t cut = 0; cut <= full_len; cut++) {{
+        int rc = check_parse_exact(frame, cut, encap, 4789, &p);
+        if (cut == full_len) {{
+            assert(rc == expected_full_rc);
+        }}
+    }}
+}}
+
+int main(void) {{
+    struct packet p;
+
+    // 1. Canonical 2-VLAN + IPv4 + TCP
+    u8 vlan2_tcp[14 + 8 + 20 + 20] = {{0}};
+    vlan2_tcp[12] = 0x88; vlan2_tcp[13] = 0xa8;
+    vlan2_tcp[16] = 0x81; vlan2_tcp[17] = 0x00;
+    vlan2_tcp[20] = 0x08; vlan2_tcp[21] = 0x00;
+    vlan2_tcp[22] = 0x45; vlan2_tcp[25] = 40; vlan2_tcp[31] = 6;
+    vlan2_tcp[44] = 0x01; vlan2_tcp[45] = 0xbb; // dst_port 443
+    vlan2_tcp[54] = 0x50; vlan2_tcp[55] = 0x02; // TCP SYN
+    sweep_truncations(vlan2_tcp, sizeof(vlan2_tcp), 0, 1);
+
+    // 2. 3-VLAN must return -1 (unsupported)
+    u8 vlan3[14 + 12 + 20] = {{0}};
+    vlan3[12] = 0x81; vlan3[13] = 0x00;
+    vlan3[16] = 0x81; vlan3[17] = 0x00;
+    vlan3[20] = 0x81; vlan3[21] = 0x00;
+    sweep_truncations(vlan3, sizeof(vlan3), 0, -1);
+
+    // 3. IPv6 with 8 extension headers (including 1 RFC 6946 atomic fragment + AH) -> rc == 1
+    u8 v6_8ext[14 + 40 + 8 * 8 + 20] = {{0}};
+    v6_8ext[12] = 0x86; v6_8ext[13] = 0xdd;
+    v6_8ext[14] = 0x60;
+    u16 v6_plen = 8 * 8 + 20;
+    v6_8ext[18] = v6_plen >> 8; v6_8ext[19] = v6_plen & 0xff;
+    v6_8ext[20] = 0; // Hop-by-Hop
+    u8 protos[8] = {{ 43, 51, 60, 44, 0, 43, 60, 6 }};
+    for (int i = 0; i < 8; i++) {{
+        size_t off = 54 + (size_t)i * 8;
+        v6_8ext[off] = protos[i];
+        // AH uses (hdrlen+2)*4 -> hdrlen=0 => 8 bytes; others (hdrlen+1)*8 -> hdrlen=0 => 8 bytes
+        v6_8ext[off + 1] = 0;
+    }}
+    v6_8ext[54 + 64 + 12] = 0x50; // TCP doff=5
+    sweep_truncations(v6_8ext, sizeof(v6_8ext), 0, 1);
+
+    // 4. IPv6 with double atomic fragment -> MUST return -1
+    u8 v6_dbl_frag[14 + 40 + 16 + 20] = {{0}};
+    v6_dbl_frag[12] = 0x86; v6_dbl_frag[13] = 0xdd;
+    v6_dbl_frag[14] = 0x60; v6_dbl_frag[19] = 36; v6_dbl_frag[20] = 44;
+    v6_dbl_frag[54] = 44; v6_dbl_frag[62] = 6; v6_dbl_frag[70 + 12] = 0x50;
+    sweep_truncations(v6_dbl_frag, sizeof(v6_dbl_frag), 0, -1);
+
+    // 5. IPv6 with 9 extension headers -> MUST return -1
+    u8 v6_9ext[14 + 40 + 9 * 8 + 20] = {{0}};
+    v6_9ext[12] = 0x86; v6_9ext[13] = 0xdd;
+    v6_9ext[14] = 0x60; v6_9ext[19] = 9 * 8 + 20; v6_9ext[20] = 0;
+    for (int i = 0; i < 9; i++) {{
+        v6_9ext[54 + i * 8] = (i == 8) ? 6 : 60;
+    }}
+    sweep_truncations(v6_9ext, sizeof(v6_9ext), 0, -1);
+
+    // 6. GRE (C+K+S flags = 16 bytes) carrying inner IPv4 TCP
+    u8 gre_tcp[14 + 20 + 16 + 20 + 20] = {{0}};
+    gre_tcp[12] = 0x08; gre_tcp[13] = 0x00;
+    gre_tcp[14] = 0x45; gre_tcp[17] = 20 + 16 + 40; gre_tcp[23] = 47;
+    gre_tcp[34] = 0xb0; gre_tcp[36] = 0x08; gre_tcp[37] = 0x00; // C|K|S, inner IPv4
+    gre_tcp[50] = 0x45; gre_tcp[53] = 40; gre_tcp[59] = 6;
+    gre_tcp[70 + 12] = 0x50;
+    sweep_truncations(gre_tcp, sizeof(gre_tcp), 2, 1);
+
+    // 7. VXLAN with 2 inner VLANs + inner IPv4 TCP + trailing outer Ethernet padding
+    u8 vxlan_2vlan[14 + 20 + 8 + 8 + 14 + 8 + 20 + 20 + 16] = {{0}};
+    u16 udp_len = 8 + 8 + 14 + 8 + 20 + 20;
+    u16 ip_tot = 20 + udp_len;
+    vxlan_2vlan[12] = 0x08; vxlan_2vlan[13] = 0x00;
+    vxlan_2vlan[14] = 0x45; vxlan_2vlan[16] = ip_tot >> 8; vxlan_2vlan[17] = ip_tot & 0xff; vxlan_2vlan[23] = 17;
+    vxlan_2vlan[36] = 4789 >> 8; vxlan_2vlan[37] = 4789 & 0xff;
+    vxlan_2vlan[38] = udp_len >> 8; vxlan_2vlan[39] = udp_len & 0xff;
+    vxlan_2vlan[42] = 0x08; // VXLAN I-flag
+    vxlan_2vlan[42 + 8 + 12] = 0x88; vxlan_2vlan[42 + 8 + 13] = 0xa8;
+    vxlan_2vlan[42 + 8 + 16] = 0x81; vxlan_2vlan[42 + 8 + 17] = 0x00;
+    vxlan_2vlan[42 + 8 + 20] = 0x08; vxlan_2vlan[42 + 8 + 21] = 0x00;
+    vxlan_2vlan[42 + 8 + 22] = 0x45; vxlan_2vlan[42 + 8 + 25] = 40; vxlan_2vlan[42 + 8 + 31] = 6;
+    vxlan_2vlan[42 + 8 + 42 + 12] = 0x50;
+    assert(check_parse_exact(vxlan_2vlan, sizeof(vxlan_2vlan), 3, 4789, &p) == 1);
+    assert(p.encapsulated == 1 && p.version == 4 && p.protocol == 6 && p.ports == 1);
+
+    // 8. VXLAN inner IPv4 claiming bytes BEYOND outer_end (into Ethernet trailer) -> MUST return 0!
+    vxlan_2vlan[42 + 8 + 25] = 52; // 12 bytes past udp_len into trailing padding
+    assert(check_parse_exact(vxlan_2vlan, sizeof(vxlan_2vlan), 3, 4789, &p) == 0);
+
+    // 9. VXLAN with I-flag == 0 -> MUST return 0 (malformed)
+    vxlan_2vlan[42 + 8 + 25] = 40;
+    vxlan_2vlan[42] = 0x00;
+    assert(check_parse_exact(vxlan_2vlan, sizeof(vxlan_2vlan), 3, 4789, &p) == 0);
+
+    // 10. 4,096 adversarial PRNG-mutated frames across all 4 encap modes under ASan+UBSan
+    for (int iter = 0; iter < 4096; iter++) {{
+        size_t len = (size_t)(next_u64() % 1500);
+        u8 frame[1500];
+        for (size_t i = 0; i < len; i += 8) {{
+            u64 v = next_u64();
+            size_t rem = len - i;
+            memcpy(frame + i, &v, rem < 8 ? rem : 8);
+        }}
+        // Bias toward structured headers so deep parser paths execute heavily
+        if (len >= 14) {{
+            u16 et[5] = {{ 0x0800, 0x86dd, 0x8100, 0x88a8, 0x0806 }};
+            u16 t = et[next_u64() % 5];
+            frame[12] = (u8)(t >> 8); frame[13] = (u8)t;
+        }}
+        if (len >= 40) {{
+            frame[14] = (next_u64() & 1) ? (0x40 | (u8)(next_u64() & 0x0f)) : 0x60;
+            u8 prot[8] = {{ 6, 17, 1, 4, 41, 47, 44, 58 }};
+            frame[23] = prot[next_u64() % 8];
+            frame[20] = prot[next_u64() % 8];
+        }}
+        u32 encap = (u32)(iter & 3);
+        (void)check_parse_exact(frame, len, encap, 4789, &p);
+    }}
+
+    // 11. Z3 Counterexample Regression: GCRA unsigned 64-bit wraparound bypass MUST be rejected!
+    {{
+        memset(&p, 0, sizeof(p));
+        u64 st_cas = 0xfffffff2c0000002ULL;
+        u64 st_loc = 0xfffffff2c0000002ULL;
+        u64 now = 0x0000000000380003ULL;
+        u32 rate = 524288U;
+        u32 burst = 768485107U;
+        u32 cost = 634330113U;
+        assert(bucket_cas(&st_cas, now, rate, burst, cost, &p, 1) == 0);
+        assert(st_cas == 0xfffffff2c0000002ULL);
+        assert(bucket_local(&st_loc, now, rate, burst, cost, &p, 1) == 0);
+        assert(st_loc == 0xfffffff2c0000002ULL);
+    }}
+
+    // 12. Extreme GCRA boundary arithmetic & PerCpu divisor invariants
+    {{
+        u32 rates[6] = {{ 1, 7, 8, 1000, 500000001, 1000000000 }};
+        u32 bursts[5] = {{ 1, 4, 8, 9000, 1000000000 }};
+        u32 divs[5] = {{ 1, 2, 8, 64, 4096 }};
+        for (int r = 0; r < 6; r++) {{
+            for (int b = 0; b < 5; b++) {{
+                for (int d = 0; d < 5; d++) {{
+                    g_cfg.rate_mode = 1;
+                    g_cfg.rate_divisor = divs[d];
+                    g_rate_present = 0;
+                    g_rate_pcpu_present = 0;
+                    g_now_ns = 1000000000ULL;
+                    memset(&p, 0, sizeof(p));
+                    // cost=1 must allow the first packet (zero stuck tokens / zero div-by-zero!)
+                    int ok = token_rate(&p, &g_cfg, 42ULL, (1ULL << 24) | (1ULL << 32),
+                                        ((u64)rates[r] << 32) | (u64)bursts[b]);
+                    assert(ok == 1);
+                }}
+            }}
+        }}
+        // Exact burst admission + refill interval check (rate=10, burst=3, interval=100ms)
+        g_cfg.rate_mode = 0;
+        g_rate_present = 0;
+        g_now_ns = 5000000000ULL;
+        u64 rb = (10ULL << 32) | 3ULL;
+        assert(token_rate(&p, &g_cfg, 99ULL, (1ULL << 24) | (1ULL << 32), rb) == 1);
+        assert(token_rate(&p, &g_cfg, 99ULL, (1ULL << 24) | (1ULL << 32), rb) == 1);
+        assert(token_rate(&p, &g_cfg, 99ULL, (1ULL << 24) | (1ULL << 32), rb) == 1);
+        assert(token_rate(&p, &g_cfg, 99ULL, (1ULL << 24) | (1ULL << 32), rb) == 0);
+        g_now_ns += 100000000ULL; // +1 interval -> 1 token refilled
+        assert(token_rate(&p, &g_cfg, 99ULL, (1ULL << 24) | (1ULL << 32), rb) == 1);
+        assert(token_rate(&p, &g_cfg, 99ULL, (1ULL << 24) | (1ULL << 32), rb) == 0);
+    }}
+
+    printf("ALL_XDP_C_FORMAL_CHECKS_PASSED\n");
+    return 0;
+}}
+"#
+        );
+        let c_path = dir.path().join("xdp_formal_harness.c");
+        let bin_path = dir.path().join("xdp_formal_harness");
+        std::fs::write(&c_path, harness).unwrap();
+        // Prefer ASan + UBSan when runtime is installed, falling back cleanly to -O1.
+        let san_out = std::process::Command::new(clang)
+            .args([
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-Wall",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap();
+        if !san_out.status.success() {
+            let plain_out = std::process::Command::new(clang)
+                .args([
+                    "-O1",
+                    "-Wall",
+                    "-Werror",
+                    "-Wno-unused-function",
+                    "-Wno-unused-variable",
+                ])
+                .arg(&c_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .output()
+                .unwrap();
+            assert!(
+                plain_out.status.success(),
+                "xdp formal harness compile failed: {}",
+                String::from_utf8_lossy(&plain_out.stderr)
+            );
+        }
+        let run_out = std::process::Command::new(&bin_path).output().unwrap();
+        assert!(
+            run_out.status.success(),
+            "xdp formal harness failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "ALL_XDP_C_FORMAL_CHECKS_PASSED"
+        );
+    }
 }

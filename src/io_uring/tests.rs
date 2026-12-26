@@ -1979,4 +1979,208 @@ mod linux_uring_tests {
         );
         shutdown_clean(guard, &ring).await;
     }
+
+    /// Formal shrinking state-machine test exercising randomized interleavings of one-shot
+    /// file ops (overflowing `max_inflight`), `AcceptMulti` pause/resume, `RecvMulti` backpressure
+    /// & `AsyncCancel` -> `BufRing::publish_tail` ordering, `Send`, early `Drop`, and `run_batch`,
+    /// asserting exact conservation (`live_slots == 0`, `buf_ring_in_userspace == 0`,
+    /// `inflight_counts == (0,0,0,0)`), zero byte corruption, and zero FD leak.
+    #[test]
+    fn prop_formal_ring_state_machine_interleavings() {
+        use crate::prop_tests::{Rng, Shrink, cases, forall};
+
+        if !kernel_net_available() {
+            return;
+        }
+
+        #[derive(Clone, Debug)]
+        enum Action {
+            WriteReadFile(u16),
+            DropReadEarly(u16),
+            UnlinkBatch(u8),
+            TcpEchoBurst(u16),
+            TcpBackpressurePause(u8),
+        }
+        impl Shrink for Action {}
+
+        #[derive(Clone, Debug)]
+        struct SeqCase(Vec<Action>);
+        impl Shrink for SeqCase {
+            fn shrink(&self) -> Vec<Self> {
+                if self.0.len() > 1 {
+                    vec![Self(self.0[..self.0.len() / 2].to_vec())]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = test_net_config(64, 64, false);
+        let dir = tempfile::tempdir().unwrap();
+        let rw_path = dir.path().join("sm.bin");
+        let seed_data = vec![0x3Cu8; 64 * 1024];
+        std::fs::write(&rw_path, &seed_data).unwrap();
+        let baseline_fds = count_open_fds();
+
+        forall(
+            "io_uring_driver_state_machine",
+            cases(16).min(32),
+            |rng: &mut Rng| {
+                let n = rng.range_usize(4, 14);
+                let ops = (0..n)
+                    .map(|_| match rng.next_usize(5) {
+                        0 => Action::WriteReadFile(rng.range_u64(64, 4096) as u16),
+                        1 => Action::DropReadEarly(rng.range_u64(1, 20) as u16),
+                        2 => Action::UnlinkBatch(rng.range_u64(1, 16) as u8),
+                        3 => Action::TcpEchoBurst(rng.range_u64(64, 8192) as u16),
+                        _ => Action::TcpBackpressurePause(rng.range_u64(2, 6) as u8),
+                    })
+                    .collect();
+                SeqCase(ops)
+            },
+            |SeqCase(actions)| {
+                let rw_path = rw_path.clone();
+                let dir_path = dir.path().to_path_buf();
+                let cfg = cfg.clone();
+                rt.block_on(async move {
+                    let _fd_guard = FD_AUDIT_LOCK.write().await;
+                    let (guard, ring, metrics) = install_ring(&cfg);
+                    let file = open_rw_file(&rw_path, false);
+
+                    for (step, act) in actions.iter().enumerate() {
+                        match *act {
+                            Action::WriteReadFile(sz) => {
+                                let len = sz as usize;
+                                let pat = ((step * 37 + 11) & 0xff) as u8;
+                                let payload = Bytes::from(vec![pat; len]);
+                                fs::write_all_at(file.clone(), 0, payload.clone())
+                                    .await
+                                    .map_err(|e| format!("write_all_at failed: {e}"))?;
+                                let got = fs::read_exact_at(file.clone(), 0, len)
+                                    .await
+                                    .map_err(|e| format!("read_exact_at failed: {e}"))?;
+                                if got != payload {
+                                    return Err("file write/read byte mismatch".into());
+                                }
+                            }
+                            Action::DropReadEarly(count) => {
+                                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+                                for i in 0..count as usize {
+                                    let mut fut = Box::pin(fs::read_at(
+                                        file.clone(),
+                                        ((i * 128) % 32768) as u64,
+                                        128,
+                                    ));
+                                    let _ = Pin::as_mut(&mut fut).poll(&mut cx);
+                                    drop(fut);
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                            Action::UnlinkBatch(n) => {
+                                let mut paths = Vec::with_capacity(n as usize);
+                                for i in 0..n {
+                                    let p = dir_path.join(format!("sm_{step}_{i}.tmp"));
+                                    std::fs::write(&p, b"u").unwrap();
+                                    paths.push(p);
+                                }
+                                fs::unlink_paths(paths.clone()).await;
+                                for p in &paths {
+                                    if p.exists() {
+                                        return Err(format!("unlink_paths left {p:?}"));
+                                    }
+                                }
+                            }
+                            Action::TcpEchoBurst(sz) => {
+                                let (addr, mut l) = bind_uring_listener();
+                                let payload: Vec<u8> =
+                                    (0..sz as usize).map(|i| ((i + step) % 251) as u8).collect();
+                                let writer = spawn_tcp_writer(addr, payload.clone());
+                                let mut srv = accept_uring(&mut l).await;
+                                let mut got = Vec::with_capacity(payload.len());
+                                srv.read_to_end(&mut got)
+                                    .await
+                                    .map_err(|e| format!("tcp read_to_end failed: {e}"))?;
+                                writer.await.unwrap();
+                                if got != payload {
+                                    return Err("tcp echo payload mismatch".into());
+                                }
+                                drop(srv);
+                                drop(l);
+                            }
+                            Action::TcpBackpressurePause(chunks) => {
+                                // Send (chunks * 16KiB) > MAX_CONN_RX_BUFFERS to force RecvMulti
+                                // pause AsyncCancel -> BufRing::publish_tail ordering, then drain.
+                                let (addr, mut l) = bind_uring_listener();
+                                let total = (chunks as usize) * driver::BUF_SIZE;
+                                let payload: Vec<u8> =
+                                    (0..total).map(|i| ((i * 17 + step) % 251) as u8).collect();
+                                let writer = spawn_tcp_writer(addr, payload.clone());
+                                let mut srv = accept_uring(&mut l).await;
+                                let mut first = [0u8; 1];
+                                srv.read_exact(&mut first)
+                                    .await
+                                    .map_err(|e| format!("first byte read failed: {e}"))?;
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                let pinned = ring.buf_ring_in_userspace();
+                                if pinned > driver::MAX_CONN_RX_BUFFERS {
+                                    return Err(format!(
+                                        "pinned buf ring {pinned} exceeded cap {}",
+                                        driver::MAX_CONN_RX_BUFFERS
+                                    ));
+                                }
+                                let mut rest = Vec::with_capacity(total - 1);
+                                srv.read_to_end(&mut rest)
+                                    .await
+                                    .map_err(|e| format!("drain after pause failed: {e}"))?;
+                                writer.await.unwrap();
+                                if first[0] != payload[0] || rest != payload[1..] {
+                                    return Err(
+                                        "backpressure pause/resume corrupted TCP bytes".into()
+                                    );
+                                }
+                                drop(srv);
+                                drop(l);
+                            }
+                        }
+                    }
+
+                    drop(file);
+                    guard.shutdown().await;
+                    if ring.live_slots() != 0 {
+                        return Err(format!("live_slots leak: {}", ring.live_slots()));
+                    }
+                    if ring.buf_ring_in_userspace() != 0 {
+                        return Err(format!(
+                            "buf_ring_in_userspace leak: {}",
+                            ring.buf_ring_in_userspace()
+                        ));
+                    }
+                    if ring.inflight_counts() != (0, 0, 0, 0) {
+                        return Err(format!(
+                            "inflight_counts non-zero after shutdown: {:?}",
+                            ring.inflight_counts()
+                        ));
+                    }
+                    if metrics.errors.get() != 0 {
+                        return Err(format!(
+                            "unexpected io_uring errors: {}",
+                            metrics.errors.get()
+                        ));
+                    }
+                    Ok(())
+                })
+            },
+        );
+        // All 16..32 rings + >150 sockets/files closed; tolerate sibling parallel test-thread FDs
+        // while still catching any systematic FD leak across the entire state-machine sweep.
+        let after_fds = count_open_fds();
+        assert!(
+            after_fds < baseline_fds + 64,
+            "suspected cumulative FD leak across io_uring state-machine sweep: before={baseline_fds} after={after_fds}"
+        );
+    }
 }

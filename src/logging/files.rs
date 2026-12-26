@@ -52,17 +52,44 @@ impl LruFiles {
     }
 
     fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
+        if self.seq == u64::MAX {
+            self.compact_sequences();
+        }
+        self.seq += 1;
         self.seq
     }
 
+    #[cold]
+    fn compact_sequences(&mut self) {
+        let old = std::mem::take(&mut self.order);
+        let mut next = 0u64;
+        for (_, path) in old {
+            next += 1;
+            if let Some((_, seq)) = self.entries.get_mut(&path) {
+                *seq = next;
+                self.order.insert(next, path);
+            }
+        }
+        self.seq = next;
+    }
+
     fn touch_mut(&mut self, path: &PathBuf) -> Option<&mut FileSink> {
+        let latest = self.seq;
+        // Fast path: hot single-file or consecutive burst already at MRU position —
+        // zero BTreeMap ops and zero PathBuf allocation!
+        if self
+            .entries
+            .get(path)
+            .is_some_and(|(_, seq)| *seq == latest)
+        {
+            return self.entries.get_mut(path).map(|(sink, _)| sink);
+        }
         let next = self.next_seq();
         let (sink, old_seq) = self.entries.get_mut(path)?;
         let prev = *old_seq;
         *old_seq = next;
-        self.order.remove(&prev);
-        self.order.insert(next, path.clone());
+        let owned = self.order.remove(&prev).unwrap_or_else(|| path.clone());
+        self.order.insert(next, owned);
         Some(sink)
     }
 
@@ -131,11 +158,17 @@ impl LogShard {
     }
 }
 
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+#[repr(align(128))]
+struct PaddedAtomicBool(AtomicBool);
+
 struct LogQueue {
     shards: [LogShard; LOG_SHARDS],
-    total_pending: AtomicUsize,
+    total_pending: PaddedAtomicUsize,
+    notified: PaddedAtomicBool,
     open: AtomicBool,
-    notified: AtomicBool,
     reopen: Arc<AtomicBool>,
     worker_thread: OnceLock<Thread>,
 }
@@ -144,9 +177,9 @@ impl LogQueue {
     fn new(reopen: Arc<AtomicBool>) -> Self {
         Self {
             shards: std::array::from_fn(|_| LogShard::new()),
-            total_pending: AtomicUsize::new(0),
+            total_pending: PaddedAtomicUsize(AtomicUsize::new(0)),
+            notified: PaddedAtomicBool(AtomicBool::new(false)),
             open: AtomicBool::new(true),
-            notified: AtomicBool::new(false),
             reopen,
             worker_thread: OnceLock::new(),
         }
@@ -163,11 +196,11 @@ impl LogQueue {
     fn has_work(&self) -> bool {
         self.reopen.load(Ordering::SeqCst)
             || !self.open.load(Ordering::SeqCst)
-            || self.total_pending.load(Ordering::SeqCst) > 0
+            || self.total_pending.0.load(Ordering::SeqCst) > 0
     }
 
     fn total_pending(&self) -> usize {
-        self.total_pending.load(Ordering::Relaxed)
+        self.total_pending.0.load(Ordering::Relaxed)
     }
 }
 
@@ -274,7 +307,7 @@ impl FileLogs {
 
     pub fn reopen(&self) {
         self.queue.reopen.store(true, Ordering::SeqCst);
-        self.queue.notified.store(true, Ordering::SeqCst);
+        self.queue.notified.0.store(true, Ordering::SeqCst);
         self.queue.wake();
     }
 
@@ -286,16 +319,16 @@ impl FileLogs {
         }
         // Share the 4096-record total queue budget dynamically across active workers
         // while strictly bounding process-wide pending records to <= TOTAL_CAPACITY.
-        let mut cur = self.queue.total_pending.load(Ordering::Acquire);
+        let mut cur = self.queue.total_pending.0.load(Ordering::Acquire);
         loop {
             if cur >= TOTAL_CAPACITY {
                 self.metrics.drop_record(kind);
                 return;
             }
-            match self.queue.total_pending.compare_exchange_weak(
+            match self.queue.total_pending.0.compare_exchange_weak(
                 cur,
                 cur + 1,
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
                 Ok(_) => break,
@@ -308,14 +341,18 @@ impl FileLogs {
             let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.queue.open.load(Ordering::Acquire) {
                 drop(q);
-                self.queue.total_pending.fetch_sub(1, Ordering::Release);
+                self.queue.total_pending.0.fetch_sub(1, Ordering::Release);
                 self.metrics.drop_record(kind);
                 return;
             }
             q.push_back((path, line, kind));
             shard.pending.fetch_add(1, Ordering::SeqCst);
         }
-        if !self.queue.notified.swap(true, Ordering::SeqCst) {
+        // Read-first SeqCst Dekker check: keeps `notified` in shared L1 cache under load
+        // instead of bouncing exclusive ownership across worker cores on every log line.
+        if !self.queue.notified.0.load(Ordering::SeqCst)
+            && !self.queue.notified.0.swap(true, Ordering::SeqCst)
+        {
             self.queue.wake();
         }
     }
@@ -327,7 +364,7 @@ impl FileLogs {
 
     pub fn shutdown(&self) {
         self.queue.open.store(false, Ordering::SeqCst);
-        self.queue.notified.store(true, Ordering::SeqCst);
+        self.queue.notified.0.store(true, Ordering::SeqCst);
         self.queue.wake();
         if let Some((done, worker)) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if done.recv_timeout(Duration::from_secs(5)).is_ok() {
@@ -461,7 +498,7 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                 report(&metrics, warning, "write", &path, &e);
                 metrics.drop_record(kind);
                 files.remove(&path);
-            } else if !dirty.contains(&path) {
+            } else if dirty.last() != Some(&path) && !dirty.contains(&path) {
                 dirty.push(path);
             }
         }
@@ -508,7 +545,7 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                 current_policy,
             );
             shard.pending.fetch_sub(count, Ordering::Release);
-            queue.total_pending.fetch_sub(count, Ordering::Release);
+            queue.total_pending.0.fetch_sub(count, Ordering::Release);
             true
         };
         let mut any = false;
@@ -535,7 +572,7 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
             }
             break;
         }
-        queue.notified.store(false, Ordering::SeqCst);
+        queue.notified.0.store(false, Ordering::SeqCst);
         if !queue.has_work() {
             std::thread::park_timeout(Duration::from_millis(50));
         }
@@ -708,6 +745,197 @@ mod tests {
                 );
                 assert!(logs.queue.total_pending() <= TOTAL_CAPACITY);
             },
+        );
+    }
+
+    #[test]
+    fn prop_lru_files_matches_reference_oracle_and_handles_seq_wrap() {
+        use crate::prop_tests::{Rng, Shrink, cases, forall};
+
+        #[derive(Clone, Debug)]
+        enum LruOp {
+            Insert(u8),
+            Touch(u8),
+            Remove(u8),
+            GetNoTouch(u8),
+            ForceWrap,
+        }
+        impl Shrink for LruOp {}
+
+        #[derive(Clone, Debug)]
+        struct LruCase {
+            cap: usize,
+            ops: Vec<LruOp>,
+        }
+        impl Shrink for LruCase {
+            fn shrink(&self) -> Vec<Self> {
+                if self.ops.len() > 1 {
+                    vec![Self {
+                        cap: self.cap,
+                        ops: self.ops[..self.ops.len() / 2].to_vec(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Rotation::default();
+        let paths: Vec<PathBuf> = (0..8)
+            .map(|i| dir.path().join(format!("f{i}.log")))
+            .collect();
+
+        forall(
+            "lru_files_oracle_and_seq_wrap",
+            cases(120),
+            |rng: &mut Rng| {
+                let cap = rng.range_usize(1, 5);
+                let n = rng.range_usize(5, 36);
+                let ops = (0..n)
+                    .map(|_| match rng.next_usize(10) {
+                        0..=3 => LruOp::Insert(rng.next_usize(8) as u8),
+                        4..=6 => LruOp::Touch(rng.next_usize(8) as u8),
+                        7 => LruOp::Remove(rng.next_usize(8) as u8),
+                        8 => LruOp::GetNoTouch(rng.next_usize(8) as u8),
+                        _ => LruOp::ForceWrap,
+                    })
+                    .collect();
+                LruCase { cap, ops }
+            },
+            |case| {
+                let mut cache = LruFiles::new(case.cap);
+                // Reference LRU: front = oldest, back = newest.
+                let mut oracle: Vec<PathBuf> = Vec::new();
+                for op in &case.ops {
+                    match *op {
+                        LruOp::Insert(k) => {
+                            let p = paths[k as usize].clone();
+                            let sink = FileSink::open(&p, &policy).unwrap();
+                            cache.insert(p.clone(), sink);
+                            oracle.retain(|x| x != &p);
+                            while oracle.len() >= case.cap {
+                                oracle.remove(0);
+                            }
+                            oracle.push(p);
+                        }
+                        LruOp::Touch(k) => {
+                            let p = &paths[k as usize];
+                            let got = cache.touch_mut(p).is_some();
+                            let pos = oracle.iter().position(|x| x == p);
+                            if got != pos.is_some() {
+                                return Err(format!("touch presence mismatch for {p:?}"));
+                            }
+                            if let Some(i) = pos {
+                                let item = oracle.remove(i);
+                                oracle.push(item);
+                            }
+                        }
+                        LruOp::Remove(k) => {
+                            let p = &paths[k as usize];
+                            cache.remove(p);
+                            oracle.retain(|x| x != p);
+                        }
+                        LruOp::GetNoTouch(k) => {
+                            let p = &paths[k as usize];
+                            let got = cache.get_mut_no_touch(p).is_some();
+                            let want = oracle.contains(p);
+                            if got != want {
+                                return Err(format!("get_no_touch mismatch for {p:?}"));
+                            }
+                        }
+                        LruOp::ForceWrap => {
+                            // Push seq right up to u64::MAX so the next insert/touch triggers compaction.
+                            cache.seq = u64::MAX;
+                        }
+                    }
+                    if cache.len() > case.cap || cache.len() != cache.order.len() {
+                        return Err(format!(
+                            "cache invariant violated: len={} order={} cap={}",
+                            cache.len(),
+                            cache.order.len(),
+                            case.cap
+                        ));
+                    }
+                    let actual_order: Vec<PathBuf> = cache.order.values().cloned().collect();
+                    if actual_order != oracle {
+                        return Err(format!(
+                            "LRU order mismatch: actual={actual_order:?} oracle={oracle:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_file_logs_shared_4096_bound_and_conservation_under_concurrent_stress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.log");
+        let path_b = dir.path().join("b.log");
+        let registry = Registry::new();
+        let dropped = IntCounter::new("test_cons_dropped", "dropped").unwrap();
+        let logs = FileLogs::start(&registry, dropped.clone()).unwrap();
+        let max_seen = AtomicUsize::new(0);
+        let done_obs = AtomicBool::new(false);
+        let total_submitted = 8 * 400usize;
+
+        std::thread::scope(|s| {
+            let observer_logs = logs.clone();
+            let max_seen_ref = &max_seen;
+            let done_ref = &done_obs;
+            let obs = s.spawn(move || {
+                while !done_ref.load(Ordering::Acquire) {
+                    let cur = observer_logs.queue.total_pending();
+                    max_seen_ref.fetch_max(cur, Ordering::Relaxed);
+                    assert!(
+                        cur <= TOTAL_CAPACITY,
+                        "total_pending {cur} exceeded TOTAL_CAPACITY {TOTAL_CAPACITY}"
+                    );
+                    std::thread::yield_now();
+                }
+            });
+            let mut workers = Vec::with_capacity(8);
+            for w in 0..8usize {
+                let logs = logs.clone();
+                let pa = path_a.clone();
+                let pb = path_b.clone();
+                workers.push(s.spawn(move || {
+                    crate::telemetry::sharded::register_worker(w);
+                    for i in 0..400usize {
+                        if i == 150 && w == 0 {
+                            logs.reopen();
+                        }
+                        let target = if (i + w) % 3 == 0 {
+                            pb.clone()
+                        } else {
+                            pa.clone()
+                        };
+                        logs.access(target, format!("w{w}-seq{i}"));
+                    }
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            done_ref.store(true, Ordering::Release);
+            obs.join().unwrap();
+        });
+        logs.shutdown();
+        assert_eq!(logs.queue.total_pending(), 0);
+        assert!(max_seen.load(Ordering::Relaxed) <= TOTAL_CAPACITY);
+        let lines_a = std::fs::read_to_string(&path_a)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        let lines_b = std::fs::read_to_string(&path_b)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        assert_eq!(
+            lines_a + lines_b + dropped.get() as usize,
+            total_submitted,
+            "conservation violated: a={lines_a} b={lines_b} dropped={} submitted={total_submitted}",
+            dropped.get()
         );
     }
 }

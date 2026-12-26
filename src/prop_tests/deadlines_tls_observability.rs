@@ -520,3 +520,327 @@ fn prop_b72_b76_traceparent_grpc_access_log_and_sharded_metrics() {
         },
     );
 }
+
+#[test]
+fn prop_formal_otlp_budget_never_starves_any_attempt() {
+    // Explicit Z3 counterexamples (47ms, 99ms, 200ms, 959ms) + full 1..=300_000ms range.
+    let fixed_points = [
+        1u64, 20, 47, 50, 99, 100, 150, 200, 500, 959, 999, 1000, 5000, 300_000,
+    ];
+    for timeout_ms in fixed_points {
+        let per_attempt = Duration::from_millis(timeout_ms);
+        let budget = crate::otlp::batch_export_budget(per_attempt);
+        for j0 in [0u8, 128, 255] {
+            for j1 in [0u8, 128, 255] {
+                let b0 = crate::otlp::retry_backoff_with_jitter(0, per_attempt, j0);
+                let b1 = crate::otlp::retry_backoff_with_jitter(1, per_attempt, j1);
+                let rem_after_0 = budget.saturating_sub(per_attempt);
+                assert!(
+                    b0 < rem_after_0,
+                    "timeout={timeout_ms}ms b0={b0:?} >= rem0={rem_after_0:?}"
+                );
+                let rem_after_1 = rem_after_0.saturating_sub(b0).saturating_sub(per_attempt);
+                assert!(
+                    b1 < rem_after_1,
+                    "timeout={timeout_ms}ms b1={b1:?} >= rem1={rem_after_1:?}"
+                );
+                let rem2 = rem_after_1.saturating_sub(b1);
+                assert!(
+                    rem2 >= per_attempt,
+                    "timeout={timeout_ms}ms starved attempt 2: rem2={rem2:?} < per_attempt={per_attempt:?}"
+                );
+            }
+        }
+    }
+
+    forall(
+        "formal_otlp_budget_non_starvation",
+        cases(512),
+        |rng: &mut Rng| {
+            let timeout_ms = if rng.bool() {
+                rng.range_u64(1, 2000)
+            } else {
+                rng.range_u64(1, 300_000)
+            };
+            (
+                timeout_ms,
+                (rng.range_u64(0, 255) as u8, rng.range_u64(0, 255) as u8),
+            )
+        },
+        |(timeout_ms, (j0, j1))| {
+            let per_attempt = Duration::from_millis(*timeout_ms);
+            let budget = crate::otlp::batch_export_budget(per_attempt);
+            let b0 = crate::otlp::retry_backoff_with_jitter(0, per_attempt, *j0);
+            let b1 = crate::otlp::retry_backoff_with_jitter(1, per_attempt, *j1);
+            let used = per_attempt
+                .saturating_add(b0)
+                .saturating_add(per_attempt)
+                .saturating_add(b1);
+            if budget < used.saturating_add(per_attempt) {
+                return Err(format!(
+                    "budget {budget:?} starves attempt 2 for timeout={per_attempt:?} b0={b0:?} b1={b1:?}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_formal_hist_duration_bucket_equivalence_and_monotonicity() {
+    #[derive(Clone, Debug)]
+    struct HistCase {
+        bounds: Vec<f64>,
+        durations_ns: Vec<u64>,
+    }
+    impl Shrink for HistCase {
+        fn shrink(&self) -> Vec<Self> {
+            if self.durations_ns.len() > 1 {
+                vec![Self {
+                    bounds: self.bounds.clone(),
+                    durations_ns: self.durations_ns[..self.durations_ns.len() / 2].to_vec(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    // Explicit regression for fractional-nanosecond bounds (previously misclassified by round()).
+    let sub_ns_bounds = vec![0.6e-9, 1.5e-9, 5.4e-9, 0.001, 0.05];
+    let h_dur = sharded::Histogram::with_opts(
+        prometheus::HistogramOpts::new("prop_subns_dur", "h").buckets(sub_ns_bounds.clone()),
+        2,
+    )
+    .unwrap();
+    let h_flt = sharded::Histogram::with_opts(
+        prometheus::HistogramOpts::new("prop_subns_flt", "h").buckets(sub_ns_bounds),
+        2,
+    )
+    .unwrap();
+    for ns in [
+        0u64, 1, 2, 5, 6, 999_999, 1_000_000, 1_000_001, 50_000_000, 50_000_001,
+    ] {
+        let d = Duration::from_nanos(ns);
+        h_dur.observe_duration_at(0, d);
+        h_flt.observe(d.as_secs_f64());
+    }
+    let b_dur: Vec<u64> = h_dur.collect()[0].get_metric()[0]
+        .get_histogram()
+        .get_bucket()
+        .iter()
+        .map(|b| b.cumulative_count())
+        .collect();
+    let b_flt: Vec<u64> = h_flt.collect()[0].get_metric()[0]
+        .get_histogram()
+        .get_bucket()
+        .iter()
+        .map(|b| b.cumulative_count())
+        .collect();
+    assert_eq!(b_dur, b_flt, "sub-nanosecond bucket mismatch");
+
+    forall(
+        "formal_hist_duration_equivalence_and_monotonicity",
+        cases(200),
+        |rng: &mut Rng| {
+            let nb = rng.range_usize(1, 20);
+            let mut bounds = Vec::with_capacity(nb);
+            let mut cur = match rng.next_usize(4) {
+                0 => 0.0,
+                1 => 0.6e-9,
+                2 => 1.5e-9,
+                _ => 1e-6,
+            };
+            for _ in 0..nb {
+                bounds.push(cur);
+                let factor = 1.0 + (rng.range_u64(1, 50) as f64) / 10.0;
+                cur = (cur * factor + 1.3e-9).min(100.0);
+            }
+            bounds.dedup();
+            let nd = rng.range_usize(1, 32);
+            let durations_ns = (0..nd)
+                .map(|_| match rng.next_usize(4) {
+                    0 => rng.range_u64(0, 10),
+                    1 => rng.range_u64(0, 10_000),
+                    2 => rng.range_u64(0, 100_000_000),
+                    _ => rng.range_u64(0, 5_000_000_000),
+                })
+                .collect();
+            HistCase {
+                bounds,
+                durations_ns,
+            }
+        },
+        |case| {
+            let hd = sharded::Histogram::with_opts(
+                prometheus::HistogramOpts::new("prop_eq_dur", "h").buckets(case.bounds.clone()),
+                4,
+            )
+            .unwrap();
+            let hf = sharded::Histogram::with_opts(
+                prometheus::HistogramOpts::new("prop_eq_flt", "h").buckets(case.bounds.clone()),
+                4,
+            )
+            .unwrap();
+            for (idx, &ns) in case.durations_ns.iter().enumerate() {
+                let d = Duration::from_nanos(ns);
+                hd.observe_duration_at(idx % 4, d);
+                hf.observe(d.as_secs_f64());
+            }
+            let md = hd.collect()[0].get_metric()[0].get_histogram().clone();
+            let mf = hf.collect()[0].get_metric()[0].get_histogram().clone();
+            if md.get_sample_count() != mf.get_sample_count() {
+                return Err("sample_count mismatch".into());
+            }
+            let mut prev = 0u64;
+            for (bd, bf) in md.get_bucket().iter().zip(mf.get_bucket().iter()) {
+                if bd.cumulative_count() != bf.cumulative_count() {
+                    return Err(format!(
+                        "bucket upper={} mismatch: dur={} flt={}",
+                        bd.upper_bound(),
+                        bd.cumulative_count(),
+                        bf.cumulative_count()
+                    ));
+                }
+                if bd.cumulative_count() < prev {
+                    return Err("non-monotonic cumulative histogram buckets".into());
+                }
+                prev = bd.cumulative_count();
+            }
+            if prev > md.get_sample_count() {
+                return Err("cumulative bucket exceeded sample_count".into());
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_formal_access_log_render_json_filtered_bitmask_parity() {
+    use crate::logging::access::AccessJsonFields;
+
+    #[derive(Clone, Debug)]
+    struct JsonLogCase {
+        fields_mask: u32,
+        query: bool,
+        client: bool,
+        referer: bool,
+        grpc: Option<u16>,
+        sampled: bool,
+        uri: String,
+    }
+    impl Shrink for JsonLogCase {}
+
+    forall(
+        "formal_access_log_json_bitmask_parity",
+        cases(256),
+        |rng: &mut Rng| {
+            let fields_mask = if rng.chance(1, 5) {
+                0 // unfiltered (all 29 fields)
+            } else {
+                ((rng.next_u64() as u32) & ((1u32 << AccessPolicy::ALLOWED_FIELDS.len()) - 1))
+                    .max(1)
+            };
+            JsonLogCase {
+                fields_mask,
+                query: rng.bool(),
+                client: rng.bool(),
+                referer: rng.bool(),
+                grpc: rng.bool().then(|| rng.range_u64(0, 16) as u16),
+                sampled: rng.bool(),
+                uri: format!(
+                    "/v1/{}?token={}&ok=a\"b\\c\n\x01&api%5Fkey=k",
+                    rng.ascii_string(b"abc123", 1, 6),
+                    rng.ascii_string(b"xyz789", 2, 6),
+                ),
+            }
+        },
+        |c| {
+            let fields: Vec<String> = if c.fields_mask == 0 {
+                Vec::new()
+            } else {
+                AccessPolicy::ALLOWED_FIELDS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| (c.fields_mask & (1u32 << i)) != 0)
+                    .map(|(_, &name)| name.to_owned())
+                    .collect()
+            };
+            let policy = AccessPolicy {
+                json: true,
+                query: c.query,
+                client: c.client,
+                referer: c.referer,
+                fields,
+                ..Default::default()
+            };
+            let f = AccessJsonFields {
+                timestamp: "26/Dec/2026:12:00:00 +0000",
+                client: "198.51.100.7",
+                method: "POST",
+                uri: &c.uri,
+                protocol: "HTTP/2.0",
+                status: 201,
+                bytes: 4096,
+                referer: "https://ex.test/r?secret=s1&ok=1",
+                user_agent: "UA \"quoted\" \\slash\t\x07",
+                route: "r-1",
+                backend: "b-1",
+                upstream: "10.0.0.1:8080",
+                config: "cfg-1",
+                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+                span_id: "00f067aa0ba902b7",
+                parent_span_id: "-",
+                upstream_span_id: "11f067aa0ba902b8",
+                trace_sampled: c.sampled,
+                grpc_status: c.grpc,
+                ssl_protocol: "TLSv1.3",
+                ssl_cipher: "TLS_AES_128_GCM_SHA256",
+                ssl_curve: "X25519MLKEM768",
+                traffic_type: "canary",
+                variant: "v2",
+                service_version: "2.1.1",
+                exp_id: "exp-1",
+                pair_id: "pair-1",
+                script_decision: "route",
+                script_reason: "ok\"\\\n",
+            };
+            let fast = policy.render_json(&f);
+            let slow = policy.render(json!({
+                "timestamp": f.timestamp,
+                "client": f.client,
+                "method": f.method,
+                "uri": f.uri,
+                "protocol": f.protocol,
+                "status": f.status,
+                "bytes": f.bytes,
+                "referer": f.referer,
+                "user_agent": f.user_agent,
+                "route": f.route,
+                "backend": f.backend,
+                "upstream": f.upstream,
+                "config": f.config,
+                "trace_id": f.trace_id,
+                "span_id": f.span_id,
+                "parent_span_id": f.parent_span_id,
+                "upstream_span_id": f.upstream_span_id,
+                "trace_sampled": f.trace_sampled,
+                "grpc_status": f.grpc_status,
+                "ssl_protocol": f.ssl_protocol,
+                "ssl_cipher": f.ssl_cipher,
+                "ssl_curve": f.ssl_curve,
+                "traffic_type": f.traffic_type,
+                "variant": f.variant,
+                "service_version": f.service_version,
+                "exp_id": f.exp_id,
+                "pair_id": f.pair_id,
+                "script_decision": f.script_decision,
+                "script_reason": f.script_reason,
+            }));
+            if fast != slow {
+                return Err(format!("render_json != render:\nfast={fast}\nslow={slow}"));
+            }
+            Ok(())
+        },
+    );
+}

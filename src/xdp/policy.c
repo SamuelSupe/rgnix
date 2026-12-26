@@ -48,11 +48,13 @@ static __always_inline int bucket_cas(u64 *state, u64 now, u32 rate, u32 burst, 
     u64 interval = (1000000000ULL + rate - 1) / rate;
     u64 allowance = (u64)burst * interval;
     if (cost > burst) { if (account) count(3); p->reason = 4; return 0; }
+    u64 step = (u64)cost * interval;
 #pragma unroll
     for (int i = 0; i < 8; i++) {
         u64 old = *(volatile u64 *)state;
-        u64 next = (old > now ? old : now) + (u64)cost * interval;
-        if (next - now > allowance) { if (account) count(3); p->reason = 4; return 0; }
+        u64 debt = old > now ? old - now : 0;
+        if (debt > allowance || step > allowance - debt) { if (account) count(3); p->reason = 4; return 0; }
+        u64 next = now + debt + step;
         if (__sync_val_compare_and_swap(state, old, next) == old) return 1;
     }
     if (account) count(6); p->reason = 6; return 0;
@@ -62,10 +64,11 @@ static __always_inline int bucket_local(u64 *state, u64 now, u32 rate, u32 burst
     u64 interval = (1000000000ULL + rate - 1) / rate;
     u64 allowance = (u64)burst * interval;
     if (cost > burst) { if (account) count(3); p->reason = 4; return 0; }
+    u64 step = (u64)cost * interval;
     u64 old = *state;
-    u64 next = (old > now ? old : now) + (u64)cost * interval;
-    if (next - now > allowance) { if (account) count(3); p->reason = 4; return 0; }
-    *state = next;
+    u64 debt = old > now ? old - now : 0;
+    if (debt > allowance || step > allowance - debt) { if (account) count(3); p->reason = 4; return 0; }
+    *state = now + debt + step;
     return 1;
 }
 static __noinline int token_rate(struct packet *p, const struct settings *cfg, u64 id, u64 flags_cost, u64 rate_burst) {

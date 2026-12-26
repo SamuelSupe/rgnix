@@ -180,19 +180,38 @@ impl Drop for Exporter {
     }
 }
 
-fn batch_export_budget(per_attempt: Duration) -> Duration {
+pub(crate) fn retry_backoff_cap(per_attempt: Duration) -> Duration {
+    (per_attempt / 4).max(Duration::from_millis(25))
+}
+
+pub(crate) fn retry_backoff_with_jitter(
+    attempt: u32,
+    per_attempt: Duration,
+    jitter_ms: u8,
+) -> Duration {
+    let shift = attempt.min(16);
+    let raw = Duration::from_millis((200u64 << shift) + u64::from(jitter_ms));
+    raw.min(retry_backoff_cap(per_attempt))
+}
+
+pub(crate) fn batch_export_budget(per_attempt: Duration) -> Duration {
+    // Reserve exact worst-case internal retry backoff (attempts 0 and 1 with max 255ms jitter)
+    // plus small scheduling slack so attempt 2 is never starved for ANY timeout in 1ms..=300s.
+    let max_b0 = retry_backoff_with_jitter(0, per_attempt, u8::MAX);
+    let max_b1 = retry_backoff_with_jitter(1, per_attempt, u8::MAX);
+    let exact_slack = max_b0
+        .saturating_add(max_b1)
+        .saturating_add(Duration::from_millis(50));
     let backoff_slack = if per_attempt >= Duration::from_secs(1) {
-        Duration::from_millis(1500)
+        Duration::from_millis(1500).max(exact_slack)
     } else {
-        Duration::ZERO
+        exact_slack
     };
     per_attempt.saturating_mul(3).saturating_add(backoff_slack)
 }
 
 fn retry_backoff(attempt: u32, per_attempt: Duration) -> Duration {
-    let raw = Duration::from_millis((200u64 << attempt) + u64::from(rand::random::<u8>()));
-    let cap = (per_attempt / 4).max(Duration::from_millis(25));
-    raw.min(cap)
+    retry_backoff_with_jitter(attempt, per_attempt, rand::random::<u8>())
 }
 
 async fn run(
@@ -302,6 +321,12 @@ async fn export(
     metrics: &Metrics,
     next_allowed_export: &mut Option<tokio::time::Instant>,
 ) -> Option<usize> {
+    if let Some(until) = *next_allowed_export {
+        if tokio::time::Instant::now() < until {
+            tokio::time::sleep_until(until).await;
+        }
+        *next_allowed_export = None;
+    }
     let batch_deadline = tokio::time::Instant::now() + batch_export_budget(config.timeout);
     for attempt in 0..3u32 {
         let now = tokio::time::Instant::now();
@@ -329,21 +354,25 @@ async fn export(
             }
             Attempt::Retry(retry_after) => {
                 metrics.errors.inc();
+                let now = tokio::time::Instant::now();
                 if let Some(delay) = retry_after {
-                    let until = tokio::time::Instant::now() + delay;
+                    let until = now + delay;
                     *next_allowed_export =
                         Some(next_allowed_export.map_or(until, |prev| prev.max(until)));
                 }
                 if attempt >= 2 {
                     return None;
                 }
-                let delay = retry_after.unwrap_or_else(|| retry_backoff(attempt, config.timeout));
-                let remaining =
-                    batch_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if delay >= remaining {
+                let backoff = retry_after.unwrap_or_else(|| retry_backoff(attempt, config.timeout));
+                let enforced_delay = next_allowed_export
+                    .map(|u| u.saturating_duration_since(now))
+                    .unwrap_or(Duration::ZERO)
+                    .max(backoff);
+                let remaining = batch_deadline.saturating_duration_since(now);
+                if enforced_delay >= remaining {
                     return None;
                 }
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(enforced_delay).await;
                 if next_allowed_export.is_some_and(|u| tokio::time::Instant::now() >= u) {
                     *next_allowed_export = None;
                 }
@@ -648,5 +677,80 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn prop_otlp_subsecond_timeout_never_starves_attempt_2_and_enforces_retry_after() {
+        // Z3 counterexample regression: per_attempt = 60ms (< 1s) where BOTH attempts 0 and 1
+        // stall beyond per_attempt -> attempt 2 MUST still execute with full timeout and succeed!
+        let (url, hits, _, server) = start_mock_otlp_server(vec![
+            (
+                Duration::from_millis(250),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+            (
+                Duration::from_millis(250),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+            (
+                Duration::ZERO,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            ),
+        ])
+        .await;
+        let registry = Registry::new();
+        let metrics = Metrics::register(&registry, config::Signal::Logs).unwrap();
+        let cfg = test_config(url, Duration::from_millis(60));
+        let mut next_allowed = None;
+        let res = export(
+            &cfg,
+            Bytes::from_static(b""),
+            1,
+            &metrics,
+            &mut next_allowed,
+        )
+        .await;
+        assert_eq!(
+            res,
+            Some(0),
+            "attempt 2 must not be starved under sub-second per_attempt timeout (60ms)"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(metrics.retries.get(), 2);
+        server.abort();
+
+        // Direct export() entry MUST also strictly obey a pre-existing next_allowed_export deadline!
+        let (url2, hits2, ts2, server2) = start_mock_otlp_server(vec![(
+            Duration::ZERO,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n\r\n"
+                .into(),
+        )])
+        .await;
+        let registry2 = Registry::new();
+        let metrics2 = Metrics::register(&registry2, config::Signal::Logs).unwrap();
+        let cfg2 = test_config(url2, Duration::from_millis(200));
+        let t0 = std::time::Instant::now();
+        let mut preset_next = Some(tokio::time::Instant::now() + Duration::from_millis(120));
+        let res2 = export(
+            &cfg2,
+            Bytes::from_static(b""),
+            1,
+            &metrics2,
+            &mut preset_next,
+        )
+        .await;
+        assert_eq!(res2, Some(0));
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        assert!(preset_next.is_none());
+        let received_at = ts2.lock().unwrap()[0];
+        assert!(
+            received_at.duration_since(t0) >= Duration::from_millis(100),
+            "export() sent before next_allowed_export: elapsed={:?}",
+            received_at.duration_since(t0)
+        );
+        server2.abort();
     }
 }

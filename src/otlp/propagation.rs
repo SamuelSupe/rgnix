@@ -1,17 +1,19 @@
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use std::collections::BTreeSet;
 
 pub(super) struct Context {
     pub trace: [u8; 16],
     pub parent: [u8; 8],
     pub sampled: bool,
-    pub header: String,
+    pub header: HeaderValue,
     pub state: String,
 }
 
 pub(super) fn extract(headers: &HeaderMap) -> Option<Context> {
     let mut values = headers.get_all("traceparent").iter();
-    let value = values.next()?.to_str().ok()?.trim_matches([' ', '\t']);
+    let raw_header = values.next()?;
+    let raw_str = raw_header.to_str().ok()?;
+    let value = raw_str.trim_matches([' ', '\t']);
     if values.next().is_some() || !(55..=1024).contains(&value.len()) {
         return None;
     }
@@ -32,11 +34,16 @@ pub(super) fn extract(headers: &HeaderMap) -> Option<Context> {
     if trace == [0; 16] || parent == [0; 8] {
         return None;
     }
+    let header = if value.len() == raw_str.len() {
+        raw_header.clone()
+    } else {
+        HeaderValue::from_bytes(bytes).ok()?
+    };
     Some(Context {
         trace,
         parent,
         sampled: flags & 1 == 1,
-        header: value.into(),
+        header,
         state: tracestate(headers).unwrap_or_default(),
     })
 }
@@ -57,6 +64,9 @@ fn decode<const N: usize>(value: &[u8]) -> Option<[u8; N]> {
 }
 
 fn tracestate(headers: &HeaderMap) -> Option<String> {
+    if !headers.contains_key("tracestate") {
+        return None;
+    }
     let mut keys = BTreeSet::new();
     let mut entries = Vec::new();
     for header in headers.get_all("tracestate") {

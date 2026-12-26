@@ -192,8 +192,53 @@ pub(crate) use define_metrics;
 
 #[derive(Clone, Default)]
 struct LabelRegistry {
-    by_kind: HashMap<&'static str, HashSet<String>>,
+    // Direct-indexed slots for the 5 hot label kinds avoid outer HashMap SipHash on every lookup:
+    // 0: route, 1: backend, 2: namespace, 3: variant, 4: plugin_metric.
+    known: [HashSet<String>; 5],
+    other: HashMap<&'static str, HashSet<String>>,
     total: usize,
+}
+
+impl LabelRegistry {
+    #[inline(always)]
+    fn kind_slot(kind: &str) -> Option<usize> {
+        match kind {
+            "route" => Some(0),
+            "backend" => Some(1),
+            "namespace" => Some(2),
+            "variant" => Some(3),
+            "plugin_metric" => Some(4),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, kind: &str, value: &str) -> bool {
+        if let Some(slot) = Self::kind_slot(kind) {
+            self.known[slot].contains(value)
+        } else {
+            self.other
+                .get(kind)
+                .is_some_and(|labels| labels.contains(value))
+        }
+    }
+
+    fn insert(&mut self, kind: &'static str, value: String) -> bool {
+        let inserted = if let Some(slot) = Self::kind_slot(kind) {
+            self.known[slot].insert(value)
+        } else {
+            self.other.entry(kind).or_default().insert(value)
+        };
+        if inserted {
+            self.total += 1;
+        }
+        inserted
+    }
+
+    fn recompute_total(&mut self) {
+        self.total = self.known.iter().map(HashSet::len).sum::<usize>()
+            + self.other.values().map(HashSet::len).sum::<usize>();
+    }
 }
 
 define_metrics! {
@@ -289,14 +334,14 @@ impl Telemetry {
         Self::with_workers_and_label_limit(otlp, workers, configured_max_labels())
     }
 
-    fn with_workers_and_label_limit(
+    pub(crate) fn with_workers_and_label_limit(
         otlp: crate::otlp::Options,
         workers: usize,
         max_labels: usize,
     ) -> Result<Arc<Self>> {
         let workers = workers.max(1);
         let registry = Registry::new();
-        let data_plane = data_plane::DataPlane::new(&registry)?;
+        let data_plane = data_plane::DataPlane::with_workers(&registry, workers)?;
         #[cfg(target_os = "linux")]
         registry.register(Box::new(
             prometheus::process_collector::ProcessCollector::for_self(),
@@ -347,11 +392,6 @@ impl Telemetry {
         kx_group: Option<&'static str>,
     ) {
         let group = kx_group.unwrap_or("other");
-        let pqc = if crate::tls_policy::is_pqc_group_label(group) {
-            "true"
-        } else {
-            "false"
-        };
         let fast_indices = (
             match direction {
                 "downstream" => Some(0),
@@ -381,6 +421,11 @@ impl Telemetry {
         if let (Some(d_idx), Some(p_idx), Some(v_idx), Some(g_idx)) = fast_indices {
             let slot = ((d_idx * 3 + p_idx) * 2 + v_idx) * 5 + g_idx;
             let counter = self.tls_handshakes_fast[slot].get_or_init(|| {
+                let pqc = if crate::tls_policy::is_pqc_group_label(group) {
+                    "true"
+                } else {
+                    "false"
+                };
                 self.tls_handshakes.with_label_values(&[
                     direction,
                     protocol,
@@ -391,6 +436,11 @@ impl Telemetry {
             });
             counter.inc();
         } else {
+            let pqc = if crate::tls_policy::is_pqc_group_label(group) {
+                "true"
+            } else {
+                "false"
+            };
             self.tls_handshakes
                 .with_label_values(&[direction, protocol, tls_version, group, pqc])
                 .inc();
@@ -460,7 +510,8 @@ impl Telemetry {
             snapshot.backends.keys().map(String::as_str).collect();
         active_backends.insert("-");
         let mut active_variants: HashSet<&str> = HashSet::from(["-"]);
-        for backend in snapshot.backends.values() {
+        for (key, backend) in &snapshot.backends {
+            active_variants.insert(key.as_str());
             active_variants.insert(backend.hostname.as_str());
             if let Some(v) = backend.tags.variant.as_deref() {
                 active_variants.insert(v);
@@ -473,20 +524,12 @@ impl Telemetry {
             return;
         }
         let mut next = (**current).clone();
-        for (kind, keep) in [
-            ("route", &active_routes),
-            ("backend", &active_backends),
-            ("namespace", &active_namespaces),
-            ("variant", &active_variants),
-        ] {
-            if let Some(set) = next.by_kind.get_mut(kind) {
-                set.retain(|v| keep.contains(v.as_str()));
-            }
-        }
-        if let Some(set) = next.by_kind.get_mut("plugin_metric") {
-            set.retain(|v| active_plugin_metrics.contains(v));
-        }
-        next.total = next.by_kind.values().map(HashSet::len).sum();
+        next.known[0].retain(|v| active_routes.contains(v.as_str()));
+        next.known[1].retain(|v| active_backends.contains(v.as_str()));
+        next.known[2].retain(|v| active_namespaces.contains(v.as_str()));
+        next.known[3].retain(|v| active_variants.contains(v.as_str()));
+        next.known[4].retain(|v| active_plugin_metrics.contains(v));
+        next.recompute_total();
         if next.total != current.total {
             self.labels.store(Arc::new(next));
         }
@@ -501,13 +544,7 @@ impl Telemetry {
     }
     #[inline]
     fn resolve_label<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
-        if self
-            .labels
-            .load()
-            .by_kind
-            .get(kind)
-            .is_some_and(|labels| labels.contains(value))
-        {
+        if self.labels.load().contains(kind, value) {
             return value;
         }
         self.resolve_label_slow(kind, value)
@@ -516,23 +553,12 @@ impl Telemetry {
     fn resolve_label_slow<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
         let _guard = self.labels_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.labels.load();
-        if current
-            .by_kind
-            .get(kind)
-            .is_some_and(|labels| labels.contains(value))
-        {
+        if current.contains(kind, value) {
             return value;
         }
         if current.total < self.max_labels {
             let mut next = (**current).clone();
-            if next
-                .by_kind
-                .entry(kind)
-                .or_default()
-                .insert(value.to_owned())
-            {
-                next.total += 1;
-            }
+            next.insert(kind, value.to_owned());
             self.labels.store(Arc::new(next));
             value
         } else {

@@ -11,27 +11,32 @@ use std::{
 crate::telemetry::define_metrics! {
     #[derive(Clone)]
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) struct IoUringMetrics(r, _w) {
+    pub(crate) struct IoUringMetrics(r, workers) {
         metrics {
             pub(crate) enabled: gauge_vec("rgnix_io_uring_enabled", "Whether io_uring async file I/O is active on data-plane workers (1=enabled, 0=fallback/off)", &["reason"]),
             pub(crate) net_enabled: gauge_vec("rgnix_io_uring_net_enabled", "Whether io_uring network I/O (multishot accept/recv, provided buf ring, send/send_zc) is active (1=enabled, 0=fallback/off)", &["reason"]),
-            pub(crate) submissions: counter("rgnix_io_uring_submissions_total", "Total io_uring submission queue entries submitted"),
-            pub(crate) completions: counter("rgnix_io_uring_completions_total", "Total io_uring completion queue entries reaped"),
+            pub(crate) submissions: sharded_counter("rgnix_io_uring_submissions_total", "Total io_uring submission queue entries submitted"),
+            pub(crate) completions: sharded_counter("rgnix_io_uring_completions_total", "Total io_uring completion queue entries reaped"),
             pub(crate) cancelled: counter("rgnix_io_uring_cancelled_ops_total", "Total in-flight io_uring operations cancelled on Future drop"),
             pub(crate) errors: counter("rgnix_io_uring_errors_total", "Total io_uring operations completing with an OS error"),
-            pub(crate) accepts: counter("rgnix_io_uring_accepts_total", "Total TCP connections accepted via io_uring multishot accept"),
+            pub(crate) accepts: sharded_counter("rgnix_io_uring_accepts_total", "Total TCP connections accepted via io_uring multishot accept"),
             pub(crate) accept_drops: counter("rgnix_io_uring_accept_drops_total", "Total accepted TCP connections closed due to emergency io_uring accept queue overflow"),
-            pub(crate) recv_bytes: counter("rgnix_io_uring_recv_bytes_total", "Total bytes received via io_uring network recv/recv_multi"),
-            pub(crate) send_bytes: counter("rgnix_io_uring_send_bytes_total", "Total bytes transmitted via io_uring network send/send_zc"),
-            pub(crate) send_zc: counter("rgnix_io_uring_send_zc_total", "Total zero-copy send_zc operations submitted on io_uring sockets"),
+            pub(crate) recv_bytes: sharded_counter("rgnix_io_uring_recv_bytes_total", "Total bytes received via io_uring network recv/recv_multi"),
+            pub(crate) send_bytes: sharded_counter("rgnix_io_uring_send_bytes_total", "Total bytes transmitted via io_uring network send/send_zc"),
+            pub(crate) send_zc: sharded_counter("rgnix_io_uring_send_zc_total", "Total zero-copy send_zc operations submitted on io_uring sockets"),
             pub(crate) buf_ring_enobufs: counter("rgnix_io_uring_buf_ring_enobufs_total", "Total times io_uring provided buffer ring was temporarily exhausted (ENOBUFS)"),
         }
     }
 }
 
 impl IoUringMetrics {
+    #[cfg(all(test, target_os = "linux", feature = "io-uring"))]
     pub(crate) fn new(registry: &Registry) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self::register_metrics(registry, 1)?))
+        Self::with_workers(registry, 1)
+    }
+
+    pub(crate) fn with_workers(registry: &Registry, workers: usize) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self::register_metrics(registry, workers.max(1))?))
     }
 
     pub(crate) fn record_probe(
@@ -89,7 +94,12 @@ impl Drop for WakeupProbe {
 }
 
 impl DataPlane {
+    #[allow(dead_code)]
     pub fn new(registry: &Registry) -> Result<Arc<Self>> {
+        Self::with_workers(registry, 1)
+    }
+
+    pub fn with_workers(registry: &Registry, workers: usize) -> Result<Arc<Self>> {
         let healthy = prometheus::register_int_gauge_vec_with_registry!(
             "rgnix_runtime_service_healthy",
             "Native runtime service reactor heartbeat is fresh",
@@ -111,7 +121,7 @@ impl DataPlane {
             ],
             registry
         )?;
-        let io_uring = IoUringMetrics::new(registry)?;
+        let io_uring = IoUringMetrics::with_workers(registry, workers)?;
         Ok(Arc::new(Self {
             enabled: AtomicBool::new(false),
             timeout_ms: AtomicU64::new(5000),

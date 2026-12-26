@@ -123,11 +123,14 @@ impl Policy {
                 .next()
                 .map(|(k, _)| k)
                 .unwrap_or_default();
+            let d = decoded.as_ref();
             self.redact
                 .iter()
-                .any(|r| r.eq_ignore_ascii_case(decoded.as_ref()))
+                .any(|r| r.len() == d.len() && r.eq_ignore_ascii_case(d))
         } else {
-            self.redact.iter().any(|r| r.eq_ignore_ascii_case(key))
+            self.redact
+                .iter()
+                .any(|r| r.len() == key.len() && r.eq_ignore_ascii_case(key))
         }
     }
 
@@ -263,9 +266,18 @@ impl Policy {
         let mut out = String::with_capacity(cap);
         out.push('{');
         if self.fields.is_empty() {
-            self.render_json_inner::<false>(f, client_str, &mut out);
+            self.render_json_inner::<false>(f, client_str, u32::MAX, &mut out);
         } else {
-            self.render_json_inner::<true>(f, client_str, &mut out);
+            let mut mask = 0u32;
+            for allowed in &self.fields {
+                if let Some(bit) = Self::ALLOWED_FIELDS
+                    .iter()
+                    .position(|&name| name == allowed.as_str())
+                {
+                    mask |= 1u32 << bit;
+                }
+            }
+            self.render_json_inner::<true>(f, client_str, mask, &mut out);
         }
         out.push('}');
         out
@@ -276,9 +288,39 @@ impl Policy {
         &self,
         f: &AccessJsonFields<'_>,
         client_str: &str,
+        mask: u32,
         out: &mut String,
     ) {
-        let include = |key: &str| !FILTERED || self.fields.iter().any(|allowed| allowed == key);
+        const BIT_TIMESTAMP: u32 = 1 << 0;
+        const BIT_CLIENT: u32 = 1 << 1;
+        const BIT_METHOD: u32 = 1 << 2;
+        const BIT_URI: u32 = 1 << 3;
+        const BIT_PROTOCOL: u32 = 1 << 4;
+        const BIT_STATUS: u32 = 1 << 5;
+        const BIT_BYTES: u32 = 1 << 6;
+        const BIT_REFERER: u32 = 1 << 7;
+        const BIT_USER_AGENT: u32 = 1 << 8;
+        const BIT_ROUTE: u32 = 1 << 9;
+        const BIT_BACKEND: u32 = 1 << 10;
+        const BIT_UPSTREAM: u32 = 1 << 11;
+        const BIT_CONFIG: u32 = 1 << 12;
+        const BIT_TRACE_ID: u32 = 1 << 13;
+        const BIT_SPAN_ID: u32 = 1 << 14;
+        const BIT_PARENT_SPAN_ID: u32 = 1 << 15;
+        const BIT_UPSTREAM_SPAN_ID: u32 = 1 << 16;
+        const BIT_TRACE_SAMPLED: u32 = 1 << 17;
+        const BIT_GRPC_STATUS: u32 = 1 << 18;
+        const BIT_SSL_PROTOCOL: u32 = 1 << 19;
+        const BIT_SSL_CIPHER: u32 = 1 << 20;
+        const BIT_SSL_CURVE: u32 = 1 << 21;
+        const BIT_EXP_ID: u32 = 1 << 22;
+        const BIT_PAIR_ID: u32 = 1 << 23;
+        const BIT_SCRIPT_DECISION: u32 = 1 << 24;
+        const BIT_SCRIPT_REASON: u32 = 1 << 25;
+        const BIT_SERVICE_VERSION: u32 = 1 << 26;
+        const BIT_TRAFFIC_TYPE: u32 = 1 << 27;
+        const BIT_VARIANT: u32 = 1 << 28;
+        let include = |bit: u32| !FILTERED || (mask & bit) != 0;
         macro_rules! field_prefix {
             ($key:expr) => {{
                 if out.len() > 1 {
@@ -290,9 +332,9 @@ impl Policy {
             }};
         }
         macro_rules! str_fields {
-            ($($key:expr => $val:expr),+ $(,)?) => {
-                for (key, val) in [$(($key, $val)),+] {
-                    if include(key) {
+            ($($bit:expr => $key:expr => $val:expr),+ $(,)?) => {
+                for (bit, key, val) in [$(($bit, $key, $val)),+] {
+                    if include(bit) {
                         field_prefix!(key);
                         out.push('"');
                         write_json_str_escaped(out, val);
@@ -302,13 +344,17 @@ impl Policy {
             };
         }
 
-        str_fields!("backend" => f.backend);
-        if include("bytes") {
+        str_fields!(BIT_BACKEND => "backend" => f.backend);
+        if include(BIT_BYTES) {
             field_prefix!("bytes");
             push_usize(out, f.bytes);
         }
-        str_fields!("client" => client_str, "config" => f.config, "exp_id" => f.exp_id);
-        if include("grpc_status") {
+        str_fields!(
+            BIT_CLIENT => "client" => client_str,
+            BIT_CONFIG => "config" => f.config,
+            BIT_EXP_ID => "exp_id" => f.exp_id,
+        );
+        if include(BIT_GRPC_STATUS) {
             field_prefix!("grpc_status");
             match f.grpc_status {
                 Some(code) => push_usize(out, usize::from(code)),
@@ -316,12 +362,12 @@ impl Policy {
             }
         }
         str_fields!(
-            "method" => f.method,
-            "pair_id" => f.pair_id,
-            "parent_span_id" => f.parent_span_id,
-            "protocol" => f.protocol,
+            BIT_METHOD => "method" => f.method,
+            BIT_PAIR_ID => "pair_id" => f.pair_id,
+            BIT_PARENT_SPAN_ID => "parent_span_id" => f.parent_span_id,
+            BIT_PROTOCOL => "protocol" => f.protocol,
         );
-        if include("referer") {
+        if include(BIT_REFERER) {
             field_prefix!("referer");
             out.push('"');
             if !self.referer {
@@ -332,36 +378,42 @@ impl Policy {
             out.push('"');
         }
         str_fields!(
-            "route" => f.route,
-            "script_decision" => f.script_decision,
-            "script_reason" => f.script_reason,
-            "service_version" => f.service_version,
-            "span_id" => f.span_id,
-            "ssl_cipher" => f.ssl_cipher,
-            "ssl_curve" => f.ssl_curve,
-            "ssl_protocol" => f.ssl_protocol,
+            BIT_ROUTE => "route" => f.route,
+            BIT_SCRIPT_DECISION => "script_decision" => f.script_decision,
+            BIT_SCRIPT_REASON => "script_reason" => f.script_reason,
+            BIT_SERVICE_VERSION => "service_version" => f.service_version,
+            BIT_SPAN_ID => "span_id" => f.span_id,
+            BIT_SSL_CIPHER => "ssl_cipher" => f.ssl_cipher,
+            BIT_SSL_CURVE => "ssl_curve" => f.ssl_curve,
+            BIT_SSL_PROTOCOL => "ssl_protocol" => f.ssl_protocol,
         );
-        if include("status") {
+        if include(BIT_STATUS) {
             field_prefix!("status");
             push_usize(out, usize::from(f.status));
         }
-        str_fields!("timestamp" => f.timestamp, "trace_id" => f.trace_id);
-        if include("trace_sampled") {
+        str_fields!(
+            BIT_TIMESTAMP => "timestamp" => f.timestamp,
+            BIT_TRACE_ID => "trace_id" => f.trace_id,
+        );
+        if include(BIT_TRACE_SAMPLED) {
             field_prefix!("trace_sampled");
             out.push_str(if f.trace_sampled { "true" } else { "false" });
         }
         str_fields!(
-            "traffic_type" => f.traffic_type,
-            "upstream" => f.upstream,
-            "upstream_span_id" => f.upstream_span_id,
+            BIT_TRAFFIC_TYPE => "traffic_type" => f.traffic_type,
+            BIT_UPSTREAM => "upstream" => f.upstream,
+            BIT_UPSTREAM_SPAN_ID => "upstream_span_id" => f.upstream_span_id,
         );
-        if include("uri") {
+        if include(BIT_URI) {
             field_prefix!("uri");
             out.push('"');
             self.write_uri_with(out, f.uri, write_json_str_escaped);
             out.push('"');
         }
-        str_fields!("user_agent" => f.user_agent, "variant" => f.variant);
+        str_fields!(
+            BIT_USER_AGENT => "user_agent" => f.user_agent,
+            BIT_VARIANT => "variant" => f.variant,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

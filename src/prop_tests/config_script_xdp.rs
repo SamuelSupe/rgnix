@@ -367,3 +367,90 @@ fn prop_b34_xdp_boolean_predicate_codegen_and_config() {
         },
     );
 }
+
+#[test]
+fn prop_xdp_full_bpf_compile_matrix_and_rate_configs() {
+    let clang = std::path::Path::new("clang");
+    if std::process::Command::new(clang)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err()
+    {
+        return;
+    }
+    let full_policy = r#"
+function on_xdp()
+  if pkt.tcp_invalid_flags() then
+    return xdp.drop("bad_tcp")
+  end
+  if pkt.src_in_set("blocklist") then
+    return xdp.drop("set_block")
+  end
+  if pkt.icmp_type() == 8 and not xdp.allow_rate(100) then
+    return xdp.drop("icmp_legacy")
+  end
+  if not xdp.allow("glob", "global", 100000, 10000) then
+    return xdp.drop("rl_glob")
+  end
+  if not xdp.allow("per_ip", "src_ip", 500, 100) then
+    return xdp.drop("rl_ip")
+  end
+  if not xdp.allow("per_sub", "src_subnet", 2000, 500) then
+    return xdp.drop("rl_sub")
+  end
+  if not xdp.allow("per_port", "dst_port", 50000, 5000) then
+    return xdp.drop("rl_port")
+  end
+  if not xdp.allow("ip_port", "src_ip_dst_port", 250, 50) then
+    return xdp.drop("rl_ip_port")
+  end
+  if not xdp.allow_bytes("bw", "global", 100000000, 1000000) then
+    return xdp.drop("rl_bw")
+  end
+  return xdp.pass("ok")
+end
+"#;
+    for rate_mode in [xdp::config::RateMode::Exact, xdp::config::RateMode::PerCpu] {
+        for encap in [
+            xdp::config::EncapMode::None,
+            xdp::config::EncapMode::Ipip,
+            xdp::config::EncapMode::Gre,
+            xdp::config::EncapMode::Vxlan,
+        ] {
+            for syncookie in [false, true] {
+                let mut cfg = xdp::config::Config {
+                    rate_mode,
+                    ..Default::default()
+                };
+                cfg.scope.encap = encap;
+                cfg.syncookie.enabled = syncookie;
+                let obj = xdp::compiler::compile_with_config(
+                    full_policy,
+                    clang,
+                    Some(&cfg),
+                    false,
+                    xdp::config::HookKind::Xdp,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "BPF matrix compile failed (rate_mode={rate_mode:?}, encap={encap:?}, syncookie={syncookie}): {e:#}"
+                    )
+                });
+                assert!(obj.starts_with(b"\x7fELF"));
+                let maps = xdp::artifact::elf_map_names(&obj);
+                assert!(maps.contains("rgnix_keys"));
+                assert_eq!(
+                    maps.contains("rgnix_rates_pcpu"),
+                    matches!(rate_mode, xdp::config::RateMode::PerCpu)
+                );
+                assert_eq!(
+                    maps.contains("rgnix_keys_pcpu"),
+                    matches!(rate_mode, xdp::config::RateMode::PerCpu)
+                );
+                assert_eq!(maps.contains("rgnix_syncookie_state"), syncookie);
+            }
+        }
+    }
+}

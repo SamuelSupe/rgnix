@@ -127,7 +127,7 @@ fn archive_with_fallback(
                 Err(e) => return Err(e),
             }
         }
-        if name.exists() {
+        if fs::symlink_metadata(&name).is_ok() {
             continue;
         }
         fs::rename(path, &name)?;
@@ -225,7 +225,11 @@ impl FileSink {
                 self.rotate_retry_after = None;
                 Ok(Some(archive))
             }
-            Ok(None) => Ok(None),
+            Ok(None) => {
+                self.consecutive_rotate_failures = 0;
+                self.rotate_retry_after = None;
+                Ok(None)
+            }
             Err(err) => {
                 self.consecutive_rotate_failures =
                     self.consecutive_rotate_failures.saturating_add(1);
@@ -487,5 +491,72 @@ mod tests {
             fs::read_to_string(&moved).unwrap(),
             "0123456789abcdef0123\n"
         );
+    }
+
+    #[test]
+    fn prop_rotation_backoff_and_fallback_state_machine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Dangling symlink collision avoidance on rename fallback (symlink_metadata check).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sym.log");
+        fs::write(&path, "payload\n").unwrap();
+        let colliding = archive_path(&path, 1);
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &colliding).unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let archive = archive_with_fallback(&path, 0, replacement, false).unwrap();
+        assert_eq!(
+            archive,
+            archive_path(&path, 2),
+            "rename fallback must skip dangling symlink at sequence 1"
+        );
+        assert_eq!(fs::read_to_string(&archive).unwrap(), "payload\n");
+
+        // 2. Backoff state machine: Ok(None) after failure resets consecutive_rotate_failures!
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("reset.log");
+        let policy = Rotation {
+            max_bytes: 16,
+            interval_seconds: 0,
+            keep: 2,
+            gzip: false,
+        };
+        let mut sink = FileSink::open(&path2, &policy).unwrap();
+        sink.write("0123456789abcdef0123").unwrap();
+        sink.flush().unwrap();
+        fs::set_permissions(dir2.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(sink.rotate_if_needed(&path2, 20).is_err());
+        assert_eq!(sink.consecutive_rotate_failures, 1);
+        assert!(sink.rotate_retry_after.is_none());
+        // Simulate external truncation to 0 bytes -> try_rotate returns Ok(None) -> MUST reset failures!
+        fs::set_permissions(dir2.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path2, "").unwrap();
+        assert_eq!(sink.rotate_if_needed(&path2, 20).unwrap(), None);
+        assert_eq!(
+            sink.consecutive_rotate_failures, 0,
+            "Ok(None) from healthy rotation check must reset consecutive_rotate_failures"
+        );
+        assert!(sink.rotate_retry_after.is_none());
+
+        // 3. Saturated consecutive_rotate_failures (up to u32::MAX) never panics/overflows shift.
+        sink.write("0123456789abcdef0123").unwrap();
+        sink.flush().unwrap();
+        sink.consecutive_rotate_failures = u32::MAX - 1;
+        fs::set_permissions(dir2.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let t0 = Instant::now();
+        assert!(sink.rotate_if_needed(&path2, 20).is_err());
+        assert_eq!(sink.consecutive_rotate_failures, u32::MAX);
+        let until = sink.rotate_retry_after.expect("backoff must be armed");
+        assert!(until >= t0 + Duration::from_millis(4900));
+        assert!(until <= t0 + Duration::from_secs(6));
+        // Policy change resets backoff state cleanly.
+        let policy2 = Rotation {
+            max_bytes: 32,
+            ..policy
+        };
+        sink.set_policy(&policy2);
+        assert_eq!(sink.consecutive_rotate_failures, 0);
+        assert!(sink.rotate_retry_after.is_none());
+        fs::set_permissions(dir2.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

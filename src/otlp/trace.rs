@@ -23,7 +23,7 @@ pub struct Trace {
     pub force_sampled: bool,
     start: u64,
     state: String,
-    forwarded_parent: Option<String>,
+    forwarded_parent: Option<http::HeaderValue>,
     pub upstream: Option<ClientSpan>,
     custom_attributes: Vec<KeyValue>,
     experiment_attributes: Vec<KeyValue>,
@@ -43,7 +43,7 @@ pub struct ClientSpan {
     span_id: [u8; 8],
     flags: u8,
     trace_state: String,
-    forwarded_parent: Option<String>,
+    forwarded_parent: Option<http::HeaderValue>,
     export: Option<Box<ClientSpanExport>>,
     pub status: Option<u16>,
 }
@@ -269,7 +269,7 @@ impl ClientSpan {
 
     pub fn inject(&self, headers: &mut http::HeaderMap) {
         let value = if let Some(parent) = &self.forwarded_parent {
-            parent.parse().expect("validated traceparent")
+            parent.clone()
         } else {
             let mut buf = [0u8; 55];
             buf[0] = b'0';
@@ -339,13 +339,23 @@ impl ClientSpan {
     }
 }
 
-fn force_sample_traceparent(forwarded: &mut Option<String>) {
+fn force_sample_traceparent(forwarded: &mut Option<http::HeaderValue>) {
     if let Some(parent) = forwarded
-        && parent.len() >= 55
-        && parent.as_bytes()[52] == b'-'
-        && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
+        && let Ok(text) = parent.to_str()
+        && text.len() >= 55
+        && text.as_bytes()[52] == b'-'
+        && let Ok(flags) = u8::from_str_radix(&text[53..55], 16)
     {
-        *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
+        let sampled = flags | 1;
+        if sampled == flags {
+            return;
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        bytes[53] = HEX_DIGITS[(sampled >> 4) as usize];
+        bytes[54] = HEX_DIGITS[(sampled & 0x0f) as usize];
+        if let Ok(next) = http::HeaderValue::from_bytes(&bytes) {
+            *parent = next;
+        }
     }
 }
 

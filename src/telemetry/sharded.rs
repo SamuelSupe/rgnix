@@ -482,28 +482,36 @@ const INLINE_BUCKETS: usize = 16;
 struct HistMeta {
     bounds: Box<[f64]>,
     bounds_ns: Box<[u64]>,
-    first_bound_ns: u64,
+    first_bound_ns: Option<u64>,
     all_bounds_exact_ns: bool,
+}
+
+/// Returns the exact largest nanosecond integer `ns` such that
+/// `Duration::from_nanos(ns).as_secs_f64() <= bound` for `0.0 <= bound < 1_000_000.0`.
+fn max_le_ns(bound: f64) -> Option<u64> {
+    if !bound.is_finite() || !(0.0..1_000_000.0).contains(&bound) {
+        return None;
+    }
+    let mut ns = (bound * 1_000_000_000.0).floor() as u64;
+    while ns > 0 && std::time::Duration::from_nanos(ns).as_secs_f64() > bound {
+        ns -= 1;
+    }
+    while ns < 1_000_000_000_000_000
+        && std::time::Duration::from_nanos(ns + 1).as_secs_f64() <= bound
+    {
+        ns += 1;
+    }
+    Some(ns)
 }
 
 impl HistMeta {
     fn new(bounds: Vec<f64>) -> Arc<Self> {
-        let first_bound_ns = bounds
-            .first()
-            .copied()
-            .filter(|&b| b > 0.0 && b < 1_000_000.0)
-            .map_or(0, |b| (b * 1_000_000_000.0).round() as u64);
+        let first_bound_ns = bounds.first().copied().and_then(max_le_ns);
         let mut bounds_ns = Vec::with_capacity(bounds.len());
         let mut all_bounds_exact_ns = !bounds.is_empty();
         for &b in &bounds {
-            if b > 0.0 && b < 1_000_000.0 && b.is_finite() {
-                let ns = (b * 1_000_000_000.0).round() as u64;
-                if ns > 0 && ((ns as f64) * 1e-9 == b || (ns as f64) / 1e9 == b) {
-                    bounds_ns.push(ns);
-                } else {
-                    all_bounds_exact_ns = false;
-                    bounds_ns.push(ns);
-                }
+            if let Some(ns) = max_le_ns(b) {
+                bounds_ns.push(ns);
             } else {
                 all_bounds_exact_ns = false;
                 bounds_ns.push(0);
@@ -559,14 +567,25 @@ fn bucket_index<T: PartialOrd + Copy>(bounds: &[T], value: T) -> usize {
     }
 }
 
+/// Fast-path single observation limit (`2^50 ns ≈ 1.125e15 ns ≈ 13 days`).
+const SUM_FAST_MAX_NS: u64 = 1u64 << 50;
+/// Fold threshold (`2^62 ns`): leaves `3 * 2^62` headroom (~12,288 concurrent max-size
+/// fast-path adds) so `sum_ns` can never wrap `u64::MAX` before folding into `carried_ns`.
+const SUM_FOLD_THRESHOLD_NS: u64 = 1u64 << 62;
+
+#[derive(Default)]
+struct HistOverflow {
+    carried_ns: u128,
+    excess: f64,
+}
+
 /// Cache-line-isolated per-shard histogram core with inline buckets for zero extra indirection.
 #[repr(align(128))]
 struct HistCore {
     meta: Arc<HistMeta>,
     buckets: HistBuckets,
     sum_ns: AtomicU64,
-    sum_hi: AtomicU64,
-    excess_sum: Mutex<f64>,
+    overflow: Mutex<HistOverflow>,
 }
 
 impl HistCore {
@@ -576,38 +595,58 @@ impl HistCore {
             meta,
             buckets: HistBuckets::new(len),
             sum_ns: AtomicU64::new(0),
-            sum_hi: AtomicU64::new(0),
-            excess_sum: Mutex::new(0.0),
+            overflow: Mutex::new(HistOverflow::default()),
         }
     }
 
     #[inline]
     fn add_sum_ns(&self, ns: u64) {
-        let prev = self.sum_ns.fetch_add(ns, Ordering::Release);
-        if prev.wrapping_add(ns) < prev {
-            self.sum_hi.fetch_add(1, Ordering::Release);
+        if ns <= SUM_FAST_MAX_NS {
+            let prev = self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+            if prev >= SUM_FOLD_THRESHOLD_NS {
+                self.fold_sum_ns();
+            }
+        } else {
+            self.add_sum_ns_slow(ns);
         }
     }
 
-    fn load_sum_ns(&self) -> u128 {
-        for _ in 0..8 {
-            let hi1 = self.sum_hi.load(Ordering::Acquire);
-            let lo = self.sum_ns.load(Ordering::Acquire);
-            let hi2 = self.sum_hi.load(Ordering::Acquire);
-            if hi1 == hi2 {
-                return (u128::from(hi1) << 64) | u128::from(lo);
-            }
-        }
-        let hi = u128::from(self.sum_hi.load(Ordering::Acquire));
-        let lo = u128::from(self.sum_ns.load(Ordering::Acquire));
-        (hi << 64) | lo
+    #[cold]
+    fn fold_sum_ns(&self) {
+        let mut guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = self.sum_ns.swap(0, Ordering::AcqRel);
+        guard.carried_ns = guard.carried_ns.saturating_add(u128::from(taken));
+    }
+
+    #[cold]
+    fn add_sum_ns_slow(&self, ns: u64) {
+        let mut guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = self.sum_ns.swap(0, Ordering::AcqRel);
+        guard.carried_ns = guard
+            .carried_ns
+            .saturating_add(u128::from(taken))
+            .saturating_add(u128::from(ns));
+    }
+
+    /// Tear-free, strictly monotonic 128-bit nanosecond sum + excess float sum.
+    /// Holding `overflow` prevents any concurrent `fold_sum_ns` swap from being observed
+    /// half-applied while `sum_ns` only receives non-wrapping monotonic increments.
+    fn load_sum_and_excess(&self) -> (u128, f64) {
+        let guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        let lo = self.sum_ns.load(Ordering::Acquire);
+        (
+            guard.carried_ns.saturating_add(u128::from(lo)),
+            guard.excess,
+        )
     }
 
     #[inline]
     fn observe_duration(&self, elapsed: std::time::Duration) {
         let ns = elapsed.as_nanos();
         let meta = &self.meta;
-        if ns <= u128::from(meta.first_bound_ns) && meta.first_bound_ns > 0 {
+        if let Some(first) = meta.first_bound_ns
+            && ns <= u128::from(first)
+        {
             let buckets = self.buckets.as_slice(meta.bounds.len() + 1);
             buckets[0].fetch_add(1, Ordering::Relaxed);
             if ns != 0 {
@@ -646,9 +685,17 @@ impl HistCore {
             let ns = (value * 1_000_000_000.0).round() as u64;
             if ns != 0 {
                 self.add_sum_ns(ns);
+            } else {
+                self.overflow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .excess += value;
             }
         } else if value != 0.0 && value.is_finite() {
-            *self.excess_sum.lock().unwrap_or_else(|e| e.into_inner()) += value;
+            self.overflow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .excess += value;
         }
     }
 
@@ -697,8 +744,9 @@ fn merge_hist_cores<'a>(
         for (dst, src) in combined.iter_mut().zip(core.buckets.as_slice(len).iter()) {
             *dst = dst.wrapping_add(src.load(Ordering::Relaxed));
         }
-        sum_ns = sum_ns.saturating_add(core.load_sum_ns());
-        excess += *core.excess_sum.lock().unwrap_or_else(|e| e.into_inner());
+        let (core_ns, core_excess) = core.load_sum_and_excess();
+        sum_ns = sum_ns.saturating_add(core_ns);
+        excess += core_excess;
     }
     build_proto_histogram(bounds, &combined, sum_ns, excess)
 }
@@ -786,6 +834,18 @@ impl Histogram {
             shards: self.shards.clone(),
             started: std::time::Instant::now(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_add_sum_ns_at(&self, worker: usize, ns: u64) {
+        self.shards[slot_for(worker, self.shards.len())].add_sum_ns(ns);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_load_sum_ns_total(&self) -> u128 {
+        self.shards.iter().fold(0u128, |acc, core| {
+            acc.saturating_add(core.load_sum_and_excess().0)
+        })
     }
 }
 
@@ -973,5 +1033,94 @@ mod tests {
         assert!(std::mem::size_of::<CounterShard>() >= 128);
         assert!(std::mem::align_of::<HistCore>() >= 128);
         assert_eq!(std::mem::size_of::<HistCore>() % 128, 0);
+    }
+
+    #[test]
+    fn prop_hist_128bit_sum_tear_free_monotonic_across_u64_max() {
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Direct Z3 counterexample regression: wrapping past u64::MAX must preserve exact 128-bit sum.
+        let hist = Histogram::with_opts(
+            HistogramOpts::new("prop_sum128", "128-bit sum").buckets(vec![0.01, 0.1, 1.0]),
+            2,
+        )
+        .unwrap();
+        let lo0: u64 = 0xfffe_896f_fa47_aa4c;
+        let ns: u64 = 0x0001_880c_2084_8000;
+        hist.test_add_sum_ns_at(0, lo0);
+        assert_eq!(hist.test_load_sum_ns_total(), u128::from(lo0));
+        hist.test_add_sum_ns_at(0, ns);
+        assert_eq!(
+            hist.test_load_sum_ns_total(),
+            u128::from(lo0) + u128::from(ns)
+        );
+
+        // 2. Concurrent multi-writer + concurrent scraper across repeated SUM_FOLD_THRESHOLD_NS
+        //    and u64::MAX crossings: EVERY read MUST be strictly non-decreasing (zero 2^64 tear!)
+        //    and the final 128-bit sum MUST equal the exact mathematical total.
+        let hist2 = Histogram::with_opts(
+            HistogramOpts::new("prop_sum128_conc", "128-bit concurrent sum").buckets(vec![1.0]),
+            1, // single shard maximizes concurrent fast-path + fold contention!
+        )
+        .unwrap();
+        let done = AtomicBool::new(false);
+        let ready = std::sync::Barrier::new(5);
+        let fast_step = SUM_FAST_MAX_NS; // 2^50 ns -> crosses 2^62 every 4096 adds
+        let slow_step = (1u64 << 63) + 12345;
+        let iters_fast = 5_000usize;
+        let iters_slow = 200usize;
+
+        std::thread::scope(|s| {
+            let scraper_h = hist2.clone();
+            let done_ref = &done;
+            let ready_ref = &ready;
+            let scraper = s.spawn(move || {
+                ready_ref.wait();
+                let mut prev = 0u128;
+                let mut reads = 0usize;
+                loop {
+                    let cur = scraper_h.test_load_sum_ns_total();
+                    assert!(
+                        cur >= prev,
+                        "TORN 128-bit histogram sum detected: cur={cur:#x} < prev={prev:#x}"
+                    );
+                    prev = cur;
+                    reads += 1;
+                    if done_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                let final_read = scraper_h.test_load_sum_ns_total();
+                assert!(final_read >= prev);
+                assert!(reads > 0);
+            });
+
+            let mut writers = Vec::with_capacity(4);
+            for w in 0..4usize {
+                let writer_h = hist2.clone();
+                let ready_ref = &ready;
+                writers.push(s.spawn(move || {
+                    ready_ref.wait();
+                    for i in 0..iters_fast {
+                        writer_h.test_add_sum_ns_at(0, fast_step);
+                        if i % 25 == 0 && (i / 25) < iters_slow {
+                            writer_h.test_add_sum_ns_at(0, slow_step + w as u64);
+                        }
+                    }
+                }));
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            scraper.join().unwrap();
+        });
+
+        let expected: u128 = 4 * (iters_fast as u128) * u128::from(fast_step)
+            + (0..4u64)
+                .map(|w| (iters_slow as u128) * u128::from(slow_step + w))
+                .sum::<u128>();
+        assert!(expected > u128::from(u64::MAX) * 100);
+        assert_eq!(hist2.test_load_sum_ns_total(), expected);
     }
 }
