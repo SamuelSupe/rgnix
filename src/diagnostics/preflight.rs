@@ -2,18 +2,45 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 pub fn diff(before: &RuntimeSnapshot, after: &RuntimeSnapshot) -> Value {
-    fn entries(snapshot: &RuntimeSnapshot) -> BTreeMap<String, (String, Value)> {
-        let mut gateway_matches: BTreeMap<(SocketAddr, String, String), Vec<Value>> =
-            BTreeMap::new();
+    type GatewayMatchMap<'a> =
+        BTreeMap<SocketAddr, BTreeMap<&'a str, BTreeMap<&'a str, Vec<Value>>>>;
+
+    enum EntrySource<'a> {
+        Rewrites(&'a [crate::model::RewriteRule]),
+        Route {
+            route: &'a crate::model::Route,
+            gateway_match: Option<&'a [Value]>,
+        },
+    }
+
+    impl EntrySource<'_> {
+        fn materialize(&self) -> Value {
+            match self {
+                Self::Rewrites(rewrites) => json!({"rewrites": rewrites}),
+                Self::Route {
+                    route,
+                    gateway_match,
+                } => {
+                    let mut diag = super::route(route);
+                    if let Some(gateway_match) = gateway_match {
+                        diag["gateway_match"] = json!(gateway_match);
+                    }
+                    diag
+                }
+            }
+        }
+    }
+
+    fn build_gateway_matches(snapshot: &RuntimeSnapshot) -> GatewayMatchMap<'_> {
+        let mut gateway_matches: GatewayMatchMap<'_> = BTreeMap::new();
         if let Some(gateway) = &snapshot.gateway {
             for listener in &gateway.listeners {
+                let by_host = gateway_matches.entry(listener.address).or_default();
                 for entry in &listener.entries {
-                    gateway_matches
-                        .entry((
-                            listener.address,
-                            entry.hostname.clone(),
-                            entry.route_id.clone(),
-                        ))
+                    by_host
+                        .entry(entry.hostname.as_str())
+                        .or_default()
+                        .entry(entry.route_id.as_str())
                         .or_default()
                         .push(json!({
                             "matcher": entry.matcher,
@@ -23,60 +50,97 @@ pub fn diff(before: &RuntimeSnapshot, after: &RuntimeSnapshot) -> Value {
                 }
             }
         }
+        gateway_matches
+    }
+
+    fn hash_stream(f: impl FnOnce(&mut std::io::BufWriter<crate::model::HashWriter>)) -> [u8; 32] {
+        use std::io::Write;
+        let mut out =
+            std::io::BufWriter::with_capacity(4096, crate::model::HashWriter(Sha256::new()));
+        f(&mut out);
+        let _ = out.flush();
+        out.into_inner().unwrap().0.finalize().into()
+    }
+
+    fn entries<'a>(
+        snapshot: &'a RuntimeSnapshot,
+        gateway_matches: &'a GatewayMatchMap<'a>,
+    ) -> BTreeMap<String, ([u8; 32], EntrySource<'a>)> {
         let mut out = BTreeMap::new();
         for host in &snapshot.hosts {
             let host_names = host.names.join(",");
             if !host.rewrites.is_empty() {
                 let key = format!("{}|{}|#rewrites", host.listener, host_names);
-                let value = json!({"rewrites": host.rewrites});
-                let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()));
-                out.insert(key, (hash, value));
+                let hash = hash_stream(|w| {
+                    let _ = serde_json::to_writer(w, &host.rewrites);
+                });
+                out.insert(key, (hash, EntrySource::Rewrites(&host.rewrites)));
             }
+            let listener_gw = gateway_matches
+                .get(&host.listener)
+                .and_then(|by_host| by_host.get(host_names.as_str()));
             for route in &host.routes {
                 let key = format!("{}|{}|{}", host.listener, host_names, route.id);
-                let gateway_match =
-                    gateway_matches.get(&(host.listener, host_names.clone(), route.id.clone()));
-                let value = json!({
-                    "match": route.matcher,
-                    "gateway_match": gateway_match,
-                    "settings": route.settings,
-                    "action": route.action,
-                    "script": route.script.as_ref().map(|s| &s.digest),
-                    "plugin_config": route.plugin_config.as_ref().map(|c| &c.digest),
-                    "backends": route.allowed_backends,
-                    "rollout": route.rollout.as_ref().map(|r| &r.policy),
-                    "tenant": route.tenant.as_ref().map(|t| t.quota.load_full()),
-                    "default_host": host.default,
+                let gateway_match = listener_gw
+                    .and_then(|by_id| by_id.get(route.id.as_str()))
+                    .map(Vec::as_slice);
+                // Stream canonical route fields directly into SHA-256 without allocating a DOM
+                // Value or diagnostic JSON for unchanged routes.
+                let hash = hash_stream(|w| {
+                    let _ = serde_json::to_writer(
+                        w,
+                        &(
+                            &route.matcher,
+                            gateway_match,
+                            &route.settings,
+                            &route.action,
+                            route.script.as_ref().map(|s| &s.digest),
+                            route.plugin_config.as_ref().map(|c| &c.digest),
+                            &route.allowed_backends,
+                            route.rollout.as_ref().map(|r| &r.policy),
+                            route.tenant.as_ref().map(|t| t.quota.load_full()),
+                            host.default,
+                        ),
+                    );
                 });
-                let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()));
-                let mut diag = super::route(route);
-                if let Some(gateway_match) = gateway_match {
-                    diag["gateway_match"] = json!(gateway_match);
-                }
-                out.insert(key, (hash, diag));
+                out.insert(
+                    key,
+                    (
+                        hash,
+                        EntrySource::Route {
+                            route,
+                            gateway_match,
+                        },
+                    ),
+                );
             }
         }
         out
     }
-    let previous = entries(before);
-    let next = entries(after);
+
+    let before_gw = build_gateway_matches(before);
+    let after_gw = build_gateway_matches(after);
+    let previous = entries(before, &before_gw);
+    let next = entries(after, &after_gw);
     let added: Vec<_> = next
         .iter()
         .filter(|(id, _)| !previous.contains_key(*id))
-        .map(|(id, (_, value))| json!({"id":id,"after":value}))
+        .map(|(id, (_, src))| json!({"id":id,"after":src.materialize()}))
         .collect();
     let removed: Vec<_> = previous
         .iter()
         .filter(|(id, _)| !next.contains_key(*id))
-        .map(|(id, (_, value))| json!({"id":id,"before":value}))
+        .map(|(id, (_, src))| json!({"id":id,"before":src.materialize()}))
         .collect();
     let changed: Vec<_> = next
         .iter()
-        .filter_map(|(id, (hash, value))| {
+        .filter_map(|(id, (hash, src))| {
             previous
                 .get(id)
-                .filter(|(old, _)| old != hash)
-                .map(|(_, old)| json!({"id":id,"before":old,"after":value}))
+                .filter(|(old_hash, _)| old_hash != hash)
+                .map(|(_, old_src)| {
+                    json!({"id":id,"before":old_src.materialize(),"after":src.materialize()})
+                })
         })
         .collect();
     let backend_names: std::collections::BTreeSet<_> = before
@@ -84,7 +148,22 @@ pub fn diff(before: &RuntimeSnapshot, after: &RuntimeSnapshot) -> Value {
         .keys()
         .chain(after.backends.keys())
         .collect();
-    let backend_changes: Vec<_>=backend_names.into_iter().filter(|name|match (before.backends.get(*name),after.backends.get(*name)) {(Some(a),Some(b))=>!a.same_config(b),_=>true}).map(|name|json!({"backend":name,"before":before.backends.get(name).map(|b|b.diagnostic()),"after":after.backends.get(name).map(|b|b.diagnostic())})).collect();
+    let backend_changes: Vec<_> = backend_names
+        .into_iter()
+        .filter(
+            |name| match (before.backends.get(*name), after.backends.get(*name)) {
+                (Some(a), Some(b)) => !a.same_config(b),
+                _ => true,
+            },
+        )
+        .map(|name| {
+            json!({
+                "backend": name,
+                "before": before.backends.get(name).map(|b| b.diagnostic()),
+                "after": after.backends.get(name).map(|b| b.diagnostic()),
+            })
+        })
+        .collect();
     json!({"backend_changes":backend_changes,"added":added,"removed":removed,"changed":changed,"restart_required":!crate::model::Listener::same_bindings(&before.listeners,&after.listeners),"certificate_changes":certificate_ids(before)!=certificate_ids(after)})
 }
 fn certificate_ids(snapshot: &RuntimeSnapshot) -> Vec<(String, String)> {

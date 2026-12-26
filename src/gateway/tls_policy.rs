@@ -10,8 +10,11 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-type Target = (String, String, Option<String>);
-pub(crate) struct Policies(BTreeMap<Target, std::result::Result<Transport, String>>);
+type PolicySlot = std::result::Result<Transport, String>;
+/// Nested map (`namespace -> service -> section -> slot`) allows zero-allocation lookups per backend.
+pub(crate) struct Policies(
+    BTreeMap<String, BTreeMap<String, BTreeMap<Option<String>, PolicySlot>>>,
+);
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Spec {
@@ -158,8 +161,14 @@ impl Policies {
                                 })
                         })
                     });
-                    let key = (namespace.clone(), name.to_owned(), section);
-                    if let std::collections::btree_map::Entry::Vacant(entry) = targets.entry(key) {
+                    let svc_entries = targets
+                        .entry(namespace.clone())
+                        .or_insert_with(BTreeMap::new)
+                        .entry(name.to_owned())
+                        .or_insert_with(BTreeMap::new);
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        svc_entries.entry(section)
+                    {
                         entry.insert(result.clone());
                     } else {
                         conflicted = true;
@@ -222,12 +231,17 @@ impl Policies {
         if self.0.is_empty() {
             return Ok(false);
         }
+        let Some(svc_map) = self.0.get(namespace).and_then(|m| m.get(service)) else {
+            return Ok(false);
+        };
         let policy = section
             .and_then(|s| {
-                self.0
-                    .get(&(namespace.into(), service.into(), Some(s.into())))
+                svc_map
+                    .iter()
+                    .find(|(k, _)| k.as_deref() == Some(s))
+                    .map(|(_, v)| v)
             })
-            .or_else(|| self.0.get(&(namespace.into(), service.into(), None)));
+            .or_else(|| svc_map.get(&None));
         let Some(policy) = policy else {
             return Ok(false);
         };

@@ -78,6 +78,7 @@ impl Spec {
 
 type Slot = std::result::Result<Validated, String>;
 type RouteMap = BTreeMap<String, BTreeMap<String, BTreeMap<String, Slot>>>;
+type DeferredRoute = ((String, String, String), Arc<DynamicObject>, Arc<Spec>);
 
 struct Validated {
     template: Arc<DefenseTemplate>,
@@ -253,8 +254,8 @@ impl Policies {
         bidx: &crate::ingress::BackendResources<'_>,
         upd: &mut Vec<Update>,
     ) -> Self {
-        let empty = std::collections::HashMap::new();
-        let mut scratch = std::collections::HashMap::new();
+        let empty = super::build::new_typed_entries(0);
+        let mut scratch = super::build::new_typed_entries(0);
         Self::build_cached(res, opt, bidx, upd, &empty, &mut scratch)
     }
 
@@ -279,15 +280,106 @@ impl Policies {
                 continue;
             }
             let ns = obj.namespace().unwrap_or_default();
+            let claim_invalid_targets =
+                |obj: &Arc<DynamicObject>,
+                 ns: &str,
+                 msg: &str,
+                 gw: &mut Option<Slot>,
+                 routes: &mut RouteMap,
+                 deferred: &[DeferredRoute],
+                 sink: &mut Sink<'_>| {
+                    // Fail closed: even a syntactically invalid or multi-targetRef SecurityPolicy
+                    // claims every same-namespace Gateway/Route target it references so traffic
+                    // never silently falls open unprotected.
+                    let mut conflicted = false;
+                    let mut claimed = false;
+                    let mut saw_route_target = false;
+                    let mut found_target = false;
+                    for target in obj.data["spec"]["targetRefs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        let grp = target["group"].as_str().unwrap_or(GROUP);
+                        let kind = target["kind"].as_str().unwrap_or("");
+                        let name = target["name"].as_str().unwrap_or("");
+                        if grp != GROUP
+                            || !matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
+                            || name.is_empty()
+                            || !super::references::is_same_ns_route_target(target)
+                        {
+                            continue;
+                        }
+                        if kind == "Gateway" {
+                            if ns != opt.namespace || name != opt.name {
+                                continue;
+                            }
+                            found_target = true;
+                            if gw.is_some() {
+                                conflicted = true;
+                            } else {
+                                *gw = Some(Err(msg.to_owned()));
+                                claimed = true;
+                            }
+                        } else {
+                            saw_route_target = true;
+                            if find(res, kind, ns, name).is_none() {
+                                continue;
+                            }
+                            found_target = true;
+                            let key = (ns.to_owned(), kind.to_owned(), name.to_owned());
+                            let exists = routes
+                                .get(&key.0)
+                                .and_then(|m| m.get(&key.1))
+                                .is_some_and(|m| m.contains_key(&key.2));
+                            if exists || deferred.iter().any(|(k, _, _)| k == &key) {
+                                conflicted = true;
+                            } else {
+                                routes
+                                    .entry(key.0)
+                                    .or_default()
+                                    .entry(key.1)
+                                    .or_default()
+                                    .insert(key.2, Err(msg.to_owned()));
+                                claimed = true;
+                            }
+                        }
+                    }
+                    let reason = if conflicted && !claimed {
+                        "Conflicted"
+                    } else if saw_route_target && !found_target {
+                        "TargetNotFound"
+                    } else {
+                        "Invalid"
+                    };
+                    sink.emit(obj, reason, msg, None);
+                };
             let spec = match super::build::parse_spec_cached(obj, prev_specs, next_specs) {
                 Ok(s) => s,
                 Err(e) => {
-                    sink.emit(obj, "Invalid", &format!("invalid spec: {e}"), None);
+                    let msg = format!("invalid spec: {e}");
+                    claim_invalid_targets(
+                        obj,
+                        &ns,
+                        &msg,
+                        &mut gw,
+                        &mut routes,
+                        &deferred,
+                        &mut sink,
+                    );
                     continue;
                 }
             };
             let [t] = spec.target_refs.as_slice() else {
-                sink.emit(obj, "Invalid", "requires exactly one targetRef", None);
+                claim_invalid_targets(
+                    obj,
+                    &ns,
+                    "requires exactly one targetRef",
+                    &mut gw,
+                    &mut routes,
+                    &deferred,
+                    &mut sink,
+                );
                 continue;
             };
             let grp = t.group.as_deref().unwrap_or(GROUP);

@@ -699,7 +699,8 @@ impl State {
         if samples.count < rule.min_requests as u64 {
             return false;
         }
-        let error_limit = samples.errors * 100 >= samples.count * u64::from(rule.error_percent);
+        let error_limit = u128::from(samples.errors) * 100
+            >= u128::from(samples.count) * u128::from(rule.error_percent);
         // Nearest-rank p95 exceeds the limit exactly when more than floor(n/20)
         // samples exceed it; retaining their count avoids sorting every request.
         let latency_limit = rule.max_p95_ms.is_some() && samples.slow > samples.count / 20;

@@ -1050,7 +1050,7 @@ pub fn parse_rfc3339_unix(value: &str) -> anyhow::Result<i64> {
     Ok(dt.timestamp())
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AddedHeader {
     pub name: String,
     pub value: String,
@@ -1303,28 +1303,51 @@ impl RuntimeSnapshot {
                 return Ok(());
             }
             // Stream canonical fields directly into Sha256 without materializing a DOM tree.
+            // Memoize the previous route's serialized Settings JSON when all serialized fields
+            // match, preserving bit-for-bit identical SHA-256 across multi-route configs.
+            use std::io::Write;
             serde_json::to_writer(&mut *out, &self.gateway)?;
             serde_json::to_writer(&mut *out, &self.listeners)?;
+            let mut last_settings: Option<&Settings> = None;
+            let mut last_settings_json: Vec<u8> = Vec::new();
             for h in &self.hosts {
                 serde_json::to_writer(
                     &mut *out,
                     &(h.listener, &h.names, h.default, h.ingress, &h.rewrites),
                 )?;
                 for r in &h.routes {
+                    let reuse = last_settings
+                        .is_some_and(|prev| same_settings_fingerprint(prev, &r.settings));
+                    if !reuse {
+                        last_settings_json.clear();
+                        serde_json::to_writer(&mut last_settings_json, &r.settings)?;
+                        last_settings = Some(&r.settings);
+                    }
+                    out.write_all(b"[")?;
+                    serde_json::to_writer(&mut *out, &r.id)?;
+                    out.write_all(b",")?;
+                    serde_json::to_writer(&mut *out, &r.matcher)?;
+                    out.write_all(b",")?;
+                    serde_json::to_writer(&mut *out, &r.action)?;
+                    out.write_all(b",")?;
+                    out.write_all(&last_settings_json)?;
+                    out.write_all(b",")?;
+                    serde_json::to_writer(&mut *out, &r.script.as_ref().map(|s| &s.digest))?;
+                    out.write_all(b",")?;
+                    serde_json::to_writer(&mut *out, &r.plugin_config.as_ref().map(|c| &c.digest))?;
+                    out.write_all(b",")?;
+                    serde_json::to_writer(&mut *out, &r.allowed_backends)?;
+                    out.write_all(b",")?;
                     serde_json::to_writer(
                         &mut *out,
-                        &(
-                            &r.id,
-                            &r.matcher,
-                            &r.action,
-                            &r.settings,
-                            r.script.as_ref().map(|s| &s.digest),
-                            r.plugin_config.as_ref().map(|c| &c.digest),
-                            &r.allowed_backends,
-                            r.rollout.as_ref().map(|rollout| &rollout.policy),
-                            r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),
-                        ),
+                        &r.rollout.as_ref().map(|rollout| &rollout.policy),
                     )?;
+                    out.write_all(b",")?;
+                    serde_json::to_writer(
+                        &mut *out,
+                        &r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),
+                    )?;
+                    out.write_all(b"]")?;
                 }
             }
             for (name, b) in &self.backends {
@@ -1541,11 +1564,132 @@ impl std::io::Write for HashWriter {
     }
 }
 
+/// Sound sufficient condition guaranteeing identical `serde_json` output for `Settings`.
+/// Uses exhaustive destructuring so adding any field to `Settings` requires updating this check.
+fn same_settings_fingerprint(a: &Settings, b: &Settings) -> bool {
+    let Settings {
+        gateway,
+        root,
+        index,
+        mime,
+        default_type,
+        request_headers,
+        response_headers,
+        max_body,
+        body_policy,
+        connect_timeout,
+        read_timeout,
+        write_timeout,
+        client_header_timeout,
+        client_body_timeout,
+        client_body_total_timeout,
+        send_timeout,
+        connect_tunnel,
+        http3,
+        keepalive,
+        access_log,
+        log_policy,
+        identity,
+        traffic,
+        upstream,
+        proxy_request,
+        compression,
+        proxy,
+        alias,
+        try_files,
+        security,
+        https_redirect_port,
+        rewrites,
+        script_policy,
+        experiment,
+        defense,
+    } = a;
+    gateway.is_none()
+        && b.gateway.is_none()
+        && *max_body == b.max_body
+        && *connect_timeout == b.connect_timeout
+        && *read_timeout == b.read_timeout
+        && *write_timeout == b.write_timeout
+        && *client_header_timeout == b.client_header_timeout
+        && *client_body_timeout == b.client_body_timeout
+        && *client_body_total_timeout == b.client_body_total_timeout
+        && *send_timeout == b.send_timeout
+        && *connect_tunnel == b.connect_tunnel
+        && *http3 == b.http3
+        && *keepalive == b.keepalive
+        && *https_redirect_port == b.https_redirect_port
+        && *body_policy == b.body_policy
+        && *root == b.root
+        && *index == b.index
+        && *mime == b.mime
+        && *default_type == b.default_type
+        && *request_headers == b.request_headers
+        && *response_headers == b.response_headers
+        && *access_log == b.access_log
+        && *alias == b.alias
+        && *try_files == b.try_files
+        && *rewrites == b.rewrites
+        && *script_policy == b.script_policy
+        && *experiment == b.experiment
+        && *identity == b.identity
+        && *traffic == b.traffic
+        && *compression == b.compression
+        && log_policy.json == b.log_policy.json
+        && log_policy.query == b.log_policy.query
+        && log_policy.client == b.log_policy.client
+        && log_policy.referer == b.log_policy.referer
+        && log_policy.redact == b.log_policy.redact
+        && log_policy.fields == b.log_policy.fields
+        && upstream.protocol == b.upstream.protocol
+        && upstream.server_name == b.upstream.server_name
+        && upstream.ca_pem == b.upstream.ca_pem
+        && upstream.identity_digest == b.upstream.identity_digest
+        && upstream.tls_policy == b.upstream.tls_policy
+        && proxy_request.configured == b.proxy_request.configured
+        && proxy_request.buffering == b.proxy_request.buffering
+        && proxy_request.buffer_size == b.proxy_request.buffer_size
+        && proxy_request.temp_path == b.proxy_request.temp_path
+        && proxy_request.next == b.proxy_request.next
+        && proxy_request.tries == b.proxy_request.tries
+        && proxy_request.timeout == b.proxy_request.timeout
+        && proxy_request.backoff == b.proxy_request.backoff
+        && proxy.configured == b.proxy.configured
+        && proxy.buffering == b.proxy.buffering
+        && proxy.buffers == b.proxy.buffers
+        && proxy.buffer_size == b.proxy.buffer_size
+        && proxy.max_temp_file_size == b.proxy.max_temp_file_size
+        && proxy.temp_path == b.proxy.temp_path
+        && proxy.cache == b.proxy.cache
+        && proxy.zone.is_none()
+        && b.proxy.zone.is_none()
+        && proxy.key == b.proxy.key
+        && proxy.valid == b.proxy.valid
+        && proxy.bypass == b.proxy.bypass
+        && proxy.no_cache == b.proxy.no_cache
+        && proxy.lock == b.proxy.lock
+        && proxy.lock_timeout == b.proxy.lock_timeout
+        && proxy.stale == b.proxy.stale
+        && match (&security.jwt, &b.security.jwt) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        }
+        && security.external.is_none()
+        && b.security.external.is_none()
+        && security.mtls.mode == b.security.mtls.mode
+        && security.mtls.ca_pem == b.security.mtls.ca_pem
+        && match (defense, &b.defense) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        }
+}
+
 pub(crate) fn sha256_json_stream(
     f: impl FnOnce(&mut std::io::BufWriter<HashWriter>) -> Result<()>,
 ) -> Result<String> {
     use std::io::Write;
-    let mut out = std::io::BufWriter::with_capacity(8192, HashWriter(Sha256::new()));
+    let mut out = std::io::BufWriter::with_capacity(32 * 1024, HashWriter(Sha256::new()));
     f(&mut out)?;
     out.flush()?;
     Ok(format!("{:x}", out.into_inner()?.0.finalize()))
@@ -1696,5 +1840,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fingerprint_memoization_matches_uncached_tuple_serialization() {
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut snap = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:8080", false)]);
+        let r0 = Route::for_test("r0", PathMatch::NginxPrefix("/a".into()));
+        let r1 = Route::for_test("r1", PathMatch::NginxPrefix("/b".into()));
+        let mut r2 = Route::for_test("r2", PathMatch::Exact("/c".into()));
+        r2.settings.max_body = 42;
+        let mut r3 = Route::for_test("r3", PathMatch::Exact("/d".into()));
+        r3.settings.max_body = 42;
+        snap.hosts.push(VirtualHost {
+            listener: addr,
+            names: vec!["bench.test".into()],
+            default: true,
+            ingress: false,
+            routes: vec![Arc::new(r0), Arc::new(r1), Arc::new(r2), Arc::new(r3)],
+            rewrites: vec![],
+        });
+        let got = snap.fingerprint().unwrap();
+        let want = sha256_json_stream(|out| {
+            serde_json::to_writer(&mut *out, &snap.gateway)?;
+            serde_json::to_writer(&mut *out, &snap.listeners)?;
+            for h in &snap.hosts {
+                serde_json::to_writer(
+                    &mut *out,
+                    &(h.listener, &h.names, h.default, h.ingress, &h.rewrites),
+                )?;
+                for r in &h.routes {
+                    serde_json::to_writer(
+                        &mut *out,
+                        &(
+                            &r.id,
+                            &r.matcher,
+                            &r.action,
+                            &r.settings,
+                            r.script.as_ref().map(|s| &s.digest),
+                            r.plugin_config.as_ref().map(|c| &c.digest),
+                            &r.allowed_backends,
+                            r.rollout.as_ref().map(|rollout| &rollout.policy),
+                            r.tenant.as_ref().map(|tenant| tenant.quota.load_full()),
+                        ),
+                    )?;
+                }
+            }
+            serde_json::to_writer(&mut *out, &(&snap.log_rotation, &snap.default_access_log))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            got, want,
+            "memoized Settings fingerprint must be bit-for-bit identical to uncached tuple JSON"
+        );
     }
 }

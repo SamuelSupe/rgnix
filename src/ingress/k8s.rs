@@ -167,7 +167,7 @@ pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
         let mut total = 0usize;
         for v in bin.values() {
             let encoded = v.as_str()?;
-            total = total.saturating_add(encoded.len().div_ceil(4) * 3);
+            total = total.saturating_add(encoded.len().div_ceil(4).saturating_mul(3));
             if total > 1024 * 1024 + 4096 {
                 return None;
             }
@@ -179,18 +179,16 @@ pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
             .map(crate::script::decode_base64)
             .transpose()
             .ok()?;
-        let wasm_raw = if wasm_gz.is_none() {
-            bin.get(CHECKPOINT_WASM_RAW)
-                .and_then(Value::as_str)
-                .map(crate::script::decode_base64)
-                .transpose()
-                .ok()?
-        } else {
-            None
-        };
-        let mut exact_total = meta_gz.len()
-            + wasm_gz.as_ref().map_or(0, Vec::len)
-            + wasm_raw.as_ref().map_or(0, Vec::len);
+        let wasm_raw_decoded = bin
+            .get(CHECKPOINT_WASM_RAW)
+            .and_then(Value::as_str)
+            .map(crate::script::decode_base64)
+            .transpose()
+            .ok()?;
+        let mut exact_total = meta_gz
+            .len()
+            .saturating_add(wasm_gz.as_ref().map_or(0, Vec::len))
+            .saturating_add(wasm_raw_decoded.as_ref().map_or(0, Vec::len));
         for (k, v) in bin {
             if !matches!(
                 k.as_str(),
@@ -200,6 +198,11 @@ pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
                 exact_total = exact_total.saturating_add(extra.len());
             }
         }
+        let wasm_raw = if wasm_gz.is_none() {
+            wasm_raw_decoded
+        } else {
+            None
+        };
         return decode_checkpoint_parts(
             exact_total,
             Some(&meta_gz),

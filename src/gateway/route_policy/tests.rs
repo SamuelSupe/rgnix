@@ -1,0 +1,245 @@
+use super::*;
+use crate::gateway::references::test_fixtures::dyn_spec;
+use kube::core::DynamicObject;
+use std::{sync::Arc, time::Duration};
+
+fn dyn_obj(kind: &str, ns: &str, name: &str, spec: serde_json::Value) -> Arc<DynamicObject> {
+    let api = if kind == POLICY_KIND {
+        "rgnix.io/v1alpha1"
+    } else {
+        "gateway.networking.k8s.io/v1"
+    };
+    dyn_spec(api, kind, ns, name, spec)
+}
+
+fn apply_empty(
+    policies: &Policies,
+    target: (&str, &str, &str),
+    options: &Options,
+) -> Result<(Settings, backend::Options, Option<rollout::Policy>)> {
+    let (mut settings, mut upstream, mut rollout) =
+        (Settings::default(), backend::Options::default(), None);
+    let deps = crate::ingress::Resources {
+        ingresses: vec![],
+        classes: vec![],
+        services: vec![],
+        slices: vec![],
+        secrets: vec![],
+        maps: vec![],
+    };
+    policies.apply(
+        target,
+        &mut settings,
+        &mut upstream,
+        &mut rollout,
+        (&deps, &crate::ingress::BackendResources::new(&[], &[])),
+        options,
+    )?;
+    Ok((settings, upstream, rollout))
+}
+
+#[test]
+fn route_policy_attaches_and_enforces_older_wins_and_fail_closed() {
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![dyn_obj("HTTPRoute", "app", "checkout", json!({}))],
+    );
+    resources.insert(
+        POLICY_KIND.into(),
+        vec![
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "a-first",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "checkout"}],
+                    "rateLimit": {
+                        "local": {"requestsPerSecond": 50, "burst": 100, "key": "ip"},
+                        "external": {
+                            "endpoint": "http://rls.platform.svc:8081",
+                            "domain": "checkout",
+                            "timeout": "40ms",
+                            "failureMode": "local",
+                            "key": "header:x-tenant"
+                        }
+                    },
+                    "timeouts": {"clientBodyTotal": "12s"},
+                    "request": {
+                        "buffering": true,
+                        "nextUpstream": ["error", "timeout", "http_503"],
+                        "tries": 2,
+                        "backoff": "50ms"
+                    },
+                    "upstream": {
+                        "sslPqc": "required",
+                        "sslGroups": "X25519MLKEM768"
+                    }
+                }),
+            ),
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "b-conflict",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "checkout"}],
+                    "concurrency": {"limit": 10, "key": "ip"}
+                }),
+            ),
+        ],
+    );
+    let options = Options::for_test();
+    let mut updates = vec![];
+    let policies = Policies::build(&resources, &options, &mut updates);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(
+        updates[0].status["ancestors"][0]["conditions"][0]["reason"],
+        "Accepted"
+    );
+    assert_eq!(
+        updates[1].status["ancestors"][0]["conditions"][0]["reason"],
+        "Conflicted"
+    );
+    let (settings, _, _) =
+        apply_empty(&policies, ("app", "HTTPRoute", "checkout"), &options).unwrap();
+    assert_eq!(settings.traffic.rate.as_ref().unwrap().per_second, 50);
+    assert_eq!(
+        settings.traffic.external_rate.as_ref().unwrap().domain,
+        "checkout"
+    );
+    assert!(settings.proxy_request.buffering);
+    assert_eq!(settings.proxy_request.tries, 2);
+    assert_eq!(settings.proxy_request.backoff, Duration::from_millis(50));
+    assert_eq!(settings.client_body_total_timeout, Duration::from_secs(12));
+    assert_eq!(
+        settings.upstream.tls_policy.pqc,
+        crate::tls_policy::PqcMode::Required
+    );
+    assert_eq!(
+        settings.upstream.tls_policy.groups,
+        Some(vec![crate::tls_policy::KxGroup::X25519MLKEM768])
+    );
+}
+
+#[test]
+fn route_policy_traffic_rollback_accepts_integer_error_percent_and_rejects_invalid() {
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        ["canary-ok", "canary-float", "canary-zero"]
+            .into_iter()
+            .map(|name| dyn_obj("HTTPRoute", "app", name, json!({})))
+            .collect(),
+    );
+    let rollback_policy = |name: &str,
+                           target: &str,
+                           rev: &str,
+                           backends: serde_json::Value,
+                           err_pct: serde_json::Value| {
+        dyn_obj(
+            POLICY_KIND,
+            "app",
+            name,
+            json!({
+                "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": target}],
+                "traffic": {
+                    "revision": rev,
+                    "backends": backends,
+                    "rollback": {
+                        "fallback": "stable:80",
+                        "minRequests": 10,
+                        "errorPercent": err_pct,
+                        "windowSeconds": 60
+                    }
+                }
+            }),
+        )
+    };
+    let stable_only = json!([{"service": "stable:80", "weight": 100}]);
+    resources.insert(
+        POLICY_KIND.into(),
+        vec![
+            rollback_policy(
+                "p-ok",
+                "canary-ok",
+                "rev-1",
+                json!([{"service": "stable:80", "weight": 80}, {"service": "canary:80", "weight": 20}]),
+                json!(50),
+            ),
+            rollback_policy("p-float", "canary-float", "rev-2", stable_only.clone(), json!(50.5)),
+            rollback_policy("p-zero", "canary-zero", "rev-3", stable_only, json!(0)),
+        ],
+    );
+    let options = Options::for_test();
+    let mut updates = vec![];
+    let policies = Policies::build(&resources, &options, &mut updates);
+    let reason_of = |name: &str| {
+        updates
+            .iter()
+            .find(|u| u.object.name_any() == name)
+            .unwrap()
+            .status["ancestors"][0]["conditions"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(reason_of("p-ok"), "Accepted");
+    assert_eq!(reason_of("p-float"), "Invalid");
+    assert_eq!(reason_of("p-zero"), "Invalid");
+
+    let (_, _, rollout) =
+        apply_empty(&policies, ("app", "HTTPRoute", "canary-ok"), &options).unwrap();
+    let rollback = rollout.unwrap().rollback.unwrap();
+    assert_eq!(rollback.fallback, "stable:80");
+    assert_eq!(rollback.error_percent, 50);
+}
+
+#[test]
+fn route_policy_accepts_dotted_dns_subdomain_secret_and_configmap_names() {
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![dyn_obj(
+            "HTTPRoute",
+            "app",
+            "api",
+            json!({
+                "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                "rules": [{"backendRefs": [{"name": "svc", "port": 80}]}]
+            }),
+        )],
+    );
+    resources.insert(
+        POLICY_KIND.into(),
+        vec![dyn_spec(
+            POLICY_API_VERSION,
+            POLICY_KIND,
+            "app",
+            "dotted.policy.v1",
+            json!({
+                "targetRefs": [{"kind": "HTTPRoute", "name": "api"}],
+                "rateLimit": {"external": {"endpoint": "https://rls.app.svc:8081", "domain": "api", "caSecret": "kube-root-ca.crt"}},
+                "security": {"jwt": {"secretName": "jwt.keys.v1", "issuer": "https://issuer.example.com", "audience": "api"}},
+                "upstream": {"caSecret": "upstream.ca.bundle.pem", "clientSecret": "api.prod.example.com-tls"},
+                "script": {"configMapRef": "router.script.v2", "key": "route.rgl"},
+                "traffic": {
+                    "revision": "rev-1",
+                    "backends": [{"service": "svc:80", "weight": 100}],
+                    "mirrorGuard": {"replaceHeaderFromSecret": {"header": "x-api-key", "secretRef": "shadow.creds.v1", "key": "token"}}
+                }
+            }),
+        )],
+    );
+    let options = Options::for_test();
+    let mut updates = vec![];
+    let _ = Policies::build(&resources, &options, &mut updates);
+    let status = &updates
+        .iter()
+        .find(|u| u.object.name_any() == "dotted.policy.v1")
+        .unwrap()
+        .status;
+    assert_eq!(
+        status["ancestors"][0]["conditions"][0]["reason"], "Accepted",
+        "dotted RFC 1123 DNS-subdomain Secret/ConfigMap names must be accepted: {status}"
+    );
+}

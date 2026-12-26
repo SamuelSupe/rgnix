@@ -1,0 +1,958 @@
+use super::*;
+use crate::gateway::{
+    CONTROLLER,
+    references::test_fixtures::{
+        basic_gateway_resources, dyn_spec, endpoint_slice, gateway_class, obj, service,
+    },
+};
+use kube::ResourceExt;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn shared_listener(addr: &str, tls: bool) -> Arc<Shared> {
+    Shared::for_test(RuntimeSnapshot::empty(vec![Listener::for_test(addr, tls)]))
+}
+
+fn http_route(
+    ns: &str,
+    name: &str,
+    uid: &str,
+    annotations: Option<Value>,
+    rules: Value,
+) -> Arc<DynamicObject> {
+    let mut meta = json!({"name": name, "namespace": ns, "uid": uid});
+    if let Some(ann) = annotations {
+        meta["annotations"] = ann;
+    }
+    obj(json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "HTTPRoute",
+        "metadata": meta,
+        "spec": {"parentRefs": [{"name": "edge", "namespace": "edge"}], "rules": rules}
+    }))
+}
+
+fn gw_resources(
+    binary_wasm: &[u8],
+    endpoints_ready: bool,
+    checkpoint: Option<DynamicObject>,
+) -> Resources {
+    let mut res = Resources::new();
+    res.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    res.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    res.insert(
+        "HTTPRoute".into(),
+        vec![http_route(
+            "app",
+            "app",
+            "rt-1",
+            Some(json!({"rgnix.io/script": "router-cm/router.wasm"})),
+            json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+        )],
+    );
+    res.insert("Service".into(), vec![service("app", "api", 8080)]);
+    let mut slice = (*endpoint_slice("app", "api", "10.0.0.10", 8080)).clone();
+    if !endpoints_ready {
+        slice.data["endpoints"] = json!([]);
+    }
+    res.insert("EndpointSlice".into(), vec![Arc::new(slice)]);
+    let mut cm_vec = vec![obj(json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "router-cm", "namespace": "app", "uid": "cm-1"},
+        "binaryData": {"router.wasm": crate::script::encode_base64(binary_wasm)}
+    }))];
+    if let Some(cp) = checkpoint {
+        cm_vec.push(Arc::new(cp));
+    }
+    res.insert("ConfigMap".into(), cm_vec);
+    res
+}
+
+fn test_opts(artifact_policy: crate::script::artifact::ArtifactPolicy) -> Options {
+    let mut opts = Options::for_test();
+    opts.namespaces.clear();
+    opts.identity = "pod-0".into();
+    opts.artifact_policy = artifact_policy;
+    opts
+}
+
+#[test]
+fn gateway_removing_listener_annotation_restores_startup_policy() {
+    let shared = shared_listener("127.0.0.1:18443", true);
+    let opts = test_opts(Default::default());
+    let mut resources = gw_resources(&[], true, None);
+    let mut gateway = (**resources.find("Gateway", "edge", "edge").unwrap()).clone();
+    gateway.metadata.annotations = Some(BTreeMap::from([(
+        "rgnix.io/ssl-groups".into(),
+        "X25519".into(),
+    )]));
+    resources.insert("Gateway".into(), vec![Arc::new(gateway.clone())]);
+    let (configured, history) = build(&resources, &opts, &shared, History::default());
+    assert!(configured.snapshot.listeners[0].tls_policy.groups.is_some());
+    shared.snapshot.store(Arc::new(configured.snapshot));
+    gateway.metadata.annotations = None;
+    resources.insert("Gateway".into(), vec![Arc::new(gateway)]);
+    let (restored, _) = build(&resources, &opts, &shared, history);
+    assert_eq!(
+        restored.snapshot.listeners[0].tls_policy,
+        Default::default()
+    );
+}
+
+#[test]
+fn gateway_listener_status_reports_supported_kinds_and_partial_acceptance() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let mut resources = gw_resources(&[], true, None);
+    let mut gateway = (**resources.find("Gateway", "edge", "edge").unwrap()).clone();
+    let mut route = (**resources.find("HTTPRoute", "app", "app").unwrap()).clone();
+    route.metadata.annotations = None;
+    resources.insert("HTTPRoute".into(), vec![Arc::new(route)]);
+
+    let unsupported = json!({"name": "unknown", "port": 1111, "protocol": "INVALID"});
+    gateway.data["spec"]["listeners"] = json!([unsupported]);
+    resources.insert("Gateway".into(), vec![Arc::new(gateway.clone())]);
+    let (built, _) = build(&resources, &opts, &shared, History::default());
+    let status = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status;
+    assert_eq!(status["conditions"][0]["status"], "False");
+    assert_eq!(status["conditions"][0]["reason"], "ListenersNotValid");
+    assert_eq!(
+        status["listeners"][0]["conditions"][0]["reason"],
+        "UnsupportedProtocol"
+    );
+    assert_eq!(status["listeners"][0]["supportedKinds"], json!([]));
+
+    gateway.data["spec"]["listeners"] = json!([
+        unsupported,
+        {
+            "name": "http", "port": 80, "protocol": "HTTP",
+            "allowedRoutes": {
+                "namespaces": {"from": "All"},
+                "kinds": [{"kind": "InvalidRoute"}, {"kind": "HTTPRoute"}]
+            }
+        }
+    ]);
+    resources.insert("Gateway".into(), vec![Arc::new(gateway)]);
+    let (built, _) = build(&resources, &opts, &shared, History::default());
+    let status = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status;
+    assert_eq!(status["conditions"][0]["status"], "True");
+    assert_eq!(status["conditions"][0]["reason"], "ListenersNotValid");
+    let http = &status["listeners"][1];
+    assert_eq!(
+        http["supportedKinds"],
+        json!([{"group": GROUP, "kind": "HTTPRoute"}])
+    );
+    assert_eq!(http["conditions"][1]["status"], "False");
+    assert_eq!(http["conditions"][1]["reason"], "InvalidRouteKinds");
+    assert_eq!(http["attachedRoutes"], 1);
+}
+
+#[test]
+fn gateway_class_status_is_published_without_a_bound_gateway() {
+    let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
+    let opts = test_opts(Default::default());
+    let mut resources = Resources::new();
+    resources.insert(
+        "GatewayClass".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": {"name": "other-rgnix", "generation": 2},
+            "spec": {"controllerName": CONTROLLER, "description": "updated"}
+        }))],
+    );
+    let (built, _) = build(&resources, &opts, &shared, History::default());
+    assert_eq!(built.updates.len(), 1);
+    let accepted = &built.updates[0].status["conditions"][0];
+    assert_eq!(accepted["status"], "True");
+    assert_eq!(accepted["observedGeneration"], 2);
+}
+
+#[test]
+fn gateway_reports_attached_route_with_unresolved_refs_without_programming_listener() {
+    let shared = shared_listener("127.0.0.1:18443", true);
+    let opts = test_opts(Default::default());
+    let mut resources = gw_resources(&[], true, None);
+    let mut gateway = (**resources.find("Gateway", "edge", "edge").unwrap()).clone();
+    gateway.data["spec"]["listeners"] = json!([{
+        "name": "https", "port": 443, "protocol": "HTTPS",
+        "tls": {"certificateRefs": [{"name": "missing-secret"}]},
+        "allowedRoutes": {"namespaces": {"from": "All"}}
+    }]);
+    resources.insert("Gateway".into(), vec![Arc::new(gateway)]);
+    let mut route = (**resources.find("HTTPRoute", "app", "app").unwrap()).clone();
+    route.metadata.annotations = None;
+    resources.insert("HTTPRoute".into(), vec![Arc::new(route)]);
+    resources.insert("Service".into(), vec![]);
+
+    let (built, _) = build(&resources, &opts, &shared, History::default());
+    let gateway_status = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status;
+    let https = &gateway_status["listeners"][0];
+    assert_eq!(https["attachedRoutes"], 1);
+    assert_eq!(https["conditions"][1]["reason"], "InvalidCertificateRef");
+    assert_eq!(https["conditions"][2]["status"], "False");
+
+    let route_status = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute")
+        .unwrap()
+        .status;
+    let conditions = &route_status["parents"][0]["conditions"];
+    assert_eq!(conditions[0]["status"], "True");
+    assert_eq!(conditions[1]["status"], "False");
+    assert_eq!(conditions[1]["reason"], "BackendNotFound");
+    assert!(!built.snapshot.ready);
+    assert!(
+        built.snapshot.gateway.unwrap().listeners[0]
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn wasm_configmap_hot_update_retains_valid_plugin_on_bad_update_and_applies_endpoint_withdrawal() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let good_wasm =
+        crate::script::compile("function on_request() return route.pass() end").unwrap();
+
+    let mut history = History {
+        strict: BTreeSet::from(["rt-1".into()]),
+        ..Default::default()
+    };
+    let res1 = gw_resources(&good_wasm, true, None);
+    let (built1, hist1) = build(&res1, &opts, &shared, history);
+    let route1 = &built1.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+    assert!(route1.script.is_some());
+    assert!(
+        built1
+            .snapshot
+            .backends
+            .contains_key("gateway:rt-1:app/api:8080")
+    );
+    let cp = hist1.checkpoints().get("rt-1").unwrap().clone();
+    assert_eq!(cp.schema, 2);
+    assert_eq!(cp.format, crate::script::PluginFormat::Wasm);
+    assert!(cp.source.is_empty());
+    assert!(!cp.source_b64.is_empty());
+
+    // Corrupt the .wasm binary AND remove endpoints simultaneously:
+    // previous valid .wasm must be retained, while backend endpoints must be emptied immediately.
+    history = hist1;
+    history.strict.clear();
+    let bad_wasm = b"\0asm\x01\x00\x00\x00corrupt";
+    let res2 = gw_resources(bad_wasm, false, None);
+    let (built2, hist2) = build(&res2, &opts, &shared, history);
+    let route2 = &built2.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+    assert_eq!(
+        route2.script.as_ref().unwrap().digest,
+        route1.script.as_ref().unwrap().digest
+    );
+    let backend2 = built2.snapshot.backends.get("gateway:rt-1:app/api:8080");
+    assert!(backend2.is_none_or(|b| b.endpoints.is_empty()));
+
+    // Controller restart recovery via schema: 2 checkpoint.
+    let cp_cm: DynamicObject = serde_json::from_value(json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": super::super::checkpoint::name(&opts, "rt-1"),
+            "namespace": opts.publish_namespace,
+            "labels": { "rgnix.io/gateway-checkpoint": super::super::checkpoint::scope(&opts) }
+        },
+        "data": { "accepted.json": serde_json::to_string(hist2.checkpoints().get("rt-1").unwrap()).unwrap() }
+    }))
+    .unwrap();
+    let res_restart = gw_resources(bad_wasm, true, Some(cp_cm));
+    let restart_hist = History {
+        strict: BTreeSet::from(["rt-1".into()]),
+        ..Default::default()
+    };
+    // Non-strict controller restore recovers the valid checkpointed .wasm while bad live binaryData stays rejected.
+    let mut controller_hist = restart_hist;
+    controller_hist.strict.clear();
+    let (built3, _hist3) = build(&res_restart, &opts, &shared, controller_hist);
+    let route3 = &built3.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+    assert!(route3.script.is_some());
+}
+
+#[test]
+fn route_policy_artifact_disk_cache_and_checkpoint_v2_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = crate::script::compile("function on_request() return route.pass() end").unwrap();
+    let hex = format!("{:x}", Sha256::digest(&wasm));
+    let plugin_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join(format!("{hex}.wasm")), &wasm).unwrap();
+
+    let opts = test_opts(crate::script::artifact::ArtifactPolicy {
+        allowed_registries: vec!["https://artifacts.internal/plugins/".into()],
+        allowed_hosts: vec![],
+        cache_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    });
+    let shared = shared_listener("127.0.0.1:18081", false);
+    let mut res = gw_resources(&[], true, None);
+    // Remove annotation from HTTPRoute; attach RoutePolicy artifact instead.
+    res.upsert(
+        "HTTPRoute",
+        http_route(
+            "app",
+            "app",
+            "rt-1",
+            None,
+            json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+        ),
+    );
+    res.insert(
+        super::super::route_policy::POLICY_KIND.into(),
+        vec![dyn_spec(
+            "rgnix.io/v1alpha1",
+            "RoutePolicy",
+            "app",
+            "rp-1",
+            json!({
+                "targetRefs": [{"kind": "HTTPRoute", "name": "app"}],
+                "script": {
+                    "artifact": {"url": "https://artifacts.internal/plugins/router.wasm", "sha256": hex},
+                    "config": {"canaryPercent": 10}
+                }
+            }),
+        )],
+    );
+    let hist = History {
+        strict: BTreeSet::from(["rt-1".into()]),
+        ..Default::default()
+    };
+    let (built, next_hist) = build(&res, &opts, &shared, hist);
+    let route = &built.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+    assert!(route.script.is_some());
+    let cp = next_hist.checkpoints().get("rt-1").unwrap().clone();
+    assert_eq!(cp.schema, 2);
+    assert_eq!(
+        cp.artifact_url,
+        "https://artifacts.internal/plugins/router.wasm"
+    );
+    assert_eq!(cp.artifact_sha256, hex);
+    assert!(cp.source.is_empty() && cp.source_b64.is_empty());
+    assert_eq!(cp.config_json.as_deref(), Some("{\"canaryPercent\":10}"));
+
+    // Unauthorized registry URL must fail closed (Action::Unavailable / 503)
+    // even when artifact bytes exist on disk so a broken protected route cannot
+    // fall through to a broader unauthenticated route.
+    let denied_opts = test_opts(crate::script::artifact::ArtifactPolicy::default());
+    let (built_denied, _) = build(
+        &res,
+        &denied_opts,
+        &shared,
+        History {
+            strict: BTreeSet::from(["rt-1".into()]),
+            ..Default::default()
+        },
+    );
+    let denied_entries = &built_denied.snapshot.gateway.as_ref().unwrap().listeners[0].entries;
+    assert!(
+        !denied_entries.is_empty()
+            && denied_entries.iter().all(|e| {
+                matches!(e.route.action, Action::Unavailable)
+                    && e.route
+                        .settings
+                        .gateway
+                        .as_ref()
+                        .is_some_and(|g| g.backends.is_empty())
+                    && e.route.script.is_none()
+            })
+    );
+}
+
+#[test]
+fn service_with_udp_before_tcp_on_same_port_resolves_http_route_and_tls_policy() {
+    let shared = shared_listener("127.0.0.1:18082", false);
+    let opts = test_opts(Default::default());
+
+    let build_with_ports = |ports: serde_json::Value| {
+        let mut res = gw_resources(&[], true, None);
+        res.upsert(
+            "Service",
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "api", "namespace": "app", "uid": "svc-1"},
+                "spec": { "ports": ports }
+            })),
+        );
+        res.upsert(
+            "EndpointSlice",
+            obj(json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "api-1",
+                    "namespace": "app",
+                    "labels": {"kubernetes.io/service-name": "api"}
+                },
+                "addressType": "IPv4",
+                "ports": [
+                    {"name": "dns", "port": 5353, "protocol": "UDP"},
+                    {"name": "http", "port": 8080, "protocol": "TCP"}
+                ],
+                "endpoints": [{"addresses": ["10.0.0.9"], "conditions": {"ready": true}}]
+            })),
+        );
+        res.upsert(
+            "HTTPRoute",
+            http_route(
+                "app",
+                "app",
+                "rt-1",
+                None,
+                json!([{"backendRefs": [{"name": "api", "port": 80}]}]),
+            ),
+        );
+        build(&res, &opts, &shared, History::default()).0
+    };
+
+    let tcp_first = build_with_ports(json!([
+        {"name": "http", "port": 80, "protocol": "TCP"},
+        {"name": "dns", "port": 80, "protocol": "UDP"}
+    ]));
+    let udp_first = build_with_ports(json!([
+        {"name": "dns", "port": 80, "protocol": "UDP"},
+        {"name": "http", "port": 80, "protocol": "TCP"}
+    ]));
+    let udp_only = build_with_ports(json!([
+        {"name": "dns", "port": 80, "protocol": "UDP"}
+    ]));
+
+    let b_tcp = tcp_first
+        .snapshot
+        .backends
+        .get("gateway:rt-1:app/api:80")
+        .expect("TCP-first must resolve backend");
+    let b_udp = udp_first
+        .snapshot
+        .backends
+        .get("gateway:rt-1:app/api:80")
+        .expect("UDP-first must still resolve TCP/80 backend");
+    assert_eq!(b_tcp.endpoints.len(), 1);
+    assert_eq!(b_udp.endpoints, b_tcp.endpoints);
+    assert_eq!(
+        b_udp.endpoints[0].address,
+        "10.0.0.9:8080".parse::<std::net::SocketAddr>().unwrap()
+    );
+    assert!(
+        !udp_only
+            .snapshot
+            .backends
+            .contains_key("gateway:rt-1:app/api:80"),
+        "UDP-only Service port must still be rejected"
+    );
+}
+
+#[test]
+fn invalid_security_policy_fails_closed_across_rollout_redirect_script_and_declarative() {
+    let shared = shared_listener("127.0.0.1:18083", false);
+    let opts = test_opts(Default::default());
+    let good_wasm =
+        crate::script::compile("function on_request() return route.pass() end").unwrap();
+    let mut res = gw_resources(&good_wasm, true, None);
+    // Route has script, traffic-policy rollout, AND an invalid SecurityPolicy alias.
+    res.upsert(
+        "HTTPRoute",
+        http_route(
+            "app",
+            "app",
+            "rt-1",
+            Some(json!({
+                "rgnix.io/script": "router-cm/router.wasm",
+                "rgnix.io/traffic-policy": json!({
+                    "revision": "rev-1",
+                    "backends": [{"service": "api:8080", "weight": 100}],
+                    "rollback": {"fallback": "api:8080", "min_requests": 2, "error_percent": 50, "window_seconds": 60}
+                }).to_string()
+            })),
+            json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+        ),
+    );
+    // SecurityPolicy references undeclared alias `missing-hp:8080` -> resolve_for_route fails!
+    res.insert(
+        super::super::security_policy::SECURITY_POLICY_KIND.into(),
+        vec![dyn_spec(
+            "rgnix.io/v1beta1",
+            "SecurityPolicy",
+            "app",
+            "sec-bad",
+            json!({"targetRefs": [{"kind": "HTTPRoute", "name": "app"}], "mode": "enforce", "deception": {"honeypotBackend": "missing-hp:8080"}}),
+        )],
+    );
+    let (built, _) = build(
+        &res,
+        &opts,
+        &shared,
+        History {
+            strict: BTreeSet::from(["rt-1".into()]),
+            ..Default::default()
+        },
+    );
+    let route = &built.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0].route;
+    assert!(
+        route.rollout.is_none(),
+        "rollout must be stripped when SecurityPolicy fails closed"
+    );
+    assert!(
+        route.script.is_none(),
+        "script must be stripped when SecurityPolicy fails closed"
+    );
+    assert!(
+        route.settings.experiment.declarative.is_none(),
+        "declarative experiment must be stripped when SecurityPolicy fails closed"
+    );
+    assert!(
+        route.allowed_backends.is_empty(),
+        "allowed_backends must be cleared when SecurityPolicy fails closed"
+    );
+    let gw_pol = route.settings.gateway.as_ref().unwrap();
+    assert!(gw_pol.redirect.is_none());
+    assert!(gw_pol.mirror.is_none());
+    assert!(gw_pol.select_at(0).is_none());
+
+    // Also test RequestRedirect rule failing closed under invalid Gateway SecurityPolicy.
+    let mut res_redir = gw_resources(&[], true, None);
+    res_redir.upsert(
+        "HTTPRoute",
+        http_route(
+            "app",
+            "redir",
+            "rt-2",
+            None,
+            json!([{"filters": [{"type": "RequestRedirect", "requestRedirect": {"hostname": "moved.example.test", "statusCode": 302}}]}]),
+        ),
+    );
+    res_redir.insert(
+        super::super::security_policy::SECURITY_POLICY_KIND.into(),
+        vec![dyn_spec(
+            "rgnix.io/v1beta1",
+            "SecurityPolicy",
+            "edge",
+            "gw-bad",
+            json!({"targetRefs": [{"kind": "Gateway", "name": "edge"}], "mode": "enforce", "deception": {"honeypotBackendRef": {"name": "nonexistent", "port": 8080}}}),
+        )],
+    );
+    let (built_redir, _) = build(&res_redir, &opts, &shared, History::default());
+    let redir_entry = built_redir.snapshot.gateway.as_ref().unwrap().listeners[0]
+        .entries
+        .iter()
+        .find(|e| e.route.id.starts_with("app/redir:"))
+        .expect("redirect route must remain programmed fail-closed");
+    assert!(
+        redir_entry
+            .route
+            .settings
+            .gateway
+            .as_ref()
+            .unwrap()
+            .redirect
+            .is_none(),
+        "RequestRedirect must be stripped when Gateway SecurityPolicy fails closed"
+    );
+}
+
+#[test]
+fn new_rollout_revision_does_not_inherit_stale_rollback_status_and_validates_metric_gates() {
+    let shared = shared_listener("127.0.0.1:18084", false);
+    let opts = test_opts(Default::default());
+    let make_res = |rev: &str, gates: &[&str]| {
+        let mut res = gw_resources(&[], true, None);
+        res.upsert(
+            "HTTPRoute",
+            http_route(
+                "app",
+                "app",
+                "rt-1",
+                None,
+                json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+        );
+        let mut traffic = json!({
+            "revision": rev,
+            "backends": [{"service": "api:8080", "weight": 100}],
+            "rollback": {"fallback": "api:8080", "minRequests": 1, "errorPercent": 50, "windowSeconds": 60}
+        });
+        if !gates.is_empty() {
+            traffic["metricGates"] = json!(gates);
+            traffic["metricRollback"] = json!({"consecutiveFailures": 1, "failureSeconds": 0});
+        }
+        res.insert(
+            super::super::route_policy::POLICY_KIND.into(),
+            vec![dyn_spec(
+                "rgnix.io/v1beta1",
+                "RoutePolicy",
+                "app",
+                "rp-1",
+                json!({"targetRefs": [{"kind": "HTTPRoute", "name": "app"}], "traffic": traffic}),
+            )],
+        );
+        res
+    };
+
+    // Publish rev-1 and trigger rollback while rev-1 stays held in published snapshot.
+    let res1 = make_res("rev-1", &[]);
+    let (built1, hist1) = build(&res1, &opts, &shared, History::default());
+    let r1 = built1.snapshot.gateway.as_ref().unwrap().listeners[0].entries[0]
+        .route
+        .rollout
+        .clone()
+        .unwrap();
+    shared.snapshot.store(Arc::new(built1.snapshot));
+    r1.force_rollback();
+    assert!(r1.rolled_back());
+
+    // Deploy rev-2 while rev-1 is STILL published in shared.snapshot!
+    let res2 = make_res("rev-2", &[]);
+    let (built2, _) = build(&res2, &opts, &shared, hist1);
+    let rp2 = built2
+        .updates
+        .iter()
+        .find(|u| u.kind == super::super::route_policy::POLICY_KIND)
+        .unwrap();
+    assert_eq!(
+        rp2.status["rollbackActive"],
+        json!(false),
+        "fresh rev-2 must not inherit rev-1's rollbackActive status: {}",
+        rp2.status
+    );
+    assert!(rp2.status.get("rollbackReason").is_none());
+
+    // Unconfigured metric gate must be rejected cleanly on Gateway routes.
+    let res_bad_gate = make_res("rev-3", &["nonexistent-gate"]);
+    let (built_bad, _) = build(&res_bad_gate, &opts, &shared, History::default());
+    let rt_status = &built_bad
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute")
+        .unwrap()
+        .status;
+    assert_eq!(rt_status["parents"][0]["conditions"][0]["status"], "False");
+    assert!(
+        rt_status["parents"][0]["conditions"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unconfigured metric gate")
+    );
+}
+
+#[test]
+fn compiled_headers_and_single_backend_select_and_invalid_traffic_preserves_security_policy() {
+    // 1. Pre-compiled Headers apply identically to RequestHeader and HeaderMap, and Policy::select
+    //    handles weight=0 and single-backend fast paths accurately.
+    let rule: super::super::spec::Rule = serde_json::from_value(json!({
+        "filters": [{
+            "type": "RequestHeaderModifier",
+            "requestHeaderModifier": {
+                "set": [{"name": "X-Set", "value": "one"}],
+                "add": [{"name": "X-Add", "value": "two"}],
+                "remove": ["X-Drop"]
+            }
+        }]
+    }))
+    .unwrap();
+    let mut policy = super::super::routes::filters(&rule, 80, true).unwrap();
+    assert!(policy.request_headers.compiled.is_some());
+    let mut map = http::HeaderMap::new();
+    map.insert("x-drop", http::HeaderValue::from_static("gone"));
+    map.insert("x-set", http::HeaderValue::from_static("old"));
+    map.insert("x-add", http::HeaderValue::from_static("first"));
+    policy.request_headers.apply_map(&mut map);
+    assert!(map.get("x-drop").is_none());
+    assert_eq!(map.get("x-set").unwrap(), "one");
+    let added: Vec<_> = map
+        .get_all("x-add")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(added, vec!["first", "two"]);
+
+    policy.backends = vec![(Some("only".into()), 1)];
+    assert_eq!(policy.select().as_deref(), Some("only"));
+    policy.backends = vec![(Some("only".into()), 0)];
+    assert_eq!(policy.select(), None);
+
+    // 2. A route with invalid traffic rollout must not spuriously corrupt a valid
+    //    SecurityPolicy's status with `"alias not declared"`.
+    let mut res = basic_gateway_resources("app", "svc-a", "10.0.0.1");
+    // Route has valid backend svc-a:80, valid RoutePolicy traffic, and an invalid progress
+    // annotation so `invalid_traffic = true` (rollout == None) while SecurityPolicy uses alias `svc-a:80`.
+    res.insert(
+        "HTTPRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": "app",
+                "namespace": "app",
+                "uid": "rt-1",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "annotations": {"rgnix.io/traffic-progress": "not-valid-json"}
+            },
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                "hostnames": ["app.example.test"],
+                "rules": [{"backendRefs": [{"name": "svc-a", "port": 80}]}]
+            }
+        }))],
+    );
+    res.insert(
+        super::super::route_policy::POLICY_KIND.into(),
+        vec![dyn_spec(
+            "rgnix.io/v1beta1",
+            "RoutePolicy",
+            "app",
+            "rp-1",
+            json!({"targetRefs": [{"kind": "HTTPRoute", "name": "app"}], "traffic": {"revision": "rev-1", "backends": [{"service": "svc-a:80", "weight": 100}]}}),
+        )],
+    );
+    res.insert(
+        super::super::security_policy::SECURITY_POLICY_KIND.into(),
+        vec![dyn_spec(
+            "rgnix.io/v1beta1",
+            "SecurityPolicy",
+            "app",
+            "sp-1",
+            json!({"targetRefs": [{"kind": "HTTPRoute", "name": "app"}], "mode": "enforce", "deception": {"honeypotBackend": "svc-a:80"}}),
+        )],
+    );
+    let shared = shared_listener("127.0.0.1:8080", false);
+    let opts = test_opts(Default::default());
+    let (built, _) = build(&res, &opts, &shared, History::default());
+    let sp = built
+        .updates
+        .iter()
+        .find(|u| u.kind == super::super::security_policy::SECURITY_POLICY_KIND)
+        .unwrap();
+    assert_eq!(
+        sp.status["ancestors"][0]["conditions"][0]["status"], "True",
+        "invalid_traffic on route must not corrupt valid SecurityPolicy status: {}",
+        sp.status
+    );
+}
+
+#[test]
+fn gateway_accepts_infrastructure_labels_empty_addresses_extra_ports_and_app_protocols() {
+    let mut init = RuntimeSnapshot::empty(vec![
+        Listener::for_test("127.0.0.1:18080", false),
+        Listener::for_test("127.0.0.1:18081", false),
+    ]);
+    init.gateway_ports
+        .insert((false, 80), "127.0.0.1:18080".parse().unwrap());
+    init.gateway_ports
+        .insert((false, 8080), "127.0.0.1:18081".parse().unwrap());
+    let shared = Shared::for_test(init);
+
+    let mut opts = test_opts(Default::default());
+    // watchNamespaces omits `edge` (the Gateway namespace), yet `from: Same` route in `edge` must work.
+    opts.namespaces = vec!["app".into()];
+
+    let make_base = |infra: Value, addresses: Value| {
+        let mut res = gw_resources(&[], true, None);
+        let mut gw = (**res.find("Gateway", "edge", "edge").unwrap()).clone();
+        gw.data["spec"] = json!({
+            "gatewayClassName": "rgnix",
+            "infrastructure": infra,
+            "addresses": addresses,
+            "listeners": [
+                {"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}},
+                {"name": "http-alt", "protocol": "HTTP", "port": 8080, "allowedRoutes": {"namespaces": {"from": "Same"}}}
+            ]
+        });
+        res.insert("Gateway".into(), vec![Arc::new(gw)]);
+        // Remove script annotation from default route and give it dotted rule.name (`api.v1`).
+        let mut rt = (**res.find("HTTPRoute", "app", "app").unwrap()).clone();
+        rt.metadata.annotations = None;
+        rt.data["spec"]["rules"][0]["name"] = json!("api.v1");
+        // Add a `from: Same` route in `edge` targeting extra port 8080.
+        let same_ns_rt = obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "edge-route", "namespace": "edge", "uid": "rt-edge"},
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge", "port": 8080}],
+                "rules": [{"name": "edge.rule.v1", "backendRefs": [{"name": "edge-svc", "port": 8080}]}]
+            }
+        }));
+        res.insert("HTTPRoute".into(), vec![Arc::new(rt), same_ns_rt]);
+        res.push(
+            "Service",
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "edge-svc", "namespace": "edge", "uid": "svc-edge"},
+                "spec": {"ports": [{"port": 8080, "appProtocol": "grpc"}]}
+            })),
+        );
+        res.push(
+            "EndpointSlice",
+            endpoint_slice("edge", "edge-svc", "10.0.0.20", 8080),
+        );
+        res
+    };
+
+    // 1. Valid infrastructure.labels/annotations + empty addresses: [] + extra port 8080 + from:Same in options.namespace.
+    let res = make_base(
+        json!({"labels": {"team": "platform"}, "annotations": {"env": "prod"}}),
+        json!([]),
+    );
+    let (built, _) = build(&res, &opts, &shared, History::default());
+    assert!(
+        built.snapshot.ready,
+        "Gateway with infrastructure labels/annotations & empty addresses must be ready"
+    );
+    let gw_status = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status;
+    assert_eq!(
+        gw_status["conditions"][0]["reason"], "Accepted",
+        "{gw_status}"
+    );
+    assert_eq!(gw_status["listeners"][0]["conditions"][0]["status"], "True");
+    assert_eq!(gw_status["listeners"][1]["conditions"][0]["status"], "True");
+    let edge_rt = built
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "edge-route")
+        .unwrap();
+    assert_eq!(
+        edge_rt.status["parents"][0]["conditions"][0]["status"], "True",
+        "from:Same route in options.namespace must be accepted: {}",
+        edge_rt.status
+    );
+    assert_eq!(
+        edge_rt.status["parents"][0]["conditions"][1]["status"], "True",
+        "grpc appProtocol must resolve cleanly: {}",
+        edge_rt.status
+    );
+    let edge_backend = built
+        .snapshot
+        .backends
+        .values()
+        .find(|b| b.tags.variant.as_deref() == Some("edge-svc"))
+        .unwrap();
+    assert_eq!(
+        edge_backend.profile.protocol,
+        crate::upstream::Protocol::Http2
+    );
+
+    // 2. infrastructure.parametersRef must still be rejected with InvalidParameters.
+    let bad_params = make_base(
+        json!({"parametersRef": {"group": "example.com", "kind": "Cfg", "name": "x"}}),
+        json!([]),
+    );
+    let (bad_built, _) = build(&bad_params, &opts, &shared, History::default());
+    assert!(!bad_built.snapshot.ready);
+    let bad_gw = &bad_built
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status;
+    assert_eq!(bad_gw["conditions"][0]["reason"], "InvalidParameters");
+
+    // 3. Non-empty spec.addresses must still be rejected.
+    let bad_addrs = make_base(
+        json!(null),
+        json!([{"type": "IPAddress", "value": "192.0.2.1"}]),
+    );
+    let (bad_addr_built, _) = build(&bad_addrs, &opts, &shared, History::default());
+    assert!(!bad_addr_built.snapshot.ready);
+
+    // 4. Test all appProtocol values: grpc, h2c, http2 (no TLS ok), grpcs & kubernetes.io/wss (require TLS).
+    for (proto, tls, expect_ok, expect_h2) in [
+        ("grpc", false, true, true),
+        ("h2c", false, true, true),
+        ("http2", false, true, true),
+        ("grpcs", false, false, false),
+        ("grpcs", true, true, true),
+        ("kubernetes.io/wss", false, false, false),
+        ("kubernetes.io/wss", true, true, false),
+        ("mysql", false, false, false),
+    ] {
+        let mut r = make_base(json!(null), json!([]));
+        let mut svc = (**r.find("Service", "app", "api").unwrap()).clone();
+        svc.data["spec"]["ports"][0]["appProtocol"] = json!(proto);
+        r.upsert("Service", Arc::new(svc));
+        if tls {
+            r.insert(
+                "BackendTLSPolicy".into(),
+                vec![obj(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "BackendTLSPolicy",
+                    "metadata": {"name": "api-tls", "namespace": "app"},
+                    "spec": {
+                        "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+                        "validation": {
+                            "hostname": "api.internal.example.com",
+                            "wellKnownCACertificates": "System"
+                        }
+                    }
+                }))],
+            );
+        }
+        let (b, _) = build(&r, &opts, &shared, History::default());
+        let app_rt = b
+            .updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "app")
+            .unwrap();
+        let resolved_cond = &app_rt.status["parents"][0]["conditions"][1];
+        assert_eq!(
+            resolved_cond["status"] == "True",
+            expect_ok,
+            "appProtocol={proto} tls={tls}: {resolved_cond}"
+        );
+        if !expect_ok {
+            assert_eq!(resolved_cond["reason"], "UnsupportedProtocol");
+        } else if expect_h2 {
+            let backend = b
+                .snapshot
+                .backends
+                .values()
+                .find(|bk| bk.tags.variant.as_deref() == Some("api"))
+                .unwrap();
+            assert_eq!(
+                backend.profile.protocol,
+                crate::upstream::Protocol::Http2,
+                "appProtocol={proto} tls={tls} must use HTTP/2"
+            );
+        }
+    }
+}

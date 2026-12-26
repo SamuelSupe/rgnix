@@ -1,11 +1,11 @@
 use super::{CONTROLLER, History, Options, Resources};
+use crate::certificates::{FastBuildHasher, FastMap};
 use k8s_openapi::api::{
     core::v1::{Secret, Service},
     discovery::v1::EndpointSlice,
     networking::v1::{IngressServiceBackend, IngressSpec},
 };
 use kube::ResourceExt;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -13,17 +13,18 @@ use std::{
 };
 
 pub(crate) struct BackendResources<'a> {
-    services: HashMap<(&'a str, &'a str), &'a Service>,
-    slices: HashMap<(&'a str, &'a str), Vec<&'a EndpointSlice>>,
-    secrets: HashMap<(&'a str, &'a str), &'a Secret>,
+    services: FastMap<(&'a str, &'a str), &'a Service>,
+    slices: FastMap<(&'a str, &'a str), Vec<&'a EndpointSlice>>,
+    secrets: FastMap<(&'a str, &'a str), &'a Secret>,
 }
 
 impl<'a> BackendResources<'a> {
     pub(crate) fn new(services: &'a [Arc<Service>], slices: &'a [Arc<EndpointSlice>]) -> Self {
+        let hasher = FastBuildHasher::default();
         let mut index = Self {
-            services: HashMap::with_capacity(services.len()),
-            slices: HashMap::with_capacity(slices.len()),
-            secrets: HashMap::new(),
+            services: HashMap::with_capacity_and_hasher(services.len(), hasher),
+            slices: HashMap::with_capacity_and_hasher(slices.len(), hasher),
+            secrets: HashMap::with_hasher(hasher),
         };
         for service in services {
             if let Some(namespace) = service.metadata.namespace.as_deref() {
@@ -203,15 +204,77 @@ impl Resources {
         self.secrets.sort_by_key(|s| (s.namespace(), s.name_any()));
         self.maps.sort_by_key(|s| (s.namespace(), s.name_any()));
         // Status, resourceVersion and unrelated resources must not trigger recompilation/publication.
-        let value = json!({
-            "class": self.classes.iter().map(|c| json!([c.uid(), c.spec, c.annotations().get("ingressclass.kubernetes.io/is-default-class")])).collect::<Vec<_>>(),
-            "ingresses": self.ingresses.iter().map(|i| json!([i.uid(), i.namespace(), i.name_any(), i.creation_timestamp(), i.spec, i.annotations().get("rgnix.io/script"), i.annotations().get("rgnix.io/rolled-back-revision"), i.annotations().get(super::release::PROGRESS), super::policy::annotations(i.annotations())])).collect::<Vec<_>>(),
-            "services": self.services.iter().map(|s| json!([s.namespace(), s.name_any(), s.uid(), s.spec])).collect::<Vec<_>>(),
-            "slices": self.slices.iter().map(|s| json!([s.namespace(), s.name_any(), s.address_type, s.endpoints, s.ports, s.labels().get("kubernetes.io/service-name"), s.owner_references()])).collect::<Vec<_>>(),
-            "secrets": self.secrets.iter().map(|s| json!([s.namespace(), s.name_any(), s.data])).collect::<Vec<_>>(),
-            "maps": self.maps.iter().map(|m| json!([m.namespace(), m.name_any(), m.uid(), m.data, m.binary_data])).collect::<Vec<_>>(),
-        });
-        Sha256::digest(value.to_string().as_bytes()).into()
+        // Stream directly into SHA-256 without materializing a cluster-wide serde_json::Value DOM.
+        use std::io::Write;
+        let mut out =
+            std::io::BufWriter::with_capacity(16 * 1024, crate::model::HashWriter(Sha256::new()));
+        for c in &self.classes {
+            let _ = serde_json::to_writer(
+                &mut out,
+                &(
+                    c.uid(),
+                    &c.spec,
+                    c.annotations()
+                        .get("ingressclass.kubernetes.io/is-default-class"),
+                ),
+            );
+        }
+        let _ = out.write_all(b"\x1f");
+        for i in &self.ingresses {
+            let _ = serde_json::to_writer(
+                &mut out,
+                &(
+                    i.uid(),
+                    i.namespace(),
+                    i.name_any(),
+                    i.creation_timestamp(),
+                    &i.spec,
+                    i.annotations().get("rgnix.io/script"),
+                    i.annotations().get("rgnix.io/rolled-back-revision"),
+                    i.annotations().get(super::release::PROGRESS),
+                    super::policy::annotations(i.annotations()),
+                ),
+            );
+        }
+        let _ = out.write_all(b"\x1f");
+        for s in &self.services {
+            let _ =
+                serde_json::to_writer(&mut out, &(s.namespace(), s.name_any(), s.uid(), &s.spec));
+        }
+        let _ = out.write_all(b"\x1f");
+        for s in &self.slices {
+            let _ = serde_json::to_writer(
+                &mut out,
+                &(
+                    s.namespace(),
+                    s.name_any(),
+                    &s.address_type,
+                    &s.endpoints,
+                    &s.ports,
+                    s.labels().get("kubernetes.io/service-name"),
+                    s.owner_references(),
+                ),
+            );
+        }
+        let _ = out.write_all(b"\x1f");
+        for s in &self.secrets {
+            let _ = serde_json::to_writer(&mut out, &(s.namespace(), s.name_any(), &s.data));
+        }
+        let _ = out.write_all(b"\x1f");
+        for m in &self.maps {
+            let _ = serde_json::to_writer(
+                &mut out,
+                &(
+                    m.namespace(),
+                    m.name_any(),
+                    m.uid(),
+                    &m.data,
+                    &m.binary_data,
+                ),
+            );
+        }
+        let _ = out.flush();
+        out.into_inner().unwrap().0.finalize().into()
     }
 }
 
@@ -248,6 +311,7 @@ fn service_dependencies(spec: &IngressSpec, ns: &str, names: &mut BTreeSet<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn indexed_backend_resolution_scopes_names_and_checks_service_ownership() {

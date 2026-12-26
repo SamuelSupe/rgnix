@@ -670,52 +670,72 @@ fn build_route(
     }
     let mut action = scope.action.unwrap_or(Action::Static);
     if let Action::Proxy { backend, uri } = &mut action {
-        let parsed = proxy_url(backend)?;
-        let host = match parsed.host().context("proxy_pass missing host")? {
-            url::Host::Domain(name) => name.to_owned(),
-            url::Host::Ipv4(address) => address.to_string(),
-            url::Host::Ipv6(address) => address.to_string(),
-        };
-        let authority = &backend[backend.find("://").unwrap() + 3..];
-        *uri = authority.find('/').map(|i| authority[i..].to_string());
-        if let Some(query) = authority.find('?') {
-            ensure!(
-                authority.find('/').is_some_and(|slash| slash < query),
-                "proxy_pass query requires a URI path"
-            );
-        }
-        let key = backend.split('/').take(3).collect::<Vec<_>>().join("/");
-        if let Some(group) = snapshot.backends.get(&host).cloned() {
-            ensure!(
-                parsed.port().is_none(),
-                "named upstream cannot have an explicit port"
-            );
+        let scheme_end = backend
+            .find("://")
+            .context("proxy_pass requires an absolute http/https URL")?
+            + 3;
+        let is_https = backend.starts_with("https://");
+        let authority = &backend[scheme_end..];
+        let slash = authority.find('/');
+        // Fast path for plain named upstreams (`http://up_0`) already validated by `apply("proxy_pass")`,
+        // avoiding a redundant `url::Url::parse` and `Vec` allocation per location.
+        if slash.is_none()
+            && !authority.contains([':', '@', '?', '#'])
+            && let Some(group) = snapshot.backends.get(authority).cloned()
+        {
+            *uri = None;
+            let key = backend.clone();
+            let host = authority.to_owned();
             snapshot.backends.entry(key.clone()).or_insert_with(|| {
-                Arc::new(group.transport_shared_limits(
-                    parsed.scheme() == "https",
-                    host.clone(),
-                    host.clone(),
-                ))
+                Arc::new(group.transport_shared_limits(is_https, host.clone(), host))
             });
-        } else if !snapshot.backends.contains_key(&key) {
-            let port = parsed
-                .port_or_known_default()
-                .context("missing upstream port")?;
-            let host_header =
-                parsed[url::Position::BeforeHost..url::Position::AfterPort].to_string();
-            let resolved = Backend::resolve_origins(
-                vec![crate::backend::Origin {
-                    host: host.clone(),
-                    port,
-                    weight: 1,
-                }],
-                parsed.scheme() == "https",
-                host,
-                host_header,
-            )?;
-            snapshot.backends.insert(key.clone(), Arc::new(resolved));
+            *backend = key;
+        } else {
+            let parsed = proxy_url(backend)?;
+            let host = match parsed.host().context("proxy_pass missing host")? {
+                url::Host::Domain(name) => name.to_owned(),
+                url::Host::Ipv4(address) => address.to_string(),
+                url::Host::Ipv6(address) => address.to_string(),
+            };
+            *uri = slash.map(|i| authority[i..].to_string());
+            if let Some(query) = authority.find('?') {
+                ensure!(
+                    slash.is_some_and(|s| s < query),
+                    "proxy_pass query requires a URI path"
+                );
+            }
+            let key = match slash {
+                Some(i) => backend[..scheme_end + i].to_owned(),
+                None => backend.clone(),
+            };
+            if let Some(group) = snapshot.backends.get(&host).cloned() {
+                ensure!(
+                    parsed.port().is_none(),
+                    "named upstream cannot have an explicit port"
+                );
+                snapshot.backends.entry(key.clone()).or_insert_with(|| {
+                    Arc::new(group.transport_shared_limits(is_https, host.clone(), host.clone()))
+                });
+            } else if !snapshot.backends.contains_key(&key) {
+                let port = parsed
+                    .port_or_known_default()
+                    .context("missing upstream port")?;
+                let host_header =
+                    parsed[url::Position::BeforeHost..url::Position::AfterPort].to_string();
+                let resolved = Backend::resolve_origins(
+                    vec![crate::backend::Origin {
+                        host: host.clone(),
+                        port,
+                        weight: 1,
+                    }],
+                    is_https,
+                    host,
+                    host_header,
+                )?;
+                snapshot.backends.insert(key.clone(), Arc::new(resolved));
+            }
+            *backend = key;
         }
-        *backend = key;
     }
     let script = scope
         .script
@@ -802,26 +822,18 @@ fn proxy_url(value: &str) -> Result<url::Url> {
 }
 
 fn reset_header_inheritance(scope: &mut Scope, nodes: &[Directive]) {
-    if nodes.iter().any(|n| n.name == "proxy_cache_valid") {
-        scope.settings.proxy.valid.clear();
-    }
-    if nodes.iter().any(|n| n.name == "proxy_cache_bypass") {
-        scope.settings.proxy.bypass.clear();
-    }
-    if nodes.iter().any(|n| n.name == "proxy_no_cache") {
-        scope.settings.proxy.no_cache.clear();
-    }
-    if nodes.iter().any(|n| n.name == "set_real_ip_from") {
-        scope.settings.identity.trusted.clear();
-    }
-    if nodes.iter().any(|n| n.name == "allow" || n.name == "deny") {
-        scope.settings.identity.access.clear();
-    }
-    if nodes.iter().any(|n| n.name == "proxy_set_header") {
-        scope.settings.request_headers.clear();
-    }
-    if nodes.iter().any(|n| n.name == "add_header") {
-        scope.settings.response_headers.clear();
+    // Single pass over directives instead of 7 separate scans per server/location block.
+    for n in nodes {
+        match n.name.as_str() {
+            "proxy_cache_valid" => scope.settings.proxy.valid.clear(),
+            "proxy_cache_bypass" => scope.settings.proxy.bypass.clear(),
+            "proxy_no_cache" => scope.settings.proxy.no_cache.clear(),
+            "set_real_ip_from" => scope.settings.identity.trusted.clear(),
+            "allow" | "deny" => scope.settings.identity.access.clear(),
+            "proxy_set_header" => scope.settings.request_headers.clear(),
+            "add_header" => scope.settings.response_headers.clear(),
+            _ => {}
+        }
     }
 }
 

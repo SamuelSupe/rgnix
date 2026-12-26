@@ -165,11 +165,14 @@ impl State {
                 ..Default::default()
             });
         }
-        let step = &self.policy.steps[progress.stage];
+        if progress.revision != self.policy.revision || progress.policy_hash != self.policy_hash() {
+            return None;
+        }
+        let step = self.policy.steps.get(progress.stage)?;
         if progress.paused
             || progress.promoted
             || !gates_pass
-            || now - progress.started_at < step.duration_seconds as i64
+            || i128::from(now) - i128::from(progress.started_at) < i128::from(step.duration_seconds)
             || (step.approval && progress.approved_stage != Some(progress.stage))
         {
             return None;
@@ -184,7 +187,9 @@ impl State {
         if samples.count > 0
             && let Some(rule) = &self.policy.rollback
         {
-            if samples.errors * 100 >= samples.count * u64::from(rule.error_percent) {
+            if u128::from(samples.errors) * 100
+                >= u128::from(samples.count) * u128::from(rule.error_percent)
+            {
                 return None;
             }
             if rule.max_p95_ms.is_some() && samples.slow > samples.count / 20 {

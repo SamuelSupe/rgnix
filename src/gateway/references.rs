@@ -184,7 +184,12 @@ pub(crate) fn permitted_from_group(
             })
         }) && spec["to"].as_array().is_some_and(|to| {
             to.iter().any(|t| {
-                text(t, "group", "").is_empty()
+                let core_group = match t.get("group") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(g)) => g.is_empty(),
+                    Some(_) => false,
+                };
+                core_group
                     && text(t, "kind", "") == to_kind
                     && match t.get("name") {
                         None | Some(Value::Null) => true,
@@ -212,7 +217,12 @@ pub(crate) fn allows(
     {
         return false;
     }
-    match text(&allowed["namespaces"], "from", "Same") {
+    let from_mode = match allowed["namespaces"].get("from") {
+        None | Some(Value::Null) => "Same",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return false,
+    };
+    match from_mode {
         "Same" => gateway_ns == route_ns,
         "All" => true,
         "Selector" => find(resources, "Namespace", "", route_ns).is_some_and(|ns| {
@@ -243,6 +253,12 @@ pub(crate) fn allows(
                     let Some(expr) = expression.as_object() else {
                         return false;
                     };
+                    if !expr
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "key" | "operator" | "values"))
+                    {
+                        return false;
+                    }
                     let Some(key) = expr.get("key").and_then(Value::as_str) else {
                         return false;
                     };
@@ -263,8 +279,21 @@ pub(crate) fn allows(
                             });
                             if op == "In" { contains } else { !contains }
                         }
-                        "Exists" => value.is_some(),
-                        "DoesNotExist" => value.is_none(),
+                        "Exists" | "DoesNotExist" => {
+                            let no_values = match expr.get("values") {
+                                None | Some(Value::Null) => true,
+                                Some(Value::Array(vs)) => vs.is_empty(),
+                                Some(_) => false,
+                            };
+                            if !no_values {
+                                return false;
+                            }
+                            if op == "Exists" {
+                                value.is_some()
+                            } else {
+                                value.is_none()
+                            }
+                        }
                         _ => false,
                     }
                 }),

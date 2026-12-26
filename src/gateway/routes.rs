@@ -715,8 +715,13 @@ impl Match {
             }) else {
                 return false;
             };
-            if let Some(re) = &predicate.grpc_service {
-                if !re.is_match(service) {
+            if let Some(matcher) = &predicate.grpc_service {
+                let ok = match matcher {
+                    index::ValueMatch::Regex(re) => re.is_match(service),
+                    index::ValueMatch::Exact(val) => service == val.as_str(),
+                    index::ValueMatch::Never => false,
+                };
+                if !ok {
                     return false;
                 }
             } else if let Some(expected) = predicate.grpc_exact_service.as_deref()
@@ -724,8 +729,13 @@ impl Match {
             {
                 return false;
             }
-            if let Some(re) = &predicate.grpc_method {
-                if !re.is_match(method) {
+            if let Some(matcher) = &predicate.grpc_method {
+                let ok = match matcher {
+                    index::ValueMatch::Regex(re) => re.is_match(method),
+                    index::ValueMatch::Exact(val) => method == val.as_str(),
+                    index::ValueMatch::Never => false,
+                };
+                if !ok {
                     return false;
                 }
             } else if let Some(expected) = predicate.grpc_exact_method.as_deref()

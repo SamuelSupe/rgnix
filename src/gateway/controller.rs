@@ -728,7 +728,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                         .is_some_and(|a| a.contains_key("rgnix.io/traffic-policy"))
                 })
         {
-            shared.fleet.begin(crate::fleet::source_digest(
+            shared.fleet.begin(crate::fleet::source_digest_gateway(
                 &resources,
                 &current_controls_digest,
             )?);

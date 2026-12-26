@@ -1045,3 +1045,864 @@ fn prop_v06_rls_header_sanitizer_and_bounds() {
         },
     );
 }
+
+#[derive(Clone, Debug)]
+struct FullGwEntrySpec {
+    grpc: bool,
+    grpc_regex: bool,
+    hostname: String,
+    tenant: Option<String>,
+    path_kind: u8, // 0=Exact, 1=GatewayPrefix, 2=IngressPrefix, 3=GatewayRegex(CS), 4=GatewayRegex(CI), 5=IngressDefault
+    path_or_re: String,
+    http_method: Option<String>,
+    grpc_svc: Option<String>,
+    grpc_meth: Option<String>,
+    headers: Vec<(String, String, bool)>, // (name, val, is_regex)
+    queries: Vec<(String, String, bool)>, // (name, val, is_regex)
+    order_ts: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FullGwListenerSpec {
+    port_idx: u8,
+    hostname: String,
+    entries: Vec<FullGwEntrySpec>,
+}
+
+#[derive(Clone, Debug)]
+struct FullGwReqSpec {
+    port_idx: u8,
+    host: String,
+    path: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    query: String,
+}
+
+#[derive(Clone, Debug)]
+struct FullGwCase {
+    listeners: Vec<FullGwListenerSpec>,
+    requests: Vec<FullGwReqSpec>,
+}
+
+impl Shrink for FullGwCase {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.listeners.len() > 1 {
+            out.push(Self {
+                listeners: self.listeners[..self.listeners.len() / 2].to_vec(),
+                requests: self.requests.clone(),
+            });
+            out.push(Self {
+                listeners: self.listeners[self.listeners.len() / 2..].to_vec(),
+                requests: self.requests.clone(),
+            });
+        }
+        for (li, l) in self.listeners.iter().enumerate() {
+            if l.entries.len() > 1 {
+                let mut next = self.listeners.clone();
+                next[li].entries = l.entries[..l.entries.len() / 2].to_vec();
+                out.push(Self {
+                    listeners: next,
+                    requests: self.requests.clone(),
+                });
+                let mut next2 = self.listeners.clone();
+                next2[li].entries = l.entries[l.entries.len() / 2..].to_vec();
+                out.push(Self {
+                    listeners: next2,
+                    requests: self.requests.clone(),
+                });
+                break;
+            }
+        }
+        if self.requests.len() > 1 {
+            out.push(Self {
+                listeners: self.listeners.clone(),
+                requests: self.requests[..self.requests.len() / 2].to_vec(),
+            });
+            out.push(Self {
+                listeners: self.listeners.clone(),
+                requests: self.requests[self.requests.len() / 2..].to_vec(),
+            });
+        }
+        out
+    }
+}
+
+/// Independent full-fidelity linear reference oracle for Gateway API v1.6.1 routing,
+/// covering Exact/GatewayPrefix/IngressPrefix/GatewayRegex(CS+CI)/IngressDefault,
+/// HTTP + gRPC (Exact + Regex), first-match-wins duplicate header/query dedup,
+/// multi-tenant `claimed_tenants` isolation, multi-listener host precedence, and tie-breaking.
+fn full_linear_gateway_oracle(
+    listeners: &[ListenerRoutes],
+    address: SocketAddr,
+    request: &RequestData,
+) -> Option<String> {
+    let req_host = request.host.trim_end_matches('.').to_ascii_lowercase();
+    let literal_wild = req_host.starts_with("*.");
+    let host_rank = |pattern: &str| -> Option<usize> {
+        if pattern.is_empty() {
+            return Some(0);
+        }
+        if literal_wild {
+            return None;
+        }
+        if pattern == req_host {
+            return Some(usize::MAX);
+        }
+        let suffix = pattern.strip_prefix("*.")?;
+        req_host
+            .strip_suffix(suffix)?
+            .strip_suffix('.')
+            .filter(|p| !p.is_empty())?;
+        Some(suffix.len() + 1)
+    };
+    let mut chosen_listener: Option<(usize, &ListenerRoutes)> = None;
+    for l in listeners.iter().filter(|l| l.address == address) {
+        if let Some(rank) = host_rank(&l.hostname)
+            && chosen_listener.is_none_or(|(best_r, _)| rank >= best_r)
+        {
+            chosen_listener = Some((rank, l));
+        }
+    }
+    let (_, listener) = chosen_listener?;
+    let query_vec: Vec<(String, String)> = url::form_urlencoded::parse(request.query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    // Group entries by matching hostname in strictly decreasing host_rank order so
+    // multi-tenant `claimed_tenants` semantics match `Index::route`.
+    let mut host_groups: BTreeMap<std::cmp::Reverse<usize>, Vec<&Entry>> = BTreeMap::new();
+    for entry in &listener.entries {
+        if let Some(rank) = host_rank(&entry.hostname) {
+            host_groups
+                .entry(std::cmp::Reverse(rank))
+                .or_default()
+                .push(entry);
+        }
+    }
+
+    let mut claimed_tenants: Option<std::collections::BTreeSet<String>> = None;
+    for (_, group) in host_groups {
+        let group_tenants: std::collections::BTreeSet<String> = group
+            .iter()
+            .filter_map(|e| e.route.tenant.as_ref().map(|t| t.name.clone()))
+            .collect();
+        if let Some(owners) = &claimed_tenants
+            && !group_tenants.is_empty()
+            && group_tenants.is_disjoint(owners)
+        {
+            continue;
+        }
+        type GwPriority = (u8, usize, usize, usize, usize);
+        let mut best: Option<(GwPriority, usize, &Entry)> = None;
+        for (idx, entry) in group.iter().enumerate() {
+            if let Some(owners) = &claimed_tenants
+                && entry
+                    .route
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|t| !owners.contains(&t.name))
+            {
+                continue;
+            }
+            if !entry.route.matcher.matches(&request.path) {
+                continue;
+            }
+            if entry.grpc {
+                let is_grpc_ct = request.headers.get("content-type").is_some_and(|v| {
+                    v.split([';', '+'])
+                        .next()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/grpc"))
+                });
+                if request.method != "POST" || !is_grpc_ct {
+                    continue;
+                }
+                let Some((svc, meth)) = request
+                    .path
+                    .strip_prefix('/')
+                    .and_then(|p| p.split_once('/'))
+                    .filter(|(s, m)| !s.is_empty() && !m.is_empty() && !m.contains('/'))
+                else {
+                    continue;
+                };
+                let is_re = entry
+                    .matcher
+                    .method
+                    .as_ref()
+                    .and_then(|m| m.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("RegularExpression");
+                if let Some(m) = &entry.matcher.method {
+                    if let Some(sv) = m.get("service").and_then(|v| v.as_str()) {
+                        let ok = if is_re {
+                            crate::regex_util::BoundedRegex::compile(sv, false)
+                                .is_ok_and(|r| r.is_match(svc))
+                        } else {
+                            sv == svc
+                        };
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    if let Some(mv) = m.get("method").and_then(|v| v.as_str()) {
+                        let ok = if is_re {
+                            crate::regex_util::BoundedRegex::compile(mv, false)
+                                .is_ok_and(|r| r.is_match(meth))
+                        } else {
+                            mv == meth
+                        };
+                        if !ok {
+                            continue;
+                        }
+                    }
+                }
+            } else if entry
+                .matcher
+                .method
+                .as_ref()
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m != request.method)
+            {
+                continue;
+            }
+            // First-match-wins duplicate header dedup (case-insensitive).
+            let mut seen_h = std::collections::BTreeSet::new();
+            let mut hdr_ok = true;
+            for h in &entry.matcher.headers {
+                let lower = h.name.to_ascii_lowercase();
+                if !seen_h.insert(lower.clone()) {
+                    continue;
+                }
+                let Some(actual) = request.headers.get(&lower) else {
+                    hdr_ok = false;
+                    break;
+                };
+                let m = if h.type_ == "RegularExpression" {
+                    crate::regex_util::BoundedRegex::compile(&h.value, false)
+                        .is_ok_and(|r| r.is_match(actual))
+                } else {
+                    actual == h.value.as_str()
+                };
+                if !m {
+                    hdr_ok = false;
+                    break;
+                }
+            }
+            if !hdr_ok {
+                continue;
+            }
+            // First-match-wins duplicate query dedup.
+            let mut seen_q = std::collections::BTreeSet::new();
+            let mut q_ok = true;
+            for q in &entry.matcher.query_params {
+                if !seen_q.insert(q.name.as_str()) {
+                    continue;
+                }
+                let Some((_, actual)) = query_vec.iter().find(|(k, _)| k == &q.name) else {
+                    q_ok = false;
+                    break;
+                };
+                let m = if q.type_ == "RegularExpression" {
+                    crate::regex_util::BoundedRegex::compile(&q.value, false)
+                        .is_ok_and(|r| r.is_match(actual))
+                } else {
+                    actual == &q.value
+                };
+                if !m {
+                    q_ok = false;
+                    break;
+                }
+            }
+            if !q_ok {
+                continue;
+            }
+            let (len, _) = entry.route.matcher.rank();
+            let mut tier = entry.route.matcher.gateway_tier();
+            let path_len = if entry.route.matcher.is_regex() {
+                0
+            } else {
+                len
+            };
+            let meth_rank = if entry.grpc {
+                let is_re = entry
+                    .matcher
+                    .method
+                    .as_ref()
+                    .and_then(|m| m.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("RegularExpression");
+                let c = entry.matcher.method.as_ref().map_or(0, |m| {
+                    usize::from(m.get("service").is_some()) + usize::from(m.get("method").is_some())
+                });
+                if is_re && c > 0 {
+                    tier = 1;
+                }
+                c
+            } else {
+                usize::from(entry.matcher.method.is_some())
+            };
+            let prio = (tier, path_len, meth_rank, seen_h.len(), seen_q.len());
+            let better = match best {
+                None => true,
+                Some((bp, bidx, be)) => match prio.cmp(&bp) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => match be.order.cmp(&entry.order) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => idx > bidx,
+                    },
+                },
+            };
+            if better {
+                best = Some((prio, idx, entry));
+            }
+        }
+        if let Some((_, _, e)) = best {
+            return Some(e.route.id.clone());
+        }
+        if claimed_tenants.is_none() && !group_tenants.is_empty() {
+            claimed_tenants = Some(group_tenants);
+        }
+    }
+    None
+}
+
+#[test]
+fn prop_formal_gateway_index_matches_full_linear_oracle() {
+    let addrs: [SocketAddr; 2] = [
+        "127.0.0.1:18080".parse().unwrap(),
+        "127.0.0.1:18443".parse().unwrap(),
+    ];
+    let host_patterns = [
+        "api.sub.example.com",
+        "*.sub.example.com",
+        "*.example.com",
+        "",
+    ];
+    let prefix_paths = [
+        "/",
+        "/api",
+        "/api/",
+        "/api/v1",
+        "/api/v1/",
+        "/api/v1/items",
+        "/svc.A/Call1",
+    ];
+    let regex_pats = [
+        r"^/api/v[0-9]+/items$",
+        r"^/api/v1/.*$",
+        r"^/items/[a-z]+$",
+        r"^/orders/[0-9]+$",
+        r"^/API/V1/.*$",
+        r"^/svc\.A/.*$",
+    ];
+    let req_paths = [
+        "/",
+        "/api",
+        "/api/",
+        "/api/v1",
+        "/api/v1/",
+        "/api/v1/items",
+        "/api/v1/items/deep/nested/path",
+        "/api/v2/items",
+        "/items/abc",
+        "/orders/42",
+        "/apix",
+        "/svc.A/Call1",
+        "/svc.A/Call2",
+        "/svc.B/Call1",
+    ];
+    let req_hosts = [
+        "api.sub.example.com",
+        "API.SUB.EXAMPLE.COM.",
+        "x.sub.example.com",
+        "foo.example.com",
+        "*.example.com",
+        "other.invalid",
+    ];
+    let tenants = ["tenant-a", "tenant-b"];
+    let hkeys = ["X-Env", "x-env", "x-tier"];
+    let hvals = ["prod", "canary"];
+    let qkeys = ["v", "mode", "k+1"];
+    let qvals = ["1", "2", "a b", "a+b"];
+    let svcs = ["svc.A", "svc.B"];
+    let meths = ["Call1", "Call2"];
+
+    forall(
+        "formal_gateway_index_full_oracle",
+        cases(256),
+        |rng: &mut Rng| {
+            let n_listeners = rng.range_usize(1, 3);
+            let mut listeners = Vec::with_capacity(n_listeners);
+            for li in 0..n_listeners {
+                // Mix single-entry fast path, small buckets, and >16 buckets (triggering single_query/by_query/by_header).
+                let n_entries = match rng.next_usize(4) {
+                    0 => 1,
+                    1 => rng.range_usize(4, 14),
+                    _ => rng.range_usize(18, 34),
+                };
+                let mut entries = Vec::with_capacity(n_entries);
+                for _ in 0..n_entries {
+                    let grpc = rng.chance(1, 4);
+                    let grpc_regex = grpc && rng.chance(1, 3);
+                    let hostname = (*rng.pick(&host_patterns)).to_string();
+                    let tenant = rng.chance(1, 3).then(|| (*rng.pick(&tenants)).to_string());
+                    let (path_kind, path_or_re, http_method, grpc_svc, grpc_meth) = if grpc {
+                        let s = rng.chance(3, 4).then(|| {
+                            if grpc_regex {
+                                r"^svc\.[AB]$".into()
+                            } else {
+                                (*rng.pick(&svcs)).to_string()
+                            }
+                        });
+                        let m = rng.chance(1, 2).then(|| {
+                            if grpc_regex {
+                                r"^Call[12]$".into()
+                            } else {
+                                (*rng.pick(&meths)).to_string()
+                            }
+                        });
+                        (1u8, "/".into(), None, s, m)
+                    } else {
+                        let pk = rng.range_u64(0, 5) as u8;
+                        let p = if pk == 3 || pk == 4 {
+                            (*rng.pick(&regex_pats)).to_string()
+                        } else {
+                            (*rng.pick(&prefix_paths)).to_string()
+                        };
+                        let m = rng
+                            .chance(1, 3)
+                            .then(|| (*rng.pick(&["GET", "POST"])).to_string());
+                        (pk, p, m, None, None)
+                    };
+                    let n_h = rng.next_usize(3);
+                    let headers = (0..n_h)
+                        .map(|_| {
+                            let is_re = rng.chance(1, 4);
+                            let val = if is_re {
+                                r"^(prod|canary)$".into()
+                            } else {
+                                (*rng.pick(&hvals)).to_string()
+                            };
+                            ((*rng.pick(&hkeys)).to_string(), val, is_re)
+                        })
+                        .collect();
+                    let n_q = if grpc { 0 } else { rng.next_usize(3) };
+                    let queries = (0..n_q)
+                        .map(|_| {
+                            let is_re = rng.chance(1, 4);
+                            let val = if is_re {
+                                r"^[12]$".into()
+                            } else {
+                                (*rng.pick(&qvals)).to_string()
+                            };
+                            ((*rng.pick(&qkeys)).to_string(), val, is_re)
+                        })
+                        .collect();
+                    entries.push(FullGwEntrySpec {
+                        grpc,
+                        grpc_regex,
+                        hostname,
+                        tenant,
+                        path_kind,
+                        path_or_re,
+                        http_method,
+                        grpc_svc,
+                        grpc_meth,
+                        headers,
+                        queries,
+                        order_ts: rng.next_usize(6),
+                    });
+                }
+                listeners.push(FullGwListenerSpec {
+                    port_idx: (li % 2) as u8,
+                    hostname: (*rng.pick(&host_patterns)).to_string(),
+                    entries,
+                });
+            }
+            let requests = (0..16)
+                .map(|_| {
+                    let is_grpc = rng.chance(1, 3);
+                    let mut hdrs = Vec::new();
+                    if is_grpc {
+                        hdrs.push((
+                            "content-type".into(),
+                            (*rng.pick(&[
+                                "application/grpc",
+                                "Application/GRPC+proto; charset=utf-8",
+                            ]))
+                            .to_string(),
+                        ));
+                    }
+                    if rng.bool() {
+                        hdrs.push(("x-env".into(), (*rng.pick(&hvals)).to_string()));
+                    }
+                    if rng.chance(1, 2) {
+                        hdrs.push(("x-tier".into(), (*rng.pick(&hvals)).to_string()));
+                    }
+                    let query = match rng.next_usize(7) {
+                        0 => String::new(),
+                        1 => format!("v={}", rng.pick(&["1", "2", "a+b", "a%2Bb", "a%20b"])),
+                        2 => "v=1&v=2&mode=2".into(),
+                        3 => "v=2&v=1&k%2B1=a+b".into(),
+                        4 => "%76=a%20b&&mode=1".into(),
+                        5 => "=emptykey&v=1".into(),
+                        _ => format!("mode={}&v={}", rng.pick(&["1", "2"]), rng.pick(&["1", "2"])),
+                    };
+                    FullGwReqSpec {
+                        port_idx: rng.next_usize(2) as u8,
+                        host: (*rng.pick(&req_hosts)).to_string(),
+                        path: (*rng.pick(&req_paths)).to_string(),
+                        method: if is_grpc {
+                            "POST".into()
+                        } else {
+                            (*rng.pick(&["GET", "POST"])).to_string()
+                        },
+                        headers: hdrs,
+                        query,
+                    }
+                })
+                .collect();
+            FullGwCase {
+                listeners,
+                requests,
+            }
+        },
+        |case| {
+            let tenant_store = crate::tenancy::Tenants::default();
+            let listeners: Vec<ListenerRoutes> = case
+                .listeners
+                .iter()
+                .enumerate()
+                .map(|(li, lspec)| {
+                    let entries: Vec<Entry> = lspec
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .map(|(ei, espec)| {
+                            let matcher = match espec.path_kind {
+                                0 => PathMatch::Exact(espec.path_or_re.clone()),
+                                1 => PathMatch::GatewayPrefix(espec.path_or_re.clone()),
+                                2 => PathMatch::IngressPrefix(espec.path_or_re.clone()),
+                                3 => PathMatch::GatewayRegex(
+                                    crate::regex_util::BoundedRegex::compile(
+                                        &espec.path_or_re,
+                                        false,
+                                    )
+                                    .unwrap(),
+                                ),
+                                4 => PathMatch::GatewayRegex(
+                                    crate::regex_util::BoundedRegex::compile(
+                                        &espec.path_or_re,
+                                        true,
+                                    )
+                                    .unwrap(),
+                                ),
+                                _ => PathMatch::IngressDefault,
+                            };
+                            let id = format!("l{li}-e{ei}");
+                            let mut route = Route::for_test(&id, matcher);
+                            route.action = Action::Return {
+                                status: 200,
+                                text: id.clone(),
+                            };
+                            if let Some(t) = &espec.tenant {
+                                route.tenant =
+                                    Some(tenant_store.tenant(t, &crate::tenancy::Quota::default()));
+                            }
+                            let method = if espec.grpc {
+                                let mut obj = serde_json::Map::new();
+                                if espec.grpc_regex {
+                                    obj.insert("type".into(), json!("RegularExpression"));
+                                }
+                                if let Some(s) = &espec.grpc_svc {
+                                    obj.insert("service".into(), json!(s));
+                                }
+                                if let Some(m) = &espec.grpc_meth {
+                                    obj.insert("method".into(), json!(m));
+                                }
+                                Some(serde_json::Value::Object(obj))
+                            } else {
+                                espec.http_method.as_ref().map(|m| json!(m))
+                            };
+                            Entry {
+                                hostname: espec.hostname.clone(),
+                                matcher: RouteMatch {
+                                    path: None,
+                                    headers: espec
+                                        .headers
+                                        .iter()
+                                        .map(|(n, v, re)| NamedMatch {
+                                            type_: if *re { "RegularExpression" } else { "Exact" }
+                                                .into(),
+                                            name: n.clone(),
+                                            value: v.clone(),
+                                        })
+                                        .collect(),
+                                    query_params: espec
+                                        .queries
+                                        .iter()
+                                        .map(|(n, v, re)| NamedMatch {
+                                            type_: if *re { "RegularExpression" } else { "Exact" }
+                                                .into(),
+                                            name: n.clone(),
+                                            value: v.clone(),
+                                        })
+                                        .collect(),
+                                    method,
+                                },
+                                grpc: espec.grpc,
+                                order: (
+                                    format!("0:{:020}.000000000", espec.order_ts),
+                                    "default".into(),
+                                    format!("r{ei:03}"),
+                                    ei,
+                                    0,
+                                ),
+                                route_id: id,
+                                route: Arc::new(route),
+                            }
+                        })
+                        .collect();
+                    ListenerRoutes {
+                        address: addrs[usize::from(lspec.port_idx)],
+                        hostname: lspec.hostname.clone(),
+                        entries,
+                    }
+                })
+                .collect();
+
+            let mut routing = Routing::default();
+            routing.listeners = listeners.clone();
+            routing.reindex();
+
+            for req_spec in &case.requests {
+                let addr = addrs[usize::from(req_spec.port_idx)];
+                let map: BTreeMap<String, String> = req_spec.headers.iter().cloned().collect();
+                let req = RequestData {
+                    method: req_spec.method.clone(),
+                    host: req_spec.host.clone(),
+                    path: req_spec.path.clone(),
+                    query: req_spec.query.clone(),
+                    headers: map.into(),
+                    ..Default::default()
+                };
+                let got = routing.route(addr, &req).map(|r| r.id.clone());
+                let want = full_linear_gateway_oracle(&listeners, addr, &req);
+                if got != want {
+                    return Err(format!(
+                        "ListenerIndex diverged from full linear oracle on addr={addr} host={:?} method={:?} path={:?} q={:?}: got={got:?} want={want:?}",
+                        req.host, req.method, req.path, req.query
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    // Permanent regression for synthetic gRPC invalid-regex fail-closed & gRPC-regex tier invariant.
+    let addr = addrs[0];
+    let bad_grpc = Entry {
+        hostname: "grpc.test".into(),
+        matcher: RouteMatch {
+            method: Some(json!({"type": "RegularExpression", "service": "[invalid"})),
+            ..Default::default()
+        },
+        grpc: true,
+        order: ("0".into(), "ns".into(), "bad".into(), 0, 0),
+        route_id: "bad-grpc".into(),
+        route: dummy_route("bad-grpc", PathMatch::GatewayPrefix("/".into())),
+    };
+    let mut routing = Routing::default();
+    routing.listeners = vec![ListenerRoutes {
+        address: addr,
+        hostname: "grpc.test".into(),
+        entries: vec![bad_grpc],
+    }];
+    routing.reindex();
+    let grpc_req = RequestData {
+        method: "POST".into(),
+        host: "grpc.test".into(),
+        path: "/svc.A/Call1".into(),
+        headers: BTreeMap::from([("content-type".into(), "application/grpc".into())]).into(),
+        ..Default::default()
+    };
+    assert!(
+        routing.route(addr, &grpc_req).is_none(),
+        "invalid gRPC regex must fail closed (ValueMatch::Never), never match all services"
+    );
+}
+
+#[derive(Clone, Debug)]
+struct RewriteFormalCase {
+    template_idx: usize,
+    flag_idx: u8,
+    capture_a: String,
+    capture_b: String,
+    orig_query: String,
+}
+
+impl Shrink for RewriteFormalCase {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for a in self.capture_a.shrink().into_iter().take(4) {
+            out.push(Self {
+                capture_a: a,
+                ..self.clone()
+            });
+        }
+        for b in self.capture_b.shrink().into_iter().take(4) {
+            out.push(Self {
+                capture_b: b,
+                ..self.clone()
+            });
+        }
+        for q in self.orig_query.shrink().into_iter().take(4) {
+            out.push(Self {
+                orig_query: q,
+                ..self.clone()
+            });
+        }
+        out
+    }
+}
+
+#[test]
+fn prop_formal_apply_rewrites_and_external_redirect_invariants() {
+    use crate::model::{RewriteFlag, RewriteOutcome, RewriteRule, apply_rewrites};
+    use crate::regex_util::BoundedRegex;
+
+    let templates = [
+        ("https://cdn.example.com/$1", false, false),
+        ("https://cdn.example.com/$1?", true, true),
+        ("https://cdn.example.com/go?$1", true, false),
+        ("https://cdn.example.com/go?a=$1&b=$2?", true, true),
+        ("$1/$2", false, false),
+        ("$1?$2", true, false),
+        ("/internal/$1/$2", false, false),
+        ("/internal/$1?$2", true, false),
+        ("/internal/$1?", true, true),
+    ];
+    let flags = [
+        RewriteFlag::Last,
+        RewriteFlag::Break,
+        RewriteFlag::Redirect,
+        RewriteFlag::Permanent,
+    ];
+    let cap_pool = [
+        "",
+        "hello",
+        "a?b=1",
+        "x#frag",
+        "user@evil.com",
+        "http://dyn.example.com",
+        "https://dyn.example.com/p",
+        "HTTP://UPPER.TEST",
+        "bad\r\nInject: 1",
+        "nul\0byte",
+        "a b%20c",
+    ];
+    let query_pool = ["", "keep=1", "a=1&b=2", "bad\r\nX: 1"];
+
+    forall(
+        "formal_apply_rewrites_external_redirect",
+        cases(512),
+        |rng: &mut Rng| RewriteFormalCase {
+            template_idx: rng.next_usize(templates.len()),
+            flag_idx: rng.next_usize(flags.len()) as u8,
+            capture_a: (*rng.pick(&cap_pool)).to_string(),
+            capture_b: (*rng.pick(&cap_pool)).to_string(),
+            orig_query: (*rng.pick(&query_pool)).to_string(),
+        },
+        |case| {
+            let (tmpl, has_q, drops_orig) = templates[case.template_idx];
+            let flag = flags[usize::from(case.flag_idx)];
+            let rule = RewriteRule {
+                regex: BoundedRegex::compile(r"(?s)^/p/([^|]*)\|(.*)$", false).unwrap(),
+                replacement: tmpl.into(),
+                flag,
+            };
+            let path = format!("/p/{}|{}", case.capture_a, case.capture_b);
+            let res = apply_rewrites(std::slice::from_ref(&rule), &path, &case.orig_query);
+            match res {
+                Err(_) => Ok(()),
+                Ok(RewriteOutcome::None) => Err("regex was constructed to always match".into()),
+                Ok(RewriteOutcome::Redirect { status, location }) => {
+                    let want_status = if flag == RewriteFlag::Permanent {
+                        301
+                    } else {
+                        302
+                    };
+                    if status != want_status {
+                        return Err(format!("status {status} != {want_status}"));
+                    }
+                    if location.contains(['\r', '\n', '\0']) {
+                        return Err(format!("CRLF/NUL leaked into redirect: {location:?}"));
+                    }
+                    if location.len() > crate::regex_util::MAX_REWRITE_OUTPUT {
+                        return Err(format!("redirect exceeded 8 KiB: {}", location.len()));
+                    }
+                    // No dangling trailing `?` or `?&` or `&&` on query composition.
+                    if location.ends_with('?') || location.contains("?&") {
+                        return Err(format!(
+                            "malformed query separator in redirect: {location:?}"
+                        ));
+                    }
+                    // Dropping original query with trailing `?` must never append `orig_query`.
+                    if drops_orig
+                        && !case.orig_query.is_empty()
+                        && location.ends_with(&case.orig_query)
+                    {
+                        return Err(format!(
+                            "trailing `?` failed to drop orig_query {:?}: {location:?}",
+                            case.orig_query
+                        ));
+                    }
+                    // Preserving original query on empty capture when not dropping must keep `orig_query`.
+                    if !drops_orig
+                        && !case.orig_query.is_empty()
+                        && !location.ends_with(&case.orig_query)
+                    {
+                        return Err(format!(
+                            "orig_query {:?} lost in redirect {location:?} (tmpl={tmpl})",
+                            case.orig_query
+                        ));
+                    }
+                    // Unescaped `?` or `#` inside a path capture must never split authority/query.
+                    if !has_q && case.orig_query.is_empty() && location.contains('?') {
+                        return Err(format!(
+                            "capture injected raw `?` into external redirect: {location:?}"
+                        ));
+                    }
+                    Ok(())
+                }
+                Ok(RewriteOutcome::Continue {
+                    path: new_path,
+                    query: new_query,
+                    last,
+                }) => {
+                    if last != (flag == RewriteFlag::Last) {
+                        return Err("last flag mismatch".into());
+                    }
+                    if !new_path.starts_with('/')
+                        || new_path.contains(['\r', '\n', '\0', '\\'])
+                        || new_path.split('/').any(|s| s == "." || s == "..")
+                    {
+                        return Err(format!("unnormalized or unsafe path: {new_path:?}"));
+                    }
+                    if drops_orig
+                        && new_query.as_deref() == Some(case.orig_query.as_str())
+                        && !case.orig_query.is_empty()
+                    {
+                        return Err(format!(
+                            "trailing `?` failed to drop orig_query in Continue: {new_query:?}"
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        },
+    );
+}

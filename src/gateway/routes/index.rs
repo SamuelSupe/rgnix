@@ -163,9 +163,14 @@ struct Bucket {
     grpc_any: Vec<usize>,
     single_query: Option<(String, FastMap<String, Vec<usize>>)>,
     by_query: FastMap<String, FastMap<String, Vec<usize>>>,
-    by_header: FastMap<String, FastMap<String, Vec<usize>>>,
+    // Contiguous slice avoids sparse HashMap bucket-scanning for the common 1..4 header keys.
+    by_header: Vec<(String, FastMap<String, Vec<usize>>)>,
     unindexed: Vec<usize>,
     max_priority: Option<Priority>,
+    max_grpc_service_priority: Option<Priority>,
+    max_grpc_any_priority: Option<Priority>,
+    max_by_query_priority: Option<Priority>,
+    max_by_header_priority: Option<Priority>,
     has_grpc: bool,
     empty: bool,
 }
@@ -185,30 +190,39 @@ impl Bucket {
         index: &ListenerIndex,
         hasher: FastBuildHasher,
     ) -> Self {
+        let mut by_header_map: FastMap<String, FastMap<String, Vec<usize>>> = new_fast_map(hasher);
         let mut bucket = Self {
             grpc_exact: new_fast_map(hasher),
             grpc_service: new_fast_map(hasher),
             grpc_any: Vec::new(),
             single_query: None,
             by_query: new_fast_map(hasher),
-            by_header: new_fast_map(hasher),
+            by_header: Vec::new(),
             unindexed: Vec::new(),
             max_priority: None,
+            max_grpc_service_priority: None,
+            max_grpc_any_priority: None,
+            max_by_query_priority: None,
+            max_by_header_priority: None,
             has_grpc: false,
             empty: ids.is_empty(),
         };
         if ids.is_empty() {
             return bucket;
         }
+        let bump = |slot: &mut Option<Priority>, prio: Priority| {
+            *slot = Some(slot.map_or(prio, |cur| cur.max(prio)));
+        };
         let mut http_ids = Vec::new();
         for id in ids {
             let prio = index.predicates[id].priority;
-            bucket.max_priority = Some(bucket.max_priority.map_or(prio, |cur| cur.max(prio)));
+            bump(&mut bucket.max_priority, prio);
             let entry = &entries[id];
             if entry.grpc {
                 bucket.has_grpc = true;
                 let pred = &index.predicates[id];
                 if pred.grpc_is_regex {
+                    bump(&mut bucket.max_grpc_any_priority, prio);
                     bucket.grpc_any.push(id);
                     continue;
                 }
@@ -223,8 +237,14 @@ impl Bucket {
                         .entry(m.into())
                         .or_default()
                         .push(id),
-                    (Some(s), None) => bucket.grpc_service.entry(s.into()).or_default().push(id),
-                    _ => bucket.grpc_any.push(id),
+                    (Some(s), None) => {
+                        bump(&mut bucket.max_grpc_service_priority, prio);
+                        bucket.grpc_service.entry(s.into()).or_default().push(id);
+                    }
+                    _ => {
+                        bump(&mut bucket.max_grpc_any_priority, prio);
+                        bucket.grpc_any.push(id);
+                    }
                 }
             } else {
                 http_ids.push(id);
@@ -233,6 +253,7 @@ impl Bucket {
         if http_ids.len() > 16 {
             for id in http_ids {
                 let pred = &index.predicates[id];
+                let prio = pred.priority;
                 // Predicates are already deduplicated per Gateway API v1.6.1 first-match-wins.
                 let active_exact_query = pred.queries.iter().find_map(|q| match &q.matcher {
                     ValueMatch::Exact(val) => Some((q.name.as_str(), val.as_str())),
@@ -243,6 +264,7 @@ impl Bucket {
                     _ => None,
                 });
                 if let Some((qname, qval)) = active_exact_query {
+                    bump(&mut bucket.max_by_query_priority, prio);
                     bucket
                         .by_query
                         .entry(qname.to_owned())
@@ -251,8 +273,8 @@ impl Bucket {
                         .or_default()
                         .push(id);
                 } else if let Some((hname, hval)) = active_exact_header {
-                    bucket
-                        .by_header
+                    bump(&mut bucket.max_by_header_priority, prio);
+                    by_header_map
                         .entry(hname.to_owned())
                         .or_insert_with(|| new_fast_map(hasher))
                         .entry(hval.to_owned())
@@ -285,10 +307,12 @@ impl Bucket {
         if bucket.by_query.len() == 1 {
             bucket.single_query = bucket.by_query.drain().next();
         }
-        for m in bucket.by_header.values_mut() {
-            for v in m.values_mut() {
+        bucket.by_header.reserve(by_header_map.len());
+        for (name, mut values) in by_header_map {
+            for v in values.values_mut() {
                 sort_ids(v);
             }
+            bucket.by_header.push((name, values));
         }
         sort_ids(&mut bucket.unindexed);
         bucket
@@ -311,6 +335,11 @@ impl Bucket {
         if self.empty {
             return;
         }
+        let can_beat = |best: &Option<usize>, max_prio: Option<Priority>| -> bool {
+            best.is_none_or(|prev| {
+                max_prio.is_some_and(|m| m >= listener.predicates[prev].priority)
+            })
+        };
         if self.has_grpc && input.request.method == "POST" {
             let grpc_parts = input
                 .request
@@ -332,12 +361,13 @@ impl Bucket {
                     listener.select(ids, &ctx, best);
                 }
                 if !self.grpc_service.is_empty()
+                    && can_beat(best, self.max_grpc_service_priority)
                     && let Some(ids) = self.grpc_service.get(svc)
                 {
                     listener.select(ids, &ctx, best);
                 }
             }
-            if !self.grpc_any.is_empty() {
+            if !self.grpc_any.is_empty() && can_beat(best, self.max_grpc_any_priority) {
                 listener.select(&self.grpc_any, &ctx, best);
             }
         }
@@ -348,24 +378,26 @@ impl Bucket {
             path_verified,
             grpc_parts: None,
         };
-        if let Some((ref name, ref values)) = self.single_query {
-            if let Some(val) = input.first_query_param(name)
-                && let Some(ids) = values.get(val.as_ref())
-            {
-                listener.select(ids, &ctx, best);
-            }
-        } else if !self.by_query.is_empty() && !input.request.query.is_empty() {
-            for (raw_k, raw_v) in iter_query_raw(&input.request.query) {
-                let k = decode_form_component(raw_k);
-                if let Some(values) = self.by_query.get(k.as_ref()) {
-                    let v = decode_form_component(raw_v);
-                    if let Some(ids) = values.get(v.as_ref()) {
-                        listener.select(ids, &ctx, best);
+        if can_beat(best, self.max_by_query_priority) {
+            if let Some((ref name, ref values)) = self.single_query {
+                if let Some(val) = input.first_query_param(name)
+                    && let Some(ids) = values.get(val.as_ref())
+                {
+                    listener.select(ids, &ctx, best);
+                }
+            } else if !self.by_query.is_empty() && !input.request.query.is_empty() {
+                for (raw_k, raw_v) in iter_query_raw(&input.request.query) {
+                    let k = decode_form_component(raw_k);
+                    if let Some(values) = self.by_query.get(k.as_ref()) {
+                        let v = decode_form_component(raw_v);
+                        if let Some(ids) = values.get(v.as_ref()) {
+                            listener.select(ids, &ctx, best);
+                        }
                     }
                 }
             }
         }
-        if !self.by_header.is_empty() {
+        if !self.by_header.is_empty() && can_beat(best, self.max_by_header_priority) {
             for (name, values) in &self.by_header {
                 if let Some(val) = input.request.headers.get(name)
                     && let Some(ids) = values.get(val)
@@ -383,6 +415,9 @@ impl Bucket {
 struct Paths {
     exact: FastMap<String, Bucket>,
     prefix: FastMap<String, Bucket>,
+    min_prefix_len: usize,
+    max_prefix_len: usize,
+    has_trailing_slash_prefix: bool,
     regex_set: Option<regex::RegexSet>,
     regex_entries: Vec<usize>,
     max_regex_priority: Option<Priority>,
@@ -407,8 +442,8 @@ pub(super) struct Predicate {
     pub grpc_is_regex: bool,
     pub grpc_exact_service: Option<String>,
     pub grpc_exact_method: Option<String>,
-    pub grpc_service: Option<crate::regex_util::BoundedRegex>,
-    pub grpc_method: Option<crate::regex_util::BoundedRegex>,
+    pub grpc_service: Option<ValueMatch>,
+    pub grpc_method: Option<ValueMatch>,
     pub headers: Vec<NamedPredicate>,
     pub queries: Vec<NamedPredicate>,
 }
@@ -511,44 +546,52 @@ impl Index {
                 }
             }
             if !paths.prefix.is_empty() {
-                if let Some(bucket) = paths.prefix.get(&request.path) {
+                let path_len = request.path.len();
+                if path_len >= paths.min_prefix_len
+                    && path_len <= paths.max_prefix_len
+                    && let Some(bucket) = paths.prefix.get(&request.path)
+                {
                     bucket.select(listener, entries, &input, allowed_tenants, true, &mut best);
                 }
                 if best.is_none() {
                     for (slash, _) in request.path.match_indices('/').rev() {
-                        if slash == 0 {
-                            continue;
+                        if slash == 0 || slash + 1 < paths.min_prefix_len {
+                            break;
                         }
                         // Check both trailing-slash (`/api/`) and segment (`/api`) prefix buckets
                         // in strictly decreasing prefix-length order; first hit outranks all shorter prefixes.
-                        let with_slash = &request.path[..=slash];
-                        if with_slash != request.path
-                            && let Some(bucket) = paths.prefix.get(with_slash)
-                        {
-                            bucket.select(
-                                listener,
-                                entries,
-                                &input,
-                                allowed_tenants,
-                                true,
-                                &mut best,
-                            );
-                            if best.is_some() {
-                                break;
+                        if paths.has_trailing_slash_prefix && slash < paths.max_prefix_len {
+                            let with_slash = &request.path[..=slash];
+                            if with_slash != request.path
+                                && let Some(bucket) = paths.prefix.get(with_slash)
+                            {
+                                bucket.select(
+                                    listener,
+                                    entries,
+                                    &input,
+                                    allowed_tenants,
+                                    true,
+                                    &mut best,
+                                );
+                                if best.is_some() {
+                                    break;
+                                }
                             }
                         }
-                        let without_slash = &request.path[..slash];
-                        if let Some(bucket) = paths.prefix.get(without_slash) {
-                            bucket.select(
-                                listener,
-                                entries,
-                                &input,
-                                allowed_tenants,
-                                true,
-                                &mut best,
-                            );
-                            if best.is_some() {
-                                break;
+                        if slash >= paths.min_prefix_len && slash <= paths.max_prefix_len {
+                            let without_slash = &request.path[..slash];
+                            if let Some(bucket) = paths.prefix.get(without_slash) {
+                                bucket.select(
+                                    listener,
+                                    entries,
+                                    &input,
+                                    allowed_tenants,
+                                    true,
+                                    &mut best,
+                                );
+                                if best.is_some() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -652,22 +695,32 @@ impl ListenerIndex {
                 if let Some(tenant) = &entry.route.tenant {
                     paths.tenants.insert(tenant.name.clone());
                 }
-                match &entry.route.matcher {
-                    PathMatch::Exact(path) => paths.exact.entry(path.clone()).or_default().push(id),
-                    PathMatch::GatewayPrefix(path) if path != "/" => {
-                        paths.prefix.entry(path.clone()).or_default().push(id)
+                if entry.grpc {
+                    // Keep all gRPC routes in `other` so `paths.exact` (tier 3) and `paths.prefix`
+                    // (tier 2) invariants hold unconditionally even for synthetic entries.
+                    paths.other.push(id);
+                } else {
+                    match &entry.route.matcher {
+                        PathMatch::Exact(path) => {
+                            paths.exact.entry(path.clone()).or_default().push(id)
+                        }
+                        PathMatch::GatewayPrefix(path) if path != "/" => {
+                            paths.prefix.entry(path.clone()).or_default().push(id)
+                        }
+                        PathMatch::IngressPrefix(path)
+                            if !path.trim_end_matches('/').is_empty() =>
+                        {
+                            paths
+                                .prefix
+                                .entry(path.trim_end_matches('/').into())
+                                .or_default()
+                                .push(id)
+                        }
+                        PathMatch::GatewayRegex(re) if !re.case_insensitive() => {
+                            paths.regex.push((id, re.pattern().to_owned()));
+                        }
+                        _ => paths.other.push(id),
                     }
-                    PathMatch::IngressPrefix(path) if !path.trim_end_matches('/').is_empty() => {
-                        paths
-                            .prefix
-                            .entry(path.trim_end_matches('/').into())
-                            .or_default()
-                            .push(id)
-                    }
-                    PathMatch::GatewayRegex(re) if !re.case_insensitive() => {
-                        paths.regex.push((id, re.pattern().to_owned()));
-                    }
-                    _ => paths.other.push(id),
                 }
                 let grpc_is_regex = entry.grpc
                     && entry
@@ -677,30 +730,28 @@ impl ListenerIndex {
                         .and_then(|m| m.get("type"))
                         .and_then(|v| v.as_str())
                         == Some("RegularExpression");
+                let compile_grpc_re = |field: &str| {
+                    entry
+                        .matcher
+                        .method
+                        .as_ref()
+                        .and_then(|m| m.get(field))
+                        .and_then(|v| v.as_str())
+                        .map(
+                            |p| match crate::regex_util::BoundedRegex::compile(p, false) {
+                                Ok(re) => ValueMatch::Regex(re),
+                                Err(_) => ValueMatch::Never,
+                            },
+                        )
+                };
                 let (grpc_exact_service, grpc_exact_method, grpc_service, grpc_method) =
                     if entry.grpc {
                         if grpc_is_regex {
                             (
                                 None,
                                 None,
-                                entry
-                                    .matcher
-                                    .method
-                                    .as_ref()
-                                    .and_then(|m| m.get("service"))
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|p| {
-                                        crate::regex_util::BoundedRegex::compile(p, false).ok()
-                                    }),
-                                entry
-                                    .matcher
-                                    .method
-                                    .as_ref()
-                                    .and_then(|m| m.get("method"))
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|p| {
-                                        crate::regex_util::BoundedRegex::compile(p, false).ok()
-                                    }),
+                                compile_grpc_re("service"),
+                                compile_grpc_re("method"),
                             )
                         } else {
                             (
@@ -832,12 +883,21 @@ impl ListenerIndex {
             }
             let mut prefix = new_fast_map(hasher);
             prefix.reserve(raw.prefix.len());
+            let mut min_prefix_len = usize::MAX;
+            let mut max_prefix_len = 0usize;
+            let mut has_trailing_slash_prefix = false;
             for (k, ids) in raw.prefix {
+                min_prefix_len = min_prefix_len.min(k.len());
+                max_prefix_len = max_prefix_len.max(k.len());
+                has_trailing_slash_prefix |= k.ends_with('/');
                 prefix.insert(k, Bucket::from_ids(ids, entries, &index, hasher));
             }
             let paths = Paths {
                 exact,
                 prefix,
+                min_prefix_len,
+                max_prefix_len,
+                has_trailing_slash_prefix,
                 regex_set,
                 regex_entries,
                 max_regex_priority,
