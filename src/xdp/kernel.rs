@@ -28,18 +28,20 @@ pub struct Attachment {
     pub(super) fd: OwnedFd,
 }
 
-fn elf_map_names(object: &[u8]) -> std::collections::BTreeSet<String> {
-    use object::{Object, ObjectSection, ObjectSymbol};
-    let Ok(file) = object::File::parse(object) else {
-        return Default::default();
+pub(super) fn obj_info<T>(fd: i32, info: &mut T) -> Result<()> {
+    #[repr(C)]
+    struct Info {
+        fd: u32,
+        length: u32,
+        info: u64,
+    }
+    let mut attr = Info {
+        fd: fd as u32,
+        length: std::mem::size_of::<T>() as u32,
+        info: info as *mut T as u64,
     };
-    let Some(maps_idx) = file.section_by_name(".maps").map(|s| s.index()) else {
-        return Default::default();
-    };
-    file.symbols()
-        .filter(|sym| sym.section_index() == Some(maps_idx))
-        .filter_map(|sym| sym.name().ok().map(str::to_owned))
-        .collect()
+    syscall(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+    Ok(())
 }
 
 impl Loaded {
@@ -56,14 +58,8 @@ impl Loaded {
                 path.join("rgnix_owner")
             };
             loader.map_pin_path("rgnix_owner", owner_pin);
-            let present_maps = elf_map_names(&candidate.object);
-            for name in [
-                "rgnix_rates",
-                "rgnix_keys",
-                "rgnix_rates_pcpu",
-                "rgnix_keys_pcpu",
-                "rgnix_dynamic_bans",
-            ] {
+            let present_maps = super::artifact::elf_map_names(&candidate.object);
+            for name in super::config::PINNED_STATE_MAPS {
                 if present_maps.is_empty() || present_maps.contains(name) {
                     loader.map_pin_path(name, path.join(name));
                 }
@@ -194,19 +190,8 @@ impl Attachment {
             ifindex: u32,
             tail_padding: u32,
         }
-        #[repr(C)]
-        struct Info {
-            fd: u32,
-            length: u32,
-            info: u64,
-        }
         let mut info = LinkInfo::default();
-        let mut attr = Info {
-            fd: self.fd.as_raw_fd() as u32,
-            length: std::mem::size_of::<LinkInfo>() as u32,
-            info: &mut info as *mut LinkInfo as u64,
-        };
-        syscall(BPF_OBJ_GET_INFO_BY_FD, &mut attr).context("inspect owned XDP link")?;
+        obj_info(self.fd.as_raw_fd(), &mut info).context("inspect owned XDP link")?;
         ensure!(
             info.ifindex != 0,
             "XDP interface disappeared or link was detached"

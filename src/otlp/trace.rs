@@ -86,16 +86,7 @@ impl Trace {
     }
 
     pub fn set_experiment_attribute(&mut self, key: &str, value: &str) {
-        if let Some(existing) = self
-            .experiment_attributes
-            .iter_mut()
-            .find(|kv| kv.key == key)
-        {
-            *existing = string_attribute(key, value);
-        } else if self.experiment_attributes.len() < 16 {
-            self.experiment_attributes
-                .push(string_attribute(key, value));
-        }
+        upsert_attr(&mut self.experiment_attributes, key, value, Some(16));
     }
 
     /// Synthesize a force-sampled W3C trace context even when no OTLP exporter is
@@ -127,13 +118,7 @@ impl Trace {
         if let Some(up) = &mut self.upstream {
             up.force_sample();
         }
-        if let Some(parent) = &mut self.forwarded_parent
-            && parent.len() >= 55
-            && parent.as_bytes()[52] == b'-'
-            && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
-        {
-            *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
-        }
+        force_sample_traceparent(&mut self.forwarded_parent);
     }
 
     pub fn client(&self, method: &str, backend: &str, role: &str) -> ClientSpan {
@@ -165,13 +150,8 @@ impl Trace {
         } else {
             self.forwarded_parent.clone()
         };
-        if force_sample
-            && let Some(parent) = &mut forwarded
-            && parent.len() >= 55
-            && parent.as_bytes()[52] == b'-'
-            && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
-        {
-            *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
+        if force_sample {
+            force_sample_traceparent(&mut forwarded);
         }
         let export = self.enabled.then(|| {
             let mut extra_attributes = Vec::with_capacity(extra_attrs.len());
@@ -278,22 +258,12 @@ impl ClientSpan {
 
     pub fn force_sample(&mut self) {
         self.flags |= 1;
-        if let Some(parent) = &mut self.forwarded_parent
-            && parent.len() >= 55
-            && parent.as_bytes()[52] == b'-'
-            && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
-        {
-            *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
-        }
+        force_sample_traceparent(&mut self.forwarded_parent);
     }
 
     pub fn set_attribute(&mut self, key: &str, value: &str) {
         if let Some(exp) = &mut self.export {
-            if let Some(existing) = exp.extra_attributes.iter_mut().find(|kv| kv.key == key) {
-                *existing = string_attribute(key, value);
-            } else {
-                exp.extra_attributes.push(string_attribute(key, value));
-            }
+            upsert_attr(&mut exp.extra_attributes, key, value, None);
         }
     }
 
@@ -369,19 +339,36 @@ impl ClientSpan {
     }
 }
 
-fn cow_method(method: &str) -> Cow<'static, str> {
-    match method {
-        "GET" => Cow::Borrowed("GET"),
-        "POST" => Cow::Borrowed("POST"),
-        "PUT" => Cow::Borrowed("PUT"),
-        "DELETE" => Cow::Borrowed("DELETE"),
-        "HEAD" => Cow::Borrowed("HEAD"),
-        "OPTIONS" => Cow::Borrowed("OPTIONS"),
-        "PATCH" => Cow::Borrowed("PATCH"),
-        "CONNECT" => Cow::Borrowed("CONNECT"),
-        "TRACE" => Cow::Borrowed("TRACE"),
-        other => Cow::Owned(other.to_owned()),
+fn force_sample_traceparent(forwarded: &mut Option<String>) {
+    if let Some(parent) = forwarded
+        && parent.len() >= 55
+        && parent.as_bytes()[52] == b'-'
+        && let Ok(flags) = u8::from_str_radix(&parent[53..55], 16)
+    {
+        *parent = format!("{}{:02x}{}", &parent[..53], flags | 1, &parent[55..]);
     }
+}
+
+fn upsert_attr(attrs: &mut Vec<KeyValue>, key: &str, value: &str, limit: Option<usize>) {
+    if let Some(existing) = attrs.iter_mut().find(|kv| kv.key == key) {
+        *existing = string_attribute(key, value);
+    } else if limit.is_none_or(|max| attrs.len() < max) {
+        attrs.push(string_attribute(key, value));
+    }
+}
+
+const STANDARD_METHODS: [&str; 9] = [
+    "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE",
+];
+
+fn standard_method(method: &str) -> Option<&'static str> {
+    STANDARD_METHODS.iter().copied().find(|&m| m == method)
+}
+
+fn cow_method(method: &str) -> Cow<'static, str> {
+    standard_method(method)
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(method.to_owned()))
 }
 
 fn cow_role(role: &str) -> Cow<'static, str> {
@@ -396,15 +383,7 @@ fn cow_role(role: &str) -> Cow<'static, str> {
 }
 
 fn known_method(method: &str) -> &str {
-    if [
-        "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE",
-    ]
-    .contains(&method)
-    {
-        method
-    } else {
-        "_OTHER"
-    }
+    standard_method(method).unwrap_or("_OTHER")
 }
 fn method_attributes(method: &str) -> Vec<KeyValue> {
     let mut attributes = vec![string_attribute(

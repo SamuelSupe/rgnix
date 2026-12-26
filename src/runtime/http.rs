@@ -20,14 +20,58 @@ use std::{
 
 const DEFAULT_MAX_CONTROL_PER_IP: usize = 64;
 const DEFAULT_MAX_CONTROL_TOTAL: usize = 256;
-const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CONTROL_IDLE_SECS: u64 = 60;
+const DEFAULT_CONTROL_REQUEST_SECS: u64 = 30;
 
 fn control_max_per_ip() -> usize {
-    std::env::var("RGNIX_CONTROL_MAX_PER_IP")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(DEFAULT_MAX_CONTROL_PER_IP, |v| v.clamp(1, 4096))
+    super::env_parse_clamped(
+        "RGNIX_CONTROL_MAX_PER_IP",
+        DEFAULT_MAX_CONTROL_PER_IP,
+        1,
+        4096,
+    )
+}
+
+fn control_idle_timeout() -> Duration {
+    Duration::from_secs(super::env_parse_clamped(
+        "RGNIX_CONTROL_IDLE_TIMEOUT_SECS",
+        DEFAULT_CONTROL_IDLE_SECS,
+        5,
+        3600,
+    ))
+}
+
+fn control_request_timeout() -> Duration {
+    Duration::from_secs(super::env_parse_clamped(
+        "RGNIX_CONTROL_REQUEST_TIMEOUT_SECS",
+        DEFAULT_CONTROL_REQUEST_SECS,
+        1,
+        300,
+    ))
+}
+
+struct InflightGuard {
+    inflight: Arc<AtomicUsize>,
+    last_active_ms: Arc<AtomicU64>,
+    origin: Instant,
+}
+impl InflightGuard {
+    fn enter(inflight: Arc<AtomicUsize>, last_active_ms: Arc<AtomicU64>, origin: Instant) -> Self {
+        inflight.fetch_add(1, Ordering::AcqRel);
+        last_active_ms.store(origin.elapsed().as_millis() as u64, Ordering::Release);
+        Self {
+            inflight,
+            last_active_ms,
+            origin,
+        }
+    }
+}
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.last_active_ms
+            .store(self.origin.elapsed().as_millis() as u64, Ordering::Release);
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct Session {
@@ -69,6 +113,8 @@ pub(crate) struct Listener {
     )>,
     max_per_ip: usize,
     max_connections: usize,
+    idle_timeout: Duration,
+    request_timeout: Duration,
 }
 impl Listener {
     pub fn bind(
@@ -97,9 +143,12 @@ impl Listener {
             telemetry,
             max_per_ip,
             max_connections,
+            control_idle_timeout(),
+            control_request_timeout(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_with_limits(
         address: SocketAddr,
         handler: impl Handler + 'static,
@@ -108,6 +157,8 @@ impl Listener {
         telemetry: Option<Arc<crate::telemetry::Telemetry>>,
         max_per_ip: usize,
         max_connections: usize,
+        idle_timeout: Duration,
+        request_timeout: Duration,
     ) -> Result<Self> {
         let socket = std::net::TcpListener::bind(address)?;
         socket.set_nonblocking(true)?;
@@ -157,6 +208,8 @@ impl Listener {
             tls,
             max_per_ip: max_per_ip.max(1),
             max_connections: max_connections.max(1),
+            idle_timeout,
+            request_timeout,
         })
     }
 }
@@ -165,6 +218,8 @@ async fn serve(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     handler: Arc<dyn Handler>,
     mut shutdown: ShutdownWatch,
+    idle_timeout: Duration,
+    request_timeout: Duration,
 ) -> Result<()> {
     let origin = Instant::now();
     let inflight = Arc::new(AtomicUsize::new(0));
@@ -176,11 +231,11 @@ async fn serve(
         let inflight = svc_inflight.clone();
         let last = svc_last.clone();
         async move {
-            inflight.fetch_add(1, Ordering::AcqRel);
-            last.store(origin.elapsed().as_millis() as u64, Ordering::Release);
+            // RAII guard ensures HTTP/2 RST_STREAM cancellations never leak `inflight`.
+            let _guard = InflightGuard::enter(inflight, last, origin);
             let (head, body) = request.into_parts();
             let response = match tokio::time::timeout(
-                CONTROL_REQUEST_TIMEOUT,
+                request_timeout,
                 handler.response(&mut Session { head, body }),
             )
             .await
@@ -192,8 +247,6 @@ async fn serve(
                     .body(b"control request timed out\n".to_vec())
                     .expect("static 504 response"),
             };
-            last.store(origin.elapsed().as_millis() as u64, Ordering::Release);
-            inflight.fetch_sub(1, Ordering::AcqRel);
             Ok::<_, Infallible>(response.map(|body| Full::new(Bytes::from(body))))
         }
     });
@@ -211,7 +264,8 @@ async fn serve(
         .max_concurrent_streams(64);
     let conn = builder.serve_connection(TokioIo::new(io), service);
     tokio::pin!(conn);
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let tick_period = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(5));
+    let mut idle_tick = tokio::time::interval(tick_period);
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     idle_tick.tick().await;
     loop {
@@ -228,7 +282,7 @@ async fn serve(
                 let now_ms = origin.elapsed().as_millis() as u64;
                 let idle_ms = now_ms.saturating_sub(last_active_ms.load(Ordering::Acquire));
                 if inflight.load(Ordering::Acquire) == 0
-                    && idle_ms >= CONTROL_IDLE_TIMEOUT.as_millis() as u64
+                    && idle_ms >= idle_timeout.as_millis() as u64
                 {
                     conn.as_mut().graceful_shutdown();
                     let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
@@ -315,6 +369,17 @@ impl Drop for PerIpPermit {
     }
 }
 
+async fn accept_control_tls(
+    context: &openssl::ssl::SslContext,
+    certificate: &crate::admission::tls::ReloadingCertificate,
+    stream: tokio::net::TcpStream,
+    timeout: Duration,
+) -> Result<crate::proxy::hyper::tls::SslStream> {
+    let mut ssl = openssl::ssl::Ssl::new(context)?;
+    certificate.install(&mut ssl)?;
+    crate::proxy::hyper::tls::accept_ssl(ssl, stream, timeout).await
+}
+
 #[async_trait]
 impl BackgroundService for Listener {
     async fn start(&self, mut shutdown: ShutdownWatch) {
@@ -365,10 +430,9 @@ impl BackgroundService for Listener {
                                 let _rpermit = rpermit;
                                 let _ = tokio::time::timeout(Duration::from_secs(2), async move {
                                     if let Some((_, context, certificate)) = tls {
-                                        let mut ssl = openssl::ssl::Ssl::new(&context)?;
-                                        certificate.install(&mut ssl)?;
-                                        let stream = crate::proxy::hyper::tls::accept_ssl(
-                                            ssl,
+                                        let stream = accept_control_tls(
+                                            &context,
+                                            &certificate,
                                             stream,
                                             Duration::from_secs(2),
                                         )
@@ -392,15 +456,16 @@ impl BackgroundService for Listener {
                     let tls = self.tls.clone();
                     let telemetry = self.telemetry.clone();
                     let conn_shutdown = shutdown.clone();
+                    let idle_timeout = self.idle_timeout;
+                    let request_timeout = self.request_timeout;
                     connections.spawn(async move {
                         let _ip_permit = ip_permit;
                         let _permit = permit;
                         let result = async move {
                             if let Some((role, context, certificate)) = tls {
-                                let mut ssl = openssl::ssl::Ssl::new(&context)?;
-                                certificate.install(&mut ssl)?;
-                                let stream = crate::proxy::hyper::tls::accept_ssl(
-                                    ssl,
+                                let stream = accept_control_tls(
+                                    &context,
+                                    &certificate,
                                     stream,
                                     Duration::from_secs(5),
                                 )
@@ -422,10 +487,13 @@ impl BackgroundService for Listener {
                                     crate::proxy::hyper::tls::Stream::Tls(Box::new(stream)),
                                     handler,
                                     conn_shutdown,
+                                    idle_timeout,
+                                    request_timeout,
                                 )
                                 .await
                             } else {
-                                serve(stream, handler, conn_shutdown).await
+                                serve(stream, handler, conn_shutdown, idle_timeout, request_timeout)
+                                    .await
                             }
                         }
                         .await;
@@ -461,16 +529,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn control_listener_supports_http1_keepalive_http2_and_returns_429_503_on_overload() {
+    fn spawn_test_server(
+        handler: impl Handler + 'static,
+        max_per_ip: usize,
+        max_conns: usize,
+        idle_timeout: Duration,
+    ) -> (
+        SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = Listener::bind_with_limits(
             "127.0.0.1:0".parse().unwrap(),
-            OkHandler,
+            handler,
             None,
             None,
             None,
-            1,
-            2,
+            max_per_ip,
+            max_conns,
+            idle_timeout,
+            Duration::from_secs(5),
         )
         .unwrap();
         let addr = listener
@@ -483,6 +561,20 @@ mod tests {
             .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let server = tokio::spawn(async move { listener.start(stop_rx).await });
+        (addr, stop_tx, server)
+    }
+
+    async fn raw_http_request(addr: SocketAddr, req: &[u8]) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn control_listener_supports_http1_keepalive_http2_and_returns_429_503_on_overload() {
+        let (addr, stop_tx, server) = spawn_test_server(OkHandler, 1, 2, Duration::from_secs(60));
 
         // 1. HTTP/1.1 keep-alive: two sequential requests on a single TCP stream.
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -497,14 +589,8 @@ mod tests {
 
         // While conn #1 is held open (occupying the per-IP cap of 1), a second connection
         // from the same IP must receive HTTP 429 Too Many Requests instead of silent EOF/reset!
-        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
-        second
-            .write_all(b"GET /overflow HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        let mut buf429 = Vec::new();
-        second.read_to_end(&mut buf429).await.unwrap();
-        let r429 = String::from_utf8_lossy(&buf429);
+        let r429 =
+            raw_http_request(addr, b"GET /overflow HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(
             r429.starts_with("HTTP/1.1 429 Too Many Requests"),
             "expected HTTP 429 instead of silent drop, got: {r429:?}"
@@ -541,8 +627,7 @@ mod tests {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let (res_a, res_b) = tokio::join!(sender.send_request(req_a), sender.send_request(req_b));
-        let res_a = res_a.unwrap();
-        let res_b = res_b.unwrap();
+        let (res_a, res_b) = (res_a.unwrap(), res_b.unwrap());
         assert_eq!(res_a.status(), StatusCode::OK);
         assert_eq!(res_b.status(), StatusCode::OK);
         assert_eq!(
@@ -562,26 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn control_listener_returns_503_when_global_limit_exhausted() {
-        let listener = Listener::bind_with_limits(
-            "127.0.0.1:0".parse().unwrap(),
-            OkHandler,
-            None,
-            None,
-            None,
-            4,
-            1,
-        )
-        .unwrap();
-        let addr = listener
-            .socket
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let server = tokio::spawn(async move { listener.start(stop_rx).await });
+        let (addr, stop_tx, server) = spawn_test_server(OkHandler, 4, 1, Duration::from_secs(60));
 
         let mut first = tokio::net::TcpStream::connect(addr).await.unwrap();
         first
@@ -592,20 +658,65 @@ mod tests {
         let n = first.read(&mut buf).await.unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"));
 
-        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
-        second
-            .write_all(b"GET /global-overflow HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        let mut buf503 = Vec::new();
-        second.read_to_end(&mut buf503).await.unwrap();
-        let r503 = String::from_utf8_lossy(&buf503);
+        let r503 = raw_http_request(
+            addr,
+            b"GET /global-overflow HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
         assert!(
             r503.starts_with("HTTP/1.1 503 Service Unavailable"),
             "expected HTTP 503 on global limit exhaustion, got: {r503:?}"
         );
 
         drop(first);
+        let _ = stop_tx.send(true);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http2_cancelled_stream_does_not_leak_inflight_or_disable_idle_timeout() {
+        struct SlowHandler(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl Handler for SlowHandler {
+            async fn response(&self, _session: &mut Session) -> Response<Vec<u8>> {
+                self.0.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Response::builder().status(200).body(vec![]).unwrap()
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (addr, stop_tx, server) = spawn_test_server(
+            SlowHandler(entered.clone()),
+            4,
+            8,
+            Duration::from_millis(120),
+        );
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, h2_conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+        let h2_driver = tokio::spawn(h2_conn);
+        let req = Request::builder()
+            .uri("http://localhost/cancel-me")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        // Start an HTTP/2 stream, wait for handler entry, then drop the response future to send RST_STREAM.
+        {
+            let pending = sender.send_request(req);
+            tokio::pin!(pending);
+            tokio::select! {
+                _ = entered.notified() => {}
+                _ = &mut pending => panic!("slow handler should still be running"),
+            }
+        }
+        // Keeping `sender` open, the server must still close the idle H2 connection via idle_timeout!
+        tokio::time::timeout(Duration::from_secs(3), h2_driver)
+            .await
+            .expect("H2 connection hung forever after RST_STREAM (inflight counter leaked!)")
+            .unwrap()
+            .ok();
+        drop(sender);
         let _ = stop_tx.send(true);
         server.await.unwrap();
     }

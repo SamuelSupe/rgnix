@@ -135,29 +135,26 @@ impl LabelKey {
     }
 
     fn push_label_pairs(&self, names: &[String], pairs: &mut Vec<proto::LabelPair>) {
+        let mut push = |name: &String, value: &String| {
+            let mut lp = proto::LabelPair::default();
+            lp.set_name(name.clone());
+            lp.set_value(value.clone());
+            pairs.push(lp);
+        };
         match self {
             Self::One(a) => {
                 if let Some(name) = names.first() {
-                    let mut lp = proto::LabelPair::default();
-                    lp.set_name(name.clone());
-                    lp.set_value(a.clone());
-                    pairs.push(lp);
+                    push(name, a);
                 }
             }
             Self::Two(a, b) => {
                 for (name, value) in names.iter().zip([a, b]) {
-                    let mut lp = proto::LabelPair::default();
-                    lp.set_name(name.clone());
-                    lp.set_value(value.clone());
-                    pairs.push(lp);
+                    push(name, value);
                 }
             }
             Self::Many(items) => {
                 for (name, value) in names.iter().zip(items.iter()) {
-                    let mut lp = proto::LabelPair::default();
-                    lp.set_name(name.clone());
-                    lp.set_value(value.clone());
-                    pairs.push(lp);
+                    push(name, value);
                 }
             }
         }
@@ -248,6 +245,17 @@ impl Counter {
         })
     }
 
+    pub(crate) fn register(
+        registry: &prometheus::Registry,
+        name: &str,
+        help: &str,
+        count: usize,
+    ) -> prometheus::Result<Self> {
+        let c = Self::new(name, help, count)?;
+        registry.register(Box::new(c.clone()))?;
+        Ok(c)
+    }
+
     #[inline]
     pub fn inc(&self) {
         self.inc_by(1);
@@ -279,95 +287,82 @@ impl Counter {
     }
 }
 
-impl Collector for Counter {
-    fn desc(&self) -> Vec<&Desc> {
-        vec![self.desc.as_ref()]
-    }
-
-    fn collect(&self) -> Vec<MetricFamily> {
-        let mut family = MetricFamily::default();
-        family.set_name(self.desc.fq_name.clone());
-        family.set_help(self.desc.help.clone());
-        family.set_field_type(MetricType::COUNTER);
-        let total = self.get();
-        let mut counter = proto::Counter::default();
-        counter.set_value(total as f64);
-        let mut metric = Metric::default();
-        metric.set_label(self.desc.const_label_pairs.clone());
-        metric.set_counter(counter);
-        family.set_metric(vec![metric]);
-        vec![family]
-    }
+fn metric_family(desc: &Desc, ty: MetricType, metrics: Vec<Metric>) -> Vec<MetricFamily> {
+    let mut family = MetricFamily::default();
+    family.set_name(desc.fq_name.clone());
+    family.set_help(desc.help.clone());
+    family.set_field_type(ty);
+    family.set_metric(metrics);
+    vec![family]
 }
 
-type CounterMap = HashMap<u64, Bucket<Arc<[CounterShard]>>, IdentityBuildHasher>;
+type ShardTable<S> = HashMap<u64, Bucket<Arc<[S]>>, IdentityBuildHasher>;
 
-struct CounterVecInner {
+struct ShardedMap<S> {
     desc: Arc<Desc>,
     count: usize,
     seed: u64,
-    entries: ArcSwap<CounterMap>,
+    entries: ArcSwap<ShardTable<S>>,
     write_lock: Mutex<()>,
 }
 
-#[derive(Clone)]
-pub struct CounterVec {
-    inner: Arc<CounterVecInner>,
-}
-
-impl CounterVec {
-    pub fn new(opts: Opts, labels: &[&str], count: usize) -> prometheus::Result<Self> {
-        let proto_vec = prometheus::IntCounterVec::new(opts, labels)?;
-        let desc = Arc::new(proto_vec.desc().into_iter().next().unwrap().clone());
-        Ok(Self {
-            inner: Arc::new(CounterVecInner {
-                desc,
-                count: count.max(1),
-                seed: rand::random::<u64>() | 1,
-                entries: ArcSwap::from_pointee(HashMap::with_hasher(IdentityBuildHasher)),
-                write_lock: Mutex::new(()),
-            }),
-        })
+impl<S> ShardedMap<S> {
+    fn new(desc: Arc<Desc>, count: usize) -> Self {
+        Self {
+            desc,
+            count: count.max(1),
+            seed: rand::random::<u64>() | 1,
+            entries: ArcSwap::from_pointee(HashMap::with_hasher(IdentityBuildHasher)),
+            write_lock: Mutex::new(()),
+        }
     }
 
     #[inline]
-    fn get_or_insert(&self, labels: &[&str]) -> Arc<[CounterShard]> {
+    fn get_or_insert(&self, labels: &[&str], make: impl Fn() -> S) -> Arc<[S]> {
         debug_assert_eq!(
             labels.len(),
-            self.inner.desc.variable_labels.len(),
+            self.desc.variable_labels.len(),
             "inconsistent label cardinality"
         );
-        let h = hash_labels(self.inner.seed, labels);
-        if let Some(bucket) = self.inner.entries.load().get(&h)
+        let h = hash_labels(self.seed, labels);
+        if let Some(bucket) = self.entries.load().get(&h)
             && let Some(shards) = bucket.find(labels)
         {
             return shards.clone();
         }
-        self.insert_slow(h, labels)
+        self.insert_slow(h, labels, make)
+    }
+
+    #[inline]
+    fn with_shard(&self, labels: &[&str], make: impl Fn() -> S, f: impl FnOnce(&S)) {
+        let h = hash_labels(self.seed, labels);
+        let map = self.entries.load();
+        if let Some(bucket) = map.get(&h)
+            && let Some(shards) = bucket.find(labels)
+        {
+            f(&shards[slot(self.count)]);
+            return;
+        }
+        drop(map);
+        let shards = self.insert_slow(h, labels, make);
+        f(&shards[slot(self.count)]);
     }
 
     #[cold]
-    fn insert_slow(&self, h: u64, labels: &[&str]) -> Arc<[CounterShard]> {
+    fn insert_slow(&self, h: u64, labels: &[&str], make: impl Fn() -> S) -> Arc<[S]> {
         assert_eq!(
             labels.len(),
-            self.inner.desc.variable_labels.len(),
+            self.desc.variable_labels.len(),
             "inconsistent label cardinality"
         );
-        let _guard = self
-            .inner
-            .write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.entries.load();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.entries.load();
         if let Some(bucket) = current.get(&h)
             && let Some(shards) = bucket.find(labels)
         {
             return shards.clone();
         }
-        let shards: Arc<[CounterShard]> = (0..self.inner.count)
-            .map(|_| CounterShard::new())
-            .collect::<Vec<_>>()
-            .into();
+        let shards: Arc<[S]> = (0..self.count).map(|_| make()).collect::<Vec<_>>().into();
         let mut next = (**current).clone();
         let key = LabelKey::from_slice(labels);
         match next.get_mut(&h) {
@@ -376,34 +371,91 @@ impl CounterVec {
                 next.insert(h, Bucket::Single(key, shards.clone()));
             }
         }
-        self.inner.entries.store(Arc::new(next));
+        self.entries.store(Arc::new(next));
         shards
+    }
+
+    fn collect_family(
+        &self,
+        ty: MetricType,
+        fill: impl Fn(&[S], &mut Metric),
+    ) -> Vec<MetricFamily> {
+        let entries = self.entries.load();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut sorted: BTreeMap<&LabelKey, &Arc<[S]>> = BTreeMap::new();
+        for bucket in entries.values() {
+            bucket.for_each(|k, v| {
+                sorted.insert(k, v);
+            });
+        }
+        let mut metrics = Vec::with_capacity(sorted.len());
+        for (labels, shards) in sorted {
+            let mut pairs = self.desc.const_label_pairs.clone();
+            labels.push_label_pairs(&self.desc.variable_labels, &mut pairs);
+            let mut metric = Metric::default();
+            metric.set_label(pairs);
+            fill(shards, &mut metric);
+            metrics.push(metric);
+        }
+        metric_family(&self.desc, ty, metrics)
+    }
+}
+
+impl Collector for Counter {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![self.desc.as_ref()]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let mut counter = proto::Counter::default();
+        counter.set_value(self.get() as f64);
+        let mut metric = Metric::default();
+        metric.set_label(self.desc.const_label_pairs.clone());
+        metric.set_counter(counter);
+        metric_family(&self.desc, MetricType::COUNTER, vec![metric])
+    }
+}
+
+#[derive(Clone)]
+pub struct CounterVec {
+    inner: Arc<ShardedMap<CounterShard>>,
+}
+
+impl CounterVec {
+    pub fn new(opts: Opts, labels: &[&str], count: usize) -> prometheus::Result<Self> {
+        let proto_vec = prometheus::IntCounterVec::new(opts, labels)?;
+        let desc = Arc::new(proto_vec.desc().into_iter().next().unwrap().clone());
+        Ok(Self {
+            inner: Arc::new(ShardedMap::new(desc, count)),
+        })
+    }
+
+    pub(crate) fn register(
+        registry: &prometheus::Registry,
+        name: &str,
+        help: &str,
+        labels: &[&str],
+        count: usize,
+    ) -> prometheus::Result<Self> {
+        let c = Self::new(Opts::new(name, help), labels, count)?;
+        registry.register(Box::new(c.clone()))?;
+        Ok(c)
     }
 
     pub fn with_label_values(&self, labels: &[&str]) -> Counter {
         Counter {
             desc: self.inner.desc.clone(),
-            shards: self.get_or_insert(labels),
+            shards: self.inner.get_or_insert(labels, CounterShard::new),
         }
     }
 
     #[inline]
     pub fn inc_with_label_values(&self, labels: &[&str]) {
-        let h = hash_labels(self.inner.seed, labels);
-        let map = self.inner.entries.load();
-        if let Some(bucket) = map.get(&h)
-            && let Some(shards) = bucket.find(labels)
-        {
-            shards[slot(self.inner.count)]
-                .0
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        drop(map);
-        let shards = self.insert_slow(h, labels);
-        shards[slot(self.inner.count)]
-            .0
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.with_shard(labels, CounterShard::new, |s| {
+            s.0.fetch_add(1, Ordering::Relaxed);
+        });
     }
 }
 
@@ -413,36 +465,15 @@ impl Collector for CounterVec {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let entries = self.inner.entries.load();
-        if entries.is_empty() {
-            return Vec::new();
-        }
-        let mut sorted: BTreeMap<&LabelKey, &Arc<[CounterShard]>> = BTreeMap::new();
-        for bucket in entries.values() {
-            bucket.for_each(|k, v| {
-                sorted.insert(k, v);
-            });
-        }
-        let mut family = MetricFamily::default();
-        family.set_name(self.inner.desc.fq_name.clone());
-        family.set_help(self.inner.desc.help.clone());
-        family.set_field_type(MetricType::COUNTER);
-        let mut metrics = Vec::with_capacity(sorted.len());
-        for (labels, shards) in sorted {
-            let total: u64 = shards
-                .iter()
-                .fold(0u64, |acc, s| acc.wrapping_add(s.0.load(Ordering::Relaxed)));
-            let mut pairs = self.inner.desc.const_label_pairs.clone();
-            labels.push_label_pairs(&self.inner.desc.variable_labels, &mut pairs);
-            let mut counter = proto::Counter::default();
-            counter.set_value(total as f64);
-            let mut metric = Metric::default();
-            metric.set_label(pairs);
-            metric.set_counter(counter);
-            metrics.push(metric);
-        }
-        family.set_metric(metrics);
-        vec![family]
+        self.inner
+            .collect_family(MetricType::COUNTER, |shards, metric| {
+                let total: u64 = shards
+                    .iter()
+                    .fold(0u64, |acc, s| acc.wrapping_add(s.0.load(Ordering::Relaxed)));
+                let mut counter = proto::Counter::default();
+                counter.set_value(total as f64);
+                metric.set_counter(counter);
+            })
     }
 }
 
@@ -515,6 +546,19 @@ impl HistBuckets {
     }
 }
 
+#[inline(always)]
+fn bucket_index<T: PartialOrd + Copy>(bounds: &[T], value: T) -> usize {
+    if bounds.len() <= INLINE_BUCKETS {
+        let mut i = 0usize;
+        for &b in bounds {
+            i += usize::from(value > b);
+        }
+        i
+    } else {
+        bounds.partition_point(|&b| b < value)
+    }
+}
+
 /// Cache-line-isolated per-shard histogram core with inline buckets for zero extra indirection.
 #[repr(align(128))]
 struct HistCore {
@@ -574,15 +618,7 @@ impl HistCore {
         // Integer-only branchless bucket classification for all durations < 1_000_000s (~11.5 days).
         if meta.all_bounds_exact_ns && ns < 1_000_000_000_000_000 {
             let ns64 = ns as u64;
-            let idx = if meta.bounds_ns.len() <= INLINE_BUCKETS {
-                let mut i = 0usize;
-                for &b in meta.bounds_ns.iter() {
-                    i += usize::from(ns64 > b);
-                }
-                i
-            } else {
-                meta.bounds_ns.partition_point(|&b| b < ns64)
-            };
+            let idx = bucket_index(&meta.bounds_ns, ns64);
             let buckets = self.buckets.as_slice(meta.bounds.len() + 1);
             buckets[idx].fetch_add(1, Ordering::Relaxed);
             if ns64 != 0 {
@@ -601,14 +637,8 @@ impl HistCore {
         let bounds = &self.meta.bounds;
         let idx = if !bounds.is_empty() && value <= bounds[0] {
             0
-        } else if bounds.len() <= INLINE_BUCKETS {
-            let mut i = 0usize;
-            for &b in bounds.iter() {
-                i += usize::from(value > b);
-            }
-            i
         } else {
-            bounds.partition_point(|b| *b < value)
+            bucket_index(bounds, value)
         };
         let buckets = self.buckets.as_slice(bounds.len() + 1);
         buckets[idx].fetch_add(1, Ordering::Relaxed);
@@ -725,6 +755,16 @@ impl Histogram {
         })
     }
 
+    pub(crate) fn register(
+        registry: &prometheus::Registry,
+        opts: HistogramOpts,
+        count: usize,
+    ) -> prometheus::Result<Self> {
+        let h = Self::with_opts(opts, count)?;
+        registry.register(Box::new(h.clone()))?;
+        Ok(h)
+    }
+
     #[inline]
     pub fn observe(&self, value: f64) {
         self.shards[slot(self.shards.len())].observe(value);
@@ -755,28 +795,17 @@ impl Collector for Histogram {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let mut family = MetricFamily::default();
-        family.set_name(self.desc.fq_name.clone());
-        family.set_help(self.desc.help.clone());
-        family.set_field_type(MetricType::HISTOGRAM);
         let hist = merge_hist_cores(&self.shards[0].meta.bounds, self.shards.iter());
         let mut metric = Metric::default();
         metric.set_label(self.desc.const_label_pairs.clone());
         metric.set_histogram(hist);
-        family.set_metric(vec![metric]);
-        vec![family]
+        metric_family(&self.desc, MetricType::HISTOGRAM, vec![metric])
     }
 }
 
-type HistogramMap = HashMap<u64, Bucket<Arc<[HistCore]>>, IdentityBuildHasher>;
-
 struct HistogramVecInner {
-    desc: Arc<Desc>,
+    map: ShardedMap<HistCore>,
     meta: Arc<HistMeta>,
-    count: usize,
-    seed: u64,
-    entries: ArcSwap<HistogramMap>,
-    write_lock: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -791,121 +820,57 @@ impl HistogramVec {
         let meta = HistMeta::new(normalize_buckets(&opts));
         Ok(Self {
             inner: Arc::new(HistogramVecInner {
-                desc,
+                map: ShardedMap::new(desc, count),
                 meta,
-                count: count.max(1),
-                seed: rand::random::<u64>() | 1,
-                entries: ArcSwap::from_pointee(HashMap::with_hasher(IdentityBuildHasher)),
-                write_lock: Mutex::new(()),
             }),
         })
     }
 
-    #[inline]
-    fn get_or_insert(&self, labels: &[&str]) -> Arc<[HistCore]> {
-        debug_assert_eq!(
-            labels.len(),
-            self.inner.desc.variable_labels.len(),
-            "inconsistent label cardinality"
-        );
-        let h = hash_labels(self.inner.seed, labels);
-        if let Some(bucket) = self.inner.entries.load().get(&h)
-            && let Some(shards) = bucket.find(labels)
-        {
-            return shards.clone();
-        }
-        self.insert_slow(h, labels)
-    }
-
-    #[cold]
-    fn insert_slow(&self, h: u64, labels: &[&str]) -> Arc<[HistCore]> {
-        assert_eq!(
-            labels.len(),
-            self.inner.desc.variable_labels.len(),
-            "inconsistent label cardinality"
-        );
-        let _guard = self
-            .inner
-            .write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.entries.load();
-        if let Some(bucket) = current.get(&h)
-            && let Some(shards) = bucket.find(labels)
-        {
-            return shards.clone();
-        }
-        let shards: Arc<[HistCore]> = (0..self.inner.count)
-            .map(|_| HistCore::new(self.inner.meta.clone()))
-            .collect::<Vec<_>>()
-            .into();
-        let mut next = (**current).clone();
-        let key = LabelKey::from_slice(labels);
-        match next.get_mut(&h) {
-            Some(bucket) => bucket.insert(key, shards.clone()),
-            None => {
-                next.insert(h, Bucket::Single(key, shards.clone()));
-            }
-        }
-        self.inner.entries.store(Arc::new(next));
-        shards
+    pub(crate) fn register(
+        registry: &prometheus::Registry,
+        name: &str,
+        help: &str,
+        labels: &[&str],
+        count: usize,
+    ) -> prometheus::Result<Self> {
+        let h = Self::new(HistogramOpts::new(name, help), labels, count)?;
+        registry.register(Box::new(h.clone()))?;
+        Ok(h)
     }
 
     pub fn with_label_values(&self, labels: &[&str]) -> Histogram {
         Histogram {
-            desc: self.inner.desc.clone(),
-            shards: self.get_or_insert(labels),
+            desc: self.inner.map.desc.clone(),
+            shards: self
+                .inner
+                .map
+                .get_or_insert(labels, || HistCore::new(self.inner.meta.clone())),
         }
     }
 
     #[inline]
     pub fn observe_with_label_values(&self, labels: &[&str], value: f64) {
-        let h = hash_labels(self.inner.seed, labels);
-        let map = self.inner.entries.load();
-        if let Some(bucket) = map.get(&h)
-            && let Some(shards) = bucket.find(labels)
-        {
-            shards[slot(self.inner.count)].observe(value);
-            return;
-        }
-        drop(map);
-        let shards = self.insert_slow(h, labels);
-        shards[slot(self.inner.count)].observe(value);
+        self.inner.map.with_shard(
+            labels,
+            || HistCore::new(self.inner.meta.clone()),
+            |core| {
+                core.observe(value);
+            },
+        );
     }
 }
 
 impl Collector for HistogramVec {
     fn desc(&self) -> Vec<&Desc> {
-        vec![self.inner.desc.as_ref()]
+        vec![self.inner.map.desc.as_ref()]
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let entries = self.inner.entries.load();
-        if entries.is_empty() {
-            return Vec::new();
-        }
-        let mut sorted: BTreeMap<&LabelKey, &Arc<[HistCore]>> = BTreeMap::new();
-        for bucket in entries.values() {
-            bucket.for_each(|k, v| {
-                sorted.insert(k, v);
-            });
-        }
-        let mut family = MetricFamily::default();
-        family.set_name(self.inner.desc.fq_name.clone());
-        family.set_help(self.inner.desc.help.clone());
-        family.set_field_type(MetricType::HISTOGRAM);
-        let mut metrics = Vec::with_capacity(sorted.len());
-        for (labels, cores) in sorted {
-            let hist = merge_hist_cores(&self.inner.meta.bounds, cores.iter());
-            let mut pairs = self.inner.desc.const_label_pairs.clone();
-            labels.push_label_pairs(&self.inner.desc.variable_labels, &mut pairs);
-            let mut metric = Metric::default();
-            metric.set_label(pairs);
-            metric.set_histogram(hist);
-            metrics.push(metric);
-        }
-        family.set_metric(metrics);
-        vec![family]
+        self.inner
+            .map
+            .collect_family(MetricType::HISTOGRAM, |cores, metric| {
+                metric.set_histogram(merge_hist_cores(&self.inner.meta.bounds, cores.iter()));
+            })
     }
 }
 

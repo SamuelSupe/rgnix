@@ -156,12 +156,13 @@ impl Policy {
         out
     }
 
-    fn write_uri_escaped(&self, out: &mut String, value: &str) {
+    #[inline]
+    fn write_uri_with(&self, out: &mut String, value: &str, esc: fn(&mut String, &str)) {
         let Some((path, query)) = value.split_once('?') else {
-            write_str_escaped(out, value);
+            esc(out, value);
             return;
         };
-        write_str_escaped(out, path);
+        esc(out, path);
         if !self.query {
             return;
         }
@@ -172,10 +173,10 @@ impl Policy {
             }
             let key = pair.split_once('=').map_or(pair, |p| p.0);
             if self.should_redact_key(key) {
-                write_str_escaped(out, key);
+                esc(out, key);
                 out.push_str("=[REDACTED]");
             } else {
-                write_str_escaped(out, pair);
+                esc(out, pair);
             }
         }
     }
@@ -213,41 +214,29 @@ impl Policy {
             return value.to_string();
         }
         let mut out = String::with_capacity(384);
-        write_value_escaped(&mut out, &value["client"]);
-        out.push_str(" - - [");
-        write_value_escaped(&mut out, &value["timestamp"]);
-        out.push_str("] \"");
-        write_value_escaped(&mut out, &value["method"]);
-        out.push(' ');
-        write_value_escaped(&mut out, &value["uri"]);
-        out.push(' ');
-        write_value_escaped(&mut out, &value["protocol"]);
-        out.push_str("\" ");
-        write_value_escaped(&mut out, &value["status"]);
-        out.push(' ');
-        write_value_escaped(&mut out, &value["bytes"]);
-        out.push_str(" \"");
-        write_value_escaped(&mut out, &value["referer"]);
-        out.push_str("\" \"");
-        write_value_escaped(&mut out, &value["user_agent"]);
-        out.push_str("\" route=\"");
-        write_value_escaped(&mut out, &value["route"]);
-        out.push_str("\" backend=\"");
-        write_value_escaped(&mut out, &value["backend"]);
-        out.push_str("\" upstream=\"");
-        write_value_escaped(&mut out, &value["upstream"]);
-        out.push_str("\" config=\"");
-        write_value_escaped(&mut out, &value["config"]);
-        out.push_str("\" trace_id=\"");
-        write_value_escaped(&mut out, &value["trace_id"]);
-        out.push_str("\" span_id=\"");
-        write_value_escaped(&mut out, &value["span_id"]);
-        out.push_str("\" parent_span_id=\"");
-        write_value_escaped(&mut out, &value["parent_span_id"]);
-        out.push_str("\" upstream_span_id=\"");
-        write_value_escaped(&mut out, &value["upstream_span_id"]);
-        out.push_str("\" trace_sampled=");
-        write_value_escaped(&mut out, &value["trace_sampled"]);
+        for (prefix, key) in [
+            ("", "client"),
+            (" - - [", "timestamp"),
+            ("] \"", "method"),
+            (" ", "uri"),
+            (" ", "protocol"),
+            ("\" ", "status"),
+            (" ", "bytes"),
+            (" \"", "referer"),
+            ("\" \"", "user_agent"),
+            ("\" route=\"", "route"),
+            ("\" backend=\"", "backend"),
+            ("\" upstream=\"", "upstream"),
+            ("\" config=\"", "config"),
+            ("\" trace_id=\"", "trace_id"),
+            ("\" span_id=\"", "span_id"),
+            ("\" parent_span_id=\"", "parent_span_id"),
+            ("\" upstream_span_id=\"", "upstream_span_id"),
+            ("\" trace_sampled=", "trace_sampled"),
+        ] {
+            out.push_str(prefix);
+            write_value_escaped(&mut out, &value[key]);
+        }
         out
     }
 
@@ -256,7 +245,7 @@ impl Policy {
     /// alphabetical key order without intermediate `Value` or URI allocations.
     pub(crate) fn render_json(&self, f: &AccessJsonFields<'_>) -> String {
         let client_str = if self.client { f.client } else { "-" };
-        let cap = (512).max(
+        let cap = 512usize.max(
             384 + f.timestamp.len()
                 + client_str.len()
                 + f.method.len()
@@ -274,65 +263,22 @@ impl Policy {
         let mut out = String::with_capacity(cap);
         out.push('{');
         if self.fields.is_empty() {
-            macro_rules! raw_str {
-                ($prefix:expr, $val:expr) => {{
-                    out.push_str($prefix);
-                    write_json_str_escaped(&mut out, $val);
-                    out.push('"');
-                }};
-            }
-            raw_str!("\"backend\":\"", f.backend);
-            out.push_str(",\"bytes\":");
-            push_usize(&mut out, f.bytes);
-            raw_str!(",\"client\":\"", client_str);
-            raw_str!(",\"config\":\"", f.config);
-            raw_str!(",\"exp_id\":\"", f.exp_id);
-            out.push_str(",\"grpc_status\":");
-            match f.grpc_status {
-                Some(code) => push_usize(&mut out, usize::from(code)),
-                None => out.push_str("null"),
-            }
-            raw_str!(",\"method\":\"", f.method);
-            raw_str!(",\"pair_id\":\"", f.pair_id);
-            raw_str!(",\"parent_span_id\":\"", f.parent_span_id);
-            raw_str!(",\"protocol\":\"", f.protocol);
-            out.push_str(",\"referer\":\"");
-            if !self.referer {
-                out.push('-');
-            } else {
-                self.write_uri_json_escaped(&mut out, f.referer);
-            }
-            out.push('"');
-            raw_str!(",\"route\":\"", f.route);
-            raw_str!(",\"script_decision\":\"", f.script_decision);
-            raw_str!(",\"script_reason\":\"", f.script_reason);
-            raw_str!(",\"service_version\":\"", f.service_version);
-            raw_str!(",\"span_id\":\"", f.span_id);
-            raw_str!(",\"ssl_cipher\":\"", f.ssl_cipher);
-            raw_str!(",\"ssl_curve\":\"", f.ssl_curve);
-            raw_str!(",\"ssl_protocol\":\"", f.ssl_protocol);
-            out.push_str(",\"status\":");
-            push_usize(&mut out, usize::from(f.status));
-            raw_str!(",\"timestamp\":\"", f.timestamp);
-            raw_str!(",\"trace_id\":\"", f.trace_id);
-            out.push_str(if f.trace_sampled {
-                ",\"trace_sampled\":true"
-            } else {
-                ",\"trace_sampled\":false"
-            });
-            raw_str!(",\"traffic_type\":\"", f.traffic_type);
-            raw_str!(",\"upstream\":\"", f.upstream);
-            raw_str!(",\"upstream_span_id\":\"", f.upstream_span_id);
-            out.push_str(",\"uri\":\"");
-            self.write_uri_json_escaped(&mut out, f.uri);
-            out.push('"');
-            raw_str!(",\"user_agent\":\"", f.user_agent);
-            raw_str!(",\"variant\":\"", f.variant);
-            out.push('}');
-            return out;
+            self.render_json_inner::<false>(f, client_str, &mut out);
+        } else {
+            self.render_json_inner::<true>(f, client_str, &mut out);
         }
+        out.push('}');
+        out
+    }
 
-        let include = |key: &str| self.fields.iter().any(|allowed| allowed == key);
+    #[inline(always)]
+    fn render_json_inner<const FILTERED: bool>(
+        &self,
+        f: &AccessJsonFields<'_>,
+        client_str: &str,
+        out: &mut String,
+    ) {
+        let include = |key: &str| !FILTERED || self.fields.iter().any(|allowed| allowed == key);
         macro_rules! field_prefix {
             ($key:expr) => {{
                 if out.len() > 1 {
@@ -343,101 +289,79 @@ impl Policy {
                 out.push_str("\":");
             }};
         }
-        macro_rules! str_field {
-            ($key:expr, $val:expr) => {
-                if include($key) {
-                    field_prefix!($key);
-                    out.push('"');
-                    write_json_str_escaped(&mut out, $val);
-                    out.push('"');
+        macro_rules! str_fields {
+            ($($key:expr => $val:expr),+ $(,)?) => {
+                for (key, val) in [$(($key, $val)),+] {
+                    if include(key) {
+                        field_prefix!(key);
+                        out.push('"');
+                        write_json_str_escaped(out, val);
+                        out.push('"');
+                    }
                 }
             };
         }
 
-        str_field!("backend", f.backend);
+        str_fields!("backend" => f.backend);
         if include("bytes") {
             field_prefix!("bytes");
-            push_usize(&mut out, f.bytes);
+            push_usize(out, f.bytes);
         }
-        str_field!("client", client_str);
-        str_field!("config", f.config);
-        str_field!("exp_id", f.exp_id);
+        str_fields!("client" => client_str, "config" => f.config, "exp_id" => f.exp_id);
         if include("grpc_status") {
             field_prefix!("grpc_status");
             match f.grpc_status {
-                Some(code) => push_usize(&mut out, usize::from(code)),
+                Some(code) => push_usize(out, usize::from(code)),
                 None => out.push_str("null"),
             }
         }
-        str_field!("method", f.method);
-        str_field!("pair_id", f.pair_id);
-        str_field!("parent_span_id", f.parent_span_id);
-        str_field!("protocol", f.protocol);
+        str_fields!(
+            "method" => f.method,
+            "pair_id" => f.pair_id,
+            "parent_span_id" => f.parent_span_id,
+            "protocol" => f.protocol,
+        );
         if include("referer") {
             field_prefix!("referer");
             out.push('"');
             if !self.referer {
                 out.push('-');
             } else {
-                self.write_uri_json_escaped(&mut out, f.referer);
+                self.write_uri_with(out, f.referer, write_json_str_escaped);
             }
             out.push('"');
         }
-        str_field!("route", f.route);
-        str_field!("script_decision", f.script_decision);
-        str_field!("script_reason", f.script_reason);
-        str_field!("service_version", f.service_version);
-        str_field!("span_id", f.span_id);
-        str_field!("ssl_cipher", f.ssl_cipher);
-        str_field!("ssl_curve", f.ssl_curve);
-        str_field!("ssl_protocol", f.ssl_protocol);
+        str_fields!(
+            "route" => f.route,
+            "script_decision" => f.script_decision,
+            "script_reason" => f.script_reason,
+            "service_version" => f.service_version,
+            "span_id" => f.span_id,
+            "ssl_cipher" => f.ssl_cipher,
+            "ssl_curve" => f.ssl_curve,
+            "ssl_protocol" => f.ssl_protocol,
+        );
         if include("status") {
             field_prefix!("status");
-            push_usize(&mut out, usize::from(f.status));
+            push_usize(out, usize::from(f.status));
         }
-        str_field!("timestamp", f.timestamp);
-        str_field!("trace_id", f.trace_id);
+        str_fields!("timestamp" => f.timestamp, "trace_id" => f.trace_id);
         if include("trace_sampled") {
             field_prefix!("trace_sampled");
             out.push_str(if f.trace_sampled { "true" } else { "false" });
         }
-        str_field!("traffic_type", f.traffic_type);
-        str_field!("upstream", f.upstream);
-        str_field!("upstream_span_id", f.upstream_span_id);
+        str_fields!(
+            "traffic_type" => f.traffic_type,
+            "upstream" => f.upstream,
+            "upstream_span_id" => f.upstream_span_id,
+        );
         if include("uri") {
             field_prefix!("uri");
             out.push('"');
-            self.write_uri_json_escaped(&mut out, f.uri);
+            self.write_uri_with(out, f.uri, write_json_str_escaped);
             out.push('"');
         }
-        str_field!("user_agent", f.user_agent);
-        str_field!("variant", f.variant);
-        out.push('}');
-        out
-    }
-
-    fn write_uri_json_escaped(&self, out: &mut String, value: &str) {
-        let Some((path, query)) = value.split_once('?') else {
-            write_json_str_escaped(out, value);
-            return;
-        };
-        write_json_str_escaped(out, path);
-        if !self.query {
-            return;
-        }
-        out.push('?');
-        for (idx, pair) in query.split('&').enumerate() {
-            if idx > 0 {
-                out.push('&');
-            }
-            let key = pair.split_once('=').map_or(pair, |p| p.0);
-            if self.should_redact_key(key) {
-                write_json_str_escaped(out, key);
-                out.push_str("=[REDACTED]");
-            } else {
-                write_json_str_escaped(out, pair);
-            }
-        }
+        str_fields!("user_agent" => f.user_agent, "variant" => f.variant);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -487,7 +411,7 @@ impl Policy {
         out.push_str("] \"");
         write_str_escaped(&mut out, method);
         out.push(' ');
-        self.write_uri_escaped(&mut out, uri);
+        self.write_uri_with(&mut out, uri, write_str_escaped);
         out.push(' ');
         write_str_escaped(&mut out, protocol);
         out.push_str("\" ");
@@ -498,26 +422,22 @@ impl Policy {
         if !self.referer {
             out.push('-');
         } else {
-            self.write_uri_escaped(&mut out, referer);
+            self.write_uri_with(&mut out, referer, write_str_escaped);
         }
-        out.push_str("\" \"");
-        write_str_escaped(&mut out, user_agent);
-        out.push_str("\" route=\"");
-        write_str_escaped(&mut out, route);
-        out.push_str("\" backend=\"");
-        write_str_escaped(&mut out, backend);
-        out.push_str("\" upstream=\"");
-        write_str_escaped(&mut out, upstream);
-        out.push_str("\" config=\"");
-        write_str_escaped(&mut out, config);
-        out.push_str("\" trace_id=\"");
-        write_str_escaped(&mut out, trace_id);
-        out.push_str("\" span_id=\"");
-        write_str_escaped(&mut out, span_id);
-        out.push_str("\" parent_span_id=\"");
-        write_str_escaped(&mut out, parent_span_id);
-        out.push_str("\" upstream_span_id=\"");
-        write_str_escaped(&mut out, upstream_span_id);
+        for (prefix, val) in [
+            ("\" \"", user_agent),
+            ("\" route=\"", route),
+            ("\" backend=\"", backend),
+            ("\" upstream=\"", upstream),
+            ("\" config=\"", config),
+            ("\" trace_id=\"", trace_id),
+            ("\" span_id=\"", span_id),
+            ("\" parent_span_id=\"", parent_span_id),
+            ("\" upstream_span_id=\"", upstream_span_id),
+        ] {
+            out.push_str(prefix);
+            write_str_escaped(&mut out, val);
+        }
         out.push_str("\" trace_sampled=");
         out.push_str(if trace_sampled { "true" } else { "false" });
         out
@@ -646,51 +566,107 @@ mod tests {
                 referer,
                 ..Policy::default()
             };
-            let uri = "/orders?page=2&token=s3cr3t&api%5Fkey=k123&q=a\"b\\c\n";
-            let ref_uri = "https://app.example.com/x?password=pw&ok=1";
-            let ua = "Agent \"quoted\" \\test\x07";
-            let direct = policy.render_combined(
-                "25/Dec/2026:12:00:00 +0000",
-                "203.0.113.10",
-                "GET",
-                uri,
-                "HTTP/1.1",
-                200,
-                123456,
-                ref_uri,
-                ua,
-                "route-1",
-                "backend-1",
-                "10.0.0.1:8080",
-                "deadbeef",
-                "4bf92f3577b34da6a3ce929d0e0e4736",
-                "00f067aa0ba902b7",
-                "-",
-                "11f067aa0ba902b8",
-                true,
+            let f = sample_fields(
+                "/orders?page=2&token=s3cr3t&api%5Fkey=k123&q=a\"b\\c\n",
+                "https://app.example.com/x?password=pw&ok=1",
+                "Agent \"quoted\" \\test\x07",
+                None,
             );
-            let via_value = policy.render(json!({
-                "timestamp": "25/Dec/2026:12:00:00 +0000",
-                "client": "203.0.113.10",
-                "method": "GET",
-                "uri": uri,
-                "protocol": "HTTP/1.1",
-                "status": 200,
-                "bytes": 123456,
-                "referer": ref_uri,
-                "user_agent": ua,
-                "route": "route-1",
-                "backend": "backend-1",
-                "upstream": "10.0.0.1:8080",
-                "config": "deadbeef",
-                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-                "span_id": "00f067aa0ba902b7",
-                "parent_span_id": "-",
-                "upstream_span_id": "11f067aa0ba902b8",
-                "trace_sampled": true,
-            }));
-            assert_eq!(direct, via_value);
+            let direct = policy.render_combined(
+                f.timestamp,
+                f.client,
+                f.method,
+                f.uri,
+                f.protocol,
+                f.status,
+                f.bytes,
+                f.referer,
+                f.user_agent,
+                f.route,
+                f.backend,
+                f.upstream,
+                f.config,
+                f.trace_id,
+                f.span_id,
+                f.parent_span_id,
+                f.upstream_span_id,
+                f.trace_sampled,
+            );
+            assert_eq!(direct, policy.render(fields_to_json(&f)));
         }
+    }
+
+    fn sample_fields<'a>(
+        uri: &'a str,
+        referer: &'a str,
+        user_agent: &'a str,
+        grpc_status: Option<u16>,
+    ) -> AccessJsonFields<'a> {
+        AccessJsonFields {
+            timestamp: "25/Dec/2026:12:00:00 +0000",
+            client: "203.0.113.10",
+            method: "GET",
+            uri,
+            protocol: "HTTP/1.1",
+            status: 200,
+            bytes: 123456,
+            referer,
+            user_agent,
+            route: "route-1",
+            backend: "backend-1",
+            upstream: "10.0.0.1:8080",
+            config: "deadbeef",
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id: "00f067aa0ba902b7",
+            parent_span_id: "-",
+            upstream_span_id: "11f067aa0ba902b8",
+            trace_sampled: true,
+            grpc_status,
+            ssl_protocol: "TLSv1.3",
+            ssl_cipher: "TLS_AES_128_GCM_SHA256",
+            ssl_curve: "X25519MLKEM768",
+            traffic_type: "primary",
+            variant: "v2",
+            service_version: "2.1.1",
+            exp_id: "exp-1",
+            pair_id: "pair-1",
+            script_decision: "pass",
+            script_reason: "ok\"\\line\n",
+        }
+    }
+
+    fn fields_to_json(f: &AccessJsonFields<'_>) -> Value {
+        json!({
+            "timestamp": f.timestamp,
+            "client": f.client,
+            "method": f.method,
+            "uri": f.uri,
+            "protocol": f.protocol,
+            "status": f.status,
+            "bytes": f.bytes,
+            "referer": f.referer,
+            "user_agent": f.user_agent,
+            "route": f.route,
+            "backend": f.backend,
+            "upstream": f.upstream,
+            "config": f.config,
+            "trace_id": f.trace_id,
+            "span_id": f.span_id,
+            "parent_span_id": f.parent_span_id,
+            "upstream_span_id": f.upstream_span_id,
+            "trace_sampled": f.trace_sampled,
+            "grpc_status": f.grpc_status,
+            "ssl_protocol": f.ssl_protocol,
+            "ssl_cipher": f.ssl_cipher,
+            "ssl_curve": f.ssl_curve,
+            "traffic_type": f.traffic_type,
+            "variant": f.variant,
+            "service_version": f.service_version,
+            "exp_id": f.exp_id,
+            "pair_id": f.pair_id,
+            "script_decision": f.script_decision,
+            "script_reason": f.script_reason,
+        })
     }
 
     #[test]
@@ -720,72 +696,13 @@ mod tests {
                 fields,
                 ..Policy::default()
             };
-            let uri = "/orders?page=2&token=s3cr3t&api%5Fkey=k123&q=a\"b\\c\n\x01";
-            let ref_uri = "https://app.example.com/x?password=pw&ok=1";
-            let ua = "Agent \"quoted\" \\test\t\x07";
-            let direct = policy.render_json(&AccessJsonFields {
-                timestamp: "25/Dec/2026:12:00:00 +0000",
-                client: "203.0.113.10",
-                method: "GET",
-                uri,
-                protocol: "HTTP/1.1",
-                status: 200,
-                bytes: 123456,
-                referer: ref_uri,
-                user_agent: ua,
-                route: "route-1",
-                backend: "backend-1",
-                upstream: "10.0.0.1:8080",
-                config: "deadbeef",
-                trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
-                span_id: "00f067aa0ba902b7",
-                parent_span_id: "-",
-                upstream_span_id: "11f067aa0ba902b8",
-                trace_sampled: true,
-                grpc_status: grpc,
-                ssl_protocol: "TLSv1.3",
-                ssl_cipher: "TLS_AES_128_GCM_SHA256",
-                ssl_curve: "X25519MLKEM768",
-                traffic_type: "primary",
-                variant: "v2",
-                service_version: "2.1.1",
-                exp_id: "exp-1",
-                pair_id: "pair-1",
-                script_decision: "pass",
-                script_reason: "ok\"\\line\n",
-            });
-            let via_value = policy.render(json!({
-                "timestamp": "25/Dec/2026:12:00:00 +0000",
-                "client": "203.0.113.10",
-                "method": "GET",
-                "uri": uri,
-                "protocol": "HTTP/1.1",
-                "status": 200,
-                "bytes": 123456,
-                "referer": ref_uri,
-                "user_agent": ua,
-                "route": "route-1",
-                "backend": "backend-1",
-                "upstream": "10.0.0.1:8080",
-                "config": "deadbeef",
-                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-                "span_id": "00f067aa0ba902b7",
-                "parent_span_id": "-",
-                "upstream_span_id": "11f067aa0ba902b8",
-                "trace_sampled": true,
-                "grpc_status": grpc,
-                "ssl_protocol": "TLSv1.3",
-                "ssl_cipher": "TLS_AES_128_GCM_SHA256",
-                "ssl_curve": "X25519MLKEM768",
-                "traffic_type": "primary",
-                "variant": "v2",
-                "service_version": "2.1.1",
-                "exp_id": "exp-1",
-                "pair_id": "pair-1",
-                "script_decision": "pass",
-                "script_reason": "ok\"\\line\n",
-            }));
-            assert_eq!(direct, via_value);
+            let f = sample_fields(
+                "/orders?page=2&token=s3cr3t&api%5Fkey=k123&q=a\"b\\c\n\x01",
+                "https://app.example.com/x?password=pw&ok=1",
+                "Agent \"quoted\" \\test\t\x07",
+                grpc,
+            );
+            assert_eq!(policy.render_json(&f), policy.render(fields_to_json(&f)));
         }
     }
 
@@ -808,37 +725,13 @@ mod tests {
         policy
             .validate_fields()
             .expect("experiment and script fields must be accepted by validate_fields");
-        let rendered = policy.render_json(&AccessJsonFields {
-            timestamp: "25/Dec/2026:12:00:00 +0000",
-            client: "127.0.0.1",
-            method: "GET",
-            uri: "/",
-            protocol: "HTTP/1.1",
-            status: 200,
-            bytes: 12,
-            referer: "-",
-            user_agent: "-",
-            route: "r1",
-            backend: "b1",
-            upstream: "127.0.0.1:80",
-            config: "abc",
-            trace_id: "-",
-            span_id: "-",
-            parent_span_id: "-",
-            upstream_span_id: "-",
-            trace_sampled: false,
-            grpc_status: None,
-            ssl_protocol: "-",
-            ssl_cipher: "-",
-            ssl_curve: "-",
-            traffic_type: "canary",
-            variant: "v2",
-            service_version: "2.1.1",
-            exp_id: "exp-42",
-            pair_id: "pair-7",
-            script_decision: "route",
-            script_reason: "matched",
-        });
+        let mut f = sample_fields("/", "-", "-", None);
+        f.traffic_type = "canary";
+        f.exp_id = "exp-42";
+        f.pair_id = "pair-7";
+        f.script_decision = "route";
+        f.script_reason = "matched";
+        let rendered = policy.render_json(&f);
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         let obj = parsed.as_object().unwrap();
         assert_eq!(obj.len(), 7);

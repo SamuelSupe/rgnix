@@ -86,6 +86,9 @@ static __always_inline u16 be16(const u8 *p) { return ((u16)p[0] << 8) | p[1]; }
 static __always_inline u32 be32(const u8 *p) {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
 }
+static __always_inline int is_ipv6_ext_hdr(u8 proto) {
+    return proto == 0 || proto == 43 || proto == 44 || proto == 51 || proto == 60;
+}
 struct ipv6_ext_ctx {
     struct xdp_md *xdp;
     struct packet *p;
@@ -98,7 +101,7 @@ struct ipv6_ext_ctx {
 static __always_inline long parse_ipv6_ext_step(struct ipv6_ext_ctx *st) {
     struct packet *p = st->p;
     u8 proto = p->protocol;
-    if (proto != 44 && proto != 51 && proto != 0 && proto != 43 && proto != 60) {
+    if (!is_ipv6_ext_hdr(proto)) {
         return 1;
     }
     struct xdp_md *ctx = st->xdp;
@@ -187,7 +190,7 @@ static __noinline int parse_ip(struct xdp_md *ctx, struct packet *p, u64 off, u3
             if (parse_ipv6_ext_step(&st)) break;
         }
         if (st.rc <= 0) return st.rc;
-        if (st.rc == 1 && (p->protocol == 0 || p->protocol == 43 || p->protocol == 60 || p->protocol == 51 || p->protocol == 44)) return -1;
+        if (st.rc == 1 && is_ipv6_ext_hdr(p->protocol)) return -1;
         p->l4_off = (u32)(off + st.adv);
         p->l4_avail = st.avail;
         return 1;
@@ -195,6 +198,21 @@ static __noinline int parse_ip(struct xdp_md *ctx, struct packet *p, u64 off, u3
     p->l4_off = (u32)off;
     return 2;
 }
+#define IS_VLAN(t) ((t) == 0x8100 || (t) == 0x88a8)
+#define STRIP_2_VLANS(base, end, off, type, len_ok) \
+    if (IS_VLAN(type)) { \
+        if (!(len_ok((off) + 4)) || (base) + (off) + 4 > (end)) return 0; \
+        (type) = be16((base) + (off) + 2); \
+        (off) += 4; \
+        if (IS_VLAN(type)) { \
+            if (!(len_ok((off) + 4)) || (base) + (off) + 4 > (end)) return 0; \
+            (type) = be16((base) + (off) + 2); \
+            (off) += 4; \
+        } \
+    } \
+    if (IS_VLAN(type)) return -1
+#define ALWAYS_OK(n) 1
+#define UDP_OK(n) (udp_len >= (n))
 static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 encap_mode, u16 vxlan_port) {
     u8 *data = (void *)(unsigned long)ctx->data;
     u8 *end = (void *)(unsigned long)ctx->data_end;
@@ -202,17 +220,7 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
     if (data + 14 > end) return 0;
     u16 type = be16(data + 12);
     u64 off = 14;
-    if (type == 0x8100 || type == 0x88a8) {
-        if (data + 18 > end) return 0;
-        type = be16(data + 16);
-        off = 18;
-        if (type == 0x8100 || type == 0x88a8) {
-            if (data + 22 > end) return 0;
-            type = be16(data + 20);
-            off = 22;
-        }
-    }
-    if (type == 0x8100 || type == 0x88a8) return -1;
+    STRIP_2_VLANS(data, end, off, type, ALWAYS_OK);
     p->l3_off = (u32)off;
     int rc = parse_ip(ctx, p, off, type);
     if (rc <= 0) return rc;
@@ -259,17 +267,7 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
                 if ((cursor[8] & 0x08) == 0) return 0;
                 u16 itype = be16(cursor + 28);
                 u64 inner_off = 30;
-                if (itype == 0x8100 || itype == 0x88a8) {
-                    if (udp_len < 34 || cursor + 34 > end) return 0;
-                    itype = be16(cursor + 32);
-                    inner_off = 34;
-                    if (itype == 0x8100 || itype == 0x88a8) {
-                        if (udp_len < 38 || cursor + 38 > end) return 0;
-                        itype = be16(cursor + 36);
-                        inner_off = 38;
-                    }
-                }
-                if (itype == 0x8100 || itype == 0x88a8) return -1;
+                STRIP_2_VLANS(cursor, end, inner_off, itype, UDP_OK);
                 if (itype == 0x0800 || itype == 0x86dd) {
                     inner_type = itype;
                     next_off = l4_off + inner_off;

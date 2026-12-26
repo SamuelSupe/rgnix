@@ -17,7 +17,7 @@ use opentelemetry_proto::tonic::{
     logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
     trace::v1::{ResourceSpans, ScopeSpans, Span},
 };
-use prometheus::{IntCounter, IntCounterVec, IntGauge, Registry};
+use prometheus::Registry;
 use prost::Message;
 use std::{
     sync::{Arc, Mutex},
@@ -31,58 +31,22 @@ const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone)]
-struct Metrics {
-    exported: IntCounter,
-    dropped: IntCounterVec,
-    errors: IntCounter,
-    retries: IntCounter,
-    partial: IntCounter,
-    pending: IntGauge,
+crate::telemetry::define_metrics! {
+    #[derive(Clone)]
+    struct Metrics(r, _w, name: &str) {
+        metrics {
+            exported: counter(&format!("rgnix_otlp_{name}_exported_total"), "Records accepted by the OTLP receiver"),
+            dropped: counter_vec(&format!("rgnix_otlp_{name}_dropped_total"), "Records lost before or during OTLP export", &["reason"]),
+            errors: counter(&format!("rgnix_otlp_{name}_export_errors_total"), "Failed OTLP attempts and export deadlines"),
+            retries: counter(&format!("rgnix_otlp_{name}_retries_total"), "OTLP export retries"),
+            partial: counter(&format!("rgnix_otlp_{name}_partial_success_total"), "OTLP responses with partial success or warnings"),
+            pending: gauge(&format!("rgnix_otlp_{name}_pending"), "OTLP records queued or being exported"),
+        }
+    }
 }
 impl Metrics {
     fn register(registry: &Registry, signal: config::Signal) -> Result<Self> {
-        let name = signal.name();
-        let exported = IntCounter::new(
-            format!("rgnix_otlp_{name}_exported_total"),
-            "Access records accepted by the OTLP receiver",
-        )?;
-        let dropped = IntCounterVec::new(
-            prometheus::Opts::new(
-                format!("rgnix_otlp_{name}_dropped_total"),
-                "Access records lost before or during OTLP export",
-            ),
-            &["reason"],
-        )?;
-        let errors = IntCounter::new(
-            format!("rgnix_otlp_{name}_export_errors_total"),
-            "Failed OTLP attempts and export deadlines",
-        )?;
-        let retries = IntCounter::new(
-            format!("rgnix_otlp_{name}_retries_total"),
-            "OTLP export retries",
-        )?;
-        let partial = IntCounter::new(
-            format!("rgnix_otlp_{name}_partial_success_total"),
-            "OTLP responses with partial success or warnings",
-        )?;
-        let pending = IntGauge::new(
-            format!("rgnix_otlp_{name}_pending"),
-            "OTLP records queued or being exported",
-        )?;
-        for counter in [&exported, &errors, &retries, &partial] {
-            registry.register(Box::new(counter.clone()))?;
-        }
-        registry.register(Box::new(dropped.clone()))?;
-        registry.register(Box::new(pending.clone()))?;
-        Ok(Self {
-            exported,
-            dropped,
-            errors,
-            retries,
-            partial,
-            pending,
-        })
+        Self::register_metrics(registry, 1, signal.name())
     }
     fn drop_records(&self, count: usize, reason: &str) {
         self.dropped
@@ -137,8 +101,9 @@ impl Exporter {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let signal_name = signal.name();
         let worker = std::thread::Builder::new()
-            .name(format!("otlp-{}",signal.name()))
+            .name(format!("otlp-{signal_name}"))
             .spawn(move || {
                 runtime.block_on(async {
                     let work = run(config, receiver, &worker_metrics, scope);
@@ -150,7 +115,9 @@ impl Exporter {
                                 let remaining = worker_metrics.pending.get().max(0) as usize;
                                 worker_metrics.drop_records(remaining, "shutdown");
                                 worker_metrics.pending.set(0);
-                                log::warn!("OTLP shutdown deadline: discarded {remaining} access records");
+                                log::warn!(
+                                    "OTLP {signal_name} shutdown deadline: discarded {remaining} records"
+                                );
                             }
                         }
                     }
@@ -158,7 +125,7 @@ impl Exporter {
                 // DNS resolution may use Tokio's blocking pool; it must not extend process shutdown.
                 runtime.shutdown_timeout(Duration::from_millis(100));
             })
-            .context("cannot start OTLP access log worker")?;
+            .with_context(|| format!("cannot start OTLP {signal_name} worker"))?;
         Ok(Some(Self {
             sender: ArcSwapOption::from(Some(Arc::new(sender))),
             metrics,
@@ -183,9 +150,13 @@ impl Exporter {
         }
         if let Some(sender) = self.sender.load().as_ref() {
             self.metrics.pending.inc();
-            if sender.try_send((record, encoded_len)).is_err() {
+            if let Err(err) = sender.try_send((record, encoded_len)) {
                 self.metrics.pending.dec();
-                self.metrics.drop_records(1, "queue_full");
+                let reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "queue_full",
+                    mpsc::error::TrySendError::Closed(_) => "shutdown",
+                };
+                self.metrics.drop_records(1, reason);
             }
         } else {
             self.metrics.drop_records(1, "shutdown");

@@ -140,7 +140,11 @@ pub fn run(options: Options) -> Result<()> {
         let ban_task = ban_listener.map(|sock| {
             let ban_state = state.clone();
             let gid = options.ban_socket_gid;
-            tokio::spawn(async move { super::handoff::ban_server::serve(sock, ban_state, gid).await })
+            tokio::spawn(async move {
+                if let Err(err) = super::handoff::ban_server::serve(sock, ban_state, gid).await {
+                    log::error!("XDP dynamic ban server stopped unexpectedly: {err:#}");
+                }
+            })
         });
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -255,7 +259,7 @@ pub fn run(options: Options) -> Result<()> {
                 if options.persist { pins.pin_program(&next)?; }
                 attachment.replace(&active.loaded, &next)?;
                 for (i, count) in previous.into_iter().enumerate() { active.previous[i] = active.previous[i].saturating_add(count); }
-                active.previous_rules = rules.into_iter().filter(|row| next.candidate.metadata.rules.iter().any(|r| r.name == row.rule) || ["default", "scope_bypass", "malformed", "unsupported", "fragment", "global_ceiling", "syncookie", "dynamic_ban"].contains(&row.rule.as_str())).map(|row| (row.rule, [row.pass, row.drop, row.would_drop])).collect();
+                active.previous_rules = rules.into_iter().filter(|row| next.candidate.metadata.rules.iter().any(|r| r.name == row.rule) || super::config::SYSTEM_RULES.contains(&row.rule.as_str())).map(|row| (row.rule, [row.pass, row.drop, row.would_drop])).collect();
                 active.loaded = next;
                 if options.persist && let Err(error) = pins.prune_programs(&active.loaded) { log::warn!("XDP program pin cleanup: {error:#}"); }
                 active.generation += 1; active.applied_at = now(); active.last_error = None;
@@ -272,6 +276,9 @@ pub fn run(options: Options) -> Result<()> {
         }
         if let Some(path) = options.ban_socket.as_deref() {
             let _ = std::fs::remove_file(path);
+        }
+        if let Some(exp) = &exporter {
+            exp.shutdown();
         }
         drop(attachment);
         log::info!("XDP agent stopped; persistent={}", options.persist);

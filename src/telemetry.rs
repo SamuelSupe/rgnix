@@ -24,11 +24,171 @@ use std::{
 const DEFAULT_MAX_LABELS: usize = 2048;
 
 fn configured_max_labels() -> usize {
-    std::env::var("RGNIX_TELEMETRY_MAX_LABELS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(DEFAULT_MAX_LABELS, |v| v.clamp(128, 65536))
+    crate::runtime::env_parse_clamped("RGNIX_TELEMETRY_MAX_LABELS", DEFAULT_MAX_LABELS, 128, 65536)
 }
+
+pub(crate) fn reg_ic(registry: &Registry, name: &str, help: &str) -> Result<IntCounter> {
+    let m = IntCounter::new(name, help)?;
+    registry.register(Box::new(m.clone()))?;
+    Ok(m)
+}
+pub(crate) fn reg_icv(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Result<IntCounterVec> {
+    let m = IntCounterVec::new(prometheus::Opts::new(name, help), labels)?;
+    registry.register(Box::new(m.clone()))?;
+    Ok(m)
+}
+pub(crate) fn reg_ig(registry: &Registry, name: &str, help: &str) -> Result<IntGauge> {
+    let m = IntGauge::new(name, help)?;
+    registry.register(Box::new(m.clone()))?;
+    Ok(m)
+}
+pub(crate) fn reg_igv(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Result<IntGaugeVec> {
+    let m = IntGaugeVec::new(prometheus::Opts::new(name, help), labels)?;
+    registry.register(Box::new(m.clone()))?;
+    Ok(m)
+}
+pub(crate) fn reg_hv(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Result<HistogramVec> {
+    let m = HistogramVec::new(prometheus::HistogramOpts::new(name, help), labels)?;
+    registry.register(Box::new(m.clone()))?;
+    Ok(m)
+}
+pub(crate) fn reg_g(registry: &Registry, name: &str, help: &str) -> Result<prometheus::Gauge> {
+    let m = prometheus::Gauge::new(name, help)?;
+    registry.register(Box::new(m.clone()))?;
+    Ok(m)
+}
+
+macro_rules! __metric_type {
+    (counter) => {
+        prometheus::IntCounter
+    };
+    (counter_vec) => {
+        prometheus::IntCounterVec
+    };
+    (gauge) => {
+        prometheus::IntGauge
+    };
+    (gauge_vec) => {
+        prometheus::IntGaugeVec
+    };
+    (f64_gauge) => {
+        prometheus::Gauge
+    };
+    (histogram_vec) => {
+        prometheus::HistogramVec
+    };
+    (sharded_counter) => {
+        $crate::telemetry::sharded::Counter
+    };
+    (sharded_counter_vec) => {
+        $crate::telemetry::sharded::CounterVec
+    };
+    (sharded_histogram) => {
+        $crate::telemetry::sharded::Histogram
+    };
+    (sharded_histogram_vec) => {
+        $crate::telemetry::sharded::HistogramVec
+    };
+}
+pub(crate) use __metric_type;
+
+macro_rules! __register_metric {
+    ($r:expr, $w:expr, counter($name:expr, $help:expr)) => {
+        $crate::telemetry::reg_ic($r, $name, $help)?
+    };
+    ($r:expr, $w:expr, counter_vec($name:expr, $help:expr, $labels:expr)) => {
+        $crate::telemetry::reg_icv($r, $name, $help, $labels)?
+    };
+    ($r:expr, $w:expr, gauge($name:expr, $help:expr)) => {
+        $crate::telemetry::reg_ig($r, $name, $help)?
+    };
+    ($r:expr, $w:expr, gauge_vec($name:expr, $help:expr, $labels:expr)) => {
+        $crate::telemetry::reg_igv($r, $name, $help, $labels)?
+    };
+    ($r:expr, $w:expr, f64_gauge($name:expr, $help:expr)) => {
+        $crate::telemetry::reg_g($r, $name, $help)?
+    };
+    ($r:expr, $w:expr, histogram_vec($name:expr, $help:expr, $labels:expr)) => {
+        $crate::telemetry::reg_hv($r, $name, $help, $labels)?
+    };
+    ($r:expr, $w:expr, sharded_counter($name:expr, $help:expr)) => {
+        $crate::telemetry::sharded::Counter::register($r, $name, $help, $w)?
+    };
+    ($r:expr, $w:expr, sharded_counter_vec($name:expr, $help:expr, $labels:expr)) => {
+        $crate::telemetry::sharded::CounterVec::register($r, $name, $help, $labels, $w)?
+    };
+    ($r:expr, $w:expr, sharded_histogram($name:expr, $help:expr)) => {
+        $crate::telemetry::sharded::Histogram::register(
+            $r,
+            prometheus::HistogramOpts::new($name, $help),
+            $w,
+        )?
+    };
+    ($r:expr, $w:expr, sharded_histogram($name:expr, $help:expr, $buckets:expr)) => {
+        $crate::telemetry::sharded::Histogram::register(
+            $r,
+            prometheus::HistogramOpts::new($name, $help).buckets($buckets),
+            $w,
+        )?
+    };
+    ($r:expr, $w:expr, sharded_histogram_vec($name:expr, $help:expr, $labels:expr)) => {
+        $crate::telemetry::sharded::HistogramVec::register($r, $name, $help, $labels, $w)?
+    };
+}
+pub(crate) use __register_metric;
+
+/// Declares a Prometheus metrics struct and its `register_metrics` constructor
+/// in one place so every metric's name, type, help text, and labels have a single
+/// source of truth.
+macro_rules! define_metrics {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $Name:ident ($reg:ident, $workers:ident $(, $arg:ident : $arg_ty:ty)* $(,)?) {
+            metrics {
+                $( $fvis:vis $field:ident : $kind:ident ( $($margs:expr),+ $(,)? ) ),* $(,)?
+            }
+            $( extra {
+                $( $evis:vis $efield:ident : $ety:ty = $einit:expr ),* $(,)?
+            } )?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $Name {
+            $( $fvis $field: $crate::telemetry::__metric_type!($kind), )*
+            $( $( $evis $efield: $ety, )* )?
+        }
+        impl $Name {
+            #[allow(clippy::too_many_arguments)]
+            fn register_metrics(
+                $reg: &prometheus::Registry,
+                $workers: usize,
+                $( $arg: $arg_ty, )*
+            ) -> anyhow::Result<Self> {
+                let _ = $workers;
+                Ok(Self {
+                    $( $field: $crate::telemetry::__register_metric!($reg, $workers, $kind($($margs),+)), )*
+                    $( $( $efield: $einit, )* )?
+                })
+            }
+        }
+    };
+}
+pub(crate) use define_metrics;
 
 #[derive(Clone, Default)]
 struct LabelRegistry {
@@ -36,76 +196,94 @@ struct LabelRegistry {
     total: usize,
 }
 
-pub struct Telemetry {
-    pub(crate) data_plane: Arc<data_plane::DataPlane>,
-    pub traffic: traffic::Traffic,
-    pub controller: controller::Controller,
-    pub config_updated: prometheus::Gauge,
-    pub config_update_seconds: HistogramVec,
-    pub otlp: Option<crate::otlp::Exporter>,
-    pub traces: Option<crate::otlp::Exporter>,
-    pub trace_ratio: Option<f64>,
-    route_requests: sharded::CounterVec,
-    grpc_requests: sharded::CounterVec,
-    route_duration: sharded::HistogramVec,
-    pub(crate) backend_requests: sharded::CounterVec,
-    status_counts: Vec<std::sync::OnceLock<sharded::Counter>>,
-    unmatched: std::sync::OnceLock<RouteMetrics>,
-    labels: ArcSwap<LabelRegistry>,
-    labels_write: std::sync::Mutex<()>,
-    max_labels: usize,
-    pub healthy: AtomicBool,
-    pub ready: AtomicBool,
-    pub(crate) listeners_ready: AtomicBool,
-    pub draining: IntGauge,
-    pub registry: Registry,
-    pub requests: sharded::CounterVec,
-    pub duration: sharded::Histogram,
-    pub plugin_errors: IntCounter,
-    pub plugin_evaluations: sharded::CounterVec,
-    pub plugin_error_reasons: IntCounterVec,
-    pub experiment_requests: sharded::CounterVec,
-    pub plugin_calls: sharded::Counter,
-    pub plugin_duration: sharded::Histogram,
-    pub plugin_logs_dropped: IntCounter,
-    pub plugin_metrics: IntCounterVec,
-    plugin_log_bucket:
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, f64)>>,
-    pub upstream_errors: IntCounter,
-    pub reload_errors: IntCounter,
-    pub reloads: IntCounter,
-    pub version: IntGauge,
-    pub dropped_logs: IntCounter,
-    pub config_degraded: IntGauge,
-    pub checkpoint_healthy: IntGauge,
-    pub checkpoint_errors: IntCounter,
-    pub report_errors: IntCounter,
-    pub config_info: IntGaugeVec,
-    pub rejected: IntCounterVec,
-    pub upstream_ejections: IntCounter,
-    pub rollbacks: IntCounter,
-    pub mirror_results: IntCounterVec,
-    tenant_rejected: IntCounterVec,
-    label_overflow: IntCounterVec,
-    pub files: Arc<crate::logging::FileLogs>,
-    pub control_reloads: IntCounter,
-    pub control_reload_errors: IntCounter,
-    pub tls_handshakes: IntCounterVec,
-    tls_handshakes_fast: [std::sync::OnceLock<IntCounter>; 60],
-    pub tls_pqc_capable: IntGaugeVec,
-    pub defense_evaluations: sharded::CounterVec,
-    pub defense_rule_hits: IntCounterVec,
-    pub defense_eval_duration: sharded::Histogram,
-    pub defense_taint_entries: IntGaugeVec,
-    pub defense_taint_evictions: IntCounterVec,
-    pub defense_tarpit_active: IntGauge,
-    pub defense_tarpit_overflow: IntCounter,
-    pub defense_xdp_bans: IntCounterVec,
-    pub defense_forensic_dropped: IntCounter,
-    pub defense_gossip_packets: IntCounterVec,
-    pub defense_honeypot_fallback: IntCounterVec,
-    pub defense_response_feedback: IntCounterVec,
+define_metrics! {
+    pub struct Telemetry(
+        r,
+        workers,
+        data_plane: Arc<data_plane::DataPlane>,
+        traffic: traffic::Traffic,
+        controller: controller::Controller,
+        otlp: Option<crate::otlp::Exporter>,
+        traces: Option<crate::otlp::Exporter>,
+        trace_ratio: Option<f64>,
+        dropped_logs: IntCounter,
+        files: Arc<crate::logging::FileLogs>,
+        max_labels: usize,
+    ) {
+        metrics {
+            pub config_updated: f64_gauge("rgnix_config_last_success_timestamp_seconds", "Last successful snapshot publication, including standalone startup"),
+            pub config_update_seconds: histogram_vec("rgnix_config_update_seconds", "Configuration build and publication duration", &["source", "result"]),
+            route_requests: sharded_counter_vec("rgnix_route_requests_total", "Completed requests by configured route", &["route", "status_class"]),
+            grpc_requests: sharded_counter_vec("rgnix_grpc_requests_total", "Completed RPCs by route and gRPC status", &["route", "grpc_status"]),
+            route_duration: sharded_histogram_vec("rgnix_route_request_seconds", "Request duration by configured route", &["route"]),
+            pub(crate) backend_requests: sharded_counter_vec("rgnix_backend_requests_total", "Completed requests by configured backend", &["backend", "result"]),
+            pub draining: gauge("rgnix_draining", "Process has begun connection draining"),
+            pub requests: sharded_counter_vec("rgnix_requests_total", "Completed requests", &["status"]),
+            pub duration: sharded_histogram("rgnix_request_seconds", "Request duration"),
+            pub plugin_errors: counter("rgnix_plugin_errors_total", "Plugin traps or invalid actions"),
+            pub plugin_evaluations: sharded_counter_vec("rgnix_plugin_evaluations_total", "Plugin evaluations by route and decision outcome", &["route", "decision"]),
+            pub plugin_error_reasons: counter_vec("rgnix_plugin_error_reasons_total", "Plugin failures by route and error category", &["route", "reason"]),
+            pub experiment_requests: sharded_counter_vec("rgnix_experiment_requests_total", "Stained Gateway requests by route, variant, traffic type and status class", &["route", "variant", "traffic_type", "status_class"]),
+            pub plugin_calls: sharded_counter("rgnix_plugin_calls_total", "Request and response plugin evaluations"),
+            pub plugin_duration: sharded_histogram("rgnix_plugin_seconds", "Plugin evaluation duration including request instantiation", vec![0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1]),
+            pub plugin_logs_dropped: counter("rgnix_plugin_logs_dropped_total", "Plugin logs dropped by request cap or tenant rate limit"),
+            pub plugin_metrics: counter_vec("rgnix_plugin_metric_total", "Allowlisted custom counter metrics incremented by Wasm plugins", &["name"]),
+            pub upstream_errors: counter("rgnix_upstream_errors_total", "Upstream errors"),
+            pub reload_errors: counter("rgnix_reload_errors_total", "Rejected configuration updates"),
+            pub reloads: counter("rgnix_reloads_total", "Published configuration updates"),
+            pub version: gauge("rgnix_config_version", "Current configuration version"),
+            pub config_degraded: gauge("rgnix_config_diagnostics", "Current configuration diagnostics"),
+            pub checkpoint_healthy: gauge("rgnix_checkpoint_healthy", "Last checkpoint persistence succeeded"),
+            pub checkpoint_errors: counter("rgnix_checkpoint_errors_total", "Checkpoint persistence failures"),
+            pub report_errors: counter("rgnix_report_errors_total", "Kubernetes reporting failures or timeouts"),
+            pub config_info: gauge_vec("rgnix_config_info", "Active configuration fingerprint", &["sha256"]),
+            pub rejected: counter_vec("rgnix_rejected_requests_total", "Requests rejected by process resource budgets", &["budget"]),
+            pub upstream_ejections: counter("rgnix_upstream_ejections_total", "Endpoints excluded after repeated transport failures"),
+            pub rollbacks: counter("rgnix_traffic_rollbacks_total", "Automatic traffic rollbacks"),
+            pub mirror_results: counter_vec("rgnix_mirror_requests_total", "Mirror outcomes", &["result"]),
+            tenant_rejected: counter_vec("rgnix_namespace_rejections_total", "Requests rejected by namespace budgets", &["namespace", "resource"]),
+            label_overflow: counter_vec("rgnix_metric_label_overflow_total", "Metric observations assigned to the overflow label", &["kind"]),
+            pub control_reloads: counter("rgnix_control_reloads_total", "Access and tenant policy updates"),
+            pub control_reload_errors: counter("rgnix_control_reload_errors_total", "Rejected access and tenant policy updates"),
+            pub tls_handshakes: counter_vec("rgnix_tls_handshakes_total", "Completed TLS handshakes by direction, protocol, TLS version, key exchange group, and PQC status", &["direction", "protocol", "tls_version", "kx_group", "pqc"]),
+            pub tls_pqc_capable: gauge_vec("rgnix_tls_pqc_capable", "Whether runtime TLS engines support ML-KEM hybrid PQC key exchange", &["engine"]),
+            pub defense_evaluations: sharded_counter_vec("rgnix_defense_evaluations_total", "L1 defense evaluations", &["route", "mode", "action"]),
+            pub defense_rule_hits: counter_vec("rgnix_defense_rule_hits_total", "L1 defense rule and decoy hits", &["route", "ruleset", "severity"]),
+            pub defense_eval_duration: sharded_histogram("rgnix_defense_eval_seconds", "L1 defense evaluation duration in seconds", vec![5e-6, 1e-5, 2.5e-5, 5e-5, 1e-4, 2.5e-4, 1e-3, 5e-3]),
+            pub defense_taint_entries: gauge_vec("rgnix_defense_taint_entries", "Active taint entries", &["scope"]),
+            pub defense_taint_evictions: counter_vec("rgnix_defense_taint_evictions_total", "Taint evictions", &["scope"]),
+            pub defense_tarpit_active: gauge("rgnix_defense_tarpit_active", "Active tarpit streams"),
+            pub defense_tarpit_overflow: counter("rgnix_defense_tarpit_overflow_total", "Tarpit overflows"),
+            pub defense_xdp_bans: counter_vec("rgnix_defense_xdp_bans_total", "L1 defense XDP bans", &["reason"]),
+            pub defense_forensic_dropped: counter("rgnix_defense_forensic_dropped_total", "Dropped forensic logs"),
+            pub defense_gossip_packets: counter_vec("rgnix_defense_gossip_packets_total", "Multi-replica taint gossip UDP packets", &["direction", "result"]),
+            pub defense_honeypot_fallback: counter_vec("rgnix_defense_honeypot_fallback_total", "Honeypot diversion fallbacks when honeypot backend is unhealthy", &["fallback"]),
+            pub defense_response_feedback: counter_vec("rgnix_defense_response_feedback_total", "Response-phase taint feedback triggers (404 scan / 401-403 auth bruteforce)", &["route", "reason"]),
+        }
+        extra {
+            pub(crate) data_plane: Arc<data_plane::DataPlane> = data_plane,
+            pub traffic: traffic::Traffic = traffic,
+            pub controller: controller::Controller = controller,
+            pub otlp: Option<crate::otlp::Exporter> = otlp,
+            pub traces: Option<crate::otlp::Exporter> = traces,
+            pub trace_ratio: Option<f64> = trace_ratio,
+            pub dropped_logs: IntCounter = dropped_logs,
+            pub files: Arc<crate::logging::FileLogs> = files,
+            status_counts: Vec<std::sync::OnceLock<sharded::Counter>> = (0..1000).map(|_| std::sync::OnceLock::new()).collect(),
+            unmatched: std::sync::OnceLock<RouteMetrics> = Default::default(),
+            labels: ArcSwap<LabelRegistry> = ArcSwap::from_pointee(LabelRegistry::default()),
+            labels_write: std::sync::Mutex<()> = std::sync::Mutex::new(()),
+            max_labels: usize = max_labels.clamp(128, 65536),
+            pub healthy: AtomicBool = AtomicBool::new(true),
+            pub ready: AtomicBool = AtomicBool::new(false),
+            pub(crate) listeners_ready: AtomicBool = AtomicBool::new(true),
+            pub registry: Registry = r.clone(),
+            plugin_log_bucket: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, f64)>> = std::sync::Mutex::new(std::collections::HashMap::new()),
+            tls_handshakes_fast: [std::sync::OnceLock<IntCounter>; 60] = std::array::from_fn(|_| std::sync::OnceLock::new()),
+        }
+    }
 }
+
 impl Telemetry {
     pub fn with_workers(otlp: crate::otlp::Options, workers: usize) -> Result<Arc<Self>> {
         Self::with_workers_and_label_limit(otlp, workers, configured_max_labels())
@@ -116,13 +294,8 @@ impl Telemetry {
         workers: usize,
         max_labels: usize,
     ) -> Result<Arc<Self>> {
-        use prometheus::*;
         let workers = workers.max(1);
         let registry = Registry::new();
-        let reg = |c: sharded::CounterVec| -> Result<sharded::CounterVec> {
-            registry.register(Box::new(c.clone()))?;
-            Ok(c)
-        };
         let data_plane = data_plane::DataPlane::new(&registry)?;
         #[cfg(target_os = "linux")]
         registry.register(Box::new(
@@ -137,287 +310,33 @@ impl Telemetry {
         let traces = crate::otlp::Exporter::start_traces(otlp.clone(), &registry)?;
         let trace_ratio = traces.as_ref().map(|_| otlp.trace_sample_ratio);
         let otlp = crate::otlp::Exporter::start(otlp, &registry)?;
-        let route_duration = sharded::HistogramVec::new(
-            HistogramOpts::new(
-                "rgnix_route_request_seconds",
-                "Request duration by configured route",
-            ),
-            &["route"],
-            workers,
-        )?;
-        registry.register(Box::new(route_duration.clone()))?;
-        let duration = sharded::Histogram::with_opts(
-            HistogramOpts::new("rgnix_request_seconds", "Request duration"),
-            workers,
-        )?;
-        registry.register(Box::new(duration.clone()))?;
-        let plugin_calls = sharded::Counter::new(
-            "rgnix_plugin_calls_total",
-            "Request and response plugin evaluations",
-            workers,
-        )?;
-        registry.register(Box::new(plugin_calls.clone()))?;
-        let plugin_duration = sharded::Histogram::with_opts(
-            HistogramOpts::new(
-                "rgnix_plugin_seconds",
-                "Plugin evaluation duration including request instantiation",
-            )
-            .buckets(vec![
-                0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1,
-            ]),
-            workers,
-        )?;
-        registry.register(Box::new(plugin_duration.clone()))?;
-        let defense_eval_duration = sharded::Histogram::with_opts(
-            HistogramOpts::new(
-                "rgnix_defense_eval_seconds",
-                "L1 defense evaluation duration in seconds",
-            )
-            .buckets(vec![5e-6, 1e-5, 2.5e-5, 5e-5, 1e-4, 2.5e-4, 1e-3, 5e-3]),
-            workers,
-        )?;
-        registry.register(Box::new(defense_eval_duration.clone()))?;
-        macro_rules! ic {
-            ($n:expr, $h:expr) => {
-                register_int_counter_with_registry!($n, $h, registry)?
-            };
-        }
-        macro_rules! icv {
-            ($n:expr, $h:expr, $l:expr) => {
-                register_int_counter_vec_with_registry!($n, $h, $l, registry)?
-            };
-        }
-        macro_rules! ig {
-            ($n:expr, $h:expr) => {
-                register_int_gauge_with_registry!($n, $h, registry)?
-            };
-        }
-        macro_rules! igv {
-            ($n:expr, $h:expr, $l:expr) => {
-                register_int_gauge_vec_with_registry!($n, $h, $l, registry)?
-            };
-        }
-        macro_rules! scv {
-            ($n:expr, $h:expr, $l:expr) => {
-                reg(sharded::CounterVec::new(Opts::new($n, $h), $l, workers)?)?
-            };
-        }
-        let dropped_logs = ic!(
+        let dropped_logs = reg_ic(
+            &registry,
             "rgnix_access_logs_dropped_total",
-            "Access records dropped by queue overflow or file I/O failure"
-        );
+            "Access records dropped by queue overflow or file I/O failure",
+        )?;
         let files = crate::logging::FileLogs::start(&registry, dropped_logs.clone())?;
-        let tls_handshakes = icv!(
-            "rgnix_tls_handshakes_total",
-            "Completed TLS handshakes by direction, protocol, TLS version, key exchange group, and PQC status",
-            &["direction", "protocol", "tls_version", "kx_group", "pqc"]
-        );
-        let tls_pqc_capable = igv!(
-            "rgnix_tls_pqc_capable",
-            "Whether runtime TLS engines support ML-KEM hybrid PQC key exchange",
-            &["engine"]
-        );
-        let caps = crate::tls_policy::CryptoCapabilities::detect();
-        tls_pqc_capable
-            .with_label_values(&["openssl"])
-            .set(i64::from(caps.openssl_pqc_ready()));
-        tls_pqc_capable
-            .with_label_values(&["rustls"])
-            .set(i64::from(caps.rustls_pqc_ready()));
-        Ok(Arc::new(Self {
+        let this = Self::register_metrics(
+            &registry,
+            workers,
+            data_plane,
             traffic,
             controller,
-            config_updated: register_gauge_with_registry!(
-                "rgnix_config_last_success_timestamp_seconds",
-                "Last successful snapshot publication, including standalone startup",
-                registry
-            )?,
-            config_update_seconds: register_histogram_vec_with_registry!(
-                "rgnix_config_update_seconds",
-                "Configuration build and publication duration",
-                &["source", "result"],
-                registry
-            )?,
-            label_overflow: icv!(
-                "rgnix_metric_label_overflow_total",
-                "Metric observations assigned to the overflow label",
-                &["kind"]
-            ),
-            control_reloads: ic!(
-                "rgnix_control_reloads_total",
-                "Access and tenant policy updates"
-            ),
-            control_reload_errors: ic!(
-                "rgnix_control_reload_errors_total",
-                "Rejected access and tenant policy updates"
-            ),
             otlp,
             traces,
             trace_ratio,
-            route_requests: scv!(
-                "rgnix_route_requests_total",
-                "Completed requests by configured route",
-                &["route", "status_class"]
-            ),
-            grpc_requests: scv!(
-                "rgnix_grpc_requests_total",
-                "Completed RPCs by route and gRPC status",
-                &["route", "grpc_status"]
-            ),
-            route_duration,
-            backend_requests: scv!(
-                "rgnix_backend_requests_total",
-                "Completed requests by configured backend",
-                &["backend", "result"]
-            ),
-            status_counts: (0..1000).map(|_| std::sync::OnceLock::new()).collect(),
-            unmatched: Default::default(),
-            labels: ArcSwap::from_pointee(LabelRegistry::default()),
-            labels_write: std::sync::Mutex::new(()),
-            max_labels: max_labels.clamp(128, 65536),
-            data_plane,
-            healthy: AtomicBool::new(true),
-            draining: ig!("rgnix_draining", "Process has begun connection draining"),
-            ready: AtomicBool::new(false),
-            listeners_ready: AtomicBool::new(true),
-            requests: scv!("rgnix_requests_total", "Completed requests", &["status"]),
-            duration,
-            plugin_errors: ic!(
-                "rgnix_plugin_errors_total",
-                "Plugin traps or invalid actions"
-            ),
-            plugin_evaluations: scv!(
-                "rgnix_plugin_evaluations_total",
-                "Plugin evaluations by route and decision outcome",
-                &["route", "decision"]
-            ),
-            plugin_error_reasons: icv!(
-                "rgnix_plugin_error_reasons_total",
-                "Plugin failures by route and error category",
-                &["route", "reason"]
-            ),
-            experiment_requests: scv!(
-                "rgnix_experiment_requests_total",
-                "Stained Gateway requests by route, variant, traffic type and status class",
-                &["route", "variant", "traffic_type", "status_class"]
-            ),
-            plugin_calls,
-            plugin_duration,
-            plugin_logs_dropped: ic!(
-                "rgnix_plugin_logs_dropped_total",
-                "Plugin logs dropped by request cap or tenant rate limit"
-            ),
-            plugin_metrics: icv!(
-                "rgnix_plugin_metric_total",
-                "Allowlisted custom counter metrics incremented by Wasm plugins",
-                &["name"]
-            ),
-            plugin_log_bucket: std::sync::Mutex::new(std::collections::HashMap::new()),
-            upstream_errors: ic!("rgnix_upstream_errors_total", "Upstream errors"),
-            reload_errors: ic!(
-                "rgnix_reload_errors_total",
-                "Rejected configuration updates"
-            ),
-            reloads: ic!("rgnix_reloads_total", "Published configuration updates"),
-            version: ig!("rgnix_config_version", "Current configuration version"),
             dropped_logs,
-            config_degraded: ig!(
-                "rgnix_config_diagnostics",
-                "Current configuration diagnostics"
-            ),
-            checkpoint_healthy: ig!(
-                "rgnix_checkpoint_healthy",
-                "Last checkpoint persistence succeeded"
-            ),
-            checkpoint_errors: ic!(
-                "rgnix_checkpoint_errors_total",
-                "Checkpoint persistence failures"
-            ),
-            report_errors: ic!(
-                "rgnix_report_errors_total",
-                "Kubernetes reporting failures or timeouts"
-            ),
-            config_info: igv!(
-                "rgnix_config_info",
-                "Active configuration fingerprint",
-                &["sha256"]
-            ),
-            rejected: icv!(
-                "rgnix_rejected_requests_total",
-                "Requests rejected by process resource budgets",
-                &["budget"]
-            ),
-            upstream_ejections: ic!(
-                "rgnix_upstream_ejections_total",
-                "Endpoints excluded after repeated transport failures"
-            ),
-            rollbacks: ic!(
-                "rgnix_traffic_rollbacks_total",
-                "Automatic traffic rollbacks"
-            ),
-            mirror_results: icv!(
-                "rgnix_mirror_requests_total",
-                "Mirror outcomes",
-                &["result"]
-            ),
-            tenant_rejected: icv!(
-                "rgnix_namespace_rejections_total",
-                "Requests rejected by namespace budgets",
-                &["namespace", "resource"]
-            ),
             files,
-            tls_handshakes,
-            tls_handshakes_fast: std::array::from_fn(|_| std::sync::OnceLock::new()),
-            tls_pqc_capable,
-            defense_evaluations: scv!(
-                "rgnix_defense_evaluations_total",
-                "L1 defense evaluations",
-                &["route", "mode", "action"]
-            ),
-            defense_rule_hits: icv!(
-                "rgnix_defense_rule_hits_total",
-                "L1 defense rule and decoy hits",
-                &["route", "ruleset", "severity"]
-            ),
-            defense_eval_duration,
-            defense_taint_entries: igv!(
-                "rgnix_defense_taint_entries",
-                "Active taint entries",
-                &["scope"]
-            ),
-            defense_taint_evictions: icv!(
-                "rgnix_defense_taint_evictions_total",
-                "Taint evictions",
-                &["scope"]
-            ),
-            defense_tarpit_active: ig!("rgnix_defense_tarpit_active", "Active tarpit streams"),
-            defense_tarpit_overflow: ic!("rgnix_defense_tarpit_overflow_total", "Tarpit overflows"),
-            defense_xdp_bans: icv!(
-                "rgnix_defense_xdp_bans_total",
-                "L1 defense XDP bans",
-                &["reason"]
-            ),
-            defense_forensic_dropped: ic!(
-                "rgnix_defense_forensic_dropped_total",
-                "Dropped forensic logs"
-            ),
-            defense_gossip_packets: icv!(
-                "rgnix_defense_gossip_packets_total",
-                "Multi-replica taint gossip UDP packets",
-                &["direction", "result"]
-            ),
-            defense_honeypot_fallback: icv!(
-                "rgnix_defense_honeypot_fallback_total",
-                "Honeypot diversion fallbacks when honeypot backend is unhealthy",
-                &["fallback"]
-            ),
-            defense_response_feedback: icv!(
-                "rgnix_defense_response_feedback_total",
-                "Response-phase taint feedback triggers (404 scan / 401-403 auth bruteforce)",
-                &["route", "reason"]
-            ),
-            registry,
-        }))
+            max_labels,
+        )?;
+        let caps = crate::tls_policy::CryptoCapabilities::detect();
+        this.tls_pqc_capable
+            .with_label_values(&["openssl"])
+            .set(i64::from(caps.openssl_pqc_ready()));
+        this.tls_pqc_capable
+            .with_label_values(&["rustls"])
+            .set(i64::from(caps.rustls_pqc_ready()));
+        Ok(Arc::new(this))
     }
     #[inline]
     pub fn record_tls_handshake(
@@ -433,56 +352,49 @@ impl Telemetry {
         } else {
             "false"
         };
-        let d_idx = match direction {
-            "downstream" => 0,
-            "upstream" => 1,
-            _ => {
-                self.tls_handshakes
-                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
-                    .inc();
-                return;
-            }
-        };
-        let p_idx = match protocol {
-            "h1" => 0,
-            "h2" => 1,
-            "h3" => 2,
-            _ => {
-                self.tls_handshakes
-                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
-                    .inc();
-                return;
-            }
-        };
-        let v_idx = match tls_version {
-            "1.3" => 0,
-            "1.2" => 1,
-            _ => {
-                self.tls_handshakes
-                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
-                    .inc();
-                return;
-            }
-        };
-        let g_idx = match group {
-            "X25519MLKEM768" => 0,
-            "X25519" => 1,
-            "SecP256r1MLKEM768" => 2,
-            "secp256r1" => 3,
-            "other" => 4,
-            _ => {
-                self.tls_handshakes
-                    .with_label_values(&[direction, protocol, tls_version, group, pqc])
-                    .inc();
-                return;
-            }
-        };
-        let slot = ((d_idx * 3 + p_idx) * 2 + v_idx) * 5 + g_idx;
-        let counter = self.tls_handshakes_fast[slot].get_or_init(|| {
+        let fast_indices = (
+            match direction {
+                "downstream" => Some(0),
+                "upstream" => Some(1),
+                _ => None,
+            },
+            match protocol {
+                "h1" => Some(0),
+                "h2" => Some(1),
+                "h3" => Some(2),
+                _ => None,
+            },
+            match tls_version {
+                "1.3" => Some(0),
+                "1.2" => Some(1),
+                _ => None,
+            },
+            match group {
+                "X25519MLKEM768" => Some(0),
+                "X25519" => Some(1),
+                "SecP256r1MLKEM768" => Some(2),
+                "secp256r1" => Some(3),
+                "other" => Some(4),
+                _ => None,
+            },
+        );
+        if let (Some(d_idx), Some(p_idx), Some(v_idx), Some(g_idx)) = fast_indices {
+            let slot = ((d_idx * 3 + p_idx) * 2 + v_idx) * 5 + g_idx;
+            let counter = self.tls_handshakes_fast[slot].get_or_init(|| {
+                self.tls_handshakes.with_label_values(&[
+                    direction,
+                    protocol,
+                    tls_version,
+                    group,
+                    pqc,
+                ])
+            });
+            counter.inc();
+        } else {
             self.tls_handshakes
                 .with_label_values(&[direction, protocol, tls_version, group, pqc])
-        });
-        counter.inc();
+                .inc();
+        }
     }
     pub fn access(&self, path: PathBuf, line: String) {
         self.files.access(path, line);
@@ -518,13 +430,13 @@ impl Telemetry {
     pub(crate) fn label_limit(&self) -> usize {
         self.max_labels
     }
-    /// Prune retired route, backend, and namespace labels on snapshot reload so
-    /// long-running clusters with churning preview/canary releases never exhaust
-    /// the label registry permanently.
+    /// Prune retired route, backend, namespace, variant, and plugin_metric labels
+    /// on snapshot reload so long-running clusters with churning preview/canary
+    /// releases never exhaust the label registry permanently.
     pub(crate) fn prune_labels_for_snapshot(&self, snapshot: &crate::model::RuntimeSnapshot) {
-        let mut active_routes: HashSet<&str> = HashSet::new();
-        active_routes.insert("_unmatched");
+        let mut active_routes: HashSet<&str> = HashSet::from(["_unmatched"]);
         let mut active_namespaces: HashSet<&str> = HashSet::new();
+        let mut active_plugin_metrics: HashSet<String> = HashSet::new();
         for host in &snapshot.hosts {
             for route in &host.routes {
                 active_routes.insert(route.id.as_str());
@@ -534,11 +446,26 @@ impl Telemetry {
                 if let Some(tenant) = route.tenant.as_deref() {
                     active_namespaces.insert(tenant.name.as_str());
                 }
+                if let Some(cfg) = route.plugin_config.as_deref() {
+                    for name in cfg.allowed_metrics.iter() {
+                        active_plugin_metrics.insert(name.to_string());
+                        if let Some(tenant) = route.tenant.as_deref() {
+                            active_plugin_metrics.insert(format!("{}:{name}", tenant.name));
+                        }
+                    }
+                }
             }
         }
         let mut active_backends: HashSet<&str> =
             snapshot.backends.keys().map(String::as_str).collect();
         active_backends.insert("-");
+        let mut active_variants: HashSet<&str> = HashSet::from(["-"]);
+        for backend in snapshot.backends.values() {
+            active_variants.insert(backend.hostname.as_str());
+            if let Some(v) = backend.tags.variant.as_deref() {
+                active_variants.insert(v);
+            }
+        }
 
         let _guard = self.labels_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.labels.load();
@@ -546,14 +473,18 @@ impl Telemetry {
             return;
         }
         let mut next = (**current).clone();
-        if let Some(routes) = next.by_kind.get_mut("route") {
-            routes.retain(|v| active_routes.contains(v.as_str()));
+        for (kind, keep) in [
+            ("route", &active_routes),
+            ("backend", &active_backends),
+            ("namespace", &active_namespaces),
+            ("variant", &active_variants),
+        ] {
+            if let Some(set) = next.by_kind.get_mut(kind) {
+                set.retain(|v| keep.contains(v.as_str()));
+            }
         }
-        if let Some(backends) = next.by_kind.get_mut("backend") {
-            backends.retain(|v| active_backends.contains(v.as_str()));
-        }
-        if let Some(namespaces) = next.by_kind.get_mut("namespace") {
-            namespaces.retain(|v| active_namespaces.contains(v.as_str()));
+        if let Some(set) = next.by_kind.get_mut("plugin_metric") {
+            set.retain(|v| active_plugin_metrics.contains(v));
         }
         next.total = next.by_kind.values().map(HashSet::len).sum();
         if next.total != current.total {
@@ -718,17 +649,17 @@ impl Telemetry {
 mod tests {
     use super::*;
 
+    fn test_otlp_disabled() -> crate::otlp::Options {
+        crate::otlp::Options {
+            otlp_logs_endpoint: None,
+            otlp_traces_endpoint: None,
+            trace_sample_ratio: 0.0,
+        }
+    }
+
     #[test]
     fn lock_free_label_registry_caps_cardinality_and_supports_concurrent_reads() {
-        let telemetry = Telemetry::with_workers(
-            crate::otlp::Options {
-                otlp_logs_endpoint: None,
-                otlp_traces_endpoint: None,
-                trace_sample_ratio: 0.0,
-            },
-            4,
-        )
-        .unwrap();
+        let telemetry = Telemetry::with_workers(test_otlp_disabled(), 4).unwrap();
         for i in 0..2048 {
             let name = format!("svc-{i}");
             assert_eq!(telemetry.label("backend", &name), name);
@@ -753,22 +684,21 @@ mod tests {
 
     #[test]
     fn label_registry_prunes_retired_labels_on_reload_and_respects_custom_limit() {
-        let telemetry = Telemetry::with_workers_and_label_limit(
-            crate::otlp::Options {
-                otlp_logs_endpoint: None,
-                otlp_traces_endpoint: None,
-                trace_sample_ratio: 0.0,
-            },
-            2,
-            256,
-        )
-        .unwrap();
+        let telemetry =
+            Telemetry::with_workers_and_label_limit(test_otlp_disabled(), 2, 256).unwrap();
         assert_eq!(telemetry.label_limit(), 256);
 
-        // Simulate 10 reloads of 100 ephemeral preview routes each (1000 cumulative > 256 cap).
+        // Simulate 10 reloads of 100 ephemeral preview routes + variants + plugin_metrics
+        // (far exceeding the 256 cap cumulatively).
         for round in 0..10 {
             let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
             let mut routes = Vec::new();
+            let pcfg = Arc::new(crate::script::PluginConfig {
+                allowed_metrics: Arc::new(std::collections::BTreeSet::from([Box::<str>::from(
+                    format!("m_{round}"),
+                )])),
+                ..Default::default()
+            });
             for i in 0..100 {
                 let id = format!("preview-g{round}-r{i}");
                 routes.push(Arc::new(crate::model::Route {
@@ -784,7 +714,7 @@ mod tests {
                     },
                     settings: Default::default(),
                     script: None,
-                    plugin_config: None,
+                    plugin_config: (i == 0).then(|| pcfg.clone()),
                     allowed_backends: Default::default(),
                 }));
             }
@@ -809,8 +739,19 @@ mod tests {
                 telemetry.label("namespace", &format!("ns-{round}")),
                 format!("ns-{round}")
             );
-            assert!(telemetry.label_count() <= 105);
+            assert_eq!(
+                telemetry.label("plugin_metric", &format!("m_{round}")),
+                format!("m_{round}")
+            );
+            assert_eq!(
+                telemetry.label("variant", &format!("canary-{round}")),
+                format!("canary-{round}")
+            );
+            assert!(telemetry.label_count() <= 106);
         }
+        // Final empty reload must prune all retired variants and plugin_metrics.
+        telemetry.prune_labels_for_snapshot(&crate::model::RuntimeSnapshot::empty(vec![]));
+        assert_eq!(telemetry.label_count(), 0);
     }
 
     #[ignore]
@@ -820,15 +761,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         // 1. 8-thread concurrent Telemetry::label + sharded defense/backend/histogram hotpath
-        let tel = Telemetry::with_workers(
-            crate::otlp::Options {
-                otlp_logs_endpoint: None,
-                otlp_traces_endpoint: None,
-                trace_sample_ratio: 0.0,
-            },
-            8,
-        )
-        .unwrap();
+        let tel = Telemetry::with_workers(test_otlp_disabled(), 8).unwrap();
         let _ = tel.label("backend", "orders-svc");
         let _ = tel.label("route", "api-orders");
         let per_thread = 100_000usize;

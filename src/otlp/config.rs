@@ -62,9 +62,9 @@ impl Options {
         } else {
             "OTEL_BSP"
         };
-        if variable("OTEL_SDK_DISABLED")?.as_deref() == Some("true")
-            || variable(&exporter)?.as_deref() == Some("none")
-        {
+        let sdk_disabled = variable("OTEL_SDK_DISABLED")?;
+        let exporter_val = variable(&exporter)?;
+        if is_sdk_disabled(sdk_disabled.as_deref(), exporter_val.as_deref()) {
             return Ok(None);
         }
         let explicit = match signal {
@@ -73,7 +73,7 @@ impl Options {
         };
         if matches!(signal, Signal::Traces)
             && explicit.is_none()
-            && variable(&exporter)?.as_deref() != Some("otlp")
+            && !is_otlp_exporter(exporter_val.as_deref())
         {
             return Ok(None);
         }
@@ -87,7 +87,9 @@ impl Options {
             return Ok(None);
         };
         ensure!(
-            variable(&exporter)?.is_none_or(|v| v == "otlp"),
+            exporter_val
+                .as_deref()
+                .is_none_or(|v| v.trim().eq_ignore_ascii_case("otlp")),
             "{exporter} must be otlp or none"
         );
         validate_protocol(
@@ -275,6 +277,15 @@ fn validate_protocol(
     Ok(())
 }
 
+fn is_sdk_disabled(sdk_disabled: Option<&str>, exporter: Option<&str>) -> bool {
+    sdk_disabled.is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        || exporter.is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+}
+
+fn is_otlp_exporter(exporter: Option<&str>) -> bool {
+    exporter.is_some_and(|v| v.trim().eq_ignore_ascii_case("otlp"))
+}
+
 fn variable(name: &str) -> Result<Option<String>> {
     match env::var(name) {
         Ok(value) if value.is_empty() => Ok(None),
@@ -425,5 +436,13 @@ mod tests {
         assert!(validate_protocol(Some("HTTP/Protobuf"), None, "logs").is_ok());
         assert!(validate_protocol(None, Some("grpc"), "logs").is_ok());
         assert!(validate_protocol(None, Some("bogus"), "logs").is_err());
+
+        // Case-insensitive OTel SDK disable and exporter selectors per OTel env spec.
+        assert!(is_sdk_disabled(Some("TRUE"), None));
+        assert!(is_sdk_disabled(Some(" True "), None));
+        assert!(is_sdk_disabled(None, Some("NONE")));
+        assert!(!is_sdk_disabled(Some("false"), Some("OTLP")));
+        assert!(is_otlp_exporter(Some(" OTLP ")));
+        assert!(!is_otlp_exporter(Some("none")));
     }
 }

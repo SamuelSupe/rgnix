@@ -4,6 +4,14 @@ static __always_inline u16 csum_fold32(u32 sum) {
     sum = (sum & 0xffffU) + (sum >> 16);
     return (u16)~sum;
 }
+static __always_inline void put_be16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)(v & 0xff); }
+static __always_inline void put_be32(u8 *p, u32 v) {
+    p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)(v & 0xff);
+}
+static __always_inline void swap_bytes(u8 *a, u8 *b, int n) {
+#pragma unroll
+    for (int i = 0; i < n; i++) { u8 t = a[i]; a[i] = b[i]; b[i] = t; }
+}
 static __noinline int syncookie_reject(struct packet *p, const struct settings *cfg) {
     u32 sc_key = 0;
     struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);
@@ -102,42 +110,27 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
             }
         }
     }
+#define GEN_SYNCOOKIE_CASE(fn, n) case n: if (l4 + (n) > end) return 0; cookie = fn(l3, l4, (n)); break
+#define GEN_SYNCOOKIE_SWITCH(fn) do { \
+    u32 th_len = (u32)(l4[12] >> 4) * 4U; \
+    switch (th_len) { \
+    GEN_SYNCOOKIE_CASE(fn, 20); GEN_SYNCOOKIE_CASE(fn, 24); GEN_SYNCOOKIE_CASE(fn, 28); \
+    GEN_SYNCOOKIE_CASE(fn, 32); GEN_SYNCOOKIE_CASE(fn, 36); GEN_SYNCOOKIE_CASE(fn, 40); \
+    GEN_SYNCOOKIE_CASE(fn, 44); GEN_SYNCOOKIE_CASE(fn, 48); GEN_SYNCOOKIE_CASE(fn, 52); \
+    GEN_SYNCOOKIE_CASE(fn, 56); GEN_SYNCOOKIE_CASE(fn, 60); \
+    default: return 0; \
+    } \
+} while (0)
     s64 cookie = -1;
     if (p->version == 4) {
         if (l3 + 20 > end || (l3[0] & 0x0f) != 5 || l4 + 20 > end) return 0;
-        u32 th_len = (u32)(l4[12] >> 4) * 4U;
-        switch (th_len) {
-        case 20: if (l4 + 20 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 20); break;
-        case 24: if (l4 + 24 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 24); break;
-        case 28: if (l4 + 28 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 28); break;
-        case 32: if (l4 + 32 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 32); break;
-        case 36: if (l4 + 36 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 36); break;
-        case 40: if (l4 + 40 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 40); break;
-        case 44: if (l4 + 44 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 44); break;
-        case 48: if (l4 + 48 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 48); break;
-        case 52: if (l4 + 52 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 52); break;
-        case 56: if (l4 + 56 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 56); break;
-        case 60: if (l4 + 60 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv4(l3, l4, 60); break;
-        default: return 0;
-        }
+        GEN_SYNCOOKIE_SWITCH(tcp_raw_gen_syncookie_ipv4);
     } else {
         if (l3 + 40 > end || l4_off != l3_off + 40 || l4 + 20 > end) return 0;
-        u32 th_len = (u32)(l4[12] >> 4) * 4U;
-        switch (th_len) {
-        case 20: if (l4 + 20 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 20); break;
-        case 24: if (l4 + 24 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 24); break;
-        case 28: if (l4 + 28 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 28); break;
-        case 32: if (l4 + 32 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 32); break;
-        case 36: if (l4 + 36 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 36); break;
-        case 40: if (l4 + 40 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 40); break;
-        case 44: if (l4 + 44 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 44); break;
-        case 48: if (l4 + 48 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 48); break;
-        case 52: if (l4 + 52 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 52); break;
-        case 56: if (l4 + 56 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 56); break;
-        case 60: if (l4 + 60 > end) return 0; cookie = tcp_raw_gen_syncookie_ipv6(l3, l4, 60); break;
-        default: return 0;
-        }
+        GEN_SYNCOOKIE_SWITCH(tcp_raw_gen_syncookie_ipv6);
     }
+#undef GEN_SYNCOOKIE_SWITCH
+#undef GEN_SYNCOOKIE_CASE
     if (cookie < 0) return 0;
     if (cfg->observe) {
         count(4);
@@ -159,83 +152,37 @@ static __noinline int try_syncookie(struct xdp_md *ctx, struct packet *p, const 
     l3 = data + l3_post;
     l4 = data + l4_post;
     if (l4 + 24 > end) return 1;
-    for (int i = 0; i < 6; i++) {
-        u8 tmp = data[i];
-        data[i] = data[6 + i];
-        data[6 + i] = tmp;
-    }
+    swap_bytes(data, data + 6, 6);
     u32 in_seq = be32(l4 + 4);
     u16 in_sport = be16(l4);
     u16 in_dport = be16(l4 + 2);
     u32 tcp_sum = 6U + 24U;
     if (p->version == 4) {
         if (l3 + 20 > end) return 1;
-        for (int i = 0; i < 4; i++) {
-            u8 tmp = l3[12 + i];
-            l3[12 + i] = l3[16 + i];
-            l3[16 + i] = tmp;
-        }
+        swap_bytes(l3 + 12, l3 + 16, 4);
         for (int i = 0; i < 4; i++) tcp_sum += be16(l3 + 12 + i * 2);
-        l3[1] = 0;
-        l3[2] = 0;
-        l3[3] = 44;
-        l3[4] = 0;
-        l3[5] = 0;
-        l3[6] = 0x40;
-        l3[7] = 0;
-        l3[8] = 64;
-        l3[10] = 0;
-        l3[11] = 0;
+        l3[1] = 0; put_be16(l3 + 2, 44); put_be16(l3 + 4, 0);
+        put_be16(l3 + 6, 0x4000); l3[8] = 64; put_be16(l3 + 10, 0);
         u32 ip_sum = 0;
         for (int i = 0; i < 10; i++) ip_sum += be16(l3 + i * 2);
-        u16 ip_csum = csum_fold32(ip_sum);
-        l3[10] = (u8)(ip_csum >> 8);
-        l3[11] = (u8)(ip_csum & 0xff);
+        put_be16(l3 + 10, csum_fold32(ip_sum));
     } else {
         if (l3 + 40 > end) return 1;
-        for (int i = 0; i < 16; i++) {
-            u8 tmp = l3[8 + i];
-            l3[8 + i] = l3[24 + i];
-            l3[24 + i] = tmp;
-        }
-        l3[4] = 0;
-        l3[5] = 24;
-        l3[6] = 6;
-        l3[7] = 64;
+        swap_bytes(l3 + 8, l3 + 24, 16);
+        put_be16(l3 + 4, 24); l3[6] = 6; l3[7] = 64;
         for (int i = 0; i < 16; i++) tcp_sum += be16(l3 + 8 + i * 2);
     }
-    l4[0] = (u8)(in_dport >> 8);
-    l4[1] = (u8)(in_dport & 0xff);
-    l4[2] = (u8)(in_sport >> 8);
-    l4[3] = (u8)(in_sport & 0xff);
-    u32 seq = (u32)cookie;
-    u32 ack = in_seq + 1;
-    l4[4] = (u8)(seq >> 24);
-    l4[5] = (u8)(seq >> 16);
-    l4[6] = (u8)(seq >> 8);
-    l4[7] = (u8)(seq & 0xff);
-    l4[8] = (u8)(ack >> 24);
-    l4[9] = (u8)(ack >> 16);
-    l4[10] = (u8)(ack >> 8);
-    l4[11] = (u8)(ack & 0xff);
-    l4[12] = 6 << 4;
-    l4[13] = 0x12;
-    l4[14] = 0xfe;
-    l4[15] = 0x88;
-    l4[16] = 0;
-    l4[17] = 0;
-    l4[18] = 0;
-    l4[19] = 0;
+    put_be16(l4, in_dport);
+    put_be16(l4 + 2, in_sport);
+    put_be32(l4 + 4, (u32)cookie);
+    put_be32(l4 + 8, in_seq + 1);
+    l4[12] = 6 << 4; l4[13] = 0x12; put_be16(l4 + 14, 0xfe88);
+    put_be32(l4 + 16, 0);
     u16 mss = (u16)(((u64)cookie >> 32) & 0xffff);
     if (!mss) mss = cfg->syncookie_mss ? (u16)cfg->syncookie_mss : 1460;
-    l4[20] = 2;
-    l4[21] = 4;
-    l4[22] = (u8)(mss >> 8);
-    l4[23] = (u8)(mss & 0xff);
+    l4[20] = 2; l4[21] = 4; put_be16(l4 + 22, mss);
     for (int i = 0; i < 12; i++) tcp_sum += be16(l4 + i * 2);
-    u16 tcp_csum = csum_fold32(tcp_sum);
-    l4[16] = (u8)(tcp_csum >> 8);
-    l4[17] = (u8)(tcp_csum & 0xff);
+    put_be16(l4 + 16, csum_fold32(tcp_sum));
     {
         u32 sc_key = 0;
         struct syncookie_state *sc = map_lookup(&rgnix_syncookie_state, &sc_key);

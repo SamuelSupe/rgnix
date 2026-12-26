@@ -166,9 +166,6 @@ static __always_inline int in_destination_scope(struct packet *p, const struct s
     if (cfg->destinations && p->version && !in_set(p, 0xffffffff, 1)) return 0;
     return 1;
 }
-static __always_inline int is_ipv6_ext_hdr(u8 proto) {
-    return proto == 0 || proto == 43 || proto == 44 || proto == 51 || proto == 60;
-}
 static __always_inline int is_encap_outer_proto(const struct packet *p, const struct settings *cfg) {
     if (p->encapsulated || !cfg->encap_mode) return 0;
     if (cfg->encap_mode == 1) return p->protocol == 4 || p->protocol == 41;

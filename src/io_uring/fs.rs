@@ -68,7 +68,7 @@ pub(crate) async fn open_confined(
     rel: CString,
 ) -> io::Result<std::fs::File> {
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
-    if let Some(ring) = super::driver::current() {
+    if let Some(ring) = super::driver::current().filter(|r| r.openat2_enabled) {
         let flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
         let res = run_op(&ring, || {
             let how = Box::new(io_uring::types::OpenHow::new().flags(flags).resolve(0x0c));
@@ -77,7 +77,7 @@ pub(crate) async fn open_confined(
         .await;
         match res {
             Ok((fd, _)) => return Ok(unsafe { file_from_fd(fd) }),
-            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => {}
             Err(e) => return Err(e),
         }
     }

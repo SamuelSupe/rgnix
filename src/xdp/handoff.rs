@@ -34,22 +34,25 @@ impl Default for FloodConfig {
 
 impl FloodConfig {
     pub fn from_env() -> Self {
-        let threshold = std::env::var("RGNIX_XDP_TLS_FLOOD_THRESHOLD")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(DEFAULT_TLS_FLOOD_THRESHOLD);
-        let window_secs = std::env::var("RGNIX_XDP_TLS_FLOOD_WINDOW_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(DEFAULT_TLS_FLOOD_WINDOW_SECS, |v| v.clamp(1, 3600));
-        let ipv6_prefix = std::env::var("RGNIX_XDP_TLS_FLOOD_IPV6_PREFIX")
-            .ok()
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .map_or(DEFAULT_TLS_FLOOD_IPV6_PREFIX, |v| v.clamp(48, 128));
         Self {
-            threshold,
-            window_secs,
-            ipv6_prefix,
+            threshold: crate::runtime::env_parse_clamped(
+                "RGNIX_XDP_TLS_FLOOD_THRESHOLD",
+                DEFAULT_TLS_FLOOD_THRESHOLD,
+                0,
+                u32::MAX,
+            ),
+            window_secs: crate::runtime::env_parse_clamped(
+                "RGNIX_XDP_TLS_FLOOD_WINDOW_SECS",
+                DEFAULT_TLS_FLOOD_WINDOW_SECS,
+                1,
+                3600,
+            ),
+            ipv6_prefix: crate::runtime::env_parse_clamped(
+                "RGNIX_XDP_TLS_FLOOD_IPV6_PREFIX",
+                DEFAULT_TLS_FLOOD_IPV6_PREFIX,
+                48,
+                128,
+            ),
         }
     }
 }
@@ -384,20 +387,30 @@ async fn send_unix_http(
         .await
         .map_err(|_| DispatchError::retryable("ban socket write timed out"))?
         .map_err(|e| DispatchError::retryable(format!("ban socket write failed: {e}")))?;
-    let mut buf = [0u8; 512];
-    let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
-        .await
-        .map_err(|_| DispatchError::retryable("ban socket read timed out"))?
-        .map_err(|e| DispatchError::retryable(format!("ban socket read failed: {e}")))?;
-    if n == 0 {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    let read_res = tokio::time::timeout(Duration::from_millis(500), async {
+        while buf.len() < 512 && !buf.contains(&b'\n') {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n.min(512 - buf.len())]);
+        }
+        std::io::Result::Ok(())
+    })
+    .await
+    .map_err(|_| DispatchError::retryable("ban socket read timed out"))?;
+    read_res.map_err(|e| DispatchError::retryable(format!("ban socket read failed: {e}")))?;
+    if buf.is_empty() {
         return Err(DispatchError::retryable(
             "ban socket closed connection without HTTP response",
         ));
     }
-    let Some(status) = parse_http_status(&buf[..n]) else {
+    let Some(status) = parse_http_status(&buf) else {
         return Err(DispatchError::retryable(format!(
             "invalid HTTP response from ban socket: {:?}",
-            String::from_utf8_lossy(&buf[..n.min(128)])
+            String::from_utf8_lossy(&buf[..buf.len().min(128)])
         )));
     };
     if (200..300).contains(&status) || (allow_404 && status == 404) {
@@ -405,7 +418,7 @@ async fn send_unix_http(
     }
     let msg = format!(
         "ban socket returned HTTP {status}: {}",
-        String::from_utf8_lossy(&buf[..n.min(256)]).trim()
+        String::from_utf8_lossy(&buf[..buf.len().min(256)]).trim()
     );
     if status >= 500 || status == 429 {
         Err(DispatchError::retryable(msg))
@@ -415,19 +428,29 @@ async fn send_unix_http(
 }
 
 #[cfg(unix)]
+async fn send_unix_json(
+    path: &std::path::Path,
+    method: &str,
+    body: &[u8],
+    allow_404: bool,
+) -> std::result::Result<(), DispatchError> {
+    let mut msg = format!(
+        "{method} /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    msg.extend_from_slice(body);
+    send_unix_http(path, &msg, allow_404).await
+}
+
+#[cfg(unix)]
 async fn send_ban_unix(
     path: &std::path::Path,
     req: &BanRequest,
 ) -> std::result::Result<(), DispatchError> {
     let body = serde_json::to_vec(req)
         .map_err(|e| DispatchError::permanent(format!("serialize ban request: {e}")))?;
-    let mut msg = format!(
-        "POST /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    msg.extend_from_slice(&body);
-    send_unix_http(path, &msg, false).await
+    send_unix_json(path, "POST", &body, false).await
 }
 
 #[cfg(unix)]
@@ -436,13 +459,7 @@ async fn send_unban_unix(
     cidr: &str,
 ) -> std::result::Result<(), DispatchError> {
     let body = serde_json::json!({ "cidr": cidr }).to_string();
-    let mut msg = format!(
-        "DELETE /v1/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    msg.extend_from_slice(body.as_bytes());
-    send_unix_http(path, &msg, true).await
+    send_unix_json(path, "DELETE", body.as_bytes(), true).await
 }
 
 pub fn parse_cidr_or_ip(raw: &str) -> Result<IpNet> {
@@ -494,7 +511,7 @@ pub fn validate_ban_request(
             );
         }
     }
-    const FORBIDDEN: [&str; 14] = [
+    const FORBIDDEN: [&str; 16] = [
         "0.0.0.0/8",
         "100.64.0.0/10",
         "127.0.0.0/8",
@@ -509,6 +526,8 @@ pub fn validate_ban_request(
         "::ffff:0:0/96",
         "64:ff9b::/96",
         "fe80::/10",
+        "fc00::/7",
+        "ff00::/8",
     ];
     for reserved in FORBIDDEN {
         let reserved: IpNet = reserved.parse().expect("valid static CIDR");
@@ -517,12 +536,6 @@ pub fn validate_ban_request(
             "refusing dynamic ban overlapping reserved range {reserved}"
         );
     }
-    let ula: IpNet = "fc00::/7".parse().expect("valid static CIDR");
-    let multicast6: IpNet = "ff00::/8".parse().expect("valid static CIDR");
-    ensure!(
-        !cidrs_overlap(net, ula) && !cidrs_overlap(net, multicast6),
-        "refusing dynamic ban overlapping ULA or IPv6 multicast range"
-    );
     for allowed in cfg
         .allowlist
         .iter()
@@ -545,7 +558,10 @@ pub fn validate_ban_request(
 
 #[cfg(target_os = "linux")]
 pub mod ban_server {
-    use super::super::service::State;
+    use super::super::{
+        management::{HeadRead, read_http_head, write_http_reply},
+        service::State,
+    };
     use super::{BanRequest, parse_cidr_or_ip, validate_ban_request};
     use anyhow::{Context, Result, ensure};
     use std::{
@@ -562,7 +578,7 @@ pub mod ban_server {
         time::Duration,
     };
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::AsyncReadExt,
         net::{UnixListener, UnixStream},
         sync::Semaphore,
     };
@@ -628,7 +644,14 @@ pub mod ban_server {
     ) -> Result<()> {
         let permits = Arc::new(Semaphore::new(16));
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    log::warn!("XDP ban socket accept failed (retrying): {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             if let Ok(permit) = permits.clone().try_acquire_owned() {
                 let state = state.clone();
                 tokio::spawn(async move {
@@ -641,6 +664,56 @@ pub mod ban_server {
                 });
             }
         }
+    }
+
+    pub(super) fn parse_ban_request_head(head: &[u8]) -> Result<(String, String, usize)> {
+        let text = std::str::from_utf8(head).context("non-UTF-8 request header")?;
+        let mut lines = text.split("\r\n");
+        let first = lines.next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            anyhow::bail!("malformed HTTP request line");
+        };
+        ensure!(
+            matches!(version, "HTTP/1.0" | "HTTP/1.1"),
+            "unsupported HTTP version"
+        );
+        let mut content_len: Option<usize> = None;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            let Some((k, v)) = line.split_once(':') else {
+                anyhow::bail!("malformed HTTP header");
+            };
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                anyhow::bail!("transfer-encoding is unsupported on ban socket");
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                let parsed = v
+                    .trim()
+                    .parse::<usize>()
+                    .context("invalid content-length")?;
+                if let Some(prev) = content_len {
+                    ensure!(prev == parsed, "conflicting content-length headers");
+                }
+                content_len = Some(parsed);
+            }
+        }
+        Ok((
+            method.to_string(),
+            target.to_string(),
+            content_len.unwrap_or(0),
+        ))
+    }
+
+    pub(super) fn decode_delete_path_target(rest: &str) -> Result<String> {
+        percent_encoding::percent_decode_str(rest)
+            .decode_utf8()
+            .context("invalid UTF-8 target CIDR")
+            .map(std::borrow::Cow::into_owned)
     }
 
     fn peer_authorized(stream: &UnixStream, allowed_gid: Option<u32>) -> bool {
@@ -666,6 +739,10 @@ pub mod ban_server {
         cred.uid == 0 || cred.uid == euid || allowed_gid.is_some_and(|g| cred.gid == g)
     }
 
+    fn err_json(msg: impl std::fmt::Display) -> String {
+        serde_json::json!({ "error": msg.to_string() }).to_string()
+    }
+
     async fn handle(
         mut stream: UnixStream,
         state: Arc<Mutex<State>>,
@@ -679,49 +756,34 @@ pub mod ban_server {
             )
             .await;
         }
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 1024];
-        let header_end = loop {
-            if raw.len() >= 8192 {
-                return write_reply(&mut stream, 400, r#"{"error":"request too large"}"#).await;
+        let (mut raw, header_end) = match read_http_head(&mut stream, 8192).await? {
+            HeadRead::Eof => return Ok(()),
+            HeadRead::TooLarge => {
+                return write_reply(&mut stream, 431, r#"{"error":"request header too large"}"#)
+                    .await;
             }
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            raw.extend_from_slice(&buf[..n]);
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
+            HeadRead::Ready { raw, header_end } => (raw, header_end),
         };
-        let (method, target, content_len) = {
-            let head = std::str::from_utf8(&raw[..header_end]).unwrap_or("");
-            let mut lines = head.split("\r\n");
-            let first = lines.next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("").to_string();
-            let target = parts.next().unwrap_or("").to_string();
-            let mut content_len: usize = 0;
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
+        let (method, target, content_len) = match parse_ban_request_head(&raw[..header_end]) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let body = err_json(format!("{err:#}"));
+                return write_reply(&mut stream, 400, &body).await;
             }
-            (method, target, content_len)
         };
         if content_len > 8192 {
             return write_reply(&mut stream, 400, r#"{"error":"body too large"}"#).await;
         }
+        let mut buf = [0u8; 1024];
         while raw.len() < header_end + content_len {
             let n = stream.read(&mut buf).await?;
             if n == 0 {
-                break;
+                return write_reply(&mut stream, 400, r#"{"error":"truncated request body"}"#)
+                    .await;
             }
             raw.extend_from_slice(&buf[..n]);
         }
-        let body = raw[header_end..(header_end + content_len).min(raw.len())].to_vec();
+        let body = raw[header_end..header_end + content_len].to_vec();
         let (status, json) = tokio::task::spawn_blocking(move || -> Result<(u16, String)> {
             let mut active = state
                 .lock()
@@ -765,30 +827,20 @@ pub mod ban_server {
                                 ),
                                 Err(err) => {
                                     active.dynamic_ban_rejected += 1;
-                                    (
-                                        400,
-                                        serde_json::json!({ "error": format!("{err:#}") })
-                                            .to_string(),
-                                    )
+                                    (400, err_json(format_args!("{err:#}")))
                                 }
                             },
                             Err(err) => {
                                 active.dynamic_ban_rejected += 1;
-                                (
-                                    403,
-                                    serde_json::json!({ "error": format!("{err:#}") }).to_string(),
-                                )
+                                (403, err_json(format_args!("{err:#}")))
                             }
                         }
                     }
-                    Err(err) => (
-                        400,
-                        serde_json::json!({ "error": format!("invalid json: {err}") }).to_string(),
-                    ),
+                    Err(err) => (400, err_json(format_args!("invalid json: {err}"))),
                 },
                 ("DELETE", p) if p == "/v1/bans" || p.starts_with("/v1/bans/") => {
                     let target_cidr = if let Some(rest) = p.strip_prefix("/v1/bans/") {
-                        Ok(rest.to_string())
+                        decode_delete_path_target(rest)
                     } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                         v.get("cidr")
                             .and_then(|s| s.as_str())
@@ -804,15 +856,9 @@ pub mod ban_server {
                                 serde_json::json!({ "status": "deleted", "cidr": net.to_string() })
                                     .to_string(),
                             ),
-                            Err(err) => (
-                                404,
-                                serde_json::json!({ "error": format!("{err:#}") }).to_string(),
-                            ),
+                            Err(err) => (404, err_json(format_args!("{err:#}"))),
                         },
-                        Err(err) => (
-                            400,
-                            serde_json::json!({ "error": format!("{err:#}") }).to_string(),
-                        ),
+                        Err(err) => (400, err_json(format_args!("{err:#}"))),
                     }
                 }
                 _ => (404, r#"{"error":"not found"}"#.to_string()),
@@ -824,19 +870,7 @@ pub mod ban_server {
     }
 
     async fn write_reply(stream: &mut UnixStream, status: u16, json: &str) -> Result<()> {
-        let reason = match status {
-            200 => "OK",
-            400 => "Bad Request",
-            403 => "Forbidden",
-            404 => "Not Found",
-            _ => "Error",
-        };
-        let reply = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-            json.len()
-        );
-        stream.write_all(reply.as_bytes()).await?;
-        Ok(())
+        write_http_reply(stream, status, "application/json", "", json, false).await
     }
 }
 
@@ -977,5 +1011,40 @@ mod tests {
 
         dispatcher.abort();
         server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ban_server_head_validation_and_percent_encoded_ipv6_delete_targets() {
+        assert_eq!(
+            ban_server::parse_ban_request_head(
+                b"POST /v1/bans HTTP/1.1\r\nContent-Length: 42\r\n\r\n"
+            )
+            .unwrap(),
+            ("POST".into(), "/v1/bans".into(), 42)
+        );
+        assert!(
+            ban_server::parse_ban_request_head(
+                b"POST /v1/bans HTTP/1.1\r\nContent-Length: bogus\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            ban_server::parse_ban_request_head(
+                b"POST /v1/bans HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            ban_server::parse_ban_request_head(
+                b"POST /v1/bans HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .is_err()
+        );
+        let decoded = ban_server::decode_delete_path_target("2001%3Adb8%3A%3A1%2F128").unwrap();
+        assert_eq!(
+            parse_cidr_or_ip(&decoded).unwrap(),
+            "2001:db8::1/128".parse::<IpNet>().unwrap()
+        );
     }
 }

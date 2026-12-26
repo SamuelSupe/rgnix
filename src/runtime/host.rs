@@ -48,13 +48,6 @@ pub(crate) fn http3_blocking_threads(threads: usize) -> usize {
     (16 / threads.max(1)).clamp(1, 2)
 }
 
-fn parse_env_usize(name: &str, min: usize, max: usize) -> Option<usize> {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|v| v.clamp(min, max))
-}
-
 fn worker_blocking_threads_with_override(
     name: &str,
     threads: usize,
@@ -91,22 +84,57 @@ fn metric_service_slots(name: &str, threads: usize) -> usize {
     }
 }
 
+#[cfg(unix)]
+struct ShutdownSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    quit: tokio::signal::unix::Signal,
+    _hangup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn register() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            quit: signal(SignalKind::quit())?,
+            _hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn recv(&mut self) -> std::io::Result<()> {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.terminate.recv() => {},
+            _ = self.quit.recv() => {},
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn register() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) -> std::io::Result<()> {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime
         .block_on(async move {
-            #[cfg(unix)]
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            #[cfg(unix)]
-            let mut quit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
-            #[cfg(unix)]
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-            #[cfg(unix)]
-            let _hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+            let mut signals = ShutdownSignals::register()?;
             let (shutdown, watch) = tokio::sync::watch::channel(false);
             let (finish, finished) = tokio::sync::watch::channel(false);
             let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -121,7 +149,8 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 .collect();
             crate::telemetry::sharded::register_worker(0);
             let mut next_metric_slot = 0;
-            let blocking_override = parse_env_usize("RGNIX_WORKER_BLOCKING_THREADS", 1, 64);
+            let blocking_override =
+                super::env_parse_opt_clamped("RGNIX_WORKER_BLOCKING_THREADS", 1, 64);
             for (service, heartbeat) in services.into_iter().zip(heartbeats) {
                 let name = service.name.clone();
                 let threads = service.threads.unwrap_or(1).max(1);
@@ -251,17 +280,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
             }
             let mut unexpected = false;
             {
-                let signal = async {
-                    #[cfg(unix)]
-                    tokio::select! {
-                        _ = interrupt.recv() => {},
-                        _ = terminate.recv() => {},
-                        _ = quit.recv() => {},
-                    }
-                    #[cfg(not(unix))]
-                    tokio::signal::ctrl_c().await?;
-                    Ok::<_, std::io::Error>(())
-                };
+                let signal = signals.recv();
                 tokio::pin!(signal);
                 loop {
                     tokio::select! {
@@ -282,16 +301,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                     + Duration::from_secs(limits.shutdown_grace_seconds);
                 // Drain in-flight requests up to `shutdown_grace_seconds` (interruptible by a
                 // second signal); exit immediately once no requests remain in flight.
-                let second_signal = async {
-                    #[cfg(unix)]
-                    tokio::select! {
-                        _ = interrupt.recv() => {},
-                        _ = terminate.recv() => {},
-                        _ = quit.recv() => {},
-                    }
-                    #[cfg(not(unix))]
-                    let _ = tokio::signal::ctrl_c().await;
-                };
+                let second_signal = signals.recv();
                 tokio::pin!(second_signal);
                 while shared.requests.available_permits() < limits.max_inflight
                     && tokio::time::Instant::now() < grace

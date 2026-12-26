@@ -13,6 +13,25 @@ pub const MAX_SETS: usize = 32;
 pub const RATE_CAPACITY: u32 = 65536;
 pub const SET_CAPACITY: usize = 16384;
 pub const DYNAMIC_BAN_CAPACITY: u32 = 65536;
+#[cfg(target_os = "linux")]
+pub const SYSTEM_RULES: [&str; 8] = [
+    "default",
+    "scope_bypass",
+    "malformed",
+    "unsupported",
+    "fragment",
+    "global_ceiling",
+    "syncookie",
+    "dynamic_ban",
+];
+#[cfg(target_os = "linux")]
+pub(super) const PINNED_STATE_MAPS: [&str; 5] = [
+    "rgnix_rates",
+    "rgnix_keys",
+    "rgnix_rates_pcpu",
+    "rgnix_keys_pcpu",
+    "rgnix_dynamic_bans",
+];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +40,15 @@ pub enum Action {
     #[default]
     Drop,
     Policy,
+}
+impl Action {
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Pass => 2,
+            Self::Drop => 1,
+            Self::Policy => 0,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +73,16 @@ pub enum EncapMode {
     Ipip,
     Gre,
     Vxlan,
+}
+impl EncapMode {
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Ipip => 1,
+            Self::Gre => 2,
+            Self::Vxlan => 3,
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -246,6 +284,9 @@ impl Config {
             );
         }
         Ok(())
+    }
+    pub fn ceiling_id(&self) -> u64 {
+        id(format!("ceiling:{}:{}", self.ceiling_pps, self.ceiling_burst).as_bytes())
     }
     pub fn source(&self, source: &Path, config_path: Option<&Path>) -> PathBuf {
         match &self.policy {

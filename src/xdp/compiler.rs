@@ -1,4 +1,4 @@
-use super::config::{self, EncapMode, HookKind, Metadata, RateMode, Rule};
+use super::config::{self, HookKind, Metadata, RateMode, Rule};
 use crate::script::syntax::{self, Expr, Stmt};
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -85,12 +85,10 @@ pub(crate) fn translate_with_config(
                     let destinations = if destinations.is_empty() { "1".into() } else { destinations.join(" || ") };
                     let ports = config.scope.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
                     let protocols = config.scope.protocols.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
-                    let action = |v| match v { config::Action::Pass => 2, config::Action::Drop => 1, config::Action::Policy => 0 };
                     let rate_mode = u8::from(matches!(config.rate_mode, RateMode::PerCpu));
-                    let encap = match config.scope.encap { EncapMode::None => 0, EncapMode::Ipip => 1, EncapMode::Gre => 2, EncapMode::Vxlan => 3 };
                     format!(
                         "#define DISPATCHER 1\nstatic const struct settings dispatcher_settings = {{.observe={},.malformed={},.unsupported={},.fragments={},.port_count={},.protocol_count={},.ceiling_rate={},.ceiling_burst={},.rate_mode={},.ceiling_id={}ULL,.syncookie_enabled={},.syncookie_mss={},.dynamic_bans_enabled={},.encap_mode={},.vxlan_port={},.rate_divisor=1,.ports={{{ports}}},.protocols={{{protocols}}}}};\nstatic __always_inline int dispatcher_destination(struct packet *p) {{ return {destinations}; }}\n",
-                        u8::from(config.observe), action(config.malformed), action(config.unsupported), action(config.fragments), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, rate_mode, config::id(format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes()), u8::from(config.syncookie.enabled), config.syncookie.mss, u8::from(config.dynamic_bans.enabled), encap, config.scope.vxlan_port
+                        u8::from(config.observe), config.malformed.code(), config.unsupported.code(), config.fragments.code(), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, rate_mode, config.ceiling_id(), u8::from(config.syncookie.enabled), config.syncookie.mss, u8::from(config.dynamic_bans.enabled), config.scope.encap.code(), config.scope.vxlan_port
                     )
                 } else { String::new() };
                 let mut defines = format!(
@@ -178,17 +176,7 @@ impl Builder {
                         };
                         config::valid_name(&label)?;
                         ensure!(
-                            ![
-                                "default",
-                                "scope_bypass",
-                                "malformed",
-                                "unsupported",
-                                "fragment",
-                                "global_ceiling",
-                                "syncookie",
-                                "dynamic_ban"
-                            ]
-                            .contains(&label.as_str()),
+                            !config::SYSTEM_RULES.contains(&label.as_str()),
                             "reserved system rule name {label}"
                         );
                         ensure!(
@@ -533,18 +521,22 @@ pub fn compile_with_config(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{artifact::elf_map_names, config::EncapMode};
     use super::*;
 
-    #[test]
-    fn xdp_encap_and_syncookie_policies_compile_with_clang() {
-        let clang = Path::new("clang");
-        if std::process::Command::new(clang)
+    fn has_clang() -> bool {
+        std::process::Command::new("clang")
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_err()
-        {
+            .is_ok()
+    }
+
+    #[test]
+    fn xdp_encap_and_syncookie_policies_compile_with_clang() {
+        let clang = Path::new("clang");
+        if !has_clang() {
             return;
         }
         let policy = r#"
@@ -618,28 +610,10 @@ end
         helpers
     }
 
-    fn elf_map_names(elf: &[u8]) -> std::collections::BTreeSet<String> {
-        use object::{Object, ObjectSection, ObjectSymbol};
-        let file = object::File::parse(elf).expect("parse bpf elf");
-        let Some(maps_idx) = file.section_by_name(".maps").map(|s| s.index()) else {
-            return Default::default();
-        };
-        file.symbols()
-            .filter(|sym| sym.section_index() == Some(maps_idx))
-            .filter_map(|sym| sym.name().ok().map(str::to_owned))
-            .collect()
-    }
-
     #[test]
     fn xdp_optional_rate_maps_are_omitted_unless_keyed_and_per_cpu_enabled() {
         let clang = Path::new("clang");
-        if std::process::Command::new(clang)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
-        {
+        if !has_clang() {
             return;
         }
         let plain_policy = "function on_xdp() return xdp.pass() end";
@@ -651,7 +625,7 @@ function on_xdp()
   return xdp.pass()
 end
 "#;
-        // 1. No keyed limiters + exact mode -> neither rgnix_keys nor rgnix_keys_pcpu nor rgnix_rates_pcpu.
+        // 1. KEYED_RATES=0, PER_CPU_RATES=0 -> none of the optional rate maps exist.
         let exact_cfg = config::Config::default();
         let obj1 = compile_with_config(plain_policy, clang, Some(&exact_cfg), false, HookKind::Xdp)
             .unwrap();
@@ -660,7 +634,7 @@ end
         assert!(!maps1.contains("rgnix_keys_pcpu"));
         assert!(!maps1.contains("rgnix_rates_pcpu"));
 
-        // 2. Keyed limiter + exact mode -> rgnix_keys present, rgnix_keys_pcpu absent.
+        // 2. KEYED_RATES=1, PER_CPU_RATES=0 -> rgnix_keys present, pcpu maps absent.
         let obj2 = compile_with_config(keyed_policy, clang, Some(&exact_cfg), false, HookKind::Xdp)
             .unwrap();
         let maps2 = elf_map_names(&obj2);
@@ -668,29 +642,45 @@ end
         assert!(!maps2.contains("rgnix_keys_pcpu"));
         assert!(!maps2.contains("rgnix_rates_pcpu"));
 
-        // 3. Keyed limiter + per_cpu mode -> both rgnix_keys and rgnix_keys_pcpu present.
+        // 3. KEYED_RATES=0, PER_CPU_RATES=1 -> rgnix_rates_pcpu present, keyed maps absent.
         let pcpu_cfg = config::Config {
             rate_mode: RateMode::PerCpu,
             ..Default::default()
         };
+        let obj_plain_pcpu =
+            compile_with_config(plain_policy, clang, Some(&pcpu_cfg), false, HookKind::Xdp)
+                .unwrap();
+        let maps_plain_pcpu = elf_map_names(&obj_plain_pcpu);
+        assert!(!maps_plain_pcpu.contains("rgnix_keys"));
+        assert!(!maps_plain_pcpu.contains("rgnix_keys_pcpu"));
+        assert!(maps_plain_pcpu.contains("rgnix_rates_pcpu"));
+
+        // 4. KEYED_RATES=1, PER_CPU_RATES=1 -> all three optional maps present.
         let obj3 = compile_with_config(keyed_policy, clang, Some(&pcpu_cfg), false, HookKind::Xdp)
             .unwrap();
         let maps3 = elf_map_names(&obj3);
         assert!(maps3.contains("rgnix_keys"));
         assert!(maps3.contains("rgnix_keys_pcpu"));
         assert!(maps3.contains("rgnix_rates_pcpu"));
+
+        // 5. Precompiled .o built without PER_CPU_RATES must be rejected when rate_mode=per_cpu.
+        let dir = tempfile::tempdir().unwrap();
+        let obj_path = dir.path().join("exact.o");
+        let cfg_path = dir.path().join("pcpu.json");
+        std::fs::write(&obj_path, &obj1).unwrap();
+        std::fs::write(&cfg_path, serde_json::to_vec(&pcpu_cfg).unwrap()).unwrap();
+        let err = super::super::artifact::Inputs::read(&obj_path, Some(&cfg_path))
+            .unwrap()
+            .prepare(clang, None)
+            .err()
+            .expect("precompiled exact .o must fail fast under rate_mode: per_cpu");
+        assert!(format!("{err:#}").contains("per_cpu"));
     }
 
     #[test]
     fn xdp_vxlan_passes_inner_arp_and_non_vxlan_udp_under_tcp_scope() {
         let clang = Path::new("clang");
-        if std::process::Command::new(clang)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
-        {
+        if !has_clang() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -769,43 +759,33 @@ static int run_pkt(u8 *buf, size_t len) {{
     struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};
     return rgnix_xdp(&ctx);
 }}
+static void init_udp_pkt(u8 *b, u16 udp_len, u16 dst_port) {{
+    u16 ip_tot = 20 + udp_len;
+    b[12] = 0x08; b[13] = 0x00; b[14] = 0x45;
+    b[16] = ip_tot >> 8; b[17] = ip_tot & 0xff; b[23] = 17;
+    b[36] = dst_port >> 8; b[37] = dst_port & 0xff;
+    b[38] = udp_len >> 8; b[39] = udp_len & 0xff;
+}}
 int main(void) {{
     // 1. VXLAN carrying inner ARP (ethertype 0x0806) -> MUST PASS (2), not drop as unsupported!
     u8 vxlan_arp[14 + 20 + 8 + 8 + 14 + 28] = {{0}};
-    vxlan_arp[12] = 0x08; vxlan_arp[13] = 0x00; // outer IPv4
-    vxlan_arp[14] = 0x45;
-    u16 ip_tot = 20 + 8 + 8 + 14 + 28;
-    vxlan_arp[16] = ip_tot >> 8; vxlan_arp[17] = ip_tot & 0xff;
-    vxlan_arp[23] = 17; // outer UDP
-    u16 udp_len = 8 + 8 + 14 + 28;
-    vxlan_arp[36] = 4789 >> 8; vxlan_arp[37] = 4789 & 0xff; // VXLAN dst port
-    vxlan_arp[38] = udp_len >> 8; vxlan_arp[39] = udp_len & 0xff;
+    init_udp_pkt(vxlan_arp, 8 + 8 + 14 + 28, 4789);
     vxlan_arp[42] = 0x08; // VXLAN I flag
     vxlan_arp[42 + 8 + 12] = 0x08; vxlan_arp[42 + 8 + 13] = 0x06; // inner ARP
     int v_arp = run_pkt(vxlan_arp, sizeof(vxlan_arp));
 
     // 2. Non-VXLAN UDP (DNS port 53) under encap=vxlan + scope.protocols=[6] -> MUST PASS (2)!
     u8 dns[14 + 20 + 8 + 12] = {{0}};
-    dns[12] = 0x08; dns[13] = 0x00;
-    dns[14] = 0x45; dns[17] = 20 + 8 + 12; dns[23] = 17;
-    dns[36] = 0; dns[37] = 53; dns[39] = 8 + 12;
+    init_udp_pkt(dns, 8 + 12, 53);
     int v_dns = run_pkt(dns, sizeof(dns));
 
     // 3. VXLAN carrying inner TCP dst_port 80 -> decapsulated and DROPPED (1) by policy!
     u8 vxlan_tcp80[14 + 20 + 8 + 8 + 14 + 20 + 20] = {{0}};
-    vxlan_tcp80[12] = 0x08; vxlan_tcp80[13] = 0x00;
-    vxlan_tcp80[14] = 0x45;
-    u16 ip_tot3 = 20 + 8 + 8 + 14 + 20 + 20;
-    vxlan_tcp80[16] = ip_tot3 >> 8; vxlan_tcp80[17] = ip_tot3 & 0xff;
-    vxlan_tcp80[23] = 17;
-    u16 udp_len3 = 8 + 8 + 14 + 20 + 20;
-    vxlan_tcp80[36] = 4789 >> 8; vxlan_tcp80[37] = 4789 & 0xff;
-    vxlan_tcp80[38] = udp_len3 >> 8; vxlan_tcp80[39] = udp_len3 & 0xff;
+    init_udp_pkt(vxlan_tcp80, 8 + 8 + 14 + 20 + 20, 4789);
     vxlan_tcp80[42] = 0x08;
     vxlan_tcp80[42 + 8 + 12] = 0x08; vxlan_tcp80[42 + 8 + 13] = 0x00; // inner IPv4
     vxlan_tcp80[42 + 8 + 14] = 0x45; vxlan_tcp80[42 + 8 + 17] = 40; vxlan_tcp80[42 + 8 + 23] = 6;
-    vxlan_tcp80[42 + 8 + 36] = 0; vxlan_tcp80[42 + 8 + 37] = 80;
-    vxlan_tcp80[42 + 8 + 46] = 0x50;
+    vxlan_tcp80[42 + 8 + 37] = 80; vxlan_tcp80[42 + 8 + 46] = 0x50;
     int v_tcp80 = run_pkt(vxlan_tcp80, sizeof(vxlan_tcp80));
 
     printf("%d %d %d\n", v_arp, v_dns, v_tcp80);

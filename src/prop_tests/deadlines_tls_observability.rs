@@ -478,24 +478,44 @@ fn prop_b72_b76_traceparent_grpc_access_log_and_sharded_metrics() {
                 expected_sums[lbl as usize] += val;
             }
             let c_fams = cv.collect();
-            let total_c: u64 = c_fams
-                .iter()
-                .flat_map(|f| f.get_metric())
-                .map(|m| m.counter.as_ref().unwrap().value() as u64)
-                .sum();
+            let mut total_c = 0u64;
+            for m in c_fams.iter().flat_map(|f| f.get_metric()) {
+                let code = m.get_label()[0].value();
+                let idx = labels.iter().position(|&l| l == code).unwrap();
+                let val = m.counter.as_ref().unwrap().value() as u64;
+                if val != expected_counts[idx] {
+                    return Err(format!("counter[{code}] {val} != {}", expected_counts[idx]));
+                }
+                total_c += val;
+            }
             if total_c != ops.len() as u64 {
                 return Err(format!("counter total {total_c} != {}", ops.len()));
             }
             let h_fams = hv.collect();
-            let total_h: u64 = h_fams
-                .iter()
-                .flat_map(|f| f.get_metric())
-                .map(|m| m.get_histogram().get_sample_count())
-                .sum();
+            let mut total_h = 0u64;
+            for m in h_fams.iter().flat_map(|f| f.get_metric()) {
+                let code = m.get_label()[0].value();
+                let idx = labels.iter().position(|&l| l == code).unwrap();
+                let h = m.get_histogram();
+                if h.get_sample_count() != expected_counts[idx] {
+                    return Err(format!(
+                        "hist[{code}] count {} != {}",
+                        h.get_sample_count(),
+                        expected_counts[idx]
+                    ));
+                }
+                if (h.get_sample_sum() - expected_sums[idx]).abs() > 1e-6 {
+                    return Err(format!(
+                        "hist[{code}] sum {} != {}",
+                        h.get_sample_sum(),
+                        expected_sums[idx]
+                    ));
+                }
+                total_h += h.get_sample_count();
+            }
             if total_h != ops.len() as u64 {
                 return Err(format!("histogram sample count {total_h} != {}", ops.len()));
             }
-            let _ = (expected_counts, expected_sums);
             Ok(())
         },
     );

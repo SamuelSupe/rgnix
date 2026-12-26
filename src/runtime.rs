@@ -47,11 +47,28 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn max_admission_concurrency() -> usize {
-    std::env::var("RGNIX_MAX_ADMISSION_CONCURRENCY")
+pub(crate) fn env_parse_opt_clamped<T: std::str::FromStr + Ord>(
+    name: &str,
+    min: T,
+    max: T,
+) -> Option<T> {
+    std::env::var(name)
         .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(32, |v| v.clamp(1, 512))
+        .and_then(|v| v.trim().parse::<T>().ok())
+        .map(|v| v.clamp(min, max))
+}
+
+pub(crate) fn env_parse_clamped<T: std::str::FromStr + Ord>(
+    name: &str,
+    default: T,
+    min: T,
+    max: T,
+) -> T {
+    env_parse_opt_clamped(name, min, max).unwrap_or(default)
+}
+
+pub(crate) fn max_admission_concurrency() -> usize {
+    env_parse_clamped("RGNIX_MAX_ADMISSION_CONCURRENCY", 32, 1, 512)
 }
 
 pub struct Shared {
@@ -257,6 +274,27 @@ struct Publication {
     failures: std::collections::VecDeque<String>,
     durable: Option<crate::history::History>,
 }
+
+struct SharedInit<'a> {
+    limits: &'a Limits,
+    listener_count: usize,
+    snapshot: RuntimeSnapshot,
+    compiler: Arc<Compiler>,
+    telemetry: Arc<Telemetry>,
+    audit: Arc<crate::audit::Audit>,
+    controls: Arc<crate::controls::Controls>,
+    publication: Publication,
+    file_mode: bool,
+    config_dir: Option<PathBuf>,
+    auth_client: reqwest::Client,
+    ban_client: Arc<crate::xdp::handoff::BanClient>,
+    taint: Arc<crate::defense::taint::TaintTable>,
+    taint_gossip: Arc<crate::defense::gossip::TaintGossip>,
+    io_uring: crate::io_uring::RuntimeConfig,
+    max_plugins: usize,
+    max_mirrors: usize,
+    max_admission: usize,
+}
 impl Shared {
     #[inline]
     pub(crate) fn worker_snapshot(&self) -> Arc<WorkerSnapshot> {
@@ -291,16 +329,15 @@ impl Shared {
     }
 
     #[inline]
-    pub(crate) fn evict_stale_worker_snapshot(&self) {
+    fn take_worker_snapshot(&self, only_if_stale: bool) {
         let shared_id = self.shared_id;
-        let seq = self.snapshot_seq.load(Ordering::Acquire);
+        let seq = only_if_stale.then(|| self.snapshot_seq.load(Ordering::Acquire));
         let evicted = WORKER_SNAPSHOT_CACHE
             .try_with(|cell| {
                 let mut slot = cell.borrow_mut();
-                if slot
-                    .as_ref()
-                    .is_some_and(|entry| entry.shared_id == shared_id && entry.seq != seq)
-                {
+                if slot.as_ref().is_some_and(|entry| {
+                    entry.shared_id == shared_id && seq.is_none_or(|s| entry.seq != s)
+                }) {
                     slot.take()
                 } else {
                     None
@@ -311,23 +348,13 @@ impl Shared {
         drop(evicted);
     }
 
+    #[inline]
+    pub(crate) fn evict_stale_worker_snapshot(&self) {
+        self.take_worker_snapshot(true);
+    }
+
     pub(crate) fn clear_worker_snapshot(&self) {
-        let shared_id = self.shared_id;
-        let evicted = WORKER_SNAPSHOT_CACHE
-            .try_with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot
-                    .as_ref()
-                    .is_some_and(|entry| entry.shared_id == shared_id)
-                {
-                    slot.take()
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .flatten();
-        drop(evicted);
+        self.take_worker_snapshot(false);
     }
 
     #[cfg(test)]
@@ -362,76 +389,93 @@ impl Shared {
             .unwrap(),
         ));
         snapshot.content_hash = snapshot.fingerprint().unwrap();
-        let diagnostics = crate::diagnostics::Options {
-            admin_token_file: None,
-            admin_read_token_file: None,
-            admin_users_file: None,
-            admin_audit_file: None,
-            admin_tls_cert: None,
-            admin_tls_key: None,
-            history_dir: None,
-            history_migrate_from: None,
-            admission_listen: None,
-            admission_tls_cert: None,
-            admission_tls_key: None,
-            admission_client_ca: None,
-            admission_controller_user: None,
+        let controls = Arc::new(
+            crate::controls::Controls::new(crate::diagnostics::Options::default(), limits.clone())
+                .unwrap(),
+        );
+        let auth_client = {
+            crate::tls_policy::init_crypto_provider();
+            reqwest::Client::builder().no_proxy().build().unwrap()
         };
-        let controls =
-            Arc::new(crate::controls::Controls::new(diagnostics, limits.clone()).unwrap());
-        Arc::new(Self {
-            shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
-            hyper_admission: crate::proxy::hyper::admission::Admission::new(
-                &limits,
-                snapshot.listeners.len().max(1),
-                telemetry.clone(),
-            ),
-            fleet: crate::fleet::State::new(false),
+        Self::new_arc(SharedInit {
+            limits: &limits,
+            listener_count: snapshot.listeners.len().max(1),
+            snapshot,
+            compiler: Arc::new(crate::script::Compiler::for_runtime(max_plugins).unwrap()),
+            telemetry,
             audit: Arc::new(
                 crate::audit::Audit::open(std::path::Path::new("/dev/stderr")).unwrap(),
             ),
-            snapshot: ArcSwap::from_pointee(snapshot),
-            snapshot_seq: std::sync::atomic::AtomicU64::new(1),
-            compiler: Arc::new(crate::script::Compiler::for_runtime(max_plugins).unwrap()),
-            artifacts: Arc::new(crate::script::artifact::ArtifactStore::new()),
-            rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
-            telemetry: telemetry.clone(),
-            requests: Arc::new(RequestBudget::new(64)),
-            upload_temp_remaining: None,
-            plugins: Arc::new(tokio::sync::Semaphore::new(max_plugins)),
-            traffic: Arc::new(crate::traffic::Limiter::default()),
-            tenants: Default::default(),
-            rollouts: Default::default(),
-            mirrors: Arc::new(tokio::sync::Semaphore::new(4)),
-            simulations: Arc::new(tokio::sync::Semaphore::new(2)),
-            admission_validations: Arc::new(tokio::sync::Semaphore::new(8)),
             controls,
-            metric_results: Mutex::new(Default::default()),
-            publication: Mutex::new(Publication::default()),
+            publication: Publication::default(),
             file_mode: true,
             config_dir: None,
-            ingress_preview: Mutex::new(None),
-            gateway_preview: Mutex::new(None),
-            auth_client: {
-                crate::tls_policy::init_crypto_provider();
-                reqwest::Client::builder().no_proxy().build().unwrap()
-            },
-            rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
-                limits.max_inflight.clamp(128, 4096),
-            )),
-            upstream_max_fails: 1,
-            upstream_fail_timeout: std::time::Duration::from_secs(60),
-            controller_publication_failed: AtomicBool::new(false),
+            auth_client,
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
             taint: Arc::new(crate::defense::taint::TaintTable::default()),
             taint_gossip: crate::defense::gossip::TaintGossip::disabled(),
+            io_uring: crate::io_uring::RuntimeConfig::disabled(),
+            max_plugins,
+            max_mirrors: 4,
+            max_admission: 8,
+        })
+    }
+
+    fn new_arc(init: SharedInit<'_>) -> Arc<Self> {
+        Arc::new(Self {
+            shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
+            hyper_admission: crate::proxy::hyper::admission::Admission::new(
+                init.limits,
+                init.listener_count,
+                init.telemetry.clone(),
+            ),
+            fleet: crate::fleet::State::new(init.limits.report_replicas),
+            audit: init.audit,
+            snapshot: ArcSwap::from_pointee(init.snapshot),
+            snapshot_seq: std::sync::atomic::AtomicU64::new(1),
+            compiler: init.compiler,
+            artifacts: Arc::new(crate::script::artifact::ArtifactStore::new()),
+            rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
+            telemetry: init.telemetry.clone(),
+            requests: Arc::new(RequestBudget::new(init.limits.max_inflight)),
+            upload_temp_remaining: (init.limits.max_upload_temp_bytes != 0).then(|| {
+                Arc::new(std::sync::atomic::AtomicU64::new(
+                    init.limits.max_upload_temp_bytes,
+                ))
+            }),
+            plugins: Arc::new(tokio::sync::Semaphore::new(init.max_plugins)),
+            traffic: Arc::new(crate::traffic::Limiter::default()),
+            tenants: Default::default(),
+            rollouts: Default::default(),
+            mirrors: Arc::new(tokio::sync::Semaphore::new(init.max_mirrors)),
+            simulations: Arc::new(tokio::sync::Semaphore::new(2)),
+            admission_validations: Arc::new(tokio::sync::Semaphore::new(init.max_admission)),
+            controls: init.controls,
+            metric_results: Mutex::new(Default::default()),
+            publication: Mutex::new(init.publication),
+            controller_publication_failed: AtomicBool::new(false),
+            file_mode: init.file_mode,
+            config_dir: init.config_dir,
+            ingress_preview: Mutex::new(None),
+            gateway_preview: Mutex::new(None),
+            auth_client: init.auth_client,
+            rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
+                init.limits.max_inflight.clamp(128, 4096),
+            )),
+            upstream_max_fails: init.limits.upstream_max_fails,
+            upstream_fail_timeout: std::time::Duration::from_secs(
+                init.limits.upstream_fail_timeout_secs,
+            ),
+            ban_client: init.ban_client,
+            taint: init.taint,
+            taint_gossip: init.taint_gossip,
             response_feedback: Arc::new(crate::defense::taint::ResponseFeedbackTracker::default()),
             forensic_ring: Arc::new(crate::defense::forensic::ForensicRing::default()),
             tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
-                crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
-                Some(telemetry.defense_tarpit_active.clone()),
+                init.limits.max_tarpit_concurrent,
+                Some(init.telemetry.defense_tarpit_active.clone()),
             )),
-            io_uring: crate::io_uring::RuntimeConfig::disabled(),
+            io_uring: init.io_uring,
         })
     }
 
@@ -553,36 +597,30 @@ impl Shared {
         snapshot.version = current.version + 1;
         crate::backend::Backend::reuse_on_reload(&mut snapshot.backends, &current.backends);
         snapshot.reindex();
-        {
-            snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
-                &snapshot,
-                current.hyper.as_deref(),
-                current.hyper.as_ref().unwrap().pool_size,
-                current.hyper.as_ref().unwrap().workers,
-                current.hyper.as_ref().unwrap().idle_budget.clone(),
-                &self.telemetry,
-                #[cfg(feature = "http3")]
-                current.hyper.as_ref().unwrap().http3_all,
-            )?));
+        let prev_hyper = current.hyper.as_ref().unwrap();
+        let next_hyper = Arc::new(crate::proxy::hyper::Prepared::new(
+            &snapshot,
+            Some(prev_hyper.as_ref()),
+            prev_hyper.pool_size,
+            prev_hyper.workers,
+            prev_hyper.idle_budget.clone(),
+            &self.telemetry,
             #[cfg(feature = "http3")]
-            ensure!(
-                current
-                    .hyper
-                    .as_ref()
-                    .unwrap()
+            prev_hyper.http3_all,
+        )?);
+        #[cfg(feature = "http3")]
+        ensure!(
+            prev_hyper
+                .quic
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>()
+                == next_hyper
                     .quic
                     .keys()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    == snapshot
-                        .hyper
-                        .as_ref()
-                        .unwrap()
-                        .quic
-                        .keys()
-                        .collect::<std::collections::BTreeSet<_>>(),
-                "changing HTTP/3 UDP listeners requires restart"
-            );
-        }
+                    .collect::<std::collections::BTreeSet<_>>(),
+            "changing HTTP/3 UDP listeners requires restart"
+        );
+        snapshot.hyper = Some(next_hyper);
         snapshot.content_hash = snapshot.fingerprint()?;
         self.audit
             .record("control", "publish", snapshot.version, "validated")?;
@@ -617,9 +655,11 @@ impl Shared {
         }
         snapshot.hyper.as_ref().unwrap().commit_zone_configs();
         let committed = Arc::new(snapshot);
-        self.telemetry.prune_labels_for_snapshot(&committed);
-        self.snapshot.store(committed);
+        self.snapshot.store(committed.clone());
         self.snapshot_seq.fetch_add(1, Ordering::Release);
+        // Prune retired labels AFTER publishing the new snapshot so workers cannot
+        // re-insert superseded labels from the previous snapshot after pruning.
+        self.telemetry.prune_labels_for_snapshot(&committed);
         self.rcu.advance_and_retire(current);
         self.telemetry.reloads.inc();
         self.telemetry
@@ -1033,67 +1073,37 @@ pub fn serve(
         }
         None => (crate::defense::gossip::TaintGossip::disabled(), None),
     };
-    let shared = Arc::new(Shared {
-        shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
-        hyper_admission: crate::proxy::hyper::admission::Admission::new(
-            &limits,
-            listeners.len(),
-            telemetry.clone(),
-        ),
-        fleet: crate::fleet::State::new(limits.report_replicas),
-        audit: audit.clone(),
-        snapshot: ArcSwap::from_pointee(snapshot),
-        snapshot_seq: std::sync::atomic::AtomicU64::new(1),
+    let auth_client = {
+        crate::tls_policy::init_crypto_provider();
+        let connect_secs = env_parse_clamped("RGNIX_AUTH_CONNECT_TIMEOUT_SECS", 3u64, 1, 30);
+        let idle_per_host = env_parse_clamped("RGNIX_AUTH_POOL_IDLE_PER_HOST", 8usize, 1, 256);
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(connect_secs))
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(idle_per_host)
+            .build()?
+    };
+    let shared = Shared::new_arc(SharedInit {
+        limits: &limits,
+        listener_count: listeners.len(),
+        snapshot,
         compiler,
-        artifacts: Arc::new(crate::script::artifact::ArtifactStore::new()),
-        rcu: Arc::new(crate::script::rcu::RcuDomain::new()),
         telemetry: telemetry.clone(),
-        requests: Arc::new(RequestBudget::new(limits.max_inflight)),
-        upload_temp_remaining: (limits.max_upload_temp_bytes != 0).then(|| {
-            Arc::new(std::sync::atomic::AtomicU64::new(
-                limits.max_upload_temp_bytes,
-            ))
-        }),
-        plugins: Arc::new(tokio::sync::Semaphore::new(limits.max_plugin_instances)),
-        traffic: Arc::new(crate::traffic::Limiter::default()),
-        tenants: Default::default(),
-        rollouts: Default::default(),
-        mirrors: Arc::new(tokio::sync::Semaphore::new(limits.max_mirrors)),
-        simulations: Arc::new(tokio::sync::Semaphore::new(2)),
-        admission_validations: Arc::new(tokio::sync::Semaphore::new(max_admission_concurrency())),
+        audit: audit.clone(),
         controls,
-        metric_results: Mutex::new(Default::default()),
-        publication: Mutex::new(publication),
-        controller_publication_failed: AtomicBool::new(false),
+        publication,
         file_mode,
         config_dir,
-        ingress_preview: Mutex::new(None),
-        gateway_preview: Mutex::new(None),
-        auth_client: {
-            crate::tls_policy::init_crypto_provider();
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(3))
-                .timeout(std::time::Duration::from_secs(5))
-                .pool_max_idle_per_host(8)
-                .build()?
-        },
-        rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
-            limits.max_inflight.clamp(128, 4096),
-        )),
-        upstream_max_fails: limits.upstream_max_fails,
-        upstream_fail_timeout: std::time::Duration::from_secs(limits.upstream_fail_timeout_secs),
+        auth_client,
         ban_client,
         taint,
         taint_gossip,
-        response_feedback: Arc::new(crate::defense::taint::ResponseFeedbackTracker::default()),
-        forensic_ring: Arc::new(crate::defense::forensic::ForensicRing::default()),
-        tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
-            limits.max_tarpit_concurrent,
-            Some(telemetry.defense_tarpit_active.clone()),
-        )),
         io_uring,
+        max_plugins: limits.max_plugin_instances,
+        max_mirrors: limits.max_mirrors,
+        max_admission: max_admission_concurrency(),
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);
@@ -1295,6 +1305,56 @@ mod rcu_hot_reload_tests {
     use crate::script::{Decision, PluginConfig, RequestData};
     use std::sync::Weak;
 
+    fn test_plain_listener(address: SocketAddr) -> Listener {
+        Listener {
+            address,
+            tls: false,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        }
+    }
+
+    fn test_return_route(
+        id: String,
+        text: String,
+        script: Option<Arc<crate::script::CompiledScript>>,
+        plugin_config: Option<Arc<PluginConfig>>,
+    ) -> Arc<Route> {
+        Arc::new(Route {
+            metrics: Default::default(),
+            id,
+            namespace: None,
+            tenant: None,
+            rollout: None,
+            matcher: PathMatch::NginxPrefix("/".into()),
+            action: Action::Return { status: 200, text },
+            settings: Default::default(),
+            script,
+            plugin_config,
+            allowed_backends: Default::default(),
+        })
+    }
+
+    fn single_host_snap(
+        listeners: Vec<Listener>,
+        host_listener: SocketAddr,
+        route: Arc<Route>,
+    ) -> RuntimeSnapshot {
+        let mut snap = RuntimeSnapshot::empty(listeners);
+        snap.hosts.push(VirtualHost {
+            listener: host_listener,
+            names: vec![String::new()],
+            default: true,
+            ingress: false,
+            routes: vec![route],
+            rewrites: vec![],
+        });
+        snap.reindex();
+        snap
+    }
+
     #[tokio::test]
     async fn defense_watch_tracks_committed_bytes_through_retry_rollback_and_restart() -> Result<()>
     {
@@ -1410,14 +1470,7 @@ mod rcu_hot_reload_tests {
     #[test]
     fn rcu_50_hot_reloads_reclaim_old_wasm_modules_and_configs_zero_leak() {
         let listener_addr: SocketAddr = "127.0.0.1:18090".parse().unwrap();
-        let mut initial = RuntimeSnapshot::empty(vec![Listener {
-            address: listener_addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        }]);
+        let mut initial = RuntimeSnapshot::empty(vec![test_plain_listener(listener_addr)]);
         initial.reindex();
         let shared = Shared::for_test(initial);
         let worker_reg = shared.rcu.register_worker();
@@ -1434,40 +1487,14 @@ mod rcu_hot_reload_tests {
             old_scripts.push(Arc::downgrade(&script));
             old_configs.push(Arc::downgrade(&cfg));
 
-            let route = Arc::new(Route {
-                metrics: Default::default(),
-                id: format!("r-{ver}"),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Return {
-                    status: 200,
-                    text: "ok".into(),
-                },
-                settings: Default::default(),
-                script: Some(script),
-                plugin_config: Some(cfg),
-                allowed_backends: Default::default(),
-            });
-            let mut snap = RuntimeSnapshot::empty(vec![Listener {
-                address: listener_addr,
-                tls: false,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            }]);
-            snap.hosts.push(VirtualHost {
-                listener: listener_addr,
-                names: vec![String::new()],
-                default: true,
-                ingress: false,
-                routes: vec![route],
-                rewrites: vec![],
-            });
-            snap.reindex();
-            shared.publish(snap).unwrap();
+            let route = test_return_route(format!("r-{ver}"), "ok".into(), Some(script), Some(cfg));
+            shared
+                .publish(single_host_snap(
+                    vec![test_plain_listener(listener_addr)],
+                    listener_addr,
+                    route,
+                ))
+                .unwrap();
             // Worker runs quiescent tick + even an endless-loop fuel trap doesn't wedge epoch progression.
             let loop_trap = shared
                 .compiler
@@ -1526,22 +1553,8 @@ mod rcu_hot_reload_tests {
         let listener_a: SocketAddr = "127.0.0.1:18091".parse().unwrap();
         let listener_b: SocketAddr = "127.0.0.1:18092".parse().unwrap();
         let listeners = vec![
-            Listener {
-                address: listener_a,
-                tls: false,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            },
-            Listener {
-                address: listener_b,
-                tls: false,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            },
+            test_plain_listener(listener_a),
+            test_plain_listener(listener_b),
         ];
         let mut initial = RuntimeSnapshot::empty(listeners.clone());
         initial.reindex();
@@ -1576,32 +1589,10 @@ mod rcu_hot_reload_tests {
 
         // Perform 16 reloads while only the active worker calls worker_snapshot().
         for ver in 1..=16u64 {
-            let mut snap = RuntimeSnapshot::empty(listeners.clone());
-            snap.hosts.push(VirtualHost {
-                listener: listener_a,
-                names: vec![String::new()],
-                default: true,
-                ingress: false,
-                routes: vec![Arc::new(Route {
-                    metrics: Default::default(),
-                    id: format!("reload-{ver}"),
-                    namespace: None,
-                    tenant: None,
-                    rollout: None,
-                    matcher: PathMatch::NginxPrefix("/".into()),
-                    action: Action::Return {
-                        status: 200,
-                        text: format!("v{ver}"),
-                    },
-                    settings: Default::default(),
-                    script: None,
-                    plugin_config: None,
-                    allowed_backends: Default::default(),
-                })],
-                rewrites: vec![],
-            });
-            snap.reindex();
-            shared.publish(snap).unwrap();
+            let route = test_return_route(format!("reload-{ver}"), format!("v{ver}"), None, None);
+            shared
+                .publish(single_host_snap(listeners.clone(), listener_a, route))
+                .unwrap();
             let current = shared.worker_snapshot();
             if ver < 16 {
                 old_prepared.push(Arc::downgrade(current.hyper.as_ref().unwrap()));

@@ -2,7 +2,7 @@ use super::rotation::{self, FileSink, Rotation};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use prometheus::{
-    IntCounter, IntCounterVec, IntGauge, Registry,
+    IntCounter, IntGauge, Registry,
     core::{Collector, Desc},
     proto::{self, Metric, MetricFamily, MetricType},
 };
@@ -26,10 +26,12 @@ const BG_QUEUE_CAPACITY: usize = 256;
 const BG_OVERFLOW_MAX: usize = 1024;
 
 fn configured_max_open_files() -> usize {
-    std::env::var("RGNIX_LOG_MAX_OPEN_FILES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(DEFAULT_MAX_OPEN_FILES, |v| v.clamp(16, 65536))
+    crate::runtime::env_parse_clamped(
+        "RGNIX_LOG_MAX_OPEN_FILES",
+        DEFAULT_MAX_OPEN_FILES,
+        16,
+        65536,
+    )
 }
 
 struct LruFiles {
@@ -194,14 +196,20 @@ impl Collector for PendingCollector {
     }
 }
 
-#[derive(Clone)]
-struct Metrics {
-    access_dropped: IntCounter,
-    error_dropped: IntCounter,
-    io_errors: IntCounterVec,
-    rotations: IntCounter,
-    reopens: IntCounter,
-    shutdown_pending: IntCounter,
+crate::telemetry::define_metrics! {
+    #[derive(Clone)]
+    struct Metrics(r, _w, access_dropped: IntCounter) {
+        metrics {
+            error_dropped: counter("rgnix_error_logs_dropped_total", "Error records dropped by queue overflow or file I/O failure"),
+            io_errors: counter_vec("rgnix_log_io_errors_total", "Local log filesystem failures", &["operation"]),
+            rotations: counter("rgnix_log_rotations_total", "Successful local log file rotations"),
+            reopens: counter("rgnix_log_reopens_total", "Successful local log file reopen operations"),
+            shutdown_pending: counter("rgnix_file_logs_shutdown_pending_total", "Records still pending when the file log shutdown deadline expired"),
+        }
+        extra {
+            access_dropped: IntCounter = access_dropped,
+        }
+    }
 }
 
 impl Metrics {
@@ -224,44 +232,12 @@ pub struct FileLogs {
 
 impl FileLogs {
     pub fn start(registry: &Registry, access_dropped: IntCounter) -> Result<Arc<Self>> {
-        let error_dropped = IntCounter::new(
-            "rgnix_error_logs_dropped_total",
-            "Error records dropped by queue overflow or file I/O failure",
-        )?;
-        let rotations = IntCounter::new(
-            "rgnix_log_rotations_total",
-            "Successful local log file rotations",
-        )?;
-        let reopens = IntCounter::new(
-            "rgnix_log_reopens_total",
-            "Successful local log file reopen operations",
-        )?;
-        let io_errors = IntCounterVec::new(
-            prometheus::Opts::new("rgnix_log_io_errors_total", "Local log filesystem failures"),
-            &["operation"],
-        )?;
         let pending_proto = IntGauge::new(
             "rgnix_file_logs_pending",
             "Local log records queued or being written",
         )?;
         let pending_desc = pending_proto.desc().into_iter().next().unwrap().clone();
-        let shutdown_pending = IntCounter::new(
-            "rgnix_file_logs_shutdown_pending_total",
-            "Records still pending when the file log shutdown deadline expired",
-        )?;
-        registry.register(Box::new(shutdown_pending.clone()))?;
-        for counter in [&error_dropped, &rotations, &reopens] {
-            registry.register(Box::new(counter.clone()))?;
-        }
-        registry.register(Box::new(io_errors.clone()))?;
-        let metrics = Metrics {
-            access_dropped,
-            error_dropped,
-            io_errors,
-            rotations,
-            reopens,
-            shutdown_pending,
-        };
+        let metrics = Metrics::register_metrics(registry, 1, access_dropped)?;
         let worker_metrics = metrics.clone();
         let policy = Arc::new(ArcSwap::from_pointee(Rotation::default()));
         let worker_policy = policy.clone();
@@ -442,6 +418,11 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
             match file.rotate_if_needed(&path, line.len() + 1) {
                 Ok(Some(archive)) => {
                     metrics.rotations.inc();
+                    let prune_now = |p: &PathBuf, keep: usize, warning: &mut Option<Instant>| {
+                        if let Err(e) = rotation::prune(p, keep) {
+                            report(&metrics, warning, "cleanup", p, &e);
+                        }
+                    };
                     let job = (
                         path.clone(),
                         archive,
@@ -452,13 +433,9 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                         if bg_overflow.is_empty() {
                             match bg_tx.try_send(job) {
                                 Ok(()) => {}
-                                Err(mpsc::TrySendError::Full(job)) => {
-                                    bg_overflow.push_back(job);
-                                }
+                                Err(mpsc::TrySendError::Full(job)) => bg_overflow.push_back(job),
                                 Err(mpsc::TrySendError::Disconnected((p, _, _, keep))) => {
-                                    if let Err(e) = rotation::prune(&p, keep) {
-                                        report(&metrics, warning, "cleanup", &p, &e);
-                                    }
+                                    prune_now(&p, keep, warning);
                                 }
                             }
                         } else if bg_overflow.len() < BG_OVERFLOW_MAX {
@@ -471,12 +448,10 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                                 &path,
                                 &std::io::Error::other("background gzip queue overflow"),
                             );
-                            if let Err(e) = rotation::prune(&path, current_policy.keep) {
-                                report(&metrics, warning, "cleanup", &path, &e);
-                            }
+                            prune_now(&path, current_policy.keep, warning);
                         }
-                    } else if let Err(e) = rotation::prune(&path, current_policy.keep) {
-                        report(&metrics, warning, "cleanup", &path, &e);
+                    } else {
+                        prune_now(&path, current_policy.keep, warning);
                     }
                 }
                 Ok(None) => {}
@@ -514,6 +489,28 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
                 }
             }
         }
+        let mut drain_shard = |shard: &LogShard, current_policy: &Rotation| -> bool {
+            drained.clear();
+            {
+                let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::swap(&mut *q, &mut drained);
+            }
+            let count = drained.len();
+            if count == 0 {
+                return false;
+            }
+            process_batch(
+                &mut drained,
+                &mut files,
+                &mut dirty,
+                &mut bg_overflow,
+                &mut warning,
+                current_policy,
+            );
+            shard.pending.fetch_sub(count, Ordering::Release);
+            queue.total_pending.fetch_sub(count, Ordering::Release);
+            true
+        };
         let mut any = false;
         for shard in &queue.shards {
             if queue.reopen.load(Ordering::Acquire) {
@@ -523,27 +520,8 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
             if shard.pending.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            drained.clear();
-            {
-                let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::swap(&mut *q, &mut drained);
-            }
-            let count = drained.len();
-            if count == 0 {
-                continue;
-            }
-            any = true;
             let current_policy = policy.load();
-            process_batch(
-                &mut drained,
-                &mut files,
-                &mut dirty,
-                &mut bg_overflow,
-                &mut warning,
-                &current_policy,
-            );
-            shard.pending.fetch_sub(count, Ordering::Release);
-            queue.total_pending.fetch_sub(count, Ordering::Release);
+            any |= drain_shard(shard, &current_policy);
         }
         if any {
             continue;
@@ -553,24 +531,7 @@ fn run(queue: Arc<LogQueue>, policy: Arc<ArcSwap<Rotation>>, metrics: Metrics) {
             // that observed `open == true` before shutdown can be lost.
             let current_policy = policy.load();
             for shard in &queue.shards {
-                drained.clear();
-                {
-                    let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    std::mem::swap(&mut *q, &mut drained);
-                }
-                let count = drained.len();
-                if count > 0 {
-                    process_batch(
-                        &mut drained,
-                        &mut files,
-                        &mut dirty,
-                        &mut bg_overflow,
-                        &mut warning,
-                        &current_policy,
-                    );
-                    shard.pending.fetch_sub(count, Ordering::Release);
-                    queue.total_pending.fetch_sub(count, Ordering::Release);
-                }
+                drain_shard(shard, &current_policy);
             }
             break;
         }
@@ -637,48 +598,25 @@ mod tests {
         assert_eq!(logs.queue.total_pending(), 0);
     }
 
-    #[test]
-    fn sharded_file_logs_strictly_bounds_pending_when_writer_blocked() {
+    fn run_with_blocked_fifo(
+        name: &str,
+        metric_name: &str,
+        body: impl FnOnce(&Arc<FileLogs>, &PathBuf, &IntCounter),
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("blocked.fifo");
+        let fifo = dir.path().join(name);
         let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        // Open O_RDWR so writer open() succeeds without blocking, then fill the pipe buffer.
-        let _keepalive = std::fs::OpenOptions::new()
+        // Open O_RDWR so writer open() succeeds without blocking while pipe fills.
+        let keepalive = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&fifo)
             .unwrap();
         let registry = Registry::new();
-        let dropped = IntCounter::new("test_fifo_dropped", "dropped").unwrap();
+        let dropped = IntCounter::new(metric_name, "dropped").unwrap();
         let logs = FileLogs::start(&registry, dropped.clone()).unwrap();
-
-        // Flood all 8 shards with large lines so writer blocks on the full FIFO pipe buffer.
-        let big = "x".repeat(8192);
-        std::thread::scope(|s| {
-            for worker in 0..8 {
-                let logs = logs.clone();
-                let fifo = fifo.clone();
-                let big = big.clone();
-                s.spawn(move || {
-                    crate::telemetry::sharded::register_worker(worker);
-                    for _ in 0..800 {
-                        logs.access(fifo.clone(), big.clone());
-                    }
-                });
-            }
-        });
-        assert!(
-            logs.queue.total_pending() <= LOG_SHARDS * SHARD_CAPACITY,
-            "pending {} exceeded strict bound {}",
-            logs.queue.total_pending(),
-            LOG_SHARDS * SHARD_CAPACITY
-        );
-        assert!(
-            dropped.get() > 0,
-            "overflow must drop when writer is blocked"
-        );
-        // Open reader before shutdown so worker unblocks and drains cleanly, then close keepalive for EOF.
+        body(&logs, &fifo, &dropped);
         let mut drain_file = std::fs::File::open(&fifo).unwrap();
         let drainer = std::thread::spawn(move || {
             use std::io::Read;
@@ -690,8 +628,43 @@ mod tests {
             }
         });
         logs.shutdown();
-        drop(_keepalive);
+        drop(keepalive);
         let _ = drainer.join();
+    }
+
+    #[test]
+    fn sharded_file_logs_strictly_bounds_pending_when_writer_blocked() {
+        run_with_blocked_fifo(
+            "blocked.fifo",
+            "test_fifo_dropped",
+            |logs, fifo, dropped| {
+                // Flood all 8 shards with large lines so writer blocks on the full FIFO pipe buffer.
+                let big = "x".repeat(8192);
+                std::thread::scope(|s| {
+                    for worker in 0..8 {
+                        let logs = logs.clone();
+                        let fifo = fifo.clone();
+                        let big = big.clone();
+                        s.spawn(move || {
+                            crate::telemetry::sharded::register_worker(worker);
+                            for _ in 0..800 {
+                                logs.access(fifo.clone(), big.clone());
+                            }
+                        });
+                    }
+                });
+                assert!(
+                    logs.queue.total_pending() <= LOG_SHARDS * SHARD_CAPACITY,
+                    "pending {} exceeded strict bound {}",
+                    logs.queue.total_pending(),
+                    LOG_SHARDS * SHARD_CAPACITY
+                );
+                assert!(
+                    dropped.get() > 0,
+                    "overflow must drop when writer is blocked"
+                );
+            },
+        );
     }
 
     #[test]
@@ -718,44 +691,23 @@ mod tests {
 
     #[test]
     fn single_active_worker_uses_shared_4096_queue_capacity_without_512_cliff() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("shared.fifo");
-        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        let _keepalive = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
-        let registry = Registry::new();
-        let dropped = IntCounter::new("test_shared_cap_dropped", "dropped").unwrap();
-        let logs = FileLogs::start(&registry, dropped.clone()).unwrap();
-
-        // Register a single worker slot and burst 2000 records (> old 512 per-shard cap).
-        crate::telemetry::sharded::register_worker(0);
-        let big = "y".repeat(4096);
-        for _ in 0..2000 {
-            logs.access(fifo.clone(), big.clone());
-        }
-        assert_eq!(
-            dropped.get(),
-            0,
-            "single active worker must burst past 512 using shared 4096 queue budget"
-        );
-        assert!(logs.queue.total_pending() <= TOTAL_CAPACITY);
-
-        let mut drain_file = std::fs::File::open(&fifo).unwrap();
-        let drainer = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buf = [0u8; 65536];
-            while let Ok(n) = drain_file.read(&mut buf) {
-                if n == 0 {
-                    break;
+        run_with_blocked_fifo(
+            "shared.fifo",
+            "test_shared_cap_dropped",
+            |logs, fifo, dropped| {
+                // Register a single worker slot and burst 2000 records (> old 512 per-shard cap).
+                crate::telemetry::sharded::register_worker(0);
+                let big = "y".repeat(4096);
+                for _ in 0..2000 {
+                    logs.access(fifo.clone(), big.clone());
                 }
-            }
-        });
-        logs.shutdown();
-        drop(_keepalive);
-        let _ = drainer.join();
+                assert_eq!(
+                    dropped.get(),
+                    0,
+                    "single active worker must burst past 512 using shared 4096 queue budget"
+                );
+                assert!(logs.queue.total_pending() <= TOTAL_CAPACITY);
+            },
+        );
     }
 }

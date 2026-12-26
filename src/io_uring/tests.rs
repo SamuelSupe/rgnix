@@ -125,6 +125,203 @@ mod linux_uring_tests {
         RuntimeConfig::from_probe(entries, buf_ring_entries, report)
     }
 
+    fn install_ring(
+        cfg: &RuntimeConfig,
+    ) -> (
+        driver::WorkerGuard,
+        Arc<driver::WorkerRing>,
+        Arc<IoUringMetrics>,
+    ) {
+        let metrics = test_metrics();
+        let guard = driver::WorkerGuard::install(cfg, metrics.clone()).unwrap();
+        let ring = guard.ring();
+        (guard, ring, metrics)
+    }
+
+    fn bind_uring_listener() -> (std::net::SocketAddr, net::UringListener) {
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_l.local_addr().unwrap();
+        (addr, net::UringListener::from_std(std_l).unwrap())
+    }
+
+    async fn accept_uring(l: &mut net::UringListener) -> net::UringTcpStream {
+        let (s, _) = l.accept().await.unwrap();
+        net::UringTcpStream::from_std(s).unwrap()
+    }
+
+    async fn shutdown_clean(guard: driver::WorkerGuard, ring: &driver::WorkerRing) {
+        guard.shutdown().await;
+        assert_eq!(ring.live_slots(), 0);
+        assert_eq!(ring.buf_ring_in_userspace(), 0);
+    }
+
+    fn spawn_tcp_writer(addr: std::net::SocketAddr, data: Vec<u8>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(&data).await.unwrap();
+            s.shutdown().await.unwrap();
+        })
+    }
+
+    fn spawn_uring_static_server(
+        root: &std::path::Path,
+        extra_conf: &str,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let conf = format!(
+            "http {{\n  server {{\n    listen {addr};\n    {extra_conf}\n    server_name _;\n    location / {{\n      root {};\n    }}\n  }}\n}}\n",
+            root.display()
+        );
+        let conf_path = root.join("rgnix.conf");
+        std::fs::write(&conf_path, conf).unwrap();
+        let snapshot =
+            crate::config::load(&conf_path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
+        let listener_cfg = snapshot.listeners[0].clone();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let hyper_listener =
+            crate::proxy::hyper::Listener::for_test_bound(shared, listener_cfg, std_listener);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            crate::runtime::BackgroundService::start(&hyper_listener, shutdown_rx).await;
+        });
+        (addr, shutdown_tx, srv_task)
+    }
+
+    fn open_rw_file(path: &std::path::Path, create: bool) -> Arc<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true);
+        if create {
+            opts.create(true).truncate(true);
+        }
+        Arc::new(opts.open(path).unwrap())
+    }
+
+    async fn http1_get_ok(
+        sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Empty<Bytes>>,
+        uri: &str,
+    ) -> Bytes {
+        let resp = sender
+            .send_request(
+                hyper::Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    }
+
+    async fn http2_get_ok(
+        sender: &mut hyper::client::conn::http2::SendRequest<http_body_util::Empty<Bytes>>,
+        uri: &str,
+    ) -> Bytes {
+        let resp = sender
+            .send_request(
+                hyper::Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    }
+
+    fn run_bench_rt<F, Fut>(
+        max_blocking: Option<usize>,
+        cfg: Option<RuntimeConfig>,
+        f: F,
+    ) -> Duration
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Duration>,
+    {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        b.enable_all();
+        if let Some(n) = max_blocking {
+            b.max_blocking_threads(n);
+        }
+        b.build().unwrap().block_on(async {
+            let guard = cfg.map(|c| driver::WorkerGuard::install(&c, test_metrics()).unwrap());
+            let elapsed = f().await;
+            if let Some(g) = guard {
+                g.shutdown().await;
+            }
+            elapsed
+        })
+    }
+
+    fn spawn_echo<S>(mut s: S, buf_len: usize) -> tokio::task::JoinHandle<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; buf_len];
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                s.write_all(&buf[..n]).await.unwrap();
+            }
+        })
+    }
+
+    fn stream_payload(data: &Bytes, chunk_size: usize) -> crate::proxy::hyper::body::Payload {
+        let frames = data
+            .chunks(chunk_size)
+            .map(|c| {
+                Ok::<_, crate::proxy::hyper::body::BoxError>(Frame::data(Bytes::copy_from_slice(c)))
+            })
+            .collect::<Vec<_>>();
+        crate::proxy::hyper::body::Payload::Stream(Box::pin(StreamBody::new(
+            futures::stream::iter(frames),
+        )))
+    }
+
+    async fn read_64_blocks(file: &Arc<std::fs::File>) {
+        let mut tasks = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let f = file.clone();
+            tasks.push(tokio::spawn(async move {
+                let buf = fs::read_exact_at(f, i * 64 * 1024, 64 * 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(buf.len(), 64 * 1024);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+
+    async fn connect_http1(
+        addr: std::net::SocketAddr,
+    ) -> (
+        hyper::client::conn::http1::SendRequest<http_body_util::Empty<Bytes>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, task)
+    }
+
     static FD_AUDIT_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     fn count_open_fds() -> usize {
@@ -139,23 +336,13 @@ mod linux_uring_tests {
             return;
         }
         let cfg = test_fs_config(256);
-        let metrics = test_metrics();
         assert!(!is_active());
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&cfg);
         assert!(is_active());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("payload.bin");
-        let file = Arc::new(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap(),
-        );
+        let file = open_rw_file(&path, true);
 
         let payload: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
         fs::write_all_at(
@@ -281,22 +468,13 @@ mod linux_uring_tests {
             return;
         }
         let _fd_lock = FD_AUDIT_LOCK.write().await;
-        let cfg = test_fs_config(256);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&test_fs_config(256));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cancel.bin");
         let seed: Vec<u8> = (0..512 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
         std::fs::write(&path, &seed).unwrap();
-        let file = Arc::new(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap(),
-        );
+        let file = open_rw_file(&path, false);
 
         let baseline_fds = count_open_fds();
 
@@ -366,22 +544,11 @@ mod linux_uring_tests {
         if !kernel_available() {
             return;
         }
-        let cfg = test_fs_config(64);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&test_fs_config(64));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("burst.bin");
-        let file = Arc::new(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap(),
-        );
+        let file = open_rw_file(&path, true);
 
         let mut writes = Vec::new();
         for i in 0..300u64 {
@@ -419,10 +586,7 @@ mod linux_uring_tests {
         if !kernel_available() {
             return;
         }
-        let cfg = test_fs_config(256);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&test_fs_config(256));
 
         // 1. Disk Cache fill + lookup + file_payload stream + unlink
         let cache_dir = tempfile::tempdir().unwrap();
@@ -480,17 +644,7 @@ mod linux_uring_tests {
                 temp_path: spool_dir.path().to_path_buf(),
                 ..Default::default()
             };
-            let frames = expected
-                .chunks(10 * 1024)
-                .map(|c| {
-                    Ok::<_, crate::proxy::hyper::body::BoxError>(Frame::data(
-                        Bytes::copy_from_slice(c),
-                    ))
-                })
-                .collect::<Vec<_>>();
-            let resp = hyper::Response::new(crate::proxy::hyper::body::Payload::Stream(Box::pin(
-                StreamBody::new(futures::stream::iter(frames)),
-            )));
+            let resp = hyper::Response::new(stream_payload(&expected, 10 * 1024));
             let wrapped = crate::proxy::hyper::buffering::wrap(
                 resp,
                 &policy,
@@ -510,16 +664,8 @@ mod linux_uring_tests {
             ..Default::default()
         };
         let counts = Arc::new(crate::proxy::hyper::body::Counters::default());
-        let upload_frames = expected
-            .chunks(11 * 1024)
-            .map(|c| {
-                Ok::<_, crate::proxy::hyper::body::BoxError>(Frame::data(Bytes::copy_from_slice(c)))
-            })
-            .collect::<Vec<_>>();
         let req_body = crate::proxy::hyper::body::RequestBody::new(
-            crate::proxy::hyper::body::Payload::Stream(Box::pin(StreamBody::new(
-                futures::stream::iter(upload_frames),
-            ))),
+            stream_payload(&expected, 11 * 1024),
             counts.clone(),
             expected.len() as u64,
             Duration::from_secs(5),
@@ -591,14 +737,10 @@ mod linux_uring_tests {
         }
         let _fd_lock = FD_AUDIT_LOCK.read().await;
         let cfg = test_net_config(512, 128, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&cfg);
         assert!(net_is_active());
 
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (addr, mut listener) = bind_uring_listener();
 
         let server = tokio::spawn(async move {
             let mut tasks = Vec::new();
@@ -674,15 +816,10 @@ mod linux_uring_tests {
         }
         let _fd_lock = FD_AUDIT_LOCK.write().await;
         // Small buf ring (64 entries) to prove a slow reader cannot starve another client!
-        let cfg = test_net_config(256, 64, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&test_net_config(256, 64, true));
 
         let baseline_fds = count_open_fds();
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (addr, mut listener) = bind_uring_listener();
 
         // 1. Slow reader: server accepts connection #1 and does NOT read while client blasts 256 KiB.
         let slow_client = tokio::spawn(async move {
@@ -695,8 +832,7 @@ mod linux_uring_tests {
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         });
-        let (slow_srv_std, _) = listener.accept().await.unwrap();
-        let slow_srv = net::UringTcpStream::from_std(slow_srv_std).unwrap();
+        let slow_srv = accept_uring(&mut listener).await;
         // Give kernel time to fill the slow connection's per-connection cap (MAX_CONN_RX_BUFFERS = 4).
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(
@@ -714,8 +850,7 @@ mod linux_uring_tests {
             s.read_exact(&mut resp).await.unwrap();
             assert_eq!(&resp, b"ping-fast");
         });
-        let (fast_srv_std, _) = listener.accept().await.unwrap();
-        let mut fast_srv = net::UringTcpStream::from_std(fast_srv_std).unwrap();
+        let mut fast_srv = accept_uring(&mut listener).await;
         let mut tmp = [0u8; 9];
         fast_srv.read_exact(&mut tmp).await.unwrap();
         fast_srv.write_all(&tmp).await.unwrap();
@@ -746,9 +881,7 @@ mod linux_uring_tests {
         }
 
         assert!(metrics.cancelled.get() > 0);
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
-        assert_eq!(ring.buf_ring_in_userspace(), 0);
+        shutdown_clean(guard, &ring).await;
 
         // 180 unconsumed accepted fds must have been closed; allow sibling parallel test-thread jitter.
         let after_fds = count_open_fds();
@@ -763,75 +896,29 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(512, 128, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, metrics) = install_ring(&test_net_config(512, 128, true));
 
         // Create a static file root with a 128 KiB file (> 64 KiB prefetch threshold so sendfile runs!).
         let static_dir = tempfile::tempdir().unwrap();
         let static_payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 239) as u8).collect();
         std::fs::write(static_dir.path().join("asset.bin"), &static_payload).unwrap();
 
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std_listener.set_nonblocking(true).unwrap();
-        let addr = std_listener.local_addr().unwrap();
-
-        let conf = format!(
-            "http {{\n  server {{\n    listen {addr};\n    http2 on;\n    server_name _;\n    location = /hello {{\n      return 200 \"hello-from-uring-hyper\";\n    }}\n    location / {{\n      root {};\n    }}\n  }}\n}}\n",
-            static_dir.path().display()
+        let (addr, shutdown_tx, srv_task) = spawn_uring_static_server(
+            static_dir.path(),
+            "http2 on; location = /hello { return 200 \"hello-from-uring-hyper\"; }",
         );
-        let conf_path = static_dir.path().join("rgnix.conf");
-        std::fs::write(&conf_path, conf).unwrap();
-        let snapshot =
-            crate::config::load(&conf_path, &crate::script::Compiler::new().unwrap(), 1).unwrap();
-        let listener_cfg = snapshot.listeners[0].clone();
-        let shared = crate::runtime::Shared::for_test(snapshot);
-        let hyper_listener =
-            crate::proxy::hyper::Listener::for_test_bound(shared, listener_cfg, std_listener);
-
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let srv_task = tokio::spawn(async move {
-            crate::runtime::BackgroundService::start(&hyper_listener, shutdown_rx).await;
-        });
 
         // 1. HTTP/1.1 keepalive: small inline response + 128 KiB static file (sendfile on PlainUring!).
-        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .unwrap();
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let (mut sender, conn_task) = connect_http1(addr).await;
 
-        let resp1 = sender
-            .send_request(
-                hyper::Request::builder()
-                    .uri("/hello")
-                    .header("host", "localhost")
-                    .body(http_body_util::Empty::<Bytes>::new())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp1.status(), http::StatusCode::OK);
-        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body1.as_ref(), b"hello-from-uring-hyper");
-
-        let resp2 = sender
-            .send_request(
-                hyper::Request::builder()
-                    .uri("/asset.bin")
-                    .header("host", "localhost")
-                    .body(http_body_util::Empty::<Bytes>::new())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp2.status(), http::StatusCode::OK);
-        let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body2.as_ref(), static_payload.as_slice());
+        assert_eq!(
+            http1_get_ok(&mut sender, "/hello").await.as_ref(),
+            b"hello-from-uring-hyper"
+        );
+        assert_eq!(
+            http1_get_ok(&mut sender, "/asset.bin").await.as_ref(),
+            static_payload.as_slice()
+        );
         drop(sender);
         let _ = conn_task.await;
 
@@ -850,43 +937,15 @@ mod linux_uring_tests {
         for _ in 0..8 {
             let mut s = h2_sender.clone();
             futs.push(tokio::spawn(async move {
-                let r = s
-                    .send_request(
-                        hyper::Request::builder()
-                            .uri("/hello")
-                            .header("host", "localhost")
-                            .body(http_body_util::Empty::<Bytes>::new())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(r.status(), http::StatusCode::OK);
                 assert_eq!(
-                    r.into_body().collect().await.unwrap().to_bytes().as_ref(),
+                    http2_get_ok(&mut s, "/hello").await.as_ref(),
                     b"hello-from-uring-hyper"
                 );
             }));
         }
         // Also fetch the 128 KiB asset over HTTP/2 (streaming io_uring file_payload_std + UringTcpStream SendZc!).
-        let r_big = h2_sender
-            .send_request(
-                hyper::Request::builder()
-                    .uri("/asset.bin")
-                    .header("host", "localhost")
-                    .body(http_body_util::Empty::<Bytes>::new())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r_big.status(), http::StatusCode::OK);
         assert_eq!(
-            r_big
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .as_ref(),
+            http2_get_ok(&mut h2_sender, "/asset.bin").await.as_ref(),
             static_payload.as_slice()
         );
         for f in futs {
@@ -901,10 +960,7 @@ mod linux_uring_tests {
         assert!(metrics.accepts.get() >= 2);
         assert!(metrics.recv_bytes.get() > 0);
         assert!(metrics.send_bytes.get() > 0);
-        assert_eq!(ring.buf_ring_in_userspace(), 0);
-
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
+        shutdown_clean(guard, &ring).await;
     }
 
     // ---- Property & Invariant Regression Tests (Bugs #1-#7 & Invariants I1-I10) ----
@@ -916,20 +972,12 @@ mod linux_uring_tests {
         if !kernel_available() {
             return;
         }
-        let cfg = test_fs_config(128);
-        let guard = driver::WorkerGuard::install(&cfg, test_metrics()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, _) = install_ring(&test_fs_config(128));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sentinel.bin");
         std::fs::write(&path, b"ORIGINAL_BYTES_AT_ZERO").unwrap();
-        let file = Arc::new(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap(),
-        );
+        let file = open_rw_file(&path, false);
 
         for bad_offset in [u64::MAX, u64::MAX - 1, (i64::MAX as u64) + 1] {
             let err = fs::read_at(file.clone(), bad_offset, 16)
@@ -961,14 +1009,8 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(256, 64, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
-
-        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_l.local_addr().unwrap();
-        let mut l = net::UringListener::from_std(std_l).unwrap();
+        let (guard, ring, _) = install_ring(&test_net_config(256, 64, true));
+        let (addr, mut l) = bind_uring_listener();
 
         let client = tokio::spawn(async move {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -977,8 +1019,7 @@ mod linux_uring_tests {
             received
         });
 
-        let (srv_std, _) = l.accept().await.unwrap();
-        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let mut srv = accept_uring(&mut l).await;
 
         let big = vec![0xAAu8; 64 * 1024];
         let small = vec![0xBBu8; 128];
@@ -1028,13 +1069,8 @@ mod linux_uring_tests {
         }
         let _fd_lock = FD_AUDIT_LOCK.read().await;
         let cfg = test_net_config(256, 64, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
-
-        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_l.local_addr().unwrap();
-        let mut l = net::UringListener::from_std(std_l).unwrap();
+        let (guard, ring, metrics) = install_ring(&cfg);
+        let (addr, mut l) = bind_uring_listener();
 
         let client = tokio::spawn(async move {
             let mut readers = Vec::new();
@@ -1055,8 +1091,7 @@ mod linux_uring_tests {
 
         let payload = vec![0xCDu8; 32 * 1024];
         for i in 0..16 {
-            let (srv_std, _) = l.accept().await.unwrap();
-            let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+            let mut srv = accept_uring(&mut l).await;
             if i % 2 == 0 {
                 // Cancel mid-flight right after starting a 32 KiB SendZc.
                 let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -1085,26 +1120,15 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(256, 64, false);
-        let guard = driver::WorkerGuard::install(&cfg, test_metrics()).unwrap();
-        let ring = guard.ring();
-
-        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_l.local_addr().unwrap();
-        let mut l = net::UringListener::from_std(std_l).unwrap();
+        let (guard, ring, _) = install_ring(&test_net_config(256, 64, false));
+        let (addr, mut l) = bind_uring_listener();
 
         let expected: Vec<u8> = (0..512 * 1024)
             .map(|i| ((i * 17 + 3) % 251) as u8)
             .collect();
-        let send_data = expected.clone();
-        let client = tokio::spawn(async move {
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(&send_data).await.unwrap();
-            s.shutdown().await.unwrap();
-        });
+        let client = spawn_tcp_writer(addr, expected.clone());
 
-        let (srv_std, _) = l.accept().await.unwrap();
-        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let mut srv = accept_uring(&mut l).await;
 
         // Pause reading while client blasts 512 KiB.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1124,9 +1148,7 @@ mod linux_uring_tests {
 
         drop(srv);
         drop(l);
-        assert_eq!(ring.buf_ring_in_userspace(), 0);
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
+        shutdown_clean(guard, &ring).await;
     }
 
     /// Bug #5 / Invariant I4 + P1 #6: Unconsumed `AcceptMulti` pauses at `MAX_ACCEPT_QUEUE`
@@ -1138,14 +1160,8 @@ mod linux_uring_tests {
             return;
         }
         let _fd_lock = FD_AUDIT_LOCK.read().await;
-        let cfg = test_net_config(256, 64, false);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
-
-        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_l.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_l).unwrap();
+        let (guard, ring, metrics) = install_ring(&test_net_config(256, 64, false));
+        let (addr, mut listener) = bind_uring_listener();
 
         // Burst 96 clients (> MAX_ACCEPT_QUEUE = 64) without calling accept() yet.
         let mut clients = Vec::with_capacity(96);
@@ -1205,28 +1221,16 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(256, 256, false);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
-
-        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_l.local_addr().unwrap();
-        let mut l = net::UringListener::from_std(std_l).unwrap();
+        let (guard, ring, _) = install_ring(&test_net_config(256, 256, false));
+        let (addr, mut l) = bind_uring_listener();
 
         // 2.5 MiB payload (> old 1 MiB hardcoded MAX_CONN_RX_OWNED_BYTES).
         let expected: Vec<u8> = (0..(2560 * 1024))
             .map(|i| ((i * 31 + 7) % 251) as u8)
             .collect();
-        let send_data = expected.clone();
-        let client = tokio::spawn(async move {
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(&send_data).await.unwrap();
-            s.shutdown().await.unwrap();
-        });
+        let client = spawn_tcp_writer(addr, expected.clone());
 
-        let (srv_std, _) = l.accept().await.unwrap();
-        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let mut srv = accept_uring(&mut l).await;
 
         // Before first poll_read, NO RecvMulti is armed -> 0 BufRing slots pinned!
         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1256,9 +1260,7 @@ mod linux_uring_tests {
 
         drop(srv);
         drop(l);
-        assert_eq!(ring.buf_ring_in_userspace(), 0);
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
+        shutdown_clean(guard, &ring).await;
     }
 
     /// Bug #4 & #7 / Invariant I3 & I8: Dropping `Send` `OpFuture`s from a FOREIGN OS thread
@@ -1414,40 +1416,18 @@ mod linux_uring_tests {
         let file = Arc::new(std::fs::File::open(&path).unwrap());
 
         let run_bench = |use_uring: bool| -> Duration {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(2)
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let guard = if use_uring {
-                    let cfg = test_fs_config(1024);
-                    Some(driver::WorkerGuard::install(&cfg, test_metrics()).unwrap())
-                } else {
-                    None
-                };
-                let start = Instant::now();
-                for _round in 0..16 {
-                    let mut tasks = Vec::with_capacity(64);
-                    for i in 0..64u64 {
-                        let f = file.clone();
-                        tasks.push(tokio::spawn(async move {
-                            let buf = fs::read_exact_at(f, i * 64 * 1024, 64 * 1024)
-                                .await
-                                .unwrap();
-                            assert_eq!(buf.len(), 64 * 1024);
-                        }));
+            let file = file.clone();
+            run_bench_rt(
+                Some(2),
+                use_uring.then(|| test_fs_config(1024)),
+                || async move {
+                    let start = Instant::now();
+                    for _round in 0..16 {
+                        read_64_blocks(&file).await;
                     }
-                    for t in tasks {
-                        t.await.unwrap();
-                    }
-                }
-                let elapsed = start.elapsed();
-                if let Some(g) = guard {
-                    g.shutdown().await;
-                }
-                elapsed
-            })
+                    start.elapsed()
+                },
+            )
         };
 
         let blocking_dur = run_bench(false);
@@ -1458,44 +1438,25 @@ mod linux_uring_tests {
         );
 
         let run_contended = |use_uring: bool| -> Duration {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(2)
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let guard = if use_uring {
-                    let cfg = test_fs_config(1024);
-                    Some(driver::WorkerGuard::install(&cfg, test_metrics()).unwrap())
-                } else {
-                    None
-                };
-                let b1 =
-                    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(25)));
-                let b2 =
-                    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(25)));
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                let start = Instant::now();
-                let mut tasks = Vec::with_capacity(64);
-                for i in 0..64u64 {
-                    let f = file.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let buf = fs::read_exact_at(f, i * 64 * 1024, 64 * 1024)
-                            .await
-                            .unwrap();
-                        assert_eq!(buf.len(), 64 * 1024);
-                    }));
-                }
-                for t in tasks {
-                    t.await.unwrap();
-                }
-                let elapsed = start.elapsed();
-                let _ = tokio::join!(b1, b2);
-                if let Some(g) = guard {
-                    g.shutdown().await;
-                }
-                elapsed
-            })
+            let file = file.clone();
+            run_bench_rt(
+                Some(2),
+                use_uring.then(|| test_fs_config(1024)),
+                || async move {
+                    let b1 = tokio::task::spawn_blocking(|| {
+                        std::thread::sleep(Duration::from_millis(25))
+                    });
+                    let b2 = tokio::task::spawn_blocking(|| {
+                        std::thread::sleep(Duration::from_millis(25))
+                    });
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    let start = Instant::now();
+                    read_64_blocks(&file).await;
+                    let elapsed = start.elapsed();
+                    let _ = tokio::join!(b1, b2);
+                    elapsed
+                },
+            )
         };
         let contended_blocking = run_contended(false);
         let contended_uring = run_contended(true);
@@ -1513,26 +1474,15 @@ mod linux_uring_tests {
                     p
                 })
                 .collect();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(2)
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let guard = if use_uring {
-                    let cfg = test_fs_config(1024);
-                    Some(driver::WorkerGuard::install(&cfg, test_metrics()).unwrap())
-                } else {
-                    None
-                };
-                let start = Instant::now();
-                fs::unlink_paths(paths).await;
-                let elapsed = start.elapsed();
-                if let Some(g) = guard {
-                    g.shutdown().await;
-                }
-                elapsed
-            })
+            run_bench_rt(
+                Some(2),
+                use_uring.then(|| test_fs_config(1024)),
+                || async move {
+                    let start = Instant::now();
+                    fs::unlink_paths(paths).await;
+                    start.elapsed()
+                },
+            )
         };
         let unlink_blocking = run_unlink(false);
         let unlink_uring = run_unlink(true);
@@ -1553,84 +1503,61 @@ mod linux_uring_tests {
         const PAYLOAD_LEN: usize = 4096;
 
         let run = |use_uring: bool| -> Duration {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let guard = if use_uring {
-                    let cfg = test_net_config(1024, 256, false);
-                    Some(driver::WorkerGuard::install(&cfg, test_metrics()).unwrap())
-                } else {
-                    None
-                };
-                let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                std_listener.set_nonblocking(true).unwrap();
-                let addr = std_listener.local_addr().unwrap();
+            run_bench_rt(
+                None,
+                use_uring.then(|| test_net_config(1024, 256, false)),
+                || async move {
+                    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    std_listener.set_nonblocking(true).unwrap();
+                    let addr = std_listener.local_addr().unwrap();
 
-                let server = tokio::spawn(async move {
-                    let mut tasks = Vec::with_capacity(CONNS);
-                    if use_uring {
-                        let mut l = net::UringListener::from_std(std_listener).unwrap();
-                        for _ in 0..CONNS {
-                            let (s, _) = l.accept().await.unwrap();
-                            let _ = s.set_nodelay(true);
-                            let mut s = net::UringTcpStream::from_std(s).unwrap();
-                            tasks.push(tokio::spawn(async move {
-                                let mut buf = vec![0u8; PAYLOAD_LEN];
-                                while let Ok(n) = s.read(&mut buf).await {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    s.write_all(&buf[..n]).await.unwrap();
-                                }
-                            }));
+                    let server = tokio::spawn(async move {
+                        let mut tasks = Vec::with_capacity(CONNS);
+                        if use_uring {
+                            let mut l = net::UringListener::from_std(std_listener).unwrap();
+                            for _ in 0..CONNS {
+                                let (s, _) = l.accept().await.unwrap();
+                                let _ = s.set_nodelay(true);
+                                tasks.push(spawn_echo(
+                                    net::UringTcpStream::from_std(s).unwrap(),
+                                    PAYLOAD_LEN,
+                                ));
+                            }
+                        } else {
+                            let l = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                            for _ in 0..CONNS {
+                                let (s, _) = l.accept().await.unwrap();
+                                let _ = s.set_nodelay(true);
+                                tasks.push(spawn_echo(s, PAYLOAD_LEN));
+                            }
                         }
-                    } else {
-                        let l = tokio::net::TcpListener::from_std(std_listener).unwrap();
-                        for _ in 0..CONNS {
-                            let (mut s, _) = l.accept().await.unwrap();
-                            let _ = s.set_nodelay(true);
-                            tasks.push(tokio::spawn(async move {
-                                let mut buf = vec![0u8; PAYLOAD_LEN];
-                                while let Ok(n) = s.read(&mut buf).await {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    s.write_all(&buf[..n]).await.unwrap();
-                                }
-                            }));
+                        for t in tasks {
+                            t.await.unwrap();
                         }
-                    }
-                    for t in tasks {
-                        t.await.unwrap();
-                    }
-                });
+                    });
 
-                let start = Instant::now();
-                let mut clients = Vec::with_capacity(CONNS);
-                for _ in 0..CONNS {
-                    clients.push(tokio::spawn(async move {
-                        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-                        let _ = s.set_nodelay(true);
-                        let req = vec![0x42u8; PAYLOAD_LEN];
-                        let mut resp = vec![0u8; PAYLOAD_LEN];
-                        for _ in 0..ROUNDS {
-                            s.write_all(&req).await.unwrap();
-                            s.read_exact(&mut resp).await.unwrap();
-                        }
-                    }));
-                }
-                for c in clients {
-                    c.await.unwrap();
-                }
-                let elapsed = start.elapsed();
-                server.await.unwrap();
-                if let Some(g) = guard {
-                    g.shutdown().await;
-                }
-                elapsed
-            })
+                    let start = Instant::now();
+                    let mut clients = Vec::with_capacity(CONNS);
+                    for _ in 0..CONNS {
+                        clients.push(tokio::spawn(async move {
+                            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                            let _ = s.set_nodelay(true);
+                            let req = vec![0x42u8; PAYLOAD_LEN];
+                            let mut resp = vec![0u8; PAYLOAD_LEN];
+                            for _ in 0..ROUNDS {
+                                s.write_all(&req).await.unwrap();
+                                s.read_exact(&mut resp).await.unwrap();
+                            }
+                        }));
+                    }
+                    for c in clients {
+                        c.await.unwrap();
+                    }
+                    let elapsed = start.elapsed();
+                    server.await.unwrap();
+                    elapsed
+                },
+            )
         };
 
         let epoll_dur = run(false);
@@ -1653,13 +1580,8 @@ mod linux_uring_tests {
         let _fd_lock = FD_AUDIT_LOCK.read().await;
         // Small ring (entries=64) with 80 concurrent persistent RecvMulti connections:
         // one-shot file I/O must STILL succeed immediately without deadlocking!
-        let cfg = test_net_config(64, 128, false);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
-
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (guard, _, _) = install_ring(&test_net_config(64, 128, false));
+        let (addr, mut listener) = bind_uring_listener();
 
         let mut clients = Vec::with_capacity(80);
         let mut servers = Vec::with_capacity(80);
@@ -1678,14 +1600,7 @@ mod linux_uring_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("no_deadlock.bin");
         let payload = b"oneshot-must-never-deadlock-behind-multishot";
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let file = Arc::new(file);
+        let file = open_rw_file(&path, true);
         tokio::time::timeout(
             Duration::from_secs(2),
             crate::io_uring::fs::write_all_at(file.clone(), 0, Bytes::from_static(payload)),
@@ -1726,17 +1641,12 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(256, 64, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
-        if !guard.ring().send_zc_enabled {
+        let (guard, ring, _) = install_ring(&test_net_config(256, 64, true));
+        if !ring.send_zc_enabled {
             guard.shutdown().await;
             return;
         }
-
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (addr, mut listener) = bind_uring_listener();
 
         let payload: Vec<u8> = (0..64 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
         let expected = payload.clone();
@@ -1747,8 +1657,7 @@ mod linux_uring_tests {
             got
         });
 
-        let (srv_std, _) = listener.accept().await.unwrap();
-        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let mut srv = accept_uring(&mut listener).await;
 
         // Drive writes by initiating poll_write (potentially Pending on SendZc), immediately
         // calling poll_flush (which drives CQE #1 to completion inside poll_flush_inflight),
@@ -1817,11 +1726,8 @@ mod linux_uring_tests {
 
         // Per-connection RecvOwned cap (A4): flooding an unread connection must stay
         // bounded and return 100% of BufRing buffers on drop.
-        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
-        let ring = guard.ring();
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (guard, ring, _) = install_ring(&cfg);
+        let (addr, mut listener) = bind_uring_listener();
 
         let sender = tokio::spawn(async move {
             let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1836,8 +1742,7 @@ mod linux_uring_tests {
             }
         });
 
-        let (srv_std, _) = listener.accept().await.unwrap();
-        let srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let srv = accept_uring(&mut listener).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
             ring.buf_ring_in_userspace() <= driver::MAX_CONN_RX_BUFFERS,
@@ -1847,9 +1752,7 @@ mod linux_uring_tests {
         drop(srv);
         drop(listener);
         let _ = sender.await;
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
-        assert_eq!(ring.buf_ring_in_userspace(), 0);
+        shutdown_clean(guard, &ring).await;
     }
 
     /// R3-A1: PlainUring `poll_sendfile` MUST call `poll_flush_inflight` instead of looping
@@ -1859,10 +1762,6 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        use crate::model::{Action, Listener, PathMatch, Route, RuntimeSnapshot, VirtualHost};
-        use crate::runtime::Shared;
-        use http_body_util::BodyExt;
-
         let dir = tempfile::tempdir().unwrap();
         // 4 MiB file — far larger than loopback SO_SNDBUF so sendfile hits EAGAIN many times.
         let payload: Vec<u8> = (0..(4 * 1024 * 1024))
@@ -1870,67 +1769,10 @@ mod linux_uring_tests {
             .collect();
         std::fs::write(dir.path().join("big.bin"), &payload).unwrap();
 
-        let cfg = test_net_config(256, 64, false);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
-        let ring = guard.ring();
+        let (guard, ring, _) = install_ring(&test_net_config(256, 64, false));
+        let (addr, shutdown_tx, srv_task) = spawn_uring_static_server(dir.path(), "");
 
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std_listener.set_nonblocking(true).unwrap();
-        let addr = std_listener.local_addr().unwrap();
-
-        let listener_cfg = Listener {
-            address: addr,
-            tls: false,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        };
-        let mut snap = RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-        let settings = crate::model::Settings {
-            root: dir.path().to_path_buf(),
-            access_log: None,
-            ..Default::default()
-        };
-        snap.hosts.push(VirtualHost {
-            listener: addr,
-            names: vec!["localhost".into()],
-            default: true,
-            ingress: false,
-            rewrites: vec![],
-            routes: vec![Arc::new(Route {
-                id: "big-static".into(),
-                metrics: std::sync::OnceLock::new(),
-                namespace: None,
-                tenant: None,
-                rollout: None,
-                matcher: PathMatch::NginxPrefix("/".into()),
-                action: Action::Static,
-                settings,
-                script: None,
-                plugin_config: None,
-                allowed_backends: Default::default(),
-            })],
-        });
-        snap.reindex();
-
-        let shared = Shared::for_test(snap);
-        let hyper_listener =
-            crate::proxy::hyper::Listener::for_test_bound(shared, listener_cfg, std_listener);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let srv_task = tokio::spawn(async move {
-            crate::runtime::BackgroundService::start(&hyper_listener, shutdown_rx).await;
-        });
-
-        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .unwrap();
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let (mut sender, conn_task) = connect_http1(addr).await;
 
         let resp = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1971,8 +1813,7 @@ mod linux_uring_tests {
         let _ = conn_task.await;
         let _ = shutdown_tx.send(true);
         srv_task.await.unwrap();
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
+        shutdown_clean(guard, &ring).await;
     }
 
     /// R3-A2 & R3-A3: Dropping a UringTcpStream with SendZc pending MUST release its
@@ -1983,19 +1824,12 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(256, 64, true);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
-        let ring = guard.ring();
-
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (guard, ring, _) = install_ring(&test_net_config(256, 64, true));
+        let (addr, mut listener) = bind_uring_listener();
 
         // Stalled client that connects and NEVER reads (backpressures SendZc).
         let stalled_client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (srv_std, _) = listener.accept().await.unwrap();
-        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let mut srv = accept_uring(&mut listener).await;
 
         // Pump large SendZc chunks (> 8 KiB) until write stalls or completes, then drop immediately.
         let chunk = vec![0x5Au8; 64 * 1024];
@@ -2091,18 +1925,11 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let cfg = test_net_config(128, 64, false);
-        let metrics = test_metrics();
-        let guard = driver::WorkerGuard::install(&cfg, metrics).unwrap();
-        let ring = guard.ring();
-
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let mut listener = net::UringListener::from_std(std_listener).unwrap();
+        let (guard, ring, _) = install_ring(&test_net_config(128, 64, false));
+        let (addr, mut listener) = bind_uring_listener();
 
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (srv_std, _) = listener.accept().await.unwrap();
-        let mut srv = net::UringTcpStream::from_std(srv_std).unwrap();
+        let mut srv = accept_uring(&mut listener).await;
 
         // > UIO_MAXIOV (1024) empty slices followed by real payload must not return Ok(0).
         let payload = b"after-empty-slices";
@@ -2121,7 +1948,35 @@ mod linux_uring_tests {
         drop(srv);
         drop(listener);
         drop(client);
-        guard.shutdown().await;
-        assert_eq!(ring.live_slots(), 0);
+        shutdown_clean(guard, &ring).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prop_open_confined_falls_back_when_ring_lacks_openat2() {
+        if !kernel_available() {
+            return;
+        }
+        let mut cfg = test_fs_config(128);
+        cfg.probe.op_openat2 = false;
+        let (guard, ring, metrics) = install_ring(&cfg);
+        assert!(!ring.openat2_enabled);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok.txt"), b"fallback-ok").unwrap();
+        let dir_fd = Arc::new(std::fs::File::open(dir.path()).unwrap());
+        let before_subs = metrics.submissions.get();
+        let file = fs::open_confined(dir_fd, CString::new("ok.txt").unwrap())
+            .await
+            .unwrap();
+        // Must bypass io_uring OpenAt2 SQE submission and fall back cleanly to SYS_openat2.
+        assert_eq!(metrics.submissions.get(), before_subs);
+        assert_eq!(
+            fs::read_exact_at(Arc::new(file), 0, 11)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"fallback-ok"
+        );
+        shutdown_clean(guard, &ring).await;
     }
 }

@@ -266,7 +266,15 @@ impl FileSink {
         if !size_due && !time_due {
             return Ok(None);
         }
-        let current = fs::symlink_metadata(path)?;
+        let current = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // External logrotate moved/unlinked the file without recreating it yet.
+                *self = Self::open(path, &self.policy)?;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         if !current.is_file() {
             return Ok(None);
         }
@@ -454,5 +462,30 @@ mod tests {
         // Within backoff window, rotate_if_needed returns Ok(None) immediately without syscalls.
         assert_eq!(sink.rotate_if_needed(&path, 20).unwrap(), None);
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn rotation_reopens_cleanly_when_external_tool_unlinked_active_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.log");
+        let policy = Rotation {
+            max_bytes: 16,
+            interval_seconds: 0,
+            keep: 2,
+            gzip: false,
+        };
+        let mut sink = FileSink::open(&path, &policy).unwrap();
+        sink.write("0123456789abcdef0123").unwrap();
+        sink.flush().unwrap();
+        let moved = dir.path().join("external.log.1");
+        fs::rename(&path, &moved).unwrap();
+        assert_eq!(sink.rotate_if_needed(&path, 20).unwrap(), None);
+        sink.write("fresh-after-unlink").unwrap();
+        sink.flush().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh-after-unlink\n");
+        assert_eq!(
+            fs::read_to_string(&moved).unwrap(),
+            "0123456789abcdef0123\n"
+        );
     }
 }

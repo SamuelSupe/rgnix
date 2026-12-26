@@ -14,7 +14,14 @@ use tokio::{
 pub async fn serve(listener: TcpListener, state: Arc<Mutex<State>>) -> Result<()> {
     let permits = Arc::new(Semaphore::new(32));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                log::warn!("XDP management accept failed (retrying): {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         if let Ok(permit) = permits.clone().try_acquire_owned() {
             let state = state.clone();
             tokio::spawn(async move {
@@ -24,6 +31,59 @@ pub async fn serve(listener: TcpListener, state: Arc<Mutex<State>>) -> Result<()
         }
     }
 }
+
+pub(super) enum HeadRead {
+    Eof,
+    TooLarge,
+    Ready { raw: Vec<u8>, header_end: usize },
+}
+
+pub(super) async fn read_http_head<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    max_bytes: usize,
+) -> Result<HeadRead> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(HeadRead::Eof);
+        }
+        let search_from = raw.len().saturating_sub(3);
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_end = search_from + pos + 4;
+            if header_end > max_bytes {
+                return Ok(HeadRead::TooLarge);
+            }
+            return Ok(HeadRead::Ready { raw, header_end });
+        }
+        if raw.len() >= max_bytes {
+            return Ok(HeadRead::TooLarge);
+        }
+    }
+}
+
+pub(super) async fn write_http_reply<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    extra_headers: &str,
+    body: &str,
+    head_only: bool,
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status_reason(status),
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(body.as_bytes()).await?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedRequest<'a> {
     Valid { method: &'a str, path: &'a str },
@@ -56,54 +116,53 @@ fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
 
 async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> {
-    let mut request = Vec::new();
-    let mut buf = [0; 1024];
-    while request.len() < 8192 && !request.windows(4).any(|s| s == b"\r\n\r\n") {
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
+    let (request, header_end) = match read_http_head(&mut stream, 8192).await? {
+        HeadRead::Eof => return Ok(()),
+        HeadRead::TooLarge => {
+            return write_http_reply(
+                &mut stream,
+                431,
+                "text/plain",
+                "",
+                "request header fields too large\n",
+                false,
+            )
+            .await;
         }
-        request.extend_from_slice(&buf[..n]);
-    }
-    let first = request.split(|b| *b == b'\n').next().unwrap_or_default();
-    let (head_only, path_owned) = match parse_request_line(first) {
-        ParsedRequest::Valid { method, path } => (method == "HEAD", Some(path.to_owned())),
+        HeadRead::Ready { raw, header_end } => (raw, header_end),
+    };
+    let first = request[..header_end]
+        .split(|b| *b == b'\n')
+        .next()
+        .unwrap_or_default();
+    let (head_only, path) = match parse_request_line(first) {
+        ParsedRequest::Valid { method, path } => (method == "HEAD", path.to_owned()),
         ParsedRequest::MethodNotAllowed => {
-            let body = "method not allowed\n";
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await?;
-            return Ok(());
+            return write_http_reply(
+                &mut stream,
+                405,
+                "text/plain",
+                "Allow: GET, HEAD\r\n",
+                "method not allowed\n",
+                false,
+            )
+            .await;
         }
         ParsedRequest::BadRequest => {
-            let body = "bad request\n";
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await?;
-            return Ok(());
+            return write_http_reply(&mut stream, 400, "text/plain", "", "bad request\n", false)
+                .await;
         }
     };
-    let path = path_owned.unwrap();
     let (status, content_type, body): (u16, &'static str, String) = if path == "/healthz" {
         (200, "text/plain", "ok\n".into())
     } else {
@@ -149,23 +208,15 @@ async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> 
         .await
         .map_err(|e| anyhow::anyhow!("XDP management handler panicked: {e}"))??
     };
-    let header = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status_reason(status),
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    if !head_only {
-        stream.write_all(body.as_bytes()).await?;
-    }
-    Ok(())
+    write_http_reply(&mut stream, status, content_type, "", &body, head_only).await
 }
 fn metrics(state: &State) -> Result<String> {
+    use std::fmt::Write;
     let mut stats = state.loaded.all_stats()?;
     for (value, previous) in stats.iter_mut().zip(state.previous) {
         *value = value.saturating_add(previous);
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity(4096);
     for (name, help, ty) in [
         ("packets_total", "Actual XDP packet decisions", "counter"),
         (
@@ -179,15 +230,17 @@ fn metrics(state: &State) -> Result<String> {
             "counter",
         ),
     ] {
-        text.push_str(&format!(
-            "# HELP rgnix_xdp_{name} {help}\n# TYPE rgnix_xdp_{name} {ty}\n"
-        ));
+        let _ = writeln!(
+            text,
+            "# HELP rgnix_xdp_{name} {help}\n# TYPE rgnix_xdp_{name} {ty}"
+        );
     }
     for (i, action) in ["pass", "drop"].into_iter().enumerate() {
-        text.push_str(&format!(
-            "rgnix_xdp_packets_total{{action=\"{action}\"}} {}\n",
+        let _ = writeln!(
+            text,
+            "rgnix_xdp_packets_total{{action=\"{action}\"}} {}",
             stats[i]
-        ));
+        );
     }
     for row in state.rules()? {
         for (action, count) in [
@@ -195,10 +248,17 @@ fn metrics(state: &State) -> Result<String> {
             ("drop", row.drop),
             ("would_drop", row.would_drop),
         ] {
-            text.push_str(&format!("rgnix_xdp_rule_packets_total{{rule=\"{}\",action=\"{action}\"}} {}\nrgnix_xdp_rule_bytes_total{{rule=\"{}\",action=\"{action}\"}} {}\n", row.rule, count.packets, row.rule, count.bytes));
+            let _ = writeln!(
+                text,
+                "rgnix_xdp_rule_packets_total{{rule=\"{}\",action=\"{action}\"}} {}\nrgnix_xdp_rule_bytes_total{{rule=\"{}\",action=\"{action}\"}} {}",
+                row.rule, count.packets, row.rule, count.bytes
+            );
         }
     }
-    for (name, value, ty, help) in [
+    let converged = u64::from(
+        state.last_error.is_none() && state.desired == state.loaded.candidate.input_digest,
+    );
+    let scalars: [(&str, u64, &str, &str); 20] = [
         (
             "malformed_total",
             stats[2],
@@ -273,9 +333,7 @@ fn metrics(state: &State) -> Result<String> {
         ),
         (
             "config_converged",
-            u64::from(
-                state.last_error.is_none() && state.desired == state.loaded.candidate.input_digest,
-            ),
+            converged,
             "gauge",
             "Desired revision has been applied",
         ),
@@ -321,8 +379,12 @@ fn metrics(state: &State) -> Result<String> {
             "counter",
             "Dynamic ban API requests rejected by safety guardrails",
         ),
-    ] {
-        text.push_str(&format!("# HELP rgnix_xdp_{name} {help}\n# TYPE rgnix_xdp_{name} {ty}\nrgnix_xdp_{name} {value}\n"));
+    ];
+    for (name, value, ty, help) in scalars {
+        let _ = writeln!(
+            text,
+            "# HELP rgnix_xdp_{name} {help}\n# TYPE rgnix_xdp_{name} {ty}\nrgnix_xdp_{name} {value}"
+        );
     }
     text.push_str("# HELP rgnix_xdp_syncookie_total XDP SYN-Cookie challenge and validation packets\n# TYPE rgnix_xdp_syncookie_total counter\n");
     for (label, val) in [
@@ -330,9 +392,10 @@ fn metrics(state: &State) -> Result<String> {
         ("valid", stats[11]),
         ("invalid", stats[12]),
     ] {
-        text.push_str(&format!(
-            "rgnix_xdp_syncookie_total{{action=\"{label}\"}} {val}\n"
-        ));
+        let _ = writeln!(
+            text,
+            "rgnix_xdp_syncookie_total{{action=\"{label}\"}} {val}"
+        );
     }
     let mut encoded = Vec::new();
     prometheus::TextEncoder::new().encode(&state.registry.gather(), &mut encoded)?;
@@ -376,5 +439,18 @@ mod tests {
             ParsedRequest::BadRequest
         );
         assert_eq!(parse_request_line(b"GARBAGE"), ParsedRequest::BadRequest);
+    }
+
+    #[tokio::test]
+    async fn read_http_head_rejects_oversized_unterminated_headers() {
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let writer = tokio::spawn(async move {
+            let mut req = b"GET /healthz HTTP/1.1\r\nX-Pad: ".to_vec();
+            req.resize(9000, b'a');
+            let _ = client.write_all(&req).await;
+        });
+        let res = read_http_head(&mut server, 8192).await.unwrap();
+        assert!(matches!(res, HeadRead::TooLarge));
+        let _ = writer.await;
     }
 }

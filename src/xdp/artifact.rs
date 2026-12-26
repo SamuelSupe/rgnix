@@ -2,9 +2,25 @@ use super::config::{self, Config, Metadata};
 use anyhow::{Context, Result, ensure};
 use object::{Object, ObjectSection};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub(crate) fn elf_map_names(object: &[u8]) -> BTreeSet<String> {
+    use object::ObjectSymbol;
+    let Ok(file) = object::File::parse(object) else {
+        return BTreeSet::new();
+    };
+    let Some(maps_idx) = file.section_by_name(".maps").map(|s| s.index()) else {
+        return BTreeSet::new();
+    };
+    file.symbols()
+        .filter(|sym| sym.section_index() == Some(maps_idx))
+        .filter_map(|sym| sym.name().ok().map(str::to_owned))
+        .collect()
+}
 
 #[derive(Clone)]
 pub struct Candidate {
@@ -110,6 +126,12 @@ impl Inputs {
             ensure!(
                 metadata.syncookie_compiled,
                 "precompiled XDP object was built without SYN-cookie support; recompile with --config enabling syncookie"
+            );
+        }
+        if is_precompiled && matches!(effective_config.rate_mode, config::RateMode::PerCpu) {
+            ensure!(
+                metadata.per_cpu_rates_compiled,
+                "precompiled XDP object was built without per_cpu rate maps; recompile with --config enabling rate_mode: per_cpu"
             );
         }
         for set in &metadata.sets {

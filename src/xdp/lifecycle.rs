@@ -1,7 +1,7 @@
 use super::{
     Mode,
     config::{self, HookKind},
-    kernel::{Attachment, Loaded, syscall},
+    kernel::{Attachment, Loaded, obj_info, syscall},
     maps::{OWNER_MAGIC, OWNER_MAGIC_V2, Owner, OwnerV2},
 };
 use anyhow::{Context, Result, ensure};
@@ -347,19 +347,7 @@ impl Pins {
     }
     pub fn prune_programs(&self, loaded: &Loaded) -> Result<()> {
         let id = program_info(loaded.fd()? as i32)?.id;
-        for entry in std::fs::read_dir(&self.path)? {
-            let entry = entry?;
-            if let Some(other) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_prefix("program-"))
-                .and_then(|n| n.parse::<u32>().ok())
-                && other != id
-            {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
+        remove_pinned_programs(&self.path, Some(id))
     }
     fn owned_link(&self) -> Result<(Attachment, OwnedFd)> {
         let link = Attachment {
@@ -389,17 +377,7 @@ impl Pins {
         let (link, _program) = self.owned_link()?;
         std::fs::remove_file(self.path.join("link"))?;
         drop(link);
-        for entry in std::fs::read_dir(&self.path)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_prefix("program-"))
-                .is_some_and(|n| n.parse::<u32>().is_ok())
-            {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
+        remove_pinned_programs(&self.path, None)?;
         self.keep = false;
         Ok(())
     }
@@ -410,32 +388,32 @@ impl Drop for Pins {
             let _ = std::fs::remove_file(staged);
         }
         if !self.keep {
-            if let Ok(entries) = std::fs::read_dir(&self.path) {
-                for entry in entries.flatten() {
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|name| name.strip_prefix("program-"))
-                        .is_some_and(|id| id.parse::<u32>().is_ok())
-                    {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
-                }
-            }
-            for name in [
-                "rgnix_owner",
-                "rgnix_owner.v3",
-                "rgnix_rates",
-                "rgnix_keys",
-                "rgnix_rates_pcpu",
-                "rgnix_keys_pcpu",
-                "rgnix_dynamic_bans",
-            ] {
+            let _ = remove_pinned_programs(&self.path, None);
+            for name in ["rgnix_owner", "rgnix_owner.v3"]
+                .into_iter()
+                .chain(config::PINNED_STATE_MAPS)
+            {
                 let _ = std::fs::remove_file(self.path.join(name));
             }
             let _ = std::fs::remove_dir(&self.path);
         }
     }
+}
+
+fn remove_pinned_programs(dir: &Path, keep_id: Option<u32>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("program-"))
+            .and_then(|n| n.parse::<u32>().ok())
+            && keep_id != Some(id)
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn promote_owner_pin(staged: &Path, dst: &Path) -> Result<()> {
@@ -519,26 +497,13 @@ fn program_info(fd: i32) -> Result<ProgramIdentity> {
         ifindex: u32,
         flags: u32,
     }
-    #[repr(C)]
-    struct Info {
-        fd: u32,
-        length: u32,
-        info: u64,
-    }
     let mut maps = [0u32; 64];
     let mut info = ProgramInfo {
         map_count: maps.len() as u32,
         maps: maps.as_mut_ptr() as u64,
         ..Default::default()
     };
-    syscall(
-        15,
-        &mut Info {
-            fd: fd as u32,
-            length: std::mem::size_of::<ProgramInfo>() as u32,
-            info: &mut info as *mut ProgramInfo as u64,
-        },
-    )?;
+    obj_info(fd, &mut info)?;
     ensure!(
         info.map_count <= 64 && info.kind == 6,
         "invalid owned XDP program"

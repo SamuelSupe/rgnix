@@ -187,6 +187,32 @@ impl BufRing {
 
 // ---- Kernel Capability Probe ----
 
+fn build_ring(entries: u32, try_single_issuer: bool) -> io::Result<(IoUring, bool)> {
+    let cq_size = entries.saturating_mul(4).clamp(256, 32768);
+    if try_single_issuer
+        && let Ok(ring) = IoUring::builder()
+            .setup_cqsize(cq_size)
+            .setup_single_issuer()
+            .build(entries)
+    {
+        return Ok((ring, true));
+    }
+    let ring = IoUring::builder()
+        .setup_cqsize(cq_size)
+        .build(entries)
+        .or_else(|_| IoUring::new(entries))?;
+    Ok((ring, false))
+}
+
+fn submit_and_wait_eintr(ring: &IoUring, want: usize) -> io::Result<usize> {
+    loop {
+        match ring.submit_and_wait(want) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+
 /// Actively verify Linux 6.0+ `IORING_RECV_MULTISHOT` (opcode probe only checks `IORING_OP_RECV`,
 /// which passes on Linux 5.19 even though `IORING_RECV_MULTISHOT` fails with `-EINVAL`).
 fn probe_recv_multishot(ring: &mut IoUring, br: &BufRing) -> bool {
@@ -210,33 +236,29 @@ fn probe_recv_multishot(ring: &mut IoUring, br: &BufRing) -> bool {
     let sqe = opcode::RecvMulti::new(types::Fd(rx.as_raw_fd()), br.bgid)
         .build()
         .user_data(1);
-    if unsafe { ring.submission().push(&sqe) }.is_err() {
-        return false;
-    }
-    if ring.submit_and_wait(1).is_err() {
+    if unsafe { ring.submission().push(&sqe) }.is_err() || submit_and_wait_eintr(ring, 1).is_err() {
         return false;
     }
     let mut ok = false;
     let mut has_more = false;
     for cqe in ring.completion() {
         if cqe.user_data() == 1 {
-            ok = cqe.result() >= 0;
+            if cqe.result() >= 0 {
+                ok = true;
+            }
             has_more = cqueue::more(cqe.flags());
         }
     }
     if has_more {
         let cancel = opcode::AsyncCancel::new(1).build().user_data(2);
         let _ = unsafe { ring.submission().push(&cancel) };
-        let mut cancel_done = false;
-        let mut recv_done = false;
+        let (mut cancel_done, mut recv_done) = (false, false);
         for _ in 0..8 {
             if cancel_done && recv_done {
                 break;
             }
-            match ring.submit_and_wait(1) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+            if submit_and_wait_eintr(ring, 1).is_err() {
+                break;
             }
             for cqe in ring.completion() {
                 match cqe.user_data() {
@@ -257,8 +279,6 @@ pub(crate) fn probe_kernel(
     buf_ring_entries: u16,
     want_zc: bool,
 ) -> Result<ProbeReport> {
-    let n = entries;
-    let cq_size = entries.saturating_mul(4).clamp(256, 32768);
     let fail = |r: &'static str, msg: String| -> Result<ProbeReport> {
         if mode == Mode::On || net == Mode::On {
             bail!("{msg}");
@@ -268,29 +288,18 @@ pub(crate) fn probe_kernel(
             if net == Mode::Off { "disabled" } else { r },
         ))
     };
-    let (mut ring, single_issuer) = match IoUring::builder()
-        .setup_cqsize(cq_size)
-        .setup_single_issuer()
-        .build(n)
-    {
-        Ok(ring) => (ring, true),
-        Err(_) => match IoUring::builder()
-            .setup_cqsize(cq_size)
-            .build(n)
-            .or_else(|_| IoUring::new(n))
-        {
-            Ok(ring) => (ring, false),
-            Err(e) => {
-                let r = match e.raw_os_error() {
-                    Some(libc::ENOSYS) => "enosys",
-                    Some(libc::EPERM | libc::EACCES) => "seccomp_or_eperm",
-                    Some(libc::ENOMEM) => "enomem",
-                    Some(libc::EINVAL) => "einval",
-                    _ => "setup_error",
-                };
-                return fail(r, format!("io_uring probe failed ({r}): {e}"));
-            }
-        },
+    let (mut ring, single_issuer) = match build_ring(entries, true) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let r = match e.raw_os_error() {
+                Some(libc::ENOSYS) => "enosys",
+                Some(libc::EPERM | libc::EACCES) => "seccomp_or_eperm",
+                Some(libc::ENOMEM) => "enomem",
+                Some(libc::EINVAL) => "einval",
+                _ => "setup_error",
+            };
+            return fail(r, format!("io_uring probe failed ({r}): {e}"));
+        }
     };
     let mut p = Probe::new();
     if let Err(e) = ring.submitter().register_probe(&mut p) {
@@ -677,6 +686,16 @@ struct RingCore {
     reactor_state: ReactorState,
 }
 
+#[inline]
+fn dec_inflight(inflight_multi: &mut usize, inflight_oneshot: &mut usize, is_multi: bool) {
+    let slot = if is_multi {
+        inflight_multi
+    } else {
+        inflight_oneshot
+    };
+    *slot = slot.saturating_sub(1);
+}
+
 impl RingCore {
     fn sq_len(&mut self) -> usize {
         self.ring.submission().len()
@@ -737,6 +756,23 @@ impl RingCore {
             || (!self.pending_oneshot_sq.is_empty() && self.inflight_oneshot < self.max_inflight)
     }
 
+    fn try_submit_pending(&mut self, id: u64, is_multi: bool, m: &IoUringMetrics) -> bool {
+        let Some(slot) = self.slots.get_mut(id) else {
+            return true;
+        };
+        if matches!(slot.state, SlotState::Cancelled) {
+            let _ = self.slots.remove(id);
+            return true;
+        }
+        let e = slot.op.build_sqe(id);
+        if self.push_sqe(&e, false, is_multi, m) {
+            self.slots.get_mut(id).unwrap().submitted = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn drain_sq(&mut self, m: &IoUringMetrics) {
         while let Some(cid) = self.deferred_cancels.pop_front() {
             if !self.slots.get_mut(cid).is_some_and(|s| s.submitted) {
@@ -751,17 +787,7 @@ impl RingCore {
             }
         }
         while let Some(id) = self.pending_multi_sq.pop_front() {
-            let Some(slot) = self.slots.get_mut(id) else {
-                continue;
-            };
-            if matches!(slot.state, SlotState::Cancelled) {
-                let _ = self.slots.remove(id);
-                continue;
-            }
-            let e = slot.op.build_sqe(id);
-            if self.push_sqe(&e, false, true, m) {
-                self.slots.get_mut(id).unwrap().submitted = true;
-            } else {
+            if !self.try_submit_pending(id, true, m) {
                 self.pending_multi_sq.push_front(id);
                 return;
             }
@@ -770,17 +796,7 @@ impl RingCore {
             let Some(id) = self.pending_oneshot_sq.pop_front() else {
                 break;
             };
-            let Some(slot) = self.slots.get_mut(id) else {
-                continue;
-            };
-            if matches!(slot.state, SlotState::Cancelled) {
-                let _ = self.slots.remove(id);
-                continue;
-            }
-            let e = slot.op.build_sqe(id);
-            if self.push_sqe(&e, false, false, m) {
-                self.slots.get_mut(id).unwrap().submitted = true;
-            } else {
+            if !self.try_submit_pending(id, false, m) {
                 self.pending_oneshot_sq.push_front(id);
                 break;
             }
@@ -874,11 +890,11 @@ impl RingCore {
                         }
                     }
                     if !more {
-                        if is_multi {
-                            self.inflight_multi = self.inflight_multi.saturating_sub(1);
-                        } else {
-                            self.inflight_oneshot = self.inflight_oneshot.saturating_sub(1);
-                        }
+                        dec_inflight(
+                            &mut self.inflight_multi,
+                            &mut self.inflight_oneshot,
+                            is_multi,
+                        );
                         if res >= 0 && slot.op.returns_fd() {
                             post.fds.push(res);
                         }
@@ -894,11 +910,11 @@ impl RingCore {
                 }
                 if !more && !is_zc {
                     slot.submitted = false;
-                    if is_multi {
-                        self.inflight_multi = self.inflight_multi.saturating_sub(1);
-                    } else {
-                        self.inflight_oneshot = self.inflight_oneshot.saturating_sub(1);
-                    }
+                    dec_inflight(
+                        &mut self.inflight_multi,
+                        &mut self.inflight_oneshot,
+                        is_multi,
+                    );
                 }
                 let is_acc = matches!(slot.op, OwnedOp::AcceptMulti(_));
                 if let SlotState::Multi(ms) = &mut slot.state {
@@ -937,13 +953,21 @@ impl RingCore {
                 }
             }
         }
-        // Submit pause AsyncCancels BEFORE publishing recycled BufRing tail so the kernel cancels
-        // throttled RecvMulti/AcceptMulti ops before refilling them with recycled buffers.
+        // Submit ALL pause AsyncCancels BEFORE publishing recycled BufRing tail so the kernel
+        // cancels throttled RecvMulti/AcceptMulti ops before refilling them with recycled buffers.
         if !pause_ids.is_empty() {
             self.deferred_cancels.extend(pause_ids);
-            self.drain_sq(m);
-            if self.sq_len() > 0 {
-                let _ = self.ring.submit();
+            loop {
+                self.drain_sq(m);
+                if self.sq_len() == 0 {
+                    break;
+                }
+                if submit_and_wait_eintr(&self.ring, 0).is_err() {
+                    break;
+                }
+                if self.deferred_cancels.is_empty() {
+                    break;
+                }
             }
         }
         if rec && let Some(br) = self.buf_ring.as_ref() {
@@ -1036,6 +1060,7 @@ pub(crate) struct WorkerRing {
     notify: Notify,
     closed: AtomicBool,
     net_enabled: bool,
+    pub(crate) openat2_enabled: bool,
     pub(crate) send_zc_enabled: bool,
     pub(crate) buf_ring_bgid: Option<u16>,
     pub(crate) metrics: Arc<IoUringMetrics>,
@@ -1124,44 +1149,51 @@ impl WorkerRing {
             core.pending_oneshot_sq.clear();
             let mut drained = Vec::new();
             for (i, (g, slot)) in core.slots.entries.iter_mut().enumerate() {
-                let Some(s) = slot.as_mut() else { continue };
-                match &mut s.state {
-                    SlotState::Completed(r) => {
-                        if *r >= 0 && s.op.returns_fd() {
-                            post.fds.push(*r);
+                let clear = if let Some(s) = slot.as_mut() {
+                    match &mut s.state {
+                        SlotState::Completed(r) => {
+                            if *r >= 0 && s.op.returns_fd() {
+                                post.fds.push(*r);
+                            }
+                            true
                         }
-                        *slot = None;
-                        core.slots.live = core.slots.live.saturating_sub(1);
-                    }
-                    SlotState::SendZcNotif(_) => {
-                        s.state = SlotState::Cancelled;
-                    }
-                    SlotState::Waiting(w) => {
-                        post.wakers.extend(w.take());
-                        if s.submitted {
-                            // Mark Cancelled BEFORE drain loop so late OpenAt/OpenAt2 FDs close!
+                        SlotState::SendZcNotif(_) => {
                             s.state = SlotState::Cancelled;
-                            core.deferred_cancels
-                                .push_back(SlotTable::pack(i as u32, *g));
-                        } else {
-                            *slot = None;
-                            core.slots.live = core.slots.live.saturating_sub(1);
+                            false
                         }
-                    }
-                    SlotState::Multi(ms) => {
-                        drained.push(std::mem::take(&mut ms.events));
-                        ms.owned_bytes = 0;
-                        post.wakers.extend(ms.waker.take());
-                        if s.submitted {
-                            s.state = SlotState::Cancelled;
-                            core.deferred_cancels
-                                .push_back(SlotTable::pack(i as u32, *g));
-                        } else {
-                            *slot = None;
-                            core.slots.live = core.slots.live.saturating_sub(1);
+                        SlotState::Waiting(w) => {
+                            post.wakers.extend(w.take());
+                            if s.submitted {
+                                // Mark Cancelled BEFORE drain loop so late OpenAt/OpenAt2 FDs close!
+                                s.state = SlotState::Cancelled;
+                                core.deferred_cancels
+                                    .push_back(SlotTable::pack(i as u32, *g));
+                                false
+                            } else {
+                                true
+                            }
                         }
+                        SlotState::Multi(ms) => {
+                            drained.push(std::mem::take(&mut ms.events));
+                            ms.owned_bytes = 0;
+                            post.wakers.extend(ms.waker.take());
+                            if s.submitted {
+                                s.state = SlotState::Cancelled;
+                                core.deferred_cancels
+                                    .push_back(SlotTable::pack(i as u32, *g));
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        SlotState::Cancelled => false,
                     }
-                    SlotState::Cancelled => {}
+                } else {
+                    false
+                };
+                if clear {
+                    *slot = None;
+                    core.slots.live = core.slots.live.saturating_sub(1);
                 }
             }
             for evs in drained {
@@ -1553,14 +1585,7 @@ impl WorkerGuard {
     pub(crate) fn install(cfg: &RuntimeConfig, metrics: Arc<IoUringMetrics>) -> Result<Self> {
         super::validate_entries(cfg.entries)?;
         super::validate_buf_ring_entries(cfg.buf_ring_entries)?;
-        let mut b = IoUring::builder();
-        b.setup_cqsize(cfg.entries.saturating_mul(4).clamp(256, 32768));
-        if cfg.probe.single_issuer {
-            b.setup_single_issuer();
-        }
-        let ring = b
-            .build(cfg.entries)
-            .or_else(|_| IoUring::new(cfg.entries))?;
+        let (ring, _) = build_ring(cfg.entries, cfg.probe.single_issuer)?;
         let buf_ring = if cfg.net_active {
             match BufRing::register(&ring.submitter(), cfg.buf_ring_entries, BUF_GROUP_ID) {
                 Ok(br) => Some(br),
@@ -1607,6 +1632,7 @@ impl WorkerGuard {
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             net_enabled,
+            openat2_enabled: cfg.probe.op_openat2,
             send_zc_enabled: net_enabled && cfg.send_zc,
             buf_ring_bgid,
             metrics,

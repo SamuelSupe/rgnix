@@ -1,5 +1,5 @@
 use anyhow::Result;
-use prometheus::{GaugeVec, Histogram, HistogramVec, IntCounter, IntGaugeVec, Registry};
+use prometheus::{GaugeVec, Histogram, HistogramVec, IntGaugeVec, Registry};
 use std::{
     sync::{
         Arc, Mutex,
@@ -8,110 +8,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone)]
-pub(crate) struct IoUringMetrics {
-    pub(crate) enabled: IntGaugeVec,
-    pub(crate) net_enabled: IntGaugeVec,
+crate::telemetry::define_metrics! {
+    #[derive(Clone)]
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) submissions: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) completions: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) cancelled: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) errors: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) accepts: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) accept_drops: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) recv_bytes: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) send_bytes: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) send_zc: IntCounter,
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) buf_ring_enobufs: IntCounter,
+    pub(crate) struct IoUringMetrics(r, _w) {
+        metrics {
+            pub(crate) enabled: gauge_vec("rgnix_io_uring_enabled", "Whether io_uring async file I/O is active on data-plane workers (1=enabled, 0=fallback/off)", &["reason"]),
+            pub(crate) net_enabled: gauge_vec("rgnix_io_uring_net_enabled", "Whether io_uring network I/O (multishot accept/recv, provided buf ring, send/send_zc) is active (1=enabled, 0=fallback/off)", &["reason"]),
+            pub(crate) submissions: counter("rgnix_io_uring_submissions_total", "Total io_uring submission queue entries submitted"),
+            pub(crate) completions: counter("rgnix_io_uring_completions_total", "Total io_uring completion queue entries reaped"),
+            pub(crate) cancelled: counter("rgnix_io_uring_cancelled_ops_total", "Total in-flight io_uring operations cancelled on Future drop"),
+            pub(crate) errors: counter("rgnix_io_uring_errors_total", "Total io_uring operations completing with an OS error"),
+            pub(crate) accepts: counter("rgnix_io_uring_accepts_total", "Total TCP connections accepted via io_uring multishot accept"),
+            pub(crate) accept_drops: counter("rgnix_io_uring_accept_drops_total", "Total accepted TCP connections closed due to emergency io_uring accept queue overflow"),
+            pub(crate) recv_bytes: counter("rgnix_io_uring_recv_bytes_total", "Total bytes received via io_uring network recv/recv_multi"),
+            pub(crate) send_bytes: counter("rgnix_io_uring_send_bytes_total", "Total bytes transmitted via io_uring network send/send_zc"),
+            pub(crate) send_zc: counter("rgnix_io_uring_send_zc_total", "Total zero-copy send_zc operations submitted on io_uring sockets"),
+            pub(crate) buf_ring_enobufs: counter("rgnix_io_uring_buf_ring_enobufs_total", "Total times io_uring provided buffer ring was temporarily exhausted (ENOBUFS)"),
+        }
+    }
 }
 
 impl IoUringMetrics {
     pub(crate) fn new(registry: &Registry) -> Result<Arc<Self>> {
-        let enabled = prometheus::register_int_gauge_vec_with_registry!(
-            "rgnix_io_uring_enabled",
-            "Whether io_uring async file I/O is active on data-plane workers (1=enabled, 0=fallback/off)",
-            &["reason"],
-            registry
-        )?;
-        let net_enabled = prometheus::register_int_gauge_vec_with_registry!(
-            "rgnix_io_uring_net_enabled",
-            "Whether io_uring network I/O (multishot accept/recv, provided buf ring, send/send_zc) is active (1=enabled, 0=fallback/off)",
-            &["reason"],
-            registry
-        )?;
-        let submissions = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_submissions_total",
-            "Total io_uring submission queue entries submitted",
-            registry
-        )?;
-        let completions = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_completions_total",
-            "Total io_uring completion queue entries reaped",
-            registry
-        )?;
-        let cancelled = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_cancelled_ops_total",
-            "Total in-flight io_uring operations cancelled on Future drop",
-            registry
-        )?;
-        let errors = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_errors_total",
-            "Total io_uring operations completing with an OS error",
-            registry
-        )?;
-        let accepts = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_accepts_total",
-            "Total TCP connections accepted via io_uring multishot accept",
-            registry
-        )?;
-        let accept_drops = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_accept_drops_total",
-            "Total accepted TCP connections closed due to emergency io_uring accept queue overflow",
-            registry
-        )?;
-        let recv_bytes = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_recv_bytes_total",
-            "Total bytes received via io_uring network recv/recv_multi",
-            registry
-        )?;
-        let send_bytes = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_send_bytes_total",
-            "Total bytes transmitted via io_uring network send/send_zc",
-            registry
-        )?;
-        let send_zc = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_send_zc_total",
-            "Total zero-copy send_zc operations submitted on io_uring sockets",
-            registry
-        )?;
-        let buf_ring_enobufs = prometheus::register_int_counter_with_registry!(
-            "rgnix_io_uring_buf_ring_enobufs_total",
-            "Total times io_uring provided buffer ring was temporarily exhausted (ENOBUFS)",
-            registry
-        )?;
-        Ok(Arc::new(Self {
-            enabled,
-            net_enabled,
-            submissions,
-            completions,
-            cancelled,
-            errors,
-            accepts,
-            accept_drops,
-            recv_bytes,
-            send_bytes,
-            send_zc,
-            buf_ring_enobufs,
-        }))
+        Ok(Arc::new(Self::register_metrics(registry, 1)?))
     }
 
     pub(crate) fn record_probe(

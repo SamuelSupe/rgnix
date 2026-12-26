@@ -1,5 +1,5 @@
 use super::{
-    config::{self, Action, EncapMode, RateMode},
+    config::{self, RateMode},
     kernel::Loaded,
 };
 use anyhow::{Context, Result, ensure};
@@ -125,21 +125,14 @@ pub fn monotonic_ns() -> u64 {
         .saturating_mul(1_000_000_000)
         .saturating_add(time.tv_nsec.max(0) as u64)
 }
-fn verdict(action: Action) -> u32 {
-    match action {
-        Action::Pass => 2,
-        Action::Drop => 1,
-        Action::Policy => 0,
-    }
-}
 impl Loaded {
     pub(super) fn configure(&mut self) -> Result<()> {
         let config = &self.candidate.config;
         let mut settings = Settings {
             observe: u32::from(config.observe),
-            malformed: verdict(config.malformed),
-            unsupported: verdict(config.unsupported),
-            fragments: verdict(config.fragments),
+            malformed: config.malformed.code(),
+            unsupported: config.unsupported.code(),
+            fragments: config.fragments.code(),
             destinations: config.scope.destinations.len() as u32,
             port_count: config.scope.ports.len() as u32,
             protocol_count: config.scope.protocols.len() as u32,
@@ -148,18 +141,11 @@ impl Loaded {
             ceiling_rate: config.ceiling_pps,
             ceiling_burst: config.ceiling_burst,
             rate_mode: u32::from(matches!(config.rate_mode, RateMode::PerCpu)),
-            ceiling_id: config::id(
-                format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes(),
-            ),
+            ceiling_id: config.ceiling_id(),
             syncookie_enabled: u32::from(config.syncookie.enabled),
             syncookie_mss: u32::from(config.syncookie.mss),
             dynamic_bans_enabled: u32::from(config.dynamic_bans.enabled),
-            encap_mode: match config.scope.encap {
-                EncapMode::None => 0,
-                EncapMode::Ipip => 1,
-                EncapMode::Gre => 2,
-                EncapMode::Vxlan => 3,
-            },
+            encap_mode: config.scope.encap.code(),
             vxlan_port: config.scope.vxlan_port,
             pad1: 0,
             rate_divisor: 1,
@@ -200,19 +186,9 @@ impl Loaded {
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let mono = monotonic_ns();
         let mut insert_raw = |set: u32, cidr: ipnet::IpNet, expires: u64| -> Result<()> {
-            let mut bytes = [0; 24];
+            let mut bytes = [0u8; 24];
             bytes[..4].copy_from_slice(&set.to_ne_bytes());
-            let bits = cidr.prefix_len() as u32;
-            match cidr.trunc() {
-                ipnet::IpNet::V4(net) => {
-                    bytes[4..8].copy_from_slice(&4u32.to_ne_bytes());
-                    bytes[8..12].copy_from_slice(&net.network().octets());
-                }
-                ipnet::IpNet::V6(net) => {
-                    bytes[4..8].copy_from_slice(&6u32.to_ne_bytes());
-                    bytes[8..].copy_from_slice(&net.network().octets());
-                }
-            }
+            let bits = write_ipnet_key(&mut bytes[4..], cidr);
             sets.insert(
                 &Key::new(64 + bits, bytes),
                 SetValue {
@@ -299,23 +275,13 @@ impl Loaded {
         Ok(result)
     }
     pub fn rule_name(&self, slot: u32) -> String {
-        const SYSTEM: [&str; 8] = [
-            "default",
-            "scope_bypass",
-            "malformed",
-            "unsupported",
-            "fragment",
-            "global_ceiling",
-            "syncookie",
-            "dynamic_ban",
-        ];
-        if slot < 8 {
-            SYSTEM[slot as usize].into()
+        if let Some(sys) = config::SYSTEM_RULES.get(slot as usize) {
+            (*sys).into()
         } else {
             self.candidate
                 .metadata
                 .rules
-                .get(slot as usize - 8)
+                .get(slot as usize - config::SYSTEM_RULES.len())
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "unknown".into())
         }
@@ -345,69 +311,53 @@ impl Loaded {
         Ok(rows)
     }
     pub fn rate_entries(&self) -> Result<usize> {
+        let cap = config::RATE_CAPACITY as usize;
         let mut total = 0usize;
-        if let Some(shared_map) = self.bpf.map("rgnix_keys") {
-            let shared: HashMap<_, [u8; 32], u64> = HashMap::try_from(shared_map)?;
-            // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
-            total = total.saturating_add(
-                shared
-                    .keys()
-                    .take(config::RATE_CAPACITY as usize)
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-                    .len(),
-            );
+        // Bounded even if concurrent LRU churn causes the kernel's iterator to revisit keys.
+        if let Some(m) = self.bpf.map("rgnix_keys") {
+            let map: HashMap<_, [u8; 32], u64> = HashMap::try_from(m)?;
+            total =
+                total.saturating_add(map.keys().take(cap).collect::<Result<Vec<_>, _>>()?.len());
         }
         if matches!(self.candidate.config.rate_mode, RateMode::PerCpu)
-            && let Some(pcpu_map) = self.bpf.map("rgnix_keys_pcpu")
+            && let Some(m) = self.bpf.map("rgnix_keys_pcpu")
         {
-            let map: PerCpuHashMap<_, [u8; 32], u64> = PerCpuHashMap::try_from(pcpu_map)?;
-            total = total.saturating_add(
-                map.keys()
-                    .take(config::RATE_CAPACITY as usize)
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-                    .len(),
-            );
+            let map: PerCpuHashMap<_, [u8; 32], u64> = PerCpuHashMap::try_from(m)?;
+            total =
+                total.saturating_add(map.keys().take(cap).collect::<Result<Vec<_>, _>>()?.len());
         }
         Ok(total)
     }
     pub fn prune_rates(&mut self) -> Result<()> {
-        let config = &self.candidate.config;
         let mut ids: BTreeSet<u64> = self.candidate.metadata.rate_ids.iter().copied().collect();
         ids.insert(0);
-        ids.insert(config::id(
-            format!("ceiling:{}:{}", config.ceiling_pps, config.ceiling_burst).as_bytes(),
-        ));
+        ids.insert(self.candidate.config.ceiling_id());
+        macro_rules! prune_map {
+            ($map:expr) => {{
+                let keys: Vec<u64> = $map.keys().take(256).collect::<Result<_, _>>()?;
+                for key in keys {
+                    if !ids.contains(&key) {
+                        $map.remove(&key)?;
+                    }
+                }
+            }};
+        }
         let mut map: HashMap<_, u64, u64> = HashMap::try_from(
             self.bpf
                 .map_mut("rgnix_rates")
                 .context("missing rates map")?,
         )?;
-        let keys: Vec<_> = map
-            .keys()
-            .take(256)
-            .collect::<std::result::Result<_, _>>()?;
-        for key in keys {
-            if !ids.contains(&key) {
-                map.remove(&key)?;
-            }
-        }
+        prune_map!(map);
         if let Some(pcpu_map) = self.bpf.map_mut("rgnix_rates_pcpu") {
             let mut pcpu: PerCpuHashMap<_, u64, u64> = PerCpuHashMap::try_from(pcpu_map)?;
-            let keys: Vec<_> = pcpu
-                .keys()
-                .take(256)
-                .collect::<std::result::Result<_, _>>()?;
-            for key in keys {
-                if !ids.contains(&key) {
-                    pcpu.remove(&key)?;
-                }
-            }
+            prune_map!(pcpu);
         }
         Ok(())
     }
     pub fn events(&mut self) -> Result<Vec<Event>> {
+        let limit = self.candidate.config.event_max_per_second.clamp(256, 1024) as usize;
         let mut events = vec![];
-        for _ in 0..256 {
+        for _ in 0..limit {
             let Some(bytes) = self.event_ring.next() else {
                 break;
             };
@@ -501,6 +451,7 @@ impl Loaded {
                     if merged != existing_val.expires {
                         to_raise.push((
                             existing_key,
+                            existing_cidr,
                             BanValue {
                                 expires: merged,
                                 prefix: existing_val.prefix,
@@ -510,8 +461,11 @@ impl Loaded {
                     }
                 }
             }
-            for (k, v) in to_raise {
+            for (k, existing_cidr, v) in to_raise {
                 let _ = bans.insert(&k, v, 0);
+                if let Some(index) = &mut self.dynamic_ban_index {
+                    index.insert(existing_cidr, v.expires);
+                }
             }
         }
         Ok(())
@@ -644,39 +598,50 @@ impl DynamicBanIndex {
 
     fn covering_expiry(&self, cidr: ipnet::IpNet, now: u64) -> Option<u64> {
         let (ver, plen, addr) = cidr_key(cidr);
-        if plen == 0 {
-            return None;
-        }
-        let mut best: Option<u64> = None;
-        if ver == 4 {
-            let mut mask = self.v4_subnet_lens & ((1u64 << plen) - 1);
-            while mask != 0 {
-                let p = mask.trailing_zeros() as u8;
-                mask &= mask - 1;
-                if let Some(&sub_exp) = self.subnets.get(&(4, p, truncate_addr_key(4, addr, p)))
-                    && (sub_exp == 0 || sub_exp > now)
-                {
-                    best = Some(best.map_or(sub_exp, |cur| merge_expiry(cur, sub_exp)));
-                }
-            }
-        } else {
-            let mut mask = if plen >= 128 {
-                self.v6_subnet_lens
-            } else {
-                self.v6_subnet_lens & ((1u128 << plen) - 1)
-            };
-            while mask != 0 {
-                let p = mask.trailing_zeros() as u8;
-                mask &= mask - 1;
-                if let Some(&sub_exp) = self.subnets.get(&(6, p, truncate_addr_key(6, addr, p)))
-                    && (sub_exp == 0 || sub_exp > now)
-                {
-                    best = Some(best.map_or(sub_exp, |cur| merge_expiry(cur, sub_exp)));
-                }
-            }
-        }
-        best
+        find_covering_expiry(
+            ver,
+            plen,
+            addr,
+            self.v4_subnet_lens,
+            self.v6_subnet_lens,
+            |v, p, a| {
+                self.subnets
+                    .get(&(v, p, a))
+                    .copied()
+                    .filter(|&e| e == 0 || e > now)
+            },
+        )
     }
+}
+
+#[inline]
+fn find_covering_expiry(
+    ver: u8,
+    plen: u8,
+    addr: u128,
+    v4_lens: u64,
+    v6_lens: u128,
+    lookup: impl Fn(u8, u8, u128) -> Option<u64>,
+) -> Option<u64> {
+    if plen == 0 {
+        return None;
+    }
+    let mut best: Option<u64> = None;
+    let mut mask: u128 = if ver == 4 {
+        u128::from(v4_lens & ((1u64 << plen) - 1))
+    } else if plen >= 128 {
+        v6_lens
+    } else {
+        v6_lens & ((1u128 << plen) - 1)
+    };
+    while mask != 0 {
+        let p = mask.trailing_zeros() as u8;
+        mask &= mask - 1;
+        if let Some(sub_exp) = lookup(ver, p, truncate_addr_key(ver, addr, p)) {
+            best = Some(best.map_or(sub_exp, |cur| merge_expiry(cur, sub_exp)));
+        }
+    }
+    best
 }
 
 #[inline]
@@ -757,30 +722,12 @@ pub(crate) fn effective_set_entries(entries: &[(ipnet::IpNet, u64)]) -> Vec<(ipn
         .into_iter()
         .map(|(cidr, mut exp)| {
             let (ver, plen, addr) = cidr_key(cidr);
-            if plen > 0 {
-                if ver == 4 {
-                    let mut mask = v4_lens & ((1u64 << plen) - 1);
-                    while mask != 0 {
-                        let p = mask.trailing_zeros() as u8;
-                        mask &= mask - 1;
-                        if let Some(&cov_exp) = by_key.get(&(4, p, truncate_addr_key(4, addr, p))) {
-                            exp = merge_expiry(exp, cov_exp);
-                        }
-                    }
-                } else {
-                    let mut mask = if plen >= 128 {
-                        v6_lens
-                    } else {
-                        v6_lens & ((1u128 << plen) - 1)
-                    };
-                    while mask != 0 {
-                        let p = mask.trailing_zeros() as u8;
-                        mask &= mask - 1;
-                        if let Some(&cov_exp) = by_key.get(&(6, p, truncate_addr_key(6, addr, p))) {
-                            exp = merge_expiry(exp, cov_exp);
-                        }
-                    }
-                }
+            if let Some(cov_exp) =
+                find_covering_expiry(ver, plen, addr, v4_lens, v6_lens, |v, p, a| {
+                    by_key.get(&(v, p, a)).copied()
+                })
+            {
+                exp = merge_expiry(exp, cov_exp);
             }
             (cidr, exp)
         })
@@ -807,18 +754,23 @@ fn ban_key_to_ipnet(key: &Key<[u8; 20]>) -> Option<ipnet::IpNet> {
         _ => None,
     }
 }
-fn ban_lpm_key(cidr: ipnet::IpNet) -> (Key<[u8; 20]>, u32) {
-    let mut bytes = [0u8; 20];
+fn write_ipnet_key(dst: &mut [u8], cidr: ipnet::IpNet) -> u32 {
     let bits = cidr.prefix_len() as u32;
     match cidr.trunc() {
         ipnet::IpNet::V4(net) => {
-            bytes[..4].copy_from_slice(&4u32.to_ne_bytes());
-            bytes[4..8].copy_from_slice(&net.network().octets());
+            dst[..4].copy_from_slice(&4u32.to_ne_bytes());
+            dst[4..8].copy_from_slice(&net.network().octets());
         }
         ipnet::IpNet::V6(net) => {
-            bytes[..4].copy_from_slice(&6u32.to_ne_bytes());
-            bytes[4..].copy_from_slice(&net.network().octets());
+            dst[..4].copy_from_slice(&6u32.to_ne_bytes());
+            dst[4..20].copy_from_slice(&net.network().octets());
         }
     }
+    bits
+}
+
+fn ban_lpm_key(cidr: ipnet::IpNet) -> (Key<[u8; 20]>, u32) {
+    let mut bytes = [0u8; 20];
+    let bits = write_ipnet_key(&mut bytes, cidr);
     (Key::new(32 + bits, bytes), 32 + bits)
 }
