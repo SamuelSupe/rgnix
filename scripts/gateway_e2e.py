@@ -4,6 +4,7 @@ import argparse
 import collections
 import contextlib
 import base64
+import gzip
 import hashlib
 import http.client
 import json
@@ -486,9 +487,14 @@ finally: connection.close()
         scripted = route("script", [rule("/script", backendRefs=[{"name": "a", "port": 80}, {"name": "b", "port": 80}])], annotations={"rgnix.io/script": "plugin/main.rgl"})
         apply(scripted)
         wait("RGL selects an explicitly declared backend", lambda: request("/script")[2].get("backend") == "b")
+        def decode_checkpoint(m):
+            raw = (m.get("binaryData") or {}).get("accepted.json.gz")
+            if raw:
+                return json.loads(gzip.decompress(base64.b64decode(raw)))
+            return json.loads((m.get("data") or {}).get("accepted.json", "{}"))
         def saved_script():
             maps=json.loads(command(*kubectl,"-n",ns,"get","configmaps","-l","rgnix.io/gateway-checkpoint","-o","json"))["items"]
-            return any(json.loads(m.get("data",{}).get("accepted.json","{}" )).get("name")=="script" for m in maps)
+            return any(decode_checkpoint(m).get("name")=="script" for m in maps)
         wait("Gateway accepted plugin is durably checkpointed", saved_script)
         apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "plugin", "namespace": ns}, "data": {"main.rgl": 'invalid plugin source'}})
         wait("Invalid plugin retains previous valid code", lambda: condition("httproute", "script", "rgnix.io/PluginReady", "False") and request("/script")[2].get("backend") == "b")
