@@ -386,8 +386,7 @@ fn build_admin_client(ca_file: Option<&Path>) -> Result<reqwest::blocking::Clien
     crate::tls_policy::init_crypto_provider();
     let mut b = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(path) = ca_file {
         for cert in reqwest::Certificate::from_pem_bundle(&read_bounded(path, 1024 * 1024)?)? {
             b = b.add_root_certificate(cert);

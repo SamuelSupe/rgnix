@@ -20,6 +20,17 @@ use std::{
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
+pub const DEFAULT_MAX_CA_CERTS: usize = 256;
+const MAX_CA_CERTS_CEILING: usize = 4096;
+
+fn max_ca_certs() -> usize {
+    std::env::var("RGNIX_MTLS_MAX_CA_CERTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_CA_CERTS_CEILING))
+        .unwrap_or(DEFAULT_MAX_CA_CERTS)
+}
+
 fn monotonic_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH
@@ -44,8 +55,6 @@ pub struct Policy {
     pub store: Option<Arc<X509Store>>,
     #[serde(skip)]
     pub(crate) store_id: u64,
-    #[serde(skip)]
-    pub(crate) ca_certs: Option<Arc<Vec<X509>>>,
 }
 impl std::fmt::Debug for Policy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,7 +82,10 @@ impl Peer {
         }
     }
 }
-fn min_remaining_secs(peer: &Peer, ca_certs: Option<&[X509]>) -> i64 {
+fn min_remaining_secs_verified(
+    leaf: &openssl::x509::X509Ref,
+    verified_chain: Option<&openssl::stack::StackRef<X509>>,
+) -> i64 {
     let Ok(now) = Asn1Time::days_from_now(0) else {
         return 0;
     };
@@ -86,13 +98,10 @@ fn min_remaining_secs(peer: &Peer, ca_certs: Option<&[X509]>) -> i64 {
             min_secs = 0;
         }
     };
-    check(&peer.leaf);
-    for cert in &peer.chain {
-        check(cert);
-    }
-    if let Some(cas) = ca_certs {
-        for ca in cas {
-            check(ca);
+    check(leaf);
+    if let Some(chain) = verified_chain {
+        for cert in chain {
+            check(cert);
         }
     }
     min_secs.clamp(0, 60)
@@ -106,7 +115,10 @@ fn set_verify_store_shared(ssl: &mut SslRef, store: &X509StoreRef) -> Result<()>
             parg: *mut libc::c_void,
         ) -> libc::c_long;
     }
-    // OpenSSL SSL_set1_verify_cert_store(s, st) == SSL_ctrl(s, SSL_CTRL_SET_VERIFY_CERT_STORE=106, 1, st)
+    // `openssl` 0.10 only exposes owning `set_verify_cert_store` (`SSL_set0_verify_cert_store`, larg=0).
+    // OpenSSL defines `SSL_set1_verify_cert_store(s, st)` as `SSL_ctrl(s, SSL_CTRL_SET_VERIFY_CERT_STORE, 1, st)`
+    // (opcode 106 across OpenSSL 1.1.0..3.x, matching `openssl_sys::SSL_CTRL_SET_VERIFY_CERT_STORE`),
+    // incrementing the X509_STORE refcount so handshakes share the pre-built CA store without re-parsing PEM.
     const SSL_CTRL_SET_VERIFY_CERT_STORE: libc::c_int = 106;
     let rc = unsafe {
         SSL_ctrl(
@@ -121,10 +133,9 @@ fn set_verify_store_shared(ssl: &mut SslRef, store: &X509StoreRef) -> Result<()>
 }
 impl Policy {
     pub fn set_ca(&mut self, pem: String) -> Result<()> {
-        let (store, certs) = build_store(&pem)?;
+        let store = build_store(&pem)?;
         self.ca_pem = Some(pem);
         self.store = Some(Arc::new(store));
-        self.ca_certs = Some(Arc::new(certs));
         self.store_id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -142,7 +153,7 @@ impl Policy {
                 .ca_pem
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("client TLS CA missing"))?;
-            ssl.set_verify_cert_store(build_store(pem)?.0)?;
+            ssl.set_verify_cert_store(build_store(pem)?)?;
         }
         ssl.set_verify(if self.mode == Mode::Required {
             SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
@@ -161,9 +172,10 @@ impl Policy {
         let Some(store) = &self.store else {
             return false;
         };
-        // Per-connection verification cache keyed by monotonic store_id and bounded by both
-        // peer chain and CA trust-anchor not_after. Lock-free AtomicU64 packs (store_id:24, until_ms:40)
-        // for multiplexed H2/H3 streams, with Mutex fallback if store_id or uptime ever exceed bounds.
+        // Per-connection verification cache keyed by monotonic store_id and bounded by the
+        // verified certificate chain's not_after (leaf + intermediates + verified trust anchor).
+        // Lock-free AtomicU64 packs (store_id:24, until_ms:40) for multiplexed H2/H3 streams,
+        // with Mutex fallback if store_id or uptime ever exceed bounds.
         let now_ns = monotonic_ns();
         let now_ms = now_ns / 1_000_000;
         if self.store_id != 0 {
@@ -185,26 +197,31 @@ impl Policy {
         let Ok(mut context) = X509StoreContext::new() else {
             return false;
         };
-        let ok = context
-            .init(store, &peer.leaf, &peer.chain, |c| c.verify_cert())
-            .unwrap_or(false);
-        if ok && self.store_id != 0 {
-            let ttl = min_remaining_secs(peer, self.ca_certs.as_deref().map(Vec::as_slice));
-            if ttl > 1 {
-                let delta_ms = ((ttl - 1) as u64).saturating_mul(1_000);
-                let until_ms = now_ms.saturating_add(delta_ms);
-                if self.store_id <= FAST_STORE_ID_MAX && now_ms < FAST_UNTIL_MS_MASK {
-                    // Cap until_ms to FAST_UNTIL_MS_MASK so reads and writes stay consistent on
-                    // the lock-free AtomicU64 fast path near the 40-bit boundary or long TTLs.
-                    peer.verified_fast.store(
-                        pack_verified_fast(self.store_id, until_ms),
-                        Ordering::Release,
-                    );
+        let (ok, ttl) = context
+            .init(store, &peer.leaf, &peer.chain, |c| {
+                let verified = c.verify_cert()?;
+                let ttl = if verified && self.store_id != 0 {
+                    min_remaining_secs_verified(&peer.leaf, c.chain())
                 } else {
-                    let delta_ns = ((ttl - 1) as u64).saturating_mul(1_000_000_000);
-                    let mut cache = peer.verified.lock().unwrap_or_else(|e| e.into_inner());
-                    *cache = (self.store_id, now_ns.saturating_add(delta_ns));
-                }
+                    0
+                };
+                Ok((verified, ttl))
+            })
+            .unwrap_or((false, 0));
+        if ok && self.store_id != 0 && ttl > 1 {
+            let delta_ms = ((ttl - 1) as u64).saturating_mul(1_000);
+            let until_ms = now_ms.saturating_add(delta_ms);
+            if self.store_id <= FAST_STORE_ID_MAX && now_ms < FAST_UNTIL_MS_MASK {
+                // Cap until_ms to FAST_UNTIL_MS_MASK so reads and writes stay consistent on
+                // the lock-free AtomicU64 fast path near the 40-bit boundary or long TTLs.
+                peer.verified_fast.store(
+                    pack_verified_fast(self.store_id, until_ms),
+                    Ordering::Release,
+                );
+            } else {
+                let delta_ns = ((ttl - 1) as u64).saturating_mul(1_000_000_000);
+                let mut cache = peer.verified.lock().unwrap_or_else(|e| e.into_inner());
+                *cache = (self.store_id, now_ns.saturating_add(delta_ns));
             }
         }
         ok
@@ -214,12 +231,23 @@ fn pack_verified_fast(store_id: u64, until_ms: u64) -> u64 {
     (store_id << 40) | until_ms.min(FAST_UNTIL_MS_MASK)
 }
 
-fn build_store(pem: &str) -> Result<(X509Store, Vec<X509>)> {
-    ensure!(pem.len() <= 1024 * 1024, "client CA exceeds 1 MiB");
+fn build_store(pem: &str) -> Result<X509Store> {
+    build_store_with_cap(pem, max_ca_certs())
+}
+
+fn build_store_with_cap(pem: &str, max_certs: usize) -> Result<X509Store> {
+    let max_certs = max_certs.clamp(1, MAX_CA_CERTS_CEILING);
+    let max_pem_bytes = max_certs
+        .saturating_mul(8192)
+        .clamp(1024 * 1024, 16 * 1024 * 1024);
+    ensure!(
+        pem.len() <= max_pem_bytes,
+        "client CA exceeds {max_pem_bytes} bytes"
+    );
     let certs = X509::stack_from_pem(pem.as_bytes())?;
     ensure!(
-        !certs.is_empty() && certs.len() <= 64,
-        "client CA requires 1..64 certificates"
+        !certs.is_empty() && certs.len() <= max_certs,
+        "client CA requires 1..={max_certs} certificates"
     );
     let mut builder = X509StoreBuilder::new()?;
     builder.set_flags(X509VerifyFlags::TRUSTED_FIRST)?;
@@ -227,7 +255,7 @@ fn build_store(pem: &str) -> Result<(X509Store, Vec<X509>)> {
     for cert in &certs {
         builder.add_cert(cert.clone())?;
     }
-    Ok((builder.build(), certs))
+    Ok(builder.build())
 }
 pub fn peer(ssl: &SslRef) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let leaf = ssl.peer_certificate()?;
@@ -343,5 +371,75 @@ mod tests {
         };
         other_policy.set_ca(other_ca_pem).unwrap();
         assert!(!other_policy.authorize(Some(&peer)));
+    }
+
+    fn make_expired_ca_pem() -> String {
+        let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut ca_name = X509NameBuilder::new().unwrap();
+        ca_name
+            .append_entry_by_text("CN", "ExpiredRotatedCA")
+            .unwrap();
+        let ca_name = ca_name.build();
+        let mut ca_b = X509Builder::new().unwrap();
+        ca_b.set_version(2).unwrap();
+        ca_b.set_serial_number(&BigNum::from_u32(99).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        ca_b.set_subject_name(&ca_name).unwrap();
+        ca_b.set_issuer_name(&ca_name).unwrap();
+        ca_b.set_pubkey(&ca_key).unwrap();
+        ca_b.set_not_before(&Asn1Time::from_unix(1_500_000_000).unwrap())
+            .unwrap();
+        ca_b.set_not_after(&Asn1Time::from_unix(1_500_086_400).unwrap())
+            .unwrap();
+        ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        ca_b.append_extension(KeyUsage::new().key_cert_sign().crl_sign().build().unwrap())
+            .unwrap();
+        ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        String::from_utf8(ca_b.build().to_pem().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mtls_expired_rotated_ca_does_not_disable_cache_and_cap_exceeds_64() {
+        let (valid_ca_pem, leaf) = make_long_lived_cert_pair(365);
+        let expired_ca_pem = make_expired_ca_pem();
+
+        // Combining an expired rotated CA with the active CA in one trust bundle must NOT
+        // zero out the verified-chain TTL or disable the lock-free verification cache.
+        let combined = format!("{expired_ca_pem}{valid_ca_pem}");
+        let mut policy = Policy {
+            mode: Mode::Required,
+            ..Default::default()
+        };
+        policy.set_ca(combined).unwrap();
+        let peer = Peer::new(leaf, Stack::new().unwrap());
+        assert!(policy.authorize(Some(&peer)));
+        assert_ne!(
+            peer.verified_fast.load(Ordering::Acquire),
+            0,
+            "unrelated expired CA in trust bundle must not disable mTLS verification cache"
+        );
+
+        // Default CA bundle cap is raised to 256 (accepts >64 certs cleanly).
+        let mut bundle_70 = String::new();
+        for _ in 0..70 {
+            bundle_70.push_str(&valid_ca_pem);
+        }
+        assert!(build_store_with_cap(&bundle_70, DEFAULT_MAX_CA_CERTS).is_ok());
+        assert!(build_store_with_cap(&bundle_70, 64).is_err());
+
+        // Verify shared X509Store attachment via SSL_set1_verify_cert_store works on OpenSSL Ssl.
+        let ctx = openssl::ssl::SslContextBuilder::new(openssl::ssl::SslMethod::tls())
+            .unwrap()
+            .build();
+        let mut ssl = openssl::ssl::Ssl::new(&ctx).unwrap();
+        policy.configure(&mut ssl).unwrap();
+        assert_eq!(
+            ssl.verify_mode(),
+            SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
+        );
+        drop(ssl);
+        // Shared store remains alive & valid after dropping Ssl instance.
+        assert!(policy.authorize(Some(&peer)));
     }
 }

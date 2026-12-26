@@ -33,7 +33,9 @@ const MAX_POLICY_FILE_BYTES: usize = 512 * 1024;
 const MAX_MANIFEST_DOCS: usize = 64;
 const MAX_ADMIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_REVISIONS: usize = 20;
-const MAX_K8S_PREV_SPEC_ANNOTATION_BYTES: usize = 48 * 1024;
+const RAW_K8S_PREV_SPEC_PLAIN_BYTES: usize = 48 * 1024;
+const MAX_K8S_PREV_SPEC_ANNOTATION_BYTES: usize = 128 * 1024;
+const PREV_SPEC_GZIP_PREFIX: &str = "gzip+base64:";
 const HISTORY_INDEX_FILE: &str = "index.json";
 
 pub const ANN_CHANGE_REASON: &str = "rgnix.io/last-change-reason";
@@ -52,9 +54,18 @@ pub struct WriteGuard {
     pub history_dir: Option<PathBuf>,
 }
 
+fn parent_dir_or_dot(p: &Path) -> Option<&Path> {
+    p.parent().map(|d| {
+        if d.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            d
+        }
+    })
+}
+
 fn canon_parent(p: &Path) -> Option<PathBuf> {
-    p.parent()
-        .filter(|x| !x.as_os_str().is_empty())?
+    parent_dir_or_dot(p)?
         .canonicalize()
         .ok()?
         .join(p.file_name()?)
@@ -486,6 +497,25 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
     for h in &bw.extra_headers {
         if !aw.extra_headers.iter().any(|x| x.eq_ignore_ascii_case(h)) {
             down(format!("waf.extraHeader {h:?} removed"));
+        }
+    }
+    if bw.dangerous_upload_exts != aw.dangerous_upload_exts {
+        let norm_exts = |opt: &Option<Vec<String>>| -> std::collections::BTreeSet<String> {
+            match opt {
+                Some(list) => list
+                    .iter()
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .collect(),
+                None => super::waf::DEFAULT_DANGEROUS_UPLOAD_EXTS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            }
+        };
+        let b_exts = norm_exts(&bw.dangerous_upload_exts);
+        let a_exts = norm_exts(&aw.dangerous_upload_exts);
+        for removed in b_exts.difference(&a_exts) {
+            down(format!("waf.dangerousUploadExts {removed:?} removed"));
         }
     }
     if b.forensic.otlp_enabled && !a.forensic.otlp_enabled {
@@ -1083,10 +1113,7 @@ fn gate_write(
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     reject_symlink(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .context("missing parent dir")?;
+    let parent = parent_dir_or_dot(path).context("missing parent dir")?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1367,6 +1394,40 @@ pub fn inspect_k8s(ns: &str, name: &str) -> Result<Value> {
     }))
 }
 
+fn encode_prev_spec_annotation(raw_json: &str) -> Option<String> {
+    if raw_json.len() <= RAW_K8S_PREV_SPEC_PLAIN_BYTES {
+        return Some(raw_json.to_owned());
+    }
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(raw_json.as_bytes()).ok()?;
+    let gz = enc.finish().ok()?;
+    let encoded = format!(
+        "{PREV_SPEC_GZIP_PREFIX}{}",
+        crate::script::encode_base64(&gz)
+    );
+    (encoded.len() <= MAX_K8S_PREV_SPEC_ANNOTATION_BYTES).then_some(encoded)
+}
+
+fn decode_prev_spec_annotation(raw: &str) -> Result<K8sSpec> {
+    use std::io::Read;
+    if let Some(b64) = raw.strip_prefix(PREV_SPEC_GZIP_PREFIX) {
+        let gz = crate::script::decode_base64(b64)
+            .context("decode base64 previous-defense-spec annotation")?;
+        let mut dec = flate2::read::GzDecoder::new(gz.as_slice());
+        let mut out = Vec::new();
+        dec.by_ref()
+            .take((MAX_POLICY_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .context("decompress gzip previous-defense-spec annotation")?;
+        ensure!(
+            out.len() <= MAX_POLICY_FILE_BYTES,
+            "decompressed previous-defense-spec exceeds {MAX_POLICY_FILE_BYTES} bytes"
+        );
+        return serde_json::from_slice(&out).context("parse decompressed previous-defense-spec");
+    }
+    serde_json::from_str(raw).context("parse previous-defense-spec")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_to_k8s(
     ns: &str,
@@ -1414,10 +1475,18 @@ pub fn apply_to_k8s(
             (ANN_CHANGE_REASON.into(), json!(reason)),
             (ANN_LAST_SHA256.into(), json!(new_sha256)),
         ]);
-        if let Some(ps) = prev_raw
-            && ps.len() <= MAX_K8S_PREV_SPEC_ANNOTATION_BYTES
-        {
-            anns.insert(ANN_PREV_SPEC.into(), json!(ps));
+        if let Some(ps) = prev_raw {
+            if let Some(encoded) = encode_prev_spec_annotation(&ps) {
+                anns.insert(ANN_PREV_SPEC.into(), json!(encoded));
+            } else {
+                // Explicitly clear any stale previous-defense-spec annotation so rollback
+                // can never silently revert to an older superseded revision.
+                log::warn!(
+                    "SecurityPolicy {ns}/{name} previous spec ({} bytes) exceeds annotation limit even after gzip; clearing {ANN_PREV_SPEC}",
+                    ps.len()
+                );
+                anns.insert(ANN_PREV_SPEC.into(), Value::Null);
+            }
         }
         let mut meta = serde_json::Map::from_iter([
             ("name".into(), json!(name)),
@@ -1493,7 +1562,7 @@ pub fn rollback_k8s(
         s.mode = DefenseMode::Observe;
         s
     } else {
-        let prev: K8sSpec = serde_json::from_str(
+        let prev = decode_prev_spec_annotation(
             existing
                 .annotations()
                 .get(ANN_PREV_SPEC)
@@ -1713,8 +1782,7 @@ fn admin_http_json(
         let mut b = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy();
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(pem) = &ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem)? {
                 b = b.add_root_certificate(cert);
@@ -1794,7 +1862,7 @@ pub fn admin_defense_events(
     ip: Option<&str>,
 ) -> Result<Value> {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    ser.append_pair("limit", &limit.clamp(1, 512).to_string());
+    ser.append_pair("limit", &limit.clamp(1, 4096).to_string());
     if let Some(r) = route {
         ser.append_pair("route", r);
     }
@@ -1836,5 +1904,64 @@ mod tests {
                 "weakening custom rule action block -> {weaker:?} must be flagged as downgrade"
             );
         }
+    }
+
+    #[test]
+    fn bare_relative_filename_maps_parent_to_dot_and_prev_spec_annotation_compresses() {
+        assert_eq!(
+            parent_dir_or_dot(Path::new("defense.json")),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            parent_dir_or_dot(Path::new("sub/defense.json")),
+            Some(Path::new("sub"))
+        );
+        assert_eq!(parent_dir_or_dot(Path::new("/")), None);
+        let canon =
+            canon_parent(Path::new("defense.json")).expect("bare relative filename must resolve");
+        assert!(canon.ends_with("defense.json"));
+
+        // 60 KiB decoy body exceeds 48 KiB raw threshold, but compresses cleanly with gzip+base64.
+        let mut policy = DefensePolicy {
+            mode: DefenseMode::Enforce,
+            ..Default::default()
+        };
+        policy.deception.decoys.push(DecoySpec {
+            name: "big-decoy".into(),
+            match_paths: vec!["/.env".into()],
+            body: "KEY=VALUE_LINE_0123456789\n".repeat(2500),
+            ..Default::default()
+        });
+        let spec = K8sSpec::from_defense_policy(vec![], policy);
+        let raw_json = serde_json::to_string(&spec).unwrap();
+        assert!(raw_json.len() > RAW_K8S_PREV_SPEC_PLAIN_BYTES);
+        let encoded = encode_prev_spec_annotation(&raw_json).expect("gzip+base64 must fit");
+        assert!(encoded.starts_with(PREV_SPEC_GZIP_PREFIX));
+        assert!(encoded.len() < RAW_K8S_PREV_SPEC_PLAIN_BYTES);
+        let decoded = decode_prev_spec_annotation(&encoded).unwrap();
+        assert_eq!(
+            decoded.deception.decoys[0].body,
+            spec.deception.decoys[0].body
+        );
+
+        // Plain JSON backwards compatibility.
+        let small = serde_json::to_string(&K8sSpec::default()).unwrap();
+        assert_eq!(
+            encode_prev_spec_annotation(&small).as_deref(),
+            Some(small.as_str())
+        );
+        assert!(decode_prev_spec_annotation(&small).is_ok());
+
+        // Truly incompressible oversized payload returns None so caller explicitly clears stale annotation.
+        let mut rng_state = 0x1234_5678_9abc_def0u64;
+        let mut huge_random = String::with_capacity(200_000);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for _ in 0..200_000 {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            huge_random.push(HEX[((rng_state >> 60) & 0xf) as usize] as char);
+        }
+        assert!(encode_prev_spec_annotation(&huge_random).is_none());
     }
 }

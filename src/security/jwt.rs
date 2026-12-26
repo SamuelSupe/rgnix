@@ -19,6 +19,103 @@ const JWT_CACHE_SHARDS: usize = 16;
 const JWT_CACHE_SHARD_CAP: usize = 256;
 const TLS_JWT_CACHE_CAP: usize = 4;
 
+pub const DEFAULT_JWKS_MAX_STALE_SECS: u64 = 3600;
+const MIN_JWKS_MAX_STALE_SECS: u64 = 60;
+const MAX_JWKS_MAX_STALE_SECS: u64 = 86_400;
+
+pub const DEFAULT_MAX_JWT_CLAIMS: usize = 256;
+const MAX_JWT_CLAIMS_CEILING: usize = 2048;
+
+pub const DEFAULT_MAX_JWT_CLAIM_VALUE_BYTES: usize = 16 * 1024;
+const MIN_JWT_CLAIM_VALUE_BYTES: usize = 64;
+const MAX_JWT_CLAIM_VALUE_BYTES_CEILING: usize = 64 * 1024;
+
+pub const DEFAULT_JWT_LEEWAY_SECS: u64 = 5;
+const MAX_JWT_LEEWAY_SECS: u64 = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JwtLimits {
+    pub max_stale_secs: u64,
+    pub max_claims: usize,
+    pub max_claim_value_bytes: usize,
+    pub leeway_secs: u64,
+}
+
+impl Default for JwtLimits {
+    fn default() -> Self {
+        Self {
+            max_stale_secs: DEFAULT_JWKS_MAX_STALE_SECS,
+            max_claims: DEFAULT_MAX_JWT_CLAIMS,
+            max_claim_value_bytes: DEFAULT_MAX_JWT_CLAIM_VALUE_BYTES,
+            leeway_secs: DEFAULT_JWT_LEEWAY_SECS,
+        }
+    }
+}
+
+impl JwtLimits {
+    pub fn from_env() -> Self {
+        let parse_u64 = |var: &str, def: u64, min: u64, max: u64| {
+            std::env::var(var)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|n| n.clamp(min, max))
+                .unwrap_or(def)
+        };
+        let parse_usize = |var: &str, def: usize, min: usize, max: usize| {
+            std::env::var(var)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(min, max))
+                .unwrap_or(def)
+        };
+        Self {
+            max_stale_secs: parse_u64(
+                "RGNIX_JWKS_MAX_STALE_SECS",
+                DEFAULT_JWKS_MAX_STALE_SECS,
+                MIN_JWKS_MAX_STALE_SECS,
+                MAX_JWKS_MAX_STALE_SECS,
+            ),
+            max_claims: parse_usize(
+                "RGNIX_JWT_MAX_CLAIMS",
+                DEFAULT_MAX_JWT_CLAIMS,
+                1,
+                MAX_JWT_CLAIMS_CEILING,
+            ),
+            max_claim_value_bytes: parse_usize(
+                "RGNIX_JWT_MAX_CLAIM_VALUE_BYTES",
+                DEFAULT_MAX_JWT_CLAIM_VALUE_BYTES,
+                MIN_JWT_CLAIM_VALUE_BYTES,
+                MAX_JWT_CLAIM_VALUE_BYTES_CEILING,
+            ),
+            leeway_secs: parse_u64(
+                "RGNIX_JWT_LEEWAY_SECS",
+                DEFAULT_JWT_LEEWAY_SECS,
+                0,
+                MAX_JWT_LEEWAY_SECS,
+            ),
+        }
+    }
+
+    fn normalized(self) -> Self {
+        Self {
+            max_stale_secs: self
+                .max_stale_secs
+                .clamp(MIN_JWKS_MAX_STALE_SECS, MAX_JWKS_MAX_STALE_SECS),
+            max_claims: self.max_claims.clamp(1, MAX_JWT_CLAIMS_CEILING),
+            max_claim_value_bytes: self
+                .max_claim_value_bytes
+                .clamp(MIN_JWT_CLAIM_VALUE_BYTES, MAX_JWT_CLAIM_VALUE_BYTES_CEILING),
+            leeway_secs: self.leeway_secs.min(MAX_JWT_LEEWAY_SECS),
+        }
+    }
+
+    fn max_token_bytes(self) -> usize {
+        self.max_claim_value_bytes
+            .saturating_mul(2)
+            .clamp(32 * 1024, 128 * 1024)
+    }
+}
+
 static NEXT_JWT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct CachedJwt {
@@ -68,6 +165,8 @@ pub struct Jwt {
     id: u64,
     pub spec: Spec,
     digest: String,
+    limits: JwtLimits,
+    max_token_bytes: usize,
     keys: ArcSwap<Keys>,
     jwks_generation: AtomicU64,
     verified_cache: [RwLock<HashMap<[u8; 32], CachedJwt>>; JWT_CACHE_SHARDS],
@@ -106,9 +205,8 @@ impl Jwt {
             let fetch = move || -> Result<Vec<u8>> {
                 crate::tls_policy::init_crypto_provider();
                 let client = reqwest::blocking::Client::builder()
-                    .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(3))
+                    .timeout(std::time::Duration::from_secs(5))
                     .build()?;
                 let mut response = client.get(&source_url).send()?.error_for_status()?;
                 let mut bytes = Vec::new();
@@ -137,13 +235,23 @@ impl Jwt {
         Self::from_bytes(spec, &bytes)
     }
     pub fn from_bytes(spec: Spec, bytes: &[u8]) -> Result<Arc<Self>> {
-        let keys = Keys::parse(&spec, bytes)?;
+        Self::from_bytes_with_limits(spec, bytes, JwtLimits::from_env())
+    }
+    pub fn from_bytes_with_limits(
+        spec: Spec,
+        bytes: &[u8],
+        limits: JwtLimits,
+    ) -> Result<Arc<Self>> {
+        let limits = limits.normalized();
+        let keys = Keys::parse(&spec, bytes, limits.leeway_secs)?;
         let now_ns = monotonic_ns();
         use sha2::Digest;
         Ok(Arc::new(Self {
             id: NEXT_JWT_ID.fetch_add(1, Ordering::Relaxed),
             spec,
             digest: format!("{:x}", sha2::Sha256::digest(bytes)),
+            max_token_bytes: limits.max_token_bytes(),
+            limits,
             keys: ArcSwap::from_pointee(keys),
             jwks_generation: AtomicU64::new(1),
             verified_cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
@@ -156,11 +264,16 @@ impl Jwt {
     }
 
     pub fn verify_arc(&self, token: &str) -> Result<Arc<BTreeMap<String, String>>> {
-        ensure!(token.len() <= 16384, "JWT exceeds 16 KiB");
+        ensure!(
+            token.len() <= self.max_token_bytes,
+            "JWT exceeds {} bytes",
+            self.max_token_bytes
+        );
         if self.spec.source.starts_with("https://") {
             let last_ns = self.last_refreshed_ns.load(Ordering::Acquire);
+            let max_stale_ns = self.limits.max_stale_secs.saturating_mul(1_000_000_000);
             ensure!(
-                monotonic_ns().saturating_sub(last_ns) <= 300_000_000_000,
+                monotonic_ns().saturating_sub(last_ns) <= max_stale_ns,
                 "JWKS is stale"
             );
         }
@@ -219,7 +332,10 @@ impl Jwt {
             })
             .context("unknown JWT key")?;
         let decoded = decode::<BTreeMap<String, serde_json::Value>>(token, key, &keys.validation)?;
-        ensure!(decoded.claims.len() <= 64, "too many JWT claims");
+        ensure!(
+            decoded.claims.len() <= self.limits.max_claims,
+            "too many JWT claims"
+        );
         let exp = decoded.claims.get("exp").and_then(|v| v.as_i64());
         let nbf = decoded.claims.get("nbf").and_then(|v| v.as_i64());
         let mut claims = BTreeMap::new();
@@ -231,7 +347,7 @@ impl Jwt {
                 _ => continue,
             };
             ensure!(
-                key.len() <= 128 && value.len() <= 1024,
+                key.len() <= 128 && value.len() <= self.limits.max_claim_value_bytes,
                 "JWT claim too large"
             );
             claims.insert(key, value);
@@ -317,9 +433,8 @@ impl Jwt {
                 .get_or_init(|| {
                     crate::tls_policy::init_crypto_provider();
                     reqwest::Client::builder()
-                        .no_proxy()
                         .redirect(reqwest::redirect::Policy::none())
-                        .timeout(std::time::Duration::from_secs(3))
+                        .timeout(std::time::Duration::from_secs(5))
                         .build()
                         .map_err(|e| e.to_string())
                 })
@@ -338,7 +453,7 @@ impl Jwt {
                 );
                 bytes.extend_from_slice(&chunk);
             }
-            Keys::parse(&self.spec, &bytes)
+            Keys::parse(&self.spec, &bytes, self.limits.leeway_secs)
         }
         .await;
         match result {
@@ -349,13 +464,16 @@ impl Jwt {
                     .store(monotonic_ns(), Ordering::Release);
             }
             Err(error) => {
-                log::warn!("JWKS refresh failed; last keys expire after five minutes: {error}")
+                log::warn!(
+                    "JWKS refresh failed; cached keys remain valid up to {}s: {error}",
+                    self.limits.max_stale_secs
+                )
             }
         }
     }
 }
 impl Keys {
-    fn parse(spec: &Spec, bytes: &[u8]) -> Result<Self> {
+    fn parse(spec: &Spec, bytes: &[u8], leeway_secs: u64) -> Result<Self> {
         ensure!(bytes.len() <= 1024 * 1024, "JWKS exceeds 1 MiB");
         ensure!(
             !spec.issuer.is_empty()
@@ -374,7 +492,7 @@ impl Keys {
         validation.set_audience(&[&spec.audience]);
         validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         validation.validate_nbf = true;
-        validation.leeway = 5;
+        validation.leeway = leeway_secs;
         let set: JwkSet = serde_json::from_slice(bytes)?;
         ensure!(
             !set.keys.is_empty() && set.keys.len() <= 64,
@@ -498,5 +616,130 @@ mod tests {
         jwt_a.jwks_generation.fetch_add(1, Ordering::AcqRel);
         let c3 = jwt_a.verify_arc(&tok).unwrap();
         assert_eq!(c3.get("sub").map(String::as_str), Some("user-1"));
+    }
+
+    #[test]
+    fn jwt_raised_claim_defaults_leeway_and_configurable_jwks_stale_ttl() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let priv_pem = rsa.private_key_to_pem().unwrap();
+        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).unwrap();
+        let b64 = |b: &[u8]| {
+            openssl::base64::encode_block(b)
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_owned()
+        };
+        let jwks_bytes = serde_json::to_vec(&serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "k1",
+                "alg": "RS256",
+                "n": b64(&rsa.n().to_vec()),
+                "e": b64(&rsa.e().to_vec()),
+            }]
+        }))
+        .unwrap();
+        let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+        hdr.kid = Some("k1".into());
+        let spec = Spec {
+            source: "https://idp.example.test/.well-known/jwks.json".into(),
+            issuer: "https://idp.example.test".into(),
+            audience: "api".into(),
+            algorithm: "RS256".into(),
+        };
+
+        // Default limits support up to 256 claims and 16 KiB claim values (e.g., large OAuth scopes).
+        let jwt_default =
+            Jwt::from_bytes_with_limits(spec.clone(), &jwks_bytes, JwtLimits::default()).unwrap();
+        let mut payload = serde_json::Map::new();
+        payload.insert("iss".into(), serde_json::json!("https://idp.example.test"));
+        payload.insert("aud".into(), serde_json::json!("api"));
+        payload.insert("exp".into(), serde_json::json!(now_unix_secs() + 300));
+        payload.insert("scope".into(), serde_json::json!("a ".repeat(6000))); // 12 KiB > old 1 KiB
+        for i in 0..120 {
+            payload.insert(format!("c{i}"), serde_json::json!(format!("v{i}")));
+        }
+        let big_tok =
+            jsonwebtoken::encode(&hdr, &serde_json::Value::Object(payload), &enc_key).unwrap();
+        let claims = jwt_default.verify_arc(&big_tok).unwrap();
+        assert_eq!(claims.get("scope").map(String::len), Some(12_000));
+        assert_eq!(claims.get("c119").map(String::as_str), Some("v119"));
+
+        // Configurable leeway accepts a slightly expired token within leeway and rejects outside it.
+        let expired_20s = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://idp.example.test",
+                "aud": "api",
+                "sub": "u-leeway",
+                "exp": now_unix_secs() - 20,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        assert!(jwt_default.verify_arc(&expired_20s).is_err());
+        let jwt_leeway = Jwt::from_bytes_with_limits(
+            spec.clone(),
+            &jwks_bytes,
+            JwtLimits {
+                leeway_secs: 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            jwt_leeway
+                .verify_arc(&expired_20s)
+                .unwrap()
+                .get("sub")
+                .map(String::as_str),
+            Some("u-leeway")
+        );
+
+        // Configurable max_stale_secs (default 3600s > old 300s) survives 10-minute IdP outages
+        // and still fails closed once the configured stale window elapses.
+        let fresh_tok = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://idp.example.test",
+                "aud": "api",
+                "sub": "u-stale",
+                "exp": now_unix_secs() + 300,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        let now_ns = monotonic_ns();
+        // Simulate last refresh 10 minutes ago (would have failed the old hardcoded 5m cliff).
+        let ten_min_ns = 600_000_000_000u64;
+        if now_ns > ten_min_ns {
+            jwt_default
+                .last_refreshed_ns
+                .store(now_ns - ten_min_ns, Ordering::Release);
+            assert!(jwt_default.verify_arc(&fresh_tok).is_ok());
+        }
+        // Short max_stale_secs (60s) rejects when elapsed > 60s.
+        let jwt_short_stale = Jwt::from_bytes_with_limits(
+            spec,
+            &jwks_bytes,
+            JwtLimits {
+                max_stale_secs: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let now_ns2 = monotonic_ns();
+        let two_min_ns = 120_000_000_000u64;
+        if now_ns2 > two_min_ns {
+            jwt_short_stale
+                .last_refreshed_ns
+                .store(now_ns2 - two_min_ns, Ordering::Release);
+            assert!(jwt_short_stale.verify_arc(&fresh_tok).is_err());
+        }
+        assert_eq!(
+            jwt_default.limits.max_stale_secs,
+            DEFAULT_JWKS_MAX_STALE_SECS
+        );
     }
 }

@@ -395,8 +395,7 @@ impl ArtifactStore {
         crate::tls_policy::init_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(FETCH_TIMEOUT)
-            .no_proxy();
+            .timeout(FETCH_TIMEOUT);
         if let Some(pem) = ca_pem {
             let certs = reqwest::Certificate::from_pem_bundle(pem)
                 .context("invalid artifact CA certificate bundle")?;
@@ -676,6 +675,7 @@ impl ArtifactStore {
                     parsed.url.as_str(),
                     req.pull_auth.as_ref(),
                     req.max_bytes,
+                    policy,
                 )
                 .await?
             }
@@ -703,9 +703,9 @@ impl ArtifactStore {
             && header_sig.is_none()
             && parsed.scheme == ArtifactScheme::Https
         {
-            let sig_url = format!("{}.sig", parsed.raw);
+            let sig_url = companion_sig_url(&parsed.url);
             if policy.validate_url(&sig_url).is_ok() {
-                download_signature(&client, &sig_url, req.pull_auth.as_ref())
+                download_signature(&client, &sig_url, req.pull_auth.as_ref(), policy)
                     .await
                     .ok()
             } else {
@@ -732,15 +732,149 @@ impl ArtifactStore {
     }
 }
 
+pub(crate) fn companion_sig_url(url: &Url) -> String {
+    let mut sig = url.clone();
+    let path = sig.path().to_owned();
+    sig.set_path(&format!("{path}.sig"));
+    sig.to_string()
+}
+
+fn uses_env_https_proxy(url: &Url) -> bool {
+    let has_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    if !has_proxy {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let port = url.port_or_known_default();
+    for var in ["NO_PROXY", "no_proxy"] {
+        if let Ok(raw) = std::env::var(var) {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if entry == "*" {
+                    return false;
+                }
+                let entry_lower = entry.to_ascii_lowercase();
+                let (e_host, e_port) = if let Some((h, p)) = entry_lower.rsplit_once(':')
+                    && !h.contains(':')
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && !p.is_empty()
+                {
+                    (h, p.parse::<u16>().ok())
+                } else {
+                    (entry_lower.as_str(), None)
+                };
+                if e_port.is_some() && e_port != port {
+                    continue;
+                }
+                let e_host = e_host.trim_matches(['[', ']']).trim_start_matches('.');
+                if !e_host.is_empty()
+                    && (host_lower == e_host || host_lower.ends_with(&format!(".{e_host}")))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn resolve_and_pin_direct_client(
+    url: &Url,
+    policy: &ArtifactPolicy,
+    label: &str,
+) -> Result<Option<reqwest::Client>> {
+    if uses_env_https_proxy(url) {
+        return Ok(None);
+    }
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
+    let norm = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if norm.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((norm, port))
+        .await
+        .with_context(|| format!("{label} DNS lookup failed"))?
+        .collect();
+    ensure!(
+        !addrs.is_empty(),
+        "{label} DNS lookup returned no addresses"
+    );
+    for addr in &addrs {
+        ensure!(
+            !is_forbidden_redirect_ip(addr.ip()),
+            "{label} resolved to forbidden IP {}",
+            addr.ip()
+        );
+    }
+    // Pin verified socket addresses so reqwest cannot re-resolve to an internal IP (DNS rebinding).
+    let ca_pem = policy
+        .ca_cert_path
+        .as_deref()
+        .map(|p| crate::controls::read_bounded(p, MAX_CA_BUNDLE_BYTES))
+        .transpose()?;
+    Ok(Some(build_pinned_client(ca_pem.as_deref(), norm, &addrs)?))
+}
+
+async fn send_ssrf_checked_get(
+    client: &reqwest::Client,
+    origin_url: &Url,
+    auth: Option<&PullAuth>,
+    policy: &ArtifactPolicy,
+    label: &str,
+) -> Result<reqwest::Response> {
+    let mut current_url = origin_url.clone();
+    let mut hops = 0usize;
+    let mut pinned_client: Option<reqwest::Client> = None;
+    loop {
+        let send_auth = if same_origin(origin_url, &current_url) {
+            auth
+        } else {
+            None
+        };
+        let active_client = pinned_client.as_ref().unwrap_or(client);
+        let resp = oci_get(active_client, current_url.as_str(), send_auth, None)
+            .await
+            .with_context(|| format!("{label} fetch failed"))?;
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            ensure!(
+                hops < MAX_OCI_BLOB_REDIRECTS,
+                "{label} exceeded {MAX_OCI_BLOB_REDIRECTS} redirects"
+            );
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .with_context(|| format!("{label} redirect missing valid Location header"))?;
+            current_url = validate_oci_blob_redirect(&current_url, location, policy)?;
+            pinned_client = if policy.validate_url(current_url.as_str()).is_err() {
+                resolve_and_pin_direct_client(&current_url, policy, &format!("{label} redirect"))
+                    .await?
+            } else {
+                None
+            };
+            hops += 1;
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
 async fn download_https(
     client: &reqwest::Client,
     url: &str,
     auth: Option<&PullAuth>,
     max_bytes: usize,
+    policy: &ArtifactPolicy,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let mut rb = client.get(url);
-    rb = apply_auth(rb, auth);
-    let resp = rb.send().await.context("HTTPS artifact fetch failed")?;
+    let origin = Url::parse(url).context("invalid HTTPS artifact URL")?;
+    let resp = send_ssrf_checked_get(client, &origin, auth, policy, "HTTPS artifact").await?;
     ensure!(
         resp.status().is_success(),
         "artifact download returned HTTP {}",
@@ -759,10 +893,10 @@ async fn download_signature(
     client: &reqwest::Client,
     url: &str,
     auth: Option<&PullAuth>,
+    policy: &ArtifactPolicy,
 ) -> Result<Vec<u8>> {
-    let mut rb = client.get(url);
-    rb = apply_auth(rb, auth);
-    let resp = rb.send().await?;
+    let origin = Url::parse(url).context("invalid signature URL")?;
+    let resp = send_ssrf_checked_get(client, &origin, auth, policy, "artifact signature").await?;
     ensure!(resp.status().is_success(), "signature fetch failed");
     let raw = read_bounded_body(resp, MAX_SIGNATURE_BYTES).await?;
     if let Ok(text) = std::str::from_utf8(&raw)
@@ -973,64 +1107,14 @@ async fn download_oci(
     let registry_blob_url = Url::parse(&format!(
         "https://{authority}/v2/{repo}/blobs/{blob_digest}"
     ))?;
-    let mut current_url = registry_blob_url.clone();
-    let mut hops = 0usize;
-    let mut pinned_client: Option<reqwest::Client> = None;
-    let blob_resp = loop {
-        let send_auth = if same_origin(&registry_blob_url, &current_url) {
-            token.as_ref()
-        } else {
-            None
-        };
-        let active_client = pinned_client.as_ref().unwrap_or(client);
-        let resp = oci_get(active_client, current_url.as_str(), send_auth, None).await?;
-        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            ensure!(
-                hops < MAX_OCI_BLOB_REDIRECTS,
-                "OCI blob fetch exceeded {MAX_OCI_BLOB_REDIRECTS} redirects"
-            );
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .context("OCI blob redirect missing valid Location header")?;
-            current_url = validate_oci_blob_redirect(&current_url, location, policy)?;
-            pinned_client = None;
-            if policy.validate_url(current_url.as_str()).is_err()
-                && let Some(host) = current_url.host_str()
-            {
-                let norm = host.trim_matches(['[', ']']).trim_end_matches('.');
-                if norm.parse::<std::net::IpAddr>().is_err() {
-                    let port = current_url.port_or_known_default().unwrap_or(443);
-                    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((norm, port))
-                        .await
-                        .context("OCI blob redirect DNS lookup failed")?
-                        .collect();
-                    ensure!(
-                        !addrs.is_empty(),
-                        "OCI blob redirect DNS lookup returned no addresses"
-                    );
-                    for addr in &addrs {
-                        ensure!(
-                            !is_forbidden_redirect_ip(addr.ip()),
-                            "OCI blob redirect resolved to forbidden IP {}",
-                            addr.ip()
-                        );
-                    }
-                    // Pin verified socket addresses so reqwest cannot re-resolve to an internal IP (DNS rebinding).
-                    let ca_pem = policy
-                        .ca_cert_path
-                        .as_deref()
-                        .map(|p| crate::controls::read_bounded(p, MAX_CA_BUNDLE_BYTES))
-                        .transpose()?;
-                    pinned_client = Some(build_pinned_client(ca_pem.as_deref(), norm, &addrs)?);
-                }
-            }
-            hops += 1;
-            continue;
-        }
-        break resp;
-    };
+    let blob_resp = send_ssrf_checked_get(
+        client,
+        &registry_blob_url,
+        token.as_ref(),
+        policy,
+        "OCI blob",
+    )
+    .await?;
     ensure!(
         blob_resp.status().is_success(),
         "OCI blob fetch failed with HTTP {}",
@@ -1046,6 +1130,7 @@ fn build_pinned_client(
     addrs: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client> {
     crate::tls_policy::init_crypto_provider();
+    // Pinned client is only constructed for direct (non-proxied) SSRF-checked targets.
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(FETCH_TIMEOUT)
@@ -1127,8 +1212,89 @@ pub(crate) fn parse_www_authenticate_params(rest: &str) -> Vec<(&str, &str)> {
     out
 }
 
+fn configured_trusted_oci_realms() -> Vec<String> {
+    std::env::var("RGNIX_OCI_TRUSTED_REALMS")
+        .ok()
+        .map(|raw| {
+            raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn matches_trusted_realm_entry(realm_url: &Url, entry: &str) -> bool {
+    if realm_url.scheme() != "https" {
+        return false;
+    }
+    let entry = entry.trim();
+    if entry.is_empty() || entry.contains('\\') {
+        return false;
+    }
+    if entry.starts_with("https://") {
+        let Ok(entry_url) = Url::parse(entry) else {
+            return false;
+        };
+        if !same_origin(&entry_url, realm_url) {
+            return false;
+        }
+        let ep = entry_url.path();
+        if ep.is_empty() || ep == "/" {
+            return true;
+        }
+        let rp = realm_url.path();
+        return rp == ep
+            || (rp.starts_with(ep)
+                && (ep.ends_with('/') || rp.as_bytes().get(ep.len()) == Some(&b'/')));
+    }
+    let Some(host) = realm_url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let default_port = realm_url.port_or_known_default() == Some(443);
+    let host_port = match realm_url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.clone(),
+    };
+    let allowed = entry.to_ascii_lowercase();
+    if let Some(suffix) = allowed.strip_prefix("*.") {
+        !suffix.is_empty()
+            && default_port
+            && (host == suffix || host.ends_with(&format!(".{suffix}")))
+    } else {
+        let has_explicit_port = allowed.rsplit_once(':').is_some_and(|(h, p)| {
+            !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty()
+        }) || (allowed.starts_with('[') && allowed.contains("]:"));
+        if has_explicit_port {
+            host_port == allowed || (default_port && format!("{host}:443") == allowed)
+        } else {
+            default_port && host == allowed
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn realm_trusted_for_auth(registry_url: &Url, realm_url: &Url) -> bool {
+    realm_trusted_for_auth_with(registry_url, realm_url, &configured_trusted_oci_realms())
+}
+
+pub(crate) fn realm_trusted_for_auth_with(
+    registry_url: &Url,
+    realm_url: &Url,
+    extra_trusted_realms: &[String],
+) -> bool {
     if same_origin(registry_url, realm_url) {
+        return true;
+    }
+    if realm_url.scheme() != "https" {
+        return false;
+    }
+    if extra_trusted_realms
+        .iter()
+        .any(|entry| matches_trusted_realm_entry(realm_url, entry))
+    {
         return true;
     }
     let (Some(reg_host), Some(realm_host)) = (registry_url.host_str(), realm_url.host_str()) else {
@@ -1139,7 +1305,7 @@ pub(crate) fn realm_trusted_for_auth(registry_url: &Url, realm_url: &Url) -> boo
     if reg == realm {
         return registry_url.port_or_known_default() == realm_url.port_or_known_default();
     }
-    if realm_url.scheme() != "https" || realm_url.port_or_known_default() != Some(443) {
+    if realm_url.port_or_known_default() != Some(443) {
         return false;
     }
     // Explicit allowlist of well-known cross-host OCI token realms. Avoid generic
@@ -1151,6 +1317,63 @@ pub(crate) fn realm_trusted_for_auth(registry_url: &Url, realm_url: &Url) -> boo
             "auth.docker.io"
         ) | ("registry.gitlab.com", "gitlab.com")
     )
+}
+
+pub(crate) fn validate_oci_auth_realm_with(
+    registry_url: &Url,
+    realm: &str,
+    policy: &ArtifactPolicy,
+    extra_trusted_realms: &[String],
+) -> Result<Url> {
+    let realm = realm.trim();
+    ensure!(
+        !realm.is_empty()
+            && realm.len() <= 2048
+            && !realm.contains('\\')
+            && !realm.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid OCI auth realm URL"
+    );
+    let url = Url::parse(realm).context("invalid OCI auth realm URL")?;
+    ensure!(url.scheme() == "https", "OCI auth realm must use https://");
+    ensure!(
+        url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
+        "OCI auth realm cannot embed credentials or fragments"
+    );
+    let host = url.host_str().context("OCI auth realm missing host")?;
+    ensure!(
+        !host.is_empty() && !host.ends_with('.'),
+        "invalid OCI auth realm host"
+    );
+
+    let is_same_origin = same_origin(registry_url, &url);
+    let is_explicit_trusted = extra_trusted_realms
+        .iter()
+        .any(|entry| matches_trusted_realm_entry(&url, entry));
+    let is_builtin_trusted = !is_same_origin
+        && !is_explicit_trusted
+        && realm_trusted_for_auth_with(registry_url, &url, &[]);
+    let is_policy_allowed = policy.validate_url(realm).is_ok();
+    ensure!(
+        is_same_origin || is_explicit_trusted || is_builtin_trusted || is_policy_allowed,
+        "OCI auth realm {realm:?} is not permitted for registry {}",
+        registry_url.host_str().unwrap_or("")
+    );
+
+    if !is_same_origin && !is_explicit_trusted && !is_policy_allowed {
+        let norm_host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        if let Ok(ip) = norm_host.parse::<std::net::IpAddr>() {
+            ensure!(
+                !is_forbidden_redirect_ip(ip),
+                "OCI auth realm points to forbidden IP {ip}"
+            );
+        }
+        let lower = norm_host.to_ascii_lowercase();
+        ensure!(
+            lower != "localhost" && !lower.ends_with(".localhost"),
+            "OCI auth realm cannot point to localhost"
+        );
+    }
+    Ok(url)
 }
 
 async fn exchange_oci_bearer(
@@ -1186,9 +1409,18 @@ async fn exchange_oci_bearer(
     let Some(realm) = realm else {
         return Ok(None);
     };
-    policy.validate_url(realm)?;
-    let mut url = Url::parse(realm)?;
-    ensure!(url.scheme() == "https", "OCI auth realm must use https://");
+    let extra_realms = configured_trusted_oci_realms();
+    let mut url = validate_oci_auth_realm_with(registry_url, realm, policy, &extra_realms)?;
+    let pinned_client = if !same_origin(registry_url, &url)
+        && policy.validate_url(url.as_str()).is_err()
+        && !extra_realms
+            .iter()
+            .any(|entry| matches_trusted_realm_entry(&url, entry))
+    {
+        resolve_and_pin_direct_client(&url, policy, "OCI auth realm").await?
+    } else {
+        None
+    };
     {
         let mut pairs = url.query_pairs_mut();
         if let Some(s) = service {
@@ -1198,8 +1430,9 @@ async fn exchange_oci_bearer(
             pairs.append_pair("scope", s);
         }
     }
-    let mut rb = client.get(url.clone());
-    if realm_trusted_for_auth(registry_url, &url) {
+    let active_client = pinned_client.as_ref().unwrap_or(client);
+    let mut rb = active_client.get(url.clone());
+    if realm_trusted_for_auth_with(registry_url, &url, &extra_realms) {
         rb = apply_auth(rb, auth);
     }
     let resp = rb.send().await?;
@@ -1927,6 +2160,323 @@ mod tests {
         cdn_task.abort();
         assert_eq!(downloaded, wasm);
         assert!(sig.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn oci_auth_realm_validation_and_presigned_companion_sig_url() {
+        let ghcr_policy = ArtifactPolicy {
+            allowed_registries: vec!["oci://ghcr.io/myorg/".into()],
+            ..ArtifactPolicy::default()
+        };
+        let ghcr_reg = Url::parse("https://ghcr.io/v2/myorg/router/manifests/sha256:00").unwrap();
+        // Same-origin token realm must succeed even though policy only has `oci://ghcr.io/myorg/`.
+        assert!(
+            validate_oci_auth_realm_with(&ghcr_reg, "https://ghcr.io/token", &ghcr_policy, &[])
+                .is_ok()
+        );
+        // Untrusted third-party & metadata realms must be rejected.
+        assert!(
+            validate_oci_auth_realm_with(
+                &ghcr_reg,
+                "https://evil.example/token",
+                &ghcr_policy,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oci_auth_realm_with(
+                &ghcr_reg,
+                "https://169.254.169.254/latest/meta-data",
+                &ghcr_policy,
+                &[]
+            )
+            .is_err()
+        );
+
+        // Built-in Docker Hub cross-host token realm works under `oci://registry-1.docker.io/org/`.
+        let dh_policy = ArtifactPolicy {
+            allowed_registries: vec!["oci://registry-1.docker.io/library/".into()],
+            ..ArtifactPolicy::default()
+        };
+        let dh_reg =
+            Url::parse("https://registry-1.docker.io/v2/library/mod/manifests/sha256:00").unwrap();
+        assert!(
+            validate_oci_auth_realm_with(&dh_reg, "https://auth.docker.io/token", &dh_policy, &[])
+                .is_ok()
+        );
+
+        // Enterprise cross-host OAuth realm allowed & trusted for credentials when configured.
+        let extra = vec!["auth.corp.internal".to_owned()];
+        let corp_realm = Url::parse("https://auth.corp.internal/oauth/token").unwrap();
+        assert!(
+            validate_oci_auth_realm_with(&ghcr_reg, corp_realm.as_str(), &ghcr_policy, &extra)
+                .is_ok()
+        );
+        assert!(realm_trusted_for_auth_with(&ghcr_reg, &corp_realm, &extra));
+
+        // Companion `.sig` must be inserted on the URL path BEFORE presigned query params.
+        let presigned = Url::parse(
+            "https://bucket.s3.amazonaws.com/plugins/router.wasm?X-Amz-Signature=abc&X-Amz-Expires=300",
+        )
+        .unwrap();
+        assert_eq!(
+            companion_sig_url(&presigned),
+            "https://bucket.s3.amazonaws.com/plugins/router.wasm.sig?X-Amz-Signature=abc&X-Amz-Expires=300"
+        );
+        let plain = Url::parse("https://cdn.example.com/plugins/router.wasm").unwrap();
+        assert_eq!(
+            companion_sig_url(&plain),
+            "https://cdn.example.com/plugins/router.wasm.sig"
+        );
+    }
+
+    #[tokio::test]
+    async fn oci_bearer_exchange_under_oci_prefix_and_https_redirect_following() -> Result<()> {
+        use hyper::{Request, Response, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use tokio::net::TcpListener;
+
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("127.0.0.1", &[], &["127.0.0.1"], 1);
+        let dir = tempfile::tempdir()?;
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, cert.to_pem()?)?;
+
+        let make_acceptor = || -> Result<SslAcceptor> {
+            let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+            b.set_certificate(&cert)?;
+            b.set_private_key(&key)?;
+            Ok(b.build())
+        };
+
+        let wasm = crate::script::compile("function on_request() return route.pass() end")?;
+        let (sha, hex) = parse_sha256_hex(&format!("{:x}", Sha256::digest(&wasm)))?;
+
+        // 1. OCI server returning 401 Bearer realm="https://<reg_addr>/token" under `oci://<reg_addr>/org/`.
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let reg_addr = reg_listener.local_addr()?;
+        let reg_acceptor = make_acceptor()?;
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{
+                "mediaType": "application/vnd.module.wasm.content.layer.v1+wasm",
+                "digest": format!("sha256:{hex}"),
+                "size": wasm.len()
+            }]
+        })
+        .to_string();
+        let reg_wasm = wasm.clone();
+        let reg_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = reg_listener.accept().await {
+                let acceptor = reg_acceptor.clone();
+                let manifest = manifest.clone();
+                let body = reg_wasm.clone();
+                tokio::spawn(async move {
+                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
+                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
+                            ssl,
+                            stream,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(tls),
+                                service_fn(move |req: Request<hyper::body::Incoming>| {
+                                    let manifest = manifest.clone();
+                                    let body = body.clone();
+                                    async move {
+                                        let path = req.uri().path();
+                                        let auth = req
+                                            .headers()
+                                            .get(http::header::AUTHORIZATION)
+                                            .and_then(|v| v.to_str().ok());
+                                        let resp = if path == "/token" {
+                                            Response::builder()
+                                                .status(200)
+                                                .body(http_body_util::Full::new(
+                                                    bytes::Bytes::from(r#"{"token":"exchanged-tok"}"#),
+                                                ))
+                                                .unwrap()
+                                        } else if path.contains("/manifests/") {
+                                            if auth != Some("Bearer exchanged-tok") {
+                                                Response::builder()
+                                                    .status(401)
+                                                    .header(
+                                                        "www-authenticate",
+                                                        format!(
+                                                            "Bearer realm=\"https://{reg_addr}/token\",service=\"reg\",scope=\"repository:org/router:pull\""
+                                                        ),
+                                                    )
+                                                    .body(http_body_util::Full::new(
+                                                        bytes::Bytes::new(),
+                                                    ))
+                                                    .unwrap()
+                                            } else {
+                                                Response::builder()
+                                                    .status(200)
+                                                    .body(http_body_util::Full::new(
+                                                        bytes::Bytes::from(manifest),
+                                                    ))
+                                                    .unwrap()
+                                            }
+                                        } else {
+                                            Response::builder()
+                                                .status(200)
+                                                .body(http_body_util::Full::new(
+                                                    bytes::Bytes::from(body),
+                                                ))
+                                                .unwrap()
+                                        };
+                                        Ok::<_, std::convert::Infallible>(resp)
+                                    }
+                                }),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let store = ArtifactStore::new();
+        let oci_policy = ArtifactPolicy {
+            allowed_registries: vec![format!("oci://{reg_addr}/org/")],
+            ca_cert_path: Some(ca_path.clone()),
+            ..ArtifactPolicy::default()
+        };
+        let oci_url = format!("oci://{reg_addr}/org/router@sha256:{hex}");
+        let parsed_oci = oci_policy.validate_url(&oci_url)?;
+        let oci_req = ArtifactRequest {
+            namespace: "app".into(),
+            url: oci_url,
+            sha256: sha,
+            sha256_hex: hex.clone(),
+            max_bytes: MAX_ARTIFACT_BYTES,
+            pull_auth: None,
+            public_key_pem: None,
+            inline_signature_b64: None,
+        };
+        let (oci_bytes, _) = store
+            .fetch_and_verify(&parsed_oci, &oci_req, &oci_policy)
+            .await?;
+        reg_task.abort();
+        assert_eq!(oci_bytes, wasm);
+
+        // 2. HTTPS 302 redirect across origins must succeed and strip Authorization header.
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cdn_addr = cdn_listener.local_addr()?;
+        let cdn_acceptor = make_acceptor()?;
+        let cdn_wasm = wasm.clone();
+        let cdn_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = cdn_listener.accept().await {
+                let acceptor = cdn_acceptor.clone();
+                let body = cdn_wasm.clone();
+                tokio::spawn(async move {
+                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
+                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
+                            ssl,
+                            stream,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(tls),
+                                service_fn(move |req: Request<hyper::body::Incoming>| {
+                                    let body = body.clone();
+                                    async move {
+                                        assert!(
+                                            req.headers()
+                                                .get(http::header::AUTHORIZATION)
+                                                .is_none(),
+                                            "HTTPS redirect leaked Authorization across origins"
+                                        );
+                                        Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(200)
+                                                .body(http_body_util::Full::new(
+                                                    bytes::Bytes::from(body),
+                                                ))
+                                                .unwrap(),
+                                        )
+                                    }
+                                }),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let rel_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let rel_addr = rel_listener.local_addr()?;
+        let rel_acceptor = make_acceptor()?;
+        let target_url = format!("https://{cdn_addr}/objects/router.wasm");
+        let rel_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = rel_listener.accept().await {
+                let acceptor = rel_acceptor.clone();
+                let target_url = target_url.clone();
+                tokio::spawn(async move {
+                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
+                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
+                            ssl,
+                            stream,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(tls),
+                                service_fn(move |_req: Request<hyper::body::Incoming>| {
+                                    let target_url = target_url.clone();
+                                    async move {
+                                        Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(302)
+                                                .header("location", target_url)
+                                                .body(
+                                                    http_body_util::Full::new(bytes::Bytes::new()),
+                                                )
+                                                .unwrap(),
+                                        )
+                                    }
+                                }),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let https_policy = ArtifactPolicy {
+            allowed_hosts: vec![rel_addr.to_string(), cdn_addr.to_string()],
+            ca_cert_path: Some(ca_path),
+            ..ArtifactPolicy::default()
+        };
+        let https_url = format!("https://{rel_addr}/releases/download/v1/router.wasm");
+        let parsed_https = https_policy.validate_url(&https_url)?;
+        let https_req = ArtifactRequest {
+            namespace: "app".into(),
+            url: https_url,
+            sha256: sha,
+            sha256_hex: hex,
+            max_bytes: MAX_ARTIFACT_BYTES,
+            pull_auth: Some(PullAuth::Bearer("origin-secret".into())),
+            public_key_pem: None,
+            inline_signature_b64: None,
+        };
+        let (https_bytes, _) = store
+            .fetch_and_verify(&parsed_https, &https_req, &https_policy)
+            .await?;
+        rel_task.abort();
+        cdn_task.abort();
+        assert_eq!(https_bytes, wasm);
         Ok(())
     }
 }

@@ -404,7 +404,7 @@ pub fn fast_scan_request(
         let kw_any = vmaxvq_u8(acc_kw) != 0;
         if let Some(u) = ua
             && ua_might_be_scanner(u)
-            && eng.scanner_ua.is_match(u)
+            && is_scanner_ua(u, eng)
         {
             return false;
         }
@@ -432,7 +432,11 @@ fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u64, q_long: bool) 
                 b.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS
             }
             CleanMode::Header if aux_flagged => aux_suspicious::<true>(b),
-            CleanMode::Cookie if aux_flagged => aux_suspicious::<false>(b),
+            CleanMode::Cookie if aux_flagged => {
+                (b.len() >= MAX_EXTRACTED_FIELDS
+                    && b.iter().filter(|&&c| c == b';').count() >= MAX_EXTRACTED_FIELDS)
+                    || aux_suspicious::<false>(b)
+            }
             _ => false,
         };
         if hit {
@@ -460,7 +464,7 @@ pub fn fast_scan_request(
     ua: Option<&[u8]>,
     eng: &BuiltinEngine,
 ) -> bool {
-    ua.is_none_or(|u| !eng.scanner_ua.is_match(u))
+    ua.is_none_or(|u| !is_scanner_ua(u, eng))
         && fields.iter().all(|&(b, m)| is_strictly_clean(b, m, eng))
 }
 
@@ -668,6 +672,8 @@ fn check_aux_at(bytes: &[u8], i: usize) -> bool {
             let r = &bytes[(i + 1).min(bytes.len())..];
             (r.len() >= 2 && r[..2].eq_ignore_ascii_case(b"or"))
                 || (r.len() >= 3 && r[..3].eq_ignore_ascii_case(b"and"))
+                || (r.len() >= 3 && r[..3].eq_ignore_ascii_case(b"xor"))
+                || (r.len() >= 4 && r[..4].eq_ignore_ascii_case(b"like"))
         }
         _ => semi_at_suspicious::<true>(bytes, i),
     }
@@ -746,13 +752,16 @@ pub fn is_strictly_clean(bytes: &[u8], mode: CleanMode, engine: &BuiltinEngine) 
         let q_ovf = mode == CleanMode::Query
             && bytes.len() >= MAX_EXTRACTED_FIELDS
             && bytes.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
+        let c_ovf = mode == CleanMode::Cookie
+            && bytes.len() >= MAX_EXTRACTED_FIELDS
+            && bytes.iter().filter(|&&c| c == b';').count() >= MAX_EXTRACTED_FIELDS;
         let aux = (acc & 0x80) != 0
             && if mode == CleanMode::Header {
                 aux_suspicious::<true>(bytes)
             } else {
                 aux_suspicious::<false>(bytes)
             };
-        !q_ovf && !aux && !engine.fast_prefilter.is_match(bytes)
+        !q_ovf && !c_ovf && !aux && !engine.fast_prefilter.is_match(bytes)
     }
 }
 
@@ -975,7 +984,10 @@ pub fn normalize_bounded<'a>(raw: &'a str, plus_as_space: bool) -> NormalizedVal
 // 3. Stack-Only Linear-Time SQLi Lexer (BUG-6c & BUG-6e)
 // ---------------------------------------------------------------------------
 
-const MAX_TOKENS: usize = 64;
+const SQLI_WINDOW_TOKENS: usize = 64;
+/// Maximum SQLi fingerprint length in `SQLI_FP_STR` is 6 bytes; keeping 8 overlapping tokens
+/// across rolling windows guarantees exact equivalence with unbounded token matching.
+const SQLI_WINDOW_OVERLAP: usize = 8;
 const SQLI_FP_STR: &str = "s&1o1 1&1o1 s&sos 1&sos s)o1 s)&1o1 1)&1o1 s)&sos s&1c 1&1c s&sc s&nc 1&nc sknc 1knc skknc 1kknc s&no s&(1o1 1&(1o1 s&(sos s)&( s&vo1 s&vos 1&vo1 s)c sc sUk 1Uk vUk s)Uk 1)Uk sUk1 1Uk1 Uk1 Ukk Ukf Ukv Uks Uk( U(k s;k 1;k s);k 1);k v;k ;k( ;kv ;kk s&f( 1&f( s)&f( 1)&f( s;f( 1;f( so1&f( 1o1&f( k(f( kf( 1of( sof( &f(1) &(k s&(k 1&(k s)kk1 skk1 1kk1c s&1o( 1&1o(";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1036,31 +1048,61 @@ fn skip_quoted(b: &[u8], mut i: usize, q: u8) -> (usize, bool) {
     (i, false)
 }
 
-fn tokenize_sql_fold(input: &str, leading_q: Option<u8>, fp: &mut [u8; MAX_TOKENS]) -> usize {
-    let (b, mut i, mut len) = (input.as_bytes(), 0, 0);
+#[inline]
+fn check_sqli_window(window: &[u8], leading_q: Option<u8>, eng: &BuiltinEngine) -> Option<SqliHit> {
+    for m in eng.sqli_fp.find_overlapping_iter(window) {
+        let pat = eng.sqli_fp_pats[m.pattern().as_usize()];
+        if leading_q.is_none() && matches!(pat, "sc" | "s)c") {
+            continue;
+        }
+        let sc = if leading_q.is_some() {
+            if matches!(pat, "sc" | "s)c") { 8 } else { 10 }
+        } else if pat.contains(['U', ';', 'f']) {
+            10
+        } else {
+            8
+        };
+        return Some(SqliHit {
+            fingerprint: pat,
+            severity_score: sc,
+        });
+    }
+    None
+}
+
+fn scan_sqli_stream(input: &str, leading_q: Option<u8>, eng: &BuiltinEngine) -> Option<SqliHit> {
+    let mut fp = [0u8; SQLI_WINDOW_TOKENS];
+    let (b, mut i, mut len) = (input.as_bytes(), 0, 0usize);
     macro_rules! push {
         ($tok:expr) => {{
             let tok = $tok;
             let tb = tok as u8;
-            if len < MAX_TOKENS
-                && !(len > 0
-                    && fp[len - 1] == tb
-                    && matches!(tok, Tok::Logic | Tok::Op | Tok::Comment))
+            if !(len > 0 && fp[len - 1] == tb && matches!(tok, Tok::Logic | Tok::Op | Tok::Comment))
             {
                 fp[len] = tb;
                 len += 1;
+                if len == SQLI_WINDOW_TOKENS {
+                    if let Some(hit) = check_sqli_window(&fp[..len], leading_q, eng) {
+                        return Some(hit);
+                    }
+                    fp.copy_within(
+                        SQLI_WINDOW_TOKENS - SQLI_WINDOW_OVERLAP..SQLI_WINDOW_TOKENS,
+                        0,
+                    );
+                    len = SQLI_WINDOW_OVERLAP;
+                }
             }
         }};
     }
     if let Some(q) = leading_q {
         let (ni, closed) = skip_quoted(b, 0, q);
         if !closed {
-            return 0;
+            return None;
         }
         push!(Tok::Str);
         i = ni;
     }
-    while i < b.len() && len < MAX_TOKENS {
+    while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
@@ -1145,7 +1187,7 @@ fn tokenize_sql_fold(input: &str, leading_q: Option<u8>, fp: &mut [u8; MAX_TOKEN
         };
         push!(tok);
     }
-    len
+    check_sqli_window(&fp[..len], leading_q, eng)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1158,30 +1200,15 @@ pub fn detect_sqli(input: &str) -> Option<SqliHit> {
     if input.len() < 4 {
         return None;
     }
-    let (eng, mut fp) = (BuiltinEngine::global(), [0u8; MAX_TOKENS]);
+    let eng = BuiltinEngine::global();
     for q in [None, Some(b'\''), Some(b'"')] {
         if let Some(qb) = q
             && memchr::memchr(qb, input.as_bytes()).is_none()
         {
             continue;
         }
-        let n = tokenize_sql_fold(input, q, &mut fp);
-        for m in eng.sqli_fp.find_overlapping_iter(&fp[..n]) {
-            let pat = eng.sqli_fp_pats[m.pattern().as_usize()];
-            if q.is_none() && matches!(pat, "sc" | "s)c") {
-                continue;
-            }
-            let sc = if q.is_some() {
-                if matches!(pat, "sc" | "s)c") { 8 } else { 10 }
-            } else if pat.contains(['U', ';', 'f']) {
-                10
-            } else {
-                8
-            };
-            return Some(SqliHit {
-                fingerprint: pat,
-                severity_score: sc,
-            });
+        if let Some(hit) = scan_sqli_stream(input, q, eng) {
+            return Some(hit);
         }
     }
     None
@@ -1483,7 +1510,50 @@ pub const BUILTIN_REGEX_RULES: &[BuiltinRule] = br! {
     "WAF-XSS-701", 1, 4, 2, 0x1f, r"(?i)(document\.write\s*\(|window\.location\s*=|eval\s*\(|settimeout\s*\(\s*['\x22])";
 };
 
-const SCANNER_UAS: &str = "sqlmap|nikto|nuclei|acunetix|nessus|masscan|zgrab|gobuster|dirbuster|wfuzz|hydra|nmap scripting engine|wpscan|burpcollaborator|netsparker|appscan|jaeles|feroxbuster|ffuf";
+const SCANNER_UAS: &str = "sqlmap|nikto|nuclei|acunetix|nessus|masscan|zgrab|gobuster|dirbuster|wfuzz|thc-hydra|(hydra)|nmap scripting engine|wpscan|burpcollaborator|netsparker|appscan|jaeles|feroxbuster|ffuf";
+
+fn matches_hydra_scanner_ua(ua: &[u8]) -> bool {
+    let n = ua.len();
+    if n < 5 {
+        return false;
+    }
+    for i in 0..=n - 5 {
+        if !ua[i..i + 5].eq_ignore_ascii_case(b"hydra") {
+            continue;
+        }
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            let prev = ua[i - 1];
+            let is_sep = matches!(prev, b' ' | b'\t' | b'(' | b';' | b'/' | b',');
+            if !is_sep {
+                false
+            } else {
+                // Exclude Ory Hydra OAuth2 clients (e.g. "Ory Hydra/2.2").
+                let before = ua[..i].trim_ascii_end();
+                !(before.len() >= 3
+                    && before[before.len() - 3..].eq_ignore_ascii_case(b"ory")
+                    && (before.len() == 3 || !before[before.len() - 4].is_ascii_alphanumeric()))
+            }
+        };
+        let next_ok = if i + 5 == n {
+            true
+        } else {
+            matches!(ua[i + 5], b'/' | b')' | b' ' | b'\t' | b';' | b',')
+        };
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a `User-Agent` matches a known offensive scanner signature without
+/// false-positiving benign OAuth2/Python clients like `ory-hydra` or `hydra-core`.
+#[inline]
+pub fn is_scanner_ua(ua: &[u8], eng: &BuiltinEngine) -> bool {
+    eng.scanner_ua.is_match(ua) || matches_hydra_scanner_ua(ua)
+}
 const FAST_KEYWORDS: &str = "..|--|/*|{{|t:|a:| :|&&|union|select|outfile|dumpfile|load_file|information_schema|waitfor|benchmark|extractvalue|updatexml|sleep| or | and | xor | like |rlike|regexp|document.|window.location|settimeout|eval |/etc/|/proc/self|win.ini|boot.ini|web-inf|php://|expect://|phar://|zip://|/dev/tcp/|/bin/|/usr/bin/|cmd.exe|powershell|whoami|169.254.|metadata.goog|100.100.100.200|gopher://|dict://|file:///|ldap|tftp://|0x7f|2130706433|[::1]|[0:0:|classloader|java.lang.|ognl";
 const SQL_WORDS_INIT: &[(&str, Tok)] = &[
     ("union", Tok::Union),
@@ -1567,10 +1637,17 @@ pub fn parse_rfc3339_unix(raw: &str) -> Result<u64> {
     Ok(ts as u64)
 }
 
-const DANGEROUS_UPLOAD_EXTS: &[&str] = &[
+pub const DEFAULT_DANGEROUS_UPLOAD_EXTS: &[&str] = &[
     "php", "phtml", "phar", "php3", "php4", "php5", "php7", "php8", "jsp", "jspx", "asp", "aspx",
-    "cer", "asa", "sh", "bash", "exe", "dll", "bat", "cmd", "ps1", "cgi", "htaccess",
+    "asa", "sh", "bash", "exe", "dll", "bat", "cmd", "ps1", "cgi", "htaccess",
 ];
+
+const WEB_SCRIPT_DOUBLE_EXTS: &[&str] = &[
+    "php", "phtml", "phar", "php3", "php4", "php5", "php7", "php8", "jsp", "jspx", "asp", "aspx",
+    "asa", "cgi", "htaccess",
+];
+
+const BENIGN_ARCHIVE_SUFFIX_EXTS: &[&str] = &["tar", "gz", "tgz", "bz2", "xz", "zst", "zip", "7z"];
 
 /// Quote-aware `;` parameter splitter for `Content-Type` / `Content-Disposition` headers
 /// (prevents `filename="safe;.php"` from splitting inside a quoted string and bypassing WAF).
@@ -1605,6 +1682,21 @@ pub(crate) fn split_header_params(line: &str) -> Vec<&str> {
 /// Inspects ALL `filename=` and RFC 5987 `filename*=` parameters on a `Content-Disposition:` line
 /// for percent-encoded path traversal, null bytes, trailing dot/space tricks, or executable/double extensions.
 pub fn detect_dangerous_multipart_filename(line: &str) -> Option<(String, &'static str)> {
+    detect_dangerous_multipart_filename_with_exts(line, None)
+}
+
+/// Configurable variant of `detect_dangerous_multipart_filename` honoring a custom lowercase
+/// extension denylist (`None` uses `DEFAULT_DANGEROUS_UPLOAD_EXTS`).
+pub fn detect_dangerous_multipart_filename_with_exts(
+    line: &str,
+    custom_exts: Option<&[String]>,
+) -> Option<(String, &'static str)> {
+    let is_dangerous_ext = |ext: &str| -> bool {
+        match custom_exts {
+            Some(list) => list.iter().any(|e| e == ext),
+            None => DEFAULT_DANGEROUS_UPLOAD_EXTS.contains(&ext),
+        }
+    };
     let inspect_candidate = |raw_val: &str, rfc5987: bool| -> Option<(String, &'static str)> {
         let trimmed = raw_val.trim();
         let unquoted: Cow<'_, str> = if let Some(rest) = trimmed.strip_prefix('"') {
@@ -1675,20 +1767,40 @@ pub fn detect_dangerous_multipart_filename(line: &str) -> Option<(String, &'stat
             let cleaned = cand
                 .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace() || c == ';')
                 .to_ascii_lowercase();
-            if cleaned == ".htaccess" || cleaned.ends_with(".htaccess") {
+            if is_dangerous_ext("htaccess")
+                && (cleaned == ".htaccess" || cleaned.ends_with(".htaccess"))
+            {
                 return Some((cand.to_owned(), "dangerous_upload_extension"));
             }
             let mut parts = cleaned.split('.');
             let _base = parts.next();
-            for ext in parts {
-                let ext = ext
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(|c: char| c.is_ascii_whitespace());
-                if !ext.is_empty() && DANGEROUS_UPLOAD_EXTS.contains(&ext) {
-                    return Some((cand.to_owned(), "dangerous_upload_extension"));
+            let exts: Vec<&str> = parts
+                .map(|ext| {
+                    ext.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c: char| c.is_ascii_whitespace())
+                })
+                .filter(|ext| !ext.is_empty())
+                .collect();
+            if exts.is_empty() {
+                continue;
+            }
+            let last_idx = exts.len() - 1;
+            if is_dangerous_ext(exts[last_idx]) {
+                return Some((cand.to_owned(), "dangerous_upload_extension"));
+            }
+            for (idx, &ext) in exts[..last_idx].iter().enumerate() {
+                if !is_dangerous_ext(ext) {
+                    continue;
                 }
+                let wrapped_in_archive = exts[idx + 1..]
+                    .iter()
+                    .all(|s| BENIGN_ARCHIVE_SUFFIX_EXTS.contains(s));
+                if wrapped_in_archive && !WEB_SCRIPT_DOUBLE_EXTS.contains(&ext) {
+                    continue;
+                }
+                return Some((cand.to_owned(), "dangerous_upload_extension"));
             }
         }
         None
@@ -2111,5 +2223,131 @@ mod tests {
         for benign in ["Intel", "Linux", "charset", "Mozilla", "AppleWebKit"] {
             assert!(!is_sql_kw_union_or_func(benign.as_bytes()));
         }
+    }
+
+    #[test]
+    fn sqli_rolling_window_catches_payloads_past_64_benign_tokens() {
+        // Confirm all fingerprints fit comfortably inside SQLI_WINDOW_OVERLAP.
+        let eng = BuiltinEngine::global();
+        assert!(
+            eng.sqli_fp_pats
+                .iter()
+                .all(|p| p.len() <= SQLI_WINDOW_OVERLAP)
+        );
+        // >64 benign tokens before OR 1=1-- (previously truncated silently at token 64).
+        let comma_padded = format!("1{} OR 1=1--", ",1".repeat(40));
+        assert!(detect_sqli(&comma_padded).is_some());
+
+        // Leading single-quote + >64 tokens before OR 1=1-- (defeated old leading-quote pass too).
+        let quote_padded = format!("a'{} OR 1=1--", " + 0".repeat(40));
+        assert!(detect_sqli(&quote_padded).is_some());
+
+        // >64 benign tokens before stacked `; DROP TABLE` and `' OR 'a'='a'`.
+        let stacked_padded = format!("1{}; DROP TABLE users", ",1".repeat(40));
+        assert!(detect_sqli(&stacked_padded).is_some());
+        let tautology_padded = format!("1{} ' OR 'a'='a'", ",1".repeat(40));
+        assert!(detect_sqli(&tautology_padded).is_some());
+
+        // Benign long numeric/word lists remain clean (zero false positives).
+        let benign_nums = "1,".repeat(120);
+        assert!(detect_sqli(&benign_nums).is_none());
+        let benign_words = "item ".repeat(120);
+        assert!(detect_sqli(&benign_words).is_none());
+    }
+
+    #[test]
+    fn header_fast_path_catches_rparen_xor_and_like_sqli() {
+        let e = BuiltinEngine::global();
+        for payload in [
+            b"1)XOR 1=1".as_slice(),
+            b"1)LIKE 1=1",
+            b"1)xor 1=1",
+            b"1)like 1=1",
+        ] {
+            assert!(
+                !is_strictly_clean(payload, CleanMode::Header, e),
+                "header fast path missed {:?}",
+                String::from_utf8_lossy(payload)
+            );
+            assert!(
+                !fast_scan_request(&[(payload, CleanMode::Header)], None, e),
+                "fast_scan_request missed {:?}",
+                String::from_utf8_lossy(payload)
+            );
+            assert!(detect_sqli(std::str::from_utf8(payload).unwrap()).is_some());
+        }
+    }
+
+    #[test]
+    fn scanner_ua_hydra_tightening_and_upload_ext_rules_avoid_benign_fps() {
+        let e = BuiltinEngine::global();
+        // Legitimate Ory Hydra / Python hydra-core clients must NOT trigger scanner UA.
+        for benign_ua in [
+            b"ory-hydra/2.2.0".as_slice(),
+            b"Ory Hydra/2.2.0",
+            b"hydra-core/1.3.2",
+            b"python-hydra-client/1.0",
+            b"hydrant-agent/1.0",
+        ] {
+            assert!(
+                !is_scanner_ua(benign_ua, e),
+                "benign UA false positive: {:?}",
+                String::from_utf8_lossy(benign_ua)
+            );
+        }
+        // Offensive THC-Hydra User-Agents must still be detected.
+        for bad_ua in [
+            b"THC-Hydra/9.4".as_slice(),
+            b"Mozilla/4.0 (Hydra)",
+            b"hydra/9.5",
+            b"Hydra",
+        ] {
+            assert!(
+                is_scanner_ua(bad_ua, e),
+                "scanner UA missed: {:?}",
+                String::from_utf8_lossy(bad_ua)
+            );
+            assert!(ua_might_be_scanner(bad_ua));
+        }
+
+        // Benign certs & script archives must NOT false-positive, while web shells & executables still block.
+        assert!(
+            detect_dangerous_multipart_filename(r#"form-data; name="cert"; filename="client.cer""#)
+                .is_none()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(
+                r#"form-data; name="pkg"; filename="backup.app.sh.tar.gz""#
+            )
+            .is_none()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(r#"form-data; name="f"; filename="shell.php.jpg""#)
+                .is_some()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(r#"form-data; name="f"; filename="shell.jsp.png""#)
+                .is_some()
+        );
+        assert!(
+            detect_dangerous_multipart_filename(r#"form-data; name="f"; filename="script.sh""#)
+                .is_some()
+        );
+        // Custom override allows blocking `.cer` or permitting custom lists.
+        let custom = vec!["cer".to_owned(), "php".to_owned()];
+        assert!(
+            detect_dangerous_multipart_filename_with_exts(
+                r#"form-data; name="cert"; filename="client.cer""#,
+                Some(&custom)
+            )
+            .is_some()
+        );
+        assert!(
+            detect_dangerous_multipart_filename_with_exts(
+                r#"form-data; name="f"; filename="script.sh""#,
+                Some(&custom)
+            )
+            .is_none()
+        );
     }
 }

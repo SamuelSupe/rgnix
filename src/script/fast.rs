@@ -1018,8 +1018,11 @@ fn json_raw<'a>(
     let Some(body) = ctx.body.filter(|b| b.complete) else {
         return Ok(None);
     };
-    state.charge(1, body.bytes.len() * 2 + 1024)?;
-    Ok(json::value_at(&body.bytes, ptr))
+    let scan_ops = (body.bytes.len() / 8192).max(1);
+    let raw = json::value_at(&body.bytes, ptr);
+    let out_bytes = raw.map_or(0, |v| v.get().len());
+    state.charge(scan_ops, 1024usize.saturating_add(out_bytes))?;
+    Ok(raw)
 }
 
 #[inline]

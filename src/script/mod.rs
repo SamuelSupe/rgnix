@@ -2135,17 +2135,15 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             .body
             .as_ref()
             .map_or(0, |body| body.bytes.len());
-        let passes = if name.starts_with("req.json_") {
+        if name.starts_with("req.json_") {
             let pointer = caller.data().string(args[0])?;
             ensure!(
                 pointer.len() <= 1024 && pointer.bytes().filter(|b| *b == b'/').count() <= 32,
                 "JSON pointer exceeds 1024 bytes or 32 components"
             );
-            1 + pointer.bytes().filter(|b| *b == b'/').count()
-        } else {
-            1
-        };
-        let cost = (bytes.saturating_mul(passes) / 32) as u64;
+        }
+        // `json::value_at` performs a single zero-DOM streaming pass over the buffered bytes.
+        let cost = (bytes / 32) as u64;
         let fuel = caller.get_fuel()?;
         ensure!(fuel >= cost, "plugin body inspection fuel exhausted");
         caller.set_fuel(fuel - cost)?;
@@ -2188,8 +2186,10 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 return Ok(fallback);
             }
             let bytes = body.bytes.clone();
-            // Cover the decoder scratch space and current object key without retaining a DOM.
-            host.charge(bytes.len() * 2 + 1024)?;
+            // `body.bytes` is already charged in `request_host_bytes`, `Bytes::clone` is zero-copy,
+            // and `json::value_at` streams without building a DOM; charge only streaming scratch
+            // here (`host.put` charges actual extracted string output bytes below).
+            host.charge(1024)?;
             let Some(value) = json::value_at(&bytes, host.string(args[0])?) else {
                 return Ok(fallback);
             };
@@ -2940,6 +2940,67 @@ end"#;
             assert!(trap.request(RequestData::default()).is_err());
             script.request(RequestData::default())?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rgl_json_lookups_on_256kib_body_succeed_in_wasm_and_fast_plan() -> Result<()> {
+        // Construct a valid ~250 KiB JSON body with nested 4-segment pointers.
+        let pad = "x".repeat(248 * 1024);
+        let body =
+            format!(r#"{{"pad":"{pad}","a":{{"b":{{"c":{{"d":"ok-str","n":42,"ok":true}}}}}}}}"#);
+        assert!(body.len() > 248 * 1024 && body.len() <= crate::body::MAX_INSPECT_BYTES);
+
+        let src = r#"
+function on_request()
+    local s = req.json_string("/a/b/c/d")
+    local n = req.json_int("/a/b/c/n", 0)
+    local b = req.json_bool("/a/b/c/ok", false)
+    if s == "ok-str" and n == 42 and b then
+        req.set_header("x-json-ok", s)
+        return route.pass()
+    end
+    return resp.reply(400, "mismatch")
+end
+"#;
+        let compiler = Compiler::for_runtime(2)?;
+        let script = compiler.from_bytes(src.as_bytes(), false)?;
+        let req = Arc::new(RequestData {
+            method: "POST".into(),
+            path: "/api/submit".into(),
+            host: "api.example.test".into(),
+            body: Some(crate::body::BodyView {
+                bytes: bytes::Bytes::from(body),
+                complete: true,
+            }),
+            ..Default::default()
+        });
+
+        // 1. Wasm v1 execution (previously failed on 2nd lookup with HOST_LIMIT / FUEL exhaustion).
+        let (_, wasm_out) = script.request_with_config(req.clone(), None)?;
+        assert!(matches!(wasm_out.decision, Decision::Pass));
+        assert!(
+            wasm_out
+                .edits
+                .headers
+                .iter()
+                .any(|op| matches!(op, HeaderOp::Set(k, v) if k == "x-json-ok" && v == "ok-str"))
+        );
+
+        // 2. FastRequestPlan execution (also previously failed on 2nd lookup at 1026 KiB > 1 MiB).
+        let fast = script
+            .fast_request
+            .as_ref()
+            .expect("script should lower to FastRequestPlan");
+        let fast_out = fast.eval_request_data(&req)?;
+        assert!(matches!(fast_out.decision, Decision::Pass));
+        assert!(
+            fast_out
+                .edits
+                .headers
+                .iter()
+                .any(|op| matches!(op, HeaderOp::Set(k, v) if k == "x-json-ok" && v == "ok-str"))
+        );
         Ok(())
     }
 }

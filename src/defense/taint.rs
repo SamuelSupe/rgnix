@@ -14,9 +14,10 @@ use std::{
 };
 
 const SHARDS: usize = 64;
-const FILTER_WORDS: usize = 8;
+const MIN_FILTER_WORDS: usize = 8;
+const FILTER_BITS_PER_ENTRY: usize = 16;
 const XDP_BAN_COOLDOWN: Duration = Duration::from_secs(30);
-const MAX_TAINT_TTL: Duration = Duration::from_secs(30 * 86_400);
+pub(crate) const MAX_TAINT_TTL: Duration = Duration::from_secs(30 * 86_400);
 pub const DEFAULT_TAINT_CAPACITY: usize = 65_536;
 pub const MIN_TAINT_CAPACITY: usize = 16;
 pub const MAX_TAINT_CAPACITY: usize = 1_048_576;
@@ -314,34 +315,54 @@ pub struct TaintEntryView {
 }
 
 #[repr(align(64))]
-struct ShardFilter([AtomicU64; FILTER_WORDS]);
+struct ShardFilter {
+    words: Box<[AtomicU64]>,
+    mask: usize,
+}
 impl ShardFilter {
-    fn new() -> Self {
-        Self(std::array::from_fn(|_| AtomicU64::new(0)))
+    fn words_for_capacity(per_shard_cap: usize) -> usize {
+        per_shard_cap
+            .saturating_mul(FILTER_BITS_PER_ENTRY)
+            .div_ceil(64)
+            .max(MIN_FILTER_WORDS)
+            .next_power_of_two()
+    }
+    fn new(per_shard_cap: usize) -> Self {
+        let count = Self::words_for_capacity(per_shard_cap);
+        let words: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            words: words.into_boxed_slice(),
+            mask: count - 1,
+        }
     }
     #[inline]
-    fn wm(h: u64) -> (usize, u64) {
-        let w = ((h >> 6) as usize) & (FILTER_WORDS - 1);
-        let m = (1u64 << ((h >> 9) & 63)) | (1u64 << ((h >> 15) & 63));
+    fn wm(&self, h: u64) -> (usize, u64) {
+        // Low 6 bits select shard; bits 6..20 select the 64-bit word (up to 16384 words);
+        // bits 24..48 provide four independent 6-bit probes inside that single cache-line word.
+        let w = ((h >> 6) as usize) & self.mask;
+        let m = (1u64 << ((h >> 24) & 63))
+            | (1u64 << ((h >> 30) & 63))
+            | (1u64 << ((h >> 36) & 63))
+            | (1u64 << ((h >> 42) & 63));
         (w, m)
     }
     #[inline]
     fn might_contain(&self, h: u64) -> bool {
-        let (w, m) = Self::wm(h);
-        (self.0[w].load(Ordering::Acquire) & m) == m
+        let (w, m) = self.wm(h);
+        (self.words[w].load(Ordering::Acquire) & m) == m
     }
     #[inline]
     fn insert(&self, h: u64) {
-        let (w, m) = Self::wm(h);
-        self.0[w].fetch_or(m, Ordering::Release);
+        let (w, m) = self.wm(h);
+        self.words[w].fetch_or(m, Ordering::Release);
     }
     fn rebuild(&self, keys: impl Iterator<Item = TaintKey>) {
-        let mut w = [0u64; FILTER_WORDS];
+        let mut w = vec![0u64; self.words.len()];
         for k in keys {
-            let (i, m) = Self::wm(k.mix());
+            let (i, m) = self.wm(k.mix());
             w[i] |= m;
         }
-        for (dst, v) in self.0.iter().zip(w) {
+        for (dst, v) in self.words.iter().zip(w) {
             dst.store(v, Ordering::Release);
         }
     }
@@ -480,7 +501,7 @@ impl TaintTable {
         let canary_key = super::gossip::derive_canary_key(&cluster_key);
         Self {
             shards: std::array::from_fn(|_| Mutex::new(Shard::new(per))),
-            filters: std::array::from_fn(|_| ShardFilter::new()),
+            filters: std::array::from_fn(|_| ShardFilter::new(per)),
             capacity: per * SHARDS,
             entries: [AtomicUsize::new(0), AtomicUsize::new(0)],
             evictions: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -1152,5 +1173,57 @@ mod tests {
         );
         assert_eq!(upd.level, TaintLevel::Trapped);
         assert!(tt.lookup(ip, 0, TaintScope::Gateway, true, now).is_some());
+    }
+
+    #[test]
+    fn shard_bloom_filter_scales_with_capacity_and_keeps_low_fp_rate_at_default_65536() {
+        let tt = TaintTable::new(DEFAULT_TAINT_CAPACITY);
+        assert!(
+            tt.filters[0].words.len() >= 256 && tt.filters[0].words.len().is_power_of_two(),
+            "expected >= 256 words (>= 16 bits/entry) per shard at default 65536 capacity, got {}",
+            tt.filters[0].words.len()
+        );
+        let max_tt = TaintTable::new(MAX_TAINT_CAPACITY);
+        assert!(
+            max_tt.filters[0].words.len() >= 4096
+                && max_tt.filters[0].words.len().is_power_of_two()
+        );
+
+        let now = Instant::now();
+        // Fill 1024 entries directly into shards to test real saturation at default capacity.
+        for i in 0..DEFAULT_TAINT_CAPACITY as u32 {
+            // Use routable non-reserved 198.18.0.0/15 + 198.51.x.x -> actually 11.x.y.z (public range).
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0b00_0001u32 + i));
+            tt.record(
+                ip,
+                0,
+                TaintScope::Gateway,
+                10,
+                TaintLevel::Suspicious,
+                10,
+                25,
+                Duration::from_secs(600),
+                "bench",
+                now,
+            );
+        }
+        let mut fps = 0usize;
+        let probes = 4_000u32;
+        for i in 0..probes {
+            let key = TaintKey::Gateway {
+                ip: IpKey::V4(0x0c00_0001u32 + i),
+                disc: 0,
+            };
+            let h = key.mix();
+            let idx = (h as usize) & (SHARDS - 1);
+            if tt.filters[idx].might_contain(h) {
+                fps += 1;
+            }
+        }
+        // Previously FP rate was ~96.4% (3856/4000); with >= 16 bits/entry blocked Bloom it stays < 3%.
+        assert!(
+            fps < 150,
+            "Bloom filter FP rate too high at default capacity: {fps}/{probes}"
+        );
     }
 }

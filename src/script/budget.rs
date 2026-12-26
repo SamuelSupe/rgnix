@@ -6,12 +6,17 @@ pub const V1_MAX_TYPES: u32 = 1024;
 pub const V1_MAX_FUNCTIONS: u32 = 1024;
 pub const V1_MAX_GLOBALS: u32 = 1024;
 pub const V1_MAX_INSTRUCTIONS: usize = 50_000;
+pub const V1_MAX_BULK_MEM_OPS: usize = 32;
 
 pub const V2_MAX_TYPES: u32 = 2048;
 pub const V2_MAX_FUNCTIONS: u32 = 4096;
 pub const V2_MAX_GLOBALS: u32 = 2048;
 pub const V2_MAX_TABLE_ELEMENTS: u64 = 2048;
 pub const V2_MAX_INSTRUCTIONS: usize = 200_000;
+pub const V2_MAX_BULK_MEM_OPS: usize = 1024;
+
+pub const MAX_FUNCTION_PARAMS: usize = 64;
+pub const MAX_FUNCTION_RESULTS: usize = 16;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ModuleInspection {
@@ -56,25 +61,34 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
         std::collections::HashMap::new();
     let mut has_table_mutation = false;
 
-    let (max_types, max_functions, max_globals, max_instructions, max_tables, max_table_elems) =
-        match abi {
-            PluginAbi::V1 => (
-                V1_MAX_TYPES,
-                V1_MAX_FUNCTIONS,
-                V1_MAX_GLOBALS,
-                V1_MAX_INSTRUCTIONS,
-                0u32,
-                0u64,
-            ),
-            PluginAbi::V2 => (
-                V2_MAX_TYPES,
-                V2_MAX_FUNCTIONS,
-                V2_MAX_GLOBALS,
-                V2_MAX_INSTRUCTIONS,
-                1u32,
-                V2_MAX_TABLE_ELEMENTS,
-            ),
-        };
+    let (
+        max_types,
+        max_functions,
+        max_globals,
+        max_instructions,
+        max_tables,
+        max_table_elems,
+        max_bulk_mem_ops,
+    ) = match abi {
+        PluginAbi::V1 => (
+            V1_MAX_TYPES,
+            V1_MAX_FUNCTIONS,
+            V1_MAX_GLOBALS,
+            V1_MAX_INSTRUCTIONS,
+            0u32,
+            0u64,
+            V1_MAX_BULK_MEM_OPS,
+        ),
+        PluginAbi::V2 => (
+            V2_MAX_TYPES,
+            V2_MAX_FUNCTIONS,
+            V2_MAX_GLOBALS,
+            V2_MAX_INSTRUCTIONS,
+            1u32,
+            V2_MAX_TABLE_ELEMENTS,
+            V2_MAX_BULK_MEM_OPS,
+        ),
+    };
 
     for payload in Parser::new(0).parse_all(bytes) {
         match payload? {
@@ -84,7 +98,8 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                 for function in types.into_iter_err_on_gc_types() {
                     let function = function?;
                     ensure!(
-                        function.params().len() <= 64 && function.results().len() <= 1,
+                        function.params().len() <= MAX_FUNCTION_PARAMS
+                            && function.results().len() <= MAX_FUNCTION_RESULTS,
                         "Wasm function signature exceeds compilation budget"
                     );
                 }
@@ -211,8 +226,8 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                         | Operator::MemoryInit { .. } => {
                             bulk_mem_ops += 1;
                             ensure!(
-                                bulk_mem_ops <= 32,
-                                "Wasm function exceeds bulk-memory instruction budget (32)"
+                                bulk_mem_ops <= max_bulk_mem_ops,
+                                "Wasm function exceeds bulk-memory instruction budget ({max_bulk_mem_ops})"
                             );
                         }
                         Operator::TableSet { .. }
@@ -263,4 +278,79 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
         budget_instructions: max_instructions,
         budget_table_elements: max_table_elems,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_encoder::{
+        CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction,
+        MemorySection, MemoryType, Module, TypeSection, ValType,
+    };
+
+    fn build_bulk_and_multivalue_module(bulk_ops: usize, extra_results: usize) -> Vec<u8> {
+        let mut m = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I32]);
+        if extra_results > 0 {
+            let results = vec![ValType::I32; extra_results];
+            types.ty().function([], results);
+        }
+        m.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        if extra_results > 0 {
+            funcs.function(1);
+        }
+        m.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("on_request", ExportKind::Func, 0);
+        m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut f = Function::new([]);
+        for _ in 0..bulk_ops {
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Const(16));
+            f.instruction(&Instruction::MemoryFill(0));
+        }
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::End);
+        code.function(&f);
+        if extra_results > 0 {
+            let mut helper = Function::new([]);
+            for i in 0..extra_results {
+                helper.instruction(&Instruction::I32Const(i as i32));
+            }
+            helper.instruction(&Instruction::End);
+            code.function(&helper);
+        }
+        m.section(&code);
+        m.finish()
+    }
+
+    #[test]
+    fn wasm_v2_budget_allows_standard_bulk_memory_and_bounded_multi_value() {
+        let ok_mod = build_bulk_and_multivalue_module(96, 4);
+        assert!(validate(&ok_mod, PluginAbi::V2).is_ok());
+
+        let max_results_ok = build_bulk_and_multivalue_module(1, MAX_FUNCTION_RESULTS);
+        assert!(validate(&max_results_ok, PluginAbi::V2).is_ok());
+
+        let too_many_results = build_bulk_and_multivalue_module(1, MAX_FUNCTION_RESULTS + 1);
+        assert!(validate(&too_many_results, PluginAbi::V2).is_err());
+
+        let too_many_bulk = build_bulk_and_multivalue_module(V2_MAX_BULK_MEM_OPS + 1, 0);
+        assert!(validate(&too_many_bulk, PluginAbi::V2).is_err());
+    }
 }

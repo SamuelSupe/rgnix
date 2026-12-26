@@ -2902,7 +2902,7 @@ fn prop_inv_simd_fast_path_zero_false_negatives() {
         "ffuf/2.1",
         "feroxbuster",
         "masscan",
-        "hydra",
+        " hydra/",
         "wpscan",
     ] {
         for pad in 0..=32 {
@@ -6145,4 +6145,304 @@ fn crd_openapi_v3_has_no_yaml11_boolean_traps() {
         checked >= 2,
         "expected both RoutePolicy and SecurityPolicy CRDs"
     );
+}
+
+#[test]
+fn waf_hardcoded_bypass_regressions_sqli_overflow_body256k_headers_and_uploads() {
+    let mut pol = full_owasp_policy(DefenseMode::Enforce);
+    pol.waf.paranoia_level = 2;
+    pol.waf.body_inspect.max_bytes = crate::body::MAX_INSPECT_BYTES;
+    pol.waf.custom_rules.push(CustomRuleSpec {
+        id: "VP-AUTH-001".into(),
+        targets: vec!["header:Authorization".into()],
+        pattern: r"Bearer\s+leaked-secret".into(),
+        score: 20,
+        action: Some("block".into()),
+        ..Default::default()
+    });
+    pol.waf.custom_rules.push(CustomRuleSpec {
+        id: "VP-APIKEY-002".into(),
+        targets: vec!["header:X-API-Key".into()],
+        pattern: r"compromised-key".into(),
+        score: 20,
+        action: Some("block".into()),
+        ..Default::default()
+    });
+    pol.waf.custom_rules.push(CustomRuleSpec {
+        id: "VP-HOST-003".into(),
+        targets: vec!["header:Host".into()],
+        pattern: r"evil\.internal".into(),
+        score: 20,
+        action: Some("block".into()),
+        ..Default::default()
+    });
+    let compiled = pol.compile(Some("honeypot:8080".into()), None).unwrap();
+    let eval = |req: &RequestData| {
+        let tt = TaintTable::new(64);
+        crate::defense::evaluate(&compiled, "r1", req, None, &tt, Instant::now())
+    };
+
+    // P0 #1: >64 benign tokens before SQLi payload must NOT bypass WAF.
+    let sqli_q = format!("id=a'{}+OR+1%3D1--", "+%2B+0".repeat(35));
+    let v_sqli = eval(&make_req(
+        "203.0.113.10",
+        "GET",
+        "/api/items",
+        &sqli_q,
+        BTreeMap::new(),
+        None,
+    ));
+    assert!(
+        v_sqli.tags.contains("sqli") && v_sqli.effective_action != DefenseAction::Allow,
+        "P0 #1 SQLi >64 token bypass failed: score={}, hits={:?}",
+        v_sqli.effective_score,
+        v_sqli.hits
+    );
+
+    // P0 #2a: JSON >128 extracted fields triggers WAF-PROTO-001 AND catches trailing SQLi via raw fallback.
+    let mut json_pairs: Vec<String> = (0..65).map(|i| format!(r#""k{i}":"v{i}""#)).collect();
+    json_pairs.push(r#""q":"1' UNION SELECT password FROM users--""#.into());
+    let json_overflow_body = format!("{{{}}}", json_pairs.join(","));
+    let v_json = eval(&make_req(
+        "203.0.113.11",
+        "POST",
+        "/api/json",
+        "",
+        BTreeMap::from([("content-type".into(), "application/json".into())]),
+        Some(&json_overflow_body),
+    ));
+    assert!(
+        v_json.hits.iter().any(|h| h.id == "WAF-PROTO-001"),
+        "P0 #2 JSON overflow must emit WAF-PROTO-001: {:?}",
+        v_json.hits
+    );
+    assert!(
+        v_json.tags.contains("sqli"),
+        "P0 #2 JSON overflow raw fallback must catch trailing SQLi: {:?}",
+        v_json.hits
+    );
+
+    // P0 #2b: Cookie >128 parts triggers WAF-PROTO-001 AND catches trailing SQLi via raw fallback.
+    let mut cookies: Vec<String> = (0..130).map(|i| format!("c{i}=v{i}")).collect();
+    cookies.push("evil=1' UNION SELECT 1,2--".into());
+    let cookie_hdr = cookies.join("; ");
+    let v_cookie = eval(&make_req(
+        "203.0.113.12",
+        "GET",
+        "/api/cookie",
+        "",
+        BTreeMap::from([("cookie".into(), cookie_hdr)]),
+        None,
+    ));
+    assert!(
+        v_cookie.hits.iter().any(|h| h.id == "WAF-PROTO-001"),
+        "P0 #2 Cookie overflow must emit WAF-PROTO-001: {:?}",
+        v_cookie.hits
+    );
+    assert!(
+        v_cookie.tags.contains("sqli"),
+        "P0 #2 Cookie overflow raw fallback must catch trailing SQLi: {:?}",
+        v_cookie.hits
+    );
+
+    // P0 #2c: Multipart >128 dummy parts triggers WAF-PROTO-001 AND still catches trailing WAF-UPLOAD-001.
+    let mut mp = String::new();
+    for i in 0..70 {
+        mp.push_str(&format!(
+            "--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nval{i}\r\n"
+        ));
+    }
+    mp.push_str("--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\nContent-Type: text/plain\r\n\r\n<?php echo 1; ?>\r\n--B--\r\n");
+    let v_mp_ovf = eval(&make_req(
+        "203.0.113.13",
+        "POST",
+        "/upload",
+        "",
+        BTreeMap::from([(
+            "content-type".into(),
+            "multipart/form-data; boundary=B".into(),
+        )]),
+        Some(&mp),
+    ));
+    assert!(
+        v_mp_ovf.hits.iter().any(|h| h.id == "WAF-PROTO-001"),
+        "P0 #2 Multipart overflow must emit WAF-PROTO-001: {:?}",
+        v_mp_ovf.hits
+    );
+    assert!(
+        v_mp_ovf.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+        "P0 #2 Multipart overflow must still catch WAF-UPLOAD-001: {:?}",
+        v_mp_ovf.hits
+    );
+
+    // P0 #3: Body payloads placed past 64 KiB (within 256 KiB) MUST be caught across Raw XML, JSON fallback, and Multipart.
+    let pad_70k = " ".repeat(70 * 1024);
+    let xxe_200k = format!(
+        "<!--{}--><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>",
+        "A".repeat(120 * 1024)
+    );
+    let v_raw_big = eval(&make_req(
+        "203.0.113.14",
+        "POST",
+        "/api/xml",
+        "",
+        BTreeMap::from([("content-type".into(), "application/xml".into())]),
+        Some(&xxe_200k),
+    ));
+    assert!(
+        v_raw_big.tags.contains("xxe-ssti"),
+        "P0 #3 Raw XML past 64 KiB missed XXE: {:?}",
+        v_raw_big.hits
+    );
+
+    let mp_big = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n{pad_70k}\r\n--B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"backdoor.php\"\r\n\r\nbody\r\n--B--\r\n"
+    );
+    let v_mp_big = eval(&make_req(
+        "203.0.113.15",
+        "POST",
+        "/upload",
+        "",
+        BTreeMap::from([(
+            "content-type".into(),
+            "multipart/form-data; boundary=B".into(),
+        )]),
+        Some(&mp_big),
+    ));
+    assert!(
+        v_mp_big.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+        "P0 #3 Multipart past 64 KiB missed dangerous upload: {:?}",
+        v_mp_big.hits
+    );
+
+    let broken_json_big = format!(
+        "{{\"pad\":\"{}\",\"x\":\"1' UNION SELECT password FROM users--\"",
+        "a".repeat(90 * 1024)
+    );
+    let v_json_big = eval(&make_req(
+        "203.0.113.16",
+        "POST",
+        "/api/json",
+        "",
+        BTreeMap::from([("content-type".into(), "application/json".into())]),
+        Some(&broken_json_big),
+    ));
+    assert!(
+        v_json_big.tags.contains("sqli"),
+        "P0 #3 JSON raw fallback past 64 KiB missed SQLi: {:?}",
+        v_json_big.hits
+    );
+
+    // P0 #5: Header fast-path catches `1)XOR 1=1` and `1)LIKE 1=1` SQLi.
+    for hdr_payload in ["1)XOR 1=1", "1)LIKE 1=1"] {
+        let v_hdr = eval(&make_req(
+            "203.0.113.17",
+            "GET",
+            "/api/items",
+            "",
+            BTreeMap::from([("referer".into(), hdr_payload.into())]),
+            None,
+        ));
+        assert!(
+            v_hdr.tags.contains("sqli"),
+            "P0 #5 Header SQLi `{hdr_payload}` bypassed WAF: {:?}",
+            v_hdr.hits
+        );
+    }
+
+    // P1 #7: Custom rules on `header:Authorization`, `header:X-API-Key`, and `header:Host`
+    // fire automatically WITHOUT duplicating them into `waf.extraHeaders`.
+    let v_auth = eval(&make_req(
+        "203.0.113.18",
+        "GET",
+        "/api/private",
+        "",
+        BTreeMap::from([("authorization".into(), "Bearer leaked-secret".into())]),
+        None,
+    ));
+    assert_eq!(v_auth.effective_action, DefenseAction::Block);
+    assert!(v_auth.hits.iter().any(|h| h.id == "VP-AUTH-001"));
+
+    let v_key = eval(&make_req(
+        "203.0.113.19",
+        "GET",
+        "/api/private",
+        "",
+        BTreeMap::from([("x-api-key".into(), "compromised-key".into())]),
+        None,
+    ));
+    assert_eq!(v_key.effective_action, DefenseAction::Block);
+    assert!(v_key.hits.iter().any(|h| h.id == "VP-APIKEY-002"));
+
+    let mut host_req = make_req(
+        "203.0.113.20",
+        "GET",
+        "/api/private",
+        "",
+        BTreeMap::new(),
+        None,
+    );
+    host_req.host = "evil.internal".into();
+    let v_host = eval(&host_req);
+    assert_eq!(v_host.effective_action, DefenseAction::Block);
+    assert!(v_host.hits.iter().any(|h| h.id == "VP-HOST-003"));
+
+    // P2 #16: Ory Hydra & benign uploads allowed; THC-Hydra & custom dangerousUploadExts enforced.
+    let v_ory = eval(&make_req(
+        "203.0.113.21",
+        "GET",
+        "/oauth2/token",
+        "",
+        BTreeMap::from([("user-agent".into(), "ory-hydra/2.2.0".into())]),
+        None,
+    ));
+    assert_eq!(v_ory.effective_action, DefenseAction::Allow);
+    assert!(!v_ory.tags.contains("scanner"));
+
+    let v_thc = eval(&make_req(
+        "203.0.113.22",
+        "GET",
+        "/login",
+        "",
+        BTreeMap::from([("user-agent".into(), "THC-Hydra/9.5".into())]),
+        None,
+    ));
+    assert!(v_thc.tags.contains("scanner"));
+
+    let benign_cert_mp = "--B\r\nContent-Disposition: form-data; name=\"cert\"; filename=\"client.cer\"\r\n\r\nCERT\r\n--B--\r\n";
+    let v_cer = eval(&make_req(
+        "203.0.113.23",
+        "POST",
+        "/certs",
+        "",
+        BTreeMap::from([(
+            "content-type".into(),
+            "multipart/form-data; boundary=B".into(),
+        )]),
+        Some(benign_cert_mp),
+    ));
+    assert_eq!(v_cer.effective_action, DefenseAction::Allow);
+
+    let mut custom_ext_pol = full_owasp_policy(DefenseMode::Enforce);
+    custom_ext_pol.waf.dangerous_upload_exts = Some(vec!["cer".into(), "php".into()]);
+    let compiled_cer = custom_ext_pol.compile(None, None).unwrap();
+    let v_cer_blocked = crate::defense::evaluate(
+        &compiled_cer,
+        "r1",
+        &make_req(
+            "203.0.113.24",
+            "POST",
+            "/certs",
+            "",
+            BTreeMap::from([(
+                "content-type".into(),
+                "multipart/form-data; boundary=B".into(),
+            )]),
+            Some(benign_cert_mp),
+        ),
+        None,
+        &TaintTable::new(64),
+        Instant::now(),
+    );
+    assert!(v_cer_blocked.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"));
 }
