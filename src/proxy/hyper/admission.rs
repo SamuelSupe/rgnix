@@ -376,46 +376,7 @@ pub(super) fn test_telemetry() -> Arc<Telemetry> {
 
 #[cfg(test)]
 pub(super) fn test_limits() -> Limits {
-    Limits {
-        engine: crate::runtime::EngineOptions {
-            engine: Some(crate::runtime::Engine::Hyper),
-        },
-        hyper_max_connections: 1024,
-        hyper_max_connections_per_ip: 0,
-        hyper_max_connections_per_listener: 0,
-        hyper_max_handshakes: 0,
-        hyper_max_handshakes_per_ip: 0,
-        hyper_worker_stall_timeout_seconds: 5,
-        hyper_wakeup_probe: false,
-        #[cfg(feature = "http3")]
-        hyper_http3: false,
-        drain_file: None,
-        shutdown_grace_seconds: 5,
-        shutdown_timeout_seconds: 25,
-        report_replicas: false,
-        tenant_policy_file: None,
-        rollout_metrics_file: None,
-        threads: 1,
-        upstream_keepalive_pool_size: 16,
-        max_inflight: 64,
-        max_upload_temp_bytes: 0,
-        max_plugin_instances: 8,
-        upstream_max_fails: 1,
-        upstream_fail_timeout_secs: 60,
-        require_pqc: false,
-        io_uring: crate::io_uring::Mode::Auto,
-        io_uring_entries: 1024,
-        io_uring_net: crate::io_uring::Mode::Off,
-        io_uring_buf_ring_entries: 256,
-        io_uring_send_zc: false,
-        max_tarpit_concurrent: crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
-        taint_table_capacity: crate::defense::taint::DEFAULT_TAINT_CAPACITY,
-        defense_gossip_bind: None,
-        defense_gossip_port: crate::defense::gossip::DEFAULT_GOSSIP_PORT,
-        defense_gossip_peers: vec![],
-        defense_gossip_secret_file: None,
-        ebpf: crate::xdp::handoff::EbpfHandoffArgs::default(),
-    }
+    Limits::for_test()
 }
 
 #[cfg(test)]
