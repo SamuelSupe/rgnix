@@ -439,33 +439,41 @@ async fn cache_bypass_headers_global_spool_limit_and_compression_invariants() {
     assert!(proxy::hyper::cache::has_bypass_request_headers(&h_pragma));
 
     // Global spool limit bounds total disk spill and releases upon drop.
-    let dir = tempfile::tempdir().unwrap();
-    let prev_limit = proxy::hyper::buffering::set_global_spool_limit_for_test(4096);
-    let policy = CachePolicy {
-        buffering: true,
-        buffers: 1,
-        buffer_size: 16,
-        max_temp_file_size: 64 * 1024,
-        temp_path: dir.path().to_path_buf(),
-        ..Default::default()
-    };
-    let stream = futures::stream::iter(vec![
-        Ok::<_, proxy::hyper::body::BoxError>(Frame::data(Bytes::from(vec![b'a'; 1024]))),
-        Ok(Frame::data(Bytes::from(vec![b'b'; 1024]))),
-    ]);
-    let resp = Response::new(proxy::hyper::body::Payload::Stream(Box::pin(
-        StreamBody::new(stream),
-    )));
-    let wrapped = proxy::hyper::buffering::wrap(resp, &policy, Duration::from_secs(5), None, None);
-    let body = wrapped.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body.len(), 2048);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(
-        proxy::hyper::buffering::global_spool_used_for_test(),
-        0,
-        "global spool bytes must be reclaimed after response body finishes"
-    );
-    proxy::hyper::buffering::set_global_spool_limit_for_test(prev_limit);
+    {
+        let _spool_guard =
+            proxy::hyper::buffering::override_global_spool_limit_for_test(4096).await;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = CachePolicy {
+            buffering: true,
+            buffers: 1,
+            buffer_size: 16,
+            max_temp_file_size: 64 * 1024,
+            temp_path: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let stream = futures::stream::iter(vec![
+            Ok::<_, proxy::hyper::body::BoxError>(Frame::data(Bytes::from(vec![b'a'; 1024]))),
+            Ok(Frame::data(Bytes::from(vec![b'b'; 1024]))),
+        ]);
+        let resp = Response::new(proxy::hyper::body::Payload::Stream(Box::pin(
+            StreamBody::new(stream),
+        )));
+        let wrapped =
+            proxy::hyper::buffering::wrap(resp, &policy, Duration::from_secs(5), None, None);
+        let body = wrapped.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), 2048);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while proxy::hyper::buffering::global_spool_used_for_test() != 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            proxy::hyper::buffering::global_spool_used_for_test(),
+            0,
+            "global spool bytes must be reclaimed after response body finishes"
+        );
+    }
 
     // Compression invariants: CONNECT skipped, no-transform respected, identity q-value, 304 metadata.
     let comp_policy = compression::Compression {

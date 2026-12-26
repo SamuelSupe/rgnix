@@ -23,8 +23,51 @@ static GLOBAL_SPOOL_USED: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_SPOOL_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_MAX_GLOBAL_RESPONSE_SPOOL);
 
 #[cfg(test)]
-pub(crate) fn set_global_spool_limit_for_test(limit: u64) -> u64 {
-    GLOBAL_SPOOL_LIMIT.swap(limit, Ordering::AcqRel)
+static GLOBAL_SPOOL_TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+#[cfg(test)]
+pub(crate) async fn lock_global_spool_shared_for_test() -> tokio::sync::RwLockReadGuard<'static, ()>
+{
+    GLOBAL_SPOOL_TEST_LOCK.read().await
+}
+
+#[cfg(test)]
+async fn wait_global_spool_idle_for_test() {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while GLOBAL_SPOOL_USED.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_global_spool_exclusive_for_test()
+-> tokio::sync::RwLockWriteGuard<'static, ()> {
+    let lock = GLOBAL_SPOOL_TEST_LOCK.write().await;
+    wait_global_spool_idle_for_test().await;
+    lock
+}
+
+#[cfg(test)]
+pub(crate) struct GlobalSpoolLimitGuard {
+    prev_limit: u64,
+    _lock: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for GlobalSpoolLimitGuard {
+    fn drop(&mut self) {
+        GLOBAL_SPOOL_LIMIT.swap(self.prev_limit, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn override_global_spool_limit_for_test(limit: u64) -> GlobalSpoolLimitGuard {
+    let lock = lock_global_spool_exclusive_for_test().await;
+    let prev_limit = GLOBAL_SPOOL_LIMIT.swap(limit, Ordering::AcqRel);
+    GlobalSpoolLimitGuard {
+        prev_limit,
+        _lock: lock,
+    }
 }
 
 #[cfg(test)]
@@ -872,6 +915,7 @@ mod tests {
     use http_body_util::{Full, StreamBody};
     #[tokio::test]
     async fn mixed_memory_and_disk_preserve_order_at_an_unaligned_spool_limit() {
+        let _spool_lock = lock_global_spool_shared_for_test().await;
         let directory = tempfile::tempdir().unwrap();
         let policy = crate::cache::Policy {
             buffers: 2,
@@ -897,6 +941,7 @@ mod tests {
     }
     #[tokio::test]
     async fn disk_spill_is_bounded_and_cancelled_consumers_release_it() {
+        let _spool_lock = lock_global_spool_shared_for_test().await;
         let directory = tempfile::tempdir().unwrap();
         let policy = crate::cache::Policy {
             buffers: 2,
@@ -934,6 +979,7 @@ mod tests {
     }
     #[tokio::test]
     async fn cache_publication_precedes_the_last_content_length_frame() {
+        let _spool_lock = lock_global_spool_shared_for_test().await;
         let directory = tempfile::tempdir().unwrap();
         let config = crate::cache::ZoneConfig {
             name: "test".into(),
@@ -980,6 +1026,7 @@ mod tests {
     }
     #[tokio::test]
     async fn buffered_reader_obeys_an_absolute_deadline_during_upstream_waits() {
+        let _spool_lock = lock_global_spool_shared_for_test().await;
         let stream = futures::stream::pending::<Result<Frame<Bytes>, BoxError>>();
         let response = wrap(
             Response::new(Payload::Stream(Box::pin(StreamBody::new(stream)))),
@@ -1006,6 +1053,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            let _spool_lock = lock_global_spool_exclusive_for_test().await;
             let directory = tempfile::tempdir().unwrap();
             let policy = crate::cache::Policy {
                 buffers: 1,

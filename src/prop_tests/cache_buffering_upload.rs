@@ -430,6 +430,7 @@ async fn prop_b40_b43_cache_zone_vary_eviction_and_buffering_async() {
     }
 
     // B43: buffering::wrap preserves exact byte order across random splits & disk spill.
+    let _spool_lock = buffering::lock_global_spool_shared_for_test().await;
     let buf_dir = tempfile::tempdir().unwrap();
     let policy = CachePolicy {
         buffering: true,

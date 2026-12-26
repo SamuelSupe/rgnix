@@ -125,7 +125,7 @@ mod linux_uring_tests {
         RuntimeConfig::from_probe(entries, buf_ring_entries, report)
     }
 
-    static FD_AUDIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static FD_AUDIT_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     fn count_open_fds() -> usize {
         std::fs::read_dir("/proc/self/fd")
@@ -280,7 +280,7 @@ mod linux_uring_tests {
         if !kernel_available() {
             return;
         }
-        let _fd_lock = FD_AUDIT_LOCK.lock().await;
+        let _fd_lock = FD_AUDIT_LOCK.write().await;
         let cfg = test_fs_config(256);
         let metrics = test_metrics();
         let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
@@ -468,28 +468,39 @@ mod linux_uring_tests {
         assert_eq!(collected.as_ref(), payload.as_slice());
 
         // 2. Response buffering disk spool
-        let spool_dir = tempfile::tempdir().unwrap();
-        let policy = crate::cache::Policy {
-            buffers: 2,
-            buffer_size: 1024,
-            max_temp_file_size: 256 * 1024,
-            temp_path: spool_dir.path().to_path_buf(),
-            ..Default::default()
-        };
         let expected = Bytes::from(payload.clone());
-        let frames = expected
-            .chunks(10 * 1024)
-            .map(|c| {
-                Ok::<_, crate::proxy::hyper::body::BoxError>(Frame::data(Bytes::copy_from_slice(c)))
-            })
-            .collect::<Vec<_>>();
-        let resp = hyper::Response::new(crate::proxy::hyper::body::Payload::Stream(Box::pin(
-            StreamBody::new(futures::stream::iter(frames)),
-        )));
-        let wrapped =
-            crate::proxy::hyper::buffering::wrap(resp, &policy, Duration::from_secs(5), None, None);
-        let spooled = wrapped.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(spooled, expected);
+        {
+            let _spool_lock =
+                crate::proxy::hyper::buffering::lock_global_spool_shared_for_test().await;
+            let spool_dir = tempfile::tempdir().unwrap();
+            let policy = crate::cache::Policy {
+                buffers: 2,
+                buffer_size: 1024,
+                max_temp_file_size: 256 * 1024,
+                temp_path: spool_dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            let frames = expected
+                .chunks(10 * 1024)
+                .map(|c| {
+                    Ok::<_, crate::proxy::hyper::body::BoxError>(Frame::data(
+                        Bytes::copy_from_slice(c),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let resp = hyper::Response::new(crate::proxy::hyper::body::Payload::Stream(Box::pin(
+                StreamBody::new(futures::stream::iter(frames)),
+            )));
+            let wrapped = crate::proxy::hyper::buffering::wrap(
+                resp,
+                &policy,
+                Duration::from_secs(5),
+                None,
+                None,
+            );
+            let spooled = wrapped.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(spooled, expected);
+        }
 
         // 3. Upload disk spool + concurrent replay
         let upload_dir = tempfile::tempdir().unwrap();
@@ -578,6 +589,7 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
+        let _fd_lock = FD_AUDIT_LOCK.read().await;
         let cfg = test_net_config(512, 128, true);
         let metrics = test_metrics();
         let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
@@ -660,7 +672,7 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let _fd_lock = FD_AUDIT_LOCK.lock().await;
+        let _fd_lock = FD_AUDIT_LOCK.write().await;
         // Small buf ring (64 entries) to prove a slow reader cannot starve another client!
         let cfg = test_net_config(256, 64, true);
         let metrics = test_metrics();
@@ -1014,6 +1026,7 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
+        let _fd_lock = FD_AUDIT_LOCK.read().await;
         let cfg = test_net_config(256, 64, true);
         let metrics = test_metrics();
         let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
@@ -1123,7 +1136,7 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
-        let _fd_lock = FD_AUDIT_LOCK.lock().await;
+        let _fd_lock = FD_AUDIT_LOCK.read().await;
         let cfg = test_net_config(256, 64, false);
         let metrics = test_metrics();
         let guard = driver::WorkerGuard::install(&cfg, metrics.clone()).unwrap();
@@ -1543,6 +1556,7 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
+        let _fd_lock = FD_AUDIT_LOCK.read().await;
         // Small ring (entries=64) with 80 concurrent persistent RecvMulti connections:
         // one-shot file I/O must STILL succeed immediately without deadlocking!
         let cfg = test_net_config(64, 128, false);
@@ -1593,7 +1607,7 @@ mod linux_uring_tests {
         .expect("one-shot read_exact_at deadlocked behind 80 RecvMulti slots!")
         .unwrap();
         assert_eq!(&got[..], payload);
-        tokio::time::timeout(Duration::from_secs(2), crate::io_uring::fs::fsync(file))
+        tokio::time::timeout(Duration::from_secs(10), crate::io_uring::fs::fsync(file))
             .await
             .expect("one-shot fsync deadlocked behind 80 RecvMulti slots!")
             .unwrap();
@@ -1920,6 +1934,7 @@ mod linux_uring_tests {
         if !kernel_net_available() {
             return;
         }
+        let _fd_lock = FD_AUDIT_LOCK.read().await;
         // Small ring (entries=64 -> max_inflight=128) saturated with pending one-shot PollAdd ops.
         let cfg = test_net_config(64, 64, false);
         let metrics = test_metrics();

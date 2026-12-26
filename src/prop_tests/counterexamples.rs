@@ -1191,6 +1191,7 @@ async fn ce12_empty_frame_cannot_preempt_cache_publish_and_range_rejects_plus_si
         .header(header::CONTENT_LENGTH, payload.len())
         .body(Payload::Stream(Box::pin(StreamBody::new(stream))))
         .unwrap();
+    let _spool_lock = buffering::lock_global_spool_shared_for_test().await;
     let mut response = buffering::wrap(
         response,
         &policy,
