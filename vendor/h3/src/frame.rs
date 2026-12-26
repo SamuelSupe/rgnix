@@ -727,4 +727,81 @@ mod tests {
             Err(FrameStreamError::Proto(FrameProtocolError::Malformed))
         );
     }
+
+    #[test]
+    fn complete_malformed_control_frames_never_stall_decoder() {
+        // Regression for Z3 CE-PROXY-8: complete frames whose declared payload is too short
+        // to decode their inner varint (empty or truncated varint) MUST return Malformed
+        // immediately rather than Incomplete (which previously wedged FrameDecoder forever).
+        let cases: &[(&str, &[u8])] = &[
+            ("empty GOAWAY", &[0x07, 0x00]),
+            ("truncated varint GOAWAY", &[0x07, 0x01, 0x40]),
+            ("empty CANCEL_PUSH", &[0x03, 0x00]),
+            ("truncated varint CANCEL_PUSH", &[0x03, 0x01, 0x80]),
+            ("empty MAX_PUSH_ID", &[0x0d, 0x00]),
+            ("truncated varint MAX_PUSH_ID", &[0x0d, 0x01, 0x40]),
+            ("empty PUSH_PROMISE", &[0x05, 0x00]),
+            ("truncated varint PUSH_PROMISE", &[0x05, 0x01, 0x40]),
+            ("empty PRIORITY_UPDATE", &[0x80, 0x0f, 0x07, 0x00, 0x00]),
+        ];
+        for (name, wire) in cases {
+            let mut buf = BufList::from(Bytes::copy_from_slice(wire));
+            let mut decoder = FrameDecoder::default();
+            assert_matches!(
+                decoder.decode(&mut buf),
+                Err(FrameStreamError::Proto(FrameProtocolError::Malformed)),
+                "case `{name}` must fail with Malformed, never Incomplete/None"
+            );
+            // Even when followed by another valid frame, decoder must fail immediately.
+            let mut combined = BytesMut::from(*wire);
+            Frame::Data(Bytes::from_static(b"hi")).encode_with_payload(&mut combined);
+            let mut buf2 = BufList::from(combined);
+            let mut decoder2 = FrameDecoder::default();
+            assert_matches!(
+                decoder2.decode(&mut buf2),
+                Err(FrameStreamError::Proto(FrameProtocolError::Malformed)),
+                "case `{name}` with trailing frame must not wedge decoder"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_chunk_split_invariance_across_frame_types() {
+        use crate::proto::varint::BufMutExt as _;
+        let mut wire = BytesMut::new();
+        Frame::<Bytes>::Settings(crate::proto::frame::Settings::default()).encode(&mut wire);
+        // 4-byte PRIORITY_UPDATE_REQUEST frame type (tests multi-byte header_len in Incomplete).
+        FrameType::PRIORITY_UPDATE_REQUEST.encode(&mut wire);
+        wire.write_var(4);
+        wire.put_slice(&[0x04, b'u', b'=', b'2']);
+        Frame::headers(&b"header-block"[..]).encode_with_payload(&mut wire);
+        Frame::<Bytes>::Goaway(VarInt::from_u32(8)).encode(&mut wire);
+        let raw = wire.freeze();
+
+        // Feed byte-by-byte and at every 2-byte split: decoded sequence must be identical.
+        for chunk_size in [1usize, 2, 3, 5, raw.len()] {
+            let mut buf = BufList::new();
+            let mut decoder = FrameDecoder::default();
+            let mut decoded_kinds = Vec::new();
+            for chunk in raw.chunks(chunk_size) {
+                buf.push(Bytes::copy_from_slice(chunk));
+                while let Some(frame) = decoder.decode(&mut buf).unwrap() {
+                    let kind = match frame {
+                        Frame::Settings(_) => "settings",
+                        Frame::PriorityUpdate { .. } => "priority",
+                        Frame::Headers(_) => "headers",
+                        Frame::Goaway(_) => "goaway",
+                        _ => "other",
+                    };
+                    decoded_kinds.push(kind);
+                }
+            }
+            assert!(!buf.has_remaining(), "chunk_size={chunk_size}");
+            assert_eq!(
+                decoded_kinds,
+                vec!["settings", "priority", "headers", "goaway"],
+                "chunk_size={chunk_size}"
+            );
+        }
+    }
 }

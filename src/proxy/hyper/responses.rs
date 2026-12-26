@@ -261,30 +261,41 @@ pub(super) async fn file(
         }
         None => ctx.request.path.clone(),
     };
-    let open_path = path.clone();
     let prefetch = !sendfile
         && ctx.request.method == "GET"
         && !["range", "if-none-match", "if-modified-since"]
             .iter()
             .any(|name| ctx.request.headers.contains_key(name));
-    let (opened, initial) = tokio::task::spawn_blocking(move || {
-        let mut opened =
-            static_files::open_route(&route.settings, &open_path, route.matcher.path())?;
-        let initial = if prefetch
-            && let static_files::Opened::File(file) = &mut opened
-            && file.length <= 65536
-        {
-            let mut buffer = vec![0; file.length as usize];
-            std::io::Read::read_exact(&mut file.file, &mut buffer)?;
-            Some(Bytes::from(buffer))
-        } else {
-            None
-        };
-        Ok::<_, std::io::Error>((opened, initial))
-    })
-    .await
-    .map_err(|e| error(500, e.to_string()))?
-    .map_err(|_| error(500, "file access failed"))?;
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    let uring_res =
+        static_files::try_open_route_uring(&route.settings, &path, route.matcher.path(), prefetch)
+            .await;
+    #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+    let uring_res: Option<std::io::Result<(static_files::Opened, Option<Bytes>)>> = None;
+    let (opened, initial) = match uring_res {
+        Some(res) => res.map_err(|_| error(500, "file access failed"))?,
+        None => {
+            let open_path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut opened =
+                    static_files::open_route(&route.settings, &open_path, route.matcher.path())?;
+                let initial = if prefetch
+                    && let static_files::Opened::File(file) = &mut opened
+                    && file.length <= 65536
+                {
+                    let mut buffer = vec![0; file.length as usize];
+                    std::io::Read::read_exact(&mut file.file, &mut buffer)?;
+                    Some(Bytes::from(buffer))
+                } else {
+                    None
+                };
+                Ok::<_, std::io::Error>((opened, initial))
+            })
+            .await
+            .map_err(|e| error(500, e.to_string()))?
+            .map_err(|_| error(500, "file access failed"))?
+        }
+    };
     let query = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
     let file = match opened_non_file_reply(opened, &path, Some(query)) {
         Ok(file) => file,

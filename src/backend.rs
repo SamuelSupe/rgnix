@@ -179,6 +179,16 @@ pub struct BackendTags {
 
 const DNS_STALE_GRACE: Duration = Duration::from_secs(60);
 
+#[inline]
+pub(crate) fn dns_stale_expired(
+    valid_until: Instant,
+    first_failure: Instant,
+    finished: Instant,
+) -> bool {
+    let grace_start = valid_until.max(first_failure);
+    finished.saturating_duration_since(grace_start) > DNS_STALE_GRACE
+}
+
 #[derive(Clone, Debug)]
 struct DnsOriginCache {
     addrs: Vec<SocketAddr>,
@@ -807,10 +817,12 @@ impl Backend {
                     continue;
                 };
                 let first_failure = *entry.first_failure_at.get_or_insert(finished);
-                let stale_elapsed = finished
-                    .saturating_duration_since(entry.valid_until)
-                    .max(finished.saturating_duration_since(first_failure));
-                if stale_elapsed > DNS_STALE_GRACE {
+                // Measure the 60s stale grace window from `max(valid_until, first_failure)` so:
+                // (a) a record is never evicted before its valid DNS TTL expires (e.g. when a
+                //     co-located short-TTL origin triggers early refreshes), and
+                // (b) a first-time failure after startup or delayed maintenance always gets
+                //     a full 60s recovery grace window instead of wiping endpoints immediately.
+                if dns_stale_expired(entry.valid_until, first_failure, finished) {
                     pool.dns_origins.remove(&idx);
                     continue;
                 }

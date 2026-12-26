@@ -551,3 +551,291 @@ async fn prop_b47_b49_upload_replay_and_retry_policy() {
     assert!(!rp.failed_status(200) && !rp.failed_status(404));
     let _ = Full::new(Bytes::new());
 }
+
+#[test]
+fn prop_cache_storage_state_machine_conservation_and_fill_ordering() {
+    #[derive(Clone, Debug)]
+    enum CacheOp {
+        BeginFill { key: u8, ns: u8 },
+        Write { slot: usize, len: usize },
+        Finish { slot: usize },
+        Cancel { slot: usize },
+        LookupHold { key: u8, ns: u8 },
+        DropLease { slot: usize },
+        Invalidate { key: u8, ns: u8 },
+        InvalidateResource { res: u8 },
+        ShrinkMaxSize { max_kib: u64 },
+    }
+    impl Shrink for CacheOp {}
+
+    #[derive(Clone, Debug)]
+    struct CacheTrace {
+        max_kib: u64,
+        ops: Vec<CacheOp>,
+    }
+    impl Shrink for CacheTrace {
+        fn shrink(&self) -> Vec<Self> {
+            self.ops
+                .shrink()
+                .into_iter()
+                .map(|ops| Self {
+                    max_kib: self.max_kib,
+                    ops,
+                })
+                .collect()
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Shrinking randomized state-machine model check over real `cache::Zone`:
+    // verifies exact byte conservation (`used`, `index_used`, `ram_used`, `lru`,
+    // `by_resource`), zero underflow/leak on Drop/Cancel, zero cross-namespace
+    // leakage, monotonic fill ordering, and `update_config` shrink with active fills.
+    forall(
+        "cache_storage_state_machine",
+        cases(32).max(16),
+        |rng: &mut Rng| {
+            let max_kib = rng.range_u64(32, 128);
+            let n_ops = rng.range_usize(8, 36);
+            let ops = (0..n_ops)
+                .map(|_| match rng.next_usize(9) {
+                    0 => CacheOp::BeginFill {
+                        key: rng.next_usize(4) as u8,
+                        ns: rng.next_usize(2) as u8,
+                    },
+                    1 => CacheOp::Write {
+                        slot: rng.next_usize(4),
+                        len: rng.range_usize(1, 20 * 1024),
+                    },
+                    2 => CacheOp::Finish {
+                        slot: rng.next_usize(4),
+                    },
+                    3 => CacheOp::Cancel {
+                        slot: rng.next_usize(4),
+                    },
+                    4 => CacheOp::LookupHold {
+                        key: rng.next_usize(4) as u8,
+                        ns: rng.next_usize(2) as u8,
+                    },
+                    5 => CacheOp::DropLease {
+                        slot: rng.next_usize(4),
+                    },
+                    6 => CacheOp::Invalidate {
+                        key: rng.next_usize(4) as u8,
+                        ns: rng.next_usize(2) as u8,
+                    },
+                    7 => CacheOp::InvalidateResource {
+                        res: rng.next_usize(4) as u8,
+                    },
+                    _ => CacheOp::ShrinkMaxSize {
+                        max_kib: rng.range_u64(24, 128),
+                    },
+                })
+                .collect();
+            CacheTrace { max_kib, ops }
+        },
+        |trace| {
+            rt.block_on(async {
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let mut cfg = ZoneConfig {
+                    name: "sm".into(),
+                    path: dir.path().join("z"),
+                    keys_size: 64 * 1024,
+                    max_size: trace.max_kib * 1024,
+                    inactive: Duration::from_secs(60),
+                    levels: vec![1],
+                };
+                let zone = Zone::open(&cfg).map_err(|e| e.to_string())?;
+                let mut policy = CachePolicy::default();
+                policy.valid.insert(200, Duration::from_secs(60));
+                let empty_hdrs = HeaderMap::new();
+
+                let scoped_key = |ns: u8, key: u8| cache::digest(&format!("ns{ns}\0/k{key}"));
+                let res_digest = |ns: u8, key: u8| cache::digest(&format!("res\0ns{ns}\0/k{key}"));
+
+                let mut writers: Vec<(u64, u8, u8, cache::Writer)> = Vec::new();
+                let mut leases: Vec<cache::Hit> = Vec::new();
+                let mut fill_seq = 0u64;
+                // Track highest published fill sequence per (ns, key) to verify monotonic ordering.
+                let mut latest_version: BTreeMap<(u8, u8), u64> = BTreeMap::new();
+
+                for op in &trace.ops {
+                    match *op {
+                        CacheOp::BeginFill { key, ns } => {
+                            let k = scoped_key(ns, key);
+                            let mut meta = cache::metadata(&policy, k, &empty_hdrs, 200, &empty_hdrs)
+                                .unwrap();
+                            meta.resource = Some(res_digest(ns, key));
+                            meta.client_resource = Some(res_digest(ns, key));
+                            let token = zone.begin_fill();
+                            fill_seq += 1;
+                            let tag = fill_seq;
+                            if let Ok(mut w) = zone.writer_with_fill(meta, None, Some(token)).await {
+                                // Prefix body with 8-byte monotonic tag + ns byte for leakage check.
+                                let mut hdr_bytes = [0u8; 9];
+                                hdr_bytes[..8].copy_from_slice(&tag.to_le_bytes());
+                                hdr_bytes[8] = ns;
+                                if w.write(&hdr_bytes).await.is_ok() {
+                                    writers.push((tag, ns, key, w));
+                                }
+                            }
+                        }
+                        CacheOp::Write { slot, len } => {
+                            if !writers.is_empty() {
+                                let idx = slot % writers.len();
+                                let payload = vec![writers[idx].1; len];
+                                let _ = writers[idx].3.write(&payload).await;
+                            }
+                        }
+                        CacheOp::Finish { slot } => {
+                            if !writers.is_empty() {
+                                let idx = slot % writers.len();
+                                let (tag, ns, key, w) = writers.swap_remove(idx);
+                                if w.finish().await.is_ok() {
+                                    let entry = latest_version.entry((ns, key)).or_insert(0);
+                                    if tag > *entry {
+                                        *entry = tag;
+                                    }
+                                    // Verify if cached entry is visible, its namespace matches and
+                                    // its fill order never regressed below an already-published version.
+                                    if let Some((_, hit)) =
+                                        zone.lookup_in_memory(&scoped_key(ns, key), &empty_hdrs)
+                                        && hit.body.len() >= 9
+                                    {
+                                        let stored_tag =
+                                            u64::from_le_bytes(hit.body[..8].try_into().unwrap());
+                                        let stored_ns = hit.body[8];
+                                        if stored_ns != ns {
+                                            return Err(format!(
+                                                "cross-namespace leakage: expected ns={ns}, got ns={stored_ns}"
+                                            ));
+                                        }
+                                        if stored_tag < *entry {
+                                            return Err(format!(
+                                                "fill order regressed for ({ns},{key}): stored={stored_tag} < latest={}",
+                                                *entry
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CacheOp::Cancel { slot } => {
+                            if !writers.is_empty() {
+                                writers.swap_remove(slot % writers.len());
+                            }
+                        }
+                        CacheOp::LookupHold { key, ns } => {
+                            if let Some(hit) = zone.lookup(&scoped_key(ns, key), &empty_hdrs).await
+                            {
+                                leases.push(hit);
+                            }
+                        }
+                        CacheOp::DropLease { slot } => {
+                            if !leases.is_empty() {
+                                leases.swap_remove(slot % leases.len());
+                            }
+                        }
+                        CacheOp::Invalidate { key, ns } => {
+                            zone.invalidate(&scoped_key(ns, key));
+                        }
+                        CacheOp::InvalidateResource { res } => {
+                            zone.invalidate_resource(&res_digest(res & 1, res >> 1));
+                        }
+                        CacheOp::ShrinkMaxSize { max_kib } => {
+                            cfg.max_size = max_kib * 1024;
+                            zone.update_config(&cfg);
+                        }
+                    }
+                    zone.test_assert_invariants()?;
+                }
+                // After all writers and leases drop, `reserved` MUST return to exact 0.
+                writers.clear();
+                leases.clear();
+                let (_, reserved) = zone.test_budget();
+                if reserved != 0 {
+                    return Err(format!("leaked FillReservation bytes: reserved={reserved}"));
+                }
+                zone.test_assert_invariants()?;
+                Ok(())
+            })
+        },
+    );
+}
+
+#[test]
+fn prop_backend_dns_stale_grace_arithmetic_invariants() {
+    use crate::backend::dns_stale_expired;
+    use std::time::Instant;
+
+    #[derive(Clone, Debug)]
+    struct DnsGraceCase {
+        ttl_s: u64,
+        first_fail_s: u64,
+        now_s: u64,
+    }
+    impl Shrink for DnsGraceCase {
+        fn shrink(&self) -> Vec<Self> {
+            let mut out = Vec::new();
+            if self.ttl_s > 0 {
+                out.push(Self {
+                    ttl_s: self.ttl_s / 2,
+                    ..*self
+                });
+            }
+            if self.now_s > self.first_fail_s {
+                out.push(Self {
+                    now_s: self.first_fail_s + (self.now_s - self.first_fail_s) / 2,
+                    ..*self
+                });
+            }
+            out
+        }
+    }
+
+    forall(
+        "backend_dns_stale_grace",
+        cases(512),
+        |rng: &mut Rng| {
+            let ttl_s = rng.range_u64(0, 600);
+            let first_fail_s = rng.range_u64(0, 700);
+            let now_s = first_fail_s + rng.range_u64(0, 200);
+            DnsGraceCase {
+                ttl_s,
+                first_fail_s,
+                now_s,
+            }
+        },
+        |case| {
+            let origin = Instant::now();
+            let valid_until = origin + Duration::from_secs(case.ttl_s);
+            let first_failure = origin + Duration::from_secs(case.first_fail_s);
+            let finished = origin + Duration::from_secs(case.now_s);
+            let expired = dns_stale_expired(valid_until, first_failure, finished);
+            // Invariant 1: Never expire while TTL is still valid (`now_s <= ttl_s`).
+            if case.now_s <= case.ttl_s && expired {
+                return Err(format!("expired while TTL valid: {case:?}"));
+            }
+            // Invariant 2: Always grant at least 60s grace after first observed failure.
+            if case.now_s <= case.first_fail_s + 60 && expired {
+                return Err(format!("expired within 60s of first failure: {case:?}"));
+            }
+            // Invariant 3: Always grant at least 60s grace past TTL expiry.
+            if case.now_s <= case.ttl_s + 60 && expired {
+                return Err(format!("expired within 60s of valid_until: {case:?}"));
+            }
+            // Invariant 4: Once strictly > 60s past BOTH valid_until and first_failure, MUST expire.
+            let should_expire = case.now_s > case.ttl_s.max(case.first_fail_s) + 60;
+            if expired != should_expire {
+                return Err(format!(
+                    "expected expired={should_expire}, got {expired} for {case:?}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}

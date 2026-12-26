@@ -39,7 +39,66 @@ pub(super) enum Decision {
     Forward(Option<Session>),
 }
 
+#[inline]
+fn cache_control_bypasses(v: &http::HeaderValue) -> bool {
+    // Fail closed on non-UTF-8 Cache-Control values and parse directives on raw bytes.
+    if v.to_str().is_err() {
+        return true;
+    }
+    v.as_bytes().split(|&b| b == b',').any(|part| {
+        let mut iter = part.splitn(2, |&b| b == b'=');
+        let directive = iter.next().unwrap_or(b"").trim_ascii();
+        if directive.eq_ignore_ascii_case(b"no-cache")
+            || directive.eq_ignore_ascii_case(b"no-store")
+            || directive.eq_ignore_ascii_case(b"min-fresh")
+        {
+            return true;
+        }
+        if directive.eq_ignore_ascii_case(b"max-age")
+            && let Some(val) = iter.next()
+        {
+            let val = val.trim_ascii();
+            let val = val
+                .strip_prefix(b"\"")
+                .and_then(|s| s.strip_suffix(b"\""))
+                .unwrap_or(val);
+            if val == b"0" {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+#[inline]
+fn pragma_bypasses(v: &http::HeaderValue) -> bool {
+    v.as_bytes()
+        .split(|&b| b == b',')
+        .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"no-cache"))
+}
+
 pub(crate) fn has_bypass_request_headers(headers: &HeaderMap) -> bool {
+    if headers.len() <= 16 {
+        return headers.iter().any(|(name, value)| {
+            if *name == header::AUTHORIZATION
+                || *name == header::COOKIE
+                || *name == header::RANGE
+                || *name == header::IF_RANGE
+                || *name == header::IF_NONE_MATCH
+                || *name == header::IF_MODIFIED_SINCE
+                || *name == header::IF_MATCH
+                || *name == header::IF_UNMODIFIED_SINCE
+            {
+                true
+            } else if *name == header::CACHE_CONTROL {
+                cache_control_bypasses(value)
+            } else if *name == header::PRAGMA {
+                pragma_bypasses(value)
+            } else {
+                false
+            }
+        });
+    }
     [
         header::AUTHORIZATION,
         header::COOKIE,
@@ -52,40 +111,11 @@ pub(crate) fn has_bypass_request_headers(headers: &HeaderMap) -> bool {
     ]
     .iter()
     .any(|name| headers.contains_key(name))
-        || headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
-            // Fail closed on non-UTF-8 Cache-Control values and parse directives on raw bytes.
-            if v.to_str().is_err() {
-                return true;
-            }
-            v.as_bytes().split(|&b| b == b',').any(|part| {
-                let mut iter = part.splitn(2, |&b| b == b'=');
-                let directive = iter.next().unwrap_or(b"").trim_ascii();
-                if directive.eq_ignore_ascii_case(b"no-cache")
-                    || directive.eq_ignore_ascii_case(b"no-store")
-                    || directive.eq_ignore_ascii_case(b"min-fresh")
-                {
-                    return true;
-                }
-                if directive.eq_ignore_ascii_case(b"max-age")
-                    && let Some(val) = iter.next()
-                {
-                    let val = val.trim_ascii();
-                    let val = val
-                        .strip_prefix(b"\"")
-                        .and_then(|s| s.strip_suffix(b"\""))
-                        .unwrap_or(val);
-                    if val == b"0" {
-                        return true;
-                    }
-                }
-                false
-            })
-        })
-        || headers.get_all(header::PRAGMA).iter().any(|v| {
-            v.as_bytes()
-                .split(|&b| b == b',')
-                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"no-cache"))
-        })
+        || headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .any(cache_control_bypasses)
+        || headers.get_all(header::PRAGMA).iter().any(pragma_bypasses)
 }
 
 fn tenant_scope(ctx: &Context) -> Option<&str> {

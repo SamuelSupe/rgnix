@@ -240,13 +240,14 @@ pub(crate) struct Connection {
     delivery_active: AtomicBool,
     pub failure: Arc<AtomicU8>,
     pub h2_header_block: Arc<AtomicBool>,
+    pub h2_non_header_seen: Arc<AtomicBool>,
     pub read_timeout_ms: AtomicU64,
     pub write_timeout_ms: AtomicU64,
     pub multiplexed: AtomicBool,
     pub request_active: AtomicBool,
     read_waiting: AtomicBool,
     active_streams: AtomicUsize,
-    stream_activity: AtomicU64,
+    pub stream_activity: Arc<AtomicU64>,
     read_waker: futures::task::AtomicWaker,
 }
 #[derive(Default)]
@@ -273,13 +274,14 @@ impl Default for Connection {
             delivery_active: AtomicBool::new(false),
             failure: Arc::new(AtomicU8::new(0)),
             h2_header_block: Arc::new(AtomicBool::new(false)),
+            h2_non_header_seen: Arc::new(AtomicBool::new(false)),
             read_timeout_ms: AtomicU64::new(60_000),
             write_timeout_ms: AtomicU64::new(60_000),
             multiplexed: AtomicBool::new(false),
             request_active: AtomicBool::new(false),
             read_waiting: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
-            stream_activity: AtomicU64::new(0),
+            stream_activity: Arc::new(AtomicU64::new(0)),
             read_waker: futures::task::AtomicWaker::new(),
         }
     }
@@ -749,9 +751,14 @@ impl AsyncRead for TrackedIo {
                     } else if matches!(ready, Poll::Ready(Ok(())))
                         && buf.filled().len() > before
                         && !self.stream.in_header_block()
+                        && (!self.stream.is_disabled()
+                            || self.state.h2_non_header_seen.load(Ordering::Relaxed))
                     {
                         // Drive H2 idle/header expiry from application stream activity rather
                         // than raw TCP control/PING reads, and expire even under PING floods.
+                        // When `self.stream.is_disabled()` (h2c upgrade with an outer HeaderIo),
+                        // allow a fresh packet through to the outer HeaderIo first so a single-packet
+                        // HEADERS+END_HEADERS is never falsely killed before observe() runs.
                         let timeout = Duration::from_millis(
                             self.state.read_timeout_ms.load(Ordering::Relaxed),
                         );
@@ -973,5 +980,30 @@ mod tests {
             elapsed_ms >= 15,
             "dead clock ticker must fall back to Instant::now(), got {elapsed_ms}ms"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_subsecond_and_coarse_transitions_never_starve_or_fire_prematurely() {
+        let mut d = Deadline::default();
+        // Sub-second deadline fires cleanly at timeout without premature fire.
+        let res = tokio::time::timeout(
+            Duration::from_millis(60),
+            futures::future::poll_fn(|cx| d.check(cx, Duration::from_millis(50))),
+        )
+        .await
+        .expect("50ms deadline must fire within 60ms");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        // Switching duration from sub-second to coarse (>= 1s) and clearing resets cleanly.
+        d.clear();
+        d.arm(Duration::from_millis(40));
+        d.restart();
+        let res2 = tokio::time::timeout(
+            Duration::from_millis(60),
+            futures::future::poll_fn(|cx| d.check(cx, Duration::from_millis(40))),
+        )
+        .await
+        .expect("restarted 40ms deadline must fire");
+        assert_eq!(res2.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

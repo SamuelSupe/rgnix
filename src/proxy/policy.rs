@@ -12,6 +12,9 @@ pub(crate) const STAINING_HEADERS: &[&str] = &[
 ];
 
 pub(super) fn strip_spoofed_staining_headers(headers: &mut http::HeaderMap) {
+    if headers.len() <= 32 && !headers.keys().any(|k| k.as_str().starts_with("x-rgnix-")) {
+        return;
+    }
     for name in STAINING_HEADERS {
         headers.remove(*name);
     }

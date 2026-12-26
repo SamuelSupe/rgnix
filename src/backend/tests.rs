@@ -1017,7 +1017,7 @@ async fn dns_ttl_ge_60s_retains_stale_endpoints_on_transient_error_and_expires_a
             .is_none()
     );
 
-    // Sustained failure > 60s past TTL expiry / first failure must expire endpoints to empty.
+    // Sustained failure > 60s past BOTH TTL expiry and first failure must expire endpoints to empty.
     octet.store(0, Ordering::Relaxed);
     {
         let mut pool = backend.pool.lock().unwrap();
@@ -1029,6 +1029,50 @@ async fn dns_ttl_ge_60s_retains_stale_endpoints_on_transient_error_and_expires_a
     }
     backend.maintain(Some(&resolver)).await;
     assert_eq!(backend.observation().endpoints, 0);
+
+    // Regression for Z3 CE (formal-perf #144 #3a/#3b):
+    // (a) Never evict while `finished < valid_until` even if `first_failure_at` was > 60s ago.
+    // (b) First failure after `valid_until` expired > 60s ago still receives a full 60s grace.
+    let base = Instant::now();
+    let valid_future = base + Duration::from_secs(300);
+    let fail_early = base + Duration::from_secs(10);
+    assert!(
+        !crate::backend::dns_stale_expired(
+            valid_future,
+            fail_early,
+            base + Duration::from_secs(75),
+        ),
+        "origin with 225s of valid TTL remaining must not be evicted early"
+    );
+    assert!(
+        crate::backend::dns_stale_expired(
+            valid_future,
+            fail_early,
+            base + Duration::from_secs(361),
+        ),
+        "origin must expire once >60s past both valid_until and first_failure"
+    );
+    let first_fail_delayed = base + Duration::from_secs(65);
+    assert!(
+        !crate::backend::dns_stale_expired(base, first_fail_delayed, first_fail_delayed),
+        "first observed failure after delayed refresh must receive 60s grace"
+    );
+    assert!(
+        !crate::backend::dns_stale_expired(
+            base,
+            first_fail_delayed,
+            first_fail_delayed + Duration::from_secs(60),
+        ),
+        "exact 60s boundary remains within grace"
+    );
+    assert!(
+        crate::backend::dns_stale_expired(
+            base,
+            first_fail_delayed,
+            first_fail_delayed + Duration::from_secs(61),
+        ),
+        "61s past first_failure must expire"
+    );
 
     task.abort();
     Ok(())

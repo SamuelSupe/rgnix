@@ -195,6 +195,8 @@ fn store_strong_etag(key: EtagCacheKey, etag: String) {
 pub(crate) struct CachedRootDir {
     pub(crate) dir: Dir,
     pub(crate) root: std::path::PathBuf,
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    fd: std::sync::Arc<std::fs::File>,
     #[cfg(unix)]
     root_cstr: Option<std::ffi::CString>,
     #[cfg(unix)]
@@ -206,6 +208,11 @@ pub(crate) struct CachedRootDir {
 impl CachedRootDir {
     pub(crate) fn open(root: &Path) -> io::Result<std::sync::Arc<Self>> {
         let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        let fd = {
+            use std::os::fd::AsFd;
+            std::sync::Arc::new(std::fs::File::from(dir.as_fd().try_clone_to_owned()?))
+        };
         #[cfg(unix)]
         let (root_cstr, dev, ino) = {
             use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
@@ -226,6 +233,8 @@ impl CachedRootDir {
         Ok(std::sync::Arc::new(Self {
             dir,
             root: root.to_path_buf(),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            fd,
             #[cfg(unix)]
             root_cstr,
             #[cfg(unix)]
@@ -299,6 +308,127 @@ pub enum Opened {
     NotFound,
     Forbidden,
     Status(u16),
+}
+
+/// Resolves the filesystem root directory and relative path inside that directory
+/// for a static route (handling both `root` and `alias` identically to `open_route`).
+pub(crate) fn resolve_route_root_and_rel<'a>(
+    settings: &'a Settings,
+    path: &'a str,
+    prefix: &str,
+) -> Option<(&'a Path, Cow<'a, str>)> {
+    if let Some(alias) = &settings.alias {
+        let suffix = path.strip_prefix(prefix)?;
+        if alias.is_file() {
+            if !suffix.is_empty() {
+                return None;
+            }
+            let file_name = alias.file_name()?.to_str()?;
+            let root = alias
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Some((root, Cow::Borrowed(file_name)))
+        } else {
+            Some((
+                alias.as_path(),
+                Cow::Borrowed(suffix.trim_start_matches('/')),
+            ))
+        }
+    } else {
+        Some((
+            settings.root.as_path(),
+            Cow::Borrowed(path.trim_start_matches('/')),
+        ))
+    }
+}
+
+/// Fast async `io_uring` `OPENAT2` + optional `READ` path for regular static files
+/// beneath a cached root/alias directory without `spawn_blocking` threadpool hops.
+/// Returns `None` on symlinks, directories, `try_files`, or uncached multi-block ETag hashes
+/// so the caller falls back cleanly to `open_route` with identical semantics.
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub(crate) async fn try_open_route_uring(
+    settings: &Settings,
+    path: &str,
+    prefix: &str,
+    prefetch: bool,
+) -> Option<io::Result<(Opened, Option<bytes::Bytes>)>> {
+    if !crate::io_uring::is_active() || !settings.try_files.is_empty() {
+        return None;
+    }
+    let (root_path, rel) = if let Some(alias) = &settings.alias {
+        let suffix = path.strip_prefix(prefix)?;
+        (alias.as_path(), suffix.trim_start_matches('/'))
+    } else {
+        (settings.root.as_path(), path.trim_start_matches('/'))
+    };
+    if rel.is_empty() || rel.ends_with('/') {
+        return None;
+    }
+    let rel_cstr = std::ffi::CString::new(rel.as_bytes()).ok()?;
+    let cached_root = open_root_dir(root_path).ok()?;
+    let file = crate::io_uring::fs::open_confined(cached_root.fd.clone(), rel_cstr)
+        .await
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
+    let len = metadata.len();
+    let cache_key = etag_cache_eligible(&metadata).then(|| EtagCacheKey::from_metadata(&metadata));
+    let cached_etag = if len > STRONG_ETAG_HASH_LIMIT {
+        Some(weak_metadata_etag(&metadata, modified))
+    } else {
+        cache_key.and_then(cached_strong_etag)
+    };
+    let (file, etag, initial) = if prefetch && len <= 65536 {
+        let owner = std::sync::Arc::new(file);
+        let body = match crate::io_uring::fs::read_exact_at(owner.clone(), 0, len as usize).await {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        let file = std::sync::Arc::try_unwrap(owner).ok()?;
+        let etag = match cached_etag {
+            Some(tag) => tag,
+            None => {
+                #[cfg(test)]
+                ETAG_HASH_OPS.with(|c| c.set(c.get() + 1));
+                let tag = format!("\"{:x}\"", Sha256::digest(&body));
+                if body.len() as u64 == len
+                    && let Some(key) = cache_key
+                {
+                    store_strong_etag(key, tag.clone());
+                }
+                tag
+            }
+        };
+        (file, etag, Some(body))
+    } else {
+        let etag = cached_etag?;
+        (file, etag, None)
+    };
+    let extension = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = settings
+        .mime
+        .get(&extension)
+        .unwrap_or(&settings.default_type)
+        .clone();
+    Some(Ok((
+        Opened::File(StaticFile {
+            file,
+            length: len,
+            mime,
+            etag,
+            modified,
+        }),
+        initial,
+    )))
 }
 
 pub fn open_route(settings: &Settings, path: &str, prefix: &str) -> io::Result<Opened> {

@@ -761,7 +761,7 @@ async fn h3_control_stream_handles_many_priority_update_and_interleaved_grease_a
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let srv_task = tokio::spawn(async move {
         let headers = Arc::new(tokio::sync::Semaphore::new(64));
-        for _ in 0..2 {
+        for _ in 0..3 {
             let Some(incoming) = server_ep.accept().await else {
                 break;
             };
@@ -859,6 +859,25 @@ async fn h3_control_stream_handles_many_priority_update_and_interleaved_grease_a
         other => panic!("expected ApplicationClosed(H3_FRAME_ERROR), got {other:?}"),
     }
     drop(ctrl2);
+
+    // Connection 3 (Regression for Z3 CE-PROXY-8): a complete control frame whose declared
+    // payload is too short for its inner varint (empty GOAWAY [0x07, 0x00]) must immediately
+    // fail with H3_FRAME_ERROR (0x0106) instead of stalling FrameDecoder as Incomplete.
+    let conn3 = client_ep.connect(bound, "localhost")?.await?;
+    let mut ctrl3 = conn3.open_uni().await?;
+    ctrl3.write_all(&[0x00, 0x04, 0x00, 0x07, 0x00]).await?;
+    let close_err3 = tokio::time::timeout(Duration::from_millis(500), conn3.closed()).await?;
+    match close_err3 {
+        quinn::ConnectionError::ApplicationClosed(app) => {
+            assert_eq!(
+                app.error_code,
+                0x0106u32.into(),
+                "expected H3_FRAME_ERROR (0x0106) for empty GOAWAY frame"
+            );
+        }
+        other => panic!("expected ApplicationClosed(H3_FRAME_ERROR), got {other:?}"),
+    }
+    drop(ctrl3);
 
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;

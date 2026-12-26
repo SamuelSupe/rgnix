@@ -469,22 +469,26 @@ fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> Bucke
 }
 
 const IDLE_BUCKET_MAX_TTL: Duration = Duration::from_secs(60);
+const TOKEN_SCALE: u64 = 1_000_000_000;
+const IDLE_BUCKET_MAX_TTL_NS: u64 = 60_000_000_000;
 
 #[inline]
-fn rate_evict_at(now: Instant, tokens: f64, per_second: u32, burst: u32) -> Instant {
-    let deficit = (burst as f64 - tokens).max(0.0);
-    if deficit <= 0.0 {
+fn rate_evict_at(now: Instant, tokens_nano: u64, per_second: u32, burst: u32) -> Instant {
+    let burst_nano = u64::from(burst).saturating_mul(TOKEN_SCALE);
+    let deficit_nano = burst_nano.saturating_sub(tokens_nano);
+    if deficit_nano == 0 {
         return now;
     }
     if per_second == 0 {
         return now + IDLE_BUCKET_MAX_TTL;
     }
-    let refill_secs = deficit / (per_second as f64);
-    if !refill_secs.is_finite() || refill_secs >= IDLE_BUCKET_MAX_TTL.as_secs_f64() {
-        now + IDLE_BUCKET_MAX_TTL
-    } else {
-        now + Duration::from_secs_f64(refill_secs)
+    // Fast multiply-compare avoids integer division whenever capped at the 60s max TTL.
+    let max_deficit_nano = u64::from(per_second).saturating_mul(IDLE_BUCKET_MAX_TTL_NS);
+    if deficit_nano >= max_deficit_nano {
+        return now + IDLE_BUCKET_MAX_TTL;
     }
+    let refill_ns = deficit_nano.div_ceil(u64::from(per_second));
+    now + Duration::from_nanos(refill_ns)
 }
 
 #[derive(Default)]
@@ -541,7 +545,7 @@ pub struct Limiter {
     shards: [Shard; SHARDS],
 }
 struct Bucket {
-    tokens: f64,
+    tokens_nano: u64,
     active: u32,
     touched: Instant,
     idle_touched: Instant,
@@ -718,11 +722,13 @@ impl Limiter {
             .as_ref()
             .map(|r| hash_bucket_key(route, 2, policy, &r.key.value_ref(request, claims)));
         let mut guards = ShardLock::lock(&self.shards, conc_id, rate_id);
-        let now = Instant::now();
+        let mut now = Instant::now();
         let needed_for = |g: &ShardLock<'_>| {
             usize::from(conc_id.is_some_and(|id| !g.contains(id)))
                 + usize::from(rate_id.is_some_and(|id| Some(id) != conc_id && !g.contains(id)))
         };
+        let max_needed =
+            usize::from(conc_id.is_some()) + usize::from(rate_id.is_some() && rate_id != conc_id);
         let mut needed = needed_for(&guards);
         if needed > 0 && !self.try_reserve_slots(needed, capacity) {
             let freed = guards.evict_locked(now);
@@ -743,12 +749,18 @@ impl Limiter {
                         .evict_expired(now);
                     if removed > 0 {
                         self.total.fetch_sub(removed, Ordering::AcqRel);
-                        if self.total.load(Ordering::Acquire) + needed <= capacity {
+                        // Use `max_needed` as the early-break threshold so evicting our own
+                        // idle `conc_id`/`rate_id` during the sweep never causes premature stop
+                        // and a false 503 while other shards still hold expired buckets.
+                        if self.total.load(Ordering::Acquire) + max_needed <= capacity {
                             break;
                         }
                     }
                 }
                 guards = ShardLock::lock(&self.shards, conc_id, rate_id);
+                // Refresh `now` after re-acquiring shard locks so concurrent mutations during
+                // the cross-shard sweep can never be rewound backwards in time.
+                now = Instant::now();
                 needed = needed_for(&guards);
                 if needed > 0 && !self.try_reserve_slots(needed, capacity) {
                     return Err(503);
@@ -769,6 +781,7 @@ impl Limiter {
             return Err(503);
         }
         if let (Some(r), Some(id)) = (&policy.rate, rate_id) {
+            let burst_nano = u64::from(r.burst).saturating_mul(TOKEN_SCALE);
             let Table {
                 buckets,
                 idle,
@@ -783,7 +796,7 @@ impl Limiter {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     reserved.remaining -= 1;
                     let b = entry.insert(Bucket {
-                        tokens: r.burst as f64,
+                        tokens_nano: burst_nano,
                         active: 0,
                         touched: now,
                         idle_touched: now,
@@ -794,9 +807,15 @@ impl Limiter {
                     (b, false, None)
                 }
             };
-            bucket.tokens = (bucket.tokens
-                + now.duration_since(bucket.touched).as_secs_f64() * r.per_second as f64)
-                .min(r.burst as f64);
+            let now = now.max(bucket.touched);
+            let elapsed_ns = now.duration_since(bucket.touched).as_nanos();
+            let refill_nano = elapsed_ns
+                .saturating_mul(u128::from(r.per_second))
+                .min(u128::from(burst_nano)) as u64;
+            bucket.tokens_nano = bucket
+                .tokens_nano
+                .saturating_add(refill_nano)
+                .min(burst_nano);
             let should_retrack = bucket.active == 0
                 && (!existed || now.duration_since(bucket.idle_touched) >= Duration::from_secs(1));
             let active_zero = bucket.active == 0;
@@ -814,17 +833,17 @@ impl Limiter {
                 b.idle_touched = now;
                 b.seq = seq;
             };
-            if bucket.tokens < 1.0 {
+            if bucket.tokens_nano < TOKEN_SCALE {
                 bucket.touched = now;
-                bucket.evict_at = rate_evict_at(now, bucket.tokens, r.per_second, r.burst);
+                bucket.evict_at = rate_evict_at(now, bucket.tokens_nano, r.per_second, r.burst);
                 if !existed || should_retrack {
                     retrack(bucket, idle, next_seq);
                 }
                 return Err(429);
             }
-            bucket.tokens -= 1.0;
+            bucket.tokens_nano -= TOKEN_SCALE;
             bucket.touched = now;
-            bucket.evict_at = rate_evict_at(now, bucket.tokens, r.per_second, r.burst);
+            bucket.evict_at = rate_evict_at(now, bucket.tokens_nano, r.per_second, r.burst);
             if active_zero && should_retrack {
                 retrack(bucket, idle, next_seq);
             }
@@ -842,7 +861,7 @@ impl Limiter {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     reserved.remaining -= 1;
                     entry.insert(Bucket {
-                        tokens: 0.0,
+                        tokens_nano: 0,
                         active: 0,
                         touched: now,
                         idle_touched: now,
@@ -852,6 +871,7 @@ impl Limiter {
                     })
                 }
             };
+            let now = now.max(bucket.touched);
             bucket.active += 1;
             bucket.touched = now;
             Permit {
@@ -987,5 +1007,231 @@ mod tests {
             Some(503)
         );
         drop((p1, p3));
+    }
+
+    #[test]
+    fn cross_shard_sweep_does_not_false_503_when_evicting_own_idle_concurrency_bucket() {
+        // Regression for Z3 CE-PROXY-5: when `conc_id` exists (idle, expired) and `rate_id`
+        // does not exist (`needed = 1`), evicting `conc_id` during the cross-shard sweep
+        // raises post-sweep `needed` to 2; early-breaking at `total + 1 <= cap` previously
+        // left other shards' expired buckets un-swept and returned false 503.
+        let limiter = Arc::new(Limiter::default());
+        limiter.set_capacity(4);
+        let policy = Policy {
+            rate: Some(Rate {
+                per_second: 1000,
+                burst: 10,
+                key: Key::Ip,
+            }),
+            concurrency: Some(Concurrency {
+                limit: 2,
+                key: Key::Ip,
+            }),
+            external_rate: None,
+        };
+        let conc_only = policy.concurrency_only();
+        let claims = BTreeMap::new();
+        // Create 4 idle (immediately expired) concurrency buckets filling capacity = 4.
+        let p0 = limiter
+            .acquire("r1", &conc_only, &req_ip("10.9.0.1"), &claims)
+            .unwrap();
+        let p1 = limiter
+            .acquire("r1", &conc_only, &req_ip("10.9.0.2"), &claims)
+            .unwrap();
+        let p2 = limiter
+            .acquire("r1", &conc_only, &req_ip("10.9.0.3"), &claims)
+            .unwrap();
+        let p3 = limiter
+            .acquire("r1", &conc_only, &req_ip("10.9.0.4"), &claims)
+            .unwrap();
+        drop((p0, p1, p2, p3));
+        assert_eq!(limiter.observation(), (4, 4));
+        // Now acquire BOTH conc+rate for 10.9.0.1 (whose conc_id already exists and is expired!).
+        // Must sweep enough idle buckets across shards to fit both conc_id and rate_id (no 503).
+        let permit = limiter
+            .acquire("r1", &policy, &req_ip("10.9.0.1"), &claims)
+            .expect("sweep must reclaim enough expired buckets for both conc and rate");
+        assert!(limiter.observation().0 <= 4);
+        drop(permit);
+    }
+
+    #[test]
+    fn prop_rate_evict_at_monotonicity_and_zero_state_loss_and_capacity_conservation() {
+        use crate::prop_tests::{Rng, Shrink, cases, forall};
+
+        #[derive(Clone, Debug)]
+        struct Step {
+            dt_ms: u64,
+            request: bool,
+        }
+        impl Shrink for Step {}
+
+        #[derive(Clone, Debug)]
+        struct RateTrace {
+            per_second: u32,
+            burst: u32,
+            steps: Vec<Step>,
+        }
+        impl Shrink for RateTrace {
+            fn shrink(&self) -> Vec<Self> {
+                self.steps
+                    .shrink()
+                    .into_iter()
+                    .map(|steps| Self {
+                        steps,
+                        ..self.clone()
+                    })
+                    .collect()
+            }
+        }
+
+        // Formal state-machine check of exact token-bucket arithmetic & rate_evict_at invariants
+        // under arbitrary bursts and virtual clock steps.
+        forall(
+            "traffic_rate_evict_monotonicity_and_conservation",
+            cases(512),
+            |rng: &mut Rng| {
+                let per_second = rng.range_u64(1, 10_000) as u32;
+                let burst = rng.range_u64(1, 500) as u32;
+                let n = rng.range_usize(1, 40);
+                let steps = (0..n)
+                    .map(|_| Step {
+                        dt_ms: if rng.chance(1, 3) {
+                            0
+                        } else {
+                            rng.range_u64(1, 2500)
+                        },
+                        request: rng.chance(4, 5),
+                    })
+                    .collect();
+                RateTrace {
+                    per_second,
+                    burst,
+                    steps,
+                }
+            },
+            |trace| {
+                let origin = Instant::now();
+                let burst_nano = u64::from(trace.burst).saturating_mul(TOKEN_SCALE);
+                let mut now = origin;
+                let mut tokens_nano = burst_nano;
+                let mut touched = origin;
+                let mut evict_at =
+                    rate_evict_at(origin, tokens_nano, trace.per_second, trace.burst);
+                let mut idle_evict_at = evict_at;
+                let mut idle_touched = origin;
+
+                for step in &trace.steps {
+                    now += Duration::from_millis(step.dt_ms);
+                    // Simulate lazy eviction check at `now`:
+                    if idle_evict_at <= now {
+                        if evict_at <= now {
+                            // Verify exact zero semantic state loss: if not capped by 60s max TTL,
+                            // bucket must be 100% full-refilled (exact integer equality).
+                            let refill = now
+                                .duration_since(touched)
+                                .as_nanos()
+                                .saturating_mul(u128::from(trace.per_second))
+                                .min(u128::from(burst_nano))
+                                as u64;
+                            let refilled = tokens_nano.saturating_add(refill).min(burst_nano);
+                            let capped_by_max_ttl =
+                                now.duration_since(touched) >= IDLE_BUCKET_MAX_TTL;
+                            if !capped_by_max_ttl && refilled != burst_nano {
+                                return Err(format!(
+                                    "early eviction lost token state: refilled={refilled} != burst_nano={burst_nano}"
+                                ));
+                            }
+                            // Evicted bucket resets to full on next arrival.
+                            tokens_nano = burst_nano;
+                            touched = now;
+                            evict_at = now;
+                            idle_evict_at = now;
+                            idle_touched = now;
+                        } else {
+                            idle_evict_at = evict_at;
+                            idle_touched = now;
+                        }
+                    }
+                    if step.request {
+                        let refill =
+                            now.duration_since(touched)
+                                .as_nanos()
+                                .saturating_mul(u128::from(trace.per_second))
+                                .min(u128::from(burst_nano)) as u64;
+                        let refilled = tokens_nano.saturating_add(refill).min(burst_nano);
+                        if refilled > burst_nano {
+                            return Err(format!(
+                                "token conservation violated: {refilled} > {burst_nano}"
+                            ));
+                        }
+                        let new_tokens = if refilled >= TOKEN_SCALE {
+                            refilled - TOKEN_SCALE
+                        } else {
+                            refilled
+                        };
+                        let new_evict =
+                            rate_evict_at(now, new_tokens, trace.per_second, trace.burst);
+                        // Exact integer monotonicity: `new_evict >= idle_evict_at` with zero tolerance.
+                        if new_evict < idle_evict_at {
+                            return Err(format!(
+                                "evict_at regressed below idle_evict_at: new={new_evict:?} < idle={idle_evict_at:?}"
+                            ));
+                        }
+                        tokens_nano = new_tokens;
+                        touched = now;
+                        evict_at = new_evict;
+                        if now.duration_since(idle_touched) >= Duration::from_secs(1) {
+                            idle_evict_at = evict_at;
+                            idle_touched = now;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        // Live Limiter capacity-bound & exact total==sum(shards) invariant across mixed
+        // rate + concurrency acquire/drop sequences under tight capacity pressure.
+        let limiter = Arc::new(Limiter::default());
+        limiter.set_capacity(6);
+        let policy = Policy {
+            rate: Some(Rate {
+                per_second: 1000,
+                burst: 2,
+                key: Key::Ip,
+            }),
+            concurrency: Some(Concurrency {
+                limit: 2,
+                key: Key::Ip,
+            }),
+            external_rate: None,
+        };
+        let claims = BTreeMap::new();
+        let mut rng = Rng::from_env(0x7472_6166);
+        let mut permits = Vec::new();
+        for _ in 0..200 {
+            if !permits.is_empty() && rng.chance(1, 3) {
+                let idx = rng.next_usize(permits.len());
+                permits.swap_remove(idx);
+            } else {
+                let ip = format!("10.77.0.{}", rng.next_usize(12));
+                if let Ok(Some(p)) = limiter.acquire("r", &policy, &req_ip(ip), &claims) {
+                    permits.push(p);
+                }
+            }
+            let (total, cap) = limiter.observation();
+            assert!(total <= cap, "capacity violated: total={total} > cap={cap}");
+            let shard_sum: usize = limiter
+                .shards
+                .iter()
+                .map(|s| s.0.lock().unwrap().buckets.len())
+                .sum();
+            assert_eq!(
+                total, shard_sum,
+                "Limiter::total ({total}) drifted from exact shard bucket sum ({shard_sum})"
+            );
+        }
+        drop(permits);
     }
 }

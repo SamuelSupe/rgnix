@@ -1,10 +1,9 @@
 use crate::{runtime::Limits, telemetry::Telemetry};
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -24,9 +23,19 @@ struct PeerShard(Mutex<HashMap<IpAddr, Counts>>);
 
 #[inline]
 fn peer_shard_index(peer: IpAddr) -> usize {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    peer.hash(&mut hasher);
-    (hasher.finish() as usize) & (PEER_SHARDS - 1)
+    static SALT: OnceLock<u64> = OnceLock::new();
+    let salt = *SALT.get_or_init(rand::random);
+    let mut x = match peer {
+        IpAddr::V4(ip) => u64::from(u32::from(ip)) ^ salt,
+        IpAddr::V6(ip) => {
+            let bits = u128::from(ip);
+            (bits as u64) ^ ((bits >> 64) as u64).rotate_left(29) ^ salt
+        }
+    };
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    (x as usize) & (PEER_SHARDS - 1)
 }
 
 pub(crate) struct Admission {
@@ -82,7 +91,7 @@ impl Admission {
             limits.hyper_max_handshakes.min(total)
         };
         let pending_per_ip = if limits.hyper_max_handshakes_per_ip == 0 {
-            (per_ip / 16).max((per_ip / 2).min(16)).clamp(1, pending)
+            (per_ip / 16).max((per_ip / 2).min(16)).max(1).min(pending)
         } else {
             limits.hyper_max_handshakes_per_ip.min(per_ip).min(pending)
         };
@@ -442,5 +451,222 @@ mod tests {
         assert_eq!(tel.traffic.hyper_pending.get(), 0);
         assert_eq!(adm.connections.available_permits(), 10);
         assert_eq!(adm.pending.available_permits(), 10);
+    }
+
+    #[test]
+    fn admission_zero_total_with_explicit_handshakes_does_not_panic() {
+        // Regression for Z3 CE-PROXY-3: total == 0 && hyper_max_handshakes > 0 previously
+        // panicked inside `.clamp(1, pending)` when pending == 0.
+        let mut limits = test_limits();
+        limits.hyper_max_connections = 0;
+        limits.hyper_max_handshakes = 4;
+        limits.hyper_max_handshakes_per_ip = 0;
+        let adm = Admission::new(&limits, 1, test_telemetry());
+        assert_eq!(adm.pending_per_ip, 0);
+        let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let client: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(adm.acquire(listener, client).is_err());
+        assert!(adm.acquire_trusted(listener).is_err());
+    }
+
+    #[test]
+    fn prop_admission_state_machine_exact_conservation() {
+        use crate::prop_tests::{Rng, Shrink, cases, forall};
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Acquire(u8, u8),
+            AcquireTrusted(u8),
+            Rekey(usize, u8, bool),
+            Established(usize),
+            DropLease(usize),
+        }
+        impl Shrink for Op {}
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            total: usize,
+            per_ip: usize,
+            per_listener: usize,
+            pending: usize,
+            pending_per_ip: usize,
+            ops: Vec<Op>,
+        }
+        impl Shrink for Case {
+            fn shrink(&self) -> Vec<Self> {
+                self.ops
+                    .shrink()
+                    .into_iter()
+                    .map(|ops| Self {
+                        ops,
+                        ..self.clone()
+                    })
+                    .collect()
+            }
+        }
+
+        let listeners: [SocketAddr; 2] = [
+            "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.1:8443".parse().unwrap(),
+        ];
+        let peers_v4: [IpAddr; 4] = [
+            "198.51.100.1".parse().unwrap(),
+            "198.51.100.2".parse().unwrap(),
+            "198.51.100.3".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        let peers_mapped: [IpAddr; 4] = [
+            "::ffff:198.51.100.1".parse().unwrap(),
+            "::ffff:198.51.100.2".parse().unwrap(),
+            "::ffff:198.51.100.3".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+
+        forall(
+            "admission_state_machine_conservation",
+            cases(320),
+            |rng: &mut Rng| {
+                let total = rng.range_usize(1, 10);
+                let per_ip = rng.range_usize(1, total);
+                let per_listener = rng.range_usize(1, total);
+                let pending = rng.range_usize(1, total);
+                let pending_per_ip = rng.range_usize(1, per_ip.min(pending));
+                let n_ops = rng.range_usize(4, 60);
+                let ops = (0..n_ops)
+                    .map(|_| match rng.next_usize(5) {
+                        0 => Op::Acquire(rng.next_usize(2) as u8, rng.next_usize(4) as u8),
+                        1 => Op::AcquireTrusted(rng.next_usize(2) as u8),
+                        2 => Op::Rekey(rng.next_usize(12), rng.next_usize(4) as u8, rng.bool()),
+                        3 => Op::Established(rng.next_usize(12)),
+                        _ => Op::DropLease(rng.next_usize(12)),
+                    })
+                    .collect();
+                Case {
+                    total,
+                    per_ip,
+                    per_listener,
+                    pending,
+                    pending_per_ip,
+                    ops,
+                }
+            },
+            |case| {
+                let mut limits = test_limits();
+                limits.hyper_max_connections = case.total;
+                limits.hyper_max_connections_per_ip = case.per_ip;
+                limits.hyper_max_connections_per_listener = case.per_listener;
+                limits.hyper_max_handshakes = case.pending;
+                limits.hyper_max_handshakes_per_ip = case.pending_per_ip;
+                let tel = test_telemetry();
+                let adm = Admission::new(&limits, 2, tel.clone());
+                let mut leases: Vec<Arc<Lease>> = Vec::new();
+
+                let check_invariants = |adm: &Admission,
+                                        tel: &Telemetry,
+                                        live: usize|
+                 -> Result<(), String> {
+                    let conn_used = case.total - adm.connections.available_permits();
+                    let pend_used = case.pending - adm.pending.available_permits();
+                    if conn_used != live {
+                        return Err(format!("conn_used={conn_used} != live={live}"));
+                    }
+                    if pend_used > conn_used {
+                        return Err(format!("pend_used={pend_used} > conn_used={conn_used}"));
+                    }
+                    if tel.traffic.hyper_connections.get() as usize != conn_used {
+                        return Err("telemetry hyper_connections mismatch".into());
+                    }
+                    if tel.traffic.hyper_pending.get() as usize != pend_used {
+                        return Err("telemetry hyper_pending mismatch".into());
+                    }
+                    let mut sum_ip_conn = 0usize;
+                    let mut sum_ip_pend = 0usize;
+                    for shard in adm.peers.iter() {
+                        let map = shard.0.lock().unwrap();
+                        for (ip, c) in map.iter() {
+                            if c.connections == 0 {
+                                return Err(format!("zero-connection entry leaked for {ip}"));
+                            }
+                            if c.pending > c.connections {
+                                return Err(format!("pending > connections for {ip}"));
+                            }
+                            if c.connections > adm.per_ip {
+                                return Err(format!("per_ip violated for {ip}"));
+                            }
+                            if c.pending > adm.pending_per_ip {
+                                return Err(format!("pending_per_ip violated for {ip}"));
+                            }
+                            sum_ip_conn += c.connections;
+                            sum_ip_pend += c.pending;
+                        }
+                    }
+                    if sum_ip_conn > conn_used {
+                        return Err(format!("sum_ip_conn={sum_ip_conn} > conn_used={conn_used}"));
+                    }
+                    if sum_ip_pend > pend_used {
+                        return Err(format!("sum_ip_pend={sum_ip_pend} > pend_used={pend_used}"));
+                    }
+                    let listener_sum: usize = adm
+                        .listeners
+                        .read()
+                        .unwrap()
+                        .values()
+                        .map(|c| c.load(Ordering::Acquire))
+                        .sum();
+                    if listener_sum != conn_used {
+                        return Err(format!(
+                            "listener_sum={listener_sum} != conn_used={conn_used}"
+                        ));
+                    }
+                    Ok(())
+                };
+
+                for op in &case.ops {
+                    match *op {
+                        Op::Acquire(l, p) => {
+                            if let Ok(lease) =
+                                adm.acquire(listeners[l as usize], peers_v4[p as usize])
+                            {
+                                leases.push(lease);
+                            }
+                        }
+                        Op::AcquireTrusted(l) => {
+                            if let Ok(lease) = adm.acquire_trusted(listeners[l as usize]) {
+                                leases.push(lease);
+                            }
+                        }
+                        Op::Rekey(idx, p, mapped) => {
+                            if !leases.is_empty() {
+                                let ip = if mapped {
+                                    peers_mapped[p as usize]
+                                } else {
+                                    peers_v4[p as usize]
+                                };
+                                let _ = leases[idx % leases.len()].rekey(ip);
+                            }
+                        }
+                        Op::Established(idx) => {
+                            if !leases.is_empty() {
+                                leases[idx % leases.len()].established();
+                            }
+                        }
+                        Op::DropLease(idx) => {
+                            if !leases.is_empty() {
+                                leases.swap_remove(idx % leases.len());
+                            }
+                        }
+                    }
+                    check_invariants(&adm, &tel, leases.len())?;
+                }
+                leases.clear();
+                check_invariants(&adm, &tel, 0)?;
+                if adm.connections.available_permits() != case.total
+                    || adm.pending.available_permits() != case.pending
+                {
+                    return Err("permits did not return to full capacity after drops".into());
+                }
+                Ok(())
+            },
+        );
     }
 }

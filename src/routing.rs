@@ -51,10 +51,17 @@ impl ListenerMap {
         }
     }
 }
+#[derive(Clone, Copy)]
+struct WildcardRoute {
+    first: usize,
+    // First non-ingress (multi-label) host for this suffix when `first` is ingress-only.
+    multi_label: Option<usize>,
+}
+
 #[derive(Clone, Default)]
 struct Hosts {
     exact: HashMap<String, usize>,
-    wildcard: HashMap<String, usize>,
+    wildcard: HashMap<String, WildcardRoute>,
     default: Option<usize>,
 }
 #[derive(Clone, Copy, Default)]
@@ -63,14 +70,51 @@ struct PrefixRoute {
     nginx: Option<usize>,
     ingress: Option<usize>,
 }
+const SMALL_PREFIX_LIMIT: usize = 4;
+const SMALL_EXACT_LIMIT: usize = 4;
+
+#[derive(Clone)]
+enum ExactPaths {
+    Small(Vec<(String, usize)>),
+    Large(HashMap<String, usize>),
+}
+impl Default for ExactPaths {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+impl ExactPaths {
+    #[inline]
+    fn get(&self, path: &str) -> Option<usize> {
+        match self {
+            Self::Small(list) => list.iter().find(|(p, _)| p == path).map(|(_, id)| *id),
+            Self::Large(map) => map.get(path).copied(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PrefixPaths {
+    // Sorted by descending byte length so the first match is always the longest prefix.
+    Small(Vec<(String, PrefixRoute)>),
+    Large {
+        map: HashMap<String, PrefixRoute>,
+        lengths: Vec<usize>,
+    },
+}
+impl Default for PrefixPaths {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
 #[derive(Clone, Default)]
 struct Paths {
-    exact: HashMap<String, usize>,
-    prefixes: HashMap<String, PrefixRoute>,
+    exact: ExactPaths,
+    prefixes: PrefixPaths,
     regexes: Vec<(crate::regex_util::BoundedRegex, usize)>,
     regex_set: Option<regex::RegexSet>,
     fallback: Option<usize>,
-    prefix_lengths: Vec<usize>,
 }
 
 impl Index {
@@ -85,60 +129,91 @@ impl Index {
                 if name.is_empty() && host.ingress {
                     names.default.get_or_insert(id);
                 } else if let Some(suffix) = name.strip_prefix("*.") {
-                    names.wildcard.entry(suffix.into()).or_insert(id);
+                    names
+                        .wildcard
+                        .entry(suffix.into())
+                        .and_modify(|entry| {
+                            if !host.ingress && entry.multi_label.is_none() {
+                                entry.multi_label = Some(id);
+                            }
+                        })
+                        .or_insert(WildcardRoute {
+                            first: id,
+                            multi_label: (!host.ingress).then_some(id),
+                        });
                 } else {
                     // NGINX keeps the first virtual host for a conflicting server_name.
                     names.exact.entry(name.clone()).or_insert(id);
                 }
             }
-            let mut paths = Paths::default();
+            let mut exact_map: HashMap<String, usize> = HashMap::new();
+            let mut prefix_map: HashMap<String, PrefixRoute> = HashMap::new();
+            let mut regexes = Vec::new();
+            let mut fallback = None;
             for (route_id, route) in host.routes.iter().enumerate() {
                 match &route.matcher {
                     PathMatch::Exact(path) => {
-                        paths.exact.entry(path.clone()).or_insert(route_id);
+                        exact_map.entry(path.clone()).or_insert(route_id);
                     }
                     PathMatch::NginxPrefixPriority(path) => {
-                        paths
-                            .prefixes
+                        prefix_map
                             .entry(path.clone())
                             .or_default()
                             .nginx_priority
                             .get_or_insert(route_id);
                     }
                     PathMatch::NginxPrefix(path) => {
-                        paths
-                            .prefixes
+                        prefix_map
                             .entry(path.clone())
                             .or_default()
                             .nginx
                             .get_or_insert(route_id);
                     }
                     PathMatch::NginxRegex(re) | PathMatch::GatewayRegex(re) => {
-                        paths.regexes.push((re.clone(), route_id));
+                        regexes.push((re.clone(), route_id));
                     }
                     PathMatch::IngressPrefix(path) | PathMatch::GatewayPrefix(path) => {
-                        paths
-                            .prefixes
+                        prefix_map
                             .entry(path.trim_end_matches('/').into())
                             .or_default()
                             .ingress
                             .get_or_insert(route_id);
                     }
                     PathMatch::IngressDefault => {
-                        paths.fallback.get_or_insert(route_id);
+                        fallback.get_or_insert(route_id);
                     }
                 }
             }
-            paths.prefix_lengths = paths
-                .prefixes
-                .keys()
-                .map(String::len)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            paths.regex_set = crate::regex_util::compile_set(paths.regexes.iter().map(|(r, _)| r));
-            index.paths.push(paths);
+            let exact = if exact_map.len() <= SMALL_EXACT_LIMIT {
+                ExactPaths::Small(exact_map.into_iter().collect())
+            } else {
+                ExactPaths::Large(exact_map)
+            };
+            let prefixes = if prefix_map.len() <= SMALL_PREFIX_LIMIT {
+                let mut list: Vec<(String, PrefixRoute)> = prefix_map.into_iter().collect();
+                list.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                PrefixPaths::Small(list)
+            } else {
+                let lengths = prefix_map
+                    .keys()
+                    .map(String::len)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                PrefixPaths::Large {
+                    map: prefix_map,
+                    lengths,
+                }
+            };
+            let regex_set = crate::regex_util::compile_set(regexes.iter().map(|(r, _)| r));
+            index.paths.push(Paths {
+                exact,
+                prefixes,
+                regexes,
+                regex_set,
+                fallback,
+            });
         }
         index
     }
@@ -155,31 +230,42 @@ impl Index {
 
     pub(crate) fn host_index(
         &self,
-        hosts: &[VirtualHost],
+        _hosts: &[VirtualHost],
         listener: SocketAddr,
         host: &str,
     ) -> Option<usize> {
         let names = self.listeners.get(&listener)?;
+        if names.exact.is_empty() && names.wildcard.is_empty() {
+            return names.default;
+        }
         let host = host.trim_end_matches('.');
         let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(host.to_ascii_lowercase())
         } else {
             Cow::Borrowed(host)
         };
-        names
-            .exact
-            .get(host.as_ref())
-            .copied()
-            .or_else(|| {
-                if names.wildcard.is_empty() || host.starts_with("*.") {
+        if !names.exact.is_empty()
+            && let Some(&id) = names.exact.get(host.as_ref())
+        {
+            return Some(id);
+        }
+        if !names.wildcard.is_empty()
+            && !host.starts_with("*.")
+            && let Some(id) = host.match_indices('.').find_map(|(dot, _)| {
+                if dot == 0 {
                     return None;
                 }
-                host.match_indices('.').find_map(|(dot, _)| {
-                    let id = *names.wildcard.get(&host[dot + 1..])?;
-                    (dot > 0 && (!hosts[id].ingress || !host[..dot].contains('.'))).then_some(id)
-                })
+                let entry = names.wildcard.get(&host[dot + 1..])?;
+                if !host[..dot].contains('.') {
+                    Some(entry.first)
+                } else {
+                    entry.multi_label
+                }
             })
-            .or(names.default)
+        {
+            return Some(id);
+        }
+        names.default
     }
 
     pub(crate) fn route(
@@ -238,15 +324,14 @@ impl Index {
 
 impl Paths {
     #[inline]
-    fn match_prefix_at(&self, path: &str, bytes: &[u8], end: usize) -> Option<(usize, bool)> {
-        let entry = self.prefixes.get(&path[..end])?;
+    fn match_entry(entry: &PrefixRoute, bytes: &[u8], end: usize) -> Option<(usize, bool)> {
         if let Some(route) = entry.nginx_priority {
             return Some((route, true));
         }
         if let Some(route) = entry.nginx {
             return Some((route, false));
         }
-        if (end == bytes.len() || bytes[end] == b'/')
+        if (end == 0 || end == bytes.len() || bytes[end] == b'/')
             && let Some(route) = entry.ingress
         {
             return Some((route, false));
@@ -255,22 +340,17 @@ impl Paths {
     }
 
     fn route(&self, path: &str) -> Option<usize> {
-        if !self.exact.is_empty()
-            && let Some(&route) = self.exact.get(path)
-        {
+        if let Some(route) = self.exact.get(path) {
             return Some(route);
         }
         let mut longest_prefix: Option<usize> = None;
-        if !self.prefixes.is_empty() {
-            let path_len = path.len();
-            let bytes = path.as_bytes();
-            // `prefix_lengths` is sorted descending; binary-search directly to lengths <= path_len.
-            let start = self.prefix_lengths.partition_point(|&len| len > path_len);
-            let candidates = &self.prefix_lengths[start..];
-            if candidates.len() <= path_len {
-                for &end in candidates {
-                    if path.is_char_boundary(end)
-                        && let Some((route, priority)) = self.match_prefix_at(path, bytes, end)
+        let bytes = path.as_bytes();
+        match &self.prefixes {
+            PrefixPaths::Small(list) => {
+                for (prefix, entry) in list {
+                    if path.starts_with(prefix.as_str())
+                        && let Some((route, priority)) =
+                            Self::match_entry(entry, bytes, prefix.len())
                     {
                         if priority {
                             return Some(route);
@@ -279,16 +359,38 @@ impl Paths {
                         break;
                     }
                 }
-            } else {
-                for end in
-                    std::iter::once(path_len).chain(path.char_indices().rev().map(|(i, _)| i))
-                {
-                    if let Some((route, priority)) = self.match_prefix_at(path, bytes, end) {
-                        if priority {
-                            return Some(route);
+            }
+            PrefixPaths::Large { map, lengths } => {
+                let path_len = path.len();
+                // `lengths` is sorted descending; binary-search directly to lengths <= path_len.
+                let start = lengths.partition_point(|&len| len > path_len);
+                let candidates = &lengths[start..];
+                if candidates.len() <= path_len {
+                    for &end in candidates {
+                        if path.is_char_boundary(end)
+                            && let Some(entry) = map.get(&path[..end])
+                            && let Some((route, priority)) = Self::match_entry(entry, bytes, end)
+                        {
+                            if priority {
+                                return Some(route);
+                            }
+                            longest_prefix = Some(route);
+                            break;
                         }
-                        longest_prefix = Some(route);
-                        break;
+                    }
+                } else {
+                    for end in
+                        std::iter::once(path_len).chain(path.char_indices().rev().map(|(i, _)| i))
+                    {
+                        if let Some(entry) = map.get(&path[..end])
+                            && let Some((route, priority)) = Self::match_entry(entry, bytes, end)
+                        {
+                            if priority {
+                                return Some(route);
+                            }
+                            longest_prefix = Some(route);
+                            break;
+                        }
                     }
                 }
             }
@@ -587,6 +689,378 @@ mod tests {
                     "/"
                 )
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn mixed_ingress_and_nginx_same_wildcard_and_root_ingress_prefix_match_linear_oracle() {
+        // Regression for Z3 CE-PROXY-6 & CE-PROXY-7:
+        // 1. An ingress single-label wildcard `*.example.com` followed by a non-ingress
+        //    multi-label wildcard `*.example.com` must still match `a.b.example.com` to host 1.
+        // 2. `IngressPrefix("/")` must match non-slash paths such as `OPTIONS *`.
+        let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let hosts = vec![
+            VirtualHost {
+                listener,
+                names: vec!["*.example.com".into()],
+                ingress: true,
+                default: false,
+                rewrites: vec![],
+                routes: vec![test_route(
+                    "ing-root",
+                    PathMatch::IngressPrefix("/".into()),
+                    "ing",
+                )],
+            },
+            VirtualHost {
+                listener,
+                names: vec!["*.example.com".into()],
+                ingress: false,
+                default: false,
+                rewrites: vec![],
+                routes: vec![test_route(
+                    "ngx-root",
+                    PathMatch::NginxPrefix("/".into()),
+                    "ngx",
+                )],
+            },
+        ];
+        let index = Index::build(&hosts);
+        assert_eq!(
+            index.route(&hosts, listener, "one.example.com", "/x"),
+            Some((0, 0))
+        );
+        assert_eq!(
+            index.route(&hosts, listener, "a.b.example.com", "/x"),
+            Some((1, 0))
+        );
+        assert_eq!(
+            index.route(&hosts, listener, "one.example.com", "*"),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn prop_routing_full_differential_oracle_mixed_hosts_regex_and_small_large_tables() {
+        use crate::prop_tests::{Rng, Shrink, cases, forall};
+
+        fn reference_linear_scan(
+            hosts: &[VirtualHost],
+            listener: SocketAddr,
+            host: &str,
+            path: &str,
+        ) -> Option<(usize, usize)> {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            let literal_wild = host.starts_with("*.");
+            let mut exact = None;
+            let mut best_wild: Option<(usize, usize)> = None;
+            let mut default_idx = None;
+            for (idx, vh) in hosts.iter().enumerate() {
+                if vh.listener != listener {
+                    continue;
+                }
+                if vh.default && default_idx.is_none() {
+                    default_idx = Some(idx);
+                }
+                for name in &vh.names {
+                    if name.is_empty() && vh.ingress {
+                        default_idx.get_or_insert(idx);
+                    } else if let Some(suffix) = name.strip_prefix("*.") {
+                        if !literal_wild
+                            && host.len() > suffix.len() + 1
+                            && host.ends_with(suffix)
+                            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                        {
+                            let prefix = &host[..host.len() - suffix.len() - 1];
+                            if !vh.ingress || !prefix.contains('.') {
+                                let score = suffix.len();
+                                if best_wild.is_none_or(|(best_len, _)| score > best_len) {
+                                    best_wild = Some((score, idx));
+                                }
+                            }
+                        }
+                    } else if *name == host && exact.is_none() {
+                        exact = Some(idx);
+                    }
+                }
+            }
+            let vh_idx = exact.or(best_wild.map(|(_, i)| i)).or(default_idx)?;
+            let match_in = |vi: usize| -> Option<(usize, usize)> {
+                let vh = &hosts[vi];
+                for (ridx, route) in vh.routes.iter().enumerate() {
+                    if let PathMatch::Exact(p) = &route.matcher
+                        && p == path
+                    {
+                        return Some((vi, ridx));
+                    }
+                }
+                let mut best: Option<(usize, bool, bool, usize)> = None;
+                let mut fallback = None;
+                for (ridx, route) in vh.routes.iter().enumerate() {
+                    match &route.matcher {
+                        PathMatch::Exact(_) => {}
+                        PathMatch::NginxPrefix(p) => {
+                            if path.starts_with(p.as_str()) {
+                                let key = (p.len(), true);
+                                if best.is_none_or(|(len, nginx, _, _)| (len, nginx) < key) {
+                                    best = Some((p.len(), true, false, ridx));
+                                }
+                            }
+                        }
+                        PathMatch::NginxPrefixPriority(p) => {
+                            if path.starts_with(p.as_str()) {
+                                let beats = best.is_none_or(|(len, nginx, prio, _)| {
+                                    (len, nginx, prio) < (p.len(), true, true)
+                                });
+                                if beats {
+                                    best = Some((p.len(), true, true, ridx));
+                                }
+                            }
+                        }
+                        PathMatch::IngressPrefix(p) | PathMatch::GatewayPrefix(p) => {
+                            let norm = p.trim_end_matches('/');
+                            let matched = norm.is_empty()
+                                || path == norm
+                                || path
+                                    .strip_prefix(norm)
+                                    .is_some_and(|rest| rest.starts_with('/'));
+                            if matched {
+                                let key = (norm.len(), false);
+                                if best.is_none_or(|(len, nginx, _, _)| (len, nginx) < key) {
+                                    best = Some((norm.len(), false, false, ridx));
+                                }
+                            }
+                        }
+                        PathMatch::NginxRegex(_) | PathMatch::GatewayRegex(_) => {}
+                        PathMatch::IngressDefault => {
+                            fallback.get_or_insert(ridx);
+                        }
+                    }
+                }
+                if let Some((_, _, true, ridx)) = best {
+                    return Some((vi, ridx));
+                }
+                for (ridx, route) in vh.routes.iter().enumerate() {
+                    if let PathMatch::NginxRegex(re) | PathMatch::GatewayRegex(re) = &route.matcher
+                        && re.is_match(path)
+                    {
+                        return Some((vi, ridx));
+                    }
+                }
+                best.map(|(_, _, _, r)| (vi, r))
+                    .or_else(|| fallback.map(|r| (vi, r)))
+            };
+            match_in(vh_idx).or_else(|| {
+                if hosts[vh_idx].ingress {
+                    default_idx.and_then(|id| {
+                        let (di, ridx) = match_in(id)?;
+                        let def_ns = hosts[di].routes[ridx].namespace.as_deref();
+                        if let Some(def_ns) = def_ns
+                            && !hosts[vh_idx]
+                                .routes
+                                .iter()
+                                .filter_map(|r| r.namespace.as_deref())
+                                .all(|ns| ns == def_ns)
+                        {
+                            return None;
+                        }
+                        Some((di, ridx))
+                    })
+                } else {
+                    None
+                }
+            })
+        }
+
+        #[derive(Clone, Debug)]
+        struct HostSpec {
+            names: Vec<String>,
+            ingress: bool,
+            default: bool,
+            ns: Option<String>,
+            routes: Vec<(u8, String)>,
+        }
+        impl Shrink for HostSpec {}
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            hosts: Vec<HostSpec>,
+            queries: Vec<(String, String)>,
+        }
+        impl Shrink for Case {
+            fn shrink(&self) -> Vec<Self> {
+                let mut out = Vec::new();
+                for hs in self.hosts.shrink().into_iter().take(4) {
+                    if !hs.is_empty() {
+                        out.push(Self {
+                            hosts: hs,
+                            queries: self.queries.clone(),
+                        });
+                    }
+                }
+                for qs in self.queries.shrink().into_iter().take(4) {
+                    if !qs.is_empty() {
+                        out.push(Self {
+                            hosts: self.hosts.clone(),
+                            queries: qs,
+                        });
+                    }
+                }
+                out
+            }
+        }
+
+        let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let name_pool = [
+            "app.example.com",
+            "api.example.com",
+            "*.example.com",
+            "*.sub.example.com",
+            "a.sub.example.com",
+            "",
+        ];
+        let query_hosts = [
+            "app.example.com",
+            "APP.EXAMPLE.COM.",
+            "one.example.com",
+            "a.b.example.com",
+            "x.sub.example.com",
+            "a.b.sub.example.com",
+            "*.example.com",
+            ".example.com",
+            "missing.invalid",
+            "",
+        ];
+        let paths = [
+            "/",
+            "*",
+            "/a",
+            "/api",
+            "/api/",
+            "/api/v1",
+            "/api/v1/items.png",
+            "/api/v2/items.JPG",
+            "/apix",
+            "/static/logo.png",
+            "/汉字/doc",
+            "/s0",
+            "/s1",
+            "/s2",
+            "/s3",
+            "/s4",
+        ];
+        let regex_patterns = [
+            (r"^/api/v2/", false),
+            (r"\.(png|jpg)$", true),
+            (r"^/s[0-9]$", false),
+        ];
+        let namespaces = [None, Some("ns-a"), Some("ns-b")];
+
+        forall(
+            "routing_full_differential_oracle",
+            cases(320),
+            |rng: &mut Rng| {
+                let n_hosts = rng.range_usize(1, 6);
+                let hosts = (0..n_hosts)
+                    .map(|_| {
+                        let n_names = rng.range_usize(1, 3);
+                        let names = (0..n_names)
+                            .map(|_| (*rng.pick(&name_pool)).to_string())
+                            .collect();
+                        // Exercise both Small (<=4) and Large (>4) exact/prefix tables.
+                        let n_routes = rng.range_usize(1, 10);
+                        let routes = (0..n_routes)
+                            .map(|_| {
+                                let kind = rng.range_u64(0, 6) as u8;
+                                let val = if kind == 4 || kind == 5 {
+                                    rng.next_usize(regex_patterns.len()).to_string()
+                                } else {
+                                    (*rng.pick(&paths)).to_string()
+                                };
+                                (kind, val)
+                            })
+                            .collect();
+                        HostSpec {
+                            names,
+                            ingress: rng.bool(),
+                            default: rng.chance(1, 3),
+                            ns: rng.pick(&namespaces).map(str::to_owned),
+                            routes,
+                        }
+                    })
+                    .collect();
+                let queries = (0..16)
+                    .map(|_| {
+                        (
+                            (*rng.pick(&query_hosts)).to_string(),
+                            (*rng.pick(&paths)).to_string(),
+                        )
+                    })
+                    .collect();
+                Case { hosts, queries }
+            },
+            |case| {
+                let vhosts: Vec<VirtualHost> = case
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .map(|(hi, spec)| {
+                        let routes = spec
+                            .routes
+                            .iter()
+                            .enumerate()
+                            .map(|(ri, (kind, val))| {
+                                let matcher = match kind {
+                                    0 => PathMatch::Exact(val.clone()),
+                                    1 => PathMatch::NginxPrefix(val.clone()),
+                                    2 => PathMatch::NginxPrefixPriority(val.clone()),
+                                    3 => PathMatch::IngressPrefix(val.clone()),
+                                    4 => {
+                                        let (pat, ci) =
+                                            regex_patterns[val.parse::<usize>().unwrap()];
+                                        PathMatch::NginxRegex(
+                                            crate::regex_util::BoundedRegex::compile(pat, ci)
+                                                .unwrap(),
+                                        )
+                                    }
+                                    5 => {
+                                        let (pat, ci) =
+                                            regex_patterns[val.parse::<usize>().unwrap()];
+                                        PathMatch::GatewayRegex(
+                                            crate::regex_util::BoundedRegex::compile(pat, ci)
+                                                .unwrap(),
+                                        )
+                                    }
+                                    _ => PathMatch::IngressDefault,
+                                };
+                                let mut r =
+                                    (*test_route(format!("h{hi}-r{ri}"), matcher, "")).clone();
+                                r.namespace = spec.ns.clone();
+                                Arc::new(r)
+                            })
+                            .collect();
+                        VirtualHost {
+                            listener,
+                            names: spec.names.clone(),
+                            ingress: spec.ingress,
+                            default: spec.default,
+                            rewrites: vec![],
+                            routes,
+                        }
+                    })
+                    .collect();
+                let index = Index::build(&vhosts);
+                for (h, p) in &case.queries {
+                    let got = index.route(&vhosts, listener, h, p);
+                    let want = reference_linear_scan(&vhosts, listener, h, p);
+                    if got != want {
+                        return Err(format!(
+                            "divergence host={h:?} path={p:?}: got={got:?} want={want:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            },
         );
     }
 

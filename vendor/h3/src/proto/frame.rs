@@ -100,12 +100,15 @@ impl Frame<PayloadLen> {
             #[cfg(feature = "tracing")]
             tracing::trace!("webtransport frame");
 
-            return Ok(Frame::WebTransportStream(SessionId::decode(buf)?));
+            return Ok(Frame::WebTransportStream(
+                SessionId::decode(buf).map_err(|_| FrameError::Incomplete(remaining + 1))?,
+            ));
         }
 
         let len = buf
             .get_var()
             .map_err(|_| FrameError::Incomplete(remaining + 1))?;
+        let header_len = remaining - buf.remaining();
 
         if ty == FrameType::DATA {
             let len = usize::try_from(len).map_err(|_| FrameError::Malformed)?;
@@ -153,7 +156,7 @@ impl Frame<PayloadLen> {
                 return Err(FrameError::Malformed);
             }
             if buf.remaining() < len_usize {
-                return Err(FrameError::Incomplete(2 + len_usize));
+                return Err(FrameError::Incomplete(header_len.saturating_add(len_usize)));
             }
             buf.advance(len_usize);
             return Err(FrameError::UnknownFrame(ty.0));
@@ -164,7 +167,7 @@ impl Frame<PayloadLen> {
         }
 
         if buf.remaining() < len_usize {
-            return Err(FrameError::Incomplete(2 + len_usize));
+            return Err(FrameError::Incomplete(header_len.saturating_add(len_usize)));
         }
 
         let mut payload = buf.take(len_usize);
@@ -172,26 +175,37 @@ impl Frame<PayloadLen> {
         #[cfg(feature = "tracing")]
         trace!("frame ty: {:?}", ty);
 
+        // Once the full declared frame payload (`len_usize` bytes) is buffered, any
+        // `UnexpectedEnd` inside `payload` is a malformed frame (RFC 9114 §7.1), NEVER
+        // `FrameError::Incomplete` (which would wedge `FrameDecoder` forever).
         let frame = match ty {
             FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len_usize))),
             FrameType::SETTINGS => Ok(Frame::Settings(Settings::decode(&mut payload)?)),
             FrameType::CANCEL_PUSH => {
-                let id = payload.get_var()?.try_into()?;
+                let id = payload
+                    .get_var()
+                    .map_err(|_| FrameError::Malformed)?
+                    .try_into()?;
                 if payload.has_remaining() {
                     return Err(FrameError::Malformed);
                 }
                 Ok(Frame::CancelPush(id))
             }
-            FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
+            FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(
+                PushPromise::decode(&mut payload).map_err(|_| FrameError::Malformed)?,
+            )),
             FrameType::GOAWAY => {
-                let id = VarInt::decode(&mut payload)?;
+                let id = VarInt::decode(&mut payload).map_err(|_| FrameError::Malformed)?;
                 if payload.has_remaining() {
                     return Err(FrameError::Malformed);
                 }
                 Ok(Frame::Goaway(id))
             }
             FrameType::MAX_PUSH_ID => {
-                let id = payload.get_var()?.try_into()?;
+                let id = payload
+                    .get_var()
+                    .map_err(|_| FrameError::Malformed)?
+                    .try_into()?;
                 if payload.has_remaining() {
                     return Err(FrameError::Malformed);
                 }

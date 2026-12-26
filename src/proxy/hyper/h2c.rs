@@ -233,7 +233,12 @@ pub(crate) fn upgrade(
             if &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return Err("invalid HTTP/2 preface".into()); }
             let stream = super::h2_headers::HeaderIo::new(
                 Prefixed { prefix: Bytes::from(initial), stream }, header_timeout, Some(task_state.failure.clone()),
-            ).with_shared_block(task_state.h2_header_block.clone());
+            )
+            .with_shared_block(task_state.h2_header_block.clone())
+            .with_shared_activity(
+                task_state.stream_activity.clone(),
+                task_state.h2_non_header_seen.clone(),
+            );
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 let listener = listener.clone(); let state = task_state.clone();
                 let first = if request.headers().get("x-rgnix-upgrade-initial").is_some_and(|v| v.as_bytes() == marker.as_bytes()) {

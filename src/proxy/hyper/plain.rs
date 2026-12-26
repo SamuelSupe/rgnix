@@ -283,7 +283,6 @@ impl Action {
             }
             RouteAction::Static
                 if s.proxy.cache.is_none()
-                    && s.alias.is_none()
                     && s.try_files.is_empty()
                     && !s.response_headers.iter().any(|h| h.value.contains('$')) =>
             {
@@ -353,6 +352,7 @@ pub(super) struct CacheHitData {
     pub headers: http::HeaderMap,
     pub initial_age: u64,
     pub stored: u64,
+    pub now_ms: u64,
     pub body: Bytes,
 }
 
@@ -385,10 +385,26 @@ fn has_custom_connection_tokens(headers: &http::HeaderMap) -> bool {
     })
 }
 
-fn cache_request_bypass(request: &Request<Payload>) -> bool {
-    !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
+const REQ_FLAG_STATIC_BYPASS: u8 = 1 << 0;
+const REQ_FLAG_CACHE_BYPASS_MAYBE: u8 = 1 << 1;
+const REQ_FLAG_HAS_CONNECTION: u8 = 1 << 2;
+
+fn cache_request_bypass(request: &Request<Payload>, req_flags: Option<u8>) -> bool {
+    if !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
         || !request.body().is_end_stream()
-        || super::cache::has_bypass_request_headers(request.headers())
+    {
+        return true;
+    }
+    if let Some(flags) = req_flags {
+        if (flags & REQ_FLAG_CACHE_BYPASS_MAYBE) != 0
+            && super::cache::has_bypass_request_headers(request.headers())
+        {
+            return true;
+        }
+        return (flags & REQ_FLAG_HAS_CONNECTION) != 0
+            && has_custom_connection_tokens(request.headers());
+    }
+    super::cache::has_bypass_request_headers(request.headers())
         || has_custom_connection_tokens(request.headers())
 }
 
@@ -402,6 +418,7 @@ fn vary_matches(vary: &[(String, Vec<Vec<u8>>)], headers: &http::HeaderMap) -> b
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_cache_hit(
     listener: &Listener,
     request: &Request<Payload>,
@@ -410,8 +427,9 @@ fn try_cache_hit(
     target: &PreparedTarget,
     zone: &Arc<Zone>,
     tls: bool,
+    req_flags: Option<u8>,
 ) -> Option<CacheHitData> {
-    if cache_request_bypass(request) {
+    if cache_request_bypass(request, req_flags) {
         return None;
     }
     let orig_uri = request.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -447,6 +465,7 @@ fn try_cache_hit(
                 headers: hit.headers.clone(),
                 initial_age: hit.initial_age,
                 stored: hit.stored,
+                now_ms,
                 body: hit.body.clone(),
             });
         }
@@ -521,6 +540,7 @@ fn try_cache_hit(
         headers: clean_headers,
         initial_age,
         stored: mem_hit.metadata.stored,
+        now_ms,
         body: mem_hit.body,
     })
 }
@@ -546,10 +566,11 @@ pub(super) fn select(
     {
         return None;
     }
+    let mut req_flags: Option<u8> = None;
     let host = if request.headers().len() <= 16 {
         let mut host_field: Option<&http::HeaderValue> = None;
         let mut multiple_hosts = false;
-        let mut has_connection = false;
+        let mut flags = 0u8;
         let mut first_content_type = true;
         for (name, value) in request.headers().iter() {
             if *name == TRACEPARENT || *name == header::UPGRADE || *name == header::EXPECT {
@@ -566,18 +587,33 @@ pub(super) fn select(
                     return None;
                 }
             } else if *name == header::CONNECTION {
-                has_connection = true;
+                flags |= REQ_FLAG_HAS_CONNECTION;
             } else if *name == header::HOST {
                 if host_field.is_some() {
                     multiple_hosts = true;
                 } else {
                     host_field = Some(value);
                 }
+            } else if *name == header::RANGE
+                || *name == header::IF_MATCH
+                || *name == header::IF_UNMODIFIED_SINCE
+                || *name == header::IF_NONE_MATCH
+                || *name == header::IF_MODIFIED_SINCE
+                || *name == header::IF_RANGE
+            {
+                flags |= REQ_FLAG_STATIC_BYPASS | REQ_FLAG_CACHE_BYPASS_MAYBE;
+            } else if *name == header::AUTHORIZATION
+                || *name == header::COOKIE
+                || *name == header::CACHE_CONTROL
+                || *name == header::PRAGMA
+            {
+                flags |= REQ_FLAG_CACHE_BYPASS_MAYBE;
             }
         }
-        if has_connection {
+        if (flags & REQ_FLAG_HAS_CONNECTION) != 0 {
             crate::proxy::validate_connection_header(request.headers()).ok()?;
         }
+        req_flags = Some(flags);
         crate::proxy::request_host_from_field(
             host_field,
             multiple_hosts,
@@ -652,8 +688,9 @@ pub(super) fn select(
     let mut static_hit = None;
     let cache_hit = match action {
         Action::Static => {
-            if !matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
-                || [
+            let has_cond = match req_flags {
+                Some(flags) => (flags & REQ_FLAG_STATIC_BYPASS) != 0,
+                None => [
                     header::RANGE,
                     header::IF_MATCH,
                     header::IF_UNMODIFIED_SINCE,
@@ -662,8 +699,9 @@ pub(super) fn select(
                     header::IF_RANGE,
                 ]
                 .iter()
-                .any(|h| request.headers().contains_key(h))
-            {
+                .any(|h| request.headers().contains_key(h)),
+            };
+            if !matches!(request.method(), &http::Method::GET | &http::Method::HEAD) || has_cond {
                 return None;
             }
             if route.script.is_none() {
@@ -680,6 +718,7 @@ pub(super) fn select(
                 target,
                 zone,
                 tls,
+                req_flags,
             )?;
             Some(hit)
         }
@@ -1385,7 +1424,7 @@ pub(super) fn serve_h1(
         *resp.headers_mut() = hit.headers;
         let age = hit
             .initial_age
-            .saturating_add(crate::cache::now().saturating_sub(hit.stored) / 1000);
+            .saturating_add(hit.now_ms.saturating_sub(hit.stored) / 1000);
         resp.headers_mut().insert(header::AGE, age.into());
         return ready_response(guard, connection, resp, head, true);
     }
@@ -1884,22 +1923,27 @@ fn serve_static_plain<'a>(
         let open_path = path.to_owned();
         let route_clone = route.clone();
         let method_get = !head;
+        let dir_lookup_key = route
+            .settings
+            .alias
+            .as_ref()
+            .unwrap_or(&route.settings.root);
         let cached_dir = {
             let mut cache = prepared
                 .worker_cache(listener.worker)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let dir = cache.static_dirs.get(&route.settings.root).cloned();
+            let dir = cache.static_dirs.get(dir_lookup_key).cloned();
             match dir {
                 Some(d) if d.is_current() => Some(d),
                 Some(_) => {
-                    cache.static_dirs.remove(&route.settings.root);
+                    cache.static_dirs.remove(dir_lookup_key);
                     None
                 }
                 None => None,
             }
         };
-        let (opened, initial, opened_dir, no_symlink, dev_ino) =
+        let (opened, initial, opened_dir, resolved_rel, no_symlink, dev_ino) =
             tokio::task::spawn_blocking(move || {
                 let mut opened = static_files::open_route(
                     &route_clone.settings,
@@ -1907,25 +1951,33 @@ fn serve_static_plain<'a>(
                     route_clone.matcher.path(),
                 )?;
                 let mut dir_out = None;
+                let mut rel_out = String::new();
                 let mut no_sym = false;
                 let mut dev_ino = None;
-                let rel = open_path.trim_start_matches('/');
+                let resolved = static_files::resolve_route_root_and_rel(
+                    &route_clone.settings,
+                    &open_path,
+                    route_clone.matcher.path(),
+                );
                 let initial = if let static_files::Opened::File(file) = &mut opened {
-                    if file.length <= STATIC_CACHE_MAX_BYTES && !rel.is_empty() {
+                    if file.length <= STATIC_CACHE_MAX_BYTES
+                        && let Some((root_path, rel)) = resolved
+                        && !rel.is_empty()
+                    {
                         let dir = match cached_dir {
-                            Some(d) if d.is_current() => Some(d),
-                            _ => CachedDir::open(&route_clone.settings.root).ok(),
+                            Some(d) if d.root == root_path && d.is_current() => Some(d),
+                            _ => CachedDir::open(root_path).ok(),
                         };
                         if let Some(ref d) = dir
                             && d.is_current()
-                            && no_symlink_components(&d.dir, rel)
+                            && no_symlink_components(&d.dir, &rel)
                         {
                             #[cfg(unix)]
                             {
                                 use cap_std::fs::MetadataExt as _;
                                 use std::os::unix::fs::MetadataExt as _;
                                 if let (Ok(m), Ok(file_meta)) =
-                                    (d.dir.symlink_metadata(rel), file.file.metadata())
+                                    (d.dir.symlink_metadata(&*rel), file.file.metadata())
                                     && m.dev() == file_meta.dev()
                                     && m.ino() == file_meta.ino()
                                     && m.ctime() == file_meta.ctime()
@@ -1935,6 +1987,7 @@ fn serve_static_plain<'a>(
                                     no_sym = true;
                                     dev_ino = Some((m.dev(), m.ino(), (m.ctime(), m.ctime_nsec())));
                                     dir_out = Some(d.clone());
+                                    rel_out = rel.into_owned();
                                 }
                             }
                             #[cfg(not(unix))]
@@ -1946,6 +1999,7 @@ fn serve_static_plain<'a>(
                                 {
                                     no_sym = true;
                                     dir_out = Some(d.clone());
+                                    rel_out = rel.into_owned();
                                 }
                             }
                         }
@@ -1956,13 +2010,17 @@ fn serve_static_plain<'a>(
                         } else {
                             None
                         }
+                    } else if method_get && file.length <= STATIC_CACHE_MAX_BYTES {
+                        let mut buffer = vec![0; file.length as usize];
+                        std::io::Read::read_exact(&mut file.file, &mut buffer)?;
+                        Some(Bytes::from(buffer))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                Ok::<_, std::io::Error>((opened, initial, dir_out, no_sym, dev_ino))
+                Ok::<_, std::io::Error>((opened, initial, dir_out, rel_out, no_sym, dev_ino))
             })
             .await
             .map_err(|e| error(500, e.to_string()))?
@@ -1987,14 +2045,12 @@ fn serve_static_plain<'a>(
                 .worker_cache(listener.worker)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if cache.static_dirs.contains_key(&route.settings.root)
+            if cache.static_dirs.contains_key(&dir.root)
                 || cache.static_dirs.len() < WORKER_CACHE_LIMIT
             {
-                cache
-                    .static_dirs
-                    .insert(route.settings.root.clone(), dir.clone());
+                cache.static_dirs.insert(dir.root.clone(), dir.clone());
             }
-            let rel = path.trim_start_matches('/').to_owned();
+            let rel = resolved_rel;
             #[cfg(target_os = "linux")]
             let rel_cstr = (!rel.is_empty() && !rel.contains('/') && rel != "." && rel != "..")
                 .then(|| std::ffi::CString::new(rel.as_str()).ok())

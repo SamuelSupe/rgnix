@@ -374,15 +374,18 @@ pub(crate) fn selected_encoding(
     Some(encoding)
 }
 fn accepts_gzip(headers: &http::HeaderMap) -> bool {
-    let only_gzip = Compression {
-        gzip: 1,
-        brotli: 0,
-        ..Compression::default()
-    };
-    negotiated_encoding(headers, &only_gzip) == Some("gzip")
+    negotiated_encoding_for(headers, true, false) == Some("gzip")
 }
 
 fn negotiated_encoding(headers: &http::HeaderMap, policy: &Compression) -> Option<&'static str> {
+    negotiated_encoding_for(headers, policy.gzip > 0, policy.brotli > 0)
+}
+
+fn negotiated_encoding_for(
+    headers: &http::HeaderMap,
+    allow_gzip: bool,
+    allow_brotli: bool,
+) -> Option<&'static str> {
     let mut qualities: [Option<u16>; 4] = [None; 4];
     let mut bytes = 0;
     for value in headers.get_all("accept-encoding") {
@@ -421,12 +424,12 @@ fn negotiated_encoding(headers: &http::HeaderMap, policy: &Compression) -> Optio
         }
     }
     let wildcard = qualities[2].unwrap_or(0);
-    let br = if policy.brotli > 0 {
+    let br = if allow_brotli {
         qualities[0].unwrap_or(wildcard)
     } else {
         0
     };
-    let gzip = if policy.gzip > 0 {
+    let gzip = if allow_gzip {
         qualities[1].unwrap_or(wildcard)
     } else {
         0
