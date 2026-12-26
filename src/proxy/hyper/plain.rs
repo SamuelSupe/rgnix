@@ -267,7 +267,15 @@ impl Action {
                     .as_deref()
                     .is_some_and(|f| f.is_plain_eligible()))
                 || s.has_response_hook
-        }) || (route.script.is_some() && s.proxy.cache.is_some())
+        }) || (route.script.is_some()
+            && (s.proxy.cache.is_some()
+                || s.script_policy != crate::model::ScriptPolicy::default()
+                || s.experiment.experiments_disabled
+                || s.experiment.expires_at_unix.is_some()
+                || route.plugin_config.as_ref().is_some_and(|c| {
+                    c.lookup("enabled")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+                })))
             || s.body_policy.inspection != crate::body::Inspection::Off
             || route.tenant.is_some()
             || route.rollout.is_some()
@@ -1182,6 +1190,25 @@ fn eval_plain_script<'a>(
             log::error!("plugin {}: {e}", route.id);
             error(500, "plugin execution failed")
         })?;
+        for op in &result.header_ops {
+            let name = match op {
+                crate::script::fast::FastHeaderOp::Set(n, _)
+                | crate::script::fast::FastHeaderOp::Remove(n) => n.as_str(),
+            };
+            if route
+                .settings
+                .script_policy
+                .capabilities
+                .is_header_protected(name)
+            {
+                listener.shared.telemetry.plugin_errors.inc();
+                log::error!(
+                    "plugin {}: capability: modifying protected header {name} forbidden",
+                    route.id
+                );
+                return Err(error(500, "plugin violated capability policy"));
+            }
+        }
         let header_ops = if result.header_ops.is_empty() {
             PlainScriptHeaderOps::None
         } else {
@@ -1255,6 +1282,16 @@ fn eval_plain_script<'a>(
         log::error!("plugin {}: {e:#}", route.id);
         error(500, "plugin execution failed")
     })?;
+    if let Err(e) = route
+        .settings
+        .script_policy
+        .capabilities
+        .validate_request_outcome(&outcome, |name| route.allowed_backends.contains_key(name))
+    {
+        listener.shared.telemetry.plugin_errors.inc();
+        log::error!("plugin {}: {e:#}", route.id);
+        return Err(error(500, "plugin violated capability policy"));
+    }
     if outcome.dropped_logs > 0 {
         listener
             .shared
@@ -1390,7 +1427,7 @@ pub(super) fn serve_h1(
                 .and_then(|v| v.to_str().ok())
                 .map(Box::<str>::from);
             Box::new(crate::proxy::completion::PlainAccessInfo {
-                peer: crate::identity::canonical_ip(peer.ip()),
+                peer: crate::identity::canonical_ip(connection.proxy_address.unwrap_or(peer).ip()),
                 method: request.method().clone(),
                 uri,
                 referer,
@@ -2075,6 +2112,7 @@ fn serve_static_plain<'a>(
                                     && m.ino() == file_meta.ino()
                                     && m.ctime() == file_meta.ctime()
                                     && m.ctime_nsec() == file_meta.ctime_nsec()
+                                    && static_files::stat_cache_settled(&file_meta)
                                 {
                                     no_sym = true;
                                     dev_ino = Some((m.dev(), m.ino(), (m.ctime(), m.ctime_nsec())));
@@ -2083,8 +2121,14 @@ fn serve_static_plain<'a>(
                             }
                             #[cfg(not(unix))]
                             {
-                                no_sym = true;
-                                dir_out = Some(d.clone());
+                                if file
+                                    .file
+                                    .metadata()
+                                    .is_ok_and(|meta| static_files::stat_cache_settled(&meta))
+                                {
+                                    no_sym = true;
+                                    dir_out = Some(d.clone());
+                                }
                             }
                         }
                         if method_get || no_sym {

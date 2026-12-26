@@ -10,6 +10,7 @@ use crate::{
     runtime::Shared,
     script::{self, RequestData},
 };
+pub use hyper::buffering::{max_global_response_spool, set_max_global_response_spool};
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 pub struct Proxy {

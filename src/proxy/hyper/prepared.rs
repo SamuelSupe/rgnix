@@ -110,18 +110,25 @@ impl PreparedTarget {
     }
     pub fn websocket_client(&self, worker: usize) -> &ProxyClient {
         match &self.clients.websocket_connector {
-            Some(connector) => self.clients.websocket_workers[worker]
-                .get_or_init(|| self.clients.builder.build(connector.clone())),
+            Some(connector) => {
+                let idx = if self.clients.websocket_workers.len() <= 1 {
+                    0
+                } else {
+                    worker % self.clients.websocket_workers.len()
+                };
+                self.clients.websocket_workers[idx]
+                    .get_or_init(|| self.clients.builder.build(connector.clone()))
+            }
             None => self.client(worker),
         }
     }
     pub fn client(&self, worker: usize) -> &ProxyClient {
         // HTTP/1 pools stay on their reactor; HTTP/2 and ALPN auto retain one
         // shared multiplexer. Transport validation stays on the control plane.
-        let worker = if self.clients.workers.len() == 1 {
+        let worker = if self.clients.workers.len() <= 1 {
             0
         } else {
-            worker
+            worker % self.clients.workers.len()
         };
         self.clients.workers[worker]
             .get_or_init(|| self.clients.builder.build(self.clients.connector.clone()))
@@ -350,7 +357,8 @@ impl Prepared {
                             .pool_max_idle_per_host(pool_size / client_workers)
                             .shared_idle_budget(idle_budget.clone())
                             .retry_canceled_requests(false)
-                            .http2_only(transport.protocol == crate::upstream::Protocol::Http2);
+                            .http2_only(transport.protocol == crate::upstream::Protocol::Http2)
+                            .http2_max_header_list_size(65536);
                         let observer_telemetry = telemetry.clone();
                         let label = name.clone();
                         let observed = backend.clone();
@@ -549,7 +557,21 @@ impl Prepared {
                 .tls_names(listener.address)
                 .cloned()
                 .unwrap_or_default();
-            let key = tls_key(&certificates.hosts, listener)?;
+            #[cfg(feature = "http3")]
+            let h3_enabled = http3_all
+                || snapshot
+                    .hosts
+                    .iter()
+                    .filter(|h| h.listener == listener.address)
+                    .flat_map(|h| &h.routes)
+                    .any(|r| r.settings.http3);
+            #[cfg(feature = "http3")]
+            let quic_idle_timeout = h3_enabled.then(|| {
+                super::h3_tls::derive_max_idle_timeout(snapshot, listener.address, http3_all)
+            });
+            #[cfg(not(feature = "http3"))]
+            let quic_idle_timeout: Option<std::time::Duration> = None;
+            let key = tls_key(&certificates.hosts, listener, quic_idle_timeout)?;
             let prior = previous.filter(|p| p.tls_keys.get(&listener.address) == Some(&key));
             let acceptor = match prior.and_then(|p| p.acceptors.get(&listener.address)) {
                 Some(acceptor) => acceptor.clone(),
@@ -558,17 +580,10 @@ impl Prepared {
             acceptors.insert(listener.address, acceptor);
             tls_keys.insert(listener.address, key);
             #[cfg(feature = "http3")]
-            if http3_all
-                || snapshot
-                    .hosts
-                    .iter()
-                    .filter(|h| h.listener == listener.address)
-                    .flat_map(|h| &h.routes)
-                    .any(|r| r.settings.http3)
-            {
+            if let Some(idle_timeout) = quic_idle_timeout {
                 let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
                     Some(config) => config.clone(),
-                    None => super::h3_tls::config(certificates, listener)?,
+                    None => super::h3_tls::config(certificates, listener, idle_timeout)?,
                 };
                 quic.insert(listener.address, config);
             }
@@ -659,9 +674,14 @@ impl Prepared {
     }
 }
 
-fn tls_key(hosts: &[crate::model::TlsHost], listener: &crate::model::Listener) -> Result<[u8; 32]> {
+fn tls_key(
+    hosts: &[crate::model::TlsHost],
+    listener: &crate::model::Listener,
+    quic_idle_timeout: Option<std::time::Duration>,
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(serde_json::to_vec(listener)?);
+    hash.update(serde_json::to_vec(&quic_idle_timeout)?);
     // Equal-priority and default claims use the first configured entry.
     for host in hosts {
         hash.update(serde_json::to_vec(&(

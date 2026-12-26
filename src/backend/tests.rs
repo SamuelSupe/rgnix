@@ -364,8 +364,9 @@ async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_
         let past = Instant::now() - Duration::from_secs(65);
         pool.next_dns = past;
         pool.dns_success = past;
-        if let Some((_, ts)) = pool.dns_origins.get_mut(&1) {
-            *ts = past;
+        if let Some(entry) = pool.dns_origins.get_mut(&1) {
+            entry.valid_until = past;
+            entry.first_failure_at = Some(past);
         }
     }
     backend.maintain(Some(&resolver)).await;
@@ -408,8 +409,9 @@ async fn dns_nxdomain_expires_only_failed_origin_and_keeps_fixed_ip_and_healthy_
         let past = Instant::now() - Duration::from_secs(65);
         pool.next_dns = past;
         pool.dns_success = past;
-        if let Some((_, ts)) = pool.dns_origins.get_mut(&0) {
-            *ts = past;
+        if let Some(entry) = pool.dns_origins.get_mut(&0) {
+            entry.valid_until = past;
+            entry.first_failure_at = Some(past);
         }
     }
     dns_only.maintain(Some(&resolver)).await;
@@ -464,7 +466,11 @@ async fn dns_first_failure_keeps_only_the_initial_answers_of_that_origin() -> Re
     {
         let mut pool = backend.pool.lock().unwrap();
         pool.next_dns = Instant::now();
-        pool.dns_origins.get_mut(&0).unwrap().1 -= Duration::from_secs(65);
+        let entry = pool.dns_origins.get_mut(&0).unwrap();
+        entry.valid_until -= Duration::from_secs(65);
+        if let Some(first_failure) = entry.first_failure_at.as_mut() {
+            *first_failure -= Duration::from_secs(65);
+        }
     }
     backend.maintain(Some(&resolver)).await;
     assert_eq!(backend.observation().endpoints, 0);
@@ -991,6 +997,136 @@ fn equal_weight_hash_matches_weighted_log_formula_exactly() {
             assert_eq!(backend.counters.active.load(), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn dns_ttl_ge_60s_retains_stale_endpoints_on_transient_error_and_expires_after_grace()
+-> Result<()> {
+    use hickory_resolver::{
+        config::{ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig},
+        net::runtime::TokioRuntimeProvider,
+    };
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    // 0 = NXDOMAIN, >0 = 127.0.0.<v> with TTL = 300s (>> 60s stale grace window!)
+    let octet = Arc::new(AtomicUsize::new(1));
+    let srv_octet = octet.clone();
+    let task = tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        loop {
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            let mut end = 12;
+            while end < length && buffer[end] != 0 {
+                end += 1 + usize::from(buffer[end]);
+            }
+            end += 5;
+            if end > length {
+                continue;
+            }
+            let mut response = buffer[..end].to_vec();
+            let ip_octet = srv_octet.load(Ordering::Relaxed);
+            if ip_octet == 0 {
+                // NXDOMAIN
+                response[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+            } else {
+                // TTL = 300s (0x0000012c)
+                response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                response.extend_from_slice(&[
+                    0xc0,
+                    0x0c,
+                    0,
+                    1,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0x01,
+                    0x2c,
+                    0,
+                    4,
+                    127,
+                    0,
+                    0,
+                    ip_octet as u8,
+                ]);
+            }
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    let mut udp = ConnectionConfig::udp();
+    udp.port = address.port();
+    let mut ns = NameServerConfig::udp(address.ip());
+    ns.connections = vec![udp];
+    let config = ResolverConfig::from_name_servers(vec![ns]);
+    let mut builder =
+        hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default());
+    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
+    builder.options_mut().cache_size = 0;
+    let resolver = builder.build()?;
+
+    let mut backend = Backend::new(vec![], false, "ttl300.test".into(), "ttl300.test".into());
+    backend.origins = vec![Origin {
+        host: "ttl300.test".into(),
+        port: 8080,
+        weight: 1,
+    }];
+    let backend = Arc::new(backend);
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(backend.observation().endpoints, 1);
+
+    // Simulate 302s passing (past the 300s TTL, e.g. 2s lookup timeout) and a transient DNS error.
+    // Previously `finished - success > 60s` wiped all endpoints immediately on the very first error!
+    octet.store(0, Ordering::Relaxed);
+    {
+        let mut pool = backend.pool.lock().unwrap();
+        let ttl_expired = Instant::now() - Duration::from_secs(2);
+        pool.next_dns = ttl_expired;
+        pool.dns_success = Instant::now() - Duration::from_secs(302);
+        pool.dns_origins.get_mut(&0).unwrap().valid_until = ttl_expired;
+    }
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(
+        backend.observation().endpoints,
+        1,
+        "stale endpoints must be retained during 60s grace period after TTL expiry even when TTL >= 60s"
+    );
+    assert!(
+        backend.pool.lock().unwrap().dns_origins[&0]
+            .first_failure_at
+            .is_some()
+    );
+
+    // Transient recovery within grace resets first_failure_at and updates endpoint cleanly.
+    octet.store(2, Ordering::Relaxed);
+    backend.pool.lock().unwrap().next_dns = Instant::now() - Duration::from_secs(1);
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(
+        backend.select("").unwrap().address,
+        "127.0.0.2:8080".parse()?
+    );
+    assert!(
+        backend.pool.lock().unwrap().dns_origins[&0]
+            .first_failure_at
+            .is_none()
+    );
+
+    // Sustained failure > 60s past TTL expiry / first failure must expire endpoints to empty.
+    octet.store(0, Ordering::Relaxed);
+    {
+        let mut pool = backend.pool.lock().unwrap();
+        let expired = Instant::now() - Duration::from_secs(65);
+        pool.next_dns = expired;
+        let entry = pool.dns_origins.get_mut(&0).unwrap();
+        entry.valid_until = expired;
+        entry.first_failure_at = Some(expired);
+    }
+    backend.maintain(Some(&resolver)).await;
+    assert_eq!(backend.observation().endpoints, 0);
+
+    task.abort();
+    Ok(())
 }
 
 #[test]

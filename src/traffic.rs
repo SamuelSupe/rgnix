@@ -478,28 +478,56 @@ fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> Bucke
     (h1.finish(), h2.finish())
 }
 
+const IDLE_BUCKET_MAX_TTL: Duration = Duration::from_secs(60);
+
+#[inline]
+fn rate_evict_at(now: Instant, tokens: f64, per_second: u32, burst: u32) -> Instant {
+    let deficit = (burst as f64 - tokens).max(0.0);
+    if deficit <= 0.0 {
+        return now;
+    }
+    if per_second == 0 {
+        return now + IDLE_BUCKET_MAX_TTL;
+    }
+    let refill_secs = deficit / (per_second as f64);
+    if !refill_secs.is_finite() || refill_secs >= IDLE_BUCKET_MAX_TTL.as_secs_f64() {
+        now + IDLE_BUCKET_MAX_TTL
+    } else {
+        now + Duration::from_secs_f64(refill_secs)
+    }
+}
+
 #[derive(Default)]
 struct Table {
     buckets: BucketMap,
-    // Ordered idle-bucket expiry index: only buckets with `active == 0` live here.
+    // Ordered idle-bucket eviction index: only buckets with `active == 0` live here,
+    // keyed by `(idle_evict_at, seq, key)` so full-refilled / expired buckets evict first.
     idle: BTreeSet<(Instant, u64, BucketKey)>,
     next_seq: u64,
 }
 impl Table {
     fn evict_expired(&mut self, now: Instant) -> usize {
         let mut removed = 0;
-        while let Some(&(touched, seq, key)) = self.idle.first() {
-            if now.duration_since(touched) < Duration::from_secs(60) {
+        while let Some(&(hint_evict_at, seq, key)) = self.idle.first() {
+            if hint_evict_at > now {
                 break;
             }
-            self.idle.remove(&(touched, seq, key));
-            if self
-                .buckets
-                .get(&key)
-                .is_some_and(|b| b.active == 0 && b.seq == seq)
+            self.idle.remove(&(hint_evict_at, seq, key));
+            if let Some(bucket) = self.buckets.get_mut(&key)
+                && bucket.active == 0
+                && bucket.seq == seq
             {
-                self.buckets.remove(&key);
-                removed += 1;
+                if bucket.evict_at <= now {
+                    self.buckets.remove(&key);
+                    removed += 1;
+                } else {
+                    // Bucket was touched while idle without retracking; re-insert lazily
+                    // at its true future `evict_at` (which is strictly > `now`).
+                    let next_at = bucket.evict_at;
+                    bucket.idle_evict_at = next_at;
+                    bucket.idle_touched = now;
+                    self.idle.insert((next_at, seq, key));
+                }
             }
         }
         removed
@@ -527,6 +555,8 @@ struct Bucket {
     active: u32,
     touched: Instant,
     idle_touched: Instant,
+    evict_at: Instant,
+    idle_evict_at: Instant,
     seq: u64,
 }
 pub struct Permit {
@@ -551,9 +581,13 @@ impl Drop for Permit {
             if bucket.active == 0 {
                 let seq = *next_seq;
                 *next_seq = seq.wrapping_add(1);
-                idle.insert((now, seq, self.key));
+                // Idle concurrency buckets carry zero state once `active == 0`, so they are
+                // immediately eligible for eviction under capacity pressure.
+                bucket.evict_at = now;
+                bucket.idle_evict_at = now;
                 bucket.idle_touched = now;
                 bucket.seq = seq;
+                idle.insert((now, seq, self.key));
             }
         }
     }
@@ -757,7 +791,7 @@ impl Limiter {
             let (bucket, existed, old) = match buckets.entry(id) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     let b = entry.into_mut();
-                    let old = (b.active == 0).then_some((b.idle_touched, b.seq));
+                    let old = (b.active == 0).then_some((b.idle_evict_at, b.seq));
                     (b, true, old)
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -767,6 +801,8 @@ impl Limiter {
                         active: 0,
                         touched: now,
                         idle_touched: now,
+                        evict_at: now,
+                        idle_evict_at: now,
                         seq: 0,
                     });
                     (b, false, None)
@@ -781,17 +817,20 @@ impl Limiter {
             let retrack = |b: &mut Bucket,
                            idle: &mut BTreeSet<(Instant, u64, BucketKey)>,
                            next_seq: &mut u64| {
-                if let Some((prev_t, prev_seq)) = old {
-                    idle.remove(&(prev_t, prev_seq, id));
+                if let Some((prev_at, prev_seq)) = old {
+                    idle.remove(&(prev_at, prev_seq, id));
                 }
                 let seq = *next_seq;
                 *next_seq = seq.wrapping_add(1);
-                idle.insert((now, seq, id));
+                let evict_at = b.evict_at;
+                idle.insert((evict_at, seq, id));
+                b.idle_evict_at = evict_at;
                 b.idle_touched = now;
                 b.seq = seq;
             };
             if bucket.tokens < 1.0 {
                 bucket.touched = now;
+                bucket.evict_at = rate_evict_at(now, bucket.tokens, r.per_second, r.burst);
                 if !existed || should_retrack {
                     retrack(bucket, idle, next_seq);
                 }
@@ -799,6 +838,7 @@ impl Limiter {
             }
             bucket.tokens -= 1.0;
             bucket.touched = now;
+            bucket.evict_at = rate_evict_at(now, bucket.tokens, r.per_second, r.burst);
             if active_zero && should_retrack {
                 retrack(bucket, idle, next_seq);
             }
@@ -809,7 +849,7 @@ impl Limiter {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     let b = entry.into_mut();
                     if b.active == 0 {
-                        idle.remove(&(b.idle_touched, b.seq, key));
+                        idle.remove(&(b.idle_evict_at, b.seq, key));
                     }
                     b
                 }
@@ -820,6 +860,8 @@ impl Limiter {
                         active: 0,
                         touched: now,
                         idle_touched: now,
+                        evict_at: now,
+                        idle_evict_at: now,
                         seq: 0,
                     })
                 }
@@ -831,5 +873,177 @@ impl Limiter {
                 key,
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn evicts_full_refilled_rate_buckets_under_capacity_pressure_without_503() {
+        let limiter = Arc::new(Limiter::default());
+        limiter.set_capacity(32);
+        let policy = Policy {
+            rate: Some(Rate {
+                per_second: 200,
+                burst: 10,
+                key: Key::Ip,
+            }),
+            concurrency: None,
+            external_rate: None,
+        };
+        let claims = BTreeMap::new();
+        // Saturate capacity with 32 distinct IPs (1 token consumed each -> refills to burst in 5ms).
+        for i in 0..32 {
+            let req = RequestData {
+                remote_addr: format!("10.1.0.{i}"),
+                ..Default::default()
+            };
+            assert!(limiter.acquire("r1", &policy, &req, &claims).is_ok());
+        }
+        assert_eq!(limiter.observation(), (32, 32));
+
+        // Wait 25ms (well below the 60s max idle TTL, long enough for 1 token to refill at 200 rps).
+        std::thread::sleep(Duration::from_millis(25));
+
+        // New unique clients must evict the full-refilled idle buckets instead of returning 503.
+        for i in 32..64 {
+            let req = RequestData {
+                remote_addr: format!("10.1.0.{i}"),
+                ..Default::default()
+            };
+            assert_eq!(
+                limiter.acquire("r1", &policy, &req, &claims).err(),
+                None,
+                "new IP {i} should evict refilled bucket rather than failing closed with 503"
+            );
+        }
+        assert!(limiter.observation().0 <= 32);
+    }
+
+    #[test]
+    fn unrefilled_rate_limited_bucket_is_not_evicted_early_under_pressure() {
+        let limiter = Arc::new(Limiter::default());
+        limiter.set_capacity(2);
+        let slow_policy = Policy {
+            rate: Some(Rate {
+                per_second: 1,
+                burst: 1,
+                key: Key::Ip,
+            }),
+            concurrency: None,
+            external_rate: None,
+        };
+        let claims = BTreeMap::new();
+        let abuser = RequestData {
+            remote_addr: "198.51.100.1".into(),
+            ..Default::default()
+        };
+        let peer2 = RequestData {
+            remote_addr: "198.51.100.2".into(),
+            ..Default::default()
+        };
+        let peer3 = RequestData {
+            remote_addr: "198.51.100.3".into(),
+            ..Default::default()
+        };
+        assert!(
+            limiter
+                .acquire("r1", &slow_policy, &abuser, &claims)
+                .is_ok()
+        );
+        assert!(limiter.acquire("r1", &slow_policy, &peer2, &claims).is_ok());
+        // Neither bucket has refilled (needs 1s), so capacity pressure returns 503 and preserves state.
+        assert_eq!(
+            limiter.acquire("r1", &slow_policy, &peer3, &claims).err(),
+            Some(503)
+        );
+        assert_eq!(
+            limiter.acquire("r1", &slow_policy, &abuser, &claims).err(),
+            Some(429)
+        );
+    }
+
+    #[test]
+    fn idle_concurrency_buckets_evict_under_pressure_while_active_stay_pinned() {
+        let limiter = Arc::new(Limiter::default());
+        limiter.set_capacity(2);
+        let policy = Policy {
+            rate: None,
+            concurrency: Some(Concurrency {
+                limit: 1,
+                key: Key::Ip,
+            }),
+            external_rate: None,
+        };
+        let claims = BTreeMap::new();
+        let p1 = limiter
+            .acquire(
+                "r1",
+                &policy,
+                &RequestData {
+                    remote_addr: "10.2.0.1".into(),
+                    ..Default::default()
+                },
+                &claims,
+            )
+            .unwrap();
+        let p2 = limiter
+            .acquire(
+                "r1",
+                &policy,
+                &RequestData {
+                    remote_addr: "10.2.0.2".into(),
+                    ..Default::default()
+                },
+                &claims,
+            )
+            .unwrap();
+        // Both active -> 3rd IP must fail 503.
+        assert_eq!(
+            limiter
+                .acquire(
+                    "r1",
+                    &policy,
+                    &RequestData {
+                        remote_addr: "10.2.0.3".into(),
+                        ..Default::default()
+                    },
+                    &claims,
+                )
+                .err(),
+            Some(503)
+        );
+        // Drop p2 -> its idle concurrency bucket carries zero state and is immediately evictable.
+        drop(p2);
+        let p3 = limiter
+            .acquire(
+                "r1",
+                &policy,
+                &RequestData {
+                    remote_addr: "10.2.0.3".into(),
+                    ..Default::default()
+                },
+                &claims,
+            )
+            .unwrap();
+        // Active p1 must still enforce its concurrency limit of 1.
+        assert_eq!(
+            limiter
+                .acquire(
+                    "r1",
+                    &policy,
+                    &RequestData {
+                        remote_addr: "10.2.0.1".into(),
+                        ..Default::default()
+                    },
+                    &claims,
+                )
+                .err(),
+            Some(503)
+        );
+        drop((p1, p3));
     }
 }

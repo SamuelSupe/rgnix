@@ -11,10 +11,8 @@ use std::{
 };
 
 const STRONG_ETAG_HASH_LIMIT: u64 = 16 * 1024 * 1024;
-#[cfg(unix)]
-const ETAG_CACHE_IMMEDIATE_BYTES: u64 = 4096;
-#[cfg(unix)]
-const ETAG_CACHE_SMALL_SETTLE_MS: u64 = 50;
+const STAT_CACHE_SETTLE_MS: u64 = 1000;
+const STAT_CACHE_COARSE_SETTLE_MS: u64 = 2000;
 #[cfg(unix)]
 const ETAG_CACHE_SHARDS: usize = 64;
 #[cfg(unix)]
@@ -89,25 +87,79 @@ fn etag_shard_idx(key: &EtagCacheKey) -> usize {
     (x as usize) & (ETAG_CACHE_SHARDS - 1)
 }
 
+/// Returns whether a file's stat timestamps have settled enough that an in-place
+/// same-length overwrite cannot share the same `(dev, ino, len, mtime, ctime)` tuple.
+/// Enforces >= 1s settle on sub-second filesystems (defeating Linux 4-10ms coarse ticks)
+/// and >= 2s when sub-second timestamps are both zero (1s-granularity FS like NFSv3/ext3/FUSE/CIFS).
+#[inline]
+pub(crate) fn stat_cache_settled(metadata: &Metadata) -> bool {
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        stat_timestamps_settled(
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            now_ms,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(modified) = metadata.modified() else {
+            return false;
+        };
+        let Ok(stamp) = modified.duration_since(SystemTime::UNIX_EPOCH) else {
+            return false;
+        };
+        let mtime_ms = stamp.as_millis().min(u64::MAX as u128) as u64;
+        let settle_ms = if stamp.subsec_nanos() == 0 {
+            STAT_CACHE_COARSE_SETTLE_MS
+        } else {
+            STAT_CACHE_SETTLE_MS
+        };
+        now_ms
+            .checked_sub(mtime_ms)
+            .is_some_and(|age| age >= settle_ms)
+    }
+}
+
 #[cfg(unix)]
 #[inline]
-fn etag_cache_eligible(metadata: &Metadata) -> bool {
-    if metadata.len() > ETAG_CACHE_IMMEDIATE_BYTES {
-        return true;
-    }
-    use std::os::unix::fs::MetadataExt;
-    let ctime_sec = metadata.ctime();
-    let ctime_nsec = metadata.ctime_nsec();
-    if ctime_sec < 0 || ctime_nsec < 0 {
+fn stat_timestamps_settled(
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    now_ms: u64,
+) -> bool {
+    if ctime_sec < 0 || ctime_nsec < 0 || mtime_sec < 0 || mtime_nsec < 0 {
         return false;
     }
     let ctime_ms = (ctime_sec as u64)
         .saturating_mul(1000)
         .saturating_add((ctime_nsec as u64) / 1_000_000);
-    let now_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
-    now_ms.saturating_sub(ctime_ms) >= ETAG_CACHE_SMALL_SETTLE_MS
+    let mtime_ms = (mtime_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((mtime_nsec as u64) / 1_000_000);
+    let latest_ms = ctime_ms.max(mtime_ms);
+    let settle_ms = if ctime_nsec == 0 && mtime_nsec == 0 {
+        STAT_CACHE_COARSE_SETTLE_MS
+    } else {
+        STAT_CACHE_SETTLE_MS
+    };
+    now_ms
+        .checked_sub(latest_ms)
+        .is_some_and(|age| age >= settle_ms)
+}
+
+#[cfg(unix)]
+#[inline]
+fn etag_cache_eligible(metadata: &Metadata) -> bool {
+    stat_cache_settled(metadata)
 }
 
 #[cfg(unix)]
@@ -806,12 +858,35 @@ mod tests {
             ..Settings::default()
         };
         let hashes = || ETAG_HASH_OPS.with(std::cell::Cell::get);
+
+        // Immediately after creation (ctime unsettled), >4KiB files must NOT cache their ETag
+        // so same-tick in-place overwrites on coarse filesystems cannot poison the strong ETag.
+        let before_settle = hashes();
+        let Opened::File(u1) = open_route(&settings, "/blob.bin", "/")? else {
+            panic!("expected file");
+        };
+        let Opened::File(u2) = open_route(&settings, "/blob.bin", "/")? else {
+            panic!("expected file");
+        };
+        assert_eq!(u1.etag, u2.etag);
+        assert_eq!(
+            hashes() - before_settle,
+            2,
+            "unsettled >4KiB file must re-hash instead of caching stat-keyed ETag immediately"
+        );
+
+        // Once ctime settles (>= 1s), repeated opens reuse the cached strong ETag.
+        std::thread::sleep(std::time::Duration::from_millis(1050));
         let start = hashes();
 
         let Opened::File(f1) = open_route(&settings, "/blob.bin", "/")? else {
             panic!("expected file");
         };
-        assert_eq!(hashes() - start, 1, "first open must hash once");
+        assert_eq!(
+            hashes() - start,
+            1,
+            "first open after settle must hash once"
+        );
         for _ in 0..3 {
             let Opened::File(fi) = open_route(&settings, "/blob.bin", "/")? else {
                 panic!("expected file");
@@ -821,7 +896,7 @@ mod tests {
         assert_eq!(
             hashes() - start,
             1,
-            "repeated opens of unchanged file must reuse cached ETag without re-hashing"
+            "repeated opens of settled unchanged file must reuse cached ETag without re-hashing"
         );
 
         // Atomic replacement with identical length and preserved mtime must invalidate cache and re-hash.
@@ -1030,7 +1105,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("small.css");
         std::fs::write(&target, vec![b'x'; 2048])?;
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(1050));
         let settings = Settings {
             root: dir.path().into(),
             ..Settings::default()
@@ -1053,5 +1128,58 @@ mod tests {
             "small <=4KiB static files must reuse cached strong ETag after ctime settles"
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_timestamps_settled_enforces_subsec_and_coarse_windows() {
+        let base_sec = 1_700_000_000i64;
+        let base_ms = (base_sec as u64) * 1000;
+        // Sub-second filesystem: requires >= 1000ms settle.
+        assert!(!stat_timestamps_settled(
+            base_sec,
+            500_000_000,
+            base_sec,
+            500_000_000,
+            base_ms + 550
+        ));
+        assert!(!stat_timestamps_settled(
+            base_sec,
+            500_000_000,
+            base_sec,
+            500_000_000,
+            base_ms + 1499
+        ));
+        assert!(stat_timestamps_settled(
+            base_sec,
+            500_000_000,
+            base_sec,
+            500_000_000,
+            base_ms + 1500
+        ));
+        // Coarse 1s-granularity filesystem (ctime_nsec == 0 && mtime_nsec == 0): requires >= 2000ms.
+        assert!(!stat_timestamps_settled(
+            base_sec,
+            0,
+            base_sec,
+            0,
+            base_ms + 1500
+        ));
+        assert!(stat_timestamps_settled(
+            base_sec,
+            0,
+            base_sec,
+            0,
+            base_ms + 2000
+        ));
+        // Future mtime or negative timestamps are never considered settled.
+        assert!(!stat_timestamps_settled(
+            base_sec,
+            100_000_000,
+            base_sec + 10,
+            0,
+            base_ms + 2000
+        ));
+        assert!(!stat_timestamps_settled(-1, 0, base_sec, 0, base_ms + 5000));
     }
 }

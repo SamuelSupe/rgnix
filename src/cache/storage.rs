@@ -23,6 +23,113 @@ const RAM_ENTRY_LIMIT: usize = 64 * 1024;
 const RAM_ZONE_LIMIT: u64 = 32 * 1024 * 1024;
 const SUFFIX: &str = ".rgnix-cache";
 
+mod compact_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Encoded<'a> {
+        Utf8(&'a str),
+        B64 { b64: String },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Decoded {
+        Utf8(String),
+        B64 { b64: String },
+        Legacy(Vec<u8>),
+    }
+
+    fn serialize_value<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Encoded::Utf8(s).serialize(serializer),
+            Err(_) => Encoded::B64 {
+                b64: openssl::base64::encode_block(bytes),
+            }
+            .serialize(serializer),
+        }
+    }
+
+    fn deserialize_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        match Decoded::deserialize(deserializer)? {
+            Decoded::Utf8(s) => Ok(s.into_bytes()),
+            Decoded::B64 { b64 } => openssl::base64::decode_block(&b64).map_err(de::Error::custom),
+            Decoded::Legacy(v) => Ok(v),
+        }
+    }
+
+    #[derive(Serialize)]
+    struct HeaderRef<'a>(
+        &'a str,
+        #[serde(serialize_with = "serialize_value")] &'a [u8],
+    );
+
+    #[derive(Deserialize)]
+    struct HeaderOwned(
+        String,
+        #[serde(deserialize_with = "deserialize_value")] Vec<u8>,
+    );
+
+    pub(super) mod headers {
+        use super::*;
+        use serde::ser::SerializeSeq;
+
+        pub fn serialize<S: Serializer>(
+            items: &[(String, Vec<u8>)],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(items.len()))?;
+            for (k, v) in items {
+                seq.serialize_element(&HeaderRef(k, v))?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<(String, Vec<u8>)>, D::Error> {
+            let raw = Vec::<HeaderOwned>::deserialize(deserializer)?;
+            Ok(raw.into_iter().map(|HeaderOwned(k, v)| (k, v)).collect())
+        }
+    }
+
+    #[derive(Serialize)]
+    struct ValueRef<'a>(#[serde(serialize_with = "serialize_value")] &'a [u8]);
+
+    #[derive(Deserialize)]
+    struct ValueOwned(#[serde(deserialize_with = "deserialize_value")] Vec<u8>);
+
+    pub(super) mod vary {
+        use super::*;
+        use serde::ser::SerializeSeq;
+
+        type VaryEntry = (String, Vec<Vec<u8>>);
+
+        pub fn serialize<S: Serializer>(
+            items: &[VaryEntry],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(items.len()))?;
+            for (k, vals) in items {
+                let refs: Vec<ValueRef<'_>> = vals.iter().map(|v| ValueRef(v)).collect();
+                seq.serialize_element(&(k.as_str(), refs))?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<VaryEntry>, D::Error> {
+            let raw = Vec::<(String, Vec<ValueOwned>)>::deserialize(deserializer)?;
+            Ok(raw
+                .into_iter()
+                .map(|(k, vals)| (k, vals.into_iter().map(|ValueOwned(v)| v).collect()))
+                .collect())
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Metadata {
     pub key: String,
@@ -31,8 +138,10 @@ pub(crate) struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_resource: Option<String>,
     generation: [u8; 16],
+    #[serde(with = "compact_bytes::vary")]
     pub vary: Vec<(String, Vec<Vec<u8>>)>,
     pub status: u16,
+    #[serde(with = "compact_bytes::headers")]
     pub headers: Vec<(String, Vec<u8>)>,
     #[serde(default)]
     pub forbids_stale: bool,
@@ -1141,19 +1250,27 @@ impl Zone {
         lock: Option<tokio::sync::OwnedMutexGuard<()>>,
         fill: Option<FillToken>,
     ) -> Result<Writer> {
+        let meta_serialized_len = serde_json::to_vec(&metadata)?.len() as u64;
+        ensure!(
+            meta_serialized_len <= META_LIMIT,
+            "cache metadata too large"
+        );
+        // Reserve actual serialized metadata size (+ 20 bytes headroom for `length` growing
+        // from `0` to up to 20 decimal digits on finish) + 8-byte footer instead of fixed 64 KiB.
+        let initial_reserve = meta_serialized_len.saturating_add(20).min(META_LIMIT) + 8;
         let fill = fill.unwrap_or_else(|| self.begin_fill());
         let mut unlink = Vec::new();
         let reserved_ok = {
             let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
-            let ok = self.evict(&mut index, META_LIMIT + 8, 0, &mut unlink);
+            let ok = self.evict(&mut index, initial_reserve, 0, &mut unlink);
             if ok {
-                index.reserved += META_LIMIT + 8;
+                index.reserved += initial_reserve;
             }
             ok
         };
         let reservation = Arc::new(FillReservation {
             zone: self.clone(),
-            bytes: AtomicU64::new(if reserved_ok { META_LIMIT + 8 } else { 0 }),
+            bytes: AtomicU64::new(if reserved_ok { initial_reserve } else { 0 }),
         });
         // A cancelled unlink must drop the owner of every byte already reserved.
         let mut writer = Writer {
@@ -1837,11 +1954,17 @@ mod tests {
                     let zone = Zone::open(&config(dir.path()))?;
                     let h = HeaderMap::new();
                     let meta = |key: &str| metadata(&policy(), digest(key), &h, 200, &h).unwrap();
-                    let mut old = zone.writer(meta("old"), None).await?;
+                    let old_meta = meta("old");
+                    let old_meta_len = serde_json::to_vec(&old_meta)?.len() as u64;
+                    let mut old = zone.writer(old_meta, None).await?;
                     let size = if initial {
-                        zone.max_size() - META_LIMIT - 8
+                        // Fill close to max_size so starting `next`'s initial metadata reservation
+                        // triggers eviction of `old`.
+                        zone.max_size() - old_meta_len - 32
                     } else {
-                        150 * 1024
+                        // Leave enough room for `next`'s initial metadata reservation, then overflow
+                        // on its growth write to trigger eviction of `old`.
+                        220 * 1024
                     };
                     old.write(&vec![8; size as usize]).await?;
                     old.finish().await?;
@@ -1860,7 +1983,7 @@ mod tests {
                     });
                     ready.await?;
                     if let Some(writer) = &mut next {
-                        assert!(writer.write(&[0; 1024]).now_or_never().is_none());
+                        assert!(writer.write(&vec![0; 48 * 1024]).now_or_never().is_none());
                     } else {
                         assert!(zone.writer(meta("next"), None).now_or_never().is_none());
                     }
@@ -2102,10 +2225,10 @@ mod tests {
         let meta = |key: &str| metadata(&policy(), digest(key), &request, 200, &request).unwrap();
         let mut first = zone.writer(meta("first"), None).await.unwrap();
         let mut second = zone.writer(meta("second"), None).await.unwrap();
-        first.write(&vec![0; 96 * 1024]).await.unwrap();
-        assert!(second.write(&vec![0; 96 * 1024]).await.is_err());
+        first.write(&vec![0; 160 * 1024]).await.unwrap();
+        assert!(second.write(&vec![0; 160 * 1024]).await.is_err());
         drop(first);
-        second.write(&vec![0; 96 * 1024]).await.unwrap();
+        second.write(&vec![0; 160 * 1024]).await.unwrap();
         drop(second);
         assert_eq!(zone.index.read().unwrap().reserved, 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -2188,7 +2311,7 @@ mod tests {
         assert!(zone.lookup(&key, &headers).await.is_some());
 
         let mut pressure = zone.writer(make(digest("/large")), None).await.unwrap();
-        let capacity = zone.config.max_size - META_LIMIT - 8;
+        let capacity = zone.config.max_size - zone.test_budget().1;
         pressure.write(&vec![0; capacity as usize]).await.unwrap();
         assert!(zone.lookup(&key, &headers).await.is_none());
         drop(pressure);
@@ -2460,9 +2583,10 @@ mod tests {
             let zone = Zone::open(&config(directory.path())).unwrap();
             let headers = HeaderMap::new();
             let meta = metadata(&policy(), digest("/cancel-fill"), &headers, 200, &headers).unwrap();
+            let meta_len = serde_json::to_vec(&meta).unwrap().len() as u64;
             let mut writer = zone.writer(meta, None).await.unwrap();
             let reserved_before = zone.test_budget().1;
-            assert!(reserved_before >= META_LIMIT + 8);
+            assert!(reserved_before >= meta_len + 8 && reserved_before < META_LIMIT);
 
             // Occupy the single blocking worker so the 64 KiB positional write queues
             // deterministically and races with dropping the write future.
@@ -2613,5 +2737,91 @@ mod tests {
             elapsed.as_secs_f64() * 1e6 / ops,
             ops / elapsed.as_secs_f64() / 1e6
         );
+    }
+
+    #[tokio::test]
+    async fn compact_metadata_caches_large_headers_preserves_non_utf8_and_reads_legacy_arrays() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let zone = Zone::open(&cfg).unwrap();
+
+        // 1. ~32 KiB of ASCII headers (previously ~112 KiB as JSON int array -> rejected!) now caches cleanly.
+        let mut big_headers = HeaderMap::new();
+        for i in 0..32 {
+            big_headers.insert(
+                HeaderName::from_bytes(format!("x-hdr-{i:02}").as_bytes()).unwrap(),
+                HeaderValue::from_str(&"a".repeat(1000)).unwrap(),
+            );
+        }
+        // Include non-UTF-8 obs-text header & Vary value to verify base64 fallback round-trip.
+        let obs_val = HeaderValue::from_bytes(b"latin-\xff-\xfe-end").unwrap();
+        big_headers.insert(HeaderName::from_static("x-obs"), obs_val.clone());
+        big_headers.insert(header::VARY, HeaderValue::from_static("x-vary-obs"));
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(HeaderName::from_static("x-vary-obs"), obs_val.clone());
+
+        let key = digest("/large-headers");
+        let meta = metadata(&policy(), key.clone(), &req_headers, 200, &big_headers)
+            .expect("32 KiB headers must fit compactly within 64 KiB META_LIMIT");
+        let serialized = serde_json::to_vec(&meta).unwrap();
+        assert!(
+            serialized.len() < 40 * 1024,
+            "compact metadata unexpectedly bloated: {} bytes",
+            serialized.len()
+        );
+        let mut w = zone.writer(meta, None).await.unwrap();
+        w.write(b"ok").await.unwrap();
+        w.finish().await.unwrap();
+        drop(zone);
+
+        let reopened = Zone::open(&cfg).unwrap();
+        let hit = reopened
+            .lookup(&key, &req_headers)
+            .await
+            .expect("entry with large + non-UTF-8 headers must reload after restart");
+        assert_eq!(hit.headers.get("x-obs"), Some(&obs_val));
+        assert_eq!(
+            hit.headers.get("x-hdr-31").unwrap().as_bytes(),
+            "a".repeat(1000).as_bytes()
+        );
+
+        // 2. Backwards compatibility: deserialize legacy Vec<u8> integer arrays for headers & vary.
+        let legacy_json = serde_json::json!({
+            "key": digest("/legacy"),
+            "resource": digest("/legacy"),
+            "client_resource": digest("/legacy"),
+            "generation": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+            "vary": [["accept-encoding", [[103, 122, 105, 112]]]],
+            "status": 200,
+            "headers": [["content-type", [116, 101, 120, 116, 47, 112, 108, 97, 105, 110]]],
+            "forbids_stale": false,
+            "length": 5,
+            "stored": 1000,
+            "expires": 60000
+        });
+        let legacy: Metadata = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.headers[0].1, b"text/plain");
+        assert_eq!(legacy.vary[0].1[0], b"gzip");
+    }
+
+    #[tokio::test]
+    async fn concurrent_fills_reserve_actual_metadata_size_not_fixed_64k() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.max_size = 128 * 1024; // Previously only allowed 1 concurrent fill (64 KiB each).
+        let zone = Zone::open(&cfg).unwrap();
+        let h = HeaderMap::new();
+        let mut writers = Vec::new();
+        for i in 0..10 {
+            let meta = metadata(&policy(), digest(&format!("/c/{i}")), &h, 200, &h).unwrap();
+            writers.push(zone.writer(meta, None).await.expect("fill must fit budget"));
+        }
+        assert!(
+            zone.test_budget().1 < 16 * 1024,
+            "10 small concurrent fills reserved {} bytes (expected << 64 KiB each)",
+            zone.test_budget().1
+        );
+        drop(writers);
+        assert_eq!(zone.test_budget(), (0, 0));
     }
 }

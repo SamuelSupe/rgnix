@@ -497,38 +497,6 @@ async fn send_single_target(
             uri.starts_with('/'),
             "mirror URI must be origin-form starting with '/'"
         );
-        let (url, sni) = if backend.tls {
-            let name = transport
-                .server_name
-                .as_deref()
-                .unwrap_or(&backend.hostname);
-            let host = match name.parse::<std::net::IpAddr>() {
-                Ok(ip) => {
-                    anyhow::ensure!(
-                        ip == lease.address.ip(),
-                        "mirror TLS server_name IP mismatches target endpoint"
-                    );
-                    match ip {
-                        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-                        std::net::IpAddr::V4(v4) => v4.to_string(),
-                    }
-                }
-                Err(_) => {
-                    crate::upstream::validate_server_name(name)?;
-                    name.to_owned()
-                }
-            };
-            let formatted = format!("https://{host}:{}{uri}", lease.address.port());
-            let parsed = url::Url::parse(&formatted)?;
-            anyhow::ensure!(
-                parsed.username().is_empty() && parsed.password().is_none(),
-                "mirror URL must not contain userinfo"
-            );
-            (formatted, Some(name))
-        } else {
-            (format!("http://{}{uri}", lease.address), None)
-        };
-        let client = backend.mirror_client(transport, sni, lease.address)?;
         let mut headers = header.headers.clone();
         let host_header = match (target.preserve_host, headers.get("host")) {
             (true, Some(host)) => host.clone(),
@@ -593,11 +561,69 @@ async fn send_single_target(
         if let Some(span) = &target.trace {
             span.inject(&mut headers);
         }
+        headers.insert(
+            http::header::HeaderName::from_static("x-rgnix-mirror"),
+            http::HeaderValue::from_static("true"),
+        );
+        if !backend.tls && transport.protocol == crate::upstream::Protocol::Http2 {
+            // Preserve the logical `:authority` over h2c while still dialing `lease.address`.
+            let authority: http::uri::Authority = host_header
+                .to_str()
+                .map_err(|_| anyhow::anyhow!("invalid h2c mirror Host header"))?
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid h2c mirror authority"))?;
+            let endpoint_uri: http::Uri = format!("http://{}{uri}", lease.address).parse()?;
+            let mut req = http::Request::builder()
+                .method(header.method.clone())
+                .uri(endpoint_uri)
+                .body(http_body_util::Full::new(shared_body))?;
+            *req.headers_mut() = headers;
+            req.extensions_mut()
+                .insert(hyper_util::client::legacy::RequestAuthority(authority));
+            let client = backend.h2c_mirror_client(transport, target.timeout)?;
+            let response = tokio::time::timeout(target.timeout, client.request(req)).await??;
+            if let Some(span) = &mut target.trace {
+                span.status = Some(response.status().as_u16());
+            }
+            drop(response);
+            return anyhow::Ok(());
+        }
+        let (url, sni) = if backend.tls {
+            let name = transport
+                .server_name
+                .as_deref()
+                .unwrap_or(&backend.hostname);
+            let host = match name.parse::<std::net::IpAddr>() {
+                Ok(ip) => {
+                    anyhow::ensure!(
+                        ip == lease.address.ip(),
+                        "mirror TLS server_name IP mismatches target endpoint"
+                    );
+                    match ip {
+                        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                        std::net::IpAddr::V4(v4) => v4.to_string(),
+                    }
+                }
+                Err(_) => {
+                    crate::upstream::validate_server_name(name)?;
+                    name.to_owned()
+                }
+            };
+            let formatted = format!("https://{host}:{}{uri}", lease.address.port());
+            let parsed = url::Url::parse(&formatted)?;
+            anyhow::ensure!(
+                parsed.username().is_empty() && parsed.password().is_none(),
+                "mirror URL must not contain userinfo"
+            );
+            (formatted, Some(name))
+        } else {
+            (format!("http://{}{uri}", lease.address), None)
+        };
+        let client = backend.mirror_client(transport, sni, lease.address)?;
         let mut req = client
             .request(header.method.clone(), url)
             .timeout(target.timeout)
-            .headers(headers)
-            .header("x-rgnix-mirror", "true");
+            .headers(headers);
         if transport.protocol != crate::upstream::Protocol::Http2 {
             req = req.header("Host", host_header);
         }

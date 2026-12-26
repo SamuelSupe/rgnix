@@ -52,6 +52,11 @@ pub enum Frame<B> {
     PushPromise(PushPromise),
     Goaway(VarInt),
     MaxPushId(PushId),
+    /// RFC 9218 PRIORITY_UPDATE frame (`0x0f0700` for request streams, `0x0f0701` for push streams).
+    PriorityUpdate {
+        push: bool,
+        id: VarInt,
+    },
     /// Describes the header for a webtransport stream.
     ///
     /// The payload is sent streaming until the stream is closed
@@ -135,6 +140,8 @@ impl Frame<PayloadLen> {
                 | FrameType::PUSH_PROMISE
                 | FrameType::GOAWAY
                 | FrameType::MAX_PUSH_ID
+                | FrameType::PRIORITY_UPDATE_REQUEST
+                | FrameType::PRIORITY_UPDATE_PUSH
         );
 
         let len_usize = usize::try_from(len).map_err(|_| FrameError::Malformed)?;
@@ -190,6 +197,15 @@ impl Frame<PayloadLen> {
                 }
                 Ok(Frame::MaxPushId(id))
             }
+            FrameType::PRIORITY_UPDATE_REQUEST | FrameType::PRIORITY_UPDATE_PUSH => {
+                // RFC 9218 §7.1/§7.2: Prioritized Element ID (varint) followed by Priority Field Value.
+                let id = VarInt::decode(&mut payload).map_err(|_| FrameError::Malformed)?;
+                payload.advance(payload.remaining());
+                Ok(Frame::PriorityUpdate {
+                    push: ty == FrameType::PRIORITY_UPDATE_PUSH,
+                    id,
+                })
+            }
             _ => unreachable!(),
         };
 
@@ -225,6 +241,15 @@ where
             Frame::CancelPush(id) => simple_frame_encode(FrameType::CANCEL_PUSH, (*id).into(), buf),
             Frame::Goaway(id) => simple_frame_encode(FrameType::GOAWAY, *id, buf),
             Frame::MaxPushId(id) => simple_frame_encode(FrameType::MAX_PUSH_ID, (*id).into(), buf),
+            Frame::PriorityUpdate { push, id } => simple_frame_encode(
+                if *push {
+                    FrameType::PRIORITY_UPDATE_PUSH
+                } else {
+                    FrameType::PRIORITY_UPDATE_REQUEST
+                },
+                *id,
+                buf,
+            ),
             Frame::Grease => {
                 FrameType::grease().encode(buf);
                 buf.write_var(6);
@@ -291,6 +316,12 @@ impl fmt::Debug for Frame<PayloadLen> {
             Frame::PushPromise(frame) => write!(f, "PushPromise({})", frame.id),
             Frame::Goaway(id) => write!(f, "GoAway({})", id),
             Frame::MaxPushId(id) => write!(f, "MaxPushId({})", id),
+            Frame::PriorityUpdate { push, id } => write!(
+                f,
+                "PriorityUpdate({}, {})",
+                if *push { "push" } else { "request" },
+                id
+            ),
             Frame::Grease => write!(f, "Grease()"),
             Frame::WebTransportStream(session) => write!(f, "WebTransportStream({:?})", session),
         }
@@ -310,6 +341,12 @@ where
             Frame::PushPromise(frame) => write!(f, "PushPromise({})", frame.id),
             Frame::Goaway(id) => write!(f, "GoAway({})", id),
             Frame::MaxPushId(id) => write!(f, "MaxPushId({})", id),
+            Frame::PriorityUpdate { push, id } => write!(
+                f,
+                "PriorityUpdate({}, {})",
+                if *push { "push" } else { "request" },
+                id
+            ),
             Frame::Grease => write!(f, "Grease()"),
             Frame::WebTransportStream(_) => write!(f, "WebTransportStream()"),
         }
@@ -330,6 +367,9 @@ impl<T, U> PartialEq<Frame<T>> for Frame<U> {
             Frame::PushPromise(x) => matches!(other, Frame::PushPromise(y) if x == y),
             Frame::Goaway(x) => matches!(other, Frame::Goaway(y) if x == y),
             Frame::MaxPushId(x) => matches!(other, Frame::MaxPushId(y) if x == y),
+            Frame::PriorityUpdate { push: p1, id: i1 } => {
+                matches!(other, Frame::PriorityUpdate { push: p2, id: i2 } if p1 == p2 && i1 == i2)
+            }
             Frame::Grease => matches!(other, Frame::Grease),
             Frame::WebTransportStream(x) => {
                 matches!(other, Frame::WebTransportStream(y) if x == y)
@@ -365,6 +405,9 @@ frame_types! {
     H2_WINDOW_UPDATE = 0x8,
     H2_CONTINUATION = 0x9,
     MAX_PUSH_ID = 0xD,
+    // RFC 9218 PRIORITY_UPDATE frame types
+    PRIORITY_UPDATE_REQUEST = 0x0f0700,
+    PRIORITY_UPDATE_PUSH = 0x0f0701,
     // Reserved frame types
     WEBTRANSPORT_BI_STREAM = 0x41,
 }
@@ -816,5 +859,48 @@ mod tests {
         let mut buf = Cursor::new(&raw);
         let decoded = Frame::decode(&mut buf);
         assert_matches!(decoded, Err(FrameError::UnknownFrame(95)));
+    }
+
+    #[test]
+    fn priority_update_frames_decode_and_reject_empty() {
+        // RFC 9218 PRIORITY_UPDATE for request stream (0x0f0700) with priority field value "u=3, i"
+        let mut raw = Vec::new();
+        FrameType::PRIORITY_UPDATE_REQUEST.encode(&mut raw);
+        let mut payload = Vec::new();
+        VarInt::from_u32(4).encode(&mut payload);
+        payload.extend_from_slice(b"u=3, i");
+        VarInt::from_u32(payload.len() as u32).encode(&mut raw);
+        raw.extend_from_slice(&payload);
+
+        let mut buf = Cursor::new(&raw);
+        assert_matches!(
+            Frame::decode(&mut buf),
+            Ok(Frame::PriorityUpdate {
+                push: false,
+                id: VarInt(4)
+            })
+        );
+        assert!(!buf.has_remaining());
+
+        // RFC 9218 PRIORITY_UPDATE for push stream (0x0f0701)
+        let mut push_raw = Vec::new();
+        FrameType::PRIORITY_UPDATE_PUSH.encode(&mut push_raw);
+        VarInt::from_u32(1).encode(&mut push_raw);
+        VarInt::from_u32(7).encode(&mut push_raw);
+        let mut push_buf = Cursor::new(&push_raw);
+        assert_matches!(
+            Frame::decode(&mut push_buf),
+            Ok(Frame::PriorityUpdate {
+                push: true,
+                id: VarInt(7)
+            })
+        );
+
+        // Empty 0-byte PRIORITY_UPDATE lacks required Prioritized Element ID -> Malformed
+        let mut empty_raw = Vec::new();
+        FrameType::PRIORITY_UPDATE_REQUEST.encode(&mut empty_raw);
+        VarInt::from_u32(0).encode(&mut empty_raw);
+        let mut empty_buf = Cursor::new(&empty_raw);
+        assert_matches!(Frame::decode(&mut empty_buf), Err(FrameError::Malformed));
     }
 }

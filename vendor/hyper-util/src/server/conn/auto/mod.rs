@@ -1042,6 +1042,17 @@ impl<E> Http2Builder<'_, E> {
         self
     }
 
+    /// Sets whether HTTP2 keep-alive should apply while the connection is idle.
+    ///
+    /// If disabled, keep-alive pings are only sent while there are open
+    /// request/response streams.
+    ///
+    /// Default is `true`.
+    pub fn keep_alive_while_idle(&mut self, enabled: bool) -> &mut Self {
+        self.inner.http2.keep_alive_while_idle(enabled);
+        self
+    }
+
     /// Set the maximum write buffer size for each HTTP/2 stream.
     ///
     /// Default is currently ~400KB, but may change.

@@ -44,6 +44,14 @@ impl<T> HeaderIo<T> {
             failure,
         }
     }
+    #[inline]
+    pub fn is_h2(&self) -> bool {
+        !self.disabled && self.preface.is_none()
+    }
+    #[inline]
+    pub fn in_header_block(&self) -> bool {
+        !self.disabled && self.block
+    }
     fn start(&mut self) {
         if self.started.is_none() {
             self.started = Some(Instant::now());

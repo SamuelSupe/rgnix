@@ -283,9 +283,60 @@ impl ResolvesServerCert for Certificates {
     }
 }
 
+const DEFAULT_QUIC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+const MIN_QUIC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const MAX_QUIC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(86_400);
+const MAX_QUIC_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Derives the QUIC `max_idle_timeout` for an HTTP/3 listener from the configured
+/// route keepalive, proxy read/send, header, and Gateway timeouts on that listener.
+pub(super) fn derive_max_idle_timeout(
+    snapshot: &crate::model::RuntimeSnapshot,
+    listener: std::net::SocketAddr,
+    http3_all: bool,
+) -> std::time::Duration {
+    let mut derived: Option<std::time::Duration> = None;
+    for route in snapshot
+        .hosts
+        .iter()
+        .filter(|h| h.listener == listener)
+        .flat_map(|h| &h.routes)
+        .filter(|r| http3_all || r.settings.http3)
+    {
+        let s = &route.settings;
+        let mut route_max = s
+            .keepalive
+            .max(s.read_timeout)
+            .max(s.send_timeout)
+            .max(s.client_header_timeout);
+        if let Some(gw) = &s.gateway {
+            if let Some(req) = gw.timeouts.request {
+                route_max = route_max.max(req);
+            }
+            if let Some(backend) = gw.timeouts.backend_request {
+                route_max = route_max.max(backend);
+            }
+        }
+        derived = Some(derived.map_or(route_max, |prev| prev.max(route_max)));
+    }
+    derived
+        .unwrap_or(DEFAULT_QUIC_IDLE_TIMEOUT)
+        .clamp(MIN_QUIC_IDLE_TIMEOUT, MAX_QUIC_IDLE_TIMEOUT)
+}
+
+pub(super) fn keep_alive_interval_for(
+    max_idle_timeout: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if max_idle_timeout < std::time::Duration::from_millis(500) {
+        return None;
+    }
+    Some((max_idle_timeout / 2).min(MAX_QUIC_KEEP_ALIVE_INTERVAL))
+}
+
 pub(super) fn config(
     certificates: Arc<TlsHosts>,
     listener: &crate::model::Listener,
+    max_idle_timeout: std::time::Duration,
 ) -> Result<quinn::ServerConfig> {
     let provider = listener.tls_policy.rustls_provider()?;
     let keys = certificates
@@ -349,7 +400,11 @@ pub(super) fn config(
     transport.max_concurrent_uni_streams(16u32.into());
     transport.stream_receive_window((1024 * 1024u32).into());
     transport.receive_window((8 * 1024 * 1024u32).into());
-    transport.max_idle_timeout(Some(std::time::Duration::from_secs(75).try_into()?));
+    let max_idle_timeout = max_idle_timeout.clamp(MIN_QUIC_IDLE_TIMEOUT, MAX_QUIC_IDLE_TIMEOUT);
+    transport.max_idle_timeout(Some(max_idle_timeout.try_into()?));
+    if let Some(keep_alive) = keep_alive_interval_for(max_idle_timeout) {
+        transport.keep_alive_interval(Some(keep_alive));
+    }
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -395,7 +450,11 @@ mod tests {
             client_auth: crate::security::mtls::Policy::default(),
         });
         snapshot.reindex();
-        let server_cfg = config(snapshot.tls_names(addr).unwrap().clone(), &listener)?;
+        let server_cfg = config(
+            snapshot.tls_names(addr).unwrap().clone(),
+            &listener,
+            DEFAULT_QUIC_IDLE_TIMEOUT,
+        )?;
         let server_ep = quinn::Endpoint::server(server_cfg, addr)?;
         let bound = server_ep.local_addr()?;
 
@@ -510,5 +569,67 @@ mod tests {
         // QUIC v2 / unknown versions must return UnsupportedVersion rather than reaching start_session.
         assert!(crypto::ServerConfig::initial_keys(&crypto, 0x6b33_43cf, &cid).is_err());
         assert!(crypto::ServerConfig::initial_keys(&crypto, 0xdead_beef, &cid).is_err());
+    }
+
+    #[test]
+    fn derive_quic_idle_timeout_follows_configured_route_timeouts() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let listener = crate::model::Listener {
+            address: addr,
+            tls: true,
+            http2: true,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: TlsPolicy::default(),
+        };
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener]);
+        // No routes -> defaults to 75s.
+        assert_eq!(
+            derive_max_idle_timeout(&snapshot, addr, true),
+            std::time::Duration::from_secs(75)
+        );
+        assert_eq!(
+            keep_alive_interval_for(std::time::Duration::from_secs(300)),
+            Some(std::time::Duration::from_secs(25))
+        );
+        assert_eq!(
+            keep_alive_interval_for(std::time::Duration::from_secs(20)),
+            Some(std::time::Duration::from_secs(10))
+        );
+
+        let s1 = crate::model::Settings {
+            http3: true,
+            keepalive: std::time::Duration::from_secs(180),
+            read_timeout: std::time::Duration::from_secs(300),
+            ..Default::default()
+        };
+        let r1 = Arc::new(crate::model::Route {
+            id: "long-sse".into(),
+            metrics: Default::default(),
+            namespace: None,
+            tenant: None,
+            rollout: None,
+            matcher: crate::model::PathMatch::NginxPrefix("/events".into()),
+            action: crate::model::Action::Return {
+                status: 200,
+                text: "ok".into(),
+            },
+            settings: s1,
+            script: None,
+            plugin_config: None,
+            allowed_backends: Default::default(),
+        });
+        snapshot.hosts.push(crate::model::VirtualHost {
+            listener: addr,
+            names: vec!["example.test".into()],
+            default: true,
+            ingress: false,
+            rewrites: vec![],
+            routes: vec![r1],
+        });
+        assert_eq!(
+            derive_max_idle_timeout(&snapshot, addr, false),
+            std::time::Duration::from_secs(300)
+        );
     }
 }

@@ -251,6 +251,7 @@ pub(crate) fn upgrade(
                 .timer(hyper_util::rt::TokioTimer::new())
                 .keep_alive_interval(Duration::from_secs(30))
                 .keep_alive_timeout(Duration::from_secs(15))
+                .keep_alive_while_idle(false)
                 .max_header_list_size(65536)
                 .enable_connect_protocol();
             let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);

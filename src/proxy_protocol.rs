@@ -4,6 +4,8 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+const MAX_V2_PAYLOAD_LEN: usize = 8192;
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid PROXY protocol header")
 }
@@ -16,7 +18,7 @@ pub(crate) async fn read<T: tokio::io::AsyncRead + Unpin>(
         let mut tail = [0; 4];
         stream.read_exact(&mut tail).await?;
         let length = u16::from_be_bytes([tail[2], tail[3]]) as usize;
-        if tail[0] >> 4 != 2 || length > 512 {
+        if tail[0] >> 4 != 2 || length > MAX_V2_PAYLOAD_LEN {
             return Err(invalid());
         }
         let mut payload = vec![0; length];
@@ -72,4 +74,51 @@ pub(crate) async fn read<T: tokio::io::AsyncRead + Unpin>(
         return Err(invalid());
     }
     Ok(Some(SocketAddr::new(source, port)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pp2_v4(src: [u8; 4], sport: u16, tlv_len: usize) -> Vec<u8> {
+        let payload_len = 12 + tlv_len;
+        let mut buf = Vec::with_capacity(16 + payload_len);
+        buf.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        buf.push(0x21); // v2 PROXY
+        buf.push(0x11); // AF_INET STREAM
+        buf.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        buf.extend_from_slice(&src);
+        buf.extend_from_slice(&[10, 0, 0, 1]);
+        buf.extend_from_slice(&sport.to_be_bytes());
+        buf.extend_from_slice(&443u16.to_be_bytes());
+        buf.resize(16 + payload_len, 0xaa);
+        buf
+    }
+
+    #[tokio::test]
+    async fn pp2_accepts_large_tlvs_up_to_8192_and_rejects_oversized() {
+        // 2048-byte TLV payload (previously rejected at 512 bytes) succeeds.
+        let large = build_pp2_v4([203, 0, 113, 9], 54321, 2048);
+        let mut cursor = io::Cursor::new(large);
+        assert_eq!(
+            read(&mut cursor).await.unwrap(),
+            Some("203.0.113.9:54321".parse().unwrap())
+        );
+
+        // Exact 8192-byte payload limit succeeds.
+        let max_ok = build_pp2_v4([198, 51, 100, 7], 12345, MAX_V2_PAYLOAD_LEN - 12);
+        let mut cursor = io::Cursor::new(max_ok);
+        assert_eq!(
+            read(&mut cursor).await.unwrap(),
+            Some("198.51.100.7:12345".parse().unwrap())
+        );
+
+        // 8193-byte payload is rejected.
+        let too_big = build_pp2_v4([198, 51, 100, 7], 12345, MAX_V2_PAYLOAD_LEN - 11);
+        let mut cursor = io::Cursor::new(too_big);
+        assert_eq!(
+            read(&mut cursor).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

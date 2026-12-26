@@ -242,7 +242,7 @@ where
 pub struct FrameDecoder {
     expected: Option<usize>,
     max_frame_size: usize,
-    unknown_frames_seen: usize,
+    consecutive_unknown_frames: usize,
 }
 
 impl Default for FrameDecoder {
@@ -256,7 +256,7 @@ impl FrameDecoder {
         Self {
             expected: None,
             max_frame_size,
-            unknown_frames_seen: 0,
+            consecutive_unknown_frames: 0,
         }
     }
 
@@ -291,8 +291,8 @@ impl FrameDecoder {
                     #[cfg(feature = "tracing")]
                     trace!("ignore unknown frame type {:#x}", _ty);
 
-                    self.unknown_frames_seen += 1;
-                    if self.unknown_frames_seen > 64 {
+                    self.consecutive_unknown_frames += 1;
+                    if self.consecutive_unknown_frames > 64 {
                         return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
                     }
                     src.advance(pos);
@@ -304,6 +304,7 @@ impl FrameDecoder {
                     return Ok(None);
                 }
                 Ok(frame) => {
+                    self.consecutive_unknown_frames = 0;
                     src.advance(pos);
                     self.expected = None;
                     return Ok(Some(frame));
@@ -673,5 +674,57 @@ mod tests {
         x: Poll<Result<Option<impl Buf>, FrameStreamError>>,
     ) -> Poll<Result<Option<Bytes>, FrameStreamError>> {
         x.map(|b| b.map(|b| b.map(|mut b| b.copy_to_bytes(b.remaining()))))
+    }
+
+    #[test]
+    fn priority_update_and_interleaved_grease_do_not_kill_connection() {
+        use crate::proto::varint::BufMutExt as _;
+
+        let mut buf = BytesMut::new();
+        // 200 consecutive RFC 9218 PRIORITY_UPDATE frames (would previously die at 65)
+        for i in 0..200u32 {
+            FrameType::PRIORITY_UPDATE_REQUEST.encode(&mut buf);
+            let mut payload = BytesMut::new();
+            VarInt::from_u32(i * 4).encode(&mut payload);
+            payload.put_slice(b"u=1");
+            buf.write_var(payload.len() as u64);
+            buf.put_slice(&payload);
+        }
+        // 100 interleaved (GREASE, DATA) pairs (consecutive unknown count resets on DATA)
+        for _ in 0..100 {
+            FrameType::grease().encode(&mut buf);
+            buf.write_var(0);
+            Frame::Data(Bytes::from_static(b"")).encode(&mut buf);
+        }
+
+        let mut buf = BufList::from(buf);
+        let mut decoder = FrameDecoder::default();
+        for i in 0..200u32 {
+            assert_matches!(
+                decoder.decode(&mut buf),
+                Ok(Some(Frame::PriorityUpdate { push: false, id })) if id == VarInt::from_u32(i * 4)
+            );
+        }
+        for _ in 0..100 {
+            assert_matches!(decoder.decode(&mut buf), Ok(Some(Frame::Data(PayloadLen(0)))));
+        }
+        assert_matches!(decoder.decode(&mut buf), Ok(None));
+    }
+
+    #[test]
+    fn excessive_consecutive_unknown_frames_still_rejected() {
+        use crate::proto::varint::BufMutExt as _;
+
+        let mut buf = BytesMut::new();
+        for _ in 0..65 {
+            FrameType::grease().encode(&mut buf);
+            buf.write_var(0);
+        }
+        let mut buf = BufList::from(buf);
+        let mut decoder = FrameDecoder::default();
+        assert_matches!(
+            decoder.decode(&mut buf),
+            Err(FrameStreamError::Proto(FrameProtocolError::Malformed))
+        );
     }
 }

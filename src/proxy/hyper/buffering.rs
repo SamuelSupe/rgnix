@@ -5,8 +5,8 @@ use hyper::{Response, body::Frame};
 use std::{
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Once,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -19,8 +19,79 @@ use tokio::{
 };
 
 const DEFAULT_MAX_GLOBAL_RESPONSE_SPOOL: u64 = 1024 * 1024 * 1024;
+const MAX_GLOBAL_RESPONSE_SPOOL_ENV: &str = "RGNIX_MAX_GLOBAL_RESPONSE_SPOOL";
 static GLOBAL_SPOOL_USED: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_SPOOL_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_MAX_GLOBAL_RESPONSE_SPOOL);
+static GLOBAL_SPOOL_ENV_INIT: Once = Once::new();
+static GLOBAL_SPOOL_EXPLICIT: AtomicBool = AtomicBool::new(false);
+
+fn parse_spool_limit_str(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (digits, mult) = if let Some(n) = lower
+        .strip_suffix("gib")
+        .or_else(|| lower.strip_suffix("gb"))
+        .or_else(|| lower.strip_suffix('g'))
+    {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = lower
+        .strip_suffix("mib")
+        .or_else(|| lower.strip_suffix("mb"))
+        .or_else(|| lower.strip_suffix('m'))
+    {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = lower
+        .strip_suffix("kib")
+        .or_else(|| lower.strip_suffix("kb"))
+        .or_else(|| lower.strip_suffix('k'))
+    {
+        (n, 1024u64)
+    } else if let Some(n) = lower.strip_suffix('b') {
+        (n, 1u64)
+    } else {
+        (lower.as_str(), 1u64)
+    };
+    let value = digits.trim().parse::<u64>().ok()?;
+    value.checked_mul(mult)
+}
+
+fn init_global_spool_limit_from_env() {
+    GLOBAL_SPOOL_ENV_INIT.call_once(|| {
+        if GLOBAL_SPOOL_EXPLICIT.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(raw) = std::env::var(MAX_GLOBAL_RESPONSE_SPOOL_ENV) {
+            match parse_spool_limit_str(&raw) {
+                Some(bytes) => {
+                    if !GLOBAL_SPOOL_EXPLICIT.load(Ordering::Acquire) {
+                        GLOBAL_SPOOL_LIMIT.store(bytes, Ordering::Release);
+                    }
+                }
+                None => {
+                    log::warn!(
+                        "ignoring invalid {MAX_GLOBAL_RESPONSE_SPOOL_ENV}={raw:?}; keeping default {DEFAULT_MAX_GLOBAL_RESPONSE_SPOOL} bytes"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Returns the active global response disk spool limit in bytes, initializing from
+/// `RGNIX_MAX_GLOBAL_RESPONSE_SPOOL` once if not explicitly configured via setter.
+pub fn max_global_response_spool() -> u64 {
+    init_global_spool_limit_from_env();
+    GLOBAL_SPOOL_LIMIT.load(Ordering::Acquire)
+}
+
+/// Configures the process-wide maximum bytes reserved across response buffering temp files.
+pub fn set_max_global_response_spool(bytes: u64) {
+    GLOBAL_SPOOL_EXPLICIT.store(true, Ordering::Release);
+    GLOBAL_SPOOL_LIMIT.store(bytes, Ordering::Release);
+}
 
 #[cfg(test)]
 static GLOBAL_SPOOL_TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -63,6 +134,7 @@ impl Drop for GlobalSpoolLimitGuard {
 #[cfg(test)]
 pub(crate) async fn override_global_spool_limit_for_test(limit: u64) -> GlobalSpoolLimitGuard {
     let lock = lock_global_spool_exclusive_for_test().await;
+    init_global_spool_limit_from_env();
     let prev_limit = GLOBAL_SPOOL_LIMIT.swap(limit, Ordering::AcqRel);
     GlobalSpoolLimitGuard {
         prev_limit,
@@ -89,7 +161,7 @@ impl SpoolReservation {
         })
     }
     fn try_reserve(&self, extra: u64) -> bool {
-        let limit = GLOBAL_SPOOL_LIMIT.load(Ordering::Acquire);
+        let limit = max_global_response_spool();
         let mut cur = GLOBAL_SPOOL_USED.load(Ordering::Acquire);
         loop {
             if cur.saturating_add(extra) > limit {
@@ -797,7 +869,7 @@ impl Queue {
                     let budget_ok = GLOBAL_SPOOL_USED
                         .load(Ordering::Acquire)
                         .saturating_add(disk_len as u64)
-                        <= GLOBAL_SPOOL_LIMIT.load(Ordering::Acquire);
+                        <= max_global_response_spool();
                     if !budget_ok {
                         false
                     } else {
@@ -1125,5 +1197,23 @@ mod tests {
             assert!(global_spool_used_for_test() <= before);
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
         });
+    }
+
+    #[tokio::test]
+    async fn global_response_spool_limit_parses_units_and_runtime_setter_applies() {
+        assert_eq!(parse_spool_limit_str("4096"), Some(4096));
+        assert_eq!(parse_spool_limit_str("64k"), Some(64 * 1024));
+        assert_eq!(parse_spool_limit_str("128MiB"), Some(128 * 1024 * 1024));
+        assert_eq!(parse_spool_limit_str("2g"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_spool_limit_str("0"), Some(0));
+        assert_eq!(parse_spool_limit_str(""), None);
+        assert_eq!(parse_spool_limit_str("not-a-size"), None);
+
+        let _lock = lock_global_spool_exclusive_for_test().await;
+        let prev = max_global_response_spool();
+        set_max_global_response_spool(32 * 1024 * 1024);
+        assert_eq!(max_global_response_spool(), 32 * 1024 * 1024);
+        set_max_global_response_spool(prev);
+        assert_eq!(max_global_response_spool(), prev);
     }
 }

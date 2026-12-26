@@ -380,7 +380,14 @@ impl BackgroundService for Listener {
                     match accepted {
                         Ok((stream, peer)) => {
                             backoff = Duration::from_millis(25);
-                            let Ok(lease) = self.shared.hyper_admission.acquire(self.address, peer.ip()) else { continue; };
+                            let peer_ip = crate::identity::canonical_ip(peer.ip());
+                            let trusted_proxy = self.config.proxy_trusted.iter().any(|n| n.contains(&peer_ip));
+                            let lease = if trusted_proxy {
+                                self.shared.hyper_admission.acquire_trusted(self.address)
+                            } else {
+                                self.shared.hyper_admission.acquire(self.address, peer.ip())
+                            };
+                            let Ok(lease) = lease else { continue; };
                             match &stream {
                                 AcceptedStream::Tokio(s) => {
                                     let _ = s.set_nodelay(true);
@@ -421,11 +428,17 @@ impl BackgroundService for Listener {
                                     }
                                 };
                                 if listener.config.proxy_protocol {
-                                    let peer_ip = crate::identity::canonical_ip(peer.ip());
-                                    let trusted = listener.config.proxy_trusted.iter().any(|n| n.contains(&peer_ip));
-                                    if !trusted { return; }
+                                    if !trusted_proxy { return; }
                                     match tokio::time::timeout(Duration::from_secs(2), crate::proxy_protocol::read(&mut plain_stream)).await {
-                                        Ok(Ok(address)) => state.proxy_address = address.map(|a| SocketAddr::new(crate::identity::canonical_ip(a.ip()), a.port())),
+                                        Ok(Ok(address)) => {
+                                            let real_addr = address.map(|a| SocketAddr::new(crate::identity::canonical_ip(a.ip()), a.port()));
+                                            if let Some(real_addr) = real_addr
+                                                && state.admission.as_ref().is_some_and(|lease| lease.rekey(real_addr.ip()).is_err())
+                                            {
+                                                return;
+                                            }
+                                            state.proxy_address = real_addr;
+                                        }
                                         _ => return,
                                     }
                                 }
@@ -535,6 +548,8 @@ impl BackgroundService for Listener {
                                         .timer(io::CoarseHyperTimer)
                                         .keep_alive_interval(Duration::from_secs(30))
                                         .keep_alive_timeout(Duration::from_secs(15))
+                                        .keep_alive_while_idle(false)
+                                        .max_header_list_size(65536)
                                         .enable_connect_protocol();
                                     let builder = if listener.config.tls { builder.http2_only() } else { builder };
                                     let connection = builder.serve_connection_with_upgrades(stream, service);

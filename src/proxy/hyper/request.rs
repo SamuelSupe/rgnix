@@ -1476,19 +1476,29 @@ async fn dispatch_request(
             .authority()
             .ok_or_else(|| error(400, "CONNECT authority missing"))?;
         let target = authority.host().trim_matches(['[', ']']);
+        let target_ip = target
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(crate::identity::canonical_ip);
+        let configured_host = backend.hostname.trim_matches(['[', ']']);
+        let configured_ip = configured_host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(crate::identity::canonical_ip);
         let public = backend
             .host_header
             .parse::<http::uri::Authority>()
             .map_err(|_| error(503, "invalid configured backend authority"))?;
-        let configured = target.eq_ignore_ascii_case(&backend.hostname)
+        let configured = (target.eq_ignore_ascii_case(configured_host)
+            || (target_ip.is_some() && target_ip == configured_ip))
             && authority.port_u16()
                 == Some(
                     public
                         .port_u16()
                         .unwrap_or(if backend.tls { 443 } else { 80 }),
                 );
-        let endpoint =
-            target == address.ip().to_string() && authority.port_u16() == Some(address.port());
+        let endpoint = target_ip == Some(crate::identity::canonical_ip(address.ip()))
+            && authority.port_u16() == Some(address.port());
         if !configured && !endpoint {
             return Err(error(403, "CONNECT target is not the configured backend"));
         }
@@ -5690,5 +5700,799 @@ http {{
         assert_eq!(parsed["user_agent"], "plain-json-ua");
         assert_eq!(parsed["trace_sampled"], false);
         assert!(parsed["grpc_status"].is_null());
+    }
+
+    async fn start_real_listener(
+        shared: Arc<crate::runtime::Shared>,
+        config: crate::model::Listener,
+    ) -> (
+        SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::runtime::BackgroundService as _;
+        let std_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        let bound = std_sock.local_addr().unwrap();
+        let listener = super::super::Listener::for_test_bound(shared, config, std_sock);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            listener.start(stop_rx).await;
+        });
+        (bound, stop_tx, task)
+    }
+
+    #[tokio::test]
+    async fn h2_zero_request_and_idle_ping_connections_expire_and_release_handshakes() {
+        let listen_addr = addr("127.0.0.1:18301");
+        let listener_cfg = test_listener_h2(listen_addr, true);
+        let mut settings = no_log_settings();
+        settings.client_header_timeout = Duration::from_millis(200);
+        settings.keepalive = Duration::from_millis(200);
+        let route = test_route(
+            "h2-idle",
+            PathMatch::NginxPrefix("/".into()),
+            Action::Return {
+                status: 200,
+                text: "pong".into(),
+            },
+            settings,
+        );
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
+        snapshot.hosts.push(default_vhost(listen_addr, vec![route]));
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (bound, stop_tx, task) = start_real_listener(shared.clone(), listener_cfg).await;
+
+        // 1. Zero-request H2 client sending PING frames every 40ms MUST still expire at
+        // client_header_timeout (200ms) and release its handshake slot.
+        {
+            let mut tcp = tokio::net::TcpStream::connect(bound).await.unwrap();
+            // H2 client preface + empty SETTINGS frame (9 bytes).
+            tcp.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .await
+                .unwrap();
+            tcp.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let ping_frame = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut closed = false;
+            let mut scratch = [0u8; 256];
+            while Instant::now() < deadline {
+                if tcp.write_all(&ping_frame).await.is_err() {
+                    closed = true;
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(40), tcp.read(&mut scratch)).await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        closed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                closed,
+                "zero-request H2 client answering/sending PINGs must expire at client_header_timeout"
+            );
+        }
+        // Wait briefly for server task cleanup and verify handshake slot was released.
+        for _ in 0..40 {
+            if shared.telemetry.traffic.hyper_pending.get() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            shared.telemetry.traffic.hyper_pending.get(),
+            0,
+            "expired zero-request H2 connection must release hyper_pending handshake lease"
+        );
+
+        // 2. Post-request idle H2 connection receiving PINGs every 40ms MUST expire at keepalive (200ms).
+        {
+            let stream =
+                hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(bound).await.unwrap());
+            let (mut sender, mut conn) =
+                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .keep_alive_interval(Duration::from_millis(40))
+                    .keep_alive_while_idle(true)
+                    .handshake::<_, http_body_util::Empty<Bytes>>(stream)
+                    .await
+                    .unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = (&mut conn).await;
+            });
+            let req = Request::builder()
+                .uri("http://example.test/")
+                .body(http_body_util::Empty::<Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), b"pong");
+
+            // Keep `sender` alive (idle connection, 0 active streams, client sending PINGs every 40ms).
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), conn_task)
+                    .await
+                    .is_ok(),
+                "idle H2 connection must expire after keepalive even when PINGs flow"
+            );
+            drop(sender);
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_server_and_h2_upstream_accept_headers_above_16k_up_to_64k() {
+        // Start an h2c upstream server that accepts 64 KiB headers and echoes a ~28 KiB response header.
+        let up_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_sock.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let Ok((stream, _)) = up_sock.accept().await else {
+                return;
+            };
+            let svc =
+                hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let count = req
+                        .headers()
+                        .iter()
+                        .filter(|(k, _)| k.as_str().starts_with("x-req-big-"))
+                        .count();
+                    let mut builder = Response::builder().status(200);
+                    for i in 0..28 {
+                        builder = builder.header(format!("x-resp-big-{i:02}"), "r".repeat(900));
+                    }
+                    Ok::<_, std::convert::Infallible>(
+                        builder
+                            .body(Full::new(Bytes::from(format!("hdrs={count}"))))
+                            .unwrap(),
+                    )
+                });
+            let mut h2 =
+                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+            h2.max_header_list_size(65536);
+            let _ = h2
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                .await;
+        });
+
+        let listen_addr = addr("127.0.0.1:18302");
+        let listener_cfg = test_listener_h2(listen_addr, true);
+        let mut settings = no_log_settings();
+        settings.upstream.protocol = crate::upstream::Protocol::Http2;
+        let mut backend = crate::backend::Backend::new(
+            vec![crate::model::Endpoint {
+                address: up_addr,
+                weight: 1,
+            }],
+            false,
+            "up.test".into(),
+            "up.test".into(),
+        );
+        backend.profile.protocol = crate::upstream::Protocol::Http2;
+        let route = test_route(
+            "h2-big-hdrs",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("up"),
+            settings,
+        );
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
+        snapshot.backends.insert("up".into(), Arc::new(backend));
+        snapshot.hosts.push(default_vhost(listen_addr, vec![route]));
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let (bound, stop_tx, task) = start_real_listener(shared, listener_cfg).await;
+
+        let stream =
+            hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(bound).await.unwrap());
+        let (mut sender, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .max_header_list_size(65536)
+                .handshake::<_, http_body_util::Empty<Bytes>>(stream)
+                .await
+                .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req_builder = Request::builder().uri("http://up.test/big");
+        // ~26 KiB request headers (> 16 KiB hyper default, < 64 KiB configured limit).
+        for i in 0..28 {
+            req_builder = req_builder.header(format!("x-req-big-{i:02}"), "q".repeat(900));
+        }
+        let resp = sender
+            .send_request(
+                req_builder
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-resp-big-27")
+                .and_then(|v| v.to_str().ok()),
+            Some("r".repeat(900).as_str())
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"hdrs=28");
+
+        drop(sender);
+        let _ = stop_tx.send(true);
+        conn_task.abort();
+        up_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_trusted_pp_listener_exempts_lb_and_rekeys_admission_on_real_client_ip() {
+        let listen_addr = addr("127.0.0.1:18303");
+        let listener_cfg = crate::model::Listener {
+            address: listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: true,
+            proxy_trusted: vec!["127.0.0.1/32".parse().unwrap()],
+            tls_policy: Default::default(),
+        };
+        let route = test_route(
+            "pp-adm",
+            PathMatch::NginxPrefix("/".into()),
+            Action::Return {
+                status: 200,
+                text: "ok".into(),
+            },
+            no_log_settings(),
+        );
+        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
+        snapshot.hosts.push(default_vhost(listen_addr, vec![route]));
+        snapshot.reindex();
+        let mut limits = super::super::admission::test_limits();
+        limits.hyper_max_connections = 10;
+        limits.hyper_max_connections_per_ip = 1;
+        limits.hyper_max_handshakes = 10;
+        limits.hyper_max_handshakes_per_ip = 1;
+        let telemetry = super::super::admission::test_telemetry();
+        let mut shared_val = Arc::try_unwrap(crate::runtime::Shared::for_test(snapshot))
+            .ok()
+            .unwrap();
+        shared_val.hyper_admission = super::super::admission::Admission::new(&limits, 1, telemetry);
+        let shared = Arc::new(shared_val);
+        let (bound, stop_tx, task) = start_real_listener(shared, listener_cfg).await;
+
+        // Open 2 simultaneous connections from the same trusted LB IP (127.0.0.1) with
+        // distinct PROXY protocol client IPs; both must succeed despite per_ip=1 & handshake_ip=1.
+        let mut c1 = tokio::net::TcpStream::connect(bound).await.unwrap();
+        let mut c2 = tokio::net::TcpStream::connect(bound).await.unwrap();
+        c1.write_all(b"PROXY TCP4 198.51.100.1 10.0.0.1 50001 80\r\n")
+            .await
+            .unwrap();
+        c2.write_all(b"PROXY TCP4 198.51.100.2 10.0.0.1 50002 80\r\n")
+            .await
+            .unwrap();
+        c1.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        c2.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b1 = [0u8; 256];
+        let mut b2 = [0u8; 256];
+        let n1 = tokio::time::timeout(Duration::from_secs(2), c1.read(&mut b1))
+            .await
+            .unwrap()
+            .unwrap();
+        let n2 = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut b2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&b1[..n1]).starts_with("HTTP/1.1 200"));
+        assert!(String::from_utf8_lossy(&b2[..n2]).starts_with("HTTP/1.1 200"));
+
+        // A 2nd simultaneous connection carrying the SAME real client IP (198.51.100.1)
+        // must be rejected on rekey because hyper_max_connections_per_ip = 1.
+        let mut c3 = tokio::net::TcpStream::connect(bound).await.unwrap();
+        c3.write_all(b"PROXY TCP4 198.51.100.1 10.0.0.1 50003 80\r\nGET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b3 = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), c3.read_to_end(&mut b3)).await;
+        assert!(
+            b3.is_empty(),
+            "second concurrent connection for same PP client IP must be rejected on rekey, got {:?}",
+            String::from_utf8_lossy(&b3)
+        );
+
+        drop((c1, c2, c3));
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn plain_static_does_not_cache_unsettled_file_on_same_length_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("app.txt");
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&file_path, b"VERSION1").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+
+        let listen_addr = addr("127.0.0.1:18304");
+        let mut settings = no_log_settings();
+        settings.root = dir.path().to_path_buf();
+        let route = test_route(
+            "plain-static",
+            PathMatch::NginxPrefix("/".into()),
+            Action::Static,
+            settings,
+        );
+        let (proxy_addr, listener) = start_routes_proxy(listen_addr, vec![], vec![route]).await;
+        assert!(is_plain_fast_path(&listener, "/app.txt", "static.test"));
+
+        let r1 = test_get(proxy_addr, "/app.txt", "static.test").await;
+        assert!(
+            r1.starts_with("HTTP/1.1 200") && r1.ends_with("VERSION1"),
+            "{r1}"
+        );
+
+        // Immediate same-length overwrite preserving mtime while unsettled (< 1s):
+        // plain static cache MUST NOT serve stale VERSION1 bytes.
+        std::fs::write(&file_path, b"VERSION2").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        let r2 = test_get(proxy_addr, "/app.txt", "static.test").await;
+        assert!(
+            r2.starts_with("HTTP/1.1 200") && r2.ends_with("VERSION2"),
+            "{r2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_path_logs_proxy_address_and_honors_script_bypass_error_policy_and_capabilities()
+    {
+        // (a) Plain access log records proxy_address behind PROXY protocol (not 127.0.0.1).
+        let log_dir = tempfile::tempdir().unwrap();
+        let json_log = log_dir.path().join("pp-plain.log");
+        let pp_listen_addr = addr("127.0.0.1:18305");
+        let pp_listener_cfg = crate::model::Listener {
+            address: pp_listen_addr,
+            tls: false,
+            http2: false,
+            proxy_protocol: true,
+            proxy_trusted: vec!["127.0.0.1/32".parse().unwrap()],
+            tls_policy: Default::default(),
+        };
+        let mut log_settings = crate::model::Settings {
+            access_log: Some(json_log.clone()),
+            ..Default::default()
+        };
+        log_settings.log_policy.json = true;
+        let pp_route = test_route(
+            "pp-log",
+            PathMatch::Exact("/pp".into()),
+            Action::Return {
+                status: 200,
+                text: "pp-ok".into(),
+            },
+            log_settings,
+        );
+        let mut pp_snap = crate::model::RuntimeSnapshot::empty(vec![pp_listener_cfg.clone()]);
+        pp_snap
+            .hosts
+            .push(default_vhost(pp_listen_addr, vec![pp_route]));
+        pp_snap.reindex();
+        let pp_shared = crate::runtime::Shared::for_test(pp_snap);
+        let (pp_bound, pp_stop, pp_task) = start_real_listener(pp_shared, pp_listener_cfg).await;
+        {
+            let mut s = tokio::net::TcpStream::connect(pp_bound).await.unwrap();
+            s.write_all(b"PROXY TCP4 203.0.113.77 10.0.0.1 45678 80\r\nGET /pp HTTP/1.1\r\nHost: pp.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        }
+        let mut line = String::new();
+        for _ in 0..40 {
+            if let Ok(s) = std::fs::read_to_string(&json_log)
+                && !s.trim().is_empty()
+            {
+                line = s;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("valid JSON access log");
+        assert_eq!(
+            parsed["client"], "203.0.113.77",
+            "plain access log must record real PROXY protocol client IP"
+        );
+        let _ = pp_stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pp_task).await;
+
+        // (b), (c), (d): script bypass ("enabled": "false"), on_error FailOpen/Fallback,
+        // and protected x-rgnix-* header enforcement on H1 routes.
+        let primary_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "primary")).await;
+        let fallback_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "fallback")).await;
+        let listen_addr = addr("127.0.0.1:18306");
+        let mut snapshot = test_snapshot(
+            listen_addr,
+            vec![
+                (
+                    "primary",
+                    test_backend_with_origins(
+                        &[primary_addr],
+                        "primary",
+                        "primary",
+                        crate::backend::Balance::RoundRobin,
+                    ),
+                ),
+                (
+                    "fallback",
+                    test_backend_with_origins(
+                        &[fallback_addr],
+                        "fallback",
+                        "fallback",
+                        crate::backend::Balance::RoundRobin,
+                    ),
+                ),
+            ],
+            vec![],
+        );
+        let shared = crate::runtime::Shared::for_test_plugins(snapshot.clone(), 4);
+        let deny_script = shared
+            .compiler
+            .from_bytes(
+                br#"function on_request() return resp.reply(403, "blocked") end"#,
+                false,
+            )
+            .unwrap();
+        let bad_backend_script = shared
+            .compiler
+            .from_bytes(
+                br#"function on_request() return route.proxy("undeclared") end"#,
+                false,
+            )
+            .unwrap();
+        let protected_hdr_script = shared
+            .compiler
+            .from_bytes(
+                br#"function on_request()
+                    req.set_header("x-rgnix-traffic-type", "spoofed")
+                    return route.pass()
+                end"#,
+                false,
+            )
+            .unwrap();
+
+        let disabled_cfg = Arc::new(
+            crate::script::PluginConfig::from_json_bytes(br#"{"enabled":false}"#).unwrap(),
+        );
+        let mut fail_open_settings = no_log_settings();
+        fail_open_settings.script_policy.on_error = crate::model::ScriptErrorMode::FailOpen;
+        let mut fallback_settings = no_log_settings();
+        fallback_settings.script_policy.on_error = crate::model::ScriptErrorMode::Fallback;
+        fallback_settings.script_policy.fallback_backend = Some("fallback".into());
+
+        snapshot.hosts[0].routes = vec![
+            Arc::new(crate::model::Route {
+                id: "bypass-disabled".into(),
+                metrics: Default::default(),
+                namespace: None,
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::Exact("/disabled".into()),
+                action: proxy_action("primary"),
+                settings: no_log_settings(),
+                script: Some(deny_script),
+                plugin_config: Some(disabled_cfg),
+                allowed_backends: BTreeMap::from([("primary".into(), "primary".into())]),
+            }),
+            Arc::new(crate::model::Route {
+                id: "fail-open".into(),
+                metrics: Default::default(),
+                namespace: None,
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::Exact("/failopen".into()),
+                action: proxy_action("primary"),
+                settings: fail_open_settings,
+                script: Some(bad_backend_script.clone()),
+                plugin_config: None,
+                allowed_backends: BTreeMap::from([("primary".into(), "primary".into())]),
+            }),
+            Arc::new(crate::model::Route {
+                id: "fallback-route".into(),
+                metrics: Default::default(),
+                namespace: None,
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::Exact("/fallback".into()),
+                action: proxy_action("primary"),
+                settings: fallback_settings,
+                script: Some(bad_backend_script),
+                plugin_config: None,
+                allowed_backends: BTreeMap::from([
+                    ("primary".into(), "primary".into()),
+                    ("fallback".into(), "fallback".into()),
+                ]),
+            }),
+            Arc::new(crate::model::Route {
+                id: "protected-hdr".into(),
+                metrics: Default::default(),
+                namespace: None,
+                tenant: None,
+                rollout: None,
+                matcher: PathMatch::Exact("/protected".into()),
+                action: proxy_action("primary"),
+                settings: no_log_settings(),
+                script: Some(protected_hdr_script),
+                plugin_config: None,
+                allowed_backends: BTreeMap::from([("primary".into(), "primary".into())]),
+            }),
+        ];
+        snapshot.reindex();
+        shared.publish(snapshot).unwrap();
+        let (proxy_addr, _listener) = start_test_proxy(shared, listen_addr).await;
+
+        let r_disabled = test_get(proxy_addr, "/disabled", "p.test").await;
+        assert!(
+            r_disabled.starts_with("HTTP/1.1 200") && r_disabled.ends_with("primary"),
+            "plugin_config enabled=false must bypass script on H1: {r_disabled}"
+        );
+        let r_open = test_get(proxy_addr, "/failopen", "p.test").await;
+        assert!(
+            r_open.starts_with("HTTP/1.1 200") && r_open.ends_with("primary"),
+            "script_policy.on_error=FailOpen must apply on H1: {r_open}"
+        );
+        let r_fb = test_get(proxy_addr, "/fallback", "p.test").await;
+        assert!(
+            r_fb.starts_with("HTTP/1.1 200") && r_fb.ends_with("fallback"),
+            "script_policy.on_error=Fallback must route to fallback_backend on H1: {r_fb}"
+        );
+        let r_prot = test_get(proxy_addr, "/protected", "p.test").await;
+        assert!(
+            r_prot.starts_with("HTTP/1.1 500"),
+            "plain script setting protected x-rgnix-* header must be rejected: {r_prot}"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2c_traffic_mirror_preserves_logical_authority() {
+        let h2c_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2c_addr = h2c_sock.local_addr().unwrap();
+        let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = h2c_sock.accept().await else {
+                    break;
+                };
+                let auth_tx = auth_tx.clone();
+                tokio::spawn(async move {
+                    let svc =
+                        hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let auth_tx = auth_tx.clone();
+                            async move {
+                                let auth = req
+                                    .uri()
+                                    .authority()
+                                    .map(|a| a.as_str().to_owned())
+                                    .unwrap_or_default();
+                                let _ = auth_tx.send(auth);
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+                });
+            }
+        });
+
+        let up_addr = spawn_http_mock(|_, _| http_resp("200 OK", "", "ok")).await;
+        let listen_addr = addr("127.0.0.1:18307");
+        let mut mirror_backend = crate::backend::Backend::new(
+            vec![crate::model::Endpoint {
+                address: h2c_addr,
+                weight: 1,
+            }],
+            false,
+            "shadow.internal.svc".into(),
+            "shadow.internal.svc:8080".into(),
+        );
+        mirror_backend.profile.protocol = crate::upstream::Protocol::Http2;
+        let primary_backend = test_backend_with_origins(
+            &[up_addr],
+            "primary",
+            "primary",
+            crate::backend::Balance::RoundRobin,
+        );
+
+        // Route 1 (rollout mirror -> preserve_host=false): sends backend host_header ("shadow.internal.svc:8080").
+        // Route 2 (gateway mirror -> preserve_host=true): sends client Host ("api.example.com").
+        let rollout_policy = crate::rollout::Policy {
+            revision: "rev1".into(),
+            backends: vec![crate::rollout::Target {
+                service: "primary".into(),
+                weight: 100,
+            }],
+            mirror: Some(crate::rollout::Mirror {
+                service: "shadow".into(),
+                percent: 100,
+                max_body_bytes: 65536,
+                timeout_ms: 2000,
+            }),
+            mirrors: vec![],
+            rollback: None,
+            steps: vec![],
+            cohort: None,
+            cohort_hash: None,
+            metric_gates: vec![],
+            metric_rollback: None,
+            expires_at: None,
+            force_trace_sample: false,
+            experiment_id: None,
+            agent_task_id: None,
+        };
+        let rollout_state = crate::rollout::Rollouts::default().get(
+            "m1",
+            "uid1",
+            rollout_policy,
+            BTreeMap::from([
+                ("primary".into(), "primary".into()),
+                ("shadow".into(), "shadow".into()),
+            ]),
+        );
+        let gw1 = gw_backend_policy("primary");
+        let mut r1_raw = (*gw_route(
+            "m1",
+            "/m1",
+            Some("primary"),
+            crate::model::Settings {
+                gateway: Some(gw1),
+                ..Default::default()
+            },
+        ))
+        .clone();
+        r1_raw.rollout = Some(rollout_state);
+        let r1 = Arc::new(r1_raw);
+        let e1 = gw_entry("", gw_path_match("/m1"), 0, r1.clone());
+
+        let mut gw2 = gw_backend_policy("primary");
+        gw2.mirror = Some(crate::gateway::routes::MirrorPolicy {
+            backend: Some("shadow".into()),
+            numerator: 1,
+            denominator: 1,
+        });
+        let (r2, e2) = gw_rule("m2", "/m2", Some("primary"), 1, gw2);
+        let (proxy_addr, _listener) = start_gw_proxy(
+            listen_addr,
+            false,
+            vec![
+                ("primary", primary_backend),
+                ("shadow", Arc::new(mirror_backend)),
+            ],
+            vec![r1, r2],
+            vec![e1, e2],
+        )
+        .await;
+
+        let resp1 = test_get(proxy_addr, "/m1", "api.example.com").await;
+        assert!(resp1.starts_with("HTTP/1.1 200"), "{resp1}");
+        let got1 = tokio::time::timeout(Duration::from_secs(3), auth_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got1, "shadow.internal.svc:8080",
+            "h2c mirror must send backend host_header as :authority, not raw IP {h2c_addr}"
+        );
+
+        let resp2 = test_get(proxy_addr, "/m2", "api.example.com").await;
+        assert!(resp2.starts_with("HTTP/1.1 200"), "{resp2}");
+        let got2 = tokio::time::timeout(Duration::from_secs(3), auth_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got2, "api.example.com",
+            "h2c mirror with preserve_host must send client Host as :authority, not raw IP {h2c_addr}"
+        );
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_target_validation_accepts_non_canonical_ipv6_literals() {
+        let Ok(v6_up) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            // Skip gracefully only if host kernel disables IPv6 loopback.
+            return;
+        };
+        let v6_addr = v6_up.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let Ok((mut s, _)) = v6_up.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4];
+            if s.read_exact(&mut buf).await.is_ok() {
+                let _ = s.write_all(&buf).await;
+            }
+        });
+
+        let listen_addr = addr("127.0.0.1:18308");
+        let mut settings = no_log_settings();
+        settings.connect_tunnel = true;
+        let backend = test_backend(v6_addr, "::1", &format!("[::1]:{}", v6_addr.port()));
+        let route = test_route(
+            "v6-connect",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("v6"),
+            settings,
+        );
+        let (proxy_addr, _listener) =
+            start_routes_proxy(listen_addr, vec![("v6", backend)], vec![route]).await;
+
+        // Non-canonical IPv6 literal matching `[::1]:<port>` must succeed with 200 and tunnel.
+        let mut conn = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let port = v6_addr.port();
+        conn.write_all(
+            format!(
+                "CONNECT [0:0:0:0:0:0:0:1]:{port} HTTP/1.1\r\nHost: [0:0:0:0:0:0:0:1]:{port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 128];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"),
+            "non-canonical IPv6 CONNECT must be allowed: {}",
+            String::from_utf8_lossy(&resp[..n])
+        );
+        conn.write_all(b"PING").await.unwrap();
+        let mut echo = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echo, b"PING");
+
+        // Non-matching IPv6 literal must still be rejected with 403.
+        let bad = raw_http1_exchange(
+            proxy_addr,
+            &format!(
+                "CONNECT [::2]:{port} HTTP/1.1\r\nHost: [::2]:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(bad.starts_with("HTTP/1.1 403"), "{bad}");
+
+        up_task.abort();
     }
 }

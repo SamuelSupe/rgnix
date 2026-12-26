@@ -177,6 +177,20 @@ pub struct BackendTags {
     pub commit: Option<String>,
 }
 
+const DNS_STALE_GRACE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+struct DnsOriginCache {
+    addrs: Vec<SocketAddr>,
+    valid_until: Instant,
+    first_failure_at: Option<Instant>,
+}
+
+type H2cMirrorClient = hyper_util::client::legacy::Client<
+    crate::proxy::hyper::upstream::Connector,
+    http_body_util::Full<bytes::Bytes>,
+>;
+
 #[derive(Debug)]
 pub struct Backend {
     pub endpoints: Vec<Endpoint>,
@@ -197,6 +211,7 @@ pub struct Backend {
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
     http_probe_client: OnceLock<reqwest::Client>,
     http_mirror_client: OnceLock<reqwest::Client>,
+    h2c_mirror_client: OnceLock<H2cMirrorClient>,
     tls_mirror_client: Mutex<Option<(String, SocketAddr, reqwest::Client)>>,
 }
 #[derive(Debug)]
@@ -206,7 +221,7 @@ struct Pool {
     swrr_primary: Vec<i128>,
     swrr_subsets: VecDeque<(Vec<usize>, Vec<i128>)>,
     swrr_revision: u64,
-    dns_origins: BTreeMap<usize, (Vec<SocketAddr>, Instant)>,
+    dns_origins: BTreeMap<usize, DnsOriginCache>,
     next_dns: Instant,
     dns_success: Instant,
     next_health: Instant,
@@ -364,6 +379,7 @@ impl Backend {
             fixed_endpoint: OnceLock::new(),
             http_probe_client: OnceLock::new(),
             http_mirror_client: OnceLock::new(),
+            h2c_mirror_client: OnceLock::new(),
             tls_mirror_client: Mutex::new(None),
         }
     }
@@ -376,6 +392,7 @@ impl Backend {
         let mut endpoints: Vec<Endpoint> = Vec::new();
         let mut positions = HashMap::new();
         let mut dns_origins = BTreeMap::new();
+        let now = Instant::now();
         for (idx, origin) in origins.iter().enumerate() {
             let addresses =
                 distinct_addresses((origin.host.as_str(), origin.port).to_socket_addrs()?);
@@ -388,7 +405,14 @@ impl Backend {
                 endpoints[*pos].weight = endpoints[*pos].weight.saturating_add(origin.weight);
             }
             if origin.host.parse::<std::net::IpAddr>().is_err() {
-                dns_origins.insert(idx, (addresses, Instant::now()));
+                dns_origins.insert(
+                    idx,
+                    DnsOriginCache {
+                        addrs: addresses,
+                        valid_until: now,
+                        first_failure_at: None,
+                    },
+                );
             }
         }
         ensure!(!endpoints.is_empty(), "upstream has no resolved addresses");
@@ -589,6 +613,43 @@ impl Backend {
         }
         Ok(client)
     }
+
+    /// Returns a pooled `h2c` (cleartext HTTP/2 prior-knowledge) client for async traffic
+    /// mirroring so callers can connect to `lease.address` while setting the logical `:authority`
+    /// via `hyper_util::client::legacy::RequestAuthority`.
+    pub(crate) fn h2c_mirror_client(
+        &self,
+        transport: &crate::upstream::Transport,
+        timeout: Duration,
+    ) -> Result<H2cMirrorClient> {
+        let same_profile = transport.pool_key() == self.profile.pool_key();
+        if same_profile && let Some(client) = self.h2c_mirror_client.get() {
+            return Ok(client.clone());
+        }
+        let io_timeout = timeout.max(Duration::from_secs(30));
+        let connector = crate::proxy::hyper::upstream::Connector::new(
+            Duration::from_secs(5).min(io_timeout),
+            io_timeout,
+            io_timeout,
+            transport,
+            self,
+            None,
+        )?;
+        let mut builder =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+        builder
+            .pool_timer(hyper_util::rt::TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(if same_profile { 16 } else { 0 })
+            .retry_canceled_requests(false)
+            .http2_only(true)
+            .http2_max_header_list_size(65536);
+        let client = builder.build(connector);
+        if same_profile {
+            let _ = self.h2c_mirror_client.set(client.clone());
+        }
+        Ok(client)
+    }
     #[cfg(test)]
     pub(crate) fn active(&self) -> usize {
         self.counters.active.load()
@@ -722,26 +783,38 @@ impl Backend {
             if resolved.is_none() {
                 any_failed = true;
             }
-            results.push((idx, weight, resolved, is_dns));
+            results.push((idx, weight, resolved, is_dns, valid_until));
         }
         let finished = Instant::now();
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let mut endpoints = BTreeMap::new();
-        for (idx, weight, resolved, is_dns) in results {
+        for (idx, weight, resolved, is_dns, valid_until) in results {
             let addresses = if !is_dns {
                 resolved.as_deref().unwrap_or_default()
+            } else if let Some(addrs) = resolved {
+                let valid_until = valid_until.map_or(finished, |t| t.max(finished));
+                pool.dns_origins.insert(
+                    idx,
+                    DnsOriginCache {
+                        addrs,
+                        valid_until,
+                        first_failure_at: None,
+                    },
+                );
+                pool.dns_origins[&idx].addrs.as_slice()
             } else {
-                if let Some(addrs) = resolved {
-                    pool.dns_origins.insert(idx, (addrs, finished));
-                }
-                let Some((addrs, success)) = pool.dns_origins.get(&idx) else {
+                let Some(entry) = pool.dns_origins.get_mut(&idx) else {
                     continue;
                 };
-                if finished.saturating_duration_since(*success) > Duration::from_secs(60) {
+                let first_failure = *entry.first_failure_at.get_or_insert(finished);
+                let stale_elapsed = finished
+                    .saturating_duration_since(entry.valid_until)
+                    .max(finished.saturating_duration_since(first_failure));
+                if stale_elapsed > DNS_STALE_GRACE {
                     pool.dns_origins.remove(&idx);
                     continue;
                 }
-                addrs.as_slice()
+                entry.addrs.as_slice()
             };
             // Different origins can resolve to the same peer. Completion order
             // must not decide its weight, including during DNS failure fallback.

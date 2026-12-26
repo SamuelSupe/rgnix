@@ -19,6 +19,7 @@ use tokio::{
 static COARSE_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
 static COARSE_OFFSET_MS: AtomicU64 = AtomicU64::new(0);
 static COARSE_TICKER: OnceLock<()> = OnceLock::new();
+static COARSE_TICKER_ALIVE: AtomicBool = AtomicBool::new(false);
 
 #[cold]
 fn init_coarse_clock() -> std::time::Instant {
@@ -29,8 +30,7 @@ fn init_coarse_clock() -> std::time::Instant {
                 hyper::ext::set_coarse_unix_secs(d.as_secs());
             }
         };
-        publish_date();
-        let _ = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("rgnix-clock".into())
             .spawn(move || {
                 let mut tick = 0u32;
@@ -46,9 +46,35 @@ fn init_coarse_clock() -> std::time::Instant {
                         publish_date();
                     }
                 }
-            });
+            }) {
+            Ok(_) => {
+                publish_date();
+                COARSE_TICKER_ALIVE.store(true, Ordering::Release);
+            }
+            Err(error) => {
+                log::warn!("rgnix-clock thread spawn failed, falling back to exact clock: {error}");
+                COARSE_TICKER_ALIVE.store(false, Ordering::Release);
+            }
+        }
     });
     origin
+}
+
+#[inline]
+fn coarse_clock_from(
+    alive: bool,
+    origin: std::time::Instant,
+    cached_ms: u64,
+) -> (std::time::Instant, u64) {
+    if alive {
+        (origin, cached_ms)
+    } else {
+        let ms = std::time::Instant::now()
+            .saturating_duration_since(origin)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        (origin, ms)
+    }
 }
 
 #[inline]
@@ -57,21 +83,29 @@ fn coarse_clock() -> (std::time::Instant, u64) {
         Some(origin) => *origin,
         None => init_coarse_clock(),
     };
-    (origin, COARSE_OFFSET_MS.load(Ordering::Relaxed))
+    coarse_clock_from(
+        COARSE_TICKER_ALIVE.load(Ordering::Acquire),
+        origin,
+        COARSE_OFFSET_MS.load(Ordering::Relaxed),
+    )
 }
 
 #[inline]
 fn coarse_offset_ms() -> u64 {
-    if COARSE_ORIGIN.get().is_none() {
-        init_coarse_clock();
-    }
-    COARSE_OFFSET_MS.load(Ordering::Relaxed)
+    coarse_clock().1
 }
 
 #[inline]
 pub(super) fn coarse_now_std() -> std::time::Instant {
-    let (origin, offset) = coarse_clock();
-    origin + Duration::from_millis(offset)
+    if COARSE_ORIGIN.get().is_none() {
+        init_coarse_clock();
+    }
+    if COARSE_TICKER_ALIVE.load(Ordering::Acquire) {
+        let origin = *COARSE_ORIGIN.get().unwrap();
+        origin + Duration::from_millis(COARSE_OFFSET_MS.load(Ordering::Relaxed))
+    } else {
+        std::time::Instant::now()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +236,7 @@ pub(crate) struct Connection {
     pub request_active: AtomicBool,
     read_waiting: AtomicBool,
     active_streams: AtomicUsize,
+    stream_activity: AtomicU64,
     read_waker: futures::task::AtomicWaker,
 }
 #[derive(Default)]
@@ -233,6 +268,7 @@ impl Default for Connection {
             request_active: AtomicBool::new(false),
             read_waiting: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
+            stream_activity: AtomicU64::new(0),
             read_waker: futures::task::AtomicWaker::new(),
         }
     }
@@ -258,10 +294,12 @@ impl Connection {
     pub fn start_stream(&self) {
         self.multiplexed.store(true, Ordering::Relaxed);
         self.active_streams.fetch_add(1, Ordering::Relaxed);
+        self.stream_activity.fetch_add(1, Ordering::Release);
         self.read_waker.wake();
     }
     pub fn add_stream(&self) {
         self.active_streams.fetch_add(1, Ordering::Relaxed);
+        self.stream_activity.fetch_add(1, Ordering::Release);
         self.read_waker.wake();
     }
     pub fn finish_stream(&self, keepalive: Duration) {
@@ -270,6 +308,7 @@ impl Connection {
             Ordering::Relaxed,
         );
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        self.stream_activity.fetch_add(1, Ordering::Release);
         self.read_waker.wake();
     }
     pub fn set_tunnel(&self, task: tokio::task::JoinHandle<()>) {
@@ -583,6 +622,8 @@ pub(super) struct TrackedIo {
     state: Arc<Connection>,
     read: Deadline,
     write: Deadline,
+    h2_only: bool,
+    seen_stream_activity: u64,
 }
 impl TrackedIo {
     pub fn new(
@@ -591,18 +632,26 @@ impl TrackedIo {
         header_timeout: Duration,
         h2_inspect: bool,
     ) -> Self {
+        let h2_only = stream.h2();
+        let seen_stream_activity = state.stream_activity.load(Ordering::Acquire);
         let failure = h2_inspect.then(|| state.failure.clone());
         Self {
             stream: super::h2_headers::HeaderIo::new(stream, header_timeout, failure),
             state,
             read: Deadline::default(),
             write: Deadline::default(),
+            h2_only,
+            seen_stream_activity,
         }
     }
     fn poll_write_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.state.read_waker.register(cx.waker());
         let timeout = Duration::from_millis(self.state.write_timeout_ms.load(Ordering::Relaxed));
         self.write.check(cx, timeout)
+    }
+    #[inline]
+    fn is_h2(&self) -> bool {
+        self.h2_only || self.state.multiplexed.load(Ordering::Relaxed) || self.stream.is_h2()
     }
 }
 impl AsyncRead for TrackedIo {
@@ -612,17 +661,28 @@ impl AsyncRead for TrackedIo {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.state.check_delivery(cx)?;
+        let activity = self.state.stream_activity.load(Ordering::Acquire);
+        if activity != self.seen_stream_activity {
+            self.seen_stream_activity = activity;
+            self.read.clear();
+        }
+        let was_in_header_block = self.stream.in_header_block();
+        let before = buf.filled().len();
         match Pin::new(&mut self.stream).poll_read(cx, buf) {
             Poll::Pending => {
+                let is_h2 = self.is_h2();
                 // A quiet multiplexed connection may still have an active stream.
                 // Stream deadlines enforce progress without resetting unrelated RPCs.
                 if self.state.request_active.load(Ordering::Relaxed)
-                    || (self.state.multiplexed.load(Ordering::Relaxed)
-                        && self.state.active_streams.load(Ordering::Relaxed) > 0)
+                    || (is_h2 && self.state.active_streams.load(Ordering::Relaxed) > 0)
                 {
                     self.state.read_waker.register(cx.waker());
                     self.state.read_waiting.store(true, Ordering::Relaxed);
                     self.read.clear();
+                    return Poll::Pending;
+                }
+                if is_h2 && self.stream.in_header_block() {
+                    // HeaderIo enforces client_header_timeout on in-progress HEADERS/CONTINUATION.
                     return Poll::Pending;
                 }
                 if self.state.read_waiting.load(Ordering::Relaxed) {
@@ -640,7 +700,28 @@ impl AsyncRead for TrackedIo {
                 if self.state.read_waiting.load(Ordering::Relaxed) {
                     self.state.read_waiting.store(false, Ordering::Relaxed);
                 }
-                self.read.clear();
+                if self.is_h2() {
+                    if self.state.active_streams.load(Ordering::Relaxed) > 0
+                        || (was_in_header_block && !self.stream.in_header_block())
+                    {
+                        self.read.clear();
+                    } else if matches!(ready, Poll::Ready(Ok(())))
+                        && buf.filled().len() > before
+                        && !self.stream.in_header_block()
+                    {
+                        // Drive H2 idle/header expiry from application stream activity rather
+                        // than raw TCP control/PING reads, and expire even under PING floods.
+                        let timeout = Duration::from_millis(
+                            self.state.read_timeout_ms.load(Ordering::Relaxed),
+                        );
+                        if let Poll::Ready(Err(err)) = self.read.check(cx, timeout) {
+                            self.state.failure.store(1, Ordering::Relaxed);
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                } else {
+                    self.read.clear();
+                }
                 ready
             }
         }
@@ -897,5 +978,24 @@ impl hyper::rt::Write for TrackedIo {
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coarse_clock_falls_back_to_exact_instant_when_ticker_dead() {
+        let origin = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        // When ticker is alive, returns cached offset directly.
+        assert_eq!(coarse_clock_from(true, origin, 7).1, 7);
+        // When ticker spawn failed (alive == false), must compute live elapsed ms instead of 0.
+        let elapsed_ms = coarse_clock_from(false, origin, 0).1;
+        assert!(
+            elapsed_ms >= 15,
+            "dead clock ticker must fall back to Instant::now(), got {elapsed_ms}ms"
+        );
     }
 }

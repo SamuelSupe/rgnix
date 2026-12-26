@@ -253,7 +253,9 @@ where
                 ()
             }
             &Frame::Goaway(id) => self.inner.process_goaway(&mut self.recv_closing, id)?,
-            _frame @ Frame::MaxPushId(_) | _frame @ Frame::CancelPush(_) => {
+            _frame @ Frame::MaxPushId(_)
+            | _frame @ Frame::CancelPush(_)
+            | _frame @ Frame::PriorityUpdate { .. } => {
                 #[cfg(feature = "tracing")]
                 warn!("Control frame ignored {:?}", _frame);
 
