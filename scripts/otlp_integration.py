@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory(prefix="rgnix-otlp-") as directory:
         check("full export queue does not block requests", all(s == 200 for s, _ in responses) and elapsed < 1)
         check("queue memory and loss are bounded and visible", proc.metric("rgnix_otlp_logs_pending") <= 3
               and proc.metric('rgnix_otlp_logs_dropped_total{reason="queue_full"}') > 0)
-        wait_for(lambda: proc.metric("rgnix_otlp_logs_pending") == 0)
+        wait_for(lambda: proc.metric("rgnix_otlp_logs_pending") == 0, timeout=8)
         check("collector timeout drains as counted drops", proc.metric("rgnix_otlp_logs_dropped_total") == 31)
 
     ca_cert, ca_key = root / "ca.crt", root / "ca.key"
