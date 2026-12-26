@@ -1,9 +1,9 @@
 use super::{
     Options,
     k8s::{
-        CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_DATA as DATA,
-        CHECKPOINT_TIMEOUT as TIMEOUT, delete_configmap_guarded, short_digest as digest,
-        upsert_configmap,
+        CHECKPOINT_CONCURRENCY as CONCURRENCY, CHECKPOINT_TIMEOUT as TIMEOUT,
+        checkpoint_binary_data_matches, decode_checkpoint_from_configmap, delete_configmap_guarded,
+        encode_checkpoint_binary_data, short_digest as digest, upsert_checkpoint_configmap,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -63,6 +63,21 @@ impl Accepted {
             self.source.len()
         }
     }
+    pub(crate) fn encode_binary_data(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        if self.format.is_wasm() && !self.source_b64.is_empty() {
+            let wasm = crate::script::decode_base64(&self.source_b64)?;
+            let mut meta = self.clone();
+            meta.source_b64.clear();
+            let meta_json = serde_json::to_vec(&meta)?;
+            encode_checkpoint_binary_data(&meta_json, Some(&wasm))
+        } else {
+            let meta_json = serde_json::to_vec(self)?;
+            encode_checkpoint_binary_data(&meta_json, None)
+        }
+    }
+    pub(crate) fn check_size(&self) -> Result<()> {
+        self.encode_binary_data().map(|_| ())
+    }
 }
 
 pub(crate) fn name(class: &str, uid: &str) -> String {
@@ -81,11 +96,10 @@ pub(crate) fn restore_indexed(
         .get(&(options.publish_namespace.clone(), expected))
         .copied()
         .filter(|map| map.labels().get(LABEL) == Some(&class_digest))?;
-    let data = map.data.as_ref()?.get(DATA)?;
-    if data.len() > 900 * 1024 {
-        return None;
-    }
-    let accepted: Accepted = serde_json::from_str(data).ok()?;
+    let accepted: Accepted = decode_checkpoint_from_configmap(map, |a: &mut Accepted, wasm| {
+        a.source_b64 = crate::script::encode_base64(&wasm);
+    })?;
+    accepted.check_size().ok()?;
     (accepted.is_valid_schema()
         && accepted.body_policy.validate()
         && super::policy::parse(&accepted.policy).is_ok()
@@ -190,17 +204,8 @@ async fn persist_one(
     accepted: &Accepted,
     previous: Option<ConfigMap>,
 ) -> Result<()> {
-    let data = serde_json::to_string(accepted)?;
-    ensure!(
-        data.len() <= 900 * 1024,
-        "accepted Ingress checkpoint exceeds 900 KiB"
-    );
-    if previous
-        .as_ref()
-        .and_then(|m| m.data.as_ref())
-        .and_then(|d| d.get(DATA))
-        == Some(&data)
-    {
+    let binary_data = accepted.encode_binary_data()?;
+    if checkpoint_binary_data_matches(previous.as_ref(), &binary_data) {
         return Ok(());
     }
     // Read the checkpoint before verifying its source; replace then uses resourceVersion CAS.
@@ -246,24 +251,24 @@ async fn persist_one(
         }
     }
     let key = name(&options.class, &accepted.uid);
-    upsert_configmap(
+    upsert_checkpoint_configmap(
         api,
         &key,
         Some(&options.publish_namespace),
         LABEL,
         label,
-        data,
+        binary_data,
         previous,
     )
     .await
 }
 
 async fn prune_one(client: &Client, api: &Api<ConfigMap>, key: &str, map: ConfigMap) -> Result<()> {
-    if let Some(data) = map.data.as_ref().and_then(|d| d.get(DATA))
-        && let Ok(accepted) = serde_json::from_str::<Accepted>(data)
-        && let Some(ingress) = Api::<Ingress>::namespaced(client.clone(), &accepted.namespace)
-            .get_opt(&accepted.name)
-            .await?
+    if let Some(accepted) = decode_checkpoint_from_configmap(&map, |a: &mut Accepted, wasm| {
+        a.source_b64 = crate::script::encode_base64(&wasm);
+    }) && let Some(ingress) = Api::<Ingress>::namespaced(client.clone(), &accepted.namespace)
+        .get_opt(&accepted.name)
+        .await?
         && ingress.uid().as_deref() == Some(&accepted.uid)
     {
         if accepted.plugin_uid == "builtin"
@@ -291,4 +296,147 @@ async fn prune_one(client: &Client, api: &Api<ConfigMap>, key: &str, map: Config
         }
     }
     delete_configmap_guarded(api, key, &map).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::{ByteString, apimachinery::pkg::apis::meta::v1::ObjectMeta};
+    use std::sync::Arc;
+
+    fn sample_options() -> Options {
+        Options {
+            class: "rgnix".into(),
+            namespaces: vec![],
+            publish_namespace: "edge".into(),
+            publish_service: "rgnix".into(),
+            identity: "pod-0".into(),
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+        }
+    }
+
+    #[test]
+    fn compressed_binary_data_checkpoint_handles_1mib_wasm_and_restores_legacy_data() {
+        let options = sample_options();
+        // 1 MiB synthetic Wasm payload (previously expanded to 1.33 MiB base64 > 900 KiB cap).
+        let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+        while wasm.len() < 1024 * 1024 {
+            wasm.extend_from_slice(b"wasm-section-payload-0123456789abcdef");
+        }
+        wasm.truncate(1024 * 1024);
+        let accepted = Accepted {
+            schema: 2,
+            class: options.class.clone(),
+            uid: "ing-uid-1".into(),
+            namespace: "app".into(),
+            name: "web".into(),
+            reference: "plugin-cm/router.wasm".into(),
+            plugin_uid: "cm-uid-1".into(),
+            source: String::new(),
+            format: crate::script::PluginFormat::Wasm,
+            source_b64: crate::script::encode_base64(&wasm),
+            config_json: None,
+            spec: IngressSpec::default(),
+            body_policy: Default::default(),
+            policy: BTreeMap::new(),
+        };
+        let encoded = accepted
+            .encode_binary_data()
+            .expect("1 MiB Wasm should fit compressed");
+        assert!(encoded.contains_key(super::super::k8s::CHECKPOINT_BINARY_DATA));
+        assert!(encoded.contains_key(super::super::k8s::CHECKPOINT_WASM_GZ));
+
+        let cm = Arc::new(ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(name(&options.class, &accepted.uid)),
+                namespace: Some(options.publish_namespace.clone()),
+                labels: Some(BTreeMap::from([(LABEL.into(), digest(&options.class))])),
+                ..Default::default()
+            },
+            binary_data: Some(
+                encoded
+                    .into_iter()
+                    .map(|(k, v)| (k, ByteString(v)))
+                    .collect(),
+            ),
+            ..Default::default()
+        });
+        let mut index = std::collections::HashMap::new();
+        index.insert(
+            (
+                options.publish_namespace.clone(),
+                name(&options.class, &accepted.uid),
+            ),
+            &cm,
+        );
+        let restored = restore_indexed(&index, &options, &accepted.uid, &accepted.plugin_uid)
+            .expect("compressed binaryData checkpoint must restore");
+        assert!(restored == accepted);
+        assert_eq!(restored.decode_bytes().unwrap(), wasm);
+
+        // Legacy uncompressed `data["accepted.json"]` checkpoint must remain readable.
+        let legacy_accepted = Accepted {
+            schema: 2,
+            class: options.class.clone(),
+            uid: "ing-uid-legacy".into(),
+            namespace: "app".into(),
+            name: "legacy".into(),
+            reference: "plugin-cm/script.rgl".into(),
+            plugin_uid: "cm-uid-legacy".into(),
+            source: "function on_request() return route.pass() end".into(),
+            format: crate::script::PluginFormat::Rgl,
+            source_b64: String::new(),
+            config_json: None,
+            spec: IngressSpec::default(),
+            body_policy: Default::default(),
+            policy: BTreeMap::new(),
+        };
+        let legacy_cm = Arc::new(ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(name(&options.class, &legacy_accepted.uid)),
+                namespace: Some(options.publish_namespace.clone()),
+                labels: Some(BTreeMap::from([(LABEL.into(), digest(&options.class))])),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([(
+                super::super::k8s::CHECKPOINT_DATA.into(),
+                serde_json::to_string(&legacy_accepted).unwrap(),
+            )])),
+            ..Default::default()
+        });
+        let mut legacy_index = std::collections::HashMap::new();
+        legacy_index.insert(
+            (
+                options.publish_namespace.clone(),
+                name(&options.class, &legacy_accepted.uid),
+            ),
+            &legacy_cm,
+        );
+        let restored_legacy = restore_indexed(
+            &legacy_index,
+            &options,
+            &legacy_accepted.uid,
+            &legacy_accepted.plugin_uid,
+        )
+        .expect("legacy data checkpoint must remain readable");
+        assert!(restored_legacy == legacy_accepted);
+
+        // Truly incompressible >960 KiB payload fails `check_size()` cleanly (both preview & live).
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut incompressible = vec![0u8; 1000 * 1024];
+        for b in &mut incompressible {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = (rng & 0xff) as u8;
+        }
+        let mut oversized = accepted;
+        oversized.source_b64 = crate::script::encode_base64(&incompressible);
+        assert!(
+            oversized.check_size().is_err(),
+            "incompressible >960 KiB payload must fail check_size() upfront"
+        );
+    }
 }

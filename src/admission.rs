@@ -70,6 +70,12 @@ impl Admission {
                 && request["kind"]["version"]
                     .as_str()
                     .is_none_or(crate::gateway::route_policy::is_supported_version))
+            || (request["kind"]["group"] == crate::gateway::security_policy::SECURITY_POLICY_GROUP
+                && request["kind"]["kind"]
+                    == crate::gateway::security_policy::SECURITY_POLICY_KIND
+                && request["kind"]["version"]
+                    .as_str()
+                    .is_none_or(|v| v == crate::gateway::security_policy::SECURITY_POLICY_VERSION))
             || (request["kind"]["group"] == "" && request["kind"]["kind"] == "ConfigMap");
         let is_ingress_resource =
             request["kind"]["group"] == "networking.k8s.io" && request["kind"]["kind"] == "Ingress";
@@ -577,5 +583,115 @@ mod tests {
         assert!(admission.validate("/admission/gateway", &cm_review("cm-unrelated", json!({
             "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "other-app-config", "namespace": "app"}, "data": {"foo": "bar"}
         }))).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn gateway_admission_validates_security_policy_create_and_update() {
+        let admission = Admission {
+            shared: setup_gateway_shared(),
+            controller_user: None,
+        };
+        // Valid Gateway-targeted SecurityPolicy in `edge` (even though watchNamespaces=["app"]).
+        let valid_gw_sp = json!({
+            "uid": "sp-gw-ok",
+            "kind": {"group": "rgnix.io", "version": "v1beta1", "kind": "SecurityPolicy"},
+            "operation": "CREATE",
+            "namespace": "edge",
+            "object": {
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "gw-waf", "namespace": "edge"},
+                "spec": {
+                    "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "edge"}],
+                    "mode": "enforce"
+                }
+            }
+        });
+        assert!(
+            admission
+                .validate("/admission/gateway", &valid_gw_sp)
+                .await
+                .is_ok()
+        );
+
+        // Broken Gateway-targeted SecurityPolicy (missing decoy ConfigMap) must be rejected with 422!
+        let bad_gw_sp = json!({
+            "uid": "sp-gw-bad",
+            "kind": {"group": "rgnix.io", "version": "v1beta1", "kind": "SecurityPolicy"},
+            "operation": "UPDATE",
+            "namespace": "edge",
+            "object": {
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "gw-waf", "namespace": "edge"},
+                "spec": {
+                    "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "edge"}],
+                    "mode": "enforce",
+                    "deception": {
+                        "decoys": [{
+                            "name": "env",
+                            "matchPaths": ["/.env"],
+                            "bodyConfigMapRef": {"name": "missing-cm", "key": "body.txt"}
+                        }]
+                    }
+                }
+            }
+        });
+        let err = admission
+            .validate("/admission/gateway", &bad_gw_sp)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 422, "expected 422 rejection: {err:?}");
+
+        // Valid route-targeted SecurityPolicy in `app` is accepted; invalid mode is rejected.
+        let valid_route_sp = json!({
+            "uid": "sp-rt-ok",
+            "kind": {"group": "rgnix.io", "version": "v1beta1", "kind": "SecurityPolicy"},
+            "operation": "CREATE",
+            "namespace": "app",
+            "object": {
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "rt-waf", "namespace": "app"},
+                "spec": {
+                    "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "checkout"}],
+                    "mode": "observe"
+                }
+            }
+        });
+        assert!(
+            admission
+                .validate("/admission/gateway", &valid_route_sp)
+                .await
+                .is_ok()
+        );
+
+        let bad_route_sp = json!({
+            "uid": "sp-rt-bad",
+            "kind": {"group": "rgnix.io", "version": "v1beta1", "kind": "SecurityPolicy"},
+            "operation": "CREATE",
+            "namespace": "app",
+            "object": {
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "rt-waf-bad", "namespace": "app"},
+                "spec": {
+                    "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "checkout"}],
+                    "mode": "not-a-valid-mode"
+                }
+            }
+        });
+        let err = admission
+            .validate("/admission/gateway", &bad_route_sp)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 422);
+
+        // Endpoint isolation: SecurityPolicy rejected on /admission/ingress.
+        let wrong_ep = admission
+            .validate("/admission/ingress", &valid_route_sp)
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_ep.0, 400);
     }
 }

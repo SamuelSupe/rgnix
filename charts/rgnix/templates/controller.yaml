@@ -20,6 +20,15 @@
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
 {{- $adminTls := dig "tlsSecret" "" (default dict .Values.admin) }}
 {{- $adminScheme := ternary "HTTPS" "HTTP" (ne $adminTls "") }}
+{{- $httpListen := default "0.0.0.0:8080" .Values.httpListen }}
+{{- $httpsListen := default "0.0.0.0:8443" .Values.httpsListen }}
+{{- $adminListen := default "0.0.0.0:9090" .Values.adminListen }}
+{{- $admissionListen := default "0.0.0.0:9443" (dig "listen" "" (default dict .Values.admission)) }}
+{{- $httpContainerPort := last (splitList ":" $httpListen) | int }}
+{{- $httpsContainerPort := last (splitList ":" $httpsListen) | int }}
+{{- $adminContainerPort := last (splitList ":" $adminListen) | int }}
+{{- $admissionContainerPort := last (splitList ":" $admissionListen) | int }}
+{{- $gatewayExtraPorts := dig "extraPorts" (list) (default dict .Values.gateway) }}
 {{- if eq (dig "enabled" "" (default dict .Values.experimentalHyper) | toString) "false" }}
 {{- fail "Hyper is required; remove experimentalHyper.enabled=false" }}
 {{- end }}
@@ -182,6 +191,7 @@ rules:
       - create
       - update
       - list
+      - delete
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list]
@@ -291,12 +301,25 @@ spec:
             matchLabels:
               app.kubernetes.io/name: rgnix
               app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- if kindIs "map" .Values.podSecurityContext }}
+      {{- $psc := dict }}
+      {{- range $k, $v := .Values.podSecurityContext }}
+      {{- if ne $v nil }}
+      {{- $_ := set $psc $k $v }}
+      {{- end }}
+      {{- end }}
+      {{- if $psc }}
+      securityContext:
+        {{- toYaml $psc | nindent 8 }}
+      {{- end }}
+      {{- else }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10101
         runAsGroup: 10101
         seccompProfile:
           type: RuntimeDefault
+      {{- end }}
       containers:
         - name: rgnix
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -307,10 +330,16 @@ spec:
             - --gateway={{ .Release.Namespace }}/{{ default .Release.Name .Values.gateway.name }}
             - --http-port={{ .Values.service.httpPort }}
             - --https-port={{ .Values.service.httpsPort }}
+            {{- range $gatewayExtraPorts }}
+            - --gateway-extra-ports={{ lower (default "http" .protocol) }}:{{ .port }}={{ default .port .containerPort }}
+            {{- end }}
             {{- else }}
             - ingress
             - --ingress-class={{ .Values.ingressClass }}
             {{- end }}
+            - --http-listen={{ $httpListen }}
+            - --https-listen={{ $httpsListen }}
+            - --admin={{ $adminListen }}
             {{- range .Values.watchNamespaces }}
             - --watch-namespace={{ . }}
             {{- end }}
@@ -319,7 +348,7 @@ spec:
             - --rollout-metrics-file=/etc/rgnix/release-metrics/metrics.json
             {{- end }}
             {{- if .Values.admission.enabled }}
-            - --admission-listen=0.0.0.0:9443
+            - --admission-listen={{ $admissionListen }}
             - --admission-tls-cert=/etc/rgnix/admission/tls.crt
             - --admission-tls-key=/etc/rgnix/admission/tls.key
             - --admission-controller-user=system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}
@@ -469,19 +498,30 @@ spec:
           ports:
             {{- if .Values.admission.enabled }}
             - name: admission
-              containerPort: 9443
+              containerPort: {{ $admissionContainerPort }}
             {{- end }}
             - name: http
-              containerPort: 8080
+              containerPort: {{ $httpContainerPort }}
             - name: https
-              containerPort: 8443
+              containerPort: {{ $httpsContainerPort }}
             {{- if $hyper.http3 }}
             - name: http3
-              containerPort: 8443
+              containerPort: {{ $httpsContainerPort }}
               protocol: UDP
             {{- end }}
+            {{- if eq .Values.mode "gateway" }}
+            {{- range $gatewayExtraPorts }}
+            - name: {{ .name }}
+              containerPort: {{ default .port .containerPort }}
+            {{- if and $hyper.http3 (eq (lower (default "http" .protocol)) "https") }}
+            - name: {{ .name }}-udp
+              containerPort: {{ default .port .containerPort }}
+              protocol: UDP
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: admin
-              containerPort: 9090
+              containerPort: {{ $adminContainerPort }}
           startupProbe:
             httpGet:
               path: /healthz
@@ -695,6 +735,19 @@ spec:
       targetPort: http3
       protocol: UDP
     {{- end }}
+    {{- if eq .Values.mode "gateway" }}
+    {{- range $gatewayExtraPorts }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .name }}
+    {{- if and $hyper.http3 (eq (lower (default "http" .protocol)) "https") }}
+    - name: {{ .name }}-udp
+      port: {{ .port }}
+      targetPort: {{ .name }}-udp
+      protocol: UDP
+    {{- end }}
+    {{- end }}
+    {{- end }}
 {{- if and $pdb.enabled (gt (int .Values.replicaCount) 1) }}
 ---
 apiVersion: policy/v1
@@ -746,7 +799,7 @@ webhooks:
         expression: >-
           {{- if eq .Values.mode "gateway" }}
           [object, oldObject].exists(o, o != null &&
-            (request.kind.group == 'rgnix.io' && request.kind.kind == 'RoutePolicy' ?
+            (request.kind.group == 'rgnix.io' && request.kind.kind in ['RoutePolicy', 'SecurityPolicy'] ?
               true :
               request.kind.kind == 'Gateway' ?
                 o.metadata.namespace == {{ .Release.Namespace | squote }} && o.metadata.name == {{ default .Release.Name .Values.gateway.name | squote }} :

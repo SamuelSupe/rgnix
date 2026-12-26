@@ -4,6 +4,7 @@
 use crate::{model::RuntimeSnapshot, runtime::Shared, telemetry::Telemetry};
 use anyhow::{Result, ensure};
 use k8s_openapi::{
+    ByteString,
     api::{
         coordination::v1::{Lease, LeaseSpec},
         core::v1::ConfigMap,
@@ -24,8 +25,179 @@ use std::{
 };
 
 pub(crate) const CHECKPOINT_DATA: &str = "accepted.json";
+pub(crate) const CHECKPOINT_BINARY_DATA: &str = "accepted.json.gz";
+pub(crate) const CHECKPOINT_WASM_GZ: &str = "plugin.wasm.gz";
+pub(crate) const CHECKPOINT_WASM_RAW: &str = "plugin.wasm";
+/// Safe raw payload ceiling for checkpoint ConfigMaps (leaving headroom under K8s 1 MiB limit).
+pub(crate) const CHECKPOINT_MAX_BYTES: usize = 960 * 1024;
+pub(crate) const CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const CHECKPOINT_CONCURRENCY: usize = 8;
+
+pub(crate) fn gzip_bytes(input: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(input)?;
+    Ok(encoder.finish()?)
+}
+
+pub(crate) fn gunzip_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let decoder = flate2::read::GzDecoder::new(input);
+    let mut out = Vec::new();
+    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
+    ensure!(out.len() <= limit, "decompressed checkpoint exceeds limit");
+    Ok(out)
+}
+
+pub(crate) fn encode_checkpoint_binary_data(
+    metadata_json: &[u8],
+    wasm_bytes: Option<&[u8]>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    out.insert(CHECKPOINT_BINARY_DATA.into(), gzip_bytes(metadata_json)?);
+    if let Some(wasm) = wasm_bytes {
+        let compressed = gzip_bytes(wasm)?;
+        if compressed.len() < wasm.len() {
+            out.insert(CHECKPOINT_WASM_GZ.into(), compressed);
+        } else {
+            out.insert(CHECKPOINT_WASM_RAW.into(), wasm.to_vec());
+        }
+    }
+    let total: usize = out.values().map(Vec::len).sum();
+    ensure!(
+        total <= CHECKPOINT_MAX_BYTES,
+        "checkpoint exceeds {} KiB compressed ConfigMap limit ({} bytes)",
+        CHECKPOINT_MAX_BYTES / 1024,
+        total
+    );
+    Ok(out)
+}
+
+pub(crate) fn decode_checkpoint_from_configmap<T: serde::de::DeserializeOwned>(
+    map: &ConfigMap,
+    attach_wasm: impl FnOnce(&mut T, Vec<u8>),
+) -> Option<T> {
+    if let Some(bin) = map.binary_data.as_ref()
+        && let Some(meta_gz) = bin.get(CHECKPOINT_BINARY_DATA)
+    {
+        let total: usize = bin.values().map(|v| v.0.len()).sum();
+        if total > 1024 * 1024 {
+            return None;
+        }
+        let meta_bytes = gunzip_bounded(&meta_gz.0, CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES).ok()?;
+        let mut accepted: T = serde_json::from_slice(&meta_bytes).ok()?;
+        if let Some(wasm_gz) = bin.get(CHECKPOINT_WASM_GZ) {
+            let wasm = gunzip_bounded(&wasm_gz.0, CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES).ok()?;
+            attach_wasm(&mut accepted, wasm);
+        } else if let Some(wasm_raw) = bin.get(CHECKPOINT_WASM_RAW) {
+            if wasm_raw.0.len() > CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES {
+                return None;
+            }
+            attach_wasm(&mut accepted, wasm_raw.0.clone());
+        }
+        return Some(accepted);
+    }
+    let raw = map.data.as_ref()?.get(CHECKPOINT_DATA)?;
+    if raw.len() > CHECKPOINT_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
+    map: &kube::core::DynamicObject,
+    attach_wasm: impl FnOnce(&mut T, Vec<u8>),
+) -> Option<T> {
+    if let Some(bin) = map.data.get("binaryData").and_then(Value::as_object)
+        && let Some(meta_b64) = bin.get(CHECKPOINT_BINARY_DATA).and_then(Value::as_str)
+    {
+        let meta_gz = crate::script::decode_base64(meta_b64).ok()?;
+        let mut total = meta_gz.len();
+        let meta_bytes = gunzip_bounded(&meta_gz, CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES).ok()?;
+        let mut accepted: T = serde_json::from_slice(&meta_bytes).ok()?;
+        if let Some(wasm_b64) = bin.get(CHECKPOINT_WASM_GZ).and_then(Value::as_str) {
+            let wasm_gz = crate::script::decode_base64(wasm_b64).ok()?;
+            total = total.saturating_add(wasm_gz.len());
+            if total > 1024 * 1024 {
+                return None;
+            }
+            let wasm = gunzip_bounded(&wasm_gz, CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES).ok()?;
+            attach_wasm(&mut accepted, wasm);
+        } else if let Some(wasm_b64) = bin.get(CHECKPOINT_WASM_RAW).and_then(Value::as_str) {
+            let wasm_raw = crate::script::decode_base64(wasm_b64).ok()?;
+            total = total.saturating_add(wasm_raw.len());
+            if total > 1024 * 1024 || wasm_raw.len() > CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES {
+                return None;
+            }
+            attach_wasm(&mut accepted, wasm_raw);
+        } else if total > 1024 * 1024 {
+            return None;
+        }
+        return Some(accepted);
+    }
+    let raw = map.data["data"][CHECKPOINT_DATA].as_str()?;
+    if raw.len() > CHECKPOINT_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+pub(crate) fn checkpoint_binary_data_matches(
+    previous: Option<&ConfigMap>,
+    desired: &BTreeMap<String, Vec<u8>>,
+) -> bool {
+    let Some(prev) = previous else {
+        return false;
+    };
+    if prev.data.as_ref().is_some_and(|d| !d.is_empty()) {
+        return false;
+    }
+    let Some(prev_bin) = prev.binary_data.as_ref() else {
+        return false;
+    };
+    prev_bin.len() == desired.len()
+        && desired
+            .iter()
+            .all(|(k, v)| prev_bin.get(k).is_some_and(|actual| actual.0 == *v))
+}
+
+pub(crate) async fn upsert_checkpoint_configmap(
+    api: &Api<ConfigMap>,
+    key: &str,
+    namespace: Option<&str>,
+    label_key: &str,
+    label_value: &str,
+    binary_data: BTreeMap<String, Vec<u8>>,
+    previous: Option<ConfigMap>,
+) -> Result<()> {
+    let replacing = previous.is_some();
+    let mut map = previous.unwrap_or_default();
+    map.metadata.name = Some(key.into());
+    if let Some(ns) = namespace {
+        map.metadata.namespace = Some(ns.into());
+    }
+    map.metadata.labels = Some(BTreeMap::from([(label_key.into(), label_value.into())]));
+    // Clear any legacy uncompressed `data` entry when writing compressed `binaryData`.
+    map.data = None;
+    map.binary_data = Some(
+        binary_data
+            .into_iter()
+            .map(|(k, v)| (k, ByteString(v)))
+            .collect(),
+    );
+    let result = if replacing {
+        api.replace(key, &PostParams::default(), &map).await
+    } else {
+        api.create(&PostParams::default(), &map).await
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 pub(crate) fn read_plugin_parts(
     text: Option<&str>,
@@ -193,35 +365,6 @@ pub(crate) async fn run_checkpoint_sync<A, F>(
 
 pub(crate) fn short_digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))[..32].into()
-}
-
-pub(crate) async fn upsert_configmap(
-    api: &Api<ConfigMap>,
-    key: &str,
-    namespace: Option<&str>,
-    label_key: &str,
-    label_value: &str,
-    data: String,
-    previous: Option<ConfigMap>,
-) -> Result<()> {
-    let replacing = previous.is_some();
-    let mut map = previous.unwrap_or_default();
-    map.metadata.name = Some(key.into());
-    if let Some(ns) = namespace {
-        map.metadata.namespace = Some(ns.into());
-    }
-    map.metadata.labels = Some(BTreeMap::from([(label_key.into(), label_value.into())]));
-    map.data = Some(BTreeMap::from([(CHECKPOINT_DATA.into(), data)]));
-    let result = if replacing {
-        api.replace(key, &PostParams::default(), &map).await
-    } else {
-        api.create(&PostParams::default(), &map).await
-    };
-    match result {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
-        Err(e) => Err(e.into()),
-    }
 }
 
 pub(crate) async fn delete_configmap_guarded(

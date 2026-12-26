@@ -253,13 +253,11 @@ impl Bundle {
                 && self.assets.values().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024,
             "stored configuration exceeds limits"
         );
-        let temp = tempfile::tempdir()?;
-        for (name, bytes) in &self.assets {
+        for name in self.assets.keys() {
             ensure!(
                 !name.contains(['/', '\\']) && name.starts_with("asset-"),
                 "invalid asset path"
             );
-            std::fs::write(temp.path().join(name), bytes)?;
         }
         let expanded;
         let nodes = if self.sources.is_empty() {
@@ -272,7 +270,15 @@ impl Bundle {
             };
             expanded.as_slice()
         };
-        let mut snapshot = super::load_nodes(nodes, temp.path(), compiler, version)?;
+        // Parse all bundled assets directly from memory so readOnlyRootFilesystem
+        // deployments work cleanly and plaintext TLS private keys are never written to /tmp.
+        let mut snapshot = super::load_nodes_with_assets(
+            nodes,
+            Path::new("."),
+            Some(&self.assets),
+            compiler,
+            version,
+        )?;
         if !self.defense_files.is_empty() {
             use sha2::{Digest, Sha256};
             snapshot.watched_defense_files.clear();
@@ -451,6 +457,88 @@ mod tests {
             snap_long.hosts[0].routes.len()
         );
         assert!(snap_long.hosts[0].routes.len() >= 1700);
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_compile_parses_tls_keys_scripts_jwks_and_defense_entirely_in_memory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("bundle.test", &["bundle.test"], &[], 1);
+        let cert_pem = cert.to_pem()?;
+        let key_pem = key.private_key_to_pem_pkcs8()?;
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        let ca_path = dir.path().join("ca.crt");
+        let script_path = dir.path().join("route.rgl");
+        let cfg_path = dir.path().join("params.json");
+        let defense_path = dir.path().join("defense.json");
+        std::fs::write(&cert_path, &cert_pem)?;
+        std::fs::write(&key_path, &key_pem)?;
+        std::fs::write(&ca_path, &cert_pem)?;
+        std::fs::write(
+            &script_path,
+            "function on_request() return route.pass() end\n",
+        )?;
+        std::fs::write(&cfg_path, r#"{"flag":true}"#)?;
+        std::fs::write(
+            &defense_path,
+            serde_json::to_vec(&crate::defense::DefensePolicy {
+                mode: crate::defense::DefenseMode::Observe,
+                ..Default::default()
+            })?,
+        )?;
+        let conf_path = dir.path().join("rgnix.conf");
+        std::fs::write(
+            &conf_path,
+            r#"
+events {}
+http {
+    upstream up { server 127.0.0.1:8443; }
+    server {
+        listen 127.0.0.1:18449 ssl;
+        server_name bundle.test;
+        ssl_certificate tls.crt;
+        ssl_certificate_key tls.key;
+        ssl_client_certificate ca.crt;
+        ssl_verify_client optional;
+        rgnix_defense_policy defense.json;
+        location / {
+            rgnix_script route.rgl;
+            rgnix_script_config params.json;
+            proxy_ssl_certificate tls.crt;
+            proxy_ssl_certificate_key tls.key;
+            proxy_ssl_trusted_certificate ca.crt;
+            rgnix_external_rate_limit https://127.0.0.1:9443 domain=edge ca_file=ca.crt;
+            proxy_pass https://up;
+        }
+    }
+}
+"#,
+        )?;
+        let bundle = Arc::new(Bundle::capture(&conf_path)?);
+        // Remove the entire source directory before compiling to prove compile never reads disk
+        // (and creates no tempdir for assets).
+        drop(dir);
+        let snap = bundle.compile(&Compiler::new()?, 1)?;
+        assert_eq!(snap.certificates.len(), 1);
+        assert!(snap.certificates[0].certificate.is_some());
+        let route = &snap.hosts[0].routes[0];
+        assert!(route.script.is_some());
+        assert!(route.plugin_config.is_some());
+        assert!(route.settings.defense.is_some());
+        assert!(route.settings.upstream.identity_pem.is_some());
+        assert!(route.settings.upstream.ca_pem.is_some());
+        assert!(
+            route
+                .settings
+                .traffic
+                .external_rate
+                .as_ref()
+                .unwrap()
+                .ca_pem
+                .is_some()
+        );
         Ok(())
     }
 }

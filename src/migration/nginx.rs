@@ -3,7 +3,6 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
-const SUPPORTED: &str = "rewrite rgnix_external_rate_limit proxy_request_buffering client_body_buffer_size client_body_temp_path rgnix_client_body_total_timeout proxy_next_upstream proxy_next_upstream_tries proxy_next_upstream_timeout proxy_cache_path proxy_cache proxy_cache_key proxy_cache_valid proxy_cache_bypass proxy_no_cache proxy_cache_lock proxy_cache_lock_timeout proxy_cache_use_stale proxy_buffering proxy_buffers proxy_max_temp_file_size proxy_temp_path http server upstream events listen server_name location root alias try_files index types default_type proxy_http_version proxy_ssl_certificate proxy_ssl_certificate_key proxy_ssl_name proxy_ssl_trusted_certificate proxy_ssl_verify proxy_ssl_server_name proxy_pass return proxy_set_header add_header client_max_body_size rgnix_request_body rgnix_request_body_timeout proxy_connect_timeout proxy_read_timeout proxy_send_timeout keepalive_timeout ssl_certificate ssl_certificate_key http2 rgnix_script access_log rgnix_log_rotation error_log set_real_ip_from real_ip_header real_ip_recursive allow deny least_conn ip_hash rgnix_balance rgnix_max_inflight rgnix_health_check rgnix_limit_rate rgnix_limit_conn gzip gzip_types gzip_min_length gzip_comp_level brotli brotli_comp_level rgnix_auth_request rgnix_jwt ssl_client_certificate ssl_verify_client rgnix_log_query rgnix_log_client rgnix_log_referer rgnix_log_redact rgnix_log_fields";
 const PROCESS: &[&str] = &[
     "user",
     "worker_processes",
@@ -31,7 +30,7 @@ fn walk(
             findings.push(json!({"severity":if accept {"warning"} else {"blocker"},"source":node.source,"directive":node.name,"message":"NGINX process model has no configuration equivalent; use rgnix CLI and container resource limits"}));
             return !accept;
         }
-        if context != "types" && !SUPPORTED.split_whitespace().any(|name| name == node.name) {
+        if context != "types" && !crate::config::SUPPORTED_DIRECTIVES.contains(&node.name.as_str()) {
             findings.push(json!({"severity":"blocker","source":node.source,"directive":node.name,"message":"Directive is not in the migration compatibility inventory; manual review required"}));
         }
         if node.name == "location" && (node.args.first().is_some_and(|s| s.starts_with('@')) || context == "location") {
@@ -43,16 +42,31 @@ fn walk(
         if ["proxy_pass", "proxy_set_header", "add_header", "location", "root", "try_files"].contains(&node.name.as_str()) {
             findings.push(json!({"severity":"review","source":node.source,"directive":node.name,"message":"Validate URI, header inheritance and file semantics with request fixtures; syntax acceptance does not prove NGINX equivalence"}));
         }
-        if ["root", "alias", "ssl_certificate", "ssl_certificate_key", "rgnix_script", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_trusted_certificate", "ssl_client_certificate", "access_log", "error_log", "proxy_cache_path", "proxy_temp_path", "client_body_temp_path"].contains(&node.name.as_str())
+        if ["root", "alias", "ssl_certificate", "ssl_certificate_key", "rgnix_script", "rgnix_defense_policy", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_trusted_certificate", "ssl_client_certificate", "access_log", "error_log", "proxy_cache_path", "proxy_temp_path", "client_body_temp_path"].contains(&node.name.as_str())
             && let Some(path) = node.args.first_mut()
             && !["off", "stderr"].contains(&path.as_str()) && !path.contains('$') {
                 *path = base.join(&*path).to_string_lossy().into_owned();
             }
+        if node.name == "rgnix_script_config"
+            && let Some(arg) = node.args.first_mut()
+            && arg != "off"
+            && !arg.starts_with('{')
+            && !arg.starts_with('[')
+        {
+            *arg = base.join(&*arg).to_string_lossy().into_owned();
+        }
         if let Some(children) = &mut node.children { walk(children, &node.name, accept, inventory, findings, base); }
         if node.name == "rgnix_jwt" {
             for argument in &mut node.args {
                 if let Some(path) = argument.strip_prefix("jwks=") && !path.starts_with("https://") {
                     *argument = format!("jwks={}", base.join(path).display());
+                }
+            }
+        }
+        if node.name == "rgnix_external_rate_limit" {
+            for argument in &mut node.args {
+                if let Some(path) = argument.strip_prefix("ca_file=") {
+                    *argument = format!("ca_file={}", base.join(path).display());
                 }
             }
         }
@@ -137,4 +151,64 @@ pub(super) fn assess(path: &Path, output: Option<&Path>, accept: bool) -> Result
     Ok(
         json!({"kind":"nginx-migration","compatible":compatible,"inventory":inventory,"findings":findings,"output":if compatible {output} else {None},"scope":"Static assessment and rgnix validation; run NGINX differential tests before cutover"}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nginx_migration_accepts_all_implemented_config_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("mig.test", &["mig.test"], &[], 1);
+        std::fs::write(dir.path().join("cert.pem"), cert.to_pem().unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("key.pem"),
+            key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("defense.json"),
+            serde_json::to_vec(&crate::defense::DefensePolicy::default()).unwrap(),
+        )
+        .unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            r#"
+events {}
+http {
+    client_header_timeout 15s;
+    client_body_timeout 20s;
+    send_timeout 30s;
+    upstream api {
+        server 127.0.0.1:8443;
+    }
+    server {
+        listen 127.0.0.1:18448 ssl;
+        server_name mig.test;
+        ssl_certificate cert.pem;
+        ssl_certificate_key key.pem;
+        ssl_pqc preferred;
+        ssl_ecdh_curve X25519MLKEM768:X25519;
+        rgnix_defense_policy defense.json;
+        rgnix_defense_mode observe;
+        location / {
+            proxy_ssl_pqc preferred;
+            proxy_ssl_groups X25519:P-256;
+            rgnix_connect off;
+            rgnix_script_config '{"enabled":true}';
+            rgnix_script_fuel 50000;
+            rgnix_script_metrics reqs;
+            proxy_pass https://api;
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let report = assess(&conf, None, false).unwrap();
+        assert_eq!(report["compatible"], true, "report: {report}");
+    }
 }

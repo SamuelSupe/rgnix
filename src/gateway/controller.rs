@@ -37,22 +37,81 @@ pub struct Options {
     pub artifact_policy: crate::script::artifact::ArtifactPolicy,
 }
 
+impl Options {
+    /// Returns true if `namespace` is in this Gateway controller's effective watch scope
+    /// (aligned with `controller.rs` and Helm `ValidatingWebhookConfiguration`, which always
+    /// include `options.namespace` alongside explicit `watchNamespaces`).
+    pub(crate) fn watches_namespace(&self, namespace: &str) -> bool {
+        self.namespaces.is_empty()
+            || namespace == self.namespace
+            || self.namespaces.iter().any(|ns| ns == namespace)
+    }
+}
+
+pub(crate) type SharedVersions = Arc<Mutex<BTreeMap<String, &'static str>>>;
+
+pub(crate) fn version_for(versions: &SharedVersions, kind: &str) -> &'static str {
+    versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(kind)
+        .copied()
+        .unwrap_or(match kind {
+            POLICY_KIND => super::route_policy::POLICY_VERSION,
+            SECURITY_POLICY_KIND => super::security_policy::SECURITY_POLICY_VERSION,
+            _ => "v1",
+        })
+}
+
 pub(super) fn resource(kind: &str) -> ApiResource {
     resource_with_policy_version(kind, super::route_policy::POLICY_VERSION)
 }
 
-pub(crate) fn resource_with_policy_version(kind: &str, policy_version: &str) -> ApiResource {
-    let (group, version) = match kind {
-        "Service" | "Secret" | "ConfigMap" | "Namespace" => ("", "v1"),
-        "EndpointSlice" => ("discovery.k8s.io", "v1"),
-        super::route_policy::POLICY_KIND => (super::route_policy::POLICY_GROUP, policy_version),
-        super::security_policy::SECURITY_POLICY_KIND => (
-            super::security_policy::SECURITY_POLICY_GROUP,
-            super::security_policy::SECURITY_POLICY_VERSION,
-        ),
-        _ => (GROUP, "v1"),
+pub(crate) fn resource_with_version(kind: &str, version: &str) -> ApiResource {
+    let group = match kind {
+        "Service" | "Secret" | "ConfigMap" | "Namespace" => "",
+        "EndpointSlice" => "discovery.k8s.io",
+        super::route_policy::POLICY_KIND => super::route_policy::POLICY_GROUP,
+        super::security_policy::SECURITY_POLICY_KIND => {
+            super::security_policy::SECURITY_POLICY_GROUP
+        }
+        _ => GROUP,
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
+}
+
+pub(crate) fn resource_with_policy_version(kind: &str, policy_version: &str) -> ApiResource {
+    let version = match kind {
+        "Service" | "Secret" | "ConfigMap" | "Namespace" | "EndpointSlice" => "v1",
+        super::route_policy::POLICY_KIND => policy_version,
+        super::security_policy::SECURITY_POLICY_KIND => {
+            super::security_policy::SECURITY_POLICY_VERSION
+        }
+        _ => "v1",
+    };
+    resource_with_version(kind, version)
+}
+
+const OPTIONAL_DISCOVERED_KINDS: &[&str] = &[
+    "GRPCRoute",
+    "ReferenceGrant",
+    "BackendTLSPolicy",
+    POLICY_KIND,
+    SECURITY_POLICY_KIND,
+];
+
+fn candidate_versions(kind: &str) -> &'static [&'static str] {
+    match kind {
+        POLICY_KIND => &[
+            super::route_policy::POLICY_VERSION,
+            super::route_policy::LEGACY_POLICY_VERSION,
+        ],
+        SECURITY_POLICY_KIND => &[super::security_policy::SECURITY_POLICY_VERSION],
+        "GRPCRoute" => &["v1", "v1alpha2"],
+        "ReferenceGrant" => &["v1", "v1beta1"],
+        "BackendTLSPolicy" => &["v1", "v1alpha3"],
+        _ => &["v1"],
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct Resources {
@@ -178,10 +237,10 @@ struct WatchContext {
 fn observe(
     ctx: &WatchContext,
     kind: &str,
-    policy_version: &str,
+    version: &str,
     namespace: Option<&str>,
 ) -> Arc<Mutex<Cache>> {
-    let resource = resource_with_policy_version(kind, policy_version);
+    let resource = resource_with_version(kind, version);
     let api = namespace.map_or_else(
         || Api::all_with(ctx.client.clone(), &resource),
         |ns| Api::namespaced_with(ctx.client.clone(), ns, &resource),
@@ -232,14 +291,19 @@ fn observe(
     cache
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PolicyProbeOutcome {
     Found,
     Unavailable,
+    Forbidden(String),
 }
 
 fn is_policy_unavailable_error(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(api) if api.code == 404 || api.code == 403)
+    matches!(error, kube::Error::Api(api) if api.code == 404)
+}
+
+fn is_policy_forbidden_error(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(api) if api.code == 403)
 }
 
 async fn probe_policy_version(
@@ -251,13 +315,16 @@ async fn probe_policy_version(
     let api: Api<DynamicObject> = Api::namespaced_with(
         client.clone(),
         namespace,
-        &resource_with_policy_version(kind, version),
+        &resource_with_version(kind, version),
     );
     let params = kube::api::ListParams::default().limit(1);
     match tokio::time::timeout(Duration::from_secs(5), api.list(&params)).await {
         Ok(Ok(_)) => Ok(PolicyProbeOutcome::Found),
         Ok(Err(error)) if is_policy_unavailable_error(&error) => {
             Ok(PolicyProbeOutcome::Unavailable)
+        }
+        Ok(Err(error)) if is_policy_forbidden_error(&error) => {
+            Ok(PolicyProbeOutcome::Forbidden(error.to_string()))
         }
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err("timed out after 5s".to_owned()),
@@ -276,13 +343,7 @@ where
     F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<PolicyProbeOutcome, String>>,
 {
-    let versions: &[&'static str] = match kind {
-        SECURITY_POLICY_KIND => &[super::security_policy::SECURITY_POLICY_VERSION],
-        _ => &[
-            super::route_policy::POLICY_VERSION,
-            super::route_policy::LEGACY_POLICY_VERSION,
-        ],
-    };
+    let versions = candidate_versions(kind);
     for &version in versions {
         let mut backoff = initial_backoff;
         loop {
@@ -294,14 +355,35 @@ where
                 result = probe(version) => result,
             } {
                 Ok(PolicyProbeOutcome::Found) => {
-                    if version == super::route_policy::LEGACY_POLICY_VERSION {
+                    if kind == POLICY_KIND && version == super::route_policy::LEGACY_POLICY_VERSION
+                    {
                         log::warn!(
                             "RoutePolicy CRD is still on deprecated rgnix.io/v1alpha1; apply charts/rgnix/crds/rgnix.io_routepolicies.yaml to upgrade to rgnix.io/v1beta1"
                         );
+                    } else if version != "v1" && kind != POLICY_KIND && kind != SECURITY_POLICY_KIND
+                    {
+                        log::info!("Gateway discovered {kind} at served version {GROUP}/{version}");
                     }
                     return Some(Some(version));
                 }
                 Ok(PolicyProbeOutcome::Unavailable) => break,
+                Ok(PolicyProbeOutcome::Forbidden(error)) => {
+                    let message = format!(
+                        "Gateway {kind} ({version}) RBAC forbidden (403); grant get/list/watch RBAC permissions: {error}"
+                    );
+                    shared
+                        .telemetry
+                        .controller
+                        .watch_errors
+                        .with_label_values(&[kind])
+                        .inc();
+                    shared
+                        .telemetry
+                        .config_degraded
+                        .set(shared.telemetry.config_degraded.get().max(1));
+                    shared.rejected_update(&message);
+                    log::error!("{message} (retrying in {backoff:?})");
+                }
                 Err(error) => {
                     shared
                         .telemetry
@@ -321,8 +403,61 @@ where
             backoff = backoff.saturating_mul(2).min(max_backoff);
         }
     }
-    log::info!("{kind} CRD not installed or inaccessible; continuing without {kind} watch");
+    log::info!(
+        "{kind} CRD not installed (404); continuing without {kind} watch and re-probing periodically"
+    );
     Some(None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReprobeOutcome {
+    Attached(&'static str),
+    StillAbsent,
+    Forbidden(String),
+    TransientError(String),
+}
+
+async fn probe_absent_kind_once<F, Fut>(kind: &'static str, mut probe: F) -> ReprobeOutcome
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<PolicyProbeOutcome, String>>,
+{
+    for &version in candidate_versions(kind) {
+        match probe(version).await {
+            Ok(PolicyProbeOutcome::Found) => return ReprobeOutcome::Attached(version),
+            Ok(PolicyProbeOutcome::Unavailable) => continue,
+            Ok(PolicyProbeOutcome::Forbidden(err)) => {
+                return ReprobeOutcome::Forbidden(format!(
+                    "{kind} ({version}) RBAC forbidden (403): {err}"
+                ));
+            }
+            Err(err) => {
+                return ReprobeOutcome::TransientError(format!("{kind} ({version}): {err}"));
+            }
+        }
+    }
+    ReprobeOutcome::StillAbsent
+}
+
+fn attach_kind_watches(
+    watch_ctx: &WatchContext,
+    options: &Options,
+    kind: &'static str,
+    version: &'static str,
+    stores: &mut Vec<(&'static str, Arc<Mutex<Cache>>)>,
+) {
+    if options.namespaces.is_empty() {
+        stores.push((kind, observe(watch_ctx, kind, version, None)));
+    } else {
+        let mut namespaces = options.namespaces.clone();
+        namespaces.push(options.namespace.clone());
+        namespaces.push(options.publish_namespace.clone());
+        namespaces.sort();
+        namespaces.dedup();
+        for ns in namespaces {
+            stores.push((kind, observe(watch_ctx, kind, version, Some(&ns))));
+        }
+    }
 }
 
 pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWatch) -> Result<()> {
@@ -348,36 +483,30 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     };
     let mut stores = vec![];
     for kind in ["GatewayClass", "Namespace"] {
-        stores.push((
-            kind,
-            observe(&watch_ctx, kind, super::route_policy::POLICY_VERSION, None),
-        ));
+        stores.push((kind, observe(&watch_ctx, kind, "v1", None)));
     }
     stores.push((
         "Gateway",
-        observe(
-            &watch_ctx,
-            "Gateway",
-            super::route_policy::POLICY_VERSION,
-            Some(&options.namespace),
-        ),
+        observe(&watch_ctx, "Gateway", "v1", Some(&options.namespace)),
     ));
-    let mut kinds = vec![
-        "HTTPRoute",
-        "GRPCRoute",
-        "ReferenceGrant",
-        "BackendTLSPolicy",
-        "Service",
-        "EndpointSlice",
-        "Secret",
-        "ConfigMap",
+    let shared_versions: SharedVersions = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut active_kinds: Vec<(&'static str, &'static str)> = vec![
+        ("HTTPRoute", "v1"),
+        ("Service", "v1"),
+        ("EndpointSlice", "v1"),
+        ("Secret", "v1"),
+        ("ConfigMap", "v1"),
     ];
-    // Prefer RoutePolicy rgnix.io/v1beta1; fall back transparently to rgnix.io/v1alpha1
-    // during rolling upgrades before the dual-served CRD is applied, or skip cleanly only
-    // when the API server definitively reports both versions absent/inaccessible (404/403).
-    // Transient API errors (e.g. 503 during startup) retry with backoff before readiness.
-    let mut active_policy_version = super::route_policy::POLICY_VERSION;
-    for kind in [POLICY_KIND, SECURITY_POLICY_KIND] {
+    let mut absent_kinds: Vec<&'static str> = Vec::new();
+    // Dynamically discover served versions for optional / multi-version Gateway API & rgnix CRDs:
+    // - GRPCRoute (`v1` -> `v1alpha2` -> skip if absent)
+    // - ReferenceGrant (`v1` -> `v1beta1` -> skip if absent)
+    // - BackendTLSPolicy (`v1` -> `v1alpha3` -> skip if absent)
+    // - RoutePolicy (`v1beta1` -> `v1alpha1` -> skip if absent)
+    // - SecurityPolicy (`v1beta1` -> skip if absent)
+    // HTTP 404 skips cleanly (with periodic re-probe); HTTP 403 surfaces degraded RBAC error
+    // and retries instead of silently disabling WAF/policies.
+    for &kind in OPTIONAL_DISCOVERED_KINDS {
         let Some(discovered) = discover_policy_version_with(
             kind,
             |version| probe_policy_version(&client, &options.namespace, kind, version),
@@ -392,34 +521,24 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             return Ok(());
         };
         if let Some(version) = discovered {
-            kinds.push(kind);
-            if kind == POLICY_KIND {
-                active_policy_version = version;
-            }
+            shared_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(kind.to_owned(), version);
+            active_kinds.push((kind, version));
+        } else {
+            absent_kinds.push(kind);
         }
     }
-    for kind in kinds {
-        if options.namespaces.is_empty() {
-            stores.push((kind, observe(&watch_ctx, kind, active_policy_version, None)));
-        } else {
-            let mut namespaces = options.namespaces.clone();
-            namespaces.push(options.namespace.clone());
-            namespaces.push(options.publish_namespace.clone());
-            namespaces.sort();
-            namespaces.dedup();
-            for ns in namespaces {
-                stores.push((
-                    kind,
-                    observe(&watch_ctx, kind, active_policy_version, Some(&ns)),
-                ));
-            }
-        }
+    for (kind, version) in active_kinds {
+        attach_kind_watches(&watch_ctx, &options, kind, version, &mut stores);
     }
     let (reports, report_rx) = watch::channel(Vec::new());
     let (checkpoints, checkpoint_rx) = watch::channel(BTreeMap::new());
     tokio::spawn(checkpoint::run(
         client.clone(),
         options.clone(),
+        shared_versions.clone(),
         checkpoint_rx,
         shared.clone(),
         shutdown.clone(),
@@ -427,13 +546,14 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     tokio::spawn(status::run(
         client.clone(),
         options.clone(),
-        active_policy_version,
+        shared_versions.clone(),
         report_rx,
         shared.clone(),
         shutdown.clone(),
     ));
     let mut history = Arc::new(build::History::default());
     let mut previous_diagnostics = std::collections::BTreeSet::new();
+    let mut forbidden_diagnostics: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut checkpoint_state_sent = false;
     let mut initialized = false;
     let mut last_watch_gen = 0u64;
@@ -446,12 +566,75 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     let mut last_confirmed_replicas = usize::MAX;
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let reprobe_period = Duration::from_secs(30);
+    let mut reprobe_ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + reprobe_period, reprobe_period);
+    reprobe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let mut reprobe_triggered = false;
         tokio::select! {
             _=shutdown.changed()=>break,
             _=changes.changed()=>{},
             _=shared.compiler.changed.notified()=>{},
             _=ticker.tick()=>{},
+            _=reprobe_ticker.tick(), if !absent_kinds.is_empty() => {
+                reprobe_triggered = true;
+            }
+        }
+        let mut reprobe_changed = false;
+        if reprobe_triggered && !absent_kinds.is_empty() {
+            let mut still_absent = Vec::with_capacity(absent_kinds.len());
+            for kind in std::mem::take(&mut absent_kinds) {
+                match probe_absent_kind_once(kind, |v| {
+                    probe_policy_version(&client, &options.namespace, kind, v)
+                })
+                .await
+                {
+                    ReprobeOutcome::Attached(version) => {
+                        log::info!(
+                            "Gateway dynamically attached {kind} ({version}) watch after CRD installation"
+                        );
+                        shared_versions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(kind.to_owned(), version);
+                        attach_kind_watches(&watch_ctx, &options, kind, version, &mut stores);
+                        if forbidden_diagnostics.remove(kind).is_some() {
+                            reprobe_changed = true;
+                        }
+                    }
+                    ReprobeOutcome::StillAbsent => {
+                        if forbidden_diagnostics.remove(kind).is_some() {
+                            reprobe_changed = true;
+                        }
+                        still_absent.push(kind);
+                    }
+                    ReprobeOutcome::Forbidden(msg) => {
+                        shared
+                            .telemetry
+                            .controller
+                            .watch_errors
+                            .with_label_values(&[kind])
+                            .inc();
+                        log::error!("Gateway dynamic CRD probe forbidden: {msg}");
+                        let changed_entry = forbidden_diagnostics.get(kind) != Some(&msg);
+                        forbidden_diagnostics.insert(kind, msg);
+                        reprobe_changed |= changed_entry;
+                        still_absent.push(kind);
+                    }
+                    ReprobeOutcome::TransientError(err) => {
+                        shared
+                            .telemetry
+                            .controller
+                            .watch_errors
+                            .with_label_values(&[kind])
+                            .inc();
+                        log::warn!("Gateway dynamic CRD probe failed: {err}");
+                        still_absent.push(kind);
+                    }
+                }
+            }
+            absent_kinds = still_absent;
         }
         let current_watch_gen = watch_generation.load(Ordering::Acquire);
         let current_controls_digest = shared.controls.active.load().digest.clone();
@@ -459,6 +642,8 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         let current_rollbacks = shared.telemetry.rollbacks.get();
         let current_snapshot = shared.snapshot.load();
         if initialized
+            && !reprobe_changed
+            && forbidden_diagnostics.is_empty()
             && current_watch_gen == last_watch_gen
             && current_controls_digest == last_controls_digest
             && current_compiler_gen == last_compiler_gen
@@ -546,6 +731,9 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         })
         .await?;
         let mut diagnostics = std::collections::BTreeSet::new();
+        for msg in forbidden_diagnostics.values() {
+            diagnostics.insert(msg.clone());
+        }
         for update in &built.updates {
             collect_diagnostics(
                 &update.status,
@@ -882,5 +1070,138 @@ mod tests {
             let not_found = probe_policy_version(&client, "default", kind, "v1beta1").await;
             assert_eq!(not_found, Ok(PolicyProbeOutcome::Unavailable));
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_api_version_discovery_handles_v1_0_to_v1_3_clusters_and_403_rbac_errors() {
+        let mut initial = crate::model::RuntimeSnapshot::empty(vec![]);
+        initial.reindex();
+        let shared = Shared::for_test(initial);
+
+        // BackendTLSPolicy: v1 -> 404, v1alpha3 -> 200 (Gateway API v1.2/v1.3 experimental).
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let discovered = discover_policy_version_with(
+            "BackendTLSPolicy",
+            |version| async move {
+                if version == "v1" {
+                    Ok(PolicyProbeOutcome::Unavailable)
+                } else if version == "v1alpha3" {
+                    Ok(PolicyProbeOutcome::Found)
+                } else {
+                    Ok(PolicyProbeOutcome::Unavailable)
+                }
+            },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(discovered, Some(Some("v1alpha3")));
+
+        // BackendTLSPolicy absent (Standard Channel v1.0-v1.3): skips cleanly instead of deadlocking.
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let absent = discover_policy_version_with(
+            "BackendTLSPolicy",
+            |_| async { Ok(PolicyProbeOutcome::Unavailable) },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(absent, Some(None));
+
+        // ReferenceGrant: v1 -> 404, v1beta1 -> 200 (Gateway API v1.0-v1.3).
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let rg = discover_policy_version_with(
+            "ReferenceGrant",
+            |version| async move {
+                if version == "v1beta1" {
+                    Ok(PolicyProbeOutcome::Found)
+                } else {
+                    Ok(PolicyProbeOutcome::Unavailable)
+                }
+            },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(rg, Some(Some("v1beta1")));
+
+        // GRPCRoute: v1 -> 404, v1alpha2 -> 200 (Gateway API v1.0) and optional skip if absent.
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let grpc = discover_policy_version_with(
+            "GRPCRoute",
+            |version| async move {
+                if version == "v1alpha2" {
+                    Ok(PolicyProbeOutcome::Found)
+                } else {
+                    Ok(PolicyProbeOutcome::Unavailable)
+                }
+            },
+            rx,
+            &shared,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(grpc, Some(Some("v1alpha2")));
+
+        // 403 Forbidden MUST NOT be conflated with 404 NotFound: it surfaces degraded error and retries.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"securitypolicies is forbidden","reason":"Forbidden","code":403}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = kube::Client::try_from(config).unwrap();
+        let outcome =
+            probe_policy_version(&client, "default", SECURITY_POLICY_KIND, "v1beta1").await;
+        assert!(
+            matches!(outcome, Ok(PolicyProbeOutcome::Forbidden(_))),
+            "403 must be classified as Forbidden, not Unavailable: {outcome:?}"
+        );
+
+        // Dynamic re-probe attaches CRDs installed after boot and surfaces 403 as Forbidden.
+        assert_eq!(
+            probe_absent_kind_once(SECURITY_POLICY_KIND, |_| async {
+                Ok(PolicyProbeOutcome::Unavailable)
+            })
+            .await,
+            ReprobeOutcome::StillAbsent
+        );
+        assert_eq!(
+            probe_absent_kind_once(SECURITY_POLICY_KIND, |_| async {
+                Ok(PolicyProbeOutcome::Found)
+            })
+            .await,
+            ReprobeOutcome::Attached(super::super::security_policy::SECURITY_POLICY_VERSION)
+        );
+        assert!(matches!(
+            probe_absent_kind_once(SECURITY_POLICY_KIND, |v| probe_policy_version(
+                &client,
+                "default",
+                SECURITY_POLICY_KIND,
+                v
+            ))
+            .await,
+            ReprobeOutcome::Forbidden(_)
+        ));
+        srv.abort();
     }
 }

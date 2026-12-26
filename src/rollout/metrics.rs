@@ -1,6 +1,10 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,6 +324,10 @@ mod tests {
                             min: None,
                             max: Some(max),
                             bearer_token: None,
+                            timeout_secs: None,
+                            max_bytes: None,
+                            ca_file: None,
+                            custom_client: None,
                         },
                     )]),
                 },
@@ -360,7 +368,117 @@ mod tests {
         assert_eq!(diag["orders"]["passed"], true);
         server.abort();
     }
+
+    #[tokio::test]
+    async fn metric_gate_honors_custom_timeout_max_bytes_and_validates_ca_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/large") {
+                        format!(r#"{{"pad":"{}","val":42}}"#, "x".repeat(80 * 1024))
+                    } else if req.contains("/slow") {
+                        tokio::time::sleep(Duration::from_millis(2300)).await;
+                        r#"{"val":42}"#.to_owned()
+                    } else {
+                        r#"{"val":42}"#.to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let (cert, _, _) = crate::certificates::test_self_signed("metrics-ca", &[], &[], 1);
+        std::fs::write(&ca_path, cert.to_pem().unwrap()).unwrap();
+
+        let cfg_path = dir.path().join("metrics.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "gates": {
+                    "legacy_default": {
+                        "url": format!("http://{addr}/large"),
+                        "pointer": "/val",
+                        "max": 100.0
+                    },
+                    "large_allowed": {
+                        "url": format!("http://{addr}/large"),
+                        "pointer": "/val",
+                        "max": 100.0,
+                        "max_bytes": 131072
+                    },
+                    "slow_default": {
+                        "url": format!("http://{addr}/slow"),
+                        "pointer": "/val",
+                        "max": 100.0
+                    },
+                    "slow_allowed": {
+                        "url": format!("http://{addr}/slow"),
+                        "pointer": "/val",
+                        "max": 100.0,
+                        "timeout_secs": 5
+                    },
+                    "with_ca": {
+                        "url": "https://metrics.internal/query",
+                        "pointer": "/val",
+                        "max": 100.0,
+                        "ca_file": "ca.pem"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let metrics = Metrics::load(Some(&cfg_path)).unwrap();
+        assert!(metrics.gates["with_ca"].custom_client.is_some());
+
+        crate::tls_policy::init_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Default 64 KiB cap rejects 80 KiB payload; custom max_bytes accepts it.
+        assert_eq!(metrics.evaluate("legacy_default", &client).await, None);
+        assert_eq!(metrics.evaluate("large_allowed", &client).await, Some(true));
+        // Default 2s timeout rejects 2.3s response; custom timeout_secs=5 accepts it.
+        assert_eq!(metrics.evaluate("slow_default", &client).await, None);
+        assert_eq!(metrics.evaluate("slow_allowed", &client).await, Some(true));
+
+        // Invalid timeout_secs, max_bytes, or ca_file on http:// must fail load.
+        for bad in [
+            serde_json::json!({"gates": {"bad": {"url": format!("http://{addr}/ok"), "pointer": "/val", "max": 1.0, "timeout_secs": 0}}}),
+            serde_json::json!({"gates": {"bad": {"url": format!("http://{addr}/ok"), "pointer": "/val", "max": 1.0, "timeout_secs": 61}}}),
+            serde_json::json!({"gates": {"bad": {"url": format!("http://{addr}/ok"), "pointer": "/val", "max": 1.0, "max_bytes": 512}}}),
+            serde_json::json!({"gates": {"bad": {"url": format!("http://{addr}/ok"), "pointer": "/val", "max": 1.0, "max_bytes": 8 * 1024 * 1024}}}),
+            serde_json::json!({"gates": {"bad": {"url": format!("http://{addr}/ok"), "pointer": "/val", "max": 1.0, "ca_file": "ca.pem"}}}),
+            serde_json::json!({"gates": {"bad": {"url": "https://metrics.internal/query", "pointer": "/val", "max": 1.0, "ca_file": "missing.pem"}}}),
+        ] {
+            let bad_path = dir.path().join("bad.json");
+            std::fs::write(&bad_path, bad.to_string()).unwrap();
+            assert!(
+                Metrics::load(Some(&bad_path)).is_err(),
+                "expected error for {bad}"
+            );
+        }
+        srv.abort();
+    }
 }
+
+const DEFAULT_TIMEOUT_SECS: u64 = 2;
+const MAX_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_MAX_BYTES: usize = 64 * 1024;
+const MIN_MAX_BYTES: usize = 1024;
+const MAX_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,7 +488,36 @@ pub struct Gate {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    #[serde(skip)]
+    custom_client: Option<reqwest::Client>,
 }
+
+fn build_ca_client(ca_path: &Path) -> Result<reqwest::Client> {
+    let pem = crate::controls::read_bounded(ca_path, 1024 * 1024)
+        .with_context(|| format!("read metric gate CA file {}", ca_path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .with_context(|| format!("invalid metric gate CA bundle {}", ca_path.display()))?;
+    ensure!(
+        !certs.is_empty(),
+        "metric gate CA bundle {} contains no certificates",
+        ca_path.display()
+    );
+    crate::tls_policy::init_crypto_provider();
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    for cert in certs {
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder.build()?)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metrics {
@@ -381,13 +528,14 @@ impl Metrics {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        let metrics: Self =
+        let mut metrics: Self =
             serde_json::from_slice(&crate::controls::read_bounded(path, 1024 * 1024)?)?;
         ensure!(
             metrics.gates.len() <= 128,
             "at most 128 external metric gates"
         );
-        for (name, gate) in &metrics.gates {
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        for (name, gate) in &mut metrics.gates {
             ensure!(
                 !name.is_empty() && name.len() <= 128,
                 "invalid metric gate name"
@@ -423,15 +571,56 @@ impl Metrics {
                     .is_none_or(|t| t.len() <= 4096 && t.bytes().all(|b| b.is_ascii_graphic())),
                 "invalid metric bearer token"
             );
+            if let Some(secs) = gate.timeout_secs {
+                ensure!(
+                    (1..=MAX_TIMEOUT_SECS).contains(&secs),
+                    "metric gate timeout_secs must be 1..={MAX_TIMEOUT_SECS}"
+                );
+            }
+            if let Some(limit) = gate.max_bytes {
+                ensure!(
+                    (MIN_MAX_BYTES..=MAX_MAX_BYTES).contains(&limit),
+                    "metric gate max_bytes must be {MIN_MAX_BYTES}..={MAX_MAX_BYTES}"
+                );
+            }
+            if let Some(ca_path) = &gate.ca_file {
+                ensure!(
+                    url.scheme() == "https",
+                    "metric gate ca_file requires an https:// endpoint"
+                );
+                let resolved = if ca_path.is_relative() {
+                    base_dir.map_or_else(|| ca_path.clone(), |dir| dir.join(ca_path))
+                } else {
+                    ca_path.clone()
+                };
+                gate.custom_client = Some(build_ca_client(&resolved)?);
+                gate.ca_file = Some(resolved);
+            }
         }
         Ok(metrics)
     }
     pub async fn evaluate(&self, name: &str, client: &reqwest::Client) -> Option<bool> {
         let gate = self.gates.get(name)?;
+        let timeout = std::time::Duration::from_secs(
+            gate.timeout_secs
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                .clamp(1, MAX_TIMEOUT_SECS),
+        );
+        let max_bytes = gate
+            .max_bytes
+            .unwrap_or(DEFAULT_MAX_BYTES)
+            .clamp(MIN_MAX_BYTES, MAX_MAX_BYTES);
         let result = async {
-            let mut request = client
-                .get(&gate.url)
-                .timeout(std::time::Duration::from_secs(2));
+            let owned_client;
+            let http_client = if let Some(custom) = &gate.custom_client {
+                custom
+            } else if let Some(ca_path) = &gate.ca_file {
+                owned_client = build_ca_client(ca_path)?;
+                &owned_client
+            } else {
+                client
+            };
+            let mut request = http_client.get(&gate.url).timeout(timeout);
             if let Some(token) = &gate.bearer_token {
                 request = request.bearer_auth(token);
             }
@@ -443,8 +632,9 @@ impl Metrics {
             let mut bytes = vec![];
             while let Some(chunk) = response.chunk().await? {
                 ensure!(
-                    bytes.len() + chunk.len() <= 65536,
-                    "metric response exceeds 64 KiB"
+                    bytes.len() + chunk.len() <= max_bytes,
+                    "metric response exceeds {} bytes",
+                    max_bytes
                 );
                 bytes.extend_from_slice(&chunk);
             }
@@ -462,7 +652,16 @@ impl Metrics {
             )
         }
         .await;
-        result.ok()
+        match result {
+            Ok(passed) => Some(passed),
+            Err(error) => {
+                log::warn!(
+                    "rollout metric gate {name} ({}) evaluation failed: {error:#}",
+                    gate.url
+                );
+                None
+            }
+        }
     }
 }
 

@@ -57,9 +57,182 @@ fn load_direct(path: &Path, compiler: &Compiler, version: u64) -> Result<Runtime
     snapshot.content_hash = snapshot.fingerprint()?;
     Ok(snapshot)
 }
+/// Authoritative list of NGINX/rgnix directives implemented by `src/config`.
+/// Shared with `src/migration/nginx.rs` so migration compatibility checks never drift.
+pub(crate) const SUPPORTED_DIRECTIVES: &[&str] = &[
+    // Structural / block directives
+    "http",
+    "events",
+    "server",
+    "upstream",
+    "location",
+    "types",
+    // Listener / host directives
+    "listen",
+    "server_name",
+    // Content / routing directives
+    "root",
+    "rewrite",
+    "alias",
+    "try_files",
+    "index",
+    "default_type",
+    "proxy_pass",
+    "return",
+    "proxy_set_header",
+    "add_header",
+    "client_max_body_size",
+    "rgnix_request_body",
+    "rgnix_request_body_timeout",
+    "rgnix_connect",
+    // Timeouts
+    "proxy_connect_timeout",
+    "proxy_read_timeout",
+    "proxy_send_timeout",
+    "keepalive_timeout",
+    "client_header_timeout",
+    "rgnix_client_body_total_timeout",
+    "client_body_timeout",
+    "send_timeout",
+    // Request buffering / retry (`request.rs`)
+    "proxy_request_buffering",
+    "client_body_buffer_size",
+    "client_body_temp_path",
+    "proxy_next_upstream",
+    "proxy_next_upstream_tries",
+    "proxy_next_upstream_timeout",
+    // Proxy cache & response buffering (`cache.rs`)
+    "proxy_cache_path",
+    "proxy_buffering",
+    "proxy_buffers",
+    "proxy_max_temp_file_size",
+    "proxy_temp_path",
+    "proxy_cache",
+    "proxy_cache_key",
+    "proxy_cache_valid",
+    "proxy_cache_bypass",
+    "proxy_no_cache",
+    "proxy_cache_lock",
+    "proxy_cache_lock_timeout",
+    "proxy_cache_use_stale",
+    // Frontend & upstream TLS / HTTP versions
+    "ssl_certificate",
+    "ssl_certificate_key",
+    "ssl_pqc",
+    "ssl_ecdh_curve",
+    "http2",
+    "http3",
+    "proxy_http_version",
+    "proxy_ssl_certificate",
+    "proxy_ssl_certificate_key",
+    "proxy_ssl_name",
+    "proxy_ssl_trusted_certificate",
+    "proxy_ssl_verify",
+    "proxy_ssl_server_name",
+    "proxy_ssl_pqc",
+    "proxy_ssl_groups",
+    // Scripting / Wasm plugins
+    "rgnix_script",
+    "rgnix_script_config",
+    "rgnix_script_metrics",
+    "rgnix_script_fuel",
+    // Logging (`mod.rs` & `policy.rs`)
+    "access_log",
+    "rgnix_log_rotation",
+    "error_log",
+    "rgnix_log_query",
+    "rgnix_log_client",
+    "rgnix_log_referer",
+    "rgnix_log_redact",
+    "rgnix_log_fields",
+    // Compression, identity & rate limiting (`policy.rs`)
+    "gzip",
+    "gzip_types",
+    "gzip_min_length",
+    "gzip_comp_level",
+    "brotli",
+    "brotli_comp_level",
+    "set_real_ip_from",
+    "real_ip_header",
+    "real_ip_recursive",
+    "allow",
+    "deny",
+    "rgnix_limit_rate",
+    "rgnix_limit_conn",
+    "rgnix_external_rate_limit",
+    // Security & Defense (`security.rs`)
+    "ssl_client_certificate",
+    "ssl_verify_client",
+    "rgnix_jwt",
+    "rgnix_auth_request",
+    "rgnix_defense_policy",
+    "rgnix_defense_mode",
+    // Upstream block directives (`upstream.rs`)
+    "least_conn",
+    "ip_hash",
+    "rgnix_balance",
+    "rgnix_max_inflight",
+    "rgnix_health_check",
+];
+
+pub(super) fn read_asset_bytes(
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    if let Some(map) = assets {
+        let key = path
+            .to_str()
+            .with_context(|| format!("invalid UTF-8 asset name {}", path.display()))?;
+        return map
+            .get(key)
+            .cloned()
+            .with_context(|| format!("missing bundle asset {key}"));
+    }
+    std::fs::read(path).with_context(|| path.display().to_string())
+}
+
+pub(super) fn read_asset_string(
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+    path: &Path,
+) -> Result<String> {
+    if let Some(map) = assets {
+        let key = path
+            .to_str()
+            .with_context(|| format!("invalid UTF-8 asset name {}", path.display()))?;
+        let bytes = map
+            .get(key)
+            .with_context(|| format!("missing bundle asset {key}"))?;
+        return String::from_utf8(bytes.clone())
+            .with_context(|| format!("bundle asset {key} must be valid UTF-8"));
+    }
+    std::fs::read_to_string(path).with_context(|| path.display().to_string())
+}
+
+pub(super) fn resolve_asset_path(
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+    base: &Path,
+    raw: &str,
+) -> PathBuf {
+    if assets.is_some() {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw)
+    }
+}
+
 pub(crate) fn load_nodes(
     nodes: &[Directive],
     base: &Path,
+    compiler: &Compiler,
+    version: u64,
+) -> Result<RuntimeSnapshot> {
+    load_nodes_with_assets(nodes, base, None, compiler, version)
+}
+
+pub(crate) fn load_nodes_with_assets(
+    nodes: &[Directive],
+    base: &Path,
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
     compiler: &Compiler,
     version: u64,
 ) -> Result<RuntimeSnapshot> {
@@ -96,7 +269,7 @@ pub(crate) fn load_nodes(
     scope.settings.root = base.join("html");
     for n in http {
         if n.name != "server" && n.name != "upstream" {
-            apply(&mut scope, n, base, "http")?;
+            apply(&mut scope, n, base, assets, "http")?;
         }
     }
     result.error_log = scope.error_log.clone();
@@ -136,7 +309,7 @@ pub(crate) fn load_nodes(
                 }
                 "listen" => listens.push(parse_listen(n)?),
                 "location" => {}
-                _ => apply(&mut local, n, base, "server")?,
+                _ => apply(&mut local, n, base, assets, "server")?,
             }
         }
         if names.is_empty() {
@@ -176,7 +349,7 @@ pub(crate) fn load_nodes(
             let mut location = local.clone();
             reset_header_inheritance(&mut location, block(n)?);
             for d in block(n)? {
-                apply(&mut location, d, base, "location")?;
+                apply(&mut location, d, base, assets, "location")?;
             }
             if matcher.is_regex() {
                 ensure!(
@@ -199,6 +372,7 @@ pub(crate) fn load_nodes(
                     format!("server-{server_index}:{}", matcher.path()),
                     matcher,
                     location,
+                    assets,
                     compiler,
                     &mut result,
                     &mut defense_templates,
@@ -215,6 +389,7 @@ pub(crate) fn load_nodes(
                     format!("server-{server_index}:/"),
                     PathMatch::NginxPrefix("/".into()),
                     local.clone(),
+                    assets,
                     compiler,
                     &mut result,
                     &mut defense_templates,
@@ -231,6 +406,7 @@ pub(crate) fn load_nodes(
                 format!("server-{server_index}:return"),
                 PathMatch::NginxPrefix("/".into()),
                 early,
+                assets,
                 compiler,
                 &mut result,
                 &mut defense_templates,
@@ -238,8 +414,8 @@ pub(crate) fn load_nodes(
         }
         let certificate = match (&local.cert, &local.key) {
             (Some(cert), Some(key)) => Some(Arc::new(Certificate::parse(
-                &std::fs::read(cert)?,
-                &std::fs::read(key)?,
+                &read_asset_bytes(assets, cert)?,
+                &read_asset_bytes(assets, key)?,
             )?)),
             (None, None) => None,
             _ => bail!(
@@ -449,6 +625,7 @@ fn build_route(
     id: String,
     matcher: PathMatch,
     mut scope: Scope,
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
     compiler: &Compiler,
     snapshot: &mut RuntimeSnapshot,
     defense_templates: &mut crate::defense::DefenseTemplates,
@@ -461,8 +638,8 @@ fn build_route(
     );
     match (&scope.upstream_cert, &scope.upstream_key) {
         (Some(cert), Some(key)) => scope.settings.upstream.set_identity(
-            std::fs::read_to_string(cert)?,
-            std::fs::read_to_string(key)?,
+            read_asset_string(assets, cert)?,
+            read_asset_string(assets, key)?,
         )?,
         (None, None) => {}
         _ => {
@@ -548,7 +725,22 @@ fn build_route(
     let script = scope
         .script
         .as_ref()
-        .map(|p| compiler.load(p))
+        .map(|p| {
+            if let Some(map) = assets {
+                let key = p
+                    .to_str()
+                    .with_context(|| format!("invalid script asset {}", p.display()))?;
+                let bytes = map
+                    .get(key)
+                    .with_context(|| format!("missing script asset {key}"))?;
+                let wasm = p.extension().is_some_and(|s| s == "wasm");
+                compiler
+                    .from_bytes(bytes, wasm)
+                    .with_context(|| key.to_owned())
+            } else {
+                compiler.load(p)
+            }
+        })
         .transpose()?;
     let allowed_backends = if script.is_some() {
         snapshot
@@ -564,10 +756,21 @@ fn build_route(
             raw.as_bytes(),
         )?),
         Some(ScriptConfigInput::File(path)) => {
-            let bytes = crate::controls::read_bounded(
-                path,
-                crate::script::config::MAX_PLUGIN_CONFIG_BYTES,
-            )?;
+            let bytes = if let Some(map) = assets {
+                let key = path
+                    .to_str()
+                    .with_context(|| format!("invalid script config asset {}", path.display()))?;
+                let raw = map
+                    .get(key)
+                    .with_context(|| format!("missing script config asset {key}"))?;
+                ensure!(
+                    raw.len() <= crate::script::config::MAX_PLUGIN_CONFIG_BYTES,
+                    "script config asset {key} exceeds limit"
+                );
+                raw.clone()
+            } else {
+                crate::controls::read_bounded(path, crate::script::config::MAX_PLUGIN_CONFIG_BYTES)?
+            };
             Some(crate::script::PluginConfig::from_json_bytes(&bytes)?)
         }
         None => None,
@@ -636,7 +839,13 @@ fn reset_header_inheritance(scope: &mut Scope, nodes: &[Directive]) {
     }
 }
 
-fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()> {
+fn apply(
+    s: &mut Scope,
+    n: &Directive,
+    base: &Path,
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+    context: &str,
+) -> Result<()> {
     let result = (|| -> Result<()> {
         if n.name == "types" {
             ensure!(n.args.is_empty(), "types takes no arguments");
@@ -655,8 +864,8 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
         leaf(n)?;
         if cache::apply(s, n, base, context)?
             || request::apply(s, n, base)?
-            || policy::apply(s, n, base)?
-            || security::apply(s, n, base, context)?
+            || policy::apply(s, n, base, assets)?
+            || security::apply(s, n, base, assets, context)?
         {
             return Ok(());
         }
@@ -760,10 +969,11 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             }
             "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {
                 one(n)?;
+                let target = resolve_asset_path(assets, base, &n.args[0]);
                 if n.name == "proxy_ssl_certificate" {
-                    s.upstream_cert = Some(base.join(&n.args[0]));
+                    s.upstream_cert = Some(target);
                 } else {
-                    s.upstream_key = Some(base.join(&n.args[0]));
+                    s.upstream_key = Some(target);
                 }
             }
             "proxy_ssl_name" => {
@@ -773,9 +983,10 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             }
             "proxy_ssl_trusted_certificate" => {
                 one(n)?;
+                let path = resolve_asset_path(assets, base, &n.args[0]);
                 s.settings
                     .upstream
-                    .set_ca(std::fs::read_to_string(base.join(&n.args[0]))?)?;
+                    .set_ca(read_asset_string(assets, &path)?)?;
             }
             "proxy_ssl_verify" | "proxy_ssl_server_name" => {
                 one(n)?;
@@ -906,12 +1117,12 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
             "ssl_certificate" => {
                 one(n)?;
                 ensure!(context != "location", "TLS is not valid in location");
-                s.cert = Some(base.join(&n.args[0]));
+                s.cert = Some(resolve_asset_path(assets, base, &n.args[0]));
             }
             "ssl_certificate_key" => {
                 one(n)?;
                 ensure!(context != "location", "TLS is not valid in location");
-                s.key = Some(base.join(&n.args[0]));
+                s.key = Some(resolve_asset_path(assets, base, &n.args[0]));
             }
             "ssl_pqc" => {
                 one(n)?;
@@ -948,7 +1159,7 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                     context != "http",
                     "rgnix_script belongs to server or location"
                 );
-                s.script = Some(base.join(&n.args[0]));
+                s.script = Some(resolve_asset_path(assets, base, &n.args[0]));
             }
             "rgnix_script_config" => {
                 one(n)?;
@@ -962,7 +1173,9 @@ fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<()>
                 } else if arg.starts_with('{') || arg.starts_with('[') {
                     Some(ScriptConfigInput::Inline(arg.clone()))
                 } else {
-                    Some(ScriptConfigInput::File(base.join(arg)))
+                    Some(ScriptConfigInput::File(resolve_asset_path(
+                        assets, base, arg,
+                    )))
                 };
             }
             "rgnix_script_metrics" => {

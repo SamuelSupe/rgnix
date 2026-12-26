@@ -1,5 +1,12 @@
 {{- if .Values.xdp.enabled }}
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
+{{- $banGid := 10101 }}
+{{- if ne (dig "banSocket" "gid" nil (default dict .Values.xdp)) nil }}
+{{- $banGid = dig "banSocket" "gid" 10101 (default dict .Values.xdp) }}
+{{- end }}
+{{- if ne .Values.xdp.banSocketGid nil }}
+{{- $banGid = .Values.xdp.banSocketGid }}
+{{- end }}
 {{- $image := printf "%s:%s" .Values.xdp.image.repository (required "xdp.image.tag must select an image matching the compiled XDP policy ABI" .Values.xdp.image.tag) }}
 apiVersion: apps/v1
 kind: DaemonSet
@@ -77,7 +84,7 @@ spec:
             - --ban-socket
             - {{ printf "%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename | quote }}
             - --ban-socket-gid
-            - "10101"
+            - {{ $banGid | quote }}
             {{- end }}
           env:
             - name: NODE_NAME

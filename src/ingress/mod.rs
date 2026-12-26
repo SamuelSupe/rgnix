@@ -830,9 +830,32 @@ fn build(
                                     body_policy: *route_policy.as_ref().unwrap(),
                                     policy: policy_values.clone(),
                                 };
-                                // Publication follows the checkpoint watch acknowledgement. A version
-                                // that served traffic is therefore available to replacement replicas.
-                                if preview || durable.as_ref() == Some(&candidate) {
+                                // Enforce checkpoint ConfigMap capacity during both preview and
+                                // live reconciliation so oversized plugins never pass preflight
+                                // and then deadlock in UnrecoverablePlugin at runtime.
+                                if let Err(size_err) = candidate.check_size() {
+                                    history.proposals.remove(&uid);
+                                    if !preview {
+                                        shared.telemetry.reload_errors.inc();
+                                    }
+                                    diagnostics.push(Diagnostic {
+                                        ingress: ingress.clone(),
+                                        reason: "InvalidPlugin",
+                                        message: format!("plugin rejected: {size_err:#}"),
+                                    });
+                                    let previous = history.scripts.get(&uid).cloned();
+                                    reuse_routes = previous.is_some();
+                                    if previous.is_none() {
+                                        invalid = true;
+                                        diagnostics.push(Diagnostic {
+                                            ingress: ingress.clone(),
+                                            reason: "UnrecoverablePlugin",
+                                            message: "no accepted plugin version; route disabled"
+                                                .into(),
+                                        });
+                                    }
+                                    previous
+                                } else if preview || durable.as_ref() == Some(&candidate) {
                                     history.scripts.insert(uid.clone(), script.clone());
                                     history.accepted.insert(uid.clone(), candidate);
                                     history.proposals.remove(&uid);

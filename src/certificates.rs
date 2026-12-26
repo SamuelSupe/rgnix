@@ -222,10 +222,15 @@ impl Certificate {
         cert.valid_time()?;
         Ok(cert)
     }
+    const NOT_BEFORE_SKEW_LEEWAY_SECS: i64 = 60;
+
     pub fn valid_time(&self) -> Result<()> {
-        let now = Asn1Time::days_from_now(0)?;
+        let now_unix = k8s_openapi::chrono::Utc::now().timestamp();
+        let now = Asn1Time::from_unix(now_unix)?;
+        let not_before_cutoff =
+            Asn1Time::from_unix(now_unix.saturating_add(Self::NOT_BEFORE_SKEW_LEEWAY_SECS))?;
         ensure!(
-            self.leaf.not_before().compare(&now)? != Ordering::Greater,
+            self.leaf.not_before().compare(&not_before_cutoff)? != Ordering::Greater,
             "certificate is not yet valid"
         );
         ensure!(
@@ -343,4 +348,47 @@ pub(crate) fn test_self_signed(
     )
     .unwrap();
     (cert, key, model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cert_with_unix_window(not_before_offset: i64, not_after_offset: i64) -> Result<Certificate> {
+        let now = k8s_openapi::chrono::Utc::now().timestamp();
+        let key = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048)?)?;
+        let mut name = openssl::x509::X509NameBuilder::new()?;
+        name.append_entry_by_text("CN", "skew.test")?;
+        let name = name.build();
+        let mut builder = openssl::x509::X509::builder()?;
+        builder.set_version(2)?;
+        builder.set_subject_name(&name)?;
+        builder.set_issuer_name(&name)?;
+        builder.set_pubkey(&key)?;
+        let not_before = Asn1Time::from_unix(now + not_before_offset)?;
+        let not_after = Asn1Time::from_unix(now + not_after_offset)?;
+        builder.set_not_before(&not_before)?;
+        builder.set_not_after(&not_after)?;
+        builder.sign(&key, openssl::hash::MessageDigest::sha256())?;
+        let cert = builder.build();
+        Certificate::parse(&cert.to_pem()?, &key.private_key_to_pem_pkcs8()?)
+    }
+
+    #[test]
+    fn not_before_allows_small_ntp_clock_skew_but_rejects_far_future_and_expired_certs() {
+        assert!(
+            cert_with_unix_window(30, 3600).is_ok(),
+            "freshly rotated cert 30s ahead due to NTP skew must be accepted"
+        );
+        let far_future = cert_with_unix_window(120, 3600).err().unwrap();
+        assert!(
+            far_future.to_string().contains("not yet valid"),
+            "unexpected error: {far_future:#}"
+        );
+        let expired = cert_with_unix_window(-3600, -5).err().unwrap();
+        assert!(
+            expired.to_string().contains("expired"),
+            "unexpected error: {expired:#}"
+        );
+    }
 }

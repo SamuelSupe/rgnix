@@ -3,9 +3,15 @@ use crate::{
     identity::{self, AccessRule},
     traffic::{Concurrency, Key, Rate},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeMap;
 
-pub(super) fn apply(s: &mut Scope, n: &Directive, base: &std::path::Path) -> Result<bool> {
+pub(super) fn apply(
+    s: &mut Scope,
+    n: &Directive,
+    base: &std::path::Path,
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+) -> Result<bool> {
     match n.name.as_str() {
         "rgnix_log_query" | "rgnix_log_client" | "rgnix_log_referer" => {
             one(n)?;
@@ -154,6 +160,33 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &std::path::Path) -> Res
         "rgnix_external_rate_limit" => {
             s.settings.traffic.external_rate = if n.args == ["off"] {
                 None
+            } else if let Some(map) = assets {
+                let mut filtered: Vec<&str> = Vec::with_capacity(n.args.len());
+                let mut ca_pem: Option<String> = None;
+                for arg in &n.args {
+                    if let Some(asset_name) = arg.strip_prefix("ca_file=") {
+                        let bytes = map.get(asset_name).with_context(|| {
+                            format!("missing external rate-limit CA asset {asset_name}")
+                        })?;
+                        ensure!(
+                            bytes.len() <= 1024 * 1024,
+                            "external rate-limit CA file exceeds 1 MiB"
+                        );
+                        let pem = String::from_utf8(bytes.clone()).map_err(|_| {
+                            anyhow::anyhow!("external rate-limit CA file must be UTF-8 PEM")
+                        })?;
+                        ca_pem = Some(pem);
+                    } else {
+                        filtered.push(arg.as_str());
+                    }
+                }
+                let mut ext =
+                    crate::traffic::ExternalRateLimit::parse_args_with_base(&filtered, Some(base))?;
+                if let Some(pem) = ca_pem {
+                    ext.ca_pem = Some(pem);
+                    ext.validate()?;
+                }
+                Some(ext)
             } else {
                 let refs: Vec<&str> = n.args.iter().map(String::as_str).collect();
                 Some(crate::traffic::ExternalRateLimit::parse_args_with_base(

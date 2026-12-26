@@ -21,8 +21,25 @@ gateway:
       allowedRoutes:
         namespaces:
           from: Same
+  # Optional additional Gateway listener port bindings for multi-port Gateways:
+  # - name: http-alt
+  #   protocol: http        # http or https
+  #   port: 8080            # Gateway listener & Service port
+  #   containerPort: 8081   # optional; defaults to port
+  extraPorts: []
 defaultIngressClass: false
 watchNamespaces: []
+httpListen: "0.0.0.0:8080"
+httpsListen: "0.0.0.0:8443"
+adminListen: "0.0.0.0:9090"
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10101
+  runAsGroup: 10101
+  # Set runAsUser/runAsGroup to null on OpenShift restricted-v2 SCC clusters.
+  fsGroup: null
+  seccompProfile:
+    type: RuntimeDefault
 service:
   type: LoadBalancer
   annotations: {}
@@ -162,6 +179,7 @@ rolloutMetrics:
     key: metrics.json
 admission:
   enabled: false
+  listen: "0.0.0.0:9443"
   # Set false during first enablement to start the TLS server before registration.
   register: true
   tlsSecret: ""
@@ -196,6 +214,7 @@ xdp:
   tolerations: []
   otlpLogsEndpoint: ""
   otlpHeadersSecret: ""
+  banSocketGid: 10101
   banSocket:
     enabled: false
     hostPath: /run/rgnix-xdp-bans

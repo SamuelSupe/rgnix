@@ -1,7 +1,7 @@
 pub(crate) mod domains;
 use anyhow::{Result, ensure};
 use arc_swap::ArcSwap;
-pub use domains::{Domains, namespace_name};
+pub use domains::{Domains, dns_subdomain_name, namespace_name};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

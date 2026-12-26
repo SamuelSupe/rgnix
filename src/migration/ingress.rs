@@ -43,9 +43,9 @@ pub(super) fn convert(
     emit_policy_crd: bool,
 ) -> Result<Value> {
     ensure!(
-        [class, gateway, default_ns]
-            .iter()
-            .all(|s| crate::tenancy::namespace_name(s)),
+        crate::tenancy::dns_subdomain_name(class)
+            && crate::tenancy::dns_subdomain_name(gateway)
+            && crate::tenancy::namespace_name(default_ns),
         "invalid class, Gateway or namespace name"
     );
     let bytes = crate::controls::read_bounded(path, 4 * 1024 * 1024)?;
@@ -227,6 +227,26 @@ pub(super) fn convert(
                         annotations.insert("rgnix.io/ssl-redirect".into(), json!(val_str));
                         findings.push(json!({"severity":"review","resource":identity,"message":"Converted nginx.ingress.kubernetes.io/ssl-redirect"}));
                     }
+                    k if k.starts_with("helm.sh/")
+                        || k.starts_with("meta.helm.sh/")
+                        || k.starts_with("argocd.argoproj.io/")
+                        || k.starts_with("kubectl.kubernetes.io/") =>
+                    {
+                        findings.push(json!({
+                            "severity": "warning",
+                            "resource": identity,
+                            "message": format!("Ignored non-routing Kubernetes/GitOps metadata annotation {key}")
+                        }));
+                    }
+                    k if k.starts_with("cert-manager.io/")
+                        || k.starts_with("external-dns.alpha.kubernetes.io/") =>
+                    {
+                        findings.push(json!({
+                            "severity": "warning",
+                            "resource": identity,
+                            "message": format!("Non-routing controller annotation {key} ignored; re-apply on the generated Gateway/HTTPRoute if required")
+                        }));
+                    }
                     _ => anyhow::bail!(
                         "annotation {key} has no verified conversion; translate its behavior manually"
                     ),
@@ -352,4 +372,95 @@ pub(super) fn convert(
     Ok(
         json!({"kind":"ingress-to-gateway","compatible":compatible,"ingresses":ingresses.len(),"resources":generated.len(),"findings":findings,"output":if compatible {output} else {None},"scope":"Candidate manifests only; existing Services, Secrets and ConfigMaps remain dependencies. Deploy one bound rgnix Gateway data plane per generated Gateway; verify traffic before cutover."}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingress_migration_accepts_dotted_gateway_names_and_downgrades_metadata_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("ingress.yaml");
+        std::fs::write(
+            &manifest,
+            r#"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+  namespace: prod
+  annotations:
+    meta.helm.sh/release-name: web
+    helm.sh/hook: post-install
+    argocd.argoproj.io/tracking-id: app:networking.k8s.io/Ingress:prod/web
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    external-dns.alpha.kubernetes.io/hostname: app.example.com
+    kubectl.kubernetes.io/restartedAt: "2026-01-01T00:00:00Z"
+spec:
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+"#,
+        )
+        .unwrap();
+        let report = convert(
+            &manifest,
+            None,
+            "rgnix.io.class",
+            "edge.prod.gw",
+            "default",
+            false,
+        )
+        .unwrap();
+        assert_eq!(report["compatible"], true, "report: {report}");
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 6);
+        assert!(findings.iter().all(|f| f["severity"] == "warning"));
+
+        // Unknown routing annotations must still remain fatal blockers.
+        let bad = dir.path().join("bad.yaml");
+        std::fs::write(
+            &bad,
+            r#"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bad
+  namespace: prod
+  annotations:
+    nginx.ingress.kubernetes.io/configuration-snippet: "more_set_headers X-A: 1;"
+spec:
+  rules:
+    - host: bad.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+"#,
+        )
+        .unwrap();
+        let bad_report = convert(&bad, None, "rgnix", "edge", "default", false).unwrap();
+        assert_eq!(bad_report["compatible"], false);
+        assert!(
+            bad_report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["severity"] == "blocker")
+        );
+    }
 }

@@ -1209,6 +1209,9 @@ pub struct RuntimeSnapshot {
     routing: crate::routing::Index,
     tls_index: crate::certificates::TlsIndex,
     pub listeners: Vec<Listener>,
+    /// Optional explicit `(tls, external_port) -> bind_address` mapping for multi-port
+    /// Gateway deployments (`--gateway-extra-ports`). Empty when using default 2-port mode.
+    pub gateway_ports: BTreeMap<(bool, u16), SocketAddr>,
     pub hosts: Vec<VirtualHost>,
     pub backends: BTreeMap<String, Arc<Backend>>,
     pub certificates: Vec<TlsHost>,
@@ -1251,6 +1254,7 @@ impl RuntimeSnapshot {
             routing: crate::routing::Index::default(),
             tls_index: crate::certificates::TlsIndex::default(),
             listeners,
+            gateway_ports: BTreeMap::new(),
             hosts: vec![],
             backends: BTreeMap::new(),
             certificates: vec![],

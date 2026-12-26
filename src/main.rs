@@ -29,11 +29,11 @@ struct ControllerArgs {
     watch_namespaces: Vec<String>,
     #[arg(long)]
     publish_service: String,
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    #[arg(long, default_value = "0.0.0.0:8080", env = "RGNIX_HTTP_LISTEN")]
     http_listen: SocketAddr,
-    #[arg(long, default_value = "0.0.0.0:8443")]
+    #[arg(long, default_value = "0.0.0.0:8443", env = "RGNIX_HTTPS_LISTEN")]
     https_listen: SocketAddr,
-    #[arg(long, default_value = "0.0.0.0:9090")]
+    #[arg(long, default_value = "0.0.0.0:9090", env = "RGNIX_ADMIN_LISTEN")]
     admin: SocketAddr,
     #[arg(long, env = "POD_NAME")]
     identity: Option<String>,
@@ -141,6 +141,10 @@ enum Command {
         http_port: u16,
         #[arg(long, default_value_t = 443)]
         https_port: u16,
+        /// Additional Gateway listener bindings: `http:<ext_port>[=<listen_addr_or_port>]` or
+        /// `https:<ext_port>[=<listen_addr_or_port>]` (repeatable or comma-separated).
+        #[arg(long = "gateway-extra-ports", value_delimiter = ',')]
+        extra_ports: Vec<String>,
         #[command(flatten)]
         common: ControllerArgs,
     },
@@ -586,6 +590,7 @@ fn main() -> Result<()> {
             gateway,
             http_port,
             https_port,
+            extra_ports,
             common,
         } => {
             let (namespace, name) = gateway
@@ -595,21 +600,15 @@ fn main() -> Result<()> {
                 .publish_service
                 .split_once('/')
                 .context("publish-service must be namespace/name")?;
-            anyhow::ensure!(
-                [namespace, name, publish_namespace, publish_service]
-                    .into_iter()
-                    .chain(common.watch_namespaces.iter().map(String::as_str))
-                    .all(rgnix::tenancy::namespace_name),
-                "invalid Kubernetes name or namespace"
-            );
-            anyhow::ensure!(
-                http_port > 0
-                    && https_port > 0
-                    && http_port != https_port
-                    && common.http_listen != common.https_listen,
-                "HTTP and HTTPS need distinct nonzero ports and addresses"
-            );
-            let listeners = common.listeners(true);
+            validate_gateway_identity(
+                namespace,
+                name,
+                publish_namespace,
+                publish_service,
+                &common.watch_namespaces,
+            )?;
+            let (listeners, gateway_ports) =
+                build_gateway_listeners(&common, http_port, https_port, &extra_ports)?;
             let identity = common.identity();
             let cache_zone = common.cache_zone()?;
             let options = rgnix::gateway::Options {
@@ -633,8 +632,10 @@ fn main() -> Result<()> {
                     ..rgnix::script::artifact::ArtifactPolicy::default()
                 },
             };
+            let mut initial = RuntimeSnapshot::empty(listeners);
+            initial.gateway_ports = gateway_ports;
             runtime::serve(
-                RuntimeSnapshot::empty(listeners),
+                initial,
                 Arc::new(Compiler::for_runtime(common.limits.max_plugin_instances)?),
                 Source::Gateway(options),
                 common.admin,
@@ -1433,4 +1434,176 @@ fn run_defense_command(cmd: DefenseCommand) -> Result<()> {
         anyhow::bail!("provide --target-file or --k8s-namespace + --policy");
     };
     out(&res)
+}
+
+fn validate_gateway_identity(
+    namespace: &str,
+    name: &str,
+    publish_namespace: &str,
+    publish_service: &str,
+    watch_namespaces: &[String],
+) -> Result<()> {
+    anyhow::ensure!(
+        [namespace, publish_namespace, publish_service]
+            .into_iter()
+            .chain(watch_namespaces.iter().map(String::as_str))
+            .all(rgnix::tenancy::namespace_name)
+            && rgnix::tenancy::dns_subdomain_name(name),
+        "invalid Kubernetes name or namespace"
+    );
+    Ok(())
+}
+
+fn parse_gateway_extra_port(
+    raw: &str,
+    http_listen: SocketAddr,
+    https_listen: SocketAddr,
+) -> Result<(bool, u16, SocketAddr)> {
+    let raw = raw.trim();
+    let (lhs, rhs) = match raw.split_once('=') {
+        Some((l, r)) => (l.trim(), Some(r.trim())),
+        None => (raw, None),
+    };
+    let (proto, port_str) = lhs.split_once(':').context(
+        "gateway extra port must be http:<port>[=<addr_or_port>] or https:<port>[=<addr_or_port>]",
+    )?;
+    let tls = match proto.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        other => anyhow::bail!(
+            "unsupported gateway extra port protocol {other:?}; expected http or https"
+        ),
+    };
+    let ext_port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid external port {port_str:?}"))?;
+    anyhow::ensure!(ext_port > 0, "gateway extra external port must be nonzero");
+    let default_ip = if tls {
+        https_listen.ip()
+    } else {
+        http_listen.ip()
+    };
+    let bind_addr = match rhs {
+        None => SocketAddr::new(default_ip, ext_port),
+        Some(spec) => {
+            if let Ok(bind_port) = spec.parse::<u16>() {
+                anyhow::ensure!(bind_port > 0, "gateway extra bind port must be nonzero");
+                SocketAddr::new(default_ip, bind_port)
+            } else {
+                let addr: SocketAddr = spec
+                    .parse()
+                    .with_context(|| format!("invalid gateway extra listen address {spec:?}"))?;
+                anyhow::ensure!(addr.port() > 0, "gateway extra listen port must be nonzero");
+                addr
+            }
+        }
+    };
+    Ok((tls, ext_port, bind_addr))
+}
+
+type GatewayPortMap = std::collections::BTreeMap<(bool, u16), SocketAddr>;
+
+fn build_gateway_listeners(
+    common: &ControllerArgs,
+    http_port: u16,
+    https_port: u16,
+    extra_ports: &[String],
+) -> Result<(Vec<Listener>, GatewayPortMap)> {
+    anyhow::ensure!(
+        http_port > 0
+            && https_port > 0
+            && http_port != https_port
+            && common.http_listen != common.https_listen,
+        "HTTP and HTTPS need distinct nonzero ports and addresses"
+    );
+    let mut listeners = common.listeners(true);
+    let mut gateway_ports = std::collections::BTreeMap::new();
+    let mut used_external_ports = std::collections::BTreeSet::from([http_port, https_port]);
+    let mut used_bind_addrs =
+        std::collections::BTreeSet::from([common.http_listen, common.https_listen]);
+    if !extra_ports.is_empty() {
+        gateway_ports.insert((false, http_port), common.http_listen);
+        gateway_ports.insert((true, https_port), common.https_listen);
+    }
+    for entry in extra_ports {
+        let (tls, ext_port, bind_addr) =
+            parse_gateway_extra_port(entry, common.http_listen, common.https_listen)?;
+        anyhow::ensure!(
+            used_external_ports.insert(ext_port),
+            "duplicate Gateway external port {ext_port}"
+        );
+        anyhow::ensure!(
+            used_bind_addrs.insert(bind_addr),
+            "duplicate Gateway listen address {bind_addr}"
+        );
+        gateway_ports.insert((tls, ext_port), bind_addr);
+        listeners.push(Listener {
+            address: bind_addr,
+            tls,
+            http2: true,
+            proxy_protocol: common.forwarding.proxy_protocol,
+            proxy_trusted: common.forwarding.trusted_proxy.clone(),
+            tls_policy: Default::default(),
+        });
+    }
+    Ok((listeners, gateway_ports))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_cli_supports_ipv6_listen_dotted_gateway_names_and_extra_ports() {
+        let cli = Cli::try_parse_from([
+            "rgnix",
+            "gateway",
+            "--gateway=edge/api.prod.gateway",
+            "--publish-service=edge/rgnix",
+            "--http-listen=[::]:8080",
+            "--https-listen=[::]:8443",
+            "--admin=[::]:9090",
+            "--admission-listen=[::]:9443",
+            "--gateway-extra-ports=http:8080=8081,https:8443=[::]:8444",
+            "--gateway-extra-ports=http:9080",
+        ])
+        .expect("IPv6 and multi-port Gateway CLI flags must parse cleanly");
+        let Command::Gateway {
+            gateway,
+            http_port,
+            https_port,
+            extra_ports,
+            common,
+        } = cli.command
+        else {
+            panic!("expected gateway command");
+        };
+        assert_eq!(common.http_listen, "[::]:8080".parse().unwrap());
+        assert_eq!(common.https_listen, "[::]:8443".parse().unwrap());
+        assert_eq!(common.admin, "[::]:9090".parse().unwrap());
+        assert_eq!(
+            common.diagnostics.admission_listen,
+            Some("[::]:9443".parse().unwrap())
+        );
+
+        let (ns, name) = gateway.split_once('/').unwrap();
+        assert!(validate_gateway_identity(ns, name, "edge", "rgnix", &["app".into()]).is_ok());
+        assert!(
+            validate_gateway_identity("bad.ns", "edge", "edge", "rgnix", &[]).is_err(),
+            "namespaces must remain strict DNS labels"
+        );
+
+        let (listeners, map) =
+            build_gateway_listeners(&common, http_port, https_port, &extra_ports).unwrap();
+        assert_eq!(listeners.len(), 5);
+        assert_eq!(map.get(&(false, 80)), Some(&"[::]:8080".parse().unwrap()));
+        assert_eq!(map.get(&(true, 443)), Some(&"[::]:8443".parse().unwrap()));
+        assert_eq!(map.get(&(false, 8080)), Some(&"[::]:8081".parse().unwrap()));
+        assert_eq!(map.get(&(true, 8443)), Some(&"[::]:8444".parse().unwrap()));
+        assert_eq!(map.get(&(false, 9080)), Some(&"[::]:9080".parse().unwrap()));
+
+        // Colliding external port or bind address must be rejected.
+        assert!(build_gateway_listeners(&common, 80, 443, &["http:80=8081".into()]).is_err());
+        assert!(build_gateway_listeners(&common, 80, 443, &["http:8080=8080".into()]).is_err());
+    }
 }

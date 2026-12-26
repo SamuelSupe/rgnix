@@ -1,16 +1,23 @@
-use super::{Scope, duration, one, syntax::Directive};
+use super::{Scope, duration, one, read_asset_string, resolve_asset_path, syntax::Directive};
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
-pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) -> Result<bool> {
+pub(super) fn apply(
+    s: &mut Scope,
+    n: &Directive,
+    base: &Path,
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+    context: &str,
+) -> Result<bool> {
     match n.name.as_str() {
         "ssl_client_certificate" => {
             one(n)?;
             ensure!(context != "location", "client TLS belongs in http/server");
+            let path = resolve_asset_path(assets, base, &n.args[0]);
             s.settings
                 .security
                 .mtls
-                .set_ca(std::fs::read_to_string(base.join(&n.args[0]))?)?;
+                .set_ca(read_asset_string(assets, &path)?)?;
         }
         "ssl_verify_client" => {
             one(n)?;
@@ -32,14 +39,18 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                     audience: String::new(),
                     algorithm: "RS256".into(),
                 };
+                let mut local_jwks_asset: Option<String> = None;
                 for arg in &n.args {
                     let (key,value)=arg.split_once('=').context("rgnix_jwt expects jwks=FILE_OR_HTTPS_URL issuer=... audience=... [algorithm=RS256|ES256]")?;
                     match key {
                         "jwks" => {
-                            spec.source = if value.starts_with("https://") {
-                                value.into()
+                            if value.starts_with("https://") {
+                                spec.source = value.into();
+                            } else if assets.is_some() {
+                                spec.source = value.into();
+                                local_jwks_asset = Some(value.into());
                             } else {
-                                base.join(value).to_string_lossy().into()
+                                spec.source = base.join(value).to_string_lossy().into();
                             }
                         }
                         "issuer" => spec.issuer = value.into(),
@@ -48,7 +59,16 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                         _ => bail!("unknown JWT option {key}"),
                     };
                 }
-                s.settings.security.jwt = Some(crate::security::jwt::Jwt::load(spec)?);
+                s.settings.security.jwt = Some(
+                    if let (Some(map), Some(asset_key)) = (assets, local_jwks_asset) {
+                        let bytes = map
+                            .get(&asset_key)
+                            .with_context(|| format!("missing JWKS asset {asset_key}"))?;
+                        crate::security::jwt::Jwt::from_bytes(spec, bytes)?
+                    } else {
+                        crate::security::jwt::Jwt::load(spec)?
+                    },
+                );
             }
         }
         "rgnix_auth_request" => {
@@ -87,12 +107,25 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                 );
                 s.defense_policy = None;
             } else {
-                let path = base.join(&n.args[0]);
-                let (parsed, _) = crate::defense::cli::load_policy_file(&path)
-                    .with_context(|| format!("load rgnix_defense_policy {}", path.display()))?;
+                let (parsed, _) = if let Some(map) = assets {
+                    let raw_bytes = map
+                        .get(&n.args[0])
+                        .with_context(|| format!("missing defense policy asset {}", n.args[0]))?;
+                    let raw = std::str::from_utf8(raw_bytes).with_context(|| {
+                        format!("defense policy asset {} must be UTF-8", n.args[0])
+                    })?;
+                    crate::defense::cli::parse_policy_document(raw)
+                        .with_context(|| format!("parse rgnix_defense_policy {}", n.args[0]))?
+                } else {
+                    let path = base.join(&n.args[0]);
+                    let parsed = crate::defense::cli::load_policy_file(&path)
+                        .with_context(|| format!("load rgnix_defense_policy {}", path.display()))?;
+                    s.defense_policy_paths.push(path);
+                    parsed
+                };
                 parsed
                     .validate()
-                    .with_context(|| format!("validate {}", path.display()))?;
+                    .with_context(|| format!("validate {}", n.args[0]))?;
                 let effective = match &s.defense_policy {
                     Some(parent) => {
                         crate::defense::DefensePolicy::merge_gateway_and_route(parent, &parsed)?
@@ -100,7 +133,6 @@ pub(super) fn apply(s: &mut Scope, n: &Directive, base: &Path, context: &str) ->
                     None => parsed,
                 };
                 s.defense_policy = Some(Arc::new(effective));
-                s.defense_policy_paths.push(path);
             }
         }
         "rgnix_defense_mode" => {

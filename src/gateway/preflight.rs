@@ -47,8 +47,10 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
         return Ok(&types.kind);
     }
     ensure!(
-        types.api_version == "gateway.networking.k8s.io/v1"
-            && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()),
+        (types.api_version == "gateway.networking.k8s.io/v1"
+            && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()))
+            || (types.api_version == "gateway.networking.k8s.io/v1alpha2"
+                && types.kind == "GRPCRoute"),
         "expected a v1 Gateway, HTTPRoute, GRPCRoute, ConfigMap, rgnix.io/v1beta1 SecurityPolicy, or RoutePolicy"
     );
     Ok(&types.kind)
@@ -116,7 +118,7 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
             namespace == input.options.namespace && candidate.name_any() == input.options.name
         );
     }
-    if !input.options.namespaces.is_empty() && !input.options.namespaces.contains(&namespace) {
+    if !input.options.watches_namespace(&namespace) {
         return Ok(false);
     }
     if kind == "ConfigMap" {
@@ -418,5 +420,136 @@ mod tests {
             bad_res["valid"], false,
             "missing decoy ConfigMap key must fail preflight: {bad_res}"
         );
+    }
+
+    #[test]
+    fn watch_namespaces_still_validates_gateway_namespace_security_policy_and_decoy_configmap() {
+        let mut resources = Resources::new();
+        let dyn_obj = |v: Value| Arc::new(serde_json::from_value::<DynamicObject>(v).unwrap());
+        resources.insert(
+            "GatewayClass".into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": {"name": "rgnix", "uid": "gc-1"},
+                "spec": {"controllerName": super::super::CONTROLLER}
+            }))],
+        );
+        resources.insert(
+            "Gateway".into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+                "spec": {
+                    "gatewayClassName": "rgnix",
+                    "listeners": [{"name": "http", "protocol": "HTTP", "port": 80}]
+                }
+            }))],
+        );
+        resources.insert(
+            super::super::security_policy::SECURITY_POLICY_KIND.into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "gw-sec", "namespace": "edge", "uid": "sp-1"},
+                "spec": {
+                    "targetRefs": [{"kind": "Gateway", "name": "edge"}],
+                    "mode": "observe",
+                    "deception": {
+                        "decoys": [{
+                            "name": "env-decoy",
+                            "matchPaths": ["/.env"],
+                            "bodyConfigMapRef": {"name": "decoy-cm", "key": "body.txt"}
+                        }]
+                    }
+                }
+            }))],
+        );
+        resources.insert(
+            "ConfigMap".into(),
+            vec![dyn_obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "decoy-cm", "namespace": "edge", "uid": "cm-1"},
+                "data": {"body.txt": "FAKE=1"}
+            }))],
+        );
+        // watchNamespaces omits the Gateway release namespace (`edge`).
+        let options = Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec!["app".into()],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "pod-0".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        };
+        let shared = Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![
+            crate::model::Listener {
+                address: "127.0.0.1:18080".parse().unwrap(),
+                tls: false,
+                http2: true,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+        ]));
+        *shared.gateway_preview.lock().unwrap() = Some(PreviewInput::for_test(options, resources));
+
+        // Gateway SecurityPolicy in `edge` MUST be managed & validated!
+        let gw_sp: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "SecurityPolicy",
+            "metadata": {"name": "gw-sec", "namespace": "edge"},
+            "spec": {
+                "targetRefs": [{"kind": "Gateway", "name": "edge"}],
+                "mode": "enforce",
+                "deception": {
+                    "decoys": [{
+                        "name": "env-decoy",
+                        "matchPaths": ["/.env"],
+                        "bodyConfigMapRef": {"name": "decoy-cm", "key": "body.txt"}
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(managed(&shared, &gw_sp).unwrap());
+        let ok = validate(&shared, gw_sp).unwrap();
+        assert_eq!(
+            ok["valid"], true,
+            "expected valid Gateway SecurityPolicy: {ok}"
+        );
+
+        // Decoy ConfigMap in `edge` MUST also be managed & validated!
+        let bad_cm: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "decoy-cm", "namespace": "edge"},
+            "data": {"wrong.txt": "nope"}
+        }))
+        .unwrap();
+        assert!(managed(&shared, &bad_cm).unwrap());
+        let bad = validate(&shared, bad_cm).unwrap();
+        assert_eq!(
+            bad["valid"], false,
+            "broken decoy ConfigMap in gateway ns must fail: {bad}"
+        );
+
+        // Unrelated namespace (`other`) remains unmanaged.
+        let other_route: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "r", "namespace": "other"},
+            "spec": {"parentRefs": [{"name": "edge", "namespace": "edge"}]}
+        }))
+        .unwrap();
+        assert!(!managed(&shared, &other_route).unwrap());
     }
 }

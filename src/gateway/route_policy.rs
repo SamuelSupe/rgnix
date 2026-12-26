@@ -658,7 +658,7 @@ fn apply_spec_fields(
             let timeout = crate::config::duration(&ext.timeout)?;
             if let Some(ca) = &ext.ca_secret {
                 ensure!(
-                    crate::tenancy::namespace_name(ca),
+                    crate::tenancy::dns_subdomain_name(ca),
                     "invalid external rateLimit caSecret name"
                 );
             }
@@ -711,7 +711,7 @@ fn apply_spec_fields(
         }
         if let Some(jwt) = &sec.jwt {
             ensure!(
-                !jwt.secret_name.is_empty() && crate::tenancy::namespace_name(&jwt.secret_name),
+                !jwt.secret_name.is_empty() && crate::tenancy::dns_subdomain_name(&jwt.secret_name),
                 "invalid JWT secretName"
             );
             ensure!(
@@ -904,11 +904,14 @@ fn apply_spec_fields(
             settings.upstream.server_name = Some(sni.clone());
         }
         if let Some(ca) = &up.ca_secret {
-            ensure!(crate::tenancy::namespace_name(ca), "invalid caSecret name");
+            ensure!(
+                crate::tenancy::dns_subdomain_name(ca),
+                "invalid caSecret name"
+            );
         }
         if let Some(client) = &up.client_secret {
             ensure!(
-                crate::tenancy::namespace_name(client),
+                crate::tenancy::dns_subdomain_name(client),
                 "invalid clientSecret name"
             );
         }
@@ -946,7 +949,7 @@ fn apply_spec_fields(
     if let Some(script) = &spec.script {
         if let (Some(cm), Some(key)) = (&script.config_map_ref, &script.key) {
             ensure!(
-                crate::tenancy::namespace_name(cm) && !key.is_empty() && !key.contains('/'),
+                crate::tenancy::dns_subdomain_name(cm) && !key.is_empty() && !key.contains('/'),
                 "invalid script configMapRef/key"
             );
         }
@@ -1076,7 +1079,7 @@ fn apply_spec_fields(
                     "replaceHeaderFromSecret cannot override framing, trace, or x-rgnix-* header {lower:?}"
                 );
                 ensure!(
-                    crate::tenancy::namespace_name(&rep.secret_ref) && !rep.key.is_empty(),
+                    crate::tenancy::dns_subdomain_name(&rep.secret_ref) && !rep.key.is_empty(),
                     "replaceHeaderFromSecret requires valid secretRef and non-empty key"
                 );
             }
@@ -1733,5 +1736,97 @@ mod tests {
         let rollback = rollout.unwrap().rollback.unwrap();
         assert_eq!(rollback.fallback, "stable:80");
         assert_eq!(rollback.error_percent, 50);
+    }
+
+    #[test]
+    fn route_policy_accepts_dotted_dns_subdomain_secret_and_configmap_names() {
+        let mut resources = Resources::new();
+        resources.insert(
+            "HTTPRoute".into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"name": "api", "namespace": "app", "uid": "rt-1"},
+                    "spec": {
+                        "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                        "rules": [{"backendRefs": [{"name": "svc", "port": 80}]}]
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        resources.insert(
+            POLICY_KIND.into(),
+            vec![Arc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": POLICY_API_VERSION,
+                    "kind": POLICY_KIND,
+                    "metadata": {"name": "dotted.policy.v1", "namespace": "app", "uid": "rp-1"},
+                    "spec": {
+                        "targetRefs": [{"kind": "HTTPRoute", "name": "api"}],
+                        "rateLimit": {
+                            "external": {
+                                "endpoint": "https://rls.app.svc:8081",
+                                "domain": "api",
+                                "caSecret": "kube-root-ca.crt"
+                            }
+                        },
+                        "security": {
+                            "jwt": {
+                                "secretName": "jwt.keys.v1",
+                                "issuer": "https://issuer.example.com",
+                                "audience": "api"
+                            }
+                        },
+                        "upstream": {
+                            "caSecret": "upstream.ca.bundle.pem",
+                            "clientSecret": "api.prod.example.com-tls"
+                        },
+                        "script": {
+                            "configMapRef": "router.script.v2",
+                            "key": "route.rgl"
+                        },
+                        "traffic": {
+                            "revision": "rev-1",
+                            "backends": [{"service": "svc:80", "weight": 100}],
+                            "mirrorGuard": {
+                                "replaceHeaderFromSecret": {
+                                    "header": "x-api-key",
+                                    "secretRef": "shadow.creds.v1",
+                                    "key": "token"
+                                }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )],
+        );
+        let options = Options {
+            namespace: "edge".into(),
+            name: "edge".into(),
+            namespaces: vec!["app".into()],
+            publish_namespace: "edge".into(),
+            publish_service: "edge".into(),
+            identity: "test".into(),
+            http_port: 80,
+            https_port: 443,
+            identity_policy: Default::default(),
+            cache_zone: None,
+            upload_temp_dir: None,
+            artifact_policy: Default::default(),
+        };
+        let mut updates = vec![];
+        let _ = Policies::build(&resources, &options, &mut updates);
+        let status = &updates
+            .iter()
+            .find(|u| u.object.name_any() == "dotted.policy.v1")
+            .unwrap()
+            .status;
+        assert_eq!(
+            status["ancestors"][0]["conditions"][0]["reason"], "Accepted",
+            "dotted RFC 1123 DNS-subdomain Secret/ConfigMap names must be accepted: {status}"
+        );
     }
 }

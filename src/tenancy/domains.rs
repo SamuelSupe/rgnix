@@ -16,9 +16,14 @@ pub fn namespace_name(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
+/// RFC 1123 DNS-subdomain name (used for Kubernetes Secret, ConfigMap, Gateway,
+/// GatewayClass, and Gateway API SectionName/rule names; `<= 253` chars, `.` allowed).
+pub fn dns_subdomain_name(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 253 && value.split('.').all(namespace_name)
+}
 fn valid_host(host: &str) -> bool {
     let name = host.strip_prefix("*.").unwrap_or(host);
-    host.is_empty() || (name.len() <= 253 && name.split('.').all(namespace_name))
+    host.is_empty() || dns_subdomain_name(name)
 }
 fn covers(pattern: &str, host: &str) -> bool {
     pattern == host
@@ -243,4 +248,57 @@ pub fn claim_gateway(
         commit_gateway(namespace, names, owners);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_subdomain_allows_dotted_k8s_resources_while_namespace_stays_strict_label() {
+        for valid_sub in [
+            "kube-root-ca.crt",
+            "api.prod.example.com-tls",
+            "jwt.keys.v1",
+            "api.v1",
+            "simple-name",
+            "a",
+        ] {
+            assert!(
+                dns_subdomain_name(valid_sub),
+                "expected valid DNS subdomain: {valid_sub}"
+            );
+        }
+        assert!(!namespace_name("kube-root-ca.crt"));
+        assert!(!namespace_name("api.prod.example.com-tls"));
+        assert!(namespace_name("prod-edge-01"));
+
+        for invalid in [
+            "",
+            ".leading",
+            "trailing.",
+            "double..dot",
+            "-leading-dash.ok",
+            "bad-.label",
+            "UPPER.case",
+            "has/slash",
+            &"a".repeat(254),
+            &format!("{}.ok", "a".repeat(64)),
+        ] {
+            assert!(
+                !dns_subdomain_name(invalid),
+                "expected invalid DNS subdomain: {invalid}"
+            );
+        }
+        // Exactly 253 chars made of valid labels is accepted.
+        let max_len = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(max_len.len(), 253);
+        assert!(dns_subdomain_name(&max_len));
+    }
 }

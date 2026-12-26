@@ -73,10 +73,10 @@ async fn live_route_policy_traffic(
     };
     let items = match list_version(crate::gateway::route_policy::POLICY_VERSION).await {
         Ok(Ok(list)) => list.items,
-        Ok(Err(kube::Error::Api(api))) if api.code == 404 || api.code == 403 => {
+        Ok(Err(kube::Error::Api(api))) if api.code == 404 => {
             match list_version(crate::gateway::route_policy::LEGACY_POLICY_VERSION).await {
                 Ok(Ok(list)) => list.items,
-                Ok(Err(kube::Error::Api(api))) if api.code == 404 || api.code == 403 => {
+                Ok(Err(kube::Error::Api(api))) if api.code == 404 => {
                     return Ok(None);
                 }
                 Ok(Err(error)) => return Err(error.into()),

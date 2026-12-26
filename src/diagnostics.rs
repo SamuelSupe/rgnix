@@ -43,7 +43,7 @@ pub struct Options {
     #[arg(long)]
     pub history_migrate_from: Option<PathBuf>,
     /// TLS AdmissionReview listener; requires certificate and key in Ingress/Gateway mode.
-    #[arg(long)]
+    #[arg(long, env = "RGNIX_ADMISSION_LISTEN")]
     pub admission_listen: Option<SocketAddr>,
     #[arg(long)]
     pub admission_tls_cert: Option<PathBuf>,

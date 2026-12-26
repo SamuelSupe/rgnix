@@ -679,9 +679,10 @@ pub(crate) fn build(
     mut history: History,
 ) -> (Built, History) {
     history.pending_restores.clear();
-    let mut snapshot = RuntimeSnapshot::empty(Listener::controller_bindings(
-        &shared.snapshot.load().listeners,
-    ));
+    let current_snapshot = shared.snapshot.load();
+    let mut snapshot =
+        RuntimeSnapshot::empty(Listener::controller_bindings(&current_snapshot.listeners));
+    snapshot.gateway_ports = current_snapshot.gateway_ports.clone();
     snapshot.ready = false;
     snapshot.gateway = Some(Routing::default());
     let mut updates = vec![];
@@ -734,12 +735,35 @@ pub(crate) fn build(
     let gateway_tls_policy = crate::ingress::policy::parse_listener_tls_policy(
         &crate::ingress::policy::annotations(gateway.annotations()),
     );
-    let gateway_valid = class_valid
-        && gateway_tls_policy.is_ok()
-        && spec.as_object().is_some_and(|s| {
-            s.keys()
-                .all(|k| ["gatewayClassName", "listeners"].contains(&k.as_str()))
-        });
+    let gateway_spec_valid = spec.as_object().is_some_and(|s| {
+        s.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "gatewayClassName" | "listeners" | "infrastructure" | "addresses"
+            )
+        }) && match s.get("addresses") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(addrs)) => addrs.is_empty(),
+            Some(_) => false,
+        } && match s.get("infrastructure") {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(infra)) => {
+                infra
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "labels" | "annotations" | "parametersRef"))
+                    && infra.get("parametersRef").is_none_or(Value::is_null)
+                    && ["labels", "annotations"]
+                        .into_iter()
+                        .all(|field| match infra.get(field) {
+                            None | Some(Value::Null) => true,
+                            Some(Value::Object(map)) => map.values().all(Value::is_string),
+                            Some(_) => false,
+                        })
+            }
+            Some(_) => false,
+        }
+    });
+    let gateway_valid = class_valid && gateway_tls_policy.is_ok() && gateway_spec_valid;
     if let Ok(Some(policy)) = gateway_tls_policy {
         for l in snapshot.listeners.iter_mut().filter(|l| l.tls) {
             l.tls_policy = policy.clone();
@@ -755,14 +779,31 @@ pub(crate) fn build(
         let protocol = text(listener, "protocol", "");
         let port = listener["port"].as_u64().unwrap_or(0);
         let (supported_kinds, invalid_route_kinds) = listener_route_kinds(listener);
-        let address = snapshot
-            .listeners
-            .iter()
-            .find(|l| {
-                (protocol == "HTTP" && !l.tls && port == u64::from(options.http_port))
-                    || (protocol == "HTTPS" && l.tls && port == u64::from(options.https_port))
-            })
-            .map(|l| l.address);
+        let address = u16::try_from(port)
+            .ok()
+            .filter(|&p| p > 0)
+            .and_then(|ext_port| {
+                let want_tls = match protocol {
+                    "HTTP" => false,
+                    "HTTPS" => true,
+                    _ => return None,
+                };
+                if let Some(&bound) = snapshot.gateway_ports.get(&(want_tls, ext_port)) {
+                    return snapshot
+                        .listeners
+                        .iter()
+                        .find(|l| l.tls == want_tls && l.address == bound)
+                        .map(|l| l.address);
+                }
+                snapshot
+                    .listeners
+                    .iter()
+                    .find(|l| {
+                        (!want_tls && !l.tls && ext_port == options.http_port)
+                            || (want_tls && l.tls && ext_port == options.https_port)
+                    })
+                    .map(|l| l.address)
+            });
         let mut valid = gateway_valid
             && address.is_some()
             && (hostname.is_empty() || routes::valid_hostname(hostname));
@@ -1030,7 +1071,7 @@ pub(crate) fn build(
         let mut evict_retained_script = false;
         let prepared = (|| -> Result<_> {
             ensure!(
-                options.namespaces.is_empty() || options.namespaces.contains(&ns),
+                options.watches_namespace(&ns),
                 "namespace is outside watch scope"
             );
             ensure!(
@@ -1215,7 +1256,7 @@ pub(crate) fn build(
                 ensure!(
                     rule.name
                         .as_deref()
-                        .is_none_or(crate::tenancy::namespace_name),
+                        .is_none_or(crate::tenancy::dns_subdomain_name),
                     "invalid rule name"
                 );
                 let mut compiled_matches = Vec::with_capacity(rule.matches.len().max(1));
@@ -1673,14 +1714,25 @@ pub(crate) fn build(
                                 continue;
                             }
                             match service_port.and_then(|p| p.app_protocol.as_deref()) {
-                                None | Some("kubernetes.io/ws") => {}
+                                None => {}
                                 Some(protocol)
-                                    if protocol.eq_ignore_ascii_case("http")
+                                    if protocol.eq_ignore_ascii_case("kubernetes.io/ws")
+                                        || protocol.eq_ignore_ascii_case("http") => {}
+                                Some(protocol)
+                                    if backend_value.tls
+                                        && (protocol.eq_ignore_ascii_case("https")
+                                            || protocol
+                                                .eq_ignore_ascii_case("kubernetes.io/wss")) => {}
+                                Some(protocol)
+                                    if protocol.eq_ignore_ascii_case("kubernetes.io/h2c")
+                                        || protocol.eq_ignore_ascii_case("h2c")
+                                        || protocol.eq_ignore_ascii_case("http2")
+                                        || protocol.eq_ignore_ascii_case("grpc")
                                         || (backend_value.tls
-                                            && protocol.eq_ignore_ascii_case("https")) => {}
-                                Some("kubernetes.io/h2c") => {
+                                            && protocol.eq_ignore_ascii_case("grpcs")) =>
+                                {
                                     backend_value.profile.protocol =
-                                        crate::upstream::Protocol::Http2
+                                        crate::upstream::Protocol::Http2;
                                 }
                                 Some(_) => {
                                     resolved = false;
@@ -1954,19 +2006,22 @@ pub(crate) fn build(
     snapshot.ready =
         listeners_ready && (shared.snapshot.load().ready || history.pending_restores.is_empty());
     let programmed = snapshot.ready;
-    let (accepted_reason, accepted_message) =
-        if !class_valid || spec["infrastructure"]["parametersRef"].is_object() {
-            ("InvalidParameters", "Gateway parametersRef is unsupported")
-        } else if !gateway_valid {
-            ("UnsupportedValue", "Unsupported Gateway configuration")
-        } else if accepted_listeners != listeners.len() || !listeners_ready {
-            (
-                "ListenersNotValid",
-                "One or more Gateway listeners could not be accepted",
-            )
-        } else {
-            ("Accepted", "All Gateway listeners accepted")
-        };
+    let (accepted_reason, accepted_message) = if !class_valid
+        || spec["infrastructure"]
+            .get("parametersRef")
+            .is_some_and(|v| !v.is_null())
+    {
+        ("InvalidParameters", "Gateway parametersRef is unsupported")
+    } else if !gateway_valid {
+        ("UnsupportedValue", "Unsupported Gateway configuration")
+    } else if accepted_listeners != listeners.len() || !listeners_ready {
+        (
+            "ListenersNotValid",
+            "One or more Gateway listeners could not be accepted",
+        )
+    } else {
+        ("Accepted", "All Gateway listeners accepted")
+    };
     let (programmed_reason, programmed_message) = if programmed {
         ("Programmed", "Configuration published")
     } else if listeners_ready {
@@ -3208,5 +3263,229 @@ mod tests {
             "invalid_traffic on route must not corrupt valid SecurityPolicy status: {}",
             sp.status
         );
+    }
+
+    #[test]
+    fn gateway_accepts_infrastructure_labels_empty_addresses_extra_ports_and_app_protocols() {
+        let mut init = RuntimeSnapshot::empty(vec![
+            Listener {
+                address: "127.0.0.1:18080".parse().unwrap(),
+                tls: false,
+                http2: true,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+            Listener {
+                address: "127.0.0.1:18081".parse().unwrap(),
+                tls: false,
+                http2: true,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            },
+        ]);
+        init.gateway_ports
+            .insert((false, 80), "127.0.0.1:18080".parse().unwrap());
+        init.gateway_ports
+            .insert((false, 8080), "127.0.0.1:18081".parse().unwrap());
+        let shared = Shared::for_test(init);
+
+        let mut opts = test_opts(Default::default());
+        // watchNamespaces omits `edge` (the Gateway namespace), yet `from: Same` route in `edge` must work.
+        opts.namespaces = vec!["app".into()];
+
+        let make_base = |infra: Value, addresses: Value| {
+            let mut res = gw_resources(&[], true, None);
+            let mut gw = (**res.find("Gateway", "edge", "edge").unwrap()).clone();
+            gw.data["spec"] = json!({
+                "gatewayClassName": "rgnix",
+                "infrastructure": infra,
+                "addresses": addresses,
+                "listeners": [
+                    {"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}},
+                    {"name": "http-alt", "protocol": "HTTP", "port": 8080, "allowedRoutes": {"namespaces": {"from": "Same"}}}
+                ]
+            });
+            res.insert("Gateway".into(), vec![Arc::new(gw)]);
+            // Remove script annotation from default route and give it dotted rule.name (`api.v1`).
+            let mut rt = (**res.find("HTTPRoute", "app", "app").unwrap()).clone();
+            rt.metadata.annotations = None;
+            rt.data["spec"]["rules"][0]["name"] = json!("api.v1");
+            // Add a `from: Same` route in `edge` targeting extra port 8080.
+            let same_ns_rt: DynamicObject = serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "edge-route", "namespace": "edge", "uid": "rt-edge"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge", "port": 8080}],
+                    "rules": [{"name": "edge.rule.v1", "backendRefs": [{"name": "edge-svc", "port": 8080}]}]
+                }
+            }))
+            .unwrap();
+            res.insert("HTTPRoute".into(), vec![Arc::new(rt), Arc::new(same_ns_rt)]);
+            res.push(
+                "Service",
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "edge-svc", "namespace": "edge", "uid": "svc-edge"},
+                        "spec": {"ports": [{"port": 8080, "appProtocol": "grpc"}]}
+                    }))
+                    .unwrap(),
+                ),
+            );
+            res.push(
+                "EndpointSlice",
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "apiVersion": "discovery.k8s.io/v1",
+                        "kind": "EndpointSlice",
+                        "metadata": {"name": "edge-svc-1", "namespace": "edge", "labels": {"kubernetes.io/service-name": "edge-svc"}},
+                        "addressType": "IPv4",
+                        "ports": [{"port": 8080}],
+                        "endpoints": [{"addresses": ["10.0.0.20"], "conditions": {"ready": true}}]
+                    }))
+                    .unwrap(),
+                ),
+            );
+            res
+        };
+
+        // 1. Valid infrastructure.labels/annotations + empty addresses: [] + extra port 8080 + from:Same in options.namespace.
+        let res = make_base(
+            json!({"labels": {"team": "platform"}, "annotations": {"env": "prod"}}),
+            json!([]),
+        );
+        let (built, _) = build(&res, &opts, &shared, History::default());
+        assert!(
+            built.snapshot.ready,
+            "Gateway with infrastructure labels/annotations & empty addresses must be ready"
+        );
+        let gw_status = &built
+            .updates
+            .iter()
+            .find(|u| u.kind == "Gateway")
+            .unwrap()
+            .status;
+        assert_eq!(
+            gw_status["conditions"][0]["reason"], "Accepted",
+            "{gw_status}"
+        );
+        assert_eq!(gw_status["listeners"][0]["conditions"][0]["status"], "True");
+        assert_eq!(gw_status["listeners"][1]["conditions"][0]["status"], "True");
+        let edge_rt = built
+            .updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "edge-route")
+            .unwrap();
+        assert_eq!(
+            edge_rt.status["parents"][0]["conditions"][0]["status"], "True",
+            "from:Same route in options.namespace must be accepted: {}",
+            edge_rt.status
+        );
+        assert_eq!(
+            edge_rt.status["parents"][0]["conditions"][1]["status"], "True",
+            "grpc appProtocol must resolve cleanly: {}",
+            edge_rt.status
+        );
+        let edge_backend = built
+            .snapshot
+            .backends
+            .values()
+            .find(|b| b.tags.variant.as_deref() == Some("edge-svc"))
+            .unwrap();
+        assert_eq!(
+            edge_backend.profile.protocol,
+            crate::upstream::Protocol::Http2
+        );
+
+        // 2. infrastructure.parametersRef must still be rejected with InvalidParameters.
+        let bad_params = make_base(
+            json!({"parametersRef": {"group": "example.com", "kind": "Cfg", "name": "x"}}),
+            json!([]),
+        );
+        let (bad_built, _) = build(&bad_params, &opts, &shared, History::default());
+        assert!(!bad_built.snapshot.ready);
+        let bad_gw = &bad_built
+            .updates
+            .iter()
+            .find(|u| u.kind == "Gateway")
+            .unwrap()
+            .status;
+        assert_eq!(bad_gw["conditions"][0]["reason"], "InvalidParameters");
+
+        // 3. Non-empty spec.addresses must still be rejected.
+        let bad_addrs = make_base(
+            json!(null),
+            json!([{"type": "IPAddress", "value": "192.0.2.1"}]),
+        );
+        let (bad_addr_built, _) = build(&bad_addrs, &opts, &shared, History::default());
+        assert!(!bad_addr_built.snapshot.ready);
+
+        // 4. Test all appProtocol values: grpc, h2c, http2 (no TLS ok), grpcs & kubernetes.io/wss (require TLS).
+        for (proto, tls, expect_ok, expect_h2) in [
+            ("grpc", false, true, true),
+            ("h2c", false, true, true),
+            ("http2", false, true, true),
+            ("grpcs", false, false, false),
+            ("grpcs", true, true, true),
+            ("kubernetes.io/wss", false, false, false),
+            ("kubernetes.io/wss", true, true, false),
+            ("mysql", false, false, false),
+        ] {
+            let mut r = make_base(json!(null), json!([]));
+            let mut svc = (**r.find("Service", "app", "api").unwrap()).clone();
+            svc.data["spec"]["ports"][0]["appProtocol"] = json!(proto);
+            r.upsert("Service", Arc::new(svc));
+            if tls {
+                r.insert(
+                    "BackendTLSPolicy".into(),
+                    vec![Arc::new(
+                        serde_json::from_value(json!({
+                            "apiVersion": "gateway.networking.k8s.io/v1",
+                            "kind": "BackendTLSPolicy",
+                            "metadata": {"name": "api-tls", "namespace": "app"},
+                            "spec": {
+                                "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+                                "validation": {
+                                    "hostname": "api.internal.example.com",
+                                    "wellKnownCACertificates": "System"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    )],
+                );
+            }
+            let (b, _) = build(&r, &opts, &shared, History::default());
+            let app_rt = b
+                .updates
+                .iter()
+                .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "app")
+                .unwrap();
+            let resolved_cond = &app_rt.status["parents"][0]["conditions"][1];
+            assert_eq!(
+                resolved_cond["status"] == "True",
+                expect_ok,
+                "appProtocol={proto} tls={tls}: {resolved_cond}"
+            );
+            if !expect_ok {
+                assert_eq!(resolved_cond["reason"], "UnsupportedProtocol");
+            } else if expect_h2 {
+                let backend = b
+                    .snapshot
+                    .backends
+                    .values()
+                    .find(|bk| bk.tags.variant.as_deref() == Some("api"))
+                    .unwrap();
+                assert_eq!(
+                    backend.profile.protocol,
+                    crate::upstream::Protocol::Http2,
+                    "appProtocol={proto} tls={tls} must use HTTP/2"
+                );
+            }
+        }
     }
 }

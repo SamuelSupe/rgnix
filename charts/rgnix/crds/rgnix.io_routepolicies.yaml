@@ -289,7 +289,7 @@ spec:
                     serverName: { type: string }
                     caSecret: { type: string }
                     clientSecret: { type: string }
-                    sslPqc: { type: string, enum: ["on", "off", "required"] }
+                    sslPqc: { type: string, enum: ["on", "off", "preferred", "disabled", "required"] }
                     sslGroups: { type: string }
                 body:
                   type: object
@@ -360,6 +360,7 @@ spec:
                         allowPathRewrite: { type: boolean, default: true }
                         allowMirror: { type: boolean, default: true }
                         allowProxy: { type: boolean, default: true }
+                        allowSecurityWrite: { type: boolean, default: false }
                         maxMirrorsPerRequest: { type: integer, minimum: 0, maximum: 4, default: 3 }
                         protectedHeaders:
                           type: array
@@ -654,7 +655,7 @@ spec:
                     serverName: { type: string }
                     caSecret: { type: string }
                     clientSecret: { type: string }
-                    sslPqc: { type: string, enum: ["on", "off", "required"] }
+                    sslPqc: { type: string, enum: ["on", "off", "preferred", "disabled", "required"] }
                     sslGroups: { type: string }
                 body:
                   type: object
@@ -714,6 +715,7 @@ spec:
                         allowPathRewrite: { type: boolean, default: true }
                         allowMirror: { type: boolean, default: true }
                         allowProxy: { type: boolean, default: true }
+                        allowSecurityWrite: { type: boolean, default: false }
                         maxMirrorsPerRequest: { type: integer, minimum: 0, maximum: 4, default: 3 }
                         protectedHeaders:
                           type: array

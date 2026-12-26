@@ -151,6 +151,26 @@ pub fn migrate(
         "versions": versions,
     }))
 }
+fn verify_existing_dir_chmod(
+    directory: &Path,
+    chmod_result: std::io::Result<()>,
+    mode: u32,
+) -> Result<()> {
+    match chmod_result {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            ensure!(
+                mode & 0o007 == 0,
+                "history directory {} must not be world-accessible (mode {:04o}): {err}",
+                directory.display(),
+                mode & 0o7777
+            );
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 impl History {
     pub fn open(directory: &Path, source: &Path) -> Result<Self> {
         Self::open_with_migration(directory, source, None)
@@ -160,8 +180,16 @@ impl History {
         source: &Path,
         migrate_from: Option<&Path>,
     ) -> Result<Self> {
+        let existed = directory.exists();
         std::fs::create_dir_all(directory)?;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+        if !existed {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+        } else {
+            let chmod_result =
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+            let mode = std::fs::metadata(directory)?.permissions().mode();
+            verify_existing_dir_chmod(directory, chmod_result, mode)?;
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -516,6 +544,40 @@ mod tests {
         drop(history);
         let reopened = History::open(&hist_dir, &source)?;
         assert_eq!(reopened.versions(), vec![1]);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_fsgroup_history_dir_tolerates_eperm_when_not_world_accessible() -> Result<()> {
+        let dir = Path::new("/var/lib/rgnix/history");
+        let eperm = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(verify_existing_dir_chmod(dir, Err(eperm()), 0o40770).is_ok());
+        assert!(verify_existing_dir_chmod(dir, Err(eperm()), 0o42770).is_ok());
+        assert!(verify_existing_dir_chmod(dir, Err(eperm()), 0o40700).is_ok());
+        assert!(verify_existing_dir_chmod(dir, Err(eperm()), 0o40755).is_err());
+        assert!(verify_existing_dir_chmod(dir, Err(eperm()), 0o40777).is_err());
+        assert!(
+            verify_existing_dir_chmod(
+                dir,
+                Err(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)),
+                0o40770
+            )
+            .is_err()
+        );
+
+        // Newly created history dir still receives strict 0700 permissions.
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("rgnix.conf");
+        std::fs::write(
+            &source,
+            "events {}\nhttp { server { listen 127.0.0.1:18080; location / { return 200 ok; } } }\n",
+        )?;
+        let fresh = tmp.path().join("fresh-history");
+        let _h = History::open(&fresh, &source)?;
+        assert_eq!(
+            std::fs::metadata(&fresh)?.permissions().mode() & 0o777,
+            0o700
+        );
         Ok(())
     }
 }
