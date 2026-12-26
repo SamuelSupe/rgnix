@@ -13,7 +13,6 @@ pub const MAX_SETS: usize = 32;
 pub const RATE_CAPACITY: u32 = 65536;
 pub const SET_CAPACITY: usize = 16384;
 pub const DYNAMIC_BAN_CAPACITY: u32 = 65536;
-#[cfg(target_os = "linux")]
 pub const SYSTEM_RULES: [&str; 8] = [
     "default",
     "scope_bypass",
