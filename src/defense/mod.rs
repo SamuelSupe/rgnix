@@ -1895,7 +1895,9 @@ impl<'a> EvalState<'a> {
         if overflowed && !hpp_hit {
             let cap = bytes.len().min(crate::body::MAX_INSPECT_BYTES);
             let txt = String::from_utf8_lossy(&bytes[..cap]);
-            self.inspect_raw_windowed(FieldKind::BodyRaw, "body", &txt, false);
+            // Use `FieldKind::FormArg` (same `body` category, `plus_as_space() == true`)
+            // so `+`-encoded form payloads past field 128 decode spaces before SQLi/XSS lexing.
+            self.inspect_raw_windowed(FieldKind::FormArg, "body", &txt, false);
         }
     }
     /// Zero-DOM streaming JSON WAF inspector: borrows keys & string values directly from

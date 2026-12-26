@@ -6275,6 +6275,33 @@ fn waf_hardcoded_bypass_regressions_sqli_overflow_body256k_headers_and_uploads()
         v_mp_ovf.hits
     );
 
+    // P0 #2d: Form body >128 fields triggers WAF-PROTO-001 AND decodes `+` as space in raw fallback so `+`-encoded SQLi is caught.
+    let mut form_pairs: Vec<String> = (0..130).map(|i| format!("k{i}=v{i}")).collect();
+    form_pairs.push("evil=1%27+OR+1%3D1--".into());
+    let form_overflow_body = form_pairs.join("&");
+    let v_form = eval(&make_req(
+        "203.0.113.25",
+        "POST",
+        "/api/form",
+        "",
+        BTreeMap::from([(
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )]),
+        Some(&form_overflow_body),
+    ));
+    assert!(
+        v_form.hits.iter().any(|h| h.id == "WAF-PROTO-001"),
+        "P0 #2 Form overflow must emit WAF-PROTO-001: {:?}",
+        v_form.hits
+    );
+    assert!(
+        v_form.tags.contains("sqli") && v_form.effective_action != DefenseAction::Allow,
+        "P0 #2 Form overflow raw fallback must decode `+` as space and catch trailing SQLi: score={}, hits={:?}",
+        v_form.effective_score,
+        v_form.hits
+    );
+
     // P0 #3: Body payloads placed past 64 KiB (within 256 KiB) MUST be caught across Raw XML, JSON fallback, and Multipart.
     let pad_70k = " ".repeat(70 * 1024);
     let xxe_200k = format!(

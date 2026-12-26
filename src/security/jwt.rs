@@ -264,6 +264,10 @@ impl Jwt {
     }
 
     pub fn verify_arc(&self, token: &str) -> Result<Arc<BTreeMap<String, String>>> {
+        self.verify_arc_at(token, monotonic_ns())
+    }
+
+    fn verify_arc_at(&self, token: &str, now_ns: u64) -> Result<Arc<BTreeMap<String, String>>> {
         ensure!(
             token.len() <= self.max_token_bytes,
             "JWT exceeds {} bytes",
@@ -273,7 +277,7 @@ impl Jwt {
             let last_ns = self.last_refreshed_ns.load(Ordering::Acquire);
             let max_stale_ns = self.limits.max_stale_secs.saturating_mul(1_000_000_000);
             ensure!(
-                monotonic_ns().saturating_sub(last_ns) <= max_stale_ns,
+                now_ns.saturating_sub(last_ns) <= max_stale_ns,
                 "JWKS is stale"
             );
         }
@@ -710,16 +714,20 @@ mod tests {
             &enc_key,
         )
         .unwrap();
-        let now_ns = monotonic_ns();
-        // Simulate last refresh 10 minutes ago (would have failed the old hardcoded 5m cliff).
-        let ten_min_ns = 600_000_000_000u64;
-        if now_ns > ten_min_ns {
+        let last_default = jwt_default.last_refreshed_ns.load(Ordering::Acquire);
+        // 10 minutes after last refresh: survives default 3600s stale TTL (would fail old 5m cliff).
+        assert!(
             jwt_default
-                .last_refreshed_ns
-                .store(now_ns - ten_min_ns, Ordering::Release);
-            assert!(jwt_default.verify_arc(&fresh_tok).is_ok());
-        }
-        // Short max_stale_secs (60s) rejects when elapsed > 60s.
+                .verify_arc_at(&fresh_tok, last_default.saturating_add(600_000_000_000))
+                .is_ok()
+        );
+        // Past 3600s default stale TTL: fails closed.
+        assert!(
+            jwt_default
+                .verify_arc_at(&fresh_tok, last_default.saturating_add(3_601_000_000_000))
+                .is_err()
+        );
+        // Short max_stale_secs (60s) accepts at +30s and rejects at +120s.
         let jwt_short_stale = Jwt::from_bytes_with_limits(
             spec,
             &jwks_bytes,
@@ -729,14 +737,17 @@ mod tests {
             },
         )
         .unwrap();
-        let now_ns2 = monotonic_ns();
-        let two_min_ns = 120_000_000_000u64;
-        if now_ns2 > two_min_ns {
+        let last_short = jwt_short_stale.last_refreshed_ns.load(Ordering::Acquire);
+        assert!(
             jwt_short_stale
-                .last_refreshed_ns
-                .store(now_ns2 - two_min_ns, Ordering::Release);
-            assert!(jwt_short_stale.verify_arc(&fresh_tok).is_err());
-        }
+                .verify_arc_at(&fresh_tok, last_short.saturating_add(30_000_000_000))
+                .is_ok()
+        );
+        assert!(
+            jwt_short_stale
+                .verify_arc_at(&fresh_tok, last_short.saturating_add(120_000_000_000))
+                .is_err()
+        );
         assert_eq!(
             jwt_default.limits.max_stale_secs,
             DEFAULT_JWKS_MAX_STALE_SECS
