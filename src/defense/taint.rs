@@ -264,6 +264,7 @@ impl TaintLevel {
 
 #[derive(Clone, Copy)]
 struct TaintEntry {
+    hash: u64,
     level: TaintLevel,
     score: u32,
     hits: u32,
@@ -336,15 +337,21 @@ impl ShardFilter {
         }
     }
     #[inline]
-    fn wm(&self, h: u64) -> (usize, u64) {
-        // Low 6 bits select shard; bits 6..20 select the 64-bit word (up to 16384 words);
-        // bits 24..48 provide four independent 6-bit probes inside that single cache-line word.
-        let w = ((h >> 6) as usize) & self.mask;
-        let m = (1u64 << ((h >> 24) & 63))
+    fn word_index(&self, h: u64) -> usize {
+        ((h >> 6) as usize) & self.mask
+    }
+    #[inline]
+    fn probe_mask(h: u64) -> u64 {
+        (1u64 << ((h >> 24) & 63))
             | (1u64 << ((h >> 30) & 63))
             | (1u64 << ((h >> 36) & 63))
-            | (1u64 << ((h >> 42) & 63));
-        (w, m)
+            | (1u64 << ((h >> 42) & 63))
+    }
+    #[inline]
+    fn wm(&self, h: u64) -> (usize, u64) {
+        // Low 6 bits select shard; bits 6..18 select the 64-bit word (up to 4096 words);
+        // bits 24..48 provide four independent 6-bit probes inside that single cache-line word.
+        (self.word_index(h), Self::probe_mask(h))
     }
     #[inline]
     fn might_contain(&self, h: u64) -> bool {
@@ -356,14 +363,28 @@ impl ShardFilter {
         let (w, m) = self.wm(h);
         self.words[w].fetch_or(m, Ordering::Release);
     }
-    fn rebuild(&self, keys: impl Iterator<Item = TaintKey>) {
-        let mut w = vec![0u64; self.words.len()];
-        for k in keys {
-            let (i, m) = self.wm(k.mix());
-            w[i] |= m;
+    #[inline]
+    fn store_word_if_changed(&self, word_idx: usize, val: u64) {
+        let dst = &self.words[word_idx];
+        if dst.load(Ordering::Relaxed) != val {
+            dst.store(val, Ordering::Release);
         }
-        for (dst, v) in self.words.iter().zip(w) {
-            dst.store(v, Ordering::Release);
+    }
+    fn rebuild_from_hashes(&self, scratch: &mut [u64], hashes: impl Iterator<Item = u64>) {
+        scratch.fill(0);
+        for h in hashes {
+            let (i, m) = self.wm(h);
+            scratch[i] |= m;
+        }
+        for (idx, &v) in scratch.iter().enumerate() {
+            self.store_word_if_changed(idx, v);
+        }
+    }
+    fn clear_all(&self) {
+        for dst in &self.words {
+            if dst.load(Ordering::Relaxed) != 0 {
+                dst.store(0, Ordering::Release);
+            }
         }
     }
 }
@@ -371,15 +392,17 @@ impl ShardFilter {
 struct Shard {
     entries: HashMap<TaintKey, TaintEntry>,
     route_counts: HashMap<u64, usize>,
+    filter_scratch: Box<[u64]>,
     max_entries: usize,
     max_per_route: usize,
 }
 impl Shard {
-    fn new(max: usize) -> Self {
+    fn new(max: usize, filter_words: usize) -> Self {
         let m = max.max(1);
         Self {
             entries: HashMap::new(),
             route_counts: HashMap::new(),
+            filter_scratch: vec![0u64; filter_words].into_boxed_slice(),
             max_entries: m,
             max_per_route: (m / 4).max(1),
         }
@@ -395,10 +418,19 @@ impl Shard {
             }
         }
     }
+    /// Removes a single key and updates ONLY its single 64-bit Bloom word in-place
+    /// (zero heap allocation, at most 1 cache-line write instead of rebuilding all words).
     fn remove(&mut self, k: &TaintKey, cnt: &[AtomicUsize; 2], f: &ShardFilter) {
-        if self.entries.remove(k).is_some() {
+        if let Some(removed) = self.entries.remove(k) {
             Self::dec(&mut self.route_counts, *k, cnt);
-            f.rebuild(self.entries.keys().copied());
+            let target_w = f.word_index(removed.hash);
+            let mut new_word = 0u64;
+            for e in self.entries.values() {
+                if f.word_index(e.hash) == target_w {
+                    new_word |= ShardFilter::probe_mask(e.hash);
+                }
+            }
+            f.store_word_if_changed(target_w, new_word);
         }
     }
     fn prune(&mut self, now: Instant, cnt: &[AtomicUsize; 2], f: &ShardFilter) {
@@ -411,7 +443,10 @@ impl Shard {
             keep
         });
         if self.entries.len() < n0 {
-            f.rebuild(self.entries.keys().copied());
+            f.rebuild_from_hashes(
+                &mut self.filter_scratch,
+                self.entries.values().map(|e| e.hash),
+            );
         }
     }
     /// Always prefers evicting `Route` entries before `Gateway` entries (BUG-5c).
@@ -441,19 +476,24 @@ impl Shard {
         f: &ShardFilter,
     ) -> Option<TaintScope> {
         let mut evicted = None;
-        for only_rt in [k.rh(), None] {
-            let is_full = |s: &Self| match only_rt {
-                Some(rh) => s.route_counts.get(&rh).copied().unwrap_or(0) >= s.max_per_route,
-                None => s.entries.len() >= s.max_entries,
-            };
-            if is_full(self) {
-                self.prune(now, cnt, f);
-                if is_full(self)
-                    && let Some(sc) = self.evict(only_rt, cnt, f)
-                {
-                    ev[sc as usize].fetch_add(1, Ordering::Relaxed);
-                    evicted = Some(sc);
-                }
+        if let Some(rh) = k.rh()
+            && self.route_counts.get(&rh).copied().unwrap_or(0) >= self.max_per_route
+        {
+            self.prune(now, cnt, f);
+            if self.route_counts.get(&rh).copied().unwrap_or(0) >= self.max_per_route
+                && let Some(sc) = self.evict(Some(rh), cnt, f)
+            {
+                ev[sc as usize].fetch_add(1, Ordering::Relaxed);
+                evicted = Some(sc);
+            }
+        }
+        if self.entries.len() >= self.max_entries {
+            self.prune(now, cnt, f);
+            if self.entries.len() >= self.max_entries
+                && let Some(sc) = self.evict(None, cnt, f)
+            {
+                ev[sc as usize].fetch_add(1, Ordering::Relaxed);
+                evicted = Some(sc);
             }
         }
         evicted
@@ -498,9 +538,10 @@ impl TaintTable {
             .clamp(MIN_TAINT_CAPACITY, MAX_TAINT_CAPACITY)
             .div_ceil(SHARDS)
             .max(1);
+        let filter_words = ShardFilter::words_for_capacity(per);
         let canary_key = super::gossip::derive_canary_key(&cluster_key);
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(Shard::new(per))),
+            shards: std::array::from_fn(|_| Mutex::new(Shard::new(per, filter_words))),
             filters: std::array::from_fn(|_| ShardFilter::new(per)),
             capacity: per * SHARDS,
             entries: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -526,15 +567,89 @@ impl TaintTable {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_empty_for(&self, scope: TaintScope, inh: bool) -> bool {
-        let gw = self.entries[0].load(Ordering::Relaxed) == 0;
-        let rt = self.entries[1].load(Ordering::Relaxed) == 0;
         if scope == TaintScope::Gateway {
-            gw
+            self.entries[0].load(Ordering::Relaxed) == 0
         } else {
-            rt && (!inh || gw)
+            self.entries[1].load(Ordering::Relaxed) == 0
+                && (!inh || self.entries[0].load(Ordering::Relaxed) == 0)
         }
+    }
+
+    /// Test-only invariant probe verifying every live shard entry tests positive in its shard's
+    /// Bloom filter, per-shard and global capacities hold, and atomic counters match exact counts.
+    #[cfg(test)]
+    pub(crate) fn debug_check_invariants(&self) -> Result<(), String> {
+        let mut total_gw = 0usize;
+        let mut total_rt = 0usize;
+        for idx in 0..SHARDS {
+            let s = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+            if s.entries.len() > s.max_entries {
+                return Err(format!(
+                    "shard {idx} len {} > max_entries {}",
+                    s.entries.len(),
+                    s.max_entries
+                ));
+            }
+            let f = &self.filters[idx];
+            let mut expected_words = vec![0u64; f.words.len()];
+            let mut route_tally: HashMap<u64, usize> = HashMap::new();
+            for (&k, e) in &s.entries {
+                let h = k.mix();
+                if e.hash != h {
+                    return Err(format!("shard {idx} cached hash mismatch for {k:?}"));
+                }
+                if ((h as usize) & (SHARDS - 1)) != idx {
+                    return Err(format!("shard {idx} misplaced key {k:?}"));
+                }
+                if !f.might_contain(h) {
+                    return Err(format!(
+                        "BLOOM FALSE NEGATIVE in shard {idx} for live key {k:?}"
+                    ));
+                }
+                let (wi, pm) = f.wm(h);
+                expected_words[wi] |= pm;
+                match k.scope() {
+                    TaintScope::Gateway => total_gw += 1,
+                    TaintScope::Route => {
+                        total_rt += 1;
+                        if let Some(rh) = k.rh() {
+                            *route_tally.entry(rh).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            for (wi, &exp) in expected_words.iter().enumerate() {
+                let got = f.words[wi].load(Ordering::Acquire);
+                if got != exp {
+                    return Err(format!(
+                        "shard {idx} Bloom word {wi} drifted: got {got:#x}, expected {exp:#x}"
+                    ));
+                }
+            }
+            if route_tally != s.route_counts {
+                return Err(format!(
+                    "shard {idx} route_counts drift: {:?} != {:?}",
+                    s.route_counts, route_tally
+                ));
+            }
+        }
+        let st = self.stats();
+        if st.gateway_entries != total_gw || st.route_entries != total_rt {
+            return Err(format!(
+                "atomic counter drift: stats=({}, {}), actual=({total_gw}, {total_rt})",
+                st.gateway_entries, st.route_entries
+            ));
+        }
+        if total_gw + total_rt > self.capacity {
+            return Err(format!(
+                "total entries {} > capacity {}",
+                total_gw + total_rt,
+                self.capacity
+            ));
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> TaintStats {
@@ -741,6 +856,7 @@ impl TaintTable {
             }
             f.insert(h);
             TaintEntry {
+                hash: h,
                 level: TaintLevel::None,
                 score: 0,
                 hits: 0,
@@ -828,6 +944,7 @@ impl TaintTable {
             }
             f.insert(h);
             TaintEntry {
+                hash: h,
                 level: TaintLevel::None,
                 score: 0,
                 hits: 0,
@@ -936,7 +1053,10 @@ impl TaintTable {
             let delta = before - sr.entries.len();
             if delta > 0 {
                 removed += delta;
-                self.filters[idx].rebuild(sr.entries.keys().copied());
+                self.filters[idx].rebuild_from_hashes(
+                    &mut sr.filter_scratch,
+                    sr.entries.values().map(|e| e.hash),
+                );
             }
         }
         removed
@@ -968,7 +1088,7 @@ impl TaintTable {
             }
             s.entries.clear();
             s.route_counts.clear();
-            self.filters[idx].rebuild(std::iter::empty());
+            self.filters[idx].clear_all();
         }
         removed
     }

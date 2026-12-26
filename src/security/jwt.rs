@@ -246,6 +246,25 @@ impl Jwt {
         self.verify_arc_at(token, monotonic_ns())
     }
 
+    #[cfg(test)]
+    pub(crate) fn verify_arc_at_for_test(
+        &self,
+        token: &str,
+        now_ns: u64,
+    ) -> Result<Arc<BTreeMap<String, String>>> {
+        self.verify_arc_at(token, now_ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_jwks_generation_for_test(&self) {
+        self.jwks_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_refreshed_ns_for_test(&self) -> u64 {
+        self.last_refreshed_ns.load(Ordering::Acquire)
+    }
+
     fn verify_arc_at(&self, token: &str, now_ns: u64) -> Result<Arc<BTreeMap<String, String>>> {
         ensure!(
             token.len() <= self.max_token_bytes,
@@ -546,30 +565,31 @@ impl Keys {
 }
 
 #[cfg(test)]
+pub(crate) fn test_rsa_jwks() -> (jsonwebtoken::EncodingKey, serde_json::Value, Vec<u8>) {
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    let enc_key =
+        jsonwebtoken::EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
+    let b64 = |b: &[u8]| {
+        openssl::base64::encode_block(b)
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_owned()
+    };
+    let key_obj = serde_json::json!({
+        "kty": "RSA",
+        "kid": "k1",
+        "alg": "RS256",
+        "n": b64(&rsa.n().to_vec()),
+        "e": b64(&rsa.e().to_vec()),
+    });
+    let bytes = serde_json::to_vec(&serde_json::json!({ "keys": [&key_obj] })).unwrap();
+    (enc_key, key_obj, bytes)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_rsa_jwks() -> (jsonwebtoken::EncodingKey, serde_json::Value, Vec<u8>) {
-        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-        let enc_key =
-            jsonwebtoken::EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
-        let b64 = |b: &[u8]| {
-            openssl::base64::encode_block(b)
-                .replace('+', "-")
-                .replace('/', "_")
-                .trim_end_matches('=')
-                .to_owned()
-        };
-        let key_obj = serde_json::json!({
-            "kty": "RSA",
-            "kid": "k1",
-            "alg": "RS256",
-            "n": b64(&rsa.n().to_vec()),
-            "e": b64(&rsa.e().to_vec()),
-        });
-        let bytes = serde_json::to_vec(&serde_json::json!({ "keys": [&key_obj] })).unwrap();
-        (enc_key, key_obj, bytes)
-    }
 
     #[test]
     fn jwt_tls_cache_isolates_distinct_instances_and_respects_jwks_generation() {

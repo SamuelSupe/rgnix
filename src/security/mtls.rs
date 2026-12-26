@@ -53,7 +53,13 @@ impl std::fmt::Debug for Policy {
             .finish_non_exhaustive()
     }
 }
+#[cfg(test)]
+pub(crate) const FAST_STORE_ID_MAX: u64 = (1u64 << 24) - 1;
+#[cfg(not(test))]
 const FAST_STORE_ID_MAX: u64 = (1u64 << 24) - 1;
+#[cfg(test)]
+pub(crate) const FAST_UNTIL_MS_MASK: u64 = (1u64 << 40) - 1;
+#[cfg(not(test))]
 const FAST_UNTIL_MS_MASK: u64 = (1u64 << 40) - 1;
 
 pub struct Peer {
@@ -217,7 +223,7 @@ impl Policy {
         ok
     }
 }
-fn pack_verified_fast(store_id: u64, until_ms: u64) -> u64 {
+pub(crate) fn pack_verified_fast(store_id: u64, until_ms: u64) -> u64 {
     (store_id << 40) | until_ms.min(FAST_UNTIL_MS_MASK)
 }
 

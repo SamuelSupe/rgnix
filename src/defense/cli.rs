@@ -490,7 +490,12 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         &a.deception.decoys,
         "decoy",
         |x| &x.name,
-        |p, n| n.action < p.action || n.taint_points < p.taint_points,
+        |p, n| {
+            n.action < p.action
+                || n.taint_points < p.taint_points
+                || (p.canary_cookie.is_some() && n.canary_cookie.is_none())
+                || (p.capture_credentials && !n.capture_credentials)
+        },
         &mut down,
     );
     for pack in &b.deception.decoy_packs {

@@ -1069,8 +1069,20 @@ fn eval_eq<'a>(
         | (FastExpr::Str(l), FastExpr::Lookup(LookupKind::ConfigGet, k)) => {
             return Ok(ctx.config.and_then(|c| c.lookup(k)) == Some(l.as_str()));
         }
+        (FastExpr::Lookup(LookupKind::Claim, k), FastExpr::Str(l))
+        | (FastExpr::Str(l), FastExpr::Lookup(LookupKind::Claim, k)) => {
+            return Ok(ctx.claims.and_then(|c| c.get(k)).map(String::as_str) == Some(l.as_str()));
+        }
+        (FastExpr::Lookup(LookupKind::Arg, k), FastExpr::Str(l))
+        | (FastExpr::Str(l), FastExpr::Lookup(LookupKind::Arg, k)) => {
+            let q = state.query_buf.as_deref().unwrap_or(ctx.raw_query);
+            return Ok(query_arg_fast(q, k).as_deref() == Some(l.as_str()));
+        }
         (FastExpr::Local(i), FastExpr::Str(l)) | (FastExpr::Str(l), FastExpr::Local(i)) => {
             return Ok(locals[*i].as_str() == Some(l.as_str()));
+        }
+        (FastExpr::Local(i), FastExpr::Int(n)) | (FastExpr::Int(n), FastExpr::Local(i)) => {
+            return Ok(locals[*i].as_int() == Some(*n));
         }
         (FastExpr::Local(i), FastExpr::Nil) | (FastExpr::Nil, FastExpr::Local(i)) => {
             return Ok(matches!(locals[*i], FastValue::Nil | FastValue::Str(None)));
@@ -1471,6 +1483,47 @@ fn eval_cond<'a>(
             && eval_cond(b, ctx, headers, state, locals)?),
         FastExpr::Bin(BinOp::Or, a, b) => Ok(eval_cond(a, ctx, headers, state, locals)?
             || eval_cond(b, ctx, headers, state, locals)?),
+        FastExpr::Field(ReqField::SecIsTrapped) => {
+            state.charge(1, 0)?;
+            Ok(ctx.defense.is_some_and(|d| d.trapped))
+        }
+        FastExpr::SecHasTagConst(tag) => {
+            state.charge(1, 0)?;
+            Ok(ctx.defense.is_some_and(|d| d.tags.contains(tag)))
+        }
+        FastExpr::RegexMatch(inner, re) => match inner.as_ref() {
+            FastExpr::Field(ReqField::Path) => {
+                let plen = state.path_buf.as_deref().unwrap_or(ctx.raw_path).len();
+                state.charge(6, plen)?;
+                Ok(re.is_match(state.path_buf.as_deref().unwrap_or(ctx.raw_path)))
+            }
+            _ => {
+                state.charge(5, 0)?;
+                let v = eval_expr(inner, ctx, headers, state, locals)?;
+                let s = v.as_str().ok_or(FastEvalError::NilString)?;
+                state.charge(0, s.len())?;
+                Ok(re.is_match(s))
+            }
+        },
+        FastExpr::Bin(op @ (BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt), a, b)
+            if matches!(
+                (a.as_ref(), b.as_ref()),
+                (FastExpr::Field(ReqField::SecWafScore), FastExpr::Int(_))
+            ) =>
+        {
+            state.charge(3, 0)?;
+            let x = ctx.defense.map_or(0, |d| i64::from(d.score));
+            let FastExpr::Int(y) = b.as_ref() else {
+                unreachable!()
+            };
+            Ok(match op {
+                BinOp::Ge => x >= *y,
+                BinOp::Gt => x > *y,
+                BinOp::Le => x <= *y,
+                BinOp::Lt => x < *y,
+                _ => unreachable!(),
+            })
+        }
         _ => Ok(eval_expr(cond, ctx, headers, state, locals)?.truthy()),
     }
 }
@@ -1538,13 +1591,28 @@ where
                     HeaderValSpec::Dynamic(expr) => {
                         let v = eval_expr(expr, ctx, headers, state, locals)?;
                         let s = v.as_str().ok_or(FastEvalError::NilString)?;
-                        let (_, cleaned) =
-                            validate_header_edit_for(name.as_str(), Some(s.to_owned()), false)
-                                .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
-                        let val_str = cleaned.as_deref().unwrap_or("");
-                        state.charge(1, name.as_str().len() + val_str.len())?;
-                        HeaderValue::from_str(val_str)
-                            .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?
+                        // `name` was already validated against HeaderName & FORBIDDEN_TRANSPORT_HEADERS
+                        // at lower_block compile time; validate only runtime Host authority & HeaderValue
+                        // directly on `&str` without allocating intermediate `String` copies.
+                        if s.len() > 8192 {
+                            return Err(FastEvalError::BadHeaderEdit(
+                                "header value exceeds 8 KiB".into(),
+                            ));
+                        }
+                        if *name == http::header::HOST {
+                            let auth = s.parse::<http::uri::Authority>().map_err(|_| {
+                                FastEvalError::BadHeaderEdit("invalid Host header authority".into())
+                            })?;
+                            if auth.host().is_empty() || s.contains('@') {
+                                return Err(FastEvalError::BadHeaderEdit(
+                                    "invalid Host header authority".into(),
+                                ));
+                            }
+                        }
+                        let hv = HeaderValue::from_str(s)
+                            .map_err(|e| FastEvalError::BadHeaderEdit(e.to_string()))?;
+                        state.charge(1, name.as_str().len() + s.len())?;
+                        hv
                     }
                 };
                 state.header_ops.push(FastHeaderOp::Set(name.clone(), hv));

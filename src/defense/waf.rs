@@ -176,21 +176,36 @@ const fn set_nib(p: &mut NibPair, b: u8, bit: u8) {
 }
 
 const fn build_scan_tables() -> ScanTables {
-    const HI_BIT: [u8; 16] = [1, 2, 4, 8, 64, 16, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64];
+    // Rows 0 (0x00..0x0f) and 1 (0x10..0x1f) are ALL bad, so they share bit 0x01 with
+    // zero cross-row collisions. That frees a second aux bit so hi=2 (`(` / `)`) uses 0x40
+    // and hi=3 (`;`) uses 0x80 — mathematically exact across all 256 bytes (zero FPs on '+', '8', '9').
+    const HI_BIT: [u8; 16] = [
+        0x01, 0x01, 0x02, 0x04, 0, 0x08, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     const MODE_BAD: [&[u8]; 5] = [b"\"()=;&", b"\"();+", b"()=;&", b"\"", b"\"()&"];
-    const MODE_AUX: [&[u8]; 5] = [b"", b"", b"", b"();", b";"];
+    const MODE_AUX_HI2: [&[u8]; 5] = [b"", b"", b"", b"()", b""];
+    const MODE_AUX_HI3: [&[u8]; 5] = [b"", b"", b"", b";", b";"];
     #[cfg(target_arch = "aarch64")]
-    const DIG: [&[u8]; 8] = [b"..", b"--", b"/*", b"{{", b"t:T:a:A:", b" :", b"", b"&&"];
+    const DIG: [&[u8]; 8] = [
+        b"..",
+        b"--",
+        b"/*",
+        b"{{",
+        b"t:T:a:A:",
+        b" :",
+        b"0x0X",
+        b"&&",
+    ];
     #[cfg(target_arch = "aarch64")]
     const KW4: [&[u8]; 8] = [
-        b"hp:/ar:/ip:/er:/le:/ct:/",
-        b"etc/oc/s/tcpbin/0x7f",
-        b"n.int.ind.exw.loa.laa.go.200",
-        b" or  and xor lik69.27064::1]0:0:",
-        b"unioelecsleesloatfil",
-        b"d_fin_scb-initfochmactva",
-        b"texmrlikgexpttimevalcume",
-        b"rshehoamldapognltftpmpfi",
+        b"n.ina.go169.uniotfiltexmleepgexphellsloa",
+        b"t.incmd.07060:0:selechmab-in",
+        b"r://bin/w.lojavampfitforttimval ldap",
+        b" or  and lik",
+        b"0or 0and0lik",
+        b"t://tftpoc/s/tcpognl",
+        b"hp:/ct:/etc/::1]_schctvadocuhoam",
+        b"p://er:/e://0.10d_firlikxor ",
     ];
     #[cfg(target_arch = "aarch64")]
     const UA3: [&[u8]; 8] = [
@@ -219,10 +234,10 @@ const fn build_scan_tables() -> ScanTables {
         let p = &mut t.mode_trig[m];
         let mut c = 0u8;
         while c < 32 {
-            set_nib(p, c, if c < 16 { 1 } else { 2 });
+            set_nib(p, c, 0x01);
             c += 1;
         }
-        set_nib(p, 127, 64);
+        set_nib(p, 127, 0x20);
         let mut i = 0;
         while i < 10 {
             let b = b"'<>|$`%\\#!"[i];
@@ -236,8 +251,13 @@ const fn build_scan_tables() -> ScanTables {
             i += 1;
         }
         let mut i = 0;
-        while i < MODE_AUX[m].len() {
-            set_nib(p, MODE_AUX[m][i], 0x80);
+        while i < MODE_AUX_HI2[m].len() {
+            set_nib(p, MODE_AUX_HI2[m][i], 0x40);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < MODE_AUX_HI3[m].len() {
+            set_nib(p, MODE_AUX_HI3[m][i], 0x80);
             i += 1;
         }
         m += 1;
@@ -278,10 +298,57 @@ const fn build_scan_tables() -> ScanTables {
             }
             bi += 1;
         }
+        // Dot-glued SQLi logic (`.or `, `.and `, `.like `) shares bit 3 with `' '` (both hi=2,
+        // zero cross-product with `"`), while digit-glued (`0or `..`9like `) owns bit 4 (all hi=3).
+        set_nib(&mut t.k0, b'.', 1u8 << 3);
+        let mut d = b'0';
+        while d <= b'9' {
+            set_nib(&mut t.k0, d, 1u8 << 4);
+            d += 1;
+        }
     }
     t
 }
 static SCAN_TABLES: ScanTables = build_scan_tables();
+
+#[cfg(test)]
+pub(crate) fn debug_mode_trig_byte(mode: CleanMode, b: u8) -> u8 {
+    let mt = &SCAN_TABLES.mode_trig[mode as usize];
+    mt.lo[(b & 0xf) as usize] & mt.hi[(b >> 4) as usize]
+}
+
+/// Detects hex-literal-glued SQLi logic keywords (`0x1or `, `0xaor `, `0x1xor `, `0x1like `)
+/// without false-positiving benign strings like `1920x1080` or `0xdeadbeef`.
+#[inline]
+fn has_hex_glued_logic(b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(b'0', &b[i..]) {
+        let pos = i + rel;
+        if pos + 4 < b.len() && matches!(b[pos + 1], b'x' | b'X') {
+            let mut j = pos + 2;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let r = &b[j..];
+            if (r.len() >= 3
+                && r[..2].eq_ignore_ascii_case(b"or")
+                && matches!(r[2], b' ' | b'(' | b'"'))
+                || (r.len() >= 4
+                    && r[..3].eq_ignore_ascii_case(b"xor")
+                    && matches!(r[3], b' ' | b'(' | b'"'))
+                || (r.len() >= 5
+                    && r[..4].eq_ignore_ascii_case(b"like")
+                    && matches!(r[4], b' ' | b'(' | b'"'))
+            {
+                return true;
+            }
+            i = j;
+        } else {
+            i = pos + 1;
+        }
+    }
+    false
+}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -394,11 +461,11 @@ pub fn fast_scan_request(
                 }
             }
             acc_trig = vorrq_u8(acc_trig, acc_f);
-            if matches!(mode, CleanMode::Header | CleanMode::Cookie) && vmaxvq_u8(acc_f) >= 0x80 {
+            if matches!(mode, CleanMode::Header | CleanMode::Cookie) && vmaxvq_u8(acc_f) >= 0x40 {
                 aux_mask |= 1u64 << fi.min(63);
             }
         }
-        if vmaxvq_u8(vandq_u8(acc_trig, vdupq_n_u8(0x7f))) != 0 {
+        if vmaxvq_u8(vandq_u8(acc_trig, vdupq_n_u8(0x3f))) != 0 {
             return false;
         }
         let kw_any = vmaxvq_u8(acc_kw) != 0;
@@ -451,10 +518,11 @@ fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u64, q_long: bool) 
 #[inline(never)]
 fn verify_kw_cold(fields: &[(&[u8], CleanMode)], eng: &BuiltinEngine) -> bool {
     fields.iter().all(|&(r, _)| {
-        r.is_empty()
-            || !eng
-                .fast_prefilter
-                .is_match(&r[..r.len().min(MAX_FIELD_BYTES)])
+        if r.is_empty() {
+            return true;
+        }
+        let b = &r[..r.len().min(MAX_FIELD_BYTES)];
+        !eng.fast_prefilter.is_match(b) && !has_hex_glued_logic(b)
     })
 }
 
@@ -573,77 +641,73 @@ fn semi_at_suspicious<const HEADER: bool>(bytes: &[u8], semi_idx: usize) -> bool
 
 #[inline(always)]
 fn is_sql_kw_union_or_func(w: &[u8]) -> bool {
-    let eq = |p: &[u8]| w.len() == p.len() && w.eq_ignore_ascii_case(p);
-    match (w[0].to_ascii_lowercase(), w.len()) {
-        (b'a', 3) => eq(b"all"),
-        (b'a', 5) => eq(b"alter") || eq(b"ascii"),
-        (b'b', 2) => eq(b"by"),
-        (b'b', 9) => eq(b"benchmark"),
-        (b'c', 3) => eq(b"chr"),
-        (b'c', 4) => eq(b"char") || eq(b"case") || eq(b"cast"),
-        (b'c', 5) => eq(b"count"),
-        (b'c', 6) => eq(b"concat") || eq(b"create"),
-        (b'c', 7) => eq(b"convert"),
-        (b'c', 12) => eq(b"current_user"),
-        (b'd', 3) => eq(b"div"),
-        (b'd', 4) => eq(b"drop") || eq(b"dual"),
-        (b'd', 5) => eq(b"delay"),
-        (b'd', 6) => eq(b"delete"),
-        (b'd', 7) => eq(b"declare"),
-        (b'd', 8) => eq(b"database") || eq(b"dumpfile") || eq(b"distinct"),
-        (b'd', 9) => eq(b"dbms_pipe"),
-        (b'e', 3) => eq(b"end"),
-        (b'e', 4) => eq(b"exec") || eq(b"else"),
-        (b'e', 7) => eq(b"execute"),
-        (b'e', 12) => eq(b"extractvalue"),
-        (b'f', 4) => eq(b"from"),
-        (b'g', 5) => eq(b"group"),
-        (b'g', 12) => eq(b"group_concat"),
-        (b'h', 3) => eq(b"hex"),
-        (b'h', 6) => eq(b"having"),
-        (b'i', 2) => eq(b"is"),
-        (b'i', 4) => eq(b"into"),
-        (b'i', 6) => eq(b"insert"),
-        (b'i', 18) => eq(b"information_schema"),
-        (b'l', 5) => eq(b"limit"),
-        (b'l', 9) => eq(b"load_file"),
-        (b'm', 3) => eq(b"md5") || eq(b"mod"),
-        (b'n', 3) => eq(b"not"),
-        (b'o', 5) => eq(b"order"),
-        (b'o', 6) => eq(b"offset"),
-        (b'o', 7) => eq(b"outfile"),
-        (b'p', 8) => eq(b"pg_sleep"),
-        (b's', 4) => eq(b"sha1"),
-        (b's', 5) => eq(b"sleep"),
-        (b's', 6) => eq(b"select") || eq(b"substr") || eq(b"schema"),
-        (b's', 8) => eq(b"schemata") || eq(b"shutdown"),
-        (b's', 9) => eq(b"substring"),
-        (b's', 10) => eq(b"sysobjects") || eq(b"syscolumns"),
-        (b's', 11) => eq(b"system_user"),
-        (b's', 12) => eq(b"session_user"),
-        (b't', 4) => eq(b"then"),
-        (b't', 5) => eq(b"table"),
-        (b't', 6) => eq(b"tables"),
-        (b't', 8) => eq(b"truncate"),
-        (b'u', 5) => eq(b"union") || eq(b"unhex"),
-        (b'u', 6) => eq(b"update"),
-        (b'u', 8) => eq(b"utl_http"),
-        (b'u', 9) => eq(b"updatexml"),
-        (b'u', 10) => eq(b"utl_inaddr"),
-        (b'v', 7) => eq(b"version"),
-        (b'w', 4) => eq(b"when"),
-        (b'w', 5) => eq(b"where"),
-        (b'w', 7) => eq(b"waitfor"),
-        (b'x', 11) => eq(b"xp_cmdshell"),
+    matches!(classify_sql_word(w), Tok::Kw | Tok::Union | Tok::Func)
+}
+
+#[inline(always)]
+fn is_sql_dotted_pkg(prefix: &[u8]) -> bool {
+    match (prefix.first().map(u8::to_ascii_lowercase), prefix.len()) {
+        (Some(b'i'), 18) => prefix.eq_ignore_ascii_case(b"information_schema"),
+        (Some(b'd'), 9) => prefix.eq_ignore_ascii_case(b"dbms_pipe"),
+        (Some(b'u'), 8) => prefix.eq_ignore_ascii_case(b"utl_http"),
+        (Some(b'u'), 10) => prefix.eq_ignore_ascii_case(b"utl_inaddr"),
         _ => false,
     }
+}
+
+#[inline(always)]
+fn semi_precedes_named_html_entity(bytes: &[u8], semi_idx: usize) -> bool {
+    // Named HTML entities decoded by `decode_html_entities`:
+    // lt, gt, quot, apos, amp, colon, tab, newline (lengths 2..=7; `&<name>;` = 4..=9 bytes).
+    if semi_idx < 3 {
+        return false;
+    }
+    let start = semi_idx.saturating_sub(8);
+    let mut k = semi_idx - 2;
+    loop {
+        if bytes[k] == b'&' {
+            let name = &bytes[k + 1..semi_idx];
+            return match name.len() {
+                2 => name.eq_ignore_ascii_case(b"lt") || name.eq_ignore_ascii_case(b"gt"),
+                3 => name.eq_ignore_ascii_case(b"amp") || name.eq_ignore_ascii_case(b"tab"),
+                4 => name.eq_ignore_ascii_case(b"quot") || name.eq_ignore_ascii_case(b"apos"),
+                5 => name.eq_ignore_ascii_case(b"colon"),
+                7 => name.eq_ignore_ascii_case(b"newline"),
+                _ => false,
+            };
+        }
+        if k <= start || !bytes[k].is_ascii_alphabetic() {
+            return false;
+        }
+        k -= 1;
+    }
+}
+
+#[inline(always)]
+fn rparen_followed_by_sql_logic(r: &[u8]) -> bool {
+    let mut s = 0usize;
+    while s < r.len() && r[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    let t = &r[s..];
+    let is_word_end = |len: usize| {
+        t.get(len)
+            .is_none_or(|&c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')))
+    };
+    (t.len() >= 2 && t[..2].eq_ignore_ascii_case(b"or") && is_word_end(2))
+        || (t.len() >= 3
+            && (t[..3].eq_ignore_ascii_case(b"and") || t[..3].eq_ignore_ascii_case(b"xor"))
+            && is_word_end(3))
+        || (t.len() >= 4 && t[..4].eq_ignore_ascii_case(b"like") && is_word_end(4))
 }
 
 #[inline(always)]
 fn check_aux_at(bytes: &[u8], i: usize) -> bool {
     match bytes[i] {
         b'(' => {
-            if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            if i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'$'))
+            {
                 return true;
             }
             let mut p = i;
@@ -651,31 +715,38 @@ fn check_aux_at(bytes: &[u8], i: usize) -> bool {
                 p -= 1;
             }
             let end = p;
-            while p > 0 && (bytes[p - 1].is_ascii_alphanumeric() || bytes[p - 1] == b'_') {
+            while p > 0
+                && (bytes[p - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[p - 1], b'_' | b'$' | b'.'))
+            {
                 p -= 1;
             }
             let w = &bytes[p..end];
-            if w.len() < 3 {
+            if w.len() < 2 {
                 return false;
             }
-            classify_sql_word(w) == Tok::Func
-                || [
-                    b"eval"[..].as_ref(),
-                    b"settimeout",
-                    b"expression",
-                    b"fromcharcode",
-                ]
-                .iter()
-                .any(|k| w.eq_ignore_ascii_case(k))
+            let tok = if let Some(dot) = memchr::memchr(b'.', w) {
+                if is_sql_dotted_pkg(&w[..dot]) {
+                    classify_sql_word(&w[..dot])
+                } else {
+                    Tok::Word
+                }
+            } else {
+                classify_sql_word(w)
+            };
+            matches!(tok, Tok::Func | Tok::Logic | Tok::Union | Tok::Kw)
+                || (w.len() >= 4
+                    && [
+                        b"eval"[..].as_ref(),
+                        b"settimeout",
+                        b"expression",
+                        b"fromcharcode",
+                    ]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k)))
         }
-        b')' => {
-            let r = &bytes[(i + 1).min(bytes.len())..];
-            (r.len() >= 2 && r[..2].eq_ignore_ascii_case(b"or"))
-                || (r.len() >= 3 && r[..3].eq_ignore_ascii_case(b"and"))
-                || (r.len() >= 3 && r[..3].eq_ignore_ascii_case(b"xor"))
-                || (r.len() >= 4 && r[..4].eq_ignore_ascii_case(b"like"))
-        }
-        _ => semi_at_suspicious::<true>(bytes, i),
+        b')' => rparen_followed_by_sql_logic(&bytes[(i + 1).min(bytes.len())..]),
+        _ => semi_precedes_named_html_entity(bytes, i) || semi_at_suspicious::<true>(bytes, i),
     }
 }
 
@@ -728,6 +799,45 @@ fn aux_suspicious<const HEADER: bool>(bytes: &[u8]) -> bool {
     })
 }
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+pub(crate) fn is_strictly_clean_portable(
+    bytes: &[u8],
+    mode: CleanMode,
+    engine: &BuiltinEngine,
+) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes.len() > MAX_FIELD_BYTES {
+        return false;
+    }
+    let mt = &SCAN_TABLES.mode_trig[mode as usize];
+    let acc = bytes.iter().fold(0u8, |a, &c| {
+        a | (mt.lo[(c & 0xf) as usize] & mt.hi[(c >> 4) as usize])
+    });
+    if (acc & 0x3f) != 0 {
+        return false;
+    }
+    let q_ovf = mode == CleanMode::Query
+        && bytes.len() >= MAX_EXTRACTED_FIELDS
+        && bytes.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
+    let c_ovf = mode == CleanMode::Cookie
+        && bytes.len() >= MAX_EXTRACTED_FIELDS
+        && bytes.iter().filter(|&&c| c == b';').count() >= MAX_EXTRACTED_FIELDS;
+    let aux = (acc & 0xc0) != 0
+        && if mode == CleanMode::Header {
+            aux_suspicious::<true>(bytes)
+        } else {
+            aux_suspicious::<false>(bytes)
+        };
+    !q_ovf
+        && !c_ovf
+        && !aux
+        && !engine.fast_prefilter.is_match(bytes)
+        && !has_hex_glued_logic(bytes)
+}
+
 #[inline]
 pub fn is_strictly_clean(bytes: &[u8], mode: CleanMode, engine: &BuiltinEngine) -> bool {
     if bytes.is_empty() {
@@ -742,26 +852,7 @@ pub fn is_strictly_clean(bytes: &[u8], mode: CleanMode, engine: &BuiltinEngine) 
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mt = &SCAN_TABLES.mode_trig[mode as usize];
-        let acc = bytes.iter().fold(0u8, |a, &c| {
-            a | (mt.lo[(c & 0xf) as usize] & mt.hi[(c >> 4) as usize])
-        });
-        if (acc & 0x7f) != 0 {
-            return false;
-        }
-        let q_ovf = mode == CleanMode::Query
-            && bytes.len() >= MAX_EXTRACTED_FIELDS
-            && bytes.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
-        let c_ovf = mode == CleanMode::Cookie
-            && bytes.len() >= MAX_EXTRACTED_FIELDS
-            && bytes.iter().filter(|&&c| c == b';').count() >= MAX_EXTRACTED_FIELDS;
-        let aux = (acc & 0x80) != 0
-            && if mode == CleanMode::Header {
-                aux_suspicious::<true>(bytes)
-            } else {
-                aux_suspicious::<false>(bytes)
-            };
-        !q_ovf && !c_ovf && !aux && !engine.fast_prefilter.is_match(bytes)
+        is_strictly_clean_portable(bytes, mode, engine)
     }
 }
 
@@ -1023,15 +1114,93 @@ fn lower_buf<'a>(word: &[u8], buf: &'a mut [u8; 40]) -> Option<&'a [u8]> {
     Some(&buf[..word.len()])
 }
 
-#[inline]
-fn classify_sql_word(word: &[u8]) -> Tok {
-    let mut buf = [0u8; 40];
-    let Some(w) = lower_buf(word, &mut buf) else {
+/// Direct O(1) `(first_byte_lower, len)` SQL keyword classifier — zero `OnceLock`,
+/// zero stack buffer copy, zero binary-search cache misses on rolling SQLi windows.
+#[inline(always)]
+fn classify_sql_word(w: &[u8]) -> Tok {
+    let Some(&first) = w.first() else {
         return Tok::Word;
     };
-    let tbl = &BuiltinEngine::global().sql_words;
-    tbl.binary_search_by_key(&w, |&(k, _)| k)
-        .map_or(Tok::Word, |i| tbl[i].1)
+    let eq = |p: &[u8]| w.eq_ignore_ascii_case(p);
+    match (first.to_ascii_lowercase(), w.len()) {
+        (b'a', 3) if eq(b"and") => Tok::Logic,
+        (b'a', 3) if eq(b"all") => Tok::Kw,
+        (b'a', 5) if eq(b"alter") => Tok::Kw,
+        (b'a', 5) if eq(b"ascii") => Tok::Func,
+        (b'b', 2) if eq(b"by") => Tok::Kw,
+        (b'b', 9) if eq(b"benchmark") => Tok::Func,
+        (b'c', 3) if eq(b"chr") => Tok::Func,
+        (b'c', 4) if eq(b"char") => Tok::Func,
+        (b'c', 4) if eq(b"case") || eq(b"cast") => Tok::Kw,
+        (b'c', 5) if eq(b"count") => Tok::Func,
+        (b'c', 6) if eq(b"concat") => Tok::Func,
+        (b'c', 6) if eq(b"create") => Tok::Kw,
+        (b'c', 7) if eq(b"convert") => Tok::Kw,
+        (b'c', 12) if eq(b"current_user") => Tok::Func,
+        (b'd', 3) if eq(b"div") => Tok::Kw,
+        (b'd', 4) if eq(b"drop") || eq(b"dual") => Tok::Kw,
+        (b'd', 5) if eq(b"delay") => Tok::Kw,
+        (b'd', 6) if eq(b"delete") => Tok::Kw,
+        (b'd', 7) if eq(b"declare") => Tok::Kw,
+        (b'd', 8) if eq(b"database") => Tok::Func,
+        (b'd', 8) if eq(b"dumpfile") || eq(b"distinct") => Tok::Kw,
+        (b'd', 9) if eq(b"dbms_pipe") => Tok::Func,
+        (b'e', 3) if eq(b"end") => Tok::Kw,
+        (b'e', 4) if eq(b"exec") || eq(b"else") => Tok::Kw,
+        (b'e', 7) if eq(b"execute") => Tok::Kw,
+        (b'e', 12) if eq(b"extractvalue") => Tok::Func,
+        (b'f', 4) if eq(b"from") => Tok::Kw,
+        (b'f', 5) if eq(b"false") => Tok::Null,
+        (b'g', 5) if eq(b"group") => Tok::Kw,
+        (b'g', 12) if eq(b"group_concat") => Tok::Func,
+        (b'h', 3) if eq(b"hex") => Tok::Func,
+        (b'h', 6) if eq(b"having") => Tok::Kw,
+        (b'i', 2) if eq(b"is") => Tok::Kw,
+        (b'i', 4) if eq(b"into") => Tok::Kw,
+        (b'i', 6) if eq(b"insert") => Tok::Kw,
+        (b'i', 18) if eq(b"information_schema") => Tok::Kw,
+        (b'l', 4) if eq(b"like") => Tok::Logic,
+        (b'l', 5) if eq(b"limit") => Tok::Kw,
+        (b'l', 9) if eq(b"load_file") => Tok::Func,
+        (b'm', 3) if eq(b"md5") => Tok::Func,
+        (b'm', 3) if eq(b"mod") => Tok::Kw,
+        (b'n', 3) if eq(b"not") => Tok::Kw,
+        (b'n', 4) if eq(b"null") => Tok::Null,
+        (b'o', 2) if eq(b"or") => Tok::Logic,
+        (b'o', 5) if eq(b"order") => Tok::Kw,
+        (b'o', 6) if eq(b"offset") => Tok::Kw,
+        (b'o', 7) if eq(b"outfile") => Tok::Kw,
+        (b'p', 8) if eq(b"pg_sleep") => Tok::Func,
+        (b'r', 5) if eq(b"rlike") => Tok::Logic,
+        (b'r', 6) if eq(b"regexp") => Tok::Logic,
+        (b's', 4) if eq(b"sha1") => Tok::Func,
+        (b's', 5) if eq(b"sleep") => Tok::Func,
+        (b's', 6) if eq(b"substr") => Tok::Func,
+        (b's', 6) if eq(b"select") || eq(b"schema") => Tok::Kw,
+        (b's', 8) if eq(b"schemata") || eq(b"shutdown") => Tok::Kw,
+        (b's', 9) if eq(b"substring") => Tok::Func,
+        (b's', 10) if eq(b"sysobjects") || eq(b"syscolumns") => Tok::Kw,
+        (b's', 11) if eq(b"system_user") => Tok::Func,
+        (b's', 12) if eq(b"session_user") => Tok::Func,
+        (b't', 4) if eq(b"true") => Tok::Null,
+        (b't', 4) if eq(b"then") => Tok::Kw,
+        (b't', 5) if eq(b"table") => Tok::Kw,
+        (b't', 6) if eq(b"tables") => Tok::Kw,
+        (b't', 8) if eq(b"truncate") => Tok::Kw,
+        (b'u', 5) if eq(b"union") => Tok::Union,
+        (b'u', 5) if eq(b"unhex") => Tok::Func,
+        (b'u', 6) if eq(b"update") => Tok::Kw,
+        (b'u', 8) if eq(b"utl_http") => Tok::Func,
+        (b'u', 9) if eq(b"updatexml") => Tok::Func,
+        (b'u', 10) if eq(b"utl_inaddr") => Tok::Func,
+        (b'v', 7) if eq(b"version") => Tok::Func,
+        (b'w', 4) if eq(b"when") => Tok::Kw,
+        (b'w', 5) if eq(b"where") => Tok::Kw,
+        (b'w', 7) if eq(b"waitfor") => Tok::Kw,
+        (b'x', 3) if eq(b"xor") => Tok::Logic,
+        (b'x', 11) if eq(b"xp_cmdshell") => Tok::Func,
+        _ => Tok::Word,
+    }
 }
 
 fn skip_quoted(b: &[u8], mut i: usize, q: u8) -> (usize, bool) {
@@ -1181,7 +1350,17 @@ fn scan_sqli_stream(input: &str, leading_q: Option<u8>, eng: &BuiltinEngine) -> 
                     }
                     i += 1;
                 }
-                classify_sql_word(&b[st..dot.unwrap_or(i)])
+                match dot {
+                    Some(d) => {
+                        let prefix = &b[st..d];
+                        if is_sql_dotted_pkg(prefix) {
+                            classify_sql_word(prefix)
+                        } else {
+                            Tok::Word
+                        }
+                    }
+                    None => classify_sql_word(&b[st..i]),
+                }
             }
             _ => {
                 i += 1;
@@ -1558,6 +1737,7 @@ pub fn is_scanner_ua(ua: &[u8], eng: &BuiltinEngine) -> bool {
     eng.scanner_ua.is_match(ua) || matches_hydra_scanner_ua(ua)
 }
 const FAST_KEYWORDS: &str = "..|--|/*|{{|t:|a:| :|&&|union|select|outfile|dumpfile|load_file|information_schema|waitfor|benchmark|extractvalue|updatexml|sleep| or | and | xor | like |rlike|regexp|document.|window.location|settimeout|eval |/etc/|/proc/self|win.ini|boot.ini|web-inf|php://|expect://|phar://|zip://|/dev/tcp/|/bin/|/usr/bin/|cmd.exe|powershell|whoami|169.254.|metadata.goog|100.100.100.200|gopher://|dict://|file:///|ldap|tftp://|0x7f|2130706433|[::1]|[0:0:|classloader|java.lang.|ognl";
+#[cfg(test)]
 const SQL_WORDS_INIT: &[(&str, Tok)] = &[
     ("union", Tok::Union),
     ("and or xor like rlike regexp", Tok::Logic),
@@ -1578,7 +1758,6 @@ pub struct BuiltinEngine {
     pub sqli_fp: AhoCorasick,
     pub sqli_fp_pats: Vec<&'static str>,
     pub regex_set: RegexSet,
-    sql_words: Vec<(&'static [u8], Tok)>,
     dangerous_tags: Vec<&'static [u8]>,
     event_hosts: Vec<&'static [u8]>,
     xss_events: Vec<&'static [u8]>,
@@ -1595,11 +1774,6 @@ impl BuiltinEngine {
                     .match_kind(mk)
                     .clone()
             };
-            let mut sql_words: Vec<_> = SQL_WORDS_INIT
-                .iter()
-                .flat_map(|&(s, t)| s.split_ascii_whitespace().map(move |w| (w.as_bytes(), t)))
-                .collect();
-            sql_words.sort_unstable_by_key(|&(k, _)| k);
             let sorted = |s: &'static str| {
                 let mut v: Vec<_> = s.split_ascii_whitespace().map(str::as_bytes).collect();
                 v.sort_unstable();
@@ -1611,19 +1785,25 @@ impl BuiltinEngine {
                 .dfa_size_limit(2 << 20)
                 .build()
                 .expect("re");
+            let mut fast_pats: Vec<String> = FAST_KEYWORDS.split('|').map(str::to_owned).collect();
+            for pfx in b"0123456789." {
+                let ch = *pfx as char;
+                for kw in ["or ", "and ", "xor ", "like "] {
+                    fast_pats.push(format!("{ch}{kw}"));
+                }
+            }
             BuiltinEngine {
                 scanner_ua: dfa(true, MatchKind::LeftmostFirst)
                     .build(SCANNER_UAS.split('|'))
                     .expect("ua"),
                 fast_prefilter: dfa(true, MatchKind::Standard)
-                    .build(FAST_KEYWORDS.split('|'))
+                    .build(&fast_pats)
                     .expect("kw"),
                 sqli_fp: dfa(false, MatchKind::Standard)
                     .build(&sqli_fp_pats)
                     .expect("sqli"),
                 sqli_fp_pats,
                 regex_set,
-                sql_words,
                 dangerous_tags: sorted(DANGEROUS_TAGS),
                 event_hosts: sorted(EVENT_HOST_TAGS),
                 xss_events: sorted(XSS_EVENTS),
@@ -2232,6 +2412,16 @@ mod tests {
             let expected = matches!(tok, Tok::Kw | Tok::Union | Tok::Func);
             for w in words.split_ascii_whitespace() {
                 assert_eq!(
+                    classify_sql_word(w.as_bytes()) as u8,
+                    tok as u8,
+                    "classify_sql_word mismatch for SQL word {w}"
+                );
+                assert_eq!(
+                    classify_sql_word(w.to_ascii_uppercase().as_bytes()) as u8,
+                    tok as u8,
+                    "uppercase classify_sql_word mismatch for SQL word {w}"
+                );
+                assert_eq!(
                     is_sql_kw_union_or_func(w.as_bytes()),
                     expected,
                     "parity mismatch for SQL word {w}"
@@ -2239,6 +2429,7 @@ mod tests {
             }
         }
         for benign in ["Intel", "Linux", "charset", "Mozilla", "AppleWebKit"] {
+            assert_eq!(classify_sql_word(benign.as_bytes()) as u8, Tok::Word as u8);
             assert!(!is_sql_kw_union_or_func(benign.as_bytes()));
         }
     }

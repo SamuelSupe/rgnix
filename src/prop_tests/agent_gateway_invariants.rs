@@ -3151,3 +3151,402 @@ end
 
     proxy.shutdown().await;
 }
+
+// ===========================================================================
+// Formal Verification Theorem (e): RGL FastRequestPlan == Wasm Equivalence
+//                                  & Error Transactionality
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+struct RglProgramCase {
+    source: String,
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    claims: Vec<(String, String)>,
+    waf_score: u32,
+    waf_trapped: bool,
+    waf_tag_sqli: bool,
+    config_flag: String,
+    json_body: Option<String>,
+}
+
+impl super::Shrink for RglProgramCase {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if !self.headers.is_empty() {
+            let mut c = self.clone();
+            c.headers.clear();
+            out.push(c);
+        }
+        if !self.claims.is_empty() {
+            let mut c = self.clone();
+            c.claims.clear();
+            out.push(c);
+        }
+        if self.json_body.is_some() {
+            let mut c = self.clone();
+            c.json_body = None;
+            out.push(c);
+        }
+        out
+    }
+}
+
+#[test]
+fn prop_formal_e_rgl_fast_plan_wasm_equivalence_and_error_transactionality() {
+    use super::forall;
+    use crate::defense::{DefenseContext, TagMask};
+    use crate::script::{Decision, RequestClaims};
+
+    let compiler = Compiler::for_runtime(4).unwrap();
+    let cfg_a = Arc::new(
+        PluginConfig::from_value(&json!({ "tier": "pro", "limit": "50", "flag": "on" }), None)
+            .unwrap(),
+    );
+    let cfg_b = Arc::new(
+        PluginConfig::from_value(
+            &json!({ "tier": "free", "limit": "10", "flag": "off" }),
+            None,
+        )
+        .unwrap(),
+    );
+
+    forall(
+        "formal_e_rgl_fast_plan_wasm_equiv",
+        cases(64),
+        |rng| {
+            let mut lines = vec!["function on_request()".to_owned()];
+            let n_stmts = rng.range_usize(1, 5);
+            let a = (rng.range_u64(0, 40) as i64) - 20;
+            let b = *rng.pick(&[-3i64, -1, 0, 1, 2, 5, 7]);
+            lines.push(format!("  local x = {a}"));
+            lines.push(format!("  local y = {b}"));
+            lines.push(r#"  local hdr = req.header("x-tenant")"#.into());
+            lines.push(r#"  local clm = req.claim("role")"#.into());
+            lines.push(r#"  local arg = req.arg("mode")"#.into());
+            lines.push(r#"  local cfg = config.get("tier")"#.into());
+
+            for _ in 0..n_stmts {
+                match rng.next_u64() % 11 {
+                    0 => lines.push(r#"  req.set_header("x-static", "ok-1")"#.into()),
+                    1 => lines.push(r#"  if hdr ~= nil then req.set_header("x-echo", hdr) end"#.into()),
+                    2 => lines.push(r#"  req.remove_header("x-drop")"#.into()),
+                    3 => lines.push(r#"  if arg == "rw" then req.set_path("/v2/rewritten") end"#.into()),
+                    4 => lines.push(r#"  if arg == "q" then req.set_query("k=1&v=2") end"#.into()),
+                    5 => lines.push(r#"  if sec.is_trapped() or sec.has_tag("sqli") then req.set_header("x-sec", "flagged") end"#.into()),
+                    6 => lines.push(r#"  if sec.waf_score() >= 10 then exp.set_reason("waf_high") end"#.into()),
+                    7 => lines.push(r#"  if str.regex_match(req.path(), "^/api/v[0-9]+/") then req.set_header("x-api", "yes") end"#.into()),
+                    8 => lines.push(r#"  if cfg == "pro" and clm == "admin" then route.add_mirror("shadow:80") end"#.into()),
+                    9 => {
+                        // Exercise block shadowing + arithmetic (including occasional div/mod by zero!)
+                        let op = *rng.pick(&["+", "-", "*", "/", "%"]);
+                        lines.push(format!("  local z = x {op} y"));
+                        lines.push(r#"  if z > 0 then req.set_header("x-pos", "1") end"#.into());
+                    }
+                    _ => {
+                        // Exercise dynamic invalid header / path / json_string errors AFTER valid mutations!
+                        match rng.next_u64() % 3 {
+                            0 => lines.push(r#"  req.set_header("x-pre-err", "must-not-leak")
+  req.set_path("no-leading-slash")"#.into()),
+                            1 => lines.push(r#"  req.set_header("x-pre-err", "must-not-leak")
+  local badv = "a\r" .. "\nb"
+  req.set_header("x-bad", badv)"#.into()),
+                            _ => lines.push(r#"  if req.json_string("/kind") == "vip" then req.set_header("x-vip", "1") end"#.into()),
+                        }
+                    }
+                }
+            }
+
+            let ret = match rng.next_u64() % 5 {
+                0 => {
+                    r#"  if sec.waf_score() >= 15 then return resp.reply(403, "blocked") end"#
+                        .to_owned()
+                        + "\n  return route.pass()"
+                }
+                1 => {
+                    r#"  if clm == "admin" then return route.proxy("admin:80") end"#.to_owned()
+                        + "\n  return route.pass()"
+                }
+                2 => {
+                    r#"  if arg == "redir" then return resp.reply(302, "/moved") end"#.to_owned()
+                        + "\n  return route.pass()"
+                }
+                3 => r#"  return route.proxy("backend-a:80")"#.to_owned(),
+                _ => r#"  return route.pass()"#.to_owned(),
+            };
+            lines.push(ret);
+            lines.push("end".into());
+
+            let method = (*rng.pick(&["GET", "POST"])).to_owned();
+            let path = (*rng.pick(&["/api/v1/items", "/api/v2/orders", "/health"])).to_owned();
+            let query = (*rng.pick(&["", "mode=rw", "mode=q", "mode=redir", "x=1"])).to_owned();
+            let mut headers = vec![("x-drop".into(), "bye".into())];
+            if rng.bool() {
+                headers.push(("x-tenant".into(), (*rng.pick(&["acme", "beta"])).to_owned()));
+            }
+            let claims = if rng.bool() {
+                vec![("role".into(), (*rng.pick(&["admin", "viewer"])).to_owned())]
+            } else {
+                vec![]
+            };
+            let json_body = rng
+                .bool()
+                .then(|| (*rng.pick(&[r#"{"kind":"vip"}"#, r#"{"kind":"std"}"#])).to_owned());
+            RglProgramCase {
+                source: lines.join("\n"),
+                method,
+                path,
+                query,
+                headers,
+                claims,
+                waf_score: *rng.pick(&[0u32, 5, 10, 20]),
+                waf_trapped: rng.bool(),
+                waf_tag_sqli: rng.bool(),
+                config_flag: (*rng.pick(&["a", "b"])).to_owned(),
+                json_body,
+            }
+        },
+        |inp| {
+            let compiled = compiler
+                .from_bytes(inp.source.as_bytes(), false)
+                .map_err(|e| format!("compile failed: {e}\nsource:\n{}", inp.source))?;
+            let plan = compiled
+                .fast_request
+                .as_ref()
+                .ok_or_else(|| format!("expected FastRequestPlan for:\n{}", inp.source))?;
+
+            let mut hm = HeaderMap::new();
+            for (k, v) in &inp.headers {
+                hm.append(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            let mut tags = TagMask::default();
+            if inp.waf_tag_sqli {
+                tags.insert("sqli");
+            }
+            let claims_map: BTreeMap<String, String> = inp.claims.iter().cloned().collect();
+            let req = Arc::new(RequestData {
+                claims: RequestClaims::from(claims_map),
+                method: inp.method.clone(),
+                path: inp.path.clone(),
+                query: inp.query.clone(),
+                host: "api.example.test".into(),
+                remote_addr: "198.51.100.10".into(),
+                scheme: "https".into(),
+                headers: RequestHeaders::from_http(&hm),
+                body: inp.json_body.as_ref().map(|b| crate::body::BodyView {
+                    bytes: bytes::Bytes::copy_from_slice(b.as_bytes()),
+                    complete: true,
+                }),
+                defense: DefenseContext {
+                    score: inp.waf_score,
+                    trapped: inp.waf_trapped,
+                    tags,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let cfg = if inp.config_flag == "a" {
+                Some(cfg_a.clone())
+            } else {
+                Some(cfg_b.clone())
+            };
+
+            let wasm_res = compiled.eval_request_fast(req.clone(), cfg.clone());
+            let fast_res = plan.eval_request_with_config(&req, cfg.as_deref(), None);
+
+            match (wasm_res, fast_res) {
+                (Ok(w), Ok(f)) => {
+                    if w.decision != f.decision
+                        || w.edits != f.edits
+                        || w.mirrors != f.mirrors
+                        || w.trace_attrs != f.trace_attrs
+                        || w.metrics != f.metrics
+                    {
+                        return Err(format!(
+                            "FastRequestPlan != Wasm divergence!\nsource:\n{}\nwasm={w:?}\nfast={f:?}",
+                            inp.source
+                        ));
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (w, f) => {
+                    return Err(format!(
+                        "Ok/Err mismatch between Wasm and FastRequestPlan!\nsource:\n{}\nwasm={w:?}\nfast={f:?}",
+                        inp.source
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    // Transactionality theorem on `FastRequestPlan::eval_request_detailed`:
+    // Valid header/path/query edits executed BEFORE a runtime error MUST NEVER leak onto `http::Request`.
+    let tx_err_programs = [
+        r#"function on_request()
+            req.set_header("x-leaked", "yes")
+            req.remove_header("x-keep")
+            req.set_path("/rewritten")
+            req.set_query("a=1")
+            local bad = 10 / 0
+            return route.pass()
+        end"#,
+        r#"function on_request()
+            req.set_header("x-leaked", "yes")
+            req.set_path("/rewritten")
+            local badv = "line1\r" .. "\nline2"
+            req.set_header("x-bad", badv)
+            return route.pass()
+        end"#,
+        r#"function on_request()
+            req.set_header("x-leaked", "yes")
+            req.set_path("relative-bad-path")
+            return route.pass()
+        end"#,
+        r#"function on_request()
+            req.set_header("x-leaked", "yes")
+            req.set_query("bad space query")
+            return route.pass()
+        end"#,
+        r#"function on_request()
+            req.set_header("x-leaked", "yes")
+            return resp.reply_with(200, "application/json", "{}")
+        end"#,
+    ];
+    for src in tx_err_programs {
+        let compiled = compiler.from_bytes(src.as_bytes(), false).unwrap();
+        let plan = compiled.fast_request.as_ref().expect("fast plan");
+        let mut http_req = http::Request::builder()
+            .method("GET")
+            .uri("/orig?k=v")
+            .header("x-keep", "intact")
+            .body(())
+            .unwrap();
+        let orig_uri = http_req.uri().clone();
+        let orig_headers = http_req.headers().clone();
+        assert!(
+            plan.eval_request_detailed(&mut http_req).is_err(),
+            "expected error for transactional test program:\n{src}"
+        );
+        assert_eq!(http_req.uri(), &orig_uri, "URI mutated on error:\n{src}");
+        assert_eq!(
+            http_req.headers(),
+            &orig_headers,
+            "headers mutated on error:\n{src}"
+        );
+    }
+
+    // Verify Decision::Pass parity AND Wasm v2 behavioral equivalence against RGL FastRequestPlan + Wasm v1.
+    // Build a Wasm v2 module that reads header "x-tier" -> if present sets header "x-out"="hit" and proxies "vip:80", else passes.
+    use crate::script::v2::V2TestModule;
+    use wasm_encoder::{Instruction as WI, ValType};
+    let v2_wasm = V2TestModule {
+        imports: vec![
+            (
+                "rgnix_v2",
+                "req_header_get",
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                &[ValType::I64],
+            ),
+            (
+                "rgnix_v2",
+                "req_edit_header",
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                &[ValType::I32],
+            ),
+            (
+                "rgnix_v2",
+                "decide_proxy",
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            ),
+            ("rgnix_v2", "decide_pass", &[], &[ValType::I32]),
+        ],
+        mem_max: Some(1),
+        // Offset 0..6 = "x-tier", 6..11 = "x-out", 11..14 = "hit", 14..20 = "vip:80"
+        active_data: Some(b"x-tierx-outhitvip:80"),
+        body: vec![
+            WI::I32Const(0),
+            WI::I32Const(6),
+            WI::I32Const(0),
+            WI::I32Const(128),
+            WI::I32Const(32),
+            WI::Call(0),
+            WI::I64Const(0),
+            WI::I64GtS,
+            WI::If(wasm_encoder::BlockType::Result(ValType::I32)),
+            WI::I32Const(6),
+            WI::I32Const(5),
+            WI::I32Const(11),
+            WI::I32Const(3),
+            WI::I32Const(0), // Set
+            WI::Call(1),
+            WI::Drop,
+            WI::I32Const(14),
+            WI::I32Const(6),
+            WI::I32Const(0),
+            WI::I32Const(0),
+            WI::Call(2),
+            WI::Else,
+            WI::Call(3),
+            WI::End,
+        ],
+        ..Default::default()
+    }
+    .build();
+    let v2_script = compiler.from_bytes(&v2_wasm, true).unwrap();
+    let v1_equiv = compiler
+        .from_bytes(
+            br#"function on_request()
+                if req.header("x-tier") ~= nil then
+                    req.set_header("x-out", "hit")
+                    return route.proxy("vip:80")
+                end
+                return route.pass()
+            end"#,
+            false,
+        )
+        .unwrap();
+    let v1_plan = v1_equiv.fast_request.as_ref().expect("fast plan");
+    for hdr_opt in [None, Some("gold"), Some("silver")] {
+        let mut hm = HeaderMap::new();
+        if let Some(val) = hdr_opt {
+            hm.insert("x-tier", HeaderValue::from_str(val).unwrap());
+        }
+        let req = Arc::new(RequestData {
+            method: "GET".into(),
+            path: "/ok".into(),
+            headers: RequestHeaders::from_http(&hm),
+            ..Default::default()
+        });
+        let (_, w1_cold) = v1_equiv.request_with_config(req.clone(), None).unwrap();
+        let w1_fast = v1_plan.eval_request_with_config(&req, None, None).unwrap();
+        let w2_out = v2_script.eval_request_fast(req, None).unwrap();
+        assert_eq!(w1_cold.decision, w1_fast.decision);
+        assert_eq!(w1_fast.decision, w2_out.decision);
+        assert_eq!(w1_cold.edits, w1_fast.edits);
+        assert_eq!(w1_fast.edits, w2_out.edits);
+        if hdr_opt.is_none() {
+            assert!(matches!(w2_out.decision, Decision::Pass));
+        } else {
+            assert_eq!(w2_out.decision, Decision::Proxy("vip:80".into()));
+        }
+    }
+}

@@ -1021,3 +1021,225 @@ fn prop_invariant_rfc9110_204_304_reply_structured_empty_body() {
         },
     );
 }
+
+// ===========================================================================
+// Formal Verification Theorem (f): mTLS 40-bit Monotonic Bit-Packing
+//                                  & JWT Cache/JWKS Isolation
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+struct MtlsPackCase {
+    store_a: u64,
+    store_b: u64,
+    until_a: u64,
+    until_b: u64,
+    now_ms: u64,
+}
+impl Shrink for MtlsPackCase {}
+
+#[test]
+fn prop_formal_f_mtls_40bit_packing_and_jwt_cache_jwks_isolation() {
+    use crate::security::{
+        jwt::{Jwt, JwtLimits, Spec, test_rsa_jwks},
+        mtls::{FAST_STORE_ID_MAX, FAST_UNTIL_MS_MASK, pack_verified_fast},
+    };
+    use jsonwebtoken::Algorithm;
+
+    // 1. Exhaustive edge-case matrix for mTLS 24-bit store_id | 40-bit monotonic until_ms packing.
+    let store_edges = [1u64, 2, 0x7f_ffff, FAST_STORE_ID_MAX - 1, FAST_STORE_ID_MAX];
+    let until_edges = [
+        0u64,
+        1,
+        2,
+        1u64 << 39,
+        FAST_UNTIL_MS_MASK - 1,
+        FAST_UNTIL_MS_MASK,
+        FAST_UNTIL_MS_MASK + 1,
+        u64::MAX,
+    ];
+    for &sid in &store_edges {
+        for &until in &until_edges {
+            let p = pack_verified_fast(sid, until);
+            assert_ne!(p, 0, "valid store_id={sid:#x} must never pack to 0");
+            assert_eq!(
+                p >> 40,
+                sid,
+                "store_id bit-field corrupted for sid={sid:#x}, until={until:#x}"
+            );
+            assert_eq!(
+                p & FAST_UNTIL_MS_MASK,
+                until.min(FAST_UNTIL_MS_MASK),
+                "until_ms clamping failed for sid={sid:#x}, until={until:#x}"
+            );
+        }
+    }
+
+    // 2. Shrinking property proof for bit-field non-overlap, store isolation & expiry soundness.
+    forall(
+        "formal_f_mtls_40bit_packing",
+        cases(256),
+        |rng| MtlsPackCase {
+            store_a: match rng.next_u64() % 4 {
+                0 => 1,
+                1 => FAST_STORE_ID_MAX,
+                _ => (rng.next_u64() % FAST_STORE_ID_MAX) + 1,
+            },
+            store_b: (rng.next_u64() % FAST_STORE_ID_MAX) + 1,
+            until_a: match rng.next_u64() % 5 {
+                0 => 0,
+                1 => FAST_UNTIL_MS_MASK,
+                2 => FAST_UNTIL_MS_MASK + 1,
+                3 => u64::MAX,
+                _ => (rng.next_u64() % FAST_UNTIL_MS_MASK) + 1,
+            },
+            until_b: (rng.next_u64() % FAST_UNTIL_MS_MASK) + 1,
+            now_ms: rng.next_u64() % (FAST_UNTIL_MS_MASK + 16),
+        },
+        |inp| {
+            let pa = pack_verified_fast(inp.store_a, inp.until_a);
+            let pb = pack_verified_fast(inp.store_b, inp.until_b);
+            let exp_until_a = inp.until_a.min(FAST_UNTIL_MS_MASK);
+            prop_check(
+                pa != 0 && (pa >> 40) == inp.store_a && (pa & FAST_UNTIL_MS_MASK) == exp_until_a,
+                "bit-field overlap or clamping error in pack_verified_fast",
+            )?;
+            // Fast-path guard from `mtls::Policy::verify`: `store_id <= FAST_STORE_ID_MAX && now_ms < FAST_UNTIL_MS_MASK`.
+            let fast_hit = inp.now_ms < FAST_UNTIL_MS_MASK
+                && (pa >> 40) == inp.store_a
+                && inp.now_ms < (pa & FAST_UNTIL_MS_MASK);
+            if inp.now_ms >= inp.until_a {
+                prop_check(!fast_hit, "fast cache accepted expired entry")?;
+            }
+            if inp.store_a != inp.store_b {
+                prop_check((pa >> 40) != inp.store_b, "cross-store cache hit")?;
+            }
+            let exp_until_b = inp.until_b.min(FAST_UNTIL_MS_MASK);
+            if inp.store_a != inp.store_b || exp_until_a != exp_until_b {
+                prop_check(pa != pb, "distinct (store_id, clamped_until) collided")?;
+            }
+            Ok(())
+        },
+    );
+
+    // 3. JWT L1 (TLS) + L2 (sharded) cache isolation across instances, JWKS generations, exp/nbf, and HTTPS staleness.
+    let (enc_key_1, _, jwks_1) = test_rsa_jwks();
+    let (enc_key_2, _, jwks_2) = test_rsa_jwks();
+    let mk_spec = |source: &str, aud: &str| Spec {
+        source: source.into(),
+        issuer: "https://idp.example.test".into(),
+        audience: aud.into(),
+        algorithm: "RS256".into(),
+    };
+    let jwt_a = Jwt::from_bytes(mk_spec("inline-a.json", "aud-a"), &jwks_1).unwrap();
+    let jwt_b = Jwt::from_bytes(mk_spec("inline-b.json", "aud-b"), &jwks_1).unwrap();
+    let jwt_other_key = Jwt::from_bytes(mk_spec("inline-c.json", "aud-a"), &jwks_2).unwrap();
+    let jwt_https = Jwt::from_bytes_with_limits(
+        mk_spec("https://idp.example.test/jwks.json", "aud-a"),
+        &jwks_1,
+        JwtLimits {
+            max_stale_secs: 60,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+    hdr.kid = Some("k1".into());
+    let mint =
+        |key: &jsonwebtoken::EncodingKey, aud: &str, sub: &str, exp: u64, nbf: Option<u64>| {
+            let mut obj = serde_json::json!({
+                "iss": "https://idp.example.test",
+                "aud": aud,
+                "sub": sub,
+                "exp": exp,
+            });
+            if let Some(n) = nbf {
+                obj["nbf"] = serde_json::json!(n);
+            }
+            jsonwebtoken::encode(&hdr, &obj, key).unwrap()
+        };
+
+    let tok_a1 = mint(&enc_key_1, "aud-a", "alice", now_unix + 300, None);
+    let tok_b1 = mint(&enc_key_1, "aud-b", "bob", now_unix + 300, None);
+    let tok_a2 = mint(&enc_key_2, "aud-a", "carol", now_unix + 300, None);
+    let tok_expired = mint(&enc_key_1, "aud-a", "old", now_unix - 120, None);
+    let tok_future_nbf = mint(
+        &enc_key_1,
+        "aud-a",
+        "future",
+        now_unix + 600,
+        Some(now_unix + 300),
+    );
+    let tokens = [tok_a1, tok_b1, tok_a2, tok_expired, tok_future_nbf];
+
+    #[derive(Clone, Debug)]
+    struct JwtSeq {
+        steps: Vec<(u8, u8, bool, u64)>,
+    }
+    impl Shrink for JwtSeq {
+        fn shrink(&self) -> Vec<Self> {
+            if self.steps.len() > 1 {
+                vec![Self {
+                    steps: self.steps[..self.steps.len() / 2].to_vec(),
+                }]
+            } else {
+                vec![]
+            }
+        }
+    }
+
+    forall(
+        "formal_f_jwt_cache_jwks_isolation",
+        cases(64),
+        |rng| {
+            let n = rng.range_usize(6, 20);
+            JwtSeq {
+                steps: (0..n)
+                    .map(|_| {
+                        (
+                            (rng.next_u64() % 4) as u8,
+                            (rng.next_u64() % tokens.len() as u64) as u8,
+                            rng.next_u64().is_multiple_of(5),
+                            *rng.pick(&[0u64, 30, 59, 60, 61, 120]),
+                        )
+                    })
+                    .collect(),
+            }
+        },
+        |seq| {
+            for &(inst_idx, tok_idx, bump_gen, age_secs) in &seq.steps {
+                let inst = match inst_idx {
+                    0 => &jwt_a,
+                    1 => &jwt_b,
+                    2 => &jwt_other_key,
+                    _ => &jwt_https,
+                };
+                if bump_gen {
+                    inst.bump_jwks_generation_for_test();
+                }
+                let tok = &tokens[tok_idx as usize];
+                let base_ns = inst.last_refreshed_ns_for_test();
+                let now_ns = base_ns.saturating_add(age_secs.saturating_mul(1_000_000_000));
+                let res = inst.verify_arc_at_for_test(tok, now_ns);
+                let expected_ok = match (inst_idx, tok_idx) {
+                    (0, 0) => true,
+                    (1, 1) => true,
+                    (2, 2) => true,
+                    (3, 0) => age_secs <= 60,
+                    _ => false,
+                };
+                if res.is_ok() != expected_ok {
+                    return Err(format!(
+                        "JWT isolation violated: inst={inst_idx}, tok={tok_idx}, bump={bump_gen}, age={age_secs}s -> got={:?}, expected_ok={expected_ok}",
+                        res.as_ref().map(|c| c.get("sub"))
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}

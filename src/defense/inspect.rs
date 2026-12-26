@@ -1,0 +1,2096 @@
+//! L1 WAF fast-path/slow-path request inspection, streaming JSON/multipart parsers,
+//! custom-rule fast prefilter, decoy/canary evaluation, and verdict synthesis.
+
+use super::{
+    CompiledDefense, DefenseAction, DefenseMode, DefenseVerdict, RuleHit, TagMask, deception,
+    gossip, taint,
+    waf::{self, BuiltinEngine, CleanMode, FieldKind, RulesetMask, Severity, truncate_utf8},
+};
+use crate::{body::Inspection, script::RequestData};
+use std::{borrow::Cow, net::IpAddr, time::Instant};
+
+#[derive(Clone, Copy)]
+pub(crate) enum BodyKind {
+    Skip,
+    Json,
+    Form,
+    Multipart,
+    Raw,
+}
+
+#[cold]
+#[inline(never)]
+fn classify_body_slow(c: &CompiledDefense, ct: &[u8]) -> BodyKind {
+    let sw = |p: &[u8]| ct.len() >= p.len() && ct[..p.len()].eq_ignore_ascii_case(p);
+    if c.skip_ct_lower.iter().any(|p| sw(p.as_bytes())) {
+        return BodyKind::Skip;
+    }
+    if sw(b"application/json") || ct.windows(5).any(|w| w.eq_ignore_ascii_case(b"+json")) {
+        BodyKind::Json
+    } else if sw(b"application/x-www-form-urlencoded") {
+        BodyKind::Form
+    } else if sw(b"multipart/form-data") {
+        BodyKind::Multipart
+    } else {
+        BodyKind::Raw
+    }
+}
+
+#[inline(always)]
+pub(crate) fn classify_body(
+    c: &CompiledDefense,
+    path: &str,
+    ct: &[u8],
+    duplicate: bool,
+) -> BodyKind {
+    if c.body_inspection == Inspection::Off || c.skip_body_for_path(path) {
+        return BodyKind::Skip;
+    }
+    // Ambiguous media types must be inspected as raw bytes, including during read-ahead.
+    if duplicate {
+        return BodyKind::Raw;
+    }
+    if c.fast_json_ct && ct.len() >= 16 && ct[..16].eq_ignore_ascii_case(b"application/json") {
+        return BodyKind::Json;
+    }
+    classify_body_slow(c, ct)
+}
+
+struct EvalState<'a> {
+    c: &'a CompiledDefense,
+    e: &'static BuiltinEngine,
+    path: &'a str,
+    remote_addr: &'a str,
+    now_unix: u64,
+    scores: [[u32; 8]; 5],
+    custom_scores: Vec<((u8, u16), u32)>,
+    custom_act: Option<DefenseAction>,
+    canary_observe_hit: bool,
+    depth_overflow_hit: bool,
+    hits: Vec<RuleHit>,
+    tags: TagMask,
+}
+
+const MAX_HITS_PER_REQUEST: usize = 64;
+
+impl<'a> EvalState<'a> {
+    #[inline]
+    fn excluded_parts(&self, k: FieldKind, pfx: &str, key: &str, rs: &str, id: &str) -> bool {
+        !self.c.compiled_exclusions.is_empty()
+            && self.c.compiled_exclusions.iter().any(|e| {
+                e.is_active_at(self.now_unix)
+                    && e.spec.matches_field_parts(self.path, k, pfx, key)
+                    && e.spec.excludes_rule(rs, id)
+            })
+    }
+    #[inline]
+    fn excluded(&self, k: FieldKind, t: &str, rs: &str, id: &str) -> bool {
+        self.excluded_parts(k, "", t, rs, id)
+    }
+    #[inline]
+    fn format_target(pfx: &str, key: &str) -> String {
+        if pfx.is_empty() {
+            key.to_owned()
+        } else {
+            let mut s = String::with_capacity(pfx.len() + key.len());
+            s.push_str(pfx);
+            s.push_str(key);
+            s
+        }
+    }
+    fn hit_parts(
+        &mut self,
+        k: FieldKind,
+        rs: usize,
+        id: String,
+        sc: u32,
+        target: (&str, &str),
+        s: &str,
+    ) {
+        if (self.c.ruleset_observe_mask & (1u16 << rs)) != 0 {
+            self.canary_observe_hit = true;
+        } else {
+            self.scores[k.cat_idx()][rs] = self.scores[k.cat_idx()][rs].max(sc);
+        }
+        self.tags.set_idx(rs);
+        if self.hits.len() < MAX_HITS_PER_REQUEST {
+            let (ruleset, severity) = (waf::ALL_RULESETS[rs].into(), Severity::from_score(sc));
+            let sample = truncate_utf8(s, 200).into();
+            self.hits.push(RuleHit {
+                id,
+                ruleset,
+                severity,
+                score: sc,
+                field: Self::format_target(target.0, target.1),
+                sample,
+            });
+        }
+    }
+    fn hit(&mut self, k: FieldKind, rs: usize, id: String, sc: u32, t: &str, s: &str) {
+        self.hit_parts(k, rs, id, sc, ("", t), s);
+    }
+    fn emit_json_depth_overflow(&mut self) {
+        if !self.depth_overflow_hit
+            && self.c.policy.waf.paranoia_level >= 2
+            && !self.excluded(FieldKind::Json, "json:depth", "scanner", "WAF-EVASION-002")
+        {
+            self.depth_overflow_hit = true;
+            self.tags.insert("json_depth_overflow");
+            self.hit(
+                FieldKind::Json,
+                7,
+                "WAF-EVASION-002".into(),
+                4,
+                "json:depth",
+                "json nesting depth exceeded 16",
+            );
+        }
+    }
+    #[inline]
+    fn inspect(&mut self, k: FieldKind, target: &str, raw: &str, mode: CleanMode, dirty: bool) {
+        self.inspect_parts(k, "", target, raw, mode, dirty);
+    }
+    fn inspect_parts(
+        &mut self,
+        k: FieldKind,
+        pfx: &str,
+        key: &str,
+        raw: &str,
+        mode: CleanMode,
+        dirty: bool,
+    ) {
+        if raw.is_empty() {
+            return;
+        }
+        let val = truncate_utf8(raw, waf::MAX_FIELD_BYTES);
+        let has_c = !self.c.custom_rules.is_empty();
+        if !dirty && !has_c && waf::is_strictly_clean(val.as_bytes(), mode, self.e) {
+            return;
+        }
+        let need_n = !has_c || val.as_bytes().iter().any(|b| b"%&+/\0".contains(b));
+        let norm = need_n.then(|| waf::normalize_bounded_fast(val, k.plus_as_space()));
+        let dec = norm.as_ref().map_or(val, |n| n.decoded.as_ref());
+
+        // Custom rules match raw & decoded; severity lattice prevents `observe` downgrade (BUG-3),
+        // while per-rule `mode: observe` / `samplePercent` / `expiresAt` enable safe canary virtual patching.
+        if has_c {
+            for (ci, r) in self.c.custom_rules.iter().enumerate() {
+                if !r.is_active_at(self.now_unix, self.remote_addr, self.path)
+                    || !r.matches_target_parts(k, pfx, key)
+                    || self.excluded_parts(k, pfx, key, "custom", &r.spec.id)
+                {
+                    continue;
+                }
+                if r.regex.is_match(val) || (dec != val && r.regex.is_match(dec)) {
+                    self.tags.insert("custom");
+                    if self.hits.len() < MAX_HITS_PER_REQUEST {
+                        let sample = truncate_utf8(dec, 200).into();
+                        self.hits.push(RuleHit {
+                            id: r.spec.id.clone(),
+                            ruleset: "custom".into(),
+                            severity: r.spec.severity,
+                            score: r.spec.score,
+                            field: Self::format_target(pfx, key),
+                            sample,
+                        });
+                    }
+                    if r.spec.mode == Some(DefenseMode::Observe) {
+                        self.canary_observe_hit = true;
+                        continue;
+                    }
+                    let ckey = (k.cat_idx() as u8, ci as u16);
+                    if let Some(s) = self.custom_scores.iter_mut().find(|(x, _)| *x == ckey) {
+                        s.1 = s.1.max(r.spec.score);
+                    } else {
+                        self.custom_scores.push((ckey, r.spec.score));
+                    }
+                    if let Some(a) = r.parsed_action {
+                        self.custom_act = Some(self.custom_act.map_or(a, |cur| cur.max(a)));
+                    }
+                }
+            }
+            if !dirty && waf::is_strictly_clean(val.as_bytes(), mode, self.e) {
+                return;
+            }
+        }
+        let norm = norm.unwrap_or_else(|| waf::normalize_bounded_fast(val, k.plus_as_space()));
+        let (dec, fld) = (norm.decoded.as_ref(), norm.sql_folded());
+        let (rs, pl) = (self.c.enabled_rulesets, self.c.policy.waf.paranoia_level);
+        if norm.double_encoded && pl >= 2 {
+            self.tags.insert("double_encoding");
+            self.hit_parts(k, 2, "WAF-EVASION-001".into(), 4, (pfx, key), val);
+        }
+        if rs.has_bit(RulesetMask::SQLI)
+            && !self.excluded_parts(k, pfx, key, "sqli", "WAF-SQLI-LEX")
+            && let Some(h) = waf::detect_sqli_with_comments(fld, dec)
+        {
+            self.hit_parts(
+                k,
+                0,
+                format!("WAF-SQLI-LEX:{}", h.fingerprint),
+                h.severity_score,
+                (pfx, key),
+                dec,
+            );
+        }
+        if rs.has_bit(RulesetMask::XSS)
+            && !self.excluded_parts(k, pfx, key, "xss", "WAF-XSS-LEX")
+            && let Some(h) = waf::detect_xss(dec)
+        {
+            self.hit_parts(
+                k,
+                1,
+                format!("WAF-XSS-LEX:{}", h.kind),
+                h.severity_score,
+                (pfx, key),
+                dec,
+            );
+        }
+        let cb = 1u8 << k.cat_idx();
+        for idx in self.e.regex_set.matches(fld) {
+            let r = &waf::BUILTIN_REGEX_RULES[idx];
+            if r.pl <= pl
+                && rs.has_bit(1 << r.rs)
+                && (r.cm & cb) != 0
+                && !self.excluded_parts(k, pfx, key, waf::ALL_RULESETS[r.rs], r.id)
+            {
+                self.hit_parts(k, r.rs, r.id.into(), r.score, (pfx, key), dec);
+            }
+        }
+    }
+    fn emit_field_overflow(&mut self, k: FieldKind, target: &str, msg: &str) {
+        self.tags.insert("hpp_overflow");
+        if !self.excluded(k, target, "scanner", "WAF-PROTO-001") {
+            self.hit(k, 7, "WAF-PROTO-001".into(), 6, target, msg);
+        }
+    }
+    fn inspect_raw_windowed(&mut self, k: FieldKind, target: &str, txt: &str, dirty: bool) {
+        if txt.len() <= waf::MAX_FIELD_BYTES {
+            self.inspect(k, target, txt, CleanMode::Plain, dirty);
+            return;
+        }
+        // Scan the full buffered text (already bounded by `bodyInspect.maxBytes <= MAX_INSPECT_BYTES`)
+        // in overlapping 8 KiB windows (512B overlap catches boundary-straddling payloads).
+        let cap = txt.len();
+        let step = waf::MAX_FIELD_BYTES - 512;
+        let mut start = 0usize;
+        while start < cap {
+            while start < cap && !txt.is_char_boundary(start) {
+                start += 1;
+            }
+            if start >= cap {
+                break;
+            }
+            let slice = truncate_utf8(&txt[start..cap], waf::MAX_FIELD_BYTES);
+            if slice.is_empty() {
+                break;
+            }
+            self.inspect(k, target, slice, CleanMode::Plain, false);
+            if start + slice.len() >= cap {
+                break;
+            }
+            start = start.saturating_add(step);
+        }
+    }
+    fn inspect_form(
+        &mut self,
+        bytes: &[u8],
+        k: FieldKind,
+        name_pfx: &str,
+        val_pfx: &str,
+        hpp_hit: bool,
+    ) {
+        let mut overflowed = false;
+        for (i, (key, val)) in url::form_urlencoded::parse(bytes).enumerate() {
+            if i >= waf::MAX_EXTRACTED_FIELDS {
+                overflowed = true;
+                self.tags.insert("hpp_overflow");
+                if hpp_hit {
+                    self.emit_field_overflow(
+                        FieldKind::QueryRaw,
+                        "query",
+                        "parameter count exceeded 128",
+                    );
+                } else {
+                    self.emit_field_overflow(
+                        FieldKind::BodyRaw,
+                        "body:form",
+                        "form parameter count exceeded 128",
+                    );
+                }
+                break;
+            }
+            // Inspect BOTH parameter keys (prevents no-`=` / empty-value form body bypass, R3-CRIT-3) and values.
+            if !key.is_empty() {
+                self.inspect_parts(k, name_pfx, &key, &key, CleanMode::Plain, false);
+            }
+            if !val.is_empty() {
+                self.inspect_parts(k, val_pfx, &key, &val, CleanMode::Plain, false);
+            }
+        }
+        if overflowed && !hpp_hit {
+            let cap = bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+            let txt = String::from_utf8_lossy(&bytes[..cap]);
+            // Use `FieldKind::FormArg` (same `body` category, `plus_as_space() == true`)
+            // so `+`-encoded form payloads past field 128 decode spaces before SQLi/XSS lexing.
+            self.inspect_raw_windowed(FieldKind::FormArg, "body", &txt, false);
+        }
+    }
+    /// Zero-DOM streaming JSON WAF inspector: borrows keys & string values directly from
+    /// input bytes without allocating `serde_json::Value` maps/strings, while also inspecting
+    /// duplicate JSON object keys (closing duplicate-key shadowing bypasses).
+    /// Returns `(parsed_ok, field_overflow)`.
+    fn inspect_json_stream(&mut self, bytes: &[u8]) -> (bool, bool) {
+        use serde::de::{
+            Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        };
+        struct KeyCow<'de>(Cow<'de, str>);
+        impl<'de> Deserialize<'de> for KeyCow<'de> {
+            fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+                struct KV;
+                impl<'de> Visitor<'de> for KV {
+                    type Value = KeyCow<'de>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("json key")
+                    }
+                    fn visit_borrowed_str<E: serde::de::Error>(
+                        self,
+                        v: &'de str,
+                    ) -> std::result::Result<Self::Value, E> {
+                        Ok(KeyCow(Cow::Borrowed(v)))
+                    }
+                    fn visit_str<E: serde::de::Error>(
+                        self,
+                        v: &str,
+                    ) -> std::result::Result<Self::Value, E> {
+                        Ok(KeyCow(Cow::Owned(v.to_owned())))
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        v: String,
+                    ) -> std::result::Result<Self::Value, E> {
+                        Ok(KeyCow(Cow::Owned(v)))
+                    }
+                }
+                de.deserialize_str(KV)
+            }
+        }
+        struct Seed<'s, 'a> {
+            st: &'s mut EvalState<'a>,
+            ptr: &'s mut String,
+            depth: usize,
+            seen: &'s mut usize,
+            overflowed: &'s mut bool,
+        }
+        impl<'de> DeserializeSeed<'de> for Seed<'_, '_> {
+            type Value = ();
+            fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<(), D::Error> {
+                if self.depth > waf::MAX_JSON_DEPTH {
+                    self.st.emit_json_depth_overflow();
+                    let _ = IgnoredAny::deserialize(de)?;
+                    return Ok(());
+                }
+                if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                    *self.overflowed = true;
+                    let _ = IgnoredAny::deserialize(de)?;
+                    return Ok(());
+                }
+                de.deserialize_any(self)
+            }
+        }
+        impl<'de> Visitor<'de> for Seed<'_, '_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any json value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+                Ok(())
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+                Ok(())
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+                Ok(())
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+                Ok(())
+            }
+            fn visit_unit<E>(self) -> std::result::Result<(), E> {
+                Ok(())
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                s: &'de str,
+            ) -> std::result::Result<(), E> {
+                self.visit_str(s)
+            }
+            fn visit_str<E>(self, s: &str) -> std::result::Result<(), E> {
+                if !s.is_empty() {
+                    if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                        *self.overflowed = true;
+                        return Ok(());
+                    }
+                    *self.seen += 1;
+                    if self.ptr.is_empty() {
+                        self.st.inspect_parts(
+                            FieldKind::Json,
+                            "",
+                            "json:/",
+                            s,
+                            CleanMode::Plain,
+                            false,
+                        );
+                    } else {
+                        self.st.inspect_parts(
+                            FieldKind::Json,
+                            "json:",
+                            self.ptr,
+                            s,
+                            CleanMode::Plain,
+                            false,
+                        );
+                    }
+                }
+                Ok(())
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<(), M::Error> {
+                while let Some(KeyCow(k)) = map.next_key::<KeyCow<'de>>()? {
+                    if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                        *self.overflowed = true;
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    let sv = self.ptr.len();
+                    self.ptr.push('/');
+                    if memchr::memchr2(b'~', b'/', k.as_bytes()).is_none() {
+                        self.ptr.push_str(&k);
+                    } else {
+                        for ch in k.chars() {
+                            match ch {
+                                '~' => self.ptr.push_str("~0"),
+                                '/' => self.ptr.push_str("~1"),
+                                _ => self.ptr.push(ch),
+                            }
+                        }
+                    }
+                    if !k.is_empty() {
+                        *self.seen += 1;
+                        self.st.inspect_parts(
+                            FieldKind::Json,
+                            "json_key:",
+                            self.ptr,
+                            &k,
+                            CleanMode::Plain,
+                            false,
+                        );
+                    }
+                    map.next_value_seed(Seed {
+                        st: self.st,
+                        ptr: self.ptr,
+                        depth: self.depth + 1,
+                        seen: self.seen,
+                        overflowed: self.overflowed,
+                    })?;
+                    self.ptr.truncate(sv);
+                }
+                Ok(())
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<(), S::Error> {
+                let mut i = 0usize;
+                while let Some(()) = if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                    let elem = seq.next_element::<IgnoredAny>()?;
+                    if elem.is_some() {
+                        *self.overflowed = true;
+                    }
+                    elem.map(|_| ())
+                } else {
+                    let sv = self.ptr.len();
+                    let _ = std::fmt::Write::write_fmt(self.ptr, format_args!("/{i}"));
+                    let res = seq.next_element_seed(Seed {
+                        st: self.st,
+                        ptr: self.ptr,
+                        depth: self.depth + 1,
+                        seen: self.seen,
+                        overflowed: self.overflowed,
+                    })?;
+                    self.ptr.truncate(sv);
+                    res
+                } {
+                    i += 1;
+                }
+                Ok(())
+            }
+        }
+        let saved_scores = self.scores;
+        let saved_custom = if self.custom_scores.is_empty() {
+            None
+        } else {
+            Some(self.custom_scores.clone())
+        };
+        let saved_act = self.custom_act;
+        let saved_canary = self.canary_observe_hit;
+        let saved_depth = self.depth_overflow_hit;
+        let saved_hits_len = self.hits.len();
+        let saved_tags = self.tags;
+        let mut ptr = String::new();
+        let mut seen = 0usize;
+        let mut overflowed = false;
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let ok = Seed {
+            st: self,
+            ptr: &mut ptr,
+            depth: 0,
+            seen: &mut seen,
+            overflowed: &mut overflowed,
+        }
+        .deserialize(&mut de)
+        .is_ok()
+            && de.end().is_ok();
+        if !ok {
+            self.scores = saved_scores;
+            match saved_custom {
+                Some(prev) => self.custom_scores = prev,
+                None => self.custom_scores.clear(),
+            }
+            self.custom_act = saved_act;
+            self.canary_observe_hit = saved_canary;
+            self.depth_overflow_hit = saved_depth;
+            self.hits.truncate(saved_hits_len);
+            self.tags = saved_tags;
+            return (false, false);
+        }
+        (true, overflowed)
+    }
+}
+
+/// Zero-allocation, single-pass RFC 8259 structural validator for the `CleanMode::Json` fast path.
+/// Returning `true` guarantees `serde_json` parses `bytes` cleanly (`parsed_ok == true`),
+/// nesting depth `< MAX_JSON_DEPTH` (`deep == false`), and non-empty string count
+/// `< MAX_EXTRACTED_FIELDS` (`field_overflow == false`), so `evaluate_slow_waf` will NEVER fall
+/// back to `BodyRaw` (where unescaped `"` would act as SQL string delimiters).
+#[inline]
+fn is_valid_shallow_json(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > waf::MAX_FIELD_BYTES {
+        return false;
+    }
+    debug_assert!(!bytes.iter().any(|&b| b == b'\\' || b < 0x20));
+    if !bytes.is_ascii() && std::str::from_utf8(bytes).is_err() {
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum St {
+        Value,
+        Key,
+        After,
+    }
+    let mut stack = [0u8; waf::MAX_JSON_DEPTH];
+    let mut depth = 0usize;
+    let mut non_empty_strings = 0usize;
+    let mut i = 0usize;
+    let mut st = St::Value;
+    let len = bytes.len();
+
+    macro_rules! skip_sp {
+        () => {
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+            }
+        };
+    }
+    macro_rules! scan_str {
+        () => {{
+            i += 1;
+            let start = i;
+            // Caller already verified via CleanMode::Json NEON scan that `bytes` has no `\`
+            // and no control bytes < 0x20, so SIMD `memchr` finds the closing quote directly.
+            let Some(rel) = memchr::memchr(b'"', &bytes[i..]) else {
+                return false;
+            };
+            i += rel;
+            if i > start {
+                non_empty_strings += 1;
+                if non_empty_strings >= waf::MAX_EXTRACTED_FIELDS {
+                    return false;
+                }
+            }
+            i += 1;
+        }};
+    }
+
+    loop {
+        skip_sp!();
+        match st {
+            St::Key => {
+                if i >= len || bytes[i] != b'"' {
+                    return false;
+                }
+                scan_str!();
+                skip_sp!();
+                if i >= len || bytes[i] != b':' {
+                    return false;
+                }
+                i += 1;
+                st = St::Value;
+            }
+            St::Value => {
+                if i >= len {
+                    return false;
+                }
+                match bytes[i] {
+                    b'{' => {
+                        if depth >= waf::MAX_JSON_DEPTH {
+                            return false;
+                        }
+                        i += 1;
+                        skip_sp!();
+                        if i < len && bytes[i] == b'}' {
+                            i += 1;
+                            st = St::After;
+                        } else {
+                            stack[depth] = b'{';
+                            depth += 1;
+                            st = St::Key;
+                        }
+                    }
+                    b'[' => {
+                        if depth >= waf::MAX_JSON_DEPTH {
+                            return false;
+                        }
+                        i += 1;
+                        skip_sp!();
+                        if i < len && bytes[i] == b']' {
+                            i += 1;
+                            st = St::After;
+                        } else {
+                            stack[depth] = b'[';
+                            depth += 1;
+                            st = St::Value;
+                        }
+                    }
+                    b'"' => {
+                        scan_str!();
+                        st = St::After;
+                    }
+                    b't' => {
+                        if bytes.get(i..i + 4) != Some(b"true") {
+                            return false;
+                        }
+                        i += 4;
+                        st = St::After;
+                    }
+                    b'f' => {
+                        if bytes.get(i..i + 5) != Some(b"false") {
+                            return false;
+                        }
+                        i += 5;
+                        st = St::After;
+                    }
+                    b'n' => {
+                        if bytes.get(i..i + 4) != Some(b"null") {
+                            return false;
+                        }
+                        i += 4;
+                        st = St::After;
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        if bytes[i] == b'-' {
+                            i += 1;
+                            if i >= len {
+                                return false;
+                            }
+                        }
+                        let int_start = i;
+                        if bytes[i] == b'0' {
+                            i += 1;
+                        } else if (b'1'..=b'9').contains(&bytes[i]) {
+                            i += 1;
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                        } else {
+                            return false;
+                        }
+                        if i - int_start > 18 {
+                            return false;
+                        }
+                        if i < len && bytes[i] == b'.' {
+                            i += 1;
+                            let frac_start = i;
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                            if i == frac_start || i - frac_start > 18 {
+                                return false;
+                            }
+                        }
+                        if i < len && matches!(bytes[i], b'e' | b'E') {
+                            i += 1;
+                            if i < len && matches!(bytes[i], b'+' | b'-') {
+                                i += 1;
+                            }
+                            let exp_start = i;
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                            if i == exp_start || i - exp_start > 2 {
+                                return false;
+                            }
+                        }
+                        st = St::After;
+                    }
+                    _ => return false,
+                }
+            }
+            St::After => {
+                if depth == 0 {
+                    return i == len;
+                }
+                if i >= len {
+                    return false;
+                }
+                let top = stack[depth - 1];
+                match (top, bytes[i]) {
+                    (b'{', b',') => {
+                        i += 1;
+                        st = St::Key;
+                    }
+                    (b'{', b'}') => {
+                        i += 1;
+                        depth -= 1;
+                    }
+                    (b'[', b',') => {
+                        i += 1;
+                        st = St::Value;
+                    }
+                    (b'[', b']') => {
+                        i += 1;
+                        depth -= 1;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn json_exceeds_depth(bytes: &[u8]) -> bool {
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for &b in bytes {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > waf::MAX_JSON_DEPTH {
+                    return true;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extract_multipart_boundary(ct: &str) -> Option<&str> {
+    for seg in waf::split_header_params(ct).into_iter().skip(1) {
+        let Some((k, v)) = seg.trim().split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("boundary") {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() && v.len() <= 128 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn is_binary_part_ct(ct_line: &str) -> bool {
+    let val = ct_line
+        .split_once(':')
+        .map_or("", |(_, v)| v)
+        .trim()
+        .to_ascii_lowercase();
+    const BIN: &[&str] = &[
+        "image/",
+        "video/",
+        "audio/",
+        "font/",
+        "application/octet-stream",
+        "application/pdf",
+        "application/zip",
+        "application/gzip",
+        "application/wasm",
+        "application/x-tar",
+        "application/vnd.",
+        "application/msword",
+    ];
+    BIN.iter().any(|p| val.starts_with(p))
+}
+
+fn parse_cd_meta(cd_line: &str) -> (String, bool) {
+    let mut name = String::new();
+    let mut has_filename = false;
+    for seg in waf::split_header_params(cd_line).into_iter().skip(1) {
+        let s = seg.trim();
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        let kl = k.trim();
+        if kl.eq_ignore_ascii_case("filename") || kl.eq_ignore_ascii_case("filename*") {
+            has_filename = true;
+        } else if kl.eq_ignore_ascii_case("name") && name.is_empty() {
+            name = v.trim().trim_matches('"').to_owned();
+        }
+    }
+    (name, has_filename)
+}
+
+fn inspect_multipart_body(
+    st: &mut EvalState<'_>,
+    c: &CompiledDefense,
+    ct_header: &str,
+    bytes: &[u8],
+) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Preamble,
+        Headers,
+        Body,
+    }
+    let lim = bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+    let text = String::from_utf8_lossy(&bytes[..lim]);
+    let delim = extract_multipart_boundary(ct_header).map(|b| format!("--{b}"));
+    struct MultipartAcc<'a> {
+        chk_rce: bool,
+        custom_upload_exts: Option<&'a [String]>,
+        headers: Vec<String>,
+        body_buf: String,
+        part_name: String,
+        part_is_file: bool,
+        part_is_binary: bool,
+        inspected_items: usize,
+        overflowed: bool,
+    }
+    impl MultipartAcc<'_> {
+        fn flush_headers(&mut self, st: &mut EvalState<'_>) {
+            for h in self.headers.drain(..) {
+                let hb = h.as_bytes();
+                let cd = hb.len() >= 20 && hb[..20].eq_ignore_ascii_case(b"content-disposition:");
+                let cth = hb.len() >= 13 && hb[..13].eq_ignore_ascii_case(b"content-type:");
+                if !cd && !cth {
+                    continue;
+                }
+                if cd {
+                    let (nm, is_file) = parse_cd_meta(&h);
+                    if !nm.is_empty() {
+                        self.part_name = nm;
+                    }
+                    self.part_is_file |= is_file;
+                    // Always check dangerous upload filenames even past MAX_EXTRACTED_FIELDS so
+                    // padding 128 dummy parts can never bypass `WAF-UPLOAD-001`.
+                    if self.chk_rce
+                        && let Some((fname, _reason)) =
+                            waf::detect_dangerous_multipart_filename_with_exts(
+                                &h,
+                                self.custom_upload_exts,
+                            )
+                        && !st.excluded(
+                            FieldKind::BodyRaw,
+                            "body:multipart_filename",
+                            "rce",
+                            "WAF-UPLOAD-001",
+                        )
+                    {
+                        st.tags.insert("upload");
+                        st.hit(
+                            FieldKind::BodyRaw,
+                            3,
+                            "WAF-UPLOAD-001".into(),
+                            10,
+                            "body:multipart_filename",
+                            &fname,
+                        );
+                    }
+                } else if cth && is_binary_part_ct(&h) {
+                    self.part_is_binary = true;
+                }
+                if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                    self.overflowed = true;
+                    continue;
+                }
+                self.inspected_items += 1;
+                if cd && !self.part_name.is_empty() {
+                    st.inspect(
+                        FieldKind::FormArg,
+                        &format!("multipart_name:{}", self.part_name),
+                        &self.part_name,
+                        CleanMode::Plain,
+                        false,
+                    );
+                }
+                st.inspect(
+                    FieldKind::BodyRaw,
+                    "body:multipart_header",
+                    truncate_utf8(&h, 1024),
+                    CleanMode::Header,
+                    false,
+                );
+            }
+        }
+        fn flush_body(&mut self, st: &mut EvalState<'_>) {
+            if !self.part_is_file && !self.part_is_binary && !self.body_buf.is_empty() {
+                let trimmed = self.body_buf.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                        self.overflowed = true;
+                    } else {
+                        self.inspected_items += 1;
+                        let tgt = if self.part_name.is_empty() {
+                            Cow::Borrowed("multipart:field")
+                        } else {
+                            Cow::Owned(format!("multipart:{}", self.part_name))
+                        };
+                        st.inspect(FieldKind::FormArg, &tgt, trimmed, CleanMode::Plain, false);
+                    }
+                }
+            }
+            self.body_buf.clear();
+        }
+        fn flush(&mut self, state: State, st: &mut EvalState<'_>) {
+            match state {
+                State::Headers => self.flush_headers(st),
+                State::Body => self.flush_body(st),
+                State::Preamble => {}
+            }
+        }
+    }
+
+    let mut state = State::Preamble;
+    let mut acc = MultipartAcc {
+        chk_rce: c.enabled_rulesets.has_bit(1 << 3),
+        custom_upload_exts: c.dangerous_upload_exts.as_deref(),
+        headers: Vec::new(),
+        body_buf: String::new(),
+        part_name: String::new(),
+        part_is_file: false,
+        part_is_binary: false,
+        inspected_items: 0,
+        overflowed: false,
+    };
+
+    let is_multipart_sig_header = |line: &str| {
+        let lb = line.as_bytes();
+        (lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:"))
+            || (lb.len() >= 13 && lb[..13].eq_ignore_ascii_case(b"content-type:"))
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        // RFC 2046 §5.1.1: boundary lines allow only optional linear whitespace (or `--` + LWSP
+        // for the closing delimiter), preventing `--<boundary>--bypass` inside a field value from
+        // prematurely closing the multipart parser and hiding later parts.
+        let boundary_hit = match &delim {
+            Some(d) => line.strip_prefix(d.as_str()).and_then(|rest| {
+                let lwsp = |s: &str| s.bytes().all(|b| matches!(b, b' ' | b'\t'));
+                if lwsp(rest) {
+                    Some(false)
+                } else if rest.strip_prefix("--").is_some_and(lwsp) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }),
+            None if line.starts_with("--") && line.len() >= 4 => {
+                Some(line.ends_with("--") && line.len() >= 6)
+            }
+            None => None,
+        };
+        if let Some(is_closing) = boundary_hit {
+            acc.flush(state, st);
+            acc.part_name.clear();
+            acc.part_is_file = false;
+            acc.part_is_binary = false;
+            if is_closing {
+                state = State::Preamble;
+                break;
+            }
+            state = State::Headers;
+            continue;
+        }
+        match state {
+            State::Preamble => {
+                // Fallback for malformed multipart lacking a valid leading boundary line.
+                let lb = line.as_bytes();
+                if lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:") {
+                    acc.headers
+                        .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                    state = State::Headers;
+                }
+            }
+            State::Headers => {
+                if line.is_empty() {
+                    if acc.headers.is_empty() {
+                        continue;
+                    }
+                    acc.flush_headers(st);
+                    state = State::Body;
+                } else if line.starts_with([' ', '\t']) {
+                    // RFC 5322 folded header continuation up to MAX_FIELD_BYTES (closes folded
+                    // padding + filename="shell.php" bypasses).
+                    if let Some(last) = acc.headers.last_mut()
+                        && last.len() < waf::MAX_FIELD_BYTES
+                    {
+                        last.push(' ');
+                        let rem = waf::MAX_FIELD_BYTES - last.len();
+                        last.push_str(truncate_utf8(line.trim_start(), rem));
+                    }
+                } else if acc.headers.len() < 16 {
+                    acc.headers
+                        .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                } else {
+                    // Never allow >16 dummy part headers to silently drop Content-Disposition or
+                    // Content-Type and bypass WAF-UPLOAD-001.
+                    acc.overflowed = true;
+                    if is_multipart_sig_header(line) && acc.headers.len() < 64 {
+                        acc.headers
+                            .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                    }
+                }
+            }
+            State::Body => {
+                if !acc.part_is_file
+                    && !acc.part_is_binary
+                    && acc.body_buf.len() < waf::MAX_FIELD_BYTES
+                {
+                    if !acc.body_buf.is_empty() {
+                        acc.body_buf.push('\n');
+                    }
+                    let rem = waf::MAX_FIELD_BYTES.saturating_sub(acc.body_buf.len());
+                    acc.body_buf.push_str(truncate_utf8(line, rem));
+                }
+            }
+        }
+    }
+    acc.flush(state, st);
+    if acc.overflowed {
+        st.emit_field_overflow(
+            FieldKind::BodyRaw,
+            "body:multipart",
+            "multipart field count exceeded 128",
+        );
+        st.inspect_raw_windowed(FieldKind::BodyRaw, "body", &text, false);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn evaluate_slow_waf(
+    c: &CompiledDefense,
+    req: &RequestData,
+    raw_uri: Option<&str>,
+    now_unix: u64,
+    v: &mut DefenseVerdict,
+) -> (u32, Option<DefenseAction>, bool) {
+    let (e, has_c) = (BuiltinEngine::global(), !c.custom_rules.is_empty());
+    let mut st = EvalState {
+        c,
+        e,
+        path: &req.path,
+        remote_addr: &req.remote_addr,
+        now_unix,
+        scores: [[0; 8]; 5],
+        custom_scores: Vec::new(),
+        custom_act: None,
+        canary_observe_hit: false,
+        depth_overflow_hit: false,
+        hits: Vec::new(),
+        tags: v.tags,
+    };
+    if let Some(raw) = raw_uri {
+        let rp = raw.split_once('?').map_or(raw, |(p, _)| p);
+        if !rp.is_empty() && rp != req.path {
+            st.inspect(FieldKind::RawUri, "raw_uri", rp, CleanMode::Plain, false);
+        }
+    }
+    st.inspect(FieldKind::Path, "path", &req.path, CleanMode::Plain, false);
+    if !req.query.is_empty()
+        && (has_c || !waf::is_strictly_clean(req.query.as_bytes(), CleanMode::Query, e))
+    {
+        st.inspect_raw_windowed(FieldKind::QueryRaw, "query", &req.query, !has_c);
+        st.inspect_form(
+            req.query.as_bytes(),
+            FieldKind::QueryArg,
+            "arg_name:",
+            "arg:",
+            true,
+        );
+    }
+    let (mut ct_hdr, mut ct_count, chk_scan, mut saw_host_hdr) = (
+        None::<Cow<'_, str>>,
+        0u8,
+        c.enabled_rulesets.has_bit(RulesetMask::SCANNER),
+        false,
+    );
+    req.headers.visit_all_lossy(|name, val| {
+        if name == "content-type" {
+            ct_count = ct_count.saturating_add(1);
+            ct_hdr = Some(val.clone());
+        } else if name == "host" {
+            saw_host_hdr = true;
+        }
+        let val = val.as_ref();
+        if val.is_empty() {
+            return;
+        }
+        let ua_hit = name == "user-agent"
+            && chk_scan
+            && waf::ua_might_be_scanner(val.as_bytes())
+            && waf::is_scanner_ua(val.as_bytes(), e);
+        if ua_hit
+            && !st.excluded(
+                FieldKind::Header,
+                "header:user-agent",
+                "scanner",
+                "WAF-SCANNER-001",
+            )
+        {
+            st.hit(
+                FieldKind::Header,
+                7,
+                "WAF-SCANNER-001".into(),
+                6,
+                "header:user-agent",
+                val,
+            );
+        }
+        if !waf::is_default_inspected_header(name)
+            && !c.extra_headers_lower.iter().any(|h| h == name)
+        {
+            return;
+        }
+        if name == "cookie" {
+            if has_c || !waf::is_strictly_clean(val.as_bytes(), CleanMode::Cookie, e) {
+                let mut cookie_overflow = false;
+                for (seen, part) in val.split(';').enumerate() {
+                    if seen >= waf::MAX_EXTRACTED_FIELDS {
+                        cookie_overflow = true;
+                        break;
+                    }
+                    if let Some((ck, cv)) = part.trim().split_once('=')
+                        && !cv.trim().is_empty()
+                    {
+                        st.inspect_parts(
+                            FieldKind::Cookie,
+                            "cookie:",
+                            ck.trim(),
+                            cv.trim(),
+                            CleanMode::Plain,
+                            false,
+                        );
+                    }
+                }
+                if cookie_overflow {
+                    st.emit_field_overflow(
+                        FieldKind::Cookie,
+                        "cookie",
+                        "cookie count exceeded 128",
+                    );
+                    st.inspect_raw_windowed(FieldKind::Cookie, "cookie", val, false);
+                }
+            }
+        } else {
+            st.inspect_parts(
+                FieldKind::Header,
+                "header:",
+                name,
+                val,
+                CleanMode::Header,
+                false,
+            );
+        }
+    });
+    if !saw_host_hdr && !req.host.is_empty() && c.extra_headers_lower.iter().any(|h| h == "host") {
+        st.inspect_parts(
+            FieldKind::Header,
+            "header:",
+            "host",
+            &req.host,
+            CleanMode::Header,
+            false,
+        );
+    }
+    if let Some(body) = &req.body
+        && !body.bytes.is_empty()
+    {
+        let ct_str = ct_hdr.as_deref().unwrap_or("");
+        let ct = ct_str.trim_ascii_start().as_bytes();
+        let dup_ct = ct_count > 1 || req.headers.count_raw_all("content-type") > 1;
+        let kind = classify_body(c, &req.path, ct, dup_ct);
+        match kind {
+            BodyKind::Skip => {}
+            BodyKind::Json => {
+                let deep = json_exceeds_depth(&body.bytes);
+                if deep {
+                    st.emit_json_depth_overflow();
+                }
+                if has_c
+                    || deep
+                    || !waf::is_strictly_clean(&body.bytes, CleanMode::Json, e)
+                    || !is_valid_shallow_json(&body.bytes)
+                {
+                    let (parsed_ok, field_overflow) = st.inspect_json_stream(&body.bytes);
+                    if field_overflow {
+                        st.emit_field_overflow(
+                            FieldKind::Json,
+                            "json:fields",
+                            "json extracted field count exceeded 128",
+                        );
+                    }
+                    if !parsed_ok || deep || field_overflow {
+                        let cap = body.bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+                        let txt = String::from_utf8_lossy(&body.bytes[..cap]);
+                        st.inspect_raw_windowed(
+                            FieldKind::BodyRaw,
+                            "body",
+                            &txt,
+                            !has_c && !parsed_ok,
+                        );
+                    }
+                }
+            }
+            BodyKind::Form
+                if has_c || !waf::is_strictly_clean(&body.bytes, CleanMode::Query, e) =>
+            {
+                st.inspect_form(
+                    &body.bytes,
+                    FieldKind::FormArg,
+                    "form_name:",
+                    "form:",
+                    false,
+                );
+            }
+            BodyKind::Multipart => {
+                inspect_multipart_body(&mut st, c, ct_str, &body.bytes);
+            }
+            BodyKind::Raw => {
+                let cap = body.bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+                let txt = String::from_utf8_lossy(&body.bytes[..cap]);
+                st.inspect_raw_windowed(FieldKind::BodyRaw, "body", &txt, false);
+            }
+            _ => {}
+        }
+    }
+    let sc = st
+        .scores
+        .iter()
+        .flatten()
+        .copied()
+        .chain(st.custom_scores.iter().map(|(_, s)| *s))
+        .fold(0u32, u32::saturating_add);
+    v.tags = st.tags;
+    if !st.hits.is_empty() {
+        v.details_mut().hits.extend(st.hits);
+    }
+    (sc, st.custom_act, st.canary_observe_hit)
+}
+
+enum CustomMatcher {
+    Empty,
+    Single(regex::Regex),
+    Set(regex::RegexSet),
+}
+
+impl CustomMatcher {
+    #[inline]
+    fn is_match(&self, s: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Single(re) => re.is_match(s),
+            Self::Set(set) => set.is_match(s),
+        }
+    }
+}
+
+/// Compiled fast-path prefilter for `waf.custom_rules` so benign requests stay on
+/// `fast_check_clean` instead of unconditionally dropping to `evaluate_slow_waf`.
+pub(crate) struct CustomFastPrefilter {
+    matcher: CustomMatcher,
+    /// Bitmask of targeted `FieldKind::cat_idx()` categories (0=path, 1=query, 2=header, 3=cookie, 4=body).
+    category_mask: u8,
+    /// Bitmask of compound categories (1=query, 3=cookie, 4=body) targeted by an anchored/boundary rule
+    /// that must fall back to field-splitting when that compound field is non-empty.
+    compound_anchored_mask: u8,
+}
+
+impl CustomFastPrefilter {
+    fn has_anchor_or_boundary(pat: &str) -> bool {
+        let b = pat.as_bytes();
+        let (mut i, mut in_class) = (0usize, false);
+        while i < b.len() {
+            if in_class {
+                match b[i] {
+                    b'\\' => {
+                        i = (i + 2).min(b.len());
+                        continue;
+                    }
+                    b'[' => {
+                        // POSIX class `[:alpha:]` stays balanced; any other `[` inside a class
+                        // (e.g. `[[]foo$` or nested intersection `[a&&[b]]`) conservatively falls
+                        // back so character-class tracking can never hide a trailing anchor.
+                        if b.get(i + 1) == Some(&b':')
+                            && let Some(rel) = b[i + 2..].windows(2).position(|w| w == b":]")
+                        {
+                            i += 4 + rel;
+                            continue;
+                        }
+                        return true;
+                    }
+                    b']' => {
+                        in_class = false;
+                        i += 1;
+                        continue;
+                    }
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            match b[i] {
+                b'\\' => {
+                    if let Some(&next) = b.get(i + 1) {
+                        if matches!(next, b'A' | b'z' | b'Z' | b'b' | b'B' | b'Q') {
+                            return true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                b'(' if b.get(i + 1) == Some(&b'?') => {
+                    // Conservatively treat any verbose-mode (`(?x)`, `(?ix)`, `(?x:...)`) flag
+                    // group as anchored/boundary so `# ... [` comments can never confuse class tracking.
+                    let mut j = i + 2;
+                    while j < b.len() && !matches!(b[j], b':' | b')') {
+                        if b[j] == b'x' {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                }
+                b'[' => {
+                    in_class = true;
+                    i += 1;
+                    if b.get(i) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if b.get(i) == Some(&b']') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'^' | b'$' => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        in_class
+    }
+
+    fn rule_category_mask(targets: &[String]) -> u8 {
+        if targets.is_empty() {
+            return 0x1f;
+        }
+        let mut mask = 0u8;
+        for t in targets {
+            if t == "all" {
+                return 0x1f;
+            } else if t == "path" {
+                mask |= 1 << 0;
+            } else if t == "query" || t.starts_with("arg:") {
+                mask |= 1 << 1;
+            } else if t == "header" || t.starts_with("header:") {
+                mask |= 1 << 2;
+            } else if t == "cookie" {
+                mask |= 1 << 3;
+            } else if t == "body" || t.starts_with("json:") {
+                mask |= 1 << 4;
+            } else {
+                mask |= 0x1f;
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn build(rules: &[waf::CompiledCustomRule]) -> Option<Self> {
+        if rules.is_empty() {
+            return None;
+        }
+        let mut pats = Vec::with_capacity(rules.len());
+        let mut category_mask = 0u8;
+        let mut compound_anchored_mask = 0u8;
+        for r in rules {
+            if r.spec.mode == Some(DefenseMode::Off) || r.spec.sample_percent == 0 {
+                continue;
+            }
+            let cm = Self::rule_category_mask(&r.spec.targets);
+            category_mask |= cm;
+            if Self::has_anchor_or_boundary(&r.spec.pattern) {
+                compound_anchored_mask |= cm & ((1 << 1) | (1 << 3) | (1 << 4));
+            }
+            if r.spec.case_insensitive {
+                pats.push(format!("(?i){}", r.spec.pattern));
+            } else {
+                pats.push(r.spec.pattern.clone());
+            }
+        }
+        if pats.is_empty() {
+            return Some(Self {
+                matcher: CustomMatcher::Empty,
+                category_mask: 0,
+                compound_anchored_mask: 0,
+            });
+        }
+        let matcher = if pats.len() == 1 {
+            let re = regex::RegexBuilder::new(&pats[0])
+                .size_limit(2 << 20)
+                .dfa_size_limit(2 << 20)
+                .build()
+                .ok()?;
+            if re.is_match("") {
+                return None;
+            }
+            CustomMatcher::Single(re)
+        } else {
+            let regex_set = regex::RegexSetBuilder::new(&pats)
+                .size_limit(2 << 20)
+                .dfa_size_limit(2 << 20)
+                .build()
+                .ok()?;
+            if regex_set.is_match("") {
+                return None;
+            }
+            CustomMatcher::Set(regex_set)
+        };
+        Some(Self {
+            matcher,
+            category_mask,
+            compound_anchored_mask,
+        })
+    }
+
+    #[inline(never)]
+    fn check_clean(&self, slice: &[(&[u8], CleanMode)], cats: &[u8]) -> bool {
+        if self.category_mask == 0 {
+            return true;
+        }
+        for i in 0..slice.len() {
+            let cat = cats[i];
+            if (self.category_mask & cat) == 0 {
+                continue;
+            }
+            if (self.compound_anchored_mask & cat) != 0 {
+                return false;
+            }
+            let (bytes, mode) = slice[i];
+            // CleanMode::Header allows '&' and CleanMode::Query allows '&#' (semicolon-less HTML
+            // entities on QueryRaw) which may decode on the slow path; fields > MAX_FIELD_BYTES
+            // use truncation/windowing on the slow path.
+            if bytes.len() > waf::MAX_FIELD_BYTES
+                || (mode == CleanMode::Header && memchr::memchr(b'&', bytes).is_some())
+                || (mode == CleanMode::Query && memchr::memchr(b'#', bytes).is_some())
+            {
+                return false;
+            }
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            if self.matcher.is_match(s) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn has_canary_cookie_candidate(c: &CompiledDefense, req: &RequestData) -> bool {
+    !c.canary_cookie_names.is_empty()
+        && req
+            .headers
+            .iter_all("cookie")
+            .any(|v| v.contains(gossip::CANARY_PREFIX))
+}
+
+#[inline]
+pub(crate) fn fast_check_clean(
+    c: &CompiledDefense,
+    req: &RequestData,
+    raw_uri: Option<&str>,
+) -> bool {
+    if req.headers.has_any_non_utf8() {
+        return false;
+    }
+    if !c.custom_rules.is_empty() && c.custom_prefilter.is_none() {
+        return false;
+    }
+    let mut fields: [std::mem::MaybeUninit<(&[u8], CleanMode)>; 16] =
+        [const { std::mem::MaybeUninit::uninit() }; 16];
+    let mut cats = [0u8; 16];
+    let (mut nf, mut ovf) = (0usize, false);
+    macro_rules! push_f {
+        ($b:expr, $m:expr, $cat:expr) => {
+            if nf < 16 {
+                fields[nf].write(($b, $m));
+                cats[nf] = $cat;
+                nf += 1;
+            } else {
+                ovf = true;
+            }
+        };
+    }
+    let pb = req.path.as_bytes();
+    push_f!(pb, CleanMode::Plain, 1 << 0);
+    if let Some(raw) = raw_uri {
+        let rb = raw.as_bytes();
+        let same = rb.len() >= pb.len()
+            && &rb[..pb.len()] == pb
+            && rb.get(pb.len()).is_none_or(|&x| x == b'?');
+        if !same {
+            let rp = raw.split_once('?').map_or(raw, |(p, _)| p);
+            if !rp.is_empty() {
+                push_f!(rp.as_bytes(), CleanMode::Plain, 1 << 0);
+            }
+        }
+    }
+    if !req.query.is_empty() {
+        push_f!(req.query.as_bytes(), CleanMode::Query, 1 << 1);
+    }
+    let (mut ct_hdr, mut ua_chk, mut saw_host_hdr): (Option<&str>, Option<&[u8]>, bool) =
+        (None, None, false);
+    let (chk_s, has_ex, has_canary) = (
+        c.enabled_rulesets.has_bit(RulesetMask::SCANNER),
+        !c.extra_headers_lower.is_empty(),
+        !c.canary_cookie_names.is_empty(),
+    );
+    req.headers.visit_all(|name, val| {
+        let nb = name.as_bytes();
+        if nb.len() == 4 && name == "host" {
+            saw_host_hdr = true;
+        }
+        if val.is_empty() {
+            if nb.len() == 12 && name == "content-type" {
+                if ct_hdr.is_some() {
+                    ovf = true;
+                }
+                ct_hdr = Some(val);
+            }
+            return;
+        }
+        let m = match (nb.len(), nb.first().copied().unwrap_or(0)) {
+            (6, b'c') if name == "cookie" => {
+                if has_canary && val.contains(gossip::CANARY_PREFIX) {
+                    ovf = true;
+                }
+                Some((CleanMode::Cookie, 1u8 << 3))
+            }
+            (7, b'r') if name == "referer" => Some((CleanMode::Header, 1u8 << 2)),
+            (10, b'u') if name == "user-agent" => {
+                if chk_s {
+                    if ua_chk.is_some() {
+                        ovf = true;
+                    }
+                    ua_chk = Some(val.as_bytes());
+                }
+                Some((CleanMode::Header, 1u8 << 2))
+            }
+            (12, b'c') if name == "content-type" => {
+                if ct_hdr.is_some() {
+                    ovf = true;
+                }
+                ct_hdr = Some(val);
+                Some((CleanMode::Header, 1u8 << 2))
+            }
+            _ if waf::is_default_inspected_header(name)
+                || (has_ex && c.extra_headers_lower.iter().any(|h| h == name)) =>
+            {
+                Some((CleanMode::Header, 1u8 << 2))
+            }
+            _ => None,
+        };
+        if let Some((cm, cat)) = m {
+            push_f!(val.as_bytes(), cm, cat);
+        }
+    });
+    if !saw_host_hdr
+        && !req.host.is_empty()
+        && has_ex
+        && c.extra_headers_lower.iter().any(|h| h == "host")
+    {
+        push_f!(req.host.as_bytes(), CleanMode::Header, 1 << 2);
+    }
+    let mut json_body_check: Option<&[u8]> = None;
+    if !ovf
+        && let Some(body) = &req.body
+        && !body.bytes.is_empty()
+    {
+        match classify_body(
+            c,
+            &req.path,
+            ct_hdr.unwrap_or("").trim_ascii_start().as_bytes(),
+            false,
+        ) {
+            BodyKind::Skip => {}
+            BodyKind::Json => {
+                json_body_check = Some(&body.bytes);
+                push_f!(&body.bytes, CleanMode::Json, 1 << 4);
+            }
+            BodyKind::Form => push_f!(&body.bytes, CleanMode::Query, 1 << 4),
+            BodyKind::Multipart => return false,
+            BodyKind::Raw => push_f!(&body.bytes, CleanMode::Plain, 1 << 4),
+        }
+    }
+    if ovf {
+        return false;
+    }
+    let slice =
+        unsafe { std::slice::from_raw_parts(fields.as_ptr().cast::<(&[u8], CleanMode)>(), nf) };
+    if !waf::fast_scan_request(slice, ua_chk, BuiltinEngine::global()) {
+        return false;
+    }
+    if let Some(jb) = json_body_check
+        && !is_valid_shallow_json(jb)
+    {
+        return false;
+    }
+    if let Some(cp) = &c.custom_prefilter {
+        return cp.check_clean(slice, &cats[..nf]);
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn extract_taint_discriminator(c: &CompiledDefense, req: &RequestData) -> (u64, bool) {
+    match c.policy.taint.key_mode {
+        taint::TaintKeyMode::Ip => (0, false),
+        taint::TaintKeyMode::IpUa => (
+            req.headers
+                .get("user-agent")
+                .filter(|s| !s.is_empty())
+                .map_or(0, taint::discriminator_hash),
+            false,
+        ),
+        taint::TaintKeyMode::IpHeader => (
+            c.key_header_lower
+                .as_deref()
+                .and_then(|h| req.headers.get(h))
+                .filter(|s| !s.is_empty())
+                .map_or(0, taint::discriminator_hash),
+            false,
+        ),
+        taint::TaintKeyMode::Cookie => {
+            if let Some(val) = c
+                .policy
+                .taint
+                .key_cookie
+                .as_deref()
+                .and_then(|ck| req.headers.cookie(ck))
+                .filter(|s| !s.is_empty())
+            {
+                (taint::discriminator_hash(val), true)
+            } else {
+                (0, false)
+            }
+        }
+    }
+}
+
+/// Evaluates L1 defense (zero heap allocations & 32-byte register return on clean requests).
+pub fn evaluate(
+    c: &CompiledDefense,
+    rid: &str,
+    req: &RequestData,
+    raw: Option<&str>,
+    tt: &taint::TaintTable,
+    now: Instant,
+) -> DefenseVerdict {
+    evaluate_inner(c, rid, req, raw, tt, now, 0)
+}
+
+/// Evaluates L1 defense at an explicit Unix timestamp (for deterministic `expiresAt` & canary tests).
+pub fn evaluate_at(
+    c: &CompiledDefense,
+    rid: &str,
+    req: &RequestData,
+    raw: Option<&str>,
+    tt: &taint::TaintTable,
+    now: Instant,
+    now_unix: u64,
+) -> DefenseVerdict {
+    evaluate_inner(c, rid, req, raw, tt, now, now_unix.max(1))
+}
+
+#[inline(always)]
+fn evaluate_inner(
+    c: &CompiledDefense,
+    rid: &str,
+    req: &RequestData,
+    raw: Option<&str>,
+    tt: &taint::TaintTable,
+    now: Instant,
+    now_unix: u64,
+) -> DefenseVerdict {
+    let (mode, scope) = (c.policy.mode, c.policy.taint.scope);
+    let clean = || DefenseVerdict {
+        mode,
+        taint_scope: scope,
+        ..Default::default()
+    };
+    if mode == DefenseMode::Off {
+        return clean();
+    }
+    let mut ip_cache: Option<Option<IpAddr>> = None;
+    if !c.bypass_cidrs.is_empty() {
+        let ip = taint::parse_ip_fast(&req.remote_addr);
+        ip_cache = Some(ip);
+        if ip.is_some_and(|ip| c.is_bypass_ip(ip)) {
+            return clean();
+        }
+    }
+    let inh = c.policy.taint.inherit_gateway_taint;
+    let rec = if c.policy.taint.enabled && !tt.is_empty_for(scope, inh) {
+        let ip = *ip_cache.get_or_insert_with(|| taint::parse_ip_fast(&req.remote_addr));
+        let rh = if scope == taint::TaintScope::Route {
+            taint::route_hash(rid)
+        } else {
+            0
+        };
+        if c.has_composite_taint_key {
+            let (disc, cookie_only) = extract_taint_discriminator(c, req);
+            tt.lookup_composite(ip, disc, cookie_only, rh, scope, inh, now)
+        } else {
+            ip.and_then(|ip| tt.lookup(ip, rh, scope, inh, now))
+        }
+    } else {
+        None
+    };
+    let decoy = c
+        .decoy_index
+        .might_match_req(&req.path, &req.query, &req.headers);
+    let has_waf = !c.enabled_rulesets.is_empty() || !c.custom_rules.is_empty();
+    if !decoy && !has_waf && rec.is_none() && !has_canary_cookie_candidate(c, req) {
+        return clean();
+    }
+    // Note: fast_check_clean already checks `cookie` headers for `CANARY_PREFIX` during its
+    // single linear header scan, avoiding a duplicate `HeaderMap` hash lookup on every request.
+    let fc = !decoy && has_waf && fast_check_clean(c, req, raw);
+    if fc && rec.is_none() {
+        return clean();
+    }
+    evaluate_slow(
+        c, rid, req, raw, tt, now, now_unix, ip_cache, rec, decoy, fc,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_slow(
+    c: &CompiledDefense,
+    rid: &str,
+    req: &RequestData,
+    raw: Option<&str>,
+    tt: &taint::TaintTable,
+    now: Instant,
+    now_unix_hint: u64,
+    mut ip_cache: Option<Option<IpAddr>>,
+    rec: Option<taint::TaintRecord>,
+    decoy: bool,
+    already_clean: bool,
+) -> DefenseVerdict {
+    use deception::DecoyAction as DecA;
+    use taint::{TaintLevel as TL, TaintScope as TS};
+    let mut now_unix_cache = now_unix_hint;
+    let mut get_now_unix = || {
+        if now_unix_cache == 0 {
+            now_unix_cache = gossip::now_unix_secs();
+        }
+        now_unix_cache
+    };
+    let (mode, scope) = (c.policy.mode, c.policy.taint.scope);
+    let mut v = DefenseVerdict {
+        mode,
+        taint_scope: scope,
+        ..Default::default()
+    };
+    if let Some(r) = rec {
+        (v.taint_level, v.taint_boost) = (r.level, r.score.min(50));
+        if r.level >= TL::Trapped {
+            v.was_trapped = true;
+            v.tags.insert("trapped");
+        }
+    }
+    let (mut d_act, mut d_pts) = (None, 0u32);
+    if decoy {
+        // Evaluate ALL matching decoys and take the highest-severity match (never letting an
+        // alphabetically earlier weaker route decoy shadow a locked Gateway decoy or canary).
+        let mut best: Option<&deception::DecoySpec> = None;
+        let mut extra_canary: Option<&str> = None;
+        let mut any_capture = false;
+        let mut max_pts = 0u32;
+        for d in &c.effective_decoys {
+            if d.matches(&req.path, &req.query, &req.headers) {
+                any_capture |= d.capture_credentials;
+                max_pts = max_pts.max(d.taint_points);
+                if extra_canary.is_none()
+                    && let Some(ck) = d.canary_cookie.as_deref()
+                {
+                    extra_canary = Some(ck);
+                }
+                let rank = (
+                    d.action,
+                    d.taint_points,
+                    d.canary_cookie.is_some(),
+                    d.capture_credentials,
+                );
+                let replace = best.is_none_or(|cur| {
+                    rank > (
+                        cur.action,
+                        cur.taint_points,
+                        cur.canary_cookie.is_some(),
+                        cur.capture_credentials,
+                    )
+                });
+                if replace {
+                    best = Some(d);
+                }
+            }
+        }
+        if let Some(d) = best {
+            v.capture_credentials = any_capture;
+            v.tags.insert("decoy");
+            let det = v.details_mut();
+            det.decoy_name = Some(d.name.clone());
+            let sample = truncate_utf8(&req.path, 256).into();
+            det.hits.push(RuleHit {
+                id: format!("DECOY-{}", d.name),
+                ruleset: "decoy".into(),
+                severity: Severity::Critical,
+                score: max_pts,
+                field: "path".into(),
+                sample,
+            });
+            if matches!(
+                d.action,
+                DecA::Decoy | DecA::DecoyAndTaint | DecA::TarpitAndTaint
+            ) {
+                let ts = get_now_unix();
+                let mut reply = d.build_reply_signed(tt.cluster_key(), ts);
+                if d.canary_cookie.is_none()
+                    && let Some(cname) = extra_canary
+                {
+                    let token = gossip::sign_canary_token(tt.cluster_key(), cname, ts);
+                    let hdr = format!("{cname}={token}; Path=/; HttpOnly; SameSite=Lax");
+                    reply.headers.push(("set-cookie".into(), hdr, true));
+                }
+                det.decoy_reply = Some(reply);
+            }
+            (d_pts, d_act) = (max_pts, Some(d.action));
+        }
+    }
+    // Stateless HMAC-signed canary cookie tripwire: tracks attacker across proxy/IP hops
+    // and checks ALL cookie instances (prevents duplicate-cookie shadowing bypass, SEC-5).
+    let mut canary_triggered = false;
+    if d_act.is_none() && has_canary_cookie_candidate(c, req) {
+        let now_unix = get_now_unix();
+        let max_age = c.taint_ttl.as_secs().max(3600);
+        for cname in &c.canary_cookie_names {
+            let mut matched_val: Option<String> = None;
+            if req.headers.any_cookie(cname, |val| {
+                let candidate = val.trim_matches('"');
+                if gossip::verify_canary_token(
+                    tt.cluster_key(),
+                    cname,
+                    candidate,
+                    now_unix,
+                    max_age,
+                ) {
+                    matched_val = Some(truncate_utf8(candidate, 64).into());
+                    true
+                } else {
+                    false
+                }
+            }) {
+                canary_triggered = true;
+                v.was_trapped = true;
+                v.tags.insert("canary");
+                v.tags.insert("trapped");
+                let det = v.details_mut();
+                det.hits.push(RuleHit {
+                    id: "DECOY-CANARY-TRIPWIRE".into(),
+                    ruleset: "decoy".into(),
+                    severity: Severity::Critical,
+                    score: c.policy.taint.trap_score.max(15),
+                    field: format!("cookie:{cname}"),
+                    sample: matched_val.unwrap_or_default(),
+                });
+                break;
+            }
+        }
+    }
+    let has_waf = !c.enabled_rulesets.is_empty() || !c.custom_rules.is_empty();
+    // If decoy/canary did not match (e.g. decoy matched on query arg candidate only), still try
+    // the NEON fast-path before paying full slow-path WAF normalization and `SystemTime::now()`.
+    let clean_now = already_clean
+        || (d_act.is_none() && !canary_triggered && has_waf && fast_check_clean(c, req, raw));
+    let run_waf = d_act.is_none() && !clean_now && has_waf;
+    let (w_sc, c_act, canary_obs) = if run_waf {
+        let now_unix = get_now_unix();
+        evaluate_slow_waf(c, req, raw, now_unix, &mut v)
+    } else {
+        (0, None, false)
+    };
+    v.request_score = w_sc.saturating_add(d_pts);
+    v.effective_score = v.request_score.saturating_add(v.taint_boost);
+    if let Some(det) = v.details.as_mut()
+        && let Some(f) = det.hits.first()
+    {
+        det.primary_field = Some(f.field.clone());
+        det.primary_sample = Some(f.sample.clone());
+    }
+    let th = &c.policy.waf.thresholds;
+    let dec = if let Some(da) = d_act {
+        match da {
+            DecA::Decoy | DecA::DecoyAndTaint => DefenseAction::Decoy,
+            DecA::TarpitAndTaint => DefenseAction::Tarpit,
+            DecA::HoneypotAndTaint => DefenseAction::Honeypot,
+            DecA::Ban => DefenseAction::Block,
+        }
+    } else {
+        // Trapped (not Banned) clean request stays Honeypot, never jumps to Block (BUG-5a).
+        let sa = if v.taint_level == TL::Banned
+            || (th.block > 0 && v.request_score > 0 && v.effective_score >= th.block)
+        {
+            DefenseAction::Block
+        } else if v.was_trapped || (th.honeypot > 0 && v.effective_score >= th.honeypot) {
+            if c.honeypot_backend_key.is_some() {
+                DefenseAction::Honeypot
+            } else if c.policy.deception.tarpit.enabled {
+                DefenseAction::Tarpit
+            } else {
+                DefenseAction::Block
+            }
+        } else if th.forensic_mirror > 0 && v.effective_score >= th.forensic_mirror {
+            DefenseAction::ForensicMirror
+        } else if canary_obs {
+            DefenseAction::Observe
+        } else {
+            DefenseAction::Allow
+        };
+        c_act.map_or(sa, |ca| sa.max(ca))
+    };
+    v.action = dec;
+    v.effective_action = match mode {
+        DefenseMode::Enforce => dec,
+        DefenseMode::Observe if dec != DefenseAction::Allow => DefenseAction::Observe,
+        _ => DefenseAction::Allow,
+    };
+    let write_t = mode == DefenseMode::Enforce
+        && c.policy.taint.enabled
+        && d_act != Some(DecA::Decoy)
+        && (v.request_score > 0 || d_act.is_some() || canary_triggered);
+    if write_t {
+        let ip = *ip_cache.get_or_insert_with(|| taint::parse_ip_fast(&req.remote_addr));
+        let (disc, cookie_only) = if c.has_composite_taint_key {
+            extract_taint_discriminator(c, req)
+        } else {
+            (0, false)
+        };
+        let ml = if canary_triggered && d_act.is_none() && dec != DefenseAction::Block {
+            TL::Trapped
+        } else {
+            match d_act {
+                Some(DecA::Ban) => TL::Banned,
+                Some(_) => TL::Trapped,
+                None if dec == DefenseAction::Block => TL::Banned,
+                None if dec == DefenseAction::Honeypot => TL::Trapped,
+                None => TL::Suspicious,
+            }
+        };
+        let rsn = if canary_triggered {
+            "canary_tripwire".to_owned()
+        } else {
+            v.decoy_name
+                .as_deref()
+                .or_else(|| v.hits.first().map(|h| h.ruleset.as_str()))
+                .unwrap_or("defense")
+                .to_owned()
+        };
+        let rh = if scope == TS::Route {
+            taint::route_hash(rid)
+        } else {
+            0
+        };
+        let t = &c.policy.taint;
+        let add_pts = if canary_triggered && v.request_score == 0 {
+            t.trap_score.max(15)
+        } else {
+            v.request_score
+        };
+        let u = if c.has_composite_taint_key {
+            tt.record_composite(
+                ip,
+                disc,
+                cookie_only,
+                rh,
+                scope,
+                add_pts,
+                ml,
+                t.trap_score,
+                t.ban_score,
+                c.taint_ttl,
+                &rsn,
+                now,
+            )
+        } else if let Some(ip_addr) = ip {
+            tt.record(
+                ip_addr,
+                rh,
+                scope,
+                add_pts,
+                ml,
+                t.trap_score,
+                t.ban_score,
+                c.taint_ttl,
+                &rsn,
+                now,
+            )
+        } else {
+            taint::TaintUpdate::default()
+        };
+        (v.taint_level, v.taint_evicted) = (u.level, u.evicted);
+        if u.should_emit_xdp_ban
+            && t.xdp_ban.enabled
+            && scope == TS::Gateway
+            && !ip.is_some_and(|addr| c.is_no_xdp_ban_ip(addr))
+        {
+            v.should_emit_xdp_ban = true;
+            v.details_mut().xdp_ban_reason = Some(format!("defense:{rsn}"));
+        }
+    }
+    v.forensic_triggered = !v.hits.is_empty() || v.action != DefenseAction::Allow;
+    v
+}
