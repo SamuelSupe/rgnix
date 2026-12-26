@@ -831,9 +831,14 @@ fn build(
                                     policy: policy_values.clone(),
                                 };
                                 // Enforce checkpoint ConfigMap capacity during both preview and
-                                // live reconciliation so oversized plugins never pass preflight
-                                // and then deadlock in UnrecoverablePlugin at runtime.
-                                if let Err(size_err) = candidate.check_size() {
+                                // live reconciliation for new/changed plugins (skipping re-gzip
+                                // when the candidate already matches the durable checkpoint).
+                                let size_check = if durable.as_ref() == Some(&candidate) {
+                                    Ok(())
+                                } else {
+                                    candidate.check_size()
+                                };
+                                if let Err(size_err) = size_check {
                                     history.proposals.remove(&uid);
                                     if !preview {
                                         shared.telemetry.reload_errors.inc();

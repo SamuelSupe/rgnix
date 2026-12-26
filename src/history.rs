@@ -98,6 +98,25 @@ pub fn initial_with_migration(
     // Capture first so the compiled configuration and its durable assets agree.
     Bundle::load(source, compiler, 1)
 }
+fn acquire_lock(lock: &File) -> Result<()> {
+    let fd = lock.as_raw_fd();
+    for attempt in 0..5 {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        anyhow::bail!("history directory already in use");
+    }
+    anyhow::bail!("history directory already in use")
+}
+
 pub fn migrate(
     directory: &Path,
     source: &Path,
@@ -118,10 +137,7 @@ pub fn migrate(
         .write(true)
         .mode(0o600)
         .open(directory.join("lock"))?;
-    ensure!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "history directory already in use"
-    );
+    acquire_lock(&lock)?;
     let mut journal =
         read(directory)?.context("history directory does not contain history.json")?;
     ensure!(
@@ -197,10 +213,7 @@ impl History {
             .write(true)
             .mode(0o600)
             .open(directory.join("lock"))?;
-        ensure!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "history directory already in use"
-        );
+        acquire_lock(&lock)?;
         let existing = read(directory)?;
         let had_existing = existing.is_some();
         let mut journal = existing.unwrap_or_else(|| Journal {

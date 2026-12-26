@@ -133,7 +133,6 @@ pub(crate) fn restore(
     let accepted: Accepted = decode_checkpoint_from_dynamic(map, |a: &mut Accepted, wasm| {
         a.source_b64 = crate::script::encode_base64(&wasm);
     })?;
-    accepted.check_size().ok()?;
     let gateway = find(resources, "Gateway", &options.namespace, &options.name)?;
     (accepted.is_valid_schema()
         && accepted.uid == uid

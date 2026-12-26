@@ -99,7 +99,6 @@ pub(crate) fn restore_indexed(
     let accepted: Accepted = decode_checkpoint_from_configmap(map, |a: &mut Accepted, wasm| {
         a.source_b64 = crate::script::encode_base64(&wasm);
     })?;
-    accepted.check_size().ok()?;
     (accepted.is_valid_schema()
         && accepted.body_policy.validate()
         && super::policy::parse(&accepted.policy).is_ok()

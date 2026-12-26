@@ -206,6 +206,10 @@ spec:
                       maxItems: 16
                       items:
                         type: string
+                    dangerousUploadExts:
+                      type: array
+                      items:
+                        type: string
                     customRules:
                       type: array
                       maxItems: 64
