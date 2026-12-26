@@ -48,41 +48,62 @@ impl BoundedRegex {
         self.compiled.is_match(text)
     }
 
-    /// Apply regex substitution supporting `$1..$9`, `${1}..${9}`, `$0`, and `$$`.
-    /// Returns `None` if the pattern does not match `text`.
-    pub fn replace_first(&self, text: &str, replacement: &str) -> Result<Option<String>> {
-        let Some(captures) = self.compiled.captures(text) else {
-            return Ok(None);
-        };
+    fn render_captures(
+        captures: &Captures<'_>,
+        replacement: &str,
+        encoding: CaptureEncoding,
+    ) -> Result<String> {
         let mut out = String::with_capacity(replacement.len().min(MAX_REWRITE_OUTPUT));
         append_captures(
             &mut out,
-            &captures,
+            captures,
             replacement,
             MAX_REWRITE_OUTPUT,
             "rewrite output exceeds 8 KiB",
-            CaptureEncoding::Raw,
+            encoding,
         )?;
-        Ok(Some(out))
+        Ok(out)
+    }
+
+    fn replace_first_encoded(
+        &self,
+        text: &str,
+        replacement: &str,
+        encoding: CaptureEncoding,
+    ) -> Result<Option<String>> {
+        self.compiled
+            .captures(text)
+            .map(|c| Self::render_captures(&c, replacement, encoding))
+            .transpose()
+    }
+
+    fn replace_first_split_encoded(
+        &self,
+        text: &str,
+        head_repl: &str,
+        query_repl: &str,
+        head_encoding: CaptureEncoding,
+    ) -> Result<Option<(String, String)>> {
+        let Some(captures) = self.compiled.captures(text) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Self::render_captures(&captures, head_repl, head_encoding)?,
+            Self::render_captures(&captures, query_repl, CaptureEncoding::Query)?,
+        )))
+    }
+
+    /// Apply regex substitution supporting `$1..$9`, `${1}..${9}`, `$0`, and `$$`.
+    /// Returns `None` if the pattern does not match `text`.
+    pub fn replace_first(&self, text: &str, replacement: &str) -> Result<Option<String>> {
+        self.replace_first_encoded(text, replacement, CaptureEncoding::Raw)
     }
 
     /// Apply substitution for an external `http(s)://` redirect without a literal `?`
     /// in the template, percent-encoding `?`, `#`, `%`, whitespace, and controls inside
     /// regex captures so decoded path characters cannot inject query/fragment delimiters.
     pub fn replace_first_external(&self, text: &str, replacement: &str) -> Result<Option<String>> {
-        let Some(captures) = self.compiled.captures(text) else {
-            return Ok(None);
-        };
-        let mut out = String::with_capacity(replacement.len().min(MAX_REWRITE_OUTPUT));
-        append_captures(
-            &mut out,
-            &captures,
-            replacement,
-            MAX_REWRITE_OUTPUT,
-            "rewrite output exceeds 8 KiB",
-            CaptureEncoding::ExternalPath,
-        )?;
-        Ok(Some(out))
+        self.replace_first_encoded(text, replacement, CaptureEncoding::ExternalPath)
     }
 
     /// Apply split path + query substitution for external `http(s)://` redirects,
@@ -93,28 +114,12 @@ impl BoundedRegex {
         prefix_repl: &str,
         query_repl: &str,
     ) -> Result<Option<(String, String)>> {
-        let Some(captures) = self.compiled.captures(text) else {
-            return Ok(None);
-        };
-        let mut prefix_out = String::with_capacity(prefix_repl.len().min(MAX_REWRITE_OUTPUT));
-        append_captures(
-            &mut prefix_out,
-            &captures,
+        self.replace_first_split_encoded(
+            text,
             prefix_repl,
-            MAX_REWRITE_OUTPUT,
-            "rewrite output exceeds 8 KiB",
-            CaptureEncoding::ExternalPath,
-        )?;
-        let mut query_out = String::with_capacity(query_repl.len().min(MAX_REWRITE_OUTPUT));
-        append_captures(
-            &mut query_out,
-            &captures,
             query_repl,
-            MAX_REWRITE_OUTPUT,
-            "rewrite output exceeds 8 KiB",
-            CaptureEncoding::Query,
-        )?;
-        Ok(Some((prefix_out, query_out)))
+            CaptureEncoding::ExternalPath,
+        )
     }
 
     /// Apply split path + query substitution in a single regex match (`CE-14`),
@@ -125,28 +130,7 @@ impl BoundedRegex {
         path_repl: &str,
         query_repl: &str,
     ) -> Result<Option<(String, String)>> {
-        let Some(captures) = self.compiled.captures(text) else {
-            return Ok(None);
-        };
-        let mut path_out = String::with_capacity(path_repl.len().min(MAX_REWRITE_OUTPUT));
-        append_captures(
-            &mut path_out,
-            &captures,
-            path_repl,
-            MAX_REWRITE_OUTPUT,
-            "rewrite output exceeds 8 KiB",
-            CaptureEncoding::Raw,
-        )?;
-        let mut query_out = String::with_capacity(query_repl.len().min(MAX_REWRITE_OUTPUT));
-        append_captures(
-            &mut query_out,
-            &captures,
-            query_repl,
-            MAX_REWRITE_OUTPUT,
-            "rewrite output exceeds 8 KiB",
-            CaptureEncoding::Query,
-        )?;
-        Ok(Some((path_out, query_out)))
+        self.replace_first_split_encoded(text, path_repl, query_repl, CaptureEncoding::Raw)
     }
 
     /// Replace all non-overlapping matches inside `text` with `replacement` (for RGL `str.regex_replace`).

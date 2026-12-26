@@ -2,7 +2,30 @@ pub mod jwt;
 pub mod mtls;
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+#[inline]
+pub(crate) fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
+pub(crate) fn env_clamped<T: FromStr + Ord>(var: &str, default: T, min: T, max: T) -> T {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+        .map(|n| n.clamp(min, max))
+        .unwrap_or(default)
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Security {

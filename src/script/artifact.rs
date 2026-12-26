@@ -52,6 +52,35 @@ impl Default for ArtifactPolicy {
     }
 }
 
+fn host_entry_has_explicit_port(entry: &str) -> bool {
+    entry.rsplit_once(':').is_some_and(|(h, p)| {
+        !h.contains(':') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+    }) || (entry.starts_with('[') && entry.contains("]:"))
+}
+
+fn url_matches_host_pattern(url: &Url, pattern: &str, allow_wildcard: bool) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    let default_port = url.port_or_known_default() == Some(443);
+    let host_port = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.clone(),
+    };
+    let allowed = pattern.trim().to_ascii_lowercase();
+    if allow_wildcard && let Some(suffix) = allowed.strip_prefix("*.") {
+        return !suffix.is_empty()
+            && default_port
+            && (host == suffix || host.ends_with(&format!(".{suffix}")));
+    }
+    if host_entry_has_explicit_port(&allowed) {
+        host_port == allowed || (default_port && format!("{host}:443") == allowed)
+    } else {
+        default_port && host == allowed
+    }
+}
+
 impl ArtifactPolicy {
     pub fn allow_all_for_tests(cache_dir: Option<PathBuf>, allowed_hosts: Vec<String>) -> Self {
         Self {
@@ -96,33 +125,11 @@ impl ArtifactPolicy {
             parsed.url.username().is_empty() && parsed.url.password().is_none(),
             "artifact URL cannot embed credentials"
         );
-        let host = parsed
-            .url
-            .host_str()
-            .context("artifact URL missing host")?
-            .to_ascii_lowercase();
-        let default_port = parsed.url.port_or_known_default() == Some(443);
-        let host_port = match parsed.url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.clone(),
-        };
-        let host_ok = self.allowed_hosts.iter().any(|allowed| {
-            let allowed = allowed.trim().to_ascii_lowercase();
-            if let Some(suffix) = allowed.strip_prefix("*.") {
-                !suffix.is_empty()
-                    && default_port
-                    && (host == suffix || host.ends_with(&format!(".{suffix}")))
-            } else {
-                let has_explicit_port = allowed.rsplit_once(':').is_some_and(|(h, p)| {
-                    !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty()
-                }) || (allowed.starts_with('[') && allowed.contains("]:"));
-                if has_explicit_port {
-                    host_port == allowed || (default_port && format!("{host}:443") == allowed)
-                } else {
-                    default_port && host == allowed
-                }
-            }
-        });
+        ensure!(parsed.url.host_str().is_some(), "artifact URL missing host");
+        let host_ok = self
+            .allowed_hosts
+            .iter()
+            .any(|allowed| url_matches_host_pattern(&parsed.url, allowed, true));
         ensure!(
             !raw.contains('\\'),
             "artifact URL cannot contain backslashes"
@@ -739,6 +746,46 @@ pub(crate) fn companion_sig_url(url: &Url) -> String {
     sig.to_string()
 }
 
+fn no_proxy_entry_matches(
+    host_lower: &str,
+    host_ip: Option<std::net::IpAddr>,
+    port: Option<u16>,
+    entry: &str,
+) -> bool {
+    if entry == "*" {
+        return true;
+    }
+    let entry_lower = entry.to_ascii_lowercase();
+    if let (Some(ip), Ok(net)) = (host_ip, entry_lower.parse::<ipnet::IpNet>()) {
+        return net.contains(&ip);
+    }
+    let (e_host, e_port) = if let Some(rest) = entry_lower.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let p = tail.strip_prefix(':').and_then(|s| {
+                (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| s.parse::<u16>().ok())
+                    .flatten()
+            });
+            (h, p)
+        } else {
+            (entry_lower.as_str(), None)
+        }
+    } else if let Some((h, p)) = entry_lower.rsplit_once(':')
+        && !h.contains(':')
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && !p.is_empty()
+    {
+        (h, p.parse::<u16>().ok())
+    } else {
+        (entry_lower.as_str(), None)
+    };
+    if e_port.is_some() && e_port != port {
+        return false;
+    }
+    let e_host = e_host.trim_matches(['[', ']']).trim_start_matches('.');
+    !e_host.is_empty() && (host_lower == e_host || host_lower.ends_with(&format!(".{e_host}")))
+}
+
 fn uses_env_https_proxy(url: &Url) -> bool {
     let has_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
@@ -750,33 +797,17 @@ fn uses_env_https_proxy(url: &Url) -> bool {
         return false;
     };
     let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_ip = host_lower.parse::<std::net::IpAddr>().ok();
     let port = url.port_or_known_default();
     for var in ["NO_PROXY", "no_proxy"] {
-        if let Ok(raw) = std::env::var(var) {
-            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if entry == "*" {
-                    return false;
-                }
-                let entry_lower = entry.to_ascii_lowercase();
-                let (e_host, e_port) = if let Some((h, p)) = entry_lower.rsplit_once(':')
-                    && !h.contains(':')
-                    && p.bytes().all(|b| b.is_ascii_digit())
-                    && !p.is_empty()
-                {
-                    (h, p.parse::<u16>().ok())
-                } else {
-                    (entry_lower.as_str(), None)
-                };
-                if e_port.is_some() && e_port != port {
-                    continue;
-                }
-                let e_host = e_host.trim_matches(['[', ']']).trim_start_matches('.');
-                if !e_host.is_empty()
-                    && (host_lower == e_host || host_lower.ends_with(&format!(".{e_host}")))
-                {
-                    return false;
-                }
-            }
+        if let Ok(raw) = std::env::var(var)
+            && raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|entry| no_proxy_entry_matches(&host_lower, host_ip, port, entry))
+        {
+            return false;
         }
     }
     true
@@ -1249,30 +1280,7 @@ fn matches_trusted_realm_entry(realm_url: &Url, entry: &str) -> bool {
             || (rp.starts_with(ep)
                 && (ep.ends_with('/') || rp.as_bytes().get(ep.len()) == Some(&b'/')));
     }
-    let Some(host) = realm_url.host_str() else {
-        return false;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let default_port = realm_url.port_or_known_default() == Some(443);
-    let host_port = match realm_url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.clone(),
-    };
-    let allowed = entry.to_ascii_lowercase();
-    if let Some(suffix) = allowed.strip_prefix("*.") {
-        !suffix.is_empty()
-            && default_port
-            && (host == suffix || host.ends_with(&format!(".{suffix}")))
-    } else {
-        let has_explicit_port = allowed.rsplit_once(':').is_some_and(|(h, p)| {
-            !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty()
-        }) || (allowed.starts_with('[') && allowed.contains("]:"));
-        if has_explicit_port {
-            host_port == allowed || (default_port && format!("{host}:443") == allowed)
-        } else {
-            default_port && host == allowed
-        }
-    }
+    url_matches_host_pattern(realm_url, entry, true)
 }
 
 #[cfg(test)]
@@ -1617,21 +1625,18 @@ pub fn parse_dockerconfigjson(bytes: &[u8], artifact_url: &str) -> Result<PullAu
             .or_else(|| trimmed.strip_prefix("http://"))
             .unwrap_or(&trimmed);
         let candidate_host = candidate.split('/').next().unwrap_or("");
-        let candidate_has_port = candidate_host.rsplit_once(':').is_some_and(|(h, p)| {
-            !h.contains(':') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
-        }) || (candidate_host.starts_with('[')
-            && candidate_host.contains("]:"));
-        if candidate_has_port {
-            if candidate_host == host_port
-                || (default_port && candidate_host == format!("{host}:443"))
-            {
-                return true;
-            }
-        } else if default_port && candidate_host == host {
+        if url_matches_host_pattern(&target_url, candidate_host, false) {
             return true;
         }
-        let docker_hub =
-            |h: &str| matches!(h, "index.docker.io" | "registry-1.docker.io" | "docker.io");
+        let docker_hub = |h: &str| {
+            matches!(
+                h,
+                "index.docker.io"
+                    | "registry-1.docker.io"
+                    | "docker.io"
+                    | "registry.hub.docker.com"
+            )
+        };
         default_port && docker_hub(candidate_host) && docker_hub(&host)
     };
 
@@ -1996,40 +2001,31 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn oci_download_follows_https_blob_redirect_without_leaking_auth_and_uses_custom_ca()
-    -> Result<()> {
-        use hyper::{Request, Response, service::service_fn};
-        use hyper_util::rt::TokioIo;
-        use openssl::ssl::{SslAcceptor, SslMethod};
-        use tokio::net::TcpListener;
-
-        let (cert, key, _) =
-            crate::certificates::test_self_signed("127.0.0.1", &[], &["127.0.0.1"], 1);
-
-        let dir = tempfile::tempdir()?;
-        let ca_path = dir.path().join("ca.pem");
-        std::fs::write(&ca_path, cert.to_pem()?)?;
-
-        let make_acceptor = || -> Result<SslAcceptor> {
-            let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
-            b.set_certificate(&cert)?;
-            b.set_private_key(&key)?;
-            Ok(b.build())
-        };
-
-        let wasm = crate::script::compile("function on_request() return route.pass() end")?;
-        let (sha, hex) = parse_sha256_hex(&format!("{:x}", Sha256::digest(&wasm)))?;
-
-        // Secondary CDN server (different port -> different origin): verifies NO Authorization header leaked.
-        let cdn_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let cdn_addr = cdn_listener.local_addr()?;
-        let cdn_acceptor = make_acceptor()?;
-        let cdn_wasm = wasm.clone();
-        let cdn_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = cdn_listener.accept().await {
-                let acceptor = cdn_acceptor.clone();
-                let body = cdn_wasm.clone();
+    async fn spawn_test_tls_server<F>(
+        cert: &openssl::x509::X509,
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        handler: F,
+    ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>
+    where
+        F: Fn(
+                hyper::Request<hyper::body::Incoming>,
+            ) -> hyper::Response<http_body_util::Full<bytes::Bytes>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let mut b =
+            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
+        b.set_certificate(cert)?;
+        b.set_private_key(key)?;
+        let acceptor = b.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let handler = handler.clone();
                 tokio::spawn(async move {
                     if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
                         && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
@@ -2041,23 +2037,10 @@ mod tests {
                     {
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(
-                                TokioIo::new(tls),
-                                service_fn(move |req: Request<hyper::body::Incoming>| {
-                                    let body = body.clone();
-                                    async move {
-                                        assert!(
-                                            req.headers().get(http::header::AUTHORIZATION).is_none(),
-                                            "registry Authorization header leaked across redirect origin"
-                                        );
-                                        Ok::<_, std::convert::Infallible>(
-                                            Response::builder()
-                                                .status(200)
-                                                .body(http_body_util::Full::new(bytes::Bytes::from(
-                                                    body,
-                                                )))
-                                                .unwrap(),
-                                        )
-                                    }
+                                hyper_util::rt::TokioIo::new(tls),
+                                hyper::service::service_fn(move |req| {
+                                    let handler = handler.clone();
+                                    async move { Ok::<_, std::convert::Infallible>(handler(req)) }
                                 }),
                             )
                             .await;
@@ -2065,11 +2048,36 @@ mod tests {
                 });
             }
         });
+        Ok((addr, task))
+    }
 
-        // Primary OCI registry server: verifies Bearer auth on manifest + blob, returns 307 to CDN.
-        let reg_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let reg_addr = reg_listener.local_addr()?;
-        let reg_acceptor = make_acceptor()?;
+    #[tokio::test]
+    async fn oci_download_follows_https_blob_redirect_without_leaking_auth_and_uses_custom_ca()
+    -> Result<()> {
+        use hyper::Response;
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("127.0.0.1", &[], &["127.0.0.1"], 1);
+        let dir = tempfile::tempdir()?;
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, cert.to_pem()?)?;
+        let wasm = crate::script::compile("function on_request() return route.pass() end")?;
+        let (sha, hex) = parse_sha256_hex(&format!("{:x}", Sha256::digest(&wasm)))?;
+
+        let cdn_wasm = wasm.clone();
+        let (cdn_addr, cdn_task) = spawn_test_tls_server(&cert, &key, move |req| {
+            assert!(
+                req.headers().get(http::header::AUTHORIZATION).is_none(),
+                "registry Authorization header leaked across redirect origin"
+            );
+            Response::builder()
+                .status(200)
+                .body(http_body_util::Full::new(bytes::Bytes::from(
+                    cdn_wasm.clone(),
+                )))
+                .unwrap()
+        })
+        .await?;
+
         let manifest = serde_json::json!({
             "schemaVersion": 2,
             "layers": [{
@@ -2080,62 +2088,30 @@ mod tests {
         })
         .to_string();
         let cdn_blob_url = format!("https://{cdn_addr}/presigned/blob?sig=xyz");
-        let reg_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = reg_listener.accept().await {
-                let acceptor = reg_acceptor.clone();
-                let manifest = manifest.clone();
-                let cdn_blob_url = cdn_blob_url.clone();
-                tokio::spawn(async move {
-                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
-                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
-                            ssl,
-                            stream,
-                            Duration::from_secs(5),
-                        )
-                        .await
-                    {
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                TokioIo::new(tls),
-                                service_fn(move |req: Request<hyper::body::Incoming>| {
-                                    let manifest = manifest.clone();
-                                    let cdn_blob_url = cdn_blob_url.clone();
-                                    async move {
-                                        assert_eq!(
-                                            req.headers()
-                                                .get(http::header::AUTHORIZATION)
-                                                .and_then(|v| v.to_str().ok()),
-                                            Some("Bearer reg-secret")
-                                        );
-                                        let resp = if req.uri().path().contains("/manifests/") {
-                                            Response::builder()
-                                                .status(200)
-                                                .header(
-                                                    "content-type",
-                                                    "application/vnd.oci.image.manifest.v1+json",
-                                                )
-                                                .body(http_body_util::Full::new(
-                                                    bytes::Bytes::from(manifest),
-                                                ))
-                                                .unwrap()
-                                        } else {
-                                            Response::builder()
-                                                .status(307)
-                                                .header("location", cdn_blob_url)
-                                                .body(
-                                                    http_body_util::Full::new(bytes::Bytes::new()),
-                                                )
-                                                .unwrap()
-                                        };
-                                        Ok::<_, std::convert::Infallible>(resp)
-                                    }
-                                }),
-                            )
-                            .await;
-                    }
-                });
+        let (reg_addr, reg_task) = spawn_test_tls_server(&cert, &key, move |req| {
+            assert_eq!(
+                req.headers()
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer reg-secret")
+            );
+            if req.uri().path().contains("/manifests/") {
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                        manifest.clone(),
+                    )))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(307)
+                    .header("location", cdn_blob_url.clone())
+                    .body(http_body_util::Full::new(bytes::Bytes::new()))
+                    .unwrap()
             }
-        });
+        })
+        .await?;
 
         let store = ArtifactStore::new();
         let policy = ArtifactPolicy {
@@ -2170,12 +2146,10 @@ mod tests {
             ..ArtifactPolicy::default()
         };
         let ghcr_reg = Url::parse("https://ghcr.io/v2/myorg/router/manifests/sha256:00").unwrap();
-        // Same-origin token realm must succeed even though policy only has `oci://ghcr.io/myorg/`.
         assert!(
             validate_oci_auth_realm_with(&ghcr_reg, "https://ghcr.io/token", &ghcr_policy, &[])
                 .is_ok()
         );
-        // Untrusted third-party & metadata realms must be rejected.
         assert!(
             validate_oci_auth_realm_with(
                 &ghcr_reg,
@@ -2195,7 +2169,6 @@ mod tests {
             .is_err()
         );
 
-        // Built-in Docker Hub cross-host token realm works under `oci://registry-1.docker.io/org/`.
         let dh_policy = ArtifactPolicy {
             allowed_registries: vec!["oci://registry-1.docker.io/library/".into()],
             ..ArtifactPolicy::default()
@@ -2207,7 +2180,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Enterprise cross-host OAuth realm allowed & trusted for credentials when configured.
         let extra = vec!["auth.corp.internal".to_owned()];
         let corp_realm = Url::parse("https://auth.corp.internal/oauth/token").unwrap();
         assert!(
@@ -2216,7 +2188,6 @@ mod tests {
         );
         assert!(realm_trusted_for_auth_with(&ghcr_reg, &corp_realm, &extra));
 
-        // Companion `.sig` must be inserted on the URL path BEFORE presigned query params.
         let presigned = Url::parse(
             "https://bucket.s3.amazonaws.com/plugins/router.wasm?X-Amz-Signature=abc&X-Amz-Expires=300",
         )
@@ -2230,35 +2201,47 @@ mod tests {
             companion_sig_url(&plain),
             "https://cdn.example.com/plugins/router.wasm.sig"
         );
+
+        // NO_PROXY CIDR & IPv6-bracketed port matching.
+        let ip_v4 = Some("10.96.5.10".parse().unwrap());
+        assert!(no_proxy_entry_matches(
+            "10.96.5.10",
+            ip_v4,
+            Some(443),
+            "10.96.0.0/12"
+        ));
+        assert!(!no_proxy_entry_matches(
+            "10.96.5.10",
+            ip_v4,
+            Some(443),
+            "10.244.0.0/16"
+        ));
+        let ip_v6 = Some("fd00::1".parse().unwrap());
+        assert!(no_proxy_entry_matches(
+            "fd00::1",
+            ip_v6,
+            Some(443),
+            "[fd00::1]:443"
+        ));
+        assert!(!no_proxy_entry_matches(
+            "fd00::1",
+            ip_v6,
+            Some(8443),
+            "[fd00::1]:443"
+        ));
     }
 
     #[tokio::test]
     async fn oci_bearer_exchange_under_oci_prefix_and_https_redirect_following() -> Result<()> {
-        use hyper::{Request, Response, service::service_fn};
-        use hyper_util::rt::TokioIo;
-        use openssl::ssl::{SslAcceptor, SslMethod};
-        use tokio::net::TcpListener;
-
+        use hyper::Response;
         let (cert, key, _) =
             crate::certificates::test_self_signed("127.0.0.1", &[], &["127.0.0.1"], 1);
         let dir = tempfile::tempdir()?;
         let ca_path = dir.path().join("ca.pem");
         std::fs::write(&ca_path, cert.to_pem()?)?;
-
-        let make_acceptor = || -> Result<SslAcceptor> {
-            let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
-            b.set_certificate(&cert)?;
-            b.set_private_key(&key)?;
-            Ok(b.build())
-        };
-
         let wasm = crate::script::compile("function on_request() return route.pass() end")?;
         let (sha, hex) = parse_sha256_hex(&format!("{:x}", Sha256::digest(&wasm)))?;
 
-        // 1. OCI server returning 401 Bearer realm="https://<reg_addr>/token" under `oci://<reg_addr>/org/`.
-        let reg_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let reg_addr = reg_listener.local_addr()?;
-        let reg_acceptor = make_acceptor()?;
         let manifest = serde_json::json!({
             "schemaVersion": 2,
             "layers": [{
@@ -2269,78 +2252,53 @@ mod tests {
         })
         .to_string();
         let reg_wasm = wasm.clone();
-        let reg_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = reg_listener.accept().await {
-                let acceptor = reg_acceptor.clone();
-                let manifest = manifest.clone();
-                let body = reg_wasm.clone();
-                tokio::spawn(async move {
-                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
-                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
-                            ssl,
-                            stream,
-                            Duration::from_secs(5),
+        let reg_addr_cell = Arc::new(std::sync::OnceLock::<std::net::SocketAddr>::new());
+        let reg_addr_for_srv = reg_addr_cell.clone();
+        let (reg_addr, reg_task) = spawn_test_tls_server(&cert, &key, move |req| {
+            let path = req.uri().path();
+            let auth = req
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if path == "/token" {
+                Response::builder()
+                    .status(200)
+                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                        r#"{"token":"exchanged-tok"}"#,
+                    )))
+                    .unwrap()
+            } else if path.contains("/manifests/") {
+                if auth != Some("Bearer exchanged-tok") {
+                    let addr = reg_addr_for_srv.get().unwrap();
+                    Response::builder()
+                        .status(401)
+                        .header(
+                            "www-authenticate",
+                            format!(
+                                "Bearer realm=\"https://{addr}/token\",service=\"reg\",scope=\"repository:org/router:pull\""
+                            ),
                         )
-                        .await
-                    {
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                TokioIo::new(tls),
-                                service_fn(move |req: Request<hyper::body::Incoming>| {
-                                    let manifest = manifest.clone();
-                                    let body = body.clone();
-                                    async move {
-                                        let path = req.uri().path();
-                                        let auth = req
-                                            .headers()
-                                            .get(http::header::AUTHORIZATION)
-                                            .and_then(|v| v.to_str().ok());
-                                        let resp = if path == "/token" {
-                                            Response::builder()
-                                                .status(200)
-                                                .body(http_body_util::Full::new(
-                                                    bytes::Bytes::from(r#"{"token":"exchanged-tok"}"#),
-                                                ))
-                                                .unwrap()
-                                        } else if path.contains("/manifests/") {
-                                            if auth != Some("Bearer exchanged-tok") {
-                                                Response::builder()
-                                                    .status(401)
-                                                    .header(
-                                                        "www-authenticate",
-                                                        format!(
-                                                            "Bearer realm=\"https://{reg_addr}/token\",service=\"reg\",scope=\"repository:org/router:pull\""
-                                                        ),
-                                                    )
-                                                    .body(http_body_util::Full::new(
-                                                        bytes::Bytes::new(),
-                                                    ))
-                                                    .unwrap()
-                                            } else {
-                                                Response::builder()
-                                                    .status(200)
-                                                    .body(http_body_util::Full::new(
-                                                        bytes::Bytes::from(manifest),
-                                                    ))
-                                                    .unwrap()
-                                            }
-                                        } else {
-                                            Response::builder()
-                                                .status(200)
-                                                .body(http_body_util::Full::new(
-                                                    bytes::Bytes::from(body),
-                                                ))
-                                                .unwrap()
-                                        };
-                                        Ok::<_, std::convert::Infallible>(resp)
-                                    }
-                                }),
-                            )
-                            .await;
-                    }
-                });
+                        .body(http_body_util::Full::new(bytes::Bytes::new()))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(200)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(
+                            manifest.clone(),
+                        )))
+                        .unwrap()
+                }
+            } else {
+                Response::builder()
+                    .status(200)
+                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                        reg_wasm.clone(),
+                    )))
+                    .unwrap()
             }
-        });
+        })
+        .await?;
+        let _ = reg_addr_cell.set(reg_addr);
 
         let store = ArtifactStore::new();
         let oci_policy = ArtifactPolicy {
@@ -2366,93 +2324,30 @@ mod tests {
         reg_task.abort();
         assert_eq!(oci_bytes, wasm);
 
-        // 2. HTTPS 302 redirect across origins must succeed and strip Authorization header.
-        let cdn_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let cdn_addr = cdn_listener.local_addr()?;
-        let cdn_acceptor = make_acceptor()?;
         let cdn_wasm = wasm.clone();
-        let cdn_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = cdn_listener.accept().await {
-                let acceptor = cdn_acceptor.clone();
-                let body = cdn_wasm.clone();
-                tokio::spawn(async move {
-                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
-                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
-                            ssl,
-                            stream,
-                            Duration::from_secs(5),
-                        )
-                        .await
-                    {
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                TokioIo::new(tls),
-                                service_fn(move |req: Request<hyper::body::Incoming>| {
-                                    let body = body.clone();
-                                    async move {
-                                        assert!(
-                                            req.headers()
-                                                .get(http::header::AUTHORIZATION)
-                                                .is_none(),
-                                            "HTTPS redirect leaked Authorization across origins"
-                                        );
-                                        Ok::<_, std::convert::Infallible>(
-                                            Response::builder()
-                                                .status(200)
-                                                .body(http_body_util::Full::new(
-                                                    bytes::Bytes::from(body),
-                                                ))
-                                                .unwrap(),
-                                        )
-                                    }
-                                }),
-                            )
-                            .await;
-                    }
-                });
-            }
-        });
+        let (cdn_addr, cdn_task) = spawn_test_tls_server(&cert, &key, move |req| {
+            assert!(
+                req.headers().get(http::header::AUTHORIZATION).is_none(),
+                "HTTPS redirect leaked Authorization across origins"
+            );
+            Response::builder()
+                .status(200)
+                .body(http_body_util::Full::new(bytes::Bytes::from(
+                    cdn_wasm.clone(),
+                )))
+                .unwrap()
+        })
+        .await?;
 
-        let rel_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let rel_addr = rel_listener.local_addr()?;
-        let rel_acceptor = make_acceptor()?;
         let target_url = format!("https://{cdn_addr}/objects/router.wasm");
-        let rel_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = rel_listener.accept().await {
-                let acceptor = rel_acceptor.clone();
-                let target_url = target_url.clone();
-                tokio::spawn(async move {
-                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
-                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
-                            ssl,
-                            stream,
-                            Duration::from_secs(5),
-                        )
-                        .await
-                    {
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                TokioIo::new(tls),
-                                service_fn(move |_req: Request<hyper::body::Incoming>| {
-                                    let target_url = target_url.clone();
-                                    async move {
-                                        Ok::<_, std::convert::Infallible>(
-                                            Response::builder()
-                                                .status(302)
-                                                .header("location", target_url)
-                                                .body(
-                                                    http_body_util::Full::new(bytes::Bytes::new()),
-                                                )
-                                                .unwrap(),
-                                        )
-                                    }
-                                }),
-                            )
-                            .await;
-                    }
-                });
-            }
-        });
+        let (rel_addr, rel_task) = spawn_test_tls_server(&cert, &key, move |_req| {
+            Response::builder()
+                .status(302)
+                .header("location", target_url.clone())
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .unwrap()
+        })
+        .await?;
 
         let https_policy = ArtifactPolicy {
             allowed_hosts: vec![rel_addr.to_string(), cdn_addr.to_string()],

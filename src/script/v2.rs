@@ -1,9 +1,10 @@
 use super::{
     Decision, HeaderOp, Host, MAX_HOST_BYTES_V2, ReplySpec, effective_cookie_find,
     effective_header_count, effective_header_nth_bytes, effective_resp_header_count,
-    effective_resp_header_nth_bytes, fast::query_arg_fast, validate_header_edit_for,
-    validate_rewrite_uri,
+    effective_resp_header_nth_bytes, fast::query_arg_fast, validate_and_normalize_path,
+    validate_header_edit_for, validate_rewrite_uri,
 };
+use crate::defense::{gossip::hmac_sha256_any_key, waf::truncate_utf8};
 use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
@@ -11,34 +12,6 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::collections::BTreeMap;
 use wasmtime::{Caller, Engine, Linker, Memory};
-
-/// General arbitrary-key-length RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero heap allocation,
-/// avoids OpenSSL EVP `PKey::hmac` + `Signer::new` heap allocations on every v2 host call).
-#[inline]
-fn hmac_sha256_any_key(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
 
 pub const MODULE: &str = "rgnix_v2";
 const BASE_HOST_FUEL: u64 = 20;
@@ -650,8 +623,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> Result<i32> {
             caller.data().request_phase()?;
             let raw = read_guest_str(&mut caller, ptr, len, 8192)?;
-            validate_rewrite_uri(&raw, true)?;
-            let value = crate::proxy::normalized_decoded_path(&raw)?;
+            let value = validate_and_normalize_path(&raw)?;
             charge_fuel(&mut caller, value.len(), 0)?;
             caller
                 .data_mut()
@@ -995,11 +967,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             let raw = read_guest_bytes(&mut caller, msg_ptr, msg_len, 4096)?;
             let host = caller.data_mut();
             let text = String::from_utf8_lossy(&raw);
-            let mut end = text.len().min(MAX_PLUGIN_LOG_BYTES);
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let sanitized: String = text[..end]
+            let sanitized: String = truncate_utf8(&text, MAX_PLUGIN_LOG_BYTES)
                 .chars()
                 .map(|c| if c.is_control() && c != ' ' { ' ' } else { c })
                 .collect();
@@ -1089,15 +1057,191 @@ pub fn make_legacy_response_map(headers: &http::HeaderMap) -> BTreeMap<String, S
 }
 
 #[cfg(test)]
+pub(crate) struct V2TestModule<'a> {
+    pub imports: Vec<(
+        &'a str,
+        &'a str,
+        &'a [wasm_encoder::ValType],
+        &'a [wasm_encoder::ValType],
+    )>,
+    pub export_memory: bool,
+    pub mem_max: Option<u64>,
+    pub tables: Vec<(u64, Option<u64>, wasm_encoder::RefType)>,
+    pub global_i32: Option<i32>,
+    pub start_body: Option<Vec<wasm_encoder::Instruction<'static>>>,
+    pub passive_elem_fn: Option<u32>,
+    pub passive_data: Option<&'a [u8]>,
+    pub active_data: Option<&'a [u8]>,
+    pub body: Vec<wasm_encoder::Instruction<'static>>,
+    pub resp_body: Option<Vec<wasm_encoder::Instruction<'static>>>,
+}
+
+#[cfg(test)]
+impl Default for V2TestModule<'_> {
+    fn default() -> Self {
+        Self {
+            imports: Vec::new(),
+            export_memory: true,
+            mem_max: Some(4),
+            tables: Vec::new(),
+            global_i32: None,
+            start_body: None,
+            passive_elem_fn: None,
+            passive_data: None,
+            active_data: None,
+            body: Vec::new(),
+            resp_body: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl V2TestModule<'_> {
+    pub fn build(self) -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection, ElementSection,
+            Elements, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+            GlobalSection, GlobalType, ImportSection, Instruction as I, MemorySection, MemoryType,
+            Module as WasmModule, StartSection, TableSection, TableType, TypeSection, ValType,
+        };
+        let mut m = WasmModule::new();
+        let mut types = TypeSection::new();
+        for (_, _, params, results) in &self.imports {
+            types
+                .ty()
+                .function(params.iter().copied(), results.iter().copied());
+        }
+        let req_ty = self.imports.len() as u32;
+        types.ty().function([], [ValType::I32]);
+        let start_ty = req_ty + 1;
+        if self.start_body.is_some() {
+            types.ty().function([], []);
+        }
+        m.section(&types);
+
+        if !self.imports.is_empty() {
+            let mut imps = ImportSection::new();
+            for (i, (md, name, _, _)) in self.imports.iter().enumerate() {
+                imps.import(md, name, EntityType::Function(i as u32));
+            }
+            m.section(&imps);
+        }
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(req_ty);
+        if self.resp_body.is_some() {
+            funcs.function(req_ty);
+        }
+        if self.start_body.is_some() {
+            funcs.function(start_ty);
+        }
+        m.section(&funcs);
+
+        if !self.tables.is_empty() {
+            let mut tbls = TableSection::new();
+            for &(minimum, maximum, element_type) in &self.tables {
+                tbls.table(TableType {
+                    element_type,
+                    table64: false,
+                    minimum,
+                    maximum,
+                    shared: false,
+                });
+            }
+            m.section(&tbls);
+        }
+
+        let mut mem = MemorySection::new();
+        mem.memory(MemoryType {
+            minimum: 1,
+            maximum: self.mem_max,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mem);
+
+        if let Some(init) = self.global_i32 {
+            let mut globals = GlobalSection::new();
+            globals.global(
+                GlobalType {
+                    val_type: ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &ConstExpr::i32_const(init),
+            );
+            m.section(&globals);
+        }
+
+        let req_idx = self.imports.len() as u32;
+        let mut exps = ExportSection::new();
+        if self.export_memory {
+            exps.export("memory", ExportKind::Memory, 0);
+        }
+        exps.export("on_request", ExportKind::Func, req_idx);
+        if self.resp_body.is_some() {
+            exps.export("on_response", ExportKind::Func, req_idx + 1);
+        }
+        m.section(&exps);
+
+        if self.start_body.is_some() {
+            let start_idx = req_idx + 1 + u32::from(self.resp_body.is_some());
+            m.section(&StartSection {
+                function_index: start_idx,
+            });
+        }
+        if let Some(fn_idx) = self.passive_elem_fn {
+            let mut elems = ElementSection::new();
+            elems.passive(Elements::Functions([fn_idx].as_slice().into()));
+            m.section(&elems);
+        }
+        if self.passive_data.is_some() {
+            m.section(&DataCountSection { count: 1 });
+        }
+
+        let mut code = CodeSection::new();
+        let encode_fn = |insns: &[I<'static>]| {
+            let mut f = Function::new([]);
+            for ins in insns {
+                f.instruction(ins);
+            }
+            f.instruction(&I::End);
+            f
+        };
+        code.function(&encode_fn(&self.body));
+        if let Some(resp) = &self.resp_body {
+            code.function(&encode_fn(resp));
+        }
+        if let Some(start) = &self.start_body {
+            code.function(&encode_fn(start));
+        }
+        m.section(&code);
+
+        if self.active_data.is_some() || self.passive_data.is_some() {
+            let mut ds = DataSection::new();
+            if let Some(d) = self.active_data {
+                ds.active(0, &ConstExpr::i32_const(0), d.iter().copied());
+            }
+            if let Some(d) = self.passive_data {
+                ds.passive(d.iter().copied());
+            }
+            m.section(&ds);
+        }
+        m.section(&CustomSection {
+            name: "rgnix.abi".into(),
+            data: b"2".as_slice().into(),
+        });
+        m.finish()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::script::{Compiler, PluginAbi, PluginConfig, RequestData, RequestHeaders};
     use std::sync::Arc;
-    use wasm_encoder::{
-        CodeSection, ConstExpr, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
-        Function, FunctionSection, ImportSection, Instruction as I, MemorySection, MemoryType,
-        Module as WasmModule, RefType, TableSection, TableType, TypeSection, ValType,
-    };
+    use wasm_encoder::{Instruction as I, RefType, ValType};
 
     fn build_v2_module(
         imports: &[(&str, &str, Vec<ValType>, Vec<ValType>)],
@@ -1106,90 +1250,18 @@ mod tests {
         req_body: Vec<I<'static>>,
         resp_body: Option<Vec<I<'static>>>,
     ) -> Vec<u8> {
-        let mut module = WasmModule::new();
-        let mut types = TypeSection::new();
-        for (_, _, params, results) in imports {
-            types.ty().function(params.clone(), results.clone());
+        V2TestModule {
+            imports: imports
+                .iter()
+                .map(|(m, n, p, r)| (*m, *n, p.as_slice(), r.as_slice()))
+                .collect(),
+            tables: tables.to_vec(),
+            active_data: (!data.is_empty()).then_some(data),
+            body: req_body,
+            resp_body,
+            ..Default::default()
         }
-        let fn_type_idx = imports.len() as u32;
-        types.ty().function([], [ValType::I32]);
-        module.section(&types);
-
-        if !imports.is_empty() {
-            let mut imp_sec = ImportSection::new();
-            for (idx, (m, name, _, _)) in imports.iter().enumerate() {
-                imp_sec.import(m, name, EntityType::Function(idx as u32));
-            }
-            module.section(&imp_sec);
-        }
-
-        let mut functions = FunctionSection::new();
-        functions.function(fn_type_idx);
-        if resp_body.is_some() {
-            functions.function(fn_type_idx);
-        }
-        module.section(&functions);
-
-        if !tables.is_empty() {
-            let mut table_sec = TableSection::new();
-            for &(initial, maximum, et) in tables {
-                table_sec.table(TableType {
-                    element_type: et,
-                    table64: false,
-                    minimum: initial,
-                    maximum,
-                    shared: false,
-                });
-            }
-            module.section(&table_sec);
-        }
-
-        let mut mem = MemorySection::new();
-        mem.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(4),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
-        });
-        module.section(&mem);
-
-        let mut exports = ExportSection::new();
-        exports.export("memory", ExportKind::Memory, 0);
-        exports.export("on_request", ExportKind::Func, imports.len() as u32);
-        if resp_body.is_some() {
-            exports.export("on_response", ExportKind::Func, imports.len() as u32 + 1);
-        }
-        module.section(&exports);
-
-        let mut code = CodeSection::new();
-        let mut f_req = Function::new([]);
-        for ins in &req_body {
-            f_req.instruction(ins);
-        }
-        f_req.instruction(&I::End);
-        code.function(&f_req);
-        if let Some(resp) = resp_body {
-            let mut f_resp = Function::new([]);
-            for ins in &resp {
-                f_resp.instruction(ins);
-            }
-            f_resp.instruction(&I::End);
-            code.function(&f_resp);
-        }
-        module.section(&code);
-
-        if !data.is_empty() {
-            let mut ds = DataSection::new();
-            ds.active(0, &ConstExpr::i32_const(0), data.iter().copied());
-            module.section(&ds);
-        }
-
-        module.section(&CustomSection {
-            name: "rgnix.abi".into(),
-            data: b"2".as_slice().into(),
-        });
-        module.finish()
+        .build()
     }
 
     #[test]
@@ -1581,56 +1653,13 @@ mod tests {
     #[test]
     fn worker_reuse_pool_resets_unexported_globals_memory_and_discards_traps_or_growth()
     -> Result<()> {
-        use wasm_encoder::{BlockType, GlobalSection, GlobalType, MemArg};
+        use wasm_encoder::{BlockType, MemArg};
 
         let compiler = Compiler::for_runtime(2)?;
         // Module with an UNEXPORTED mutable i32 global (initialized to 7) and 1 page initial memory (mem[0]=7).
         // If query == "grow": calls memory.grow(5) (>256KiB) -> must discard Store on return.
         // If query == "trap": executes unreachable -> must discard Store cleanly.
         // Otherwise: checks mem[0]==7, global0==7, mem_size==1, then dirties mem[0]=99, global0=99, returns Pass.
-        let mut module = WasmModule::new();
-        let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I32]); // 0: decide_pass / on_request
-        types
-            .ty()
-            .function([ValType::I32, ValType::I32], [ValType::I64]); // 1: req_meta
-        module.section(&types);
-
-        let mut imports = ImportSection::new();
-        imports.import(MODULE, "decide_pass", EntityType::Function(0));
-        imports.import(MODULE, "req_meta", EntityType::Function(1));
-        module.section(&imports);
-
-        let mut functions = FunctionSection::new();
-        functions.function(0);
-        module.section(&functions);
-
-        let mut mem = MemorySection::new();
-        mem.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(16),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
-        });
-        module.section(&mem);
-
-        let mut globals = GlobalSection::new();
-        globals.global(
-            GlobalType {
-                val_type: ValType::I32,
-                mutable: true,
-                shared: false,
-            },
-            &ConstExpr::i32_const(7),
-        );
-        module.section(&globals);
-
-        let mut exports = ExportSection::new();
-        exports.export("memory", ExportKind::Memory, 0);
-        exports.export("on_request", ExportKind::Func, 2);
-        module.section(&exports);
-
         let addr0 = MemArg {
             offset: 0,
             align: 0,
@@ -1641,78 +1670,79 @@ mod tests {
             align: 0,
             memory_index: 0,
         };
-        let mut func = Function::new([]);
-        for ins in [
-            // Verify mem[0] == 7, global0 == 7, memory.size == 1 (else trap!).
-            I::I32Const(0),
-            I::I32Load8U(addr0),
-            I::I32Const(7),
-            I::I32Ne,
-            I::If(BlockType::Empty),
-            I::Unreachable,
-            I::End,
-            I::GlobalGet(0),
-            I::I32Const(7),
-            I::I32Ne,
-            I::If(BlockType::Empty),
-            I::Unreachable,
-            I::End,
-            I::MemorySize(0),
-            I::I32Const(1),
-            I::I32Ne,
-            I::If(BlockType::Empty),
-            I::Unreachable,
-            I::End,
-            // Read req_meta into offset 256 -> byte 13..15 is query len; query[0] == 't' or 'g'
-            I::I32Const(256),
-            I::I32Const(256),
-            I::Call(1),
-            I::Drop,
-            // Dirty both linear memory and unexported mutable global!
-            I::I32Const(0),
-            I::I32Const(99),
-            I::I32Store8(addr0),
-            I::I32Const(99),
-            I::GlobalSet(0),
-            // Branch on first byte of query at offset 256+19 if query len > 0
-            I::I32Const(0),
-            I::I32Load16U(addr_qlen),
-            I::If(BlockType::Empty),
-            I::I32Const(256 + 19),
-            I::I32Load8U(addr0),
-            I::I32Const(i32::from(b't')),
-            I::I32Eq,
-            I::If(BlockType::Empty),
-            I::Unreachable,
-            I::End,
-            I::I32Const(256 + 19),
-            I::I32Load8U(addr0),
-            I::I32Const(i32::from(b'g')),
-            I::I32Eq,
-            I::If(BlockType::Empty),
-            I::I32Const(5),
-            I::MemoryGrow(0),
-            I::Drop,
-            I::End,
-            I::End,
-            I::Call(0),
-            I::End,
-        ] {
-            func.instruction(&ins);
+        let wasm = V2TestModule {
+            imports: vec![
+                (MODULE, "decide_pass", &[], &[ValType::I32]),
+                (
+                    MODULE,
+                    "req_meta",
+                    &[ValType::I32, ValType::I32],
+                    &[ValType::I64],
+                ),
+            ],
+            mem_max: Some(16),
+            global_i32: Some(7),
+            active_data: Some(&[7u8]),
+            body: vec![
+                // Verify mem[0] == 7, global0 == 7, memory.size == 1 (else trap!).
+                I::I32Const(0),
+                I::I32Load8U(addr0),
+                I::I32Const(7),
+                I::I32Ne,
+                I::If(BlockType::Empty),
+                I::Unreachable,
+                I::End,
+                I::GlobalGet(0),
+                I::I32Const(7),
+                I::I32Ne,
+                I::If(BlockType::Empty),
+                I::Unreachable,
+                I::End,
+                I::MemorySize(0),
+                I::I32Const(1),
+                I::I32Ne,
+                I::If(BlockType::Empty),
+                I::Unreachable,
+                I::End,
+                // Read req_meta into offset 256 -> byte 13..15 is query len; query[0] == 't' or 'g'
+                I::I32Const(256),
+                I::I32Const(256),
+                I::Call(1),
+                I::Drop,
+                // Dirty both linear memory and unexported mutable global!
+                I::I32Const(0),
+                I::I32Const(99),
+                I::I32Store8(addr0),
+                I::I32Const(99),
+                I::GlobalSet(0),
+                // Branch on first byte of query at offset 256+19 if query len > 0
+                I::I32Const(0),
+                I::I32Load16U(addr_qlen),
+                I::If(BlockType::Empty),
+                I::I32Const(256 + 19),
+                I::I32Load8U(addr0),
+                I::I32Const(i32::from(b't')),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+                I::Unreachable,
+                I::End,
+                I::I32Const(256 + 19),
+                I::I32Load8U(addr0),
+                I::I32Const(i32::from(b'g')),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+                I::I32Const(5),
+                I::MemoryGrow(0),
+                I::Drop,
+                I::End,
+                I::End,
+                I::Call(0),
+            ],
+            ..Default::default()
         }
-        let mut code = CodeSection::new();
-        code.function(&func);
-        module.section(&code);
+        .build();
 
-        let mut ds = DataSection::new();
-        ds.active(0, &ConstExpr::i32_const(0), [7u8]);
-        module.section(&ds);
-        module.section(&CustomSection {
-            name: "rgnix.abi".into(),
-            data: b"2".as_slice().into(),
-        });
-
-        let script = compiler.from_bytes(&module.finish(), true)?;
+        let script = compiler.from_bytes(&wasm, true)?;
         assert!(script.reuse_template.is_some());
 
         for i in 0..20 {

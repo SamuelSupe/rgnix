@@ -5,7 +5,7 @@ use super::taint::{IpKey, MAX_TAINT_TTL, TaintLevel, TaintScope, TaintTable};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::Path,
     sync::{Arc, RwLock},
@@ -15,11 +15,16 @@ use tokio::{net::UdpSocket, sync::mpsc};
 
 pub const DEFAULT_GOSSIP_PORT: u16 = 9443;
 pub const GOSSIP_PACKET_LEN: usize = 96;
+pub const GOSSIP_V1_PACKET_LEN: usize = 88;
 const GOSSIP_BODY_LEN: usize = 64;
+const GOSSIP_V1_BODY_LEN: usize = 56;
 const GOSSIP_MAGIC: [u8; 4] = *b"RGT2";
+const GOSSIP_V1_MAGIC: [u8; 4] = *b"RGT1";
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
 const REPLAY_WINDOW_SECS: u64 = MAX_CLOCK_SKEW_SECS * 2 + 5;
 const MAX_REPLAY_ORIGINS: usize = 4096;
+const MAX_LEGACY_REPLAY_ENTRIES: usize = 4096;
+const LEGACY_PEER_TTL: Duration = Duration::from_secs(600);
 const REPLAY_SEQ_WINDOW: u64 = 256;
 const GOSSIP_CHANNEL_CAP: usize = 2048;
 const MAX_INVALID_PER_SRC_PER_SEC: u32 = 200;
@@ -31,13 +36,32 @@ pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     hmac_sha256_slices(key, &[msg])
 }
 
+/// Arbitrary-key-length RFC 2104 HMAC-SHA256 (zero heap allocation, shared with Wasm v2 host ABI).
+#[inline]
+pub(crate) fn hmac_sha256_any_key(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    hmac_sha256_block(&key_block, &[msg])
+}
+
 /// Multi-slice RFC 2104 HMAC-SHA256 (avoids temporary heap `format!` allocations).
 fn hmac_sha256_slices(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    key_block[..32].copy_from_slice(key);
+    hmac_sha256_block(&key_block, parts)
+}
+
+#[inline]
+fn hmac_sha256_block(key_block: &[u8; 64], parts: &[&[u8]]) -> [u8; 32] {
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for (i, &k) in key.iter().enumerate() {
-        ipad[i] ^= k;
-        opad[i] ^= k;
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
     }
     let mut inner = Sha256::new();
     inner.update(ipad);
@@ -77,11 +101,9 @@ pub fn now_unix_secs() -> u64 {
 pub fn load_cluster_secret(path: &Path) -> Result<[u8; 32]> {
     let raw = crate::controls::read_bounded(path, 4098)
         .with_context(|| format!("read defense cluster secret {}", path.display()))?;
-    let trimmed = std::str::from_utf8(&raw).map(str::trim).unwrap_or_default();
-    let bytes = if !trimmed.is_empty() {
-        trimmed.as_bytes()
-    } else {
-        raw.as_slice()
+    let bytes = match std::str::from_utf8(&raw) {
+        Ok(text) => text.trim().as_bytes(),
+        Err(_) => raw.as_slice(),
     };
     ensure!(
         (32..=4096).contains(&bytes.len()),
@@ -226,27 +248,7 @@ pub enum GossipEvent {
     ClearAll,
 }
 
-pub fn encode_packet(
-    secret: &[u8; 32],
-    origin_id: u64,
-    ts_unix: u64,
-    event: GossipEvent,
-) -> [u8; GOSSIP_PACKET_LEN] {
-    encode_packet_with_seq(secret, origin_id, 1, ts_unix, event)
-}
-
-pub fn encode_packet_with_seq(
-    secret: &[u8; 32],
-    origin_id: u64,
-    seq: u64,
-    ts_unix: u64,
-    event: GossipEvent,
-) -> [u8; GOSSIP_PACKET_LEN] {
-    let mut buf = [0u8; GOSSIP_PACKET_LEN];
-    buf[0..4].copy_from_slice(&GOSSIP_MAGIC);
-    buf[4..12].copy_from_slice(&ts_unix.to_be_bytes());
-    buf[12..20].copy_from_slice(&origin_id.to_be_bytes());
-    buf[20..28].copy_from_slice(&seq.to_be_bytes());
+fn encode_event_payload(dst: &mut [u8; 36], event: GossipEvent) {
     let (op, scope, level, score, ttl_secs, route_hash, ip_opt, disc) = match event {
         GossipEvent::Record {
             scope,
@@ -272,27 +274,119 @@ pub fn encode_packet_with_seq(
         },
         GossipEvent::ClearAll => (4u8, 0, 0, 0, 0, 0, None, 0),
     };
-    buf[28] = op;
-    buf[29] = scope;
-    buf[30] = level;
+    dst[0] = op;
+    dst[1] = scope;
+    dst[2] = level;
     if let Some(ip) = ip_opt {
         match ip {
             IpKey::V4(v4) => {
-                buf[31] = 4;
-                buf[48..52].copy_from_slice(&v4.to_be_bytes());
+                dst[3] = 4;
+                dst[20..24].copy_from_slice(&v4.to_be_bytes());
             }
             IpKey::V6Prefix64(p64) => {
-                buf[31] = 6;
-                buf[48..56].copy_from_slice(&p64.to_be_bytes());
+                dst[3] = 6;
+                dst[20..28].copy_from_slice(&p64.to_be_bytes());
             }
         }
     }
-    buf[32..36].copy_from_slice(&score.to_be_bytes());
-    buf[36..40].copy_from_slice(&ttl_secs.to_be_bytes());
-    buf[40..48].copy_from_slice(&route_hash.to_be_bytes());
-    buf[56..64].copy_from_slice(&disc.to_be_bytes());
+    dst[4..8].copy_from_slice(&score.to_be_bytes());
+    dst[8..12].copy_from_slice(&ttl_secs.to_be_bytes());
+    dst[12..20].copy_from_slice(&route_hash.to_be_bytes());
+    dst[28..36].copy_from_slice(&disc.to_be_bytes());
+}
+
+fn decode_event_payload(src: &[u8; 36]) -> std::result::Result<GossipEvent, DecodeError> {
+    let scope = match src[1] {
+        0 => TaintScope::Gateway,
+        1 => TaintScope::Route,
+        _ => return Err(DecodeError::Malformed),
+    };
+    let level = match src[2] {
+        0 => TaintLevel::None,
+        1 => TaintLevel::Suspicious,
+        2 => TaintLevel::Trapped,
+        3 => TaintLevel::Banned,
+        _ => return Err(DecodeError::Malformed),
+    };
+    let ip = match src[3] {
+        0 => None,
+        4 => Some(IpKey::V4(u32::from_be_bytes(
+            src[20..24].try_into().unwrap(),
+        ))),
+        6 => Some(IpKey::V6Prefix64(u64::from_be_bytes(
+            src[20..28].try_into().unwrap(),
+        ))),
+        _ => return Err(DecodeError::Malformed),
+    };
+    let score = u32::from_be_bytes(src[4..8].try_into().unwrap());
+    let ttl_secs = u32::from_be_bytes(src[8..12].try_into().unwrap());
+    let route_hash = u64::from_be_bytes(src[12..20].try_into().unwrap());
+    let disc = u64::from_be_bytes(src[28..36].try_into().unwrap());
+    match src[0] {
+        1 => Ok(GossipEvent::Record {
+            scope,
+            route_hash,
+            ip: ip.ok_or(DecodeError::Malformed)?,
+            disc,
+            level,
+            score,
+            ttl_secs,
+        }),
+        2 => Ok(GossipEvent::ClearIp {
+            ip: ip.ok_or(DecodeError::Malformed)?,
+            route_hash: None,
+        }),
+        3 => Ok(GossipEvent::ClearIp {
+            ip: ip.ok_or(DecodeError::Malformed)?,
+            route_hash: Some(route_hash),
+        }),
+        4 => Ok(GossipEvent::ClearAll),
+        _ => Err(DecodeError::Malformed),
+    }
+}
+
+pub fn encode_packet(
+    secret: &[u8; 32],
+    origin_id: u64,
+    ts_unix: u64,
+    event: GossipEvent,
+) -> [u8; GOSSIP_PACKET_LEN] {
+    encode_packet_with_seq(secret, origin_id, 1, ts_unix, event)
+}
+
+pub fn encode_packet_with_seq(
+    secret: &[u8; 32],
+    origin_id: u64,
+    seq: u64,
+    ts_unix: u64,
+    event: GossipEvent,
+) -> [u8; GOSSIP_PACKET_LEN] {
+    let mut buf = [0u8; GOSSIP_PACKET_LEN];
+    buf[0..4].copy_from_slice(&GOSSIP_MAGIC);
+    buf[4..12].copy_from_slice(&ts_unix.to_be_bytes());
+    buf[12..20].copy_from_slice(&origin_id.to_be_bytes());
+    buf[20..28].copy_from_slice(&seq.to_be_bytes());
+    encode_event_payload((&mut buf[28..64]).try_into().unwrap(), event);
     let mac = hmac_sha256(secret, &buf[..GOSSIP_BODY_LEN]);
     buf[GOSSIP_BODY_LEN..GOSSIP_PACKET_LEN].copy_from_slice(&mac);
+    buf
+}
+
+/// Encodes a legacy `RGT1` (88-byte) gossip packet compatible with `v2.1.0`/`v2.1.1` peers
+/// during mixed-version rolling upgrades.
+pub fn encode_packet_v1(
+    secret: &[u8; 32],
+    origin_id: u64,
+    ts_unix: u64,
+    event: GossipEvent,
+) -> [u8; GOSSIP_V1_PACKET_LEN] {
+    let mut buf = [0u8; GOSSIP_V1_PACKET_LEN];
+    buf[0..4].copy_from_slice(&GOSSIP_V1_MAGIC);
+    buf[4..12].copy_from_slice(&ts_unix.to_be_bytes());
+    buf[12..20].copy_from_slice(&origin_id.to_be_bytes());
+    encode_event_payload((&mut buf[20..56]).try_into().unwrap(), event);
+    let mac = hmac_sha256(secret, &buf[..GOSSIP_V1_BODY_LEN]);
+    buf[GOSSIP_V1_BODY_LEN..GOSSIP_V1_PACKET_LEN].copy_from_slice(&mac);
     buf
 }
 
@@ -310,6 +404,14 @@ pub struct DecodedPacket {
     pub seq: u64,
     pub ts_unix: u64,
     pub event: GossipEvent,
+    legacy_mac: Option<[u8; 32]>,
+}
+
+impl DecodedPacket {
+    #[inline]
+    pub fn is_legacy_v1(&self) -> bool {
+        self.legacy_mac.is_some()
+    }
 }
 
 pub fn decode_packet(
@@ -321,17 +423,23 @@ pub fn decode_packet(
     decode_packet_with_meta(secret, local_origin, now_unix, raw).map(|d| d.event)
 }
 
+/// Decodes an authenticated `RGT2` (96B) or legacy `RGT1` (88B, v2.1.0/v2.1.1 rolling-upgrade)
+/// gossip packet.
 pub fn decode_packet_with_meta(
     secret: &[u8; 32],
     local_origin: u64,
     now_unix: u64,
     raw: &[u8],
 ) -> std::result::Result<DecodedPacket, DecodeError> {
-    if raw.len() != GOSSIP_PACKET_LEN || raw[0..4] != GOSSIP_MAGIC {
+    let (body_len, is_v2) = if raw.len() == GOSSIP_PACKET_LEN && raw[0..4] == GOSSIP_MAGIC {
+        (GOSSIP_BODY_LEN, true)
+    } else if raw.len() == GOSSIP_V1_PACKET_LEN && raw[0..4] == GOSSIP_V1_MAGIC {
+        (GOSSIP_V1_BODY_LEN, false)
+    } else {
         return Err(DecodeError::Malformed);
-    }
-    let expected = hmac_sha256(secret, &raw[..GOSSIP_BODY_LEN]);
-    if !ct_eq(&raw[GOSSIP_BODY_LEN..GOSSIP_PACKET_LEN], &expected) {
+    };
+    let expected = hmac_sha256(secret, &raw[..body_len]);
+    if !ct_eq(&raw[body_len..], &expected) {
         return Err(DecodeError::InvalidMac);
     }
     let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
@@ -342,63 +450,22 @@ pub fn decode_packet_with_meta(
     if origin == local_origin {
         return Err(DecodeError::SelfOrigin);
     }
-    let seq = u64::from_be_bytes(raw[20..28].try_into().unwrap());
-    if seq == 0 {
-        return Err(DecodeError::Malformed);
-    }
-    let op = raw[28];
-    let scope = match raw[29] {
-        0 => TaintScope::Gateway,
-        1 => TaintScope::Route,
-        _ => return Err(DecodeError::Malformed),
+    let (seq, payload_slice, legacy_mac) = if is_v2 {
+        let seq = u64::from_be_bytes(raw[20..28].try_into().unwrap());
+        if seq == 0 {
+            return Err(DecodeError::Malformed);
+        }
+        (seq, &raw[28..64], None)
+    } else {
+        (0, &raw[20..56], Some(expected))
     };
-    let level = match raw[30] {
-        0 => TaintLevel::None,
-        1 => TaintLevel::Suspicious,
-        2 => TaintLevel::Trapped,
-        3 => TaintLevel::Banned,
-        _ => return Err(DecodeError::Malformed),
-    };
-    let ip = match raw[31] {
-        0 => None,
-        4 => Some(IpKey::V4(u32::from_be_bytes(
-            raw[48..52].try_into().unwrap(),
-        ))),
-        6 => Some(IpKey::V6Prefix64(u64::from_be_bytes(
-            raw[48..56].try_into().unwrap(),
-        ))),
-        _ => return Err(DecodeError::Malformed),
-    };
-    let score = u32::from_be_bytes(raw[32..36].try_into().unwrap());
-    let ttl_secs = u32::from_be_bytes(raw[36..40].try_into().unwrap());
-    let route_hash = u64::from_be_bytes(raw[40..48].try_into().unwrap());
-    let disc = u64::from_be_bytes(raw[56..64].try_into().unwrap());
-    let event = match op {
-        1 => GossipEvent::Record {
-            scope,
-            route_hash,
-            ip: ip.ok_or(DecodeError::Malformed)?,
-            disc,
-            level,
-            score,
-            ttl_secs,
-        },
-        2 => GossipEvent::ClearIp {
-            ip: ip.ok_or(DecodeError::Malformed)?,
-            route_hash: None,
-        },
-        3 => GossipEvent::ClearIp {
-            ip: ip.ok_or(DecodeError::Malformed)?,
-            route_hash: Some(route_hash),
-        },
-        4 => GossipEvent::ClearAll,
-        _ => return Err(DecodeError::Malformed),
-    };
+    let event = decode_event_payload(payload_slice.try_into().unwrap())?;
     Ok(DecodedPacket {
         origin_id: origin,
         seq,
         ts_unix: ts,
         event,
+        legacy_mac,
     })
 }
 
@@ -669,13 +736,15 @@ impl OriginReplayWindow {
     }
 }
 
-/// Per-origin monotonic sliding-window replay filter preventing captured `ClearAll`/`ClearIp`/`Record`
-/// gossip datagrams from being replayed even under sustained high packet volume, while allowing
-/// multiple distinct operations within the same second via monotonic per-origin sequence numbers.
+/// Per-origin monotonic sliding-window replay filter for `RGT2` plus bounded MAC-digest
+/// replay filter for legacy `RGT1` (`v2.1.0`/`v2.1.1`) packets during mixed-version rolling upgrades.
 pub struct GossipReplayCache {
     origins: HashMap<u64, OriginReplayWindow>,
+    legacy_seen: HashMap<[u8; 32], Instant>,
+    legacy_order: VecDeque<([u8; 32], Instant)>,
     window: Duration,
     capacity: usize,
+    legacy_capacity: usize,
 }
 impl Default for GossipReplayCache {
     fn default() -> Self {
@@ -687,8 +756,11 @@ impl GossipReplayCache {
         let cap = capacity.max(16);
         Self {
             origins: HashMap::with_capacity(cap.min(64)),
+            legacy_seen: HashMap::new(),
+            legacy_order: VecDeque::new(),
             window,
             capacity: cap,
+            legacy_capacity: cap.min(MAX_LEGACY_REPLAY_ENTRIES),
         }
     }
 
@@ -716,15 +788,82 @@ impl GossipReplayCache {
         true
     }
 
-    /// Returns `true` if `packet` has not been observed within the replay window (and records it),
-    /// or `false` if it is a replay.
-    pub fn check_and_insert(&mut self, raw_packet: &[u8], now: Instant) -> bool {
-        if raw_packet.len() != GOSSIP_PACKET_LEN || raw_packet[0..4] != GOSSIP_MAGIC {
+    /// Bounded replay filter for legacy `RGT1` packets keyed by their authenticated 32-byte MAC.
+    /// Isolated from `origins` so legacy traffic can never evict `RGT2` sliding-window state.
+    pub fn check_and_insert_legacy_mac(&mut self, mac: [u8; 32], now: Instant) -> bool {
+        while let Some(&(old_mac, at)) = self.legacy_order.front() {
+            if now.saturating_duration_since(at) < self.window {
+                break;
+            }
+            self.legacy_order.pop_front();
+            if self.legacy_seen.get(&old_mac) == Some(&at) {
+                self.legacy_seen.remove(&old_mac);
+            }
+        }
+        if let Some(&prev) = self.legacy_seen.get(&mac)
+            && now.saturating_duration_since(prev) < self.window
+        {
             return false;
         }
-        let origin_id = u64::from_be_bytes(raw_packet[12..20].try_into().unwrap());
-        let seq = u64::from_be_bytes(raw_packet[20..28].try_into().unwrap());
-        self.check_and_insert_seq(origin_id, seq, now)
+        while self.legacy_seen.len() >= self.legacy_capacity {
+            let Some((old_mac, at)) = self.legacy_order.pop_front() else {
+                self.legacy_seen.clear();
+                break;
+            };
+            if self.legacy_seen.get(&old_mac) == Some(&at) {
+                self.legacy_seen.remove(&old_mac);
+            }
+        }
+        self.legacy_seen.insert(mac, now);
+        self.legacy_order.push_back((mac, now));
+        true
+    }
+
+    /// Checks and records either an `RGT2` (`seq >= 1`) or legacy `RGT1` (`legacy_mac`) packet.
+    pub fn check_and_insert_decoded(&mut self, decoded: &DecodedPacket, now: Instant) -> bool {
+        if let Some(mac) = decoded.legacy_mac {
+            self.check_and_insert_legacy_mac(mac, now)
+        } else {
+            self.check_and_insert_seq(decoded.origin_id, decoded.seq, now)
+        }
+    }
+
+    /// Returns `true` if `packet` has not been observed within the replay window (and records it),
+    /// or `false` if it is a replay. Supports both `RGT2` (96B) and legacy `RGT1` (88B).
+    pub fn check_and_insert(&mut self, raw_packet: &[u8], now: Instant) -> bool {
+        if raw_packet.len() == GOSSIP_PACKET_LEN && raw_packet[0..4] == GOSSIP_MAGIC {
+            let origin_id = u64::from_be_bytes(raw_packet[12..20].try_into().unwrap());
+            let seq = u64::from_be_bytes(raw_packet[20..28].try_into().unwrap());
+            return self.check_and_insert_seq(origin_id, seq, now);
+        }
+        if raw_packet.len() == GOSSIP_V1_PACKET_LEN && raw_packet[0..4] == GOSSIP_V1_MAGIC {
+            let mac: [u8; 32] = raw_packet[GOSSIP_V1_BODY_LEN..GOSSIP_V1_PACKET_LEN]
+                .try_into()
+                .unwrap();
+            return self.check_and_insert_legacy_mac(mac, now);
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GossipWireMode {
+    V2,
+    V1,
+    Dual,
+}
+
+fn configured_wire_mode() -> GossipWireMode {
+    match std::env::var("RGNIX_DEFENSE_GOSSIP_WIRE_VERSION")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("v1" | "1" | "rgt1") => GossipWireMode::V1,
+        Some("dual" | "compat") => GossipWireMode::Dual,
+        _ => GossipWireMode::V2,
     }
 }
 
@@ -745,8 +884,10 @@ pub async fn run_gossip_loop(
     }
     let local_addr = socket.local_addr().ok();
     let v6_only = local_addr.is_some_and(|a| a.is_ipv6()) && socket_is_v6_only(&socket);
+    let wire_mode = configured_wire_mode();
     let mut recv_buf = [0u8; 256];
     let mut replay_cache = GossipReplayCache::default();
+    let mut legacy_v1_peers: HashMap<IpAddr, Instant> = HashMap::new();
     let mut next_seq: u64 = 1;
     let mut invalid_window_start = Instant::now();
     let mut invalid_total = 0u32;
@@ -779,18 +920,41 @@ pub async fn run_gossip_loop(
                 if targets.is_empty() {
                     continue;
                 }
+                let now_inst = Instant::now();
+                let now_u = now_unix_secs();
                 let seq = next_seq;
                 next_seq = next_seq.wrapping_add(1).max(1);
-                let pkt = encode_packet_with_seq(&secret, origin_id, seq, now_unix_secs(), ev);
+                let pkt_v2 = (wire_mode != GossipWireMode::V1)
+                    .then(|| encode_packet_with_seq(&secret, origin_id, seq, now_u, ev));
+                let mut pkt_v1: Option<[u8; GOSSIP_V1_PACKET_LEN]> = (wire_mode != GossipWireMode::V2)
+                    .then(|| encode_packet_v1(&secret, origin_id, now_u, ev));
+                legacy_v1_peers.retain(|_, seen| now_inst.saturating_duration_since(*seen) < LEGACY_PEER_TTL);
                 for addr in targets {
                     let Some(dest) = local_addr
                         .map_or(Some(addr), |la| adapt_peer_for_socket(la, v6_only, addr))
                     else {
                         continue;
                     };
-                    match socket.send_to(&pkt, dest).await {
-                        Ok(_) => inc("sent", "ok"),
-                        Err(_) => inc("sent", "error"),
+                    let peer_ip = crate::identity::canonical_ip(addr.ip());
+                    let is_legacy = wire_mode == GossipWireMode::V2
+                        && legacy_v1_peers.contains_key(&peer_ip);
+                    let send_v2 = wire_mode == GossipWireMode::Dual
+                        || (wire_mode == GossipWireMode::V2 && !is_legacy);
+                    let send_v1 = wire_mode != GossipWireMode::V2 || is_legacy;
+                    if send_v2 && let Some(ref pkt) = pkt_v2 {
+                        match socket.send_to(pkt, dest).await {
+                            Ok(_) => inc("sent", "ok"),
+                            Err(_) => inc("sent", "error"),
+                        }
+                    }
+                    if send_v1 {
+                        let pkt = pkt_v1.get_or_insert_with(|| {
+                            encode_packet_v1(&secret, origin_id, now_u, ev)
+                        });
+                        match socket.send_to(pkt, dest).await {
+                            Ok(_) => inc("sent", "ok"),
+                            Err(_) => inc("sent", "error"),
+                        }
                     }
                 }
             }
@@ -805,7 +969,7 @@ pub async fn run_gossip_loop(
                     invalid_total = 0;
                     invalid_by_src.clear();
                 }
-                let src_ip = src.ip();
+                let src_ip = crate::identity::canonical_ip(src.ip());
                 let src_throttled = invalid_by_src
                     .get(&src_ip)
                     .is_some_and(|&c| c >= MAX_INVALID_PER_SRC_PER_SEC);
@@ -817,9 +981,21 @@ pub async fn run_gossip_loop(
                 }
                 match decode_packet_with_meta(&secret, origin_id, now_unix_secs(), &recv_buf[..n]) {
                     Ok(decoded) => {
-                        if !replay_cache.check_and_insert_seq(decoded.origin_id, decoded.seq, now_inst) {
+                        if !replay_cache.check_and_insert_decoded(&decoded, now_inst) {
                             inc("received", "replay");
                             continue;
+                        }
+                        if decoded.is_legacy_v1() {
+                            if legacy_v1_peers.len() >= MAX_REPLAY_ORIGINS
+                                && !legacy_v1_peers.contains_key(&src_ip)
+                                && let Some((&oldest, _)) =
+                                    legacy_v1_peers.iter().min_by_key(|(_, t)| **t)
+                            {
+                                legacy_v1_peers.remove(&oldest);
+                            }
+                            legacy_v1_peers.insert(src_ip, now_inst);
+                        } else {
+                            legacy_v1_peers.remove(&src_ip);
                         }
                         match decoded.event {
                             GossipEvent::Record {
@@ -1087,5 +1263,108 @@ mod tests {
             now + 5,
             3600
         ));
+    }
+
+    #[tokio::test]
+    async fn gossip_rolling_upgrade_rgt1_interop_replay_and_whitespace_secret_reject() {
+        let secret = [0x55u8; 32];
+        let now_u = now_unix_secs();
+        let ev = GossipEvent::Record {
+            scope: TaintScope::Gateway,
+            route_hash: 0,
+            ip: IpKey::from_ip("198.51.100.88".parse().unwrap()),
+            disc: 0,
+            level: TaintLevel::Trapped,
+            score: 18,
+            ttl_secs: 600,
+        };
+        let pkt_v1 = encode_packet_v1(&secret, 101, now_u, ev);
+        assert_eq!(pkt_v1.len(), GOSSIP_V1_PACKET_LEN);
+        let decoded_v1 = decode_packet_with_meta(&secret, 202, now_u, &pkt_v1).unwrap();
+        assert!(decoded_v1.is_legacy_v1());
+        assert_eq!(decoded_v1.event, ev);
+
+        // Replay cache blocks repeated RGT1 datagrams without disturbing RGT2 sliding windows.
+        let mut cache = GossipReplayCache::new(Duration::from_secs(60), 16);
+        let t0 = Instant::now();
+        assert!(cache.check_and_insert_decoded(&decoded_v1, t0));
+        assert!(!cache.check_and_insert_decoded(&decoded_v1, t0 + Duration::from_secs(5)));
+        let pkt_v2 = encode_packet_with_seq(&secret, 101, 1, now_u, GossipEvent::ClearAll);
+        assert!(cache.check_and_insert(&pkt_v2, t0));
+        assert!(!cache.check_and_insert(&pkt_v2, t0 + Duration::from_secs(1)));
+
+        // Live UDP loop: legacy v2.1.1 pod sends RGT1 -> upgraded node accepts it, learns peer
+        // speaks RGT1, and sends RGT1 back when broadcasting local taint updates.
+        let legacy_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v2_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let legacy_addr = legacy_sock.local_addr().unwrap();
+        let v2_addr = v2_sock.local_addr().unwrap();
+        let taint_v2 = Arc::new(TaintTable::with_cluster_key(256, secret));
+        let (gossip_v2, rx_v2) =
+            TaintGossip::prepare(v2_addr, v2_addr.port(), vec![legacy_addr], &taint_v2);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_gossip_loop(
+            v2_sock,
+            secret,
+            202,
+            taint_v2.clone(),
+            gossip_v2.peers.clone(),
+            rx_v2,
+            None,
+            stop_rx,
+        ));
+
+        legacy_sock.send_to(&pkt_v1, v2_addr).await.unwrap();
+        let mut synced = false;
+        for _ in 0..50 {
+            if taint_v2
+                .lookup(
+                    "198.51.100.88".parse().unwrap(),
+                    0,
+                    TaintScope::Gateway,
+                    false,
+                    Instant::now(),
+                )
+                .is_some()
+            {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(synced, "upgraded node must accept legacy RGT1 gossip");
+
+        // Trigger outbound gossip from upgraded node -> legacy socket receives RGT1!
+        taint_v2.record(
+            "198.51.100.89".parse().unwrap(),
+            0,
+            TaintScope::Gateway,
+            20,
+            TaintLevel::Trapped,
+            10,
+            30,
+            Duration::from_secs(300),
+            "reply-v1",
+            Instant::now(),
+        );
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), legacy_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, GOSSIP_V1_PACKET_LEN);
+        assert_eq!(&buf[..4], b"RGT1");
+        assert!(matches!(
+            decode_packet(&secret, 101, now_unix_secs(), &buf[..n]).unwrap(),
+            GossipEvent::Record { .. }
+        ));
+        let _ = stop_tx.send(true);
+        let _ = task.await;
+
+        // All-whitespace UTF-8 cluster secret file must be rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws.key");
+        std::fs::write(&ws, " ".repeat(64)).unwrap();
+        assert!(load_cluster_secret(&ws).is_err());
     }
 }

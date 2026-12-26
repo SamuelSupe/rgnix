@@ -1,18 +1,20 @@
+use super::{env_clamped, monotonic_ns};
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
-    jwk::{AlgorithmParameters, JwkSet},
+    jwk::{AlgorithmParameters, Jwk},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
+    io::Read,
     sync::{
         Arc, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const JWT_CACHE_SHARDS: usize = 16;
@@ -54,40 +56,26 @@ impl Default for JwtLimits {
 
 impl JwtLimits {
     pub fn from_env() -> Self {
-        let parse_u64 = |var: &str, def: u64, min: u64, max: u64| {
-            std::env::var(var)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(|n| n.clamp(min, max))
-                .unwrap_or(def)
-        };
-        let parse_usize = |var: &str, def: usize, min: usize, max: usize| {
-            std::env::var(var)
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|n| n.clamp(min, max))
-                .unwrap_or(def)
-        };
         Self {
-            max_stale_secs: parse_u64(
+            max_stale_secs: env_clamped(
                 "RGNIX_JWKS_MAX_STALE_SECS",
                 DEFAULT_JWKS_MAX_STALE_SECS,
                 MIN_JWKS_MAX_STALE_SECS,
                 MAX_JWKS_MAX_STALE_SECS,
             ),
-            max_claims: parse_usize(
+            max_claims: env_clamped(
                 "RGNIX_JWT_MAX_CLAIMS",
                 DEFAULT_MAX_JWT_CLAIMS,
                 1,
                 MAX_JWT_CLAIMS_CEILING,
             ),
-            max_claim_value_bytes: parse_usize(
+            max_claim_value_bytes: env_clamped(
                 "RGNIX_JWT_MAX_CLAIM_VALUE_BYTES",
                 DEFAULT_MAX_JWT_CLAIM_VALUE_BYTES,
                 MIN_JWT_CLAIM_VALUE_BYTES,
                 MAX_JWT_CLAIM_VALUE_BYTES_CEILING,
             ),
-            leeway_secs: parse_u64(
+            leeway_secs: env_clamped(
                 "RGNIX_JWT_LEEWAY_SECS",
                 DEFAULT_JWT_LEEWAY_SECS,
                 0,
@@ -143,15 +131,6 @@ fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
-}
-
-fn monotonic_ns() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_nanos()
-        .min(u64::MAX as u128) as u64
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -497,13 +476,23 @@ impl Keys {
         validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         validation.validate_nbf = true;
         validation.leeway = leeway_secs;
-        let set: JwkSet = serde_json::from_slice(bytes)?;
+        #[derive(Deserialize)]
+        struct RawJwkSet {
+            keys: Vec<serde_json::Value>,
+        }
+        let set: RawJwkSet = serde_json::from_slice(bytes)?;
         ensure!(
             !set.keys.is_empty() && set.keys.len() <= 64,
             "JWKS requires 1..64 keys"
         );
         let mut keys = BTreeMap::new();
-        for key in set.keys {
+        for raw_key in set.keys {
+            // Deserialize each JWK individually so modern IdPs publishing encryption keys
+            // (e.g. RSA-OAEP-256 / ECDH-ES) or unsupported curves (P-521 / secp256k1)
+            // alongside valid RS256/ES256 signing keys do not break the entire JWKS load.
+            let Ok(key) = serde_json::from_value::<Jwk>(raw_key) else {
+                continue;
+            };
             if key
                 .common
                 .public_key_use
@@ -556,17 +545,14 @@ impl Keys {
     }
 }
 
-use std::io::Read;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn jwt_tls_cache_isolates_distinct_instances_and_respects_jwks_generation() {
+    fn test_rsa_jwks() -> (jsonwebtoken::EncodingKey, serde_json::Value, Vec<u8>) {
         let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-        let priv_pem = rsa.private_key_to_pem().unwrap();
-        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).unwrap();
+        let enc_key =
+            jsonwebtoken::EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
         let b64 = |b: &[u8]| {
             openssl::base64::encode_block(b)
                 .replace('+', "-")
@@ -574,16 +560,20 @@ mod tests {
                 .trim_end_matches('=')
                 .to_owned()
         };
-        let jwks = serde_json::json!({
-            "keys": [{
-                "kty": "RSA",
-                "kid": "k1",
-                "alg": "RS256",
-                "n": b64(&rsa.n().to_vec()),
-                "e": b64(&rsa.e().to_vec()),
-            }]
+        let key_obj = serde_json::json!({
+            "kty": "RSA",
+            "kid": "k1",
+            "alg": "RS256",
+            "n": b64(&rsa.n().to_vec()),
+            "e": b64(&rsa.e().to_vec()),
         });
-        let jwks_bytes = serde_json::to_vec(&jwks).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "keys": [&key_obj] })).unwrap();
+        (enc_key, key_obj, bytes)
+    }
+
+    #[test]
+    fn jwt_tls_cache_isolates_distinct_instances_and_respects_jwks_generation() {
+        let (enc_key, _, jwks_bytes) = test_rsa_jwks();
         let make_spec = |aud: &str| Spec {
             source: "inline.json".into(),
             issuer: "https://iss.test".into(),
@@ -624,26 +614,7 @@ mod tests {
 
     #[test]
     fn jwt_raised_claim_defaults_leeway_and_configurable_jwks_stale_ttl() {
-        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-        let priv_pem = rsa.private_key_to_pem().unwrap();
-        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).unwrap();
-        let b64 = |b: &[u8]| {
-            openssl::base64::encode_block(b)
-                .replace('+', "-")
-                .replace('/', "_")
-                .trim_end_matches('=')
-                .to_owned()
-        };
-        let jwks_bytes = serde_json::to_vec(&serde_json::json!({
-            "keys": [{
-                "kty": "RSA",
-                "kid": "k1",
-                "alg": "RS256",
-                "n": b64(&rsa.n().to_vec()),
-                "e": b64(&rsa.e().to_vec()),
-            }]
-        }))
-        .unwrap();
+        let (enc_key, _, jwks_bytes) = test_rsa_jwks();
         let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
         hdr.kid = Some("k1".into());
         let spec = Spec {
@@ -715,19 +686,16 @@ mod tests {
         )
         .unwrap();
         let last_default = jwt_default.last_refreshed_ns.load(Ordering::Acquire);
-        // 10 minutes after last refresh: survives default 3600s stale TTL (would fail old 5m cliff).
         assert!(
             jwt_default
                 .verify_arc_at(&fresh_tok, last_default.saturating_add(600_000_000_000))
                 .is_ok()
         );
-        // Past 3600s default stale TTL: fails closed.
         assert!(
             jwt_default
                 .verify_arc_at(&fresh_tok, last_default.saturating_add(3_601_000_000_000))
                 .is_err()
         );
-        // Short max_stale_secs (60s) accepts at +30s and rejects at +120s.
         let jwt_short_stale = Jwt::from_bytes_with_limits(
             spec,
             &jwks_bytes,
@@ -752,5 +720,62 @@ mod tests {
             jwt_default.limits.max_stale_secs,
             DEFAULT_JWKS_MAX_STALE_SECS
         );
+    }
+
+    #[test]
+    fn jwks_skips_unsupported_encryption_or_curve_keys_alongside_valid_signing_key() {
+        let (enc_key, valid_rsa, _) = test_rsa_jwks();
+        let mixed = serde_json::to_vec(&serde_json::json!({
+            "keys": [
+                {
+                    "kty": "RSA",
+                    "kid": "enc-1",
+                    "use": "enc",
+                    "alg": "RSA-OAEP-256",
+                    "n": "AQAB",
+                    "e": "AQAB"
+                },
+                {
+                    "kty": "EC",
+                    "kid": "secp-1",
+                    "crv": "secp256k1",
+                    "x": "AAAA",
+                    "y": "BBBB"
+                },
+                valid_rsa
+            ]
+        }))
+        .unwrap();
+        let spec = Spec {
+            source: "inline.json".into(),
+            issuer: "https://idp.test".into(),
+            audience: "api".into(),
+            algorithm: "RS256".into(),
+        };
+        let jwt = Jwt::from_bytes(spec.clone(), &mixed).unwrap();
+        let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+        hdr.kid = Some("k1".into());
+        let tok = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://idp.test",
+                "aud": "api",
+                "sub": "ok-user",
+                "exp": now_unix_secs() + 300,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        assert_eq!(
+            jwt.verify_arc(&tok).unwrap().get("sub").map(String::as_str),
+            Some("ok-user")
+        );
+
+        // JWKS with ONLY unsupported keys must still fail closed.
+        let only_enc = serde_json::to_vec(&serde_json::json!({
+            "keys": [{ "kty": "RSA", "kid": "enc-1", "use": "enc", "alg": "RSA-OAEP-256", "n": "AQAB", "e": "AQAB" }]
+        }))
+        .unwrap();
+        assert!(Jwt::from_bytes(spec, &only_enc).is_err());
     }
 }

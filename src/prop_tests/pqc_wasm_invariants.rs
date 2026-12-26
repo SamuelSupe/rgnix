@@ -2,6 +2,7 @@
 //! audit AND formalizing implicit cross-cutting invariants with shrunk counterexamples.
 
 use super::{Shrink, cases, forall};
+use crate::script::v2::V2TestModule;
 use crate::{
     ingress::{self, preview_build_for_test},
     model::{Action, Listener, RuntimeSnapshot},
@@ -33,16 +34,17 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use wasm_encoder::{
-    CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection, ElementSection, Elements,
-    EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
-    ImportSection, Instruction as I, MemArg, MemorySection, MemoryType, Module as WasmModule,
-    RefType, StartSection, TableSection, TableType, TypeSection, ValType,
-};
+use wasm_encoder::{Instruction as I, MemArg, RefType, ValType};
 
 fn prop_check(ok: bool, msg: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err(msg.to_owned()) }
 }
+
+const MEM0: MemArg = MemArg {
+    offset: 0,
+    align: 0,
+    memory_index: 0,
+};
 
 // ---------------------------------------------------------------------------
 // Bug 1: Ingress TLS PQC policy propagation & fail-closed conflict detection
@@ -305,52 +307,27 @@ fn prop_bug2a_wasm_unexported_memory_never_pools_across_requests() {
             secret: (rng.next_u64() % 250 + 5) as u32,
         },
         |inp| {
-            let mut m = WasmModule::new();
-            let mut types = TypeSection::new();
-            types.ty().function([], [ValType::I32]);
-            m.section(&types);
-            let mut funcs = FunctionSection::new();
-            funcs.function(0);
-            m.section(&funcs);
-            let mut mem = MemorySection::new();
-            mem.memory(MemoryType {
-                minimum: 1,
-                maximum: Some(1),
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            });
-            m.section(&mem);
-            let mut exports = ExportSection::new();
-            exports.export("on_request", ExportKind::Func, 0);
-            m.section(&exports);
-            let mut code = CodeSection::new();
-            let mut f = Function::new([]);
-            let addr = MemArg {
-                offset: 0,
-                align: 0,
-                memory_index: 0,
-            };
-            f.instruction(&I::I32Const(0))
-                .instruction(&I::I32Load8U(addr))
-                .instruction(&I::I32Const(0))
-                .instruction(&I::I32Ne)
-                .instruction(&I::If(wasm_encoder::BlockType::Empty))
-                .instruction(&I::Unreachable)
-                .instruction(&I::End)
-                .instruction(&I::I32Const(0))
-                .instruction(&I::I32Const(inp.secret as i32))
-                .instruction(&I::I32Store8(addr))
-                .instruction(&I::I32Const(0))
-                .instruction(&I::End);
-            code.function(&f);
-            m.section(&code);
-            m.section(&CustomSection {
-                name: "rgnix.abi".into(),
-                data: b"2".as_slice().into(),
-            });
+            let wasm = V2TestModule {
+                export_memory: false,
+                mem_max: Some(1),
+                body: vec![
+                    I::I32Const(0),
+                    I::I32Load8U(MEM0),
+                    I::I32Const(0),
+                    I::I32Ne,
+                    I::If(wasm_encoder::BlockType::Empty),
+                    I::Unreachable,
+                    I::End,
+                    I::I32Const(0),
+                    I::I32Const(inp.secret as i32),
+                    I::I32Store8(MEM0),
+                    I::I32Const(0),
+                ],
+                ..Default::default()
+            }
+            .build();
 
-            let script = compiler.from_bytes(&m.finish(), true).unwrap();
+            let script = compiler.from_bytes(&wasm, true).unwrap();
             prop_check(
                 !script.has_reuse_template(),
                 "module with unexported linear memory unexpectedly built ReuseTemplate",
@@ -390,121 +367,50 @@ fn prop_bug2b_wasm_passive_drop_and_start_never_corrupt_reuse() {
             variant: (rng.next_u64() % 3) as u8,
         },
         |inp| {
-            let mut m = WasmModule::new();
-            let mut types = TypeSection::new();
-            types.ty().function([], []);
-            types.ty().function([], [ValType::I32]);
-            m.section(&types);
-
-            let mut funcs = FunctionSection::new();
-            funcs.function(1);
-            if inp.variant == 2 {
-                funcs.function(0);
+            let body = match inp.variant {
+                0 => vec![
+                    I::I32Const(0),
+                    I::I32Const(0),
+                    I::I32Const(4),
+                    I::MemoryInit {
+                        data_index: 0,
+                        mem: 0,
+                    },
+                    I::DataDrop(0),
+                    I::I32Const(0),
+                ],
+                1 => vec![
+                    I::I32Const(0),
+                    I::I32Const(0),
+                    I::I32Const(1),
+                    I::TableInit {
+                        elem_index: 0,
+                        table: 0,
+                    },
+                    I::ElemDrop(0),
+                    I::I32Const(0),
+                ],
+                _ => vec![
+                    I::GlobalGet(0),
+                    I::I32Const(42),
+                    I::I32Ne,
+                    I::If(wasm_encoder::BlockType::Empty),
+                    I::Unreachable,
+                    I::End,
+                    I::I32Const(0),
+                ],
+            };
+            let wasm_bytes = V2TestModule {
+                mem_max: Some(1),
+                tables: vec![(2, Some(4), RefType::FUNCREF)],
+                global_i32: Some(0),
+                start_body: (inp.variant == 2).then(|| vec![I::I32Const(42), I::GlobalSet(0)]),
+                passive_elem_fn: (inp.variant == 1).then_some(0),
+                passive_data: (inp.variant == 0).then_some(b"abcd".as_slice()),
+                body,
+                ..Default::default()
             }
-            m.section(&funcs);
-
-            let mut tables = TableSection::new();
-            tables.table(TableType {
-                element_type: RefType::FUNCREF,
-                table64: false,
-                minimum: 2,
-                maximum: Some(4),
-                shared: false,
-            });
-            m.section(&tables);
-
-            let mut mem = MemorySection::new();
-            mem.memory(MemoryType {
-                minimum: 1,
-                maximum: Some(1),
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            });
-            m.section(&mem);
-
-            let mut globals = GlobalSection::new();
-            globals.global(
-                GlobalType {
-                    val_type: ValType::I32,
-                    mutable: true,
-                    shared: false,
-                },
-                &ConstExpr::i32_const(0),
-            );
-            m.section(&globals);
-
-            let mut exps = ExportSection::new();
-            exps.export("memory", ExportKind::Memory, 0);
-            exps.export("on_request", ExportKind::Func, 0);
-            m.section(&exps);
-
-            if inp.variant == 2 {
-                m.section(&StartSection { function_index: 1 });
-            }
-            if inp.variant == 1 {
-                let mut elems = ElementSection::new();
-                elems.passive(Elements::Functions([0].as_slice().into()));
-                m.section(&elems);
-            }
-            if inp.variant == 0 {
-                m.section(&DataCountSection { count: 1 });
-            }
-
-            let mut code = CodeSection::new();
-            let mut f = Function::new([]);
-            match inp.variant {
-                0 => {
-                    f.instruction(&I::I32Const(0))
-                        .instruction(&I::I32Const(0))
-                        .instruction(&I::I32Const(4))
-                        .instruction(&I::MemoryInit {
-                            data_index: 0,
-                            mem: 0,
-                        })
-                        .instruction(&I::DataDrop(0));
-                }
-                1 => {
-                    f.instruction(&I::I32Const(0))
-                        .instruction(&I::I32Const(0))
-                        .instruction(&I::I32Const(1))
-                        .instruction(&I::TableInit {
-                            elem_index: 0,
-                            table: 0,
-                        })
-                        .instruction(&I::ElemDrop(0));
-                }
-                _ => {
-                    f.instruction(&I::GlobalGet(0))
-                        .instruction(&I::I32Const(42))
-                        .instruction(&I::I32Ne)
-                        .instruction(&I::If(wasm_encoder::BlockType::Empty))
-                        .instruction(&I::Unreachable)
-                        .instruction(&I::End);
-                }
-            }
-            f.instruction(&I::I32Const(0)).instruction(&I::End);
-            code.function(&f);
-            if inp.variant == 2 {
-                let mut fs = Function::new([]);
-                fs.instruction(&I::I32Const(42))
-                    .instruction(&I::GlobalSet(0))
-                    .instruction(&I::End);
-                code.function(&fs);
-            }
-            m.section(&code);
-
-            if inp.variant == 0 {
-                let mut ds = DataSection::new();
-                ds.passive(b"abcd".iter().copied());
-                m.section(&ds);
-            }
-            m.section(&CustomSection {
-                name: "rgnix.abi".into(),
-                data: b"2".as_slice().into(),
-            });
-
-            let wasm_bytes = m.finish();
+            .build();
             let insp = script::budget::validate(&wasm_bytes, script::PluginAbi::V2)
                 .map_err(|e| format!("budget inspect failed: {e}"))?;
             prop_check(
@@ -561,50 +467,25 @@ fn prop_bug3_rewrite_path_normalization_blocks_traversal_rgl_and_v2() {
     let compiler = Compiler::for_runtime(2).unwrap();
 
     let build_v2_setter = |path_bytes: &[u8]| -> Vec<u8> {
-        let mut m = WasmModule::new();
-        let mut types = TypeSection::new();
-        types
-            .ty()
-            .function([ValType::I32, ValType::I32], [ValType::I32]);
-        types.ty().function([], [ValType::I32]);
-        m.section(&types);
-        let mut imps = ImportSection::new();
-        imps.import("rgnix_v2", "req_set_path", EntityType::Function(0));
-        m.section(&imps);
-        let mut funcs = FunctionSection::new();
-        funcs.function(1);
-        m.section(&funcs);
-        let mut mem = MemorySection::new();
-        mem.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(1),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
-        });
-        m.section(&mem);
-        let mut exps = ExportSection::new();
-        exps.export("memory", ExportKind::Memory, 0);
-        exps.export("on_request", ExportKind::Func, 1);
-        m.section(&exps);
-        let mut code = CodeSection::new();
-        let mut f = Function::new([]);
-        f.instruction(&I::I32Const(0))
-            .instruction(&I::I32Const(path_bytes.len() as i32))
-            .instruction(&I::Call(0))
-            .instruction(&I::Drop)
-            .instruction(&I::I32Const(0))
-            .instruction(&I::End);
-        code.function(&f);
-        m.section(&code);
-        let mut ds = DataSection::new();
-        ds.active(0, &ConstExpr::i32_const(0), path_bytes.iter().copied());
-        m.section(&ds);
-        m.section(&CustomSection {
-            name: "rgnix.abi".into(),
-            data: b"2".as_slice().into(),
-        });
-        m.finish()
+        V2TestModule {
+            imports: vec![(
+                "rgnix_v2",
+                "req_set_path",
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )],
+            mem_max: Some(1),
+            active_data: Some(path_bytes),
+            body: vec![
+                I::I32Const(0),
+                I::I32Const(path_bytes.len() as i32),
+                I::Call(0),
+                I::Drop,
+                I::I32Const(0),
+            ],
+            ..Default::default()
+        }
+        .build()
     };
 
     forall(
@@ -990,111 +871,72 @@ impl Shrink for ReuseEquivCase {
 #[test]
 fn prop_invariant_wasm_reuse_equivalence_with_fresh_instance() {
     let compiler = Compiler::for_runtime(4).unwrap();
-    let mut m = WasmModule::new();
-    let mut types = TypeSection::new();
-    types.ty().function(
-        [
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
-            ValType::I32,
+    let wasm = V2TestModule {
+        imports: vec![
+            (
+                "rgnix_v2",
+                "req_header_get",
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                &[ValType::I64],
+            ),
+            (
+                "rgnix_v2",
+                "decide_proxy",
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            ),
+            ("rgnix_v2", "decide_pass", &[], &[ValType::I32]),
         ],
-        [ValType::I64],
-    );
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-        [ValType::I32],
-    );
-    types.ty().function([], [ValType::I32]);
-    m.section(&types);
-
-    let mut imps = ImportSection::new();
-    imps.import("rgnix_v2", "req_header_get", EntityType::Function(0));
-    imps.import("rgnix_v2", "decide_proxy", EntityType::Function(1));
-    imps.import("rgnix_v2", "decide_pass", EntityType::Function(2));
-    m.section(&imps);
-
-    let mut funcs = FunctionSection::new();
-    funcs.function(2);
-    m.section(&funcs);
-    let mut mem = MemorySection::new();
-    mem.memory(MemoryType {
-        minimum: 1,
-        maximum: Some(1),
-        memory64: false,
-        shared: false,
-        page_size_log2: None,
-    });
-    m.section(&mem);
-    let mut globals = GlobalSection::new();
-    globals.global(
-        GlobalType {
-            val_type: ValType::I32,
-            mutable: true,
-            shared: false,
-        },
-        &ConstExpr::i32_const(1),
-    );
-    m.section(&globals);
-    let mut exps = ExportSection::new();
-    exps.export("memory", ExportKind::Memory, 0);
-    exps.export("on_request", ExportKind::Func, 3);
-    m.section(&exps);
-
-    let mut code = CodeSection::new();
-    let mut f = Function::new([]);
-    let addr = MemArg {
-        offset: 0,
-        align: 0,
-        memory_index: 0,
-    };
-    f.instruction(&I::GlobalGet(0))
-        .instruction(&I::I32Const(1))
-        .instruction(&I::I32Ne)
-        .instruction(&I::If(wasm_encoder::BlockType::Empty))
-        .instruction(&I::Unreachable)
-        .instruction(&I::End)
-        .instruction(&I::I32Const(777))
-        .instruction(&I::GlobalSet(0))
-        .instruction(&I::I32Const(128))
-        .instruction(&I::I32Load8U(addr))
-        .instruction(&I::I32Const(0))
-        .instruction(&I::I32Ne)
-        .instruction(&I::If(wasm_encoder::BlockType::Empty))
-        .instruction(&I::Unreachable)
-        .instruction(&I::End)
-        .instruction(&I::I32Const(128))
-        .instruction(&I::I32Const(42))
-        .instruction(&I::I32Store8(addr))
-        .instruction(&I::I32Const(0))
-        .instruction(&I::I32Const(7))
-        .instruction(&I::I32Const(0))
-        .instruction(&I::I32Const(256))
-        .instruction(&I::I32Const(64))
-        .instruction(&I::Call(0))
-        .instruction(&I::I64Const(0))
-        .instruction(&I::I64GtS)
-        .instruction(&I::If(wasm_encoder::BlockType::Result(ValType::I32)))
-        .instruction(&I::I32Const(256))
-        .instruction(&I::I32Const(4))
-        .instruction(&I::I32Const(0))
-        .instruction(&I::I32Const(0))
-        .instruction(&I::Call(1))
-        .instruction(&I::Else)
-        .instruction(&I::Call(2))
-        .instruction(&I::End)
-        .instruction(&I::End);
-    code.function(&f);
-    m.section(&code);
-    let mut ds = DataSection::new();
-    ds.active(0, &ConstExpr::i32_const(0), b"x-route".iter().copied());
-    m.section(&ds);
-    m.section(&CustomSection {
-        name: "rgnix.abi".into(),
-        data: b"2".as_slice().into(),
-    });
-    let script = compiler.from_bytes(&m.finish(), true).unwrap();
+        mem_max: Some(1),
+        global_i32: Some(1),
+        active_data: Some(b"x-route"),
+        body: vec![
+            I::GlobalGet(0),
+            I::I32Const(1),
+            I::I32Ne,
+            I::If(wasm_encoder::BlockType::Empty),
+            I::Unreachable,
+            I::End,
+            I::I32Const(777),
+            I::GlobalSet(0),
+            I::I32Const(128),
+            I::I32Load8U(MEM0),
+            I::I32Const(0),
+            I::I32Ne,
+            I::If(wasm_encoder::BlockType::Empty),
+            I::Unreachable,
+            I::End,
+            I::I32Const(128),
+            I::I32Const(42),
+            I::I32Store8(MEM0),
+            I::I32Const(0),
+            I::I32Const(7),
+            I::I32Const(0),
+            I::I32Const(256),
+            I::I32Const(64),
+            I::Call(0),
+            I::I64Const(0),
+            I::I64GtS,
+            I::If(wasm_encoder::BlockType::Result(ValType::I32)),
+            I::I32Const(256),
+            I::I32Const(4),
+            I::I32Const(0),
+            I::I32Const(0),
+            I::Call(1),
+            I::Else,
+            I::Call(2),
+            I::End,
+        ],
+        ..Default::default()
+    }
+    .build();
+    let script = compiler.from_bytes(&wasm, true).unwrap();
     assert!(script.has_reuse_template());
 
     forall(

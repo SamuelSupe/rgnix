@@ -950,6 +950,9 @@ pub(crate) fn normalize_bounded_fast<'a>(raw: &'a str, plus_as_space: bool) -> N
         }
         cur = Cow::Owned(next);
     }
+    if cur.as_bytes().contains(&0) {
+        cur = Cow::Owned(cur.replace('\0', ""));
+    }
     if let Cow::Owned(s) = decode_html_entities(&cur) {
         cur = Cow::Owned(s);
     }
@@ -1641,6 +1644,21 @@ pub const DEFAULT_DANGEROUS_UPLOAD_EXTS: &[&str] = &[
     "php", "phtml", "phar", "php3", "php4", "php5", "php7", "php8", "jsp", "jspx", "asp", "aspx",
     "asa", "sh", "bash", "exe", "dll", "bat", "cmd", "ps1", "cgi", "htaccess",
 ];
+
+pub(crate) fn normalize_upload_exts(
+    custom: Option<&[String]>,
+) -> std::collections::BTreeSet<String> {
+    match custom {
+        Some(list) => list
+            .iter()
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .collect(),
+        None => DEFAULT_DANGEROUS_UPLOAD_EXTS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    }
+}
 
 const WEB_SCRIPT_DOUBLE_EXTS: &[&str] = &[
     "php", "phtml", "phar", "php3", "php4", "php5", "php7", "php8", "jsp", "jspx", "asp", "aspx",

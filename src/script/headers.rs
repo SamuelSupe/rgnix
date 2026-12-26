@@ -1,5 +1,16 @@
 use std::collections::BTreeMap;
 
+/// Parses the first matching `name=value` cookie from a single `Cookie` header value,
+/// trimming optional whitespace around `;` and `=`.
+#[inline]
+pub(crate) fn find_cookie_in_header<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header
+        .split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| k.trim_end() == name)
+        .map(|(_, v)| v.trim_start())
+}
+
 /// An immutable HTTP header view until authentication needs to change it.
 /// Standalone requests retain the last valid UTF-8 value for repeated fields,
 /// matching their existing map projection. Gateway inputs retain first-value
@@ -148,32 +159,18 @@ impl RequestHeaders {
 
     #[inline]
     pub fn cookie(&self, name: &str) -> Option<&str> {
-        let needle = name.as_bytes();
-        if let Some(headers) = &self.source {
-            return headers.get_all("cookie").iter().find_map(|h| {
-                h.as_bytes().split(|&b| b == b';').find_map(|part| {
-                    let trimmed = part.trim_ascii();
-                    let eq = trimmed.iter().position(|&b| b == b'=')?;
-                    if &trimmed[..eq] == needle {
-                        std::str::from_utf8(&trimmed[eq + 1..]).ok()
-                    } else {
-                        None
-                    }
-                })
-            });
-        }
-        self.values.get("cookie").and_then(|h| {
-            h.split(';')
-                .filter_map(|p| p.trim().split_once('='))
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v)
-        })
+        let mut found = None;
+        let _ = self.any_cookie(name, |val| {
+            found = Some(val);
+            true
+        });
+        found
     }
 
     /// Evaluates `pred` across ALL values of cookie `name` across every `Cookie` header
     /// (prevents duplicate-cookie shadowing bypasses such as `Cookie: c=junk; c=cnry_REAL`).
     #[inline]
-    pub fn any_cookie(&self, name: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
+    pub fn any_cookie<'a>(&'a self, name: &str, mut pred: impl FnMut(&'a str) -> bool) -> bool {
         let needle = name.as_bytes();
         if let Some(headers) = &self.source {
             for h in headers.get_all("cookie") {
@@ -384,8 +381,8 @@ impl RequestHeaders {
                 http::header::HeaderName::from_bytes(name.as_bytes()),
                 http::HeaderValue::from_str(&value),
             ) {
+                self.values.remove(hname.as_str());
                 headers.insert(hname, hval);
-                self.values.remove(&name);
                 return;
             }
             self.materialize();
@@ -396,7 +393,11 @@ impl RequestHeaders {
     pub fn remove(&mut self, name: &str) {
         if let Some(headers) = &mut self.source {
             headers.remove(name);
-            self.values.remove(name);
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.values.remove(&name.to_ascii_lowercase());
+            } else {
+                self.values.remove(name);
+            }
             return;
         }
         self.values.remove(name);
@@ -463,10 +464,25 @@ mod tests {
         assert!(seen[0].starts_with("sqlmap"));
         assert_eq!(seen[1], "Mozilla/5.0");
 
-        // `any_cookie` trims whitespace around `=`.
+        // `any_cookie` and `cookie` both trim whitespace around `=`.
         let mut cm = http::HeaderMap::new();
-        cm.insert("cookie", "a=1; canary = \"tok123\"".parse().unwrap());
+        cm.insert(
+            "cookie",
+            "a=1; canary = \"tok123\"; sid = v1".parse().unwrap(),
+        );
         let ch = RequestHeaders::from_http(&cm);
         assert!(ch.any_cookie("canary", |v| v.trim_matches('"') == "tok123"));
+        assert_eq!(ch.cookie("sid"), Some("v1"));
+
+        // Mixed-case insert/remove clears stale lowercase non-UTF-8 fallback in `self.values`.
+        let mut raw = http::HeaderMap::new();
+        raw.insert("x-bin", http::HeaderValue::from_bytes(b"bad\xff").unwrap());
+        let mut rh = RequestHeaders::from_http(&raw);
+        assert!(rh.get("x-bin").unwrap().starts_with("bad"));
+        rh.insert("X-Bin".into(), "clean".into());
+        assert_eq!(rh.get("x-bin"), Some("clean"));
+        let mut rh2 = RequestHeaders::from_http(&raw);
+        rh2.remove("X-Bin");
+        assert_eq!(rh2.get("x-bin"), None);
     }
 }

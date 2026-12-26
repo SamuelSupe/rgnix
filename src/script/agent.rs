@@ -165,18 +165,7 @@ const MAX_YAML_DOCS: usize = 256;
 const MAX_ADMIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn parse_k8s_yaml_docs(raw: &str) -> Result<Vec<Value>> {
-    let mut docs = Vec::new();
-    for doc in serde_yaml_ng::Deserializer::from_str(raw) {
-        let val = Value::deserialize(doc).context("parse Kubernetes YAML document")?;
-        if !val.is_null() {
-            ensure!(
-                docs.len() < MAX_YAML_DOCS,
-                "manifest exceeds maximum of {MAX_YAML_DOCS} YAML documents"
-            );
-            docs.push(val);
-        }
-    }
-    Ok(docs)
+    crate::defense::cli::parse_yaml_docs(raw, MAX_YAML_DOCS)
 }
 
 pub fn inspect_route_from_manifest(
@@ -354,77 +343,33 @@ pub fn inspect_route_from_yaml(raw: &str, route_filter: Option<&str>) -> Result<
     Ok(contract)
 }
 
-fn validate_admin_base_url(admin_url: &str) -> Result<String> {
-    let parsed =
-        url::Url::parse(admin_url).with_context(|| format!("invalid admin_url {admin_url:?}"))?;
-    ensure!(
-        matches!(parsed.scheme(), "http" | "https"),
-        "admin_url must use http:// or https://"
-    );
-    ensure!(
-        parsed.username().is_empty() && parsed.password().is_none(),
-        "admin_url must not contain embedded credentials"
-    );
-    Ok(admin_url.trim_end_matches('/').to_owned())
-}
-
-fn read_response_bounded(mut resp: reqwest::blocking::Response, limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut out = Vec::new();
-    resp.by_ref()
-        .take((limit + 1) as u64)
-        .read_to_end(&mut out)
-        .context("read admin HTTP response body")?;
-    ensure!(
-        out.len() <= limit,
-        "admin HTTP response exceeds {limit} byte limit"
-    );
-    Ok(out)
-}
-
-fn build_admin_client(ca_file: Option<&Path>) -> Result<reqwest::blocking::Client> {
-    crate::tls_policy::init_crypto_provider();
-    let mut b = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(path) = ca_file {
-        for cert in reqwest::Certificate::from_pem_bundle(&read_bounded(path, 1024 * 1024)?)? {
-            b = b.add_root_certificate(cert);
-        }
-    }
-    b.build().context("build admin HTTP client")
-}
-
-fn read_bearer_token(token_file: Option<&Path>) -> Result<Option<String>> {
-    token_file
-        .map(|p| Ok(String::from_utf8(read_bounded(p, 4098)?)?.trim().to_owned()))
-        .transpose()
-}
-
 pub fn inspect_route_from_admin(
     admin_url: &str,
     token_file: Option<&Path>,
     ca_file: Option<&Path>,
     route_filter: &str,
 ) -> Result<RouteContract> {
-    let base = validate_admin_base_url(admin_url)?;
-    let client = build_admin_client(ca_file)?;
-    let token = read_bearer_token(token_file)?;
-    let get_json = |path: &str| -> Result<Value> {
-        let mut req = client.get(format!("{base}{path}"));
-        if let Some(t) = &token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req.send().with_context(|| format!("GET {base}{path}"))?;
-        let status = resp.status();
-        let bytes = read_response_bounded(resp, MAX_ADMIN_RESPONSE_BYTES)?;
-        let val: Value = serde_json::from_slice(&bytes).context("decode admin JSON response")?;
-        ensure!(status.is_success(), "admin API returned {status}: {val}");
-        Ok(val)
-    };
-
-    let hosts = get_json("/v1/routes")?;
-    let backends = get_json("/v1/backends")?;
+    let (hosts, backends) = crate::defense::cli::with_admin_http(
+        admin_url,
+        token_file,
+        ca_file,
+        std::time::Duration::from_secs(15),
+        |client, base, token| {
+            let get_json = |path: &str| -> Result<Value> {
+                let (status, val) = crate::defense::cli::send_admin_json(
+                    client,
+                    reqwest::Method::GET,
+                    &format!("{base}{path}"),
+                    token,
+                    None,
+                    MAX_ADMIN_RESPONSE_BYTES,
+                )?;
+                ensure!(status.is_success(), "admin API returned {status}: {val}");
+                Ok(val)
+            };
+            Ok((get_json("/v1/routes")?, get_json("/v1/backends")?))
+        },
+    )?;
     let all_routes: Vec<&Value> = hosts
         .as_array()
         .into_iter()
@@ -642,29 +587,6 @@ fn route_policy_wait_rejects_previous_generation_and_removed_script() {
     }
 }
 
-/// Runs a short-lived single-threaded Tokio future safely whether or not the caller
-/// is already inside a Tokio runtime (prevents nested-runtime panics).
-fn run_k8s_blocking<F, T>(fut: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    let exec = move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("create tokio runtime for K8s API client")?;
-        rt.block_on(fut)
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(exec)
-            .join()
-            .map_err(|_| anyhow::anyhow!("K8s API helper thread panicked"))?
-    } else {
-        exec()
-    }
-}
-
 /// Inspects a route contract directly through the Kubernetes API (single-channel RBAC,
 /// requiring zero network access to `rgnix-admin`).
 pub fn inspect_route_from_k8s(namespace: &str, route_name: &str) -> Result<RouteContract> {
@@ -680,7 +602,7 @@ pub fn inspect_route_from_k8s(namespace: &str, route_name: &str) -> Result<Route
     );
     let namespace = namespace.to_owned();
     let route_name = route_name.to_owned();
-    run_k8s_blocking(async move {
+    crate::defense::cli::run_k8s_blocking(async move {
         use kube::{Api, Client, api::ListParams, core::DynamicObject};
         let call_timeout = std::time::Duration::from_secs(15);
         let client = tokio::time::timeout(call_timeout, Client::try_default())
@@ -807,7 +729,7 @@ pub fn wait_ready_from_k8s(
     let namespace = namespace.to_owned();
     let route_policy = route_policy.to_owned();
     let expected_sha256 = expected_sha256.to_owned();
-    run_k8s_blocking(async move {
+    crate::defense::cli::run_k8s_blocking(async move {
         use kube::{Api, Client, core::DynamicObject};
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds.max(1));
@@ -893,6 +815,27 @@ pub struct VerifyInput {
     pub validate_token_file: Option<PathBuf>,
     pub validate_ca_file: Option<PathBuf>,
     pub validate_manifest_yaml: Option<String>,
+}
+
+impl Default for VerifyInput {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            params: None,
+            contract: None,
+            strict: true,
+            tests: None,
+            fuzz_cases: 0,
+            max_fuel_pct: 50.0,
+            before_source: None,
+            before_params: None,
+            corpus: None,
+            validate_admin_url: None,
+            validate_token_file: None,
+            validate_ca_file: None,
+            validate_manifest_yaml: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1684,23 +1627,20 @@ fn run_declarative_fuzz_suite(
     }
 }
 
-fn run_declarative_corpus_diff(
-    before: Option<&crate::model::DeclarativeExperiment>,
-    after: &crate::model::DeclarativeExperiment,
+fn diff_corpus(
     corpus: &[TestRequest],
     allowed_backends: Option<&BTreeSet<String>>,
+    mut eval_pair: impl FnMut(usize, &RequestData) -> (String, String, bool),
 ) -> CorpusDiffReport {
-    let (mut unchanged, mut changed) = (0, 0);
+    let (mut unchanged, mut changed, mut errors) = (0, 0, 0);
     let (mut transitions, mut before_decisions, mut after_decisions) =
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for (idx, req_spec) in corpus.iter().enumerate() {
         let req = tools::test_request_to_data(req_spec, allowed_backends);
-        let det_roll = ((idx as u32).wrapping_mul(1103515245).wrapping_add(12345)) % 10_000;
-        let b_label = before.map_or_else(
-            || "pass".to_owned(),
-            |d| decision_signature(&d.evaluate(&req, |_| true, || det_roll)),
-        );
-        let a_label = decision_signature(&after.evaluate(&req, |_| true, || det_roll));
+        let (b_label, a_label, after_err) = eval_pair(idx, &req);
+        if after_err {
+            errors += 1;
+        }
         *before_decisions.entry(b_label.clone()).or_default() += 1;
         *after_decisions.entry(a_label.clone()).or_default() += 1;
         if b_label == a_label {
@@ -1716,11 +1656,28 @@ fn run_declarative_corpus_diff(
         total: corpus.len(),
         unchanged,
         changed,
-        errors: 0,
+        errors,
         transitions,
         before_decisions,
         after_decisions,
     }
+}
+
+fn run_declarative_corpus_diff(
+    before: Option<&crate::model::DeclarativeExperiment>,
+    after: &crate::model::DeclarativeExperiment,
+    corpus: &[TestRequest],
+    allowed_backends: Option<&BTreeSet<String>>,
+) -> CorpusDiffReport {
+    diff_corpus(corpus, allowed_backends, |idx, req| {
+        let det_roll = ((idx as u32).wrapping_mul(1103515245).wrapping_add(12345)) % 10_000;
+        let b_label = before.map_or_else(
+            || "pass".to_owned(),
+            |d| decision_signature(&d.evaluate(req, |_| true, || det_roll)),
+        );
+        let a_label = decision_signature(&after.evaluate(req, |_| true, || det_roll));
+        (b_label, a_label, false)
+    })
 }
 
 fn eval_for_diff(
@@ -1745,42 +1702,18 @@ fn run_corpus_diff(
     corpus: &[TestRequest],
     allowed_backends: Option<&BTreeSet<String>>,
 ) -> CorpusDiffReport {
-    let (mut unchanged, mut changed, mut errors) = (0, 0, 0);
-    let (mut transitions, mut before_decisions, mut after_decisions) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for req_spec in corpus {
-        let req = Arc::new(tools::test_request_to_data(req_spec, allowed_backends));
+    diff_corpus(corpus, allowed_backends, |_, req| {
+        let req = Arc::new(req.clone());
         let b_label = match eval_for_diff(before.0, before.1, &req, &before_cfg) {
             Ok(out) => decision_signature(&out),
             Err(e) => format!("error({e})"),
         };
-        let a_label = match eval_for_diff(after.0, after.1, &req, &after_cfg) {
-            Ok(out) => decision_signature(&out),
-            Err(e) => {
-                errors += 1;
-                format!("error({e})")
-            }
+        let (a_label, err) = match eval_for_diff(after.0, after.1, &req, &after_cfg) {
+            Ok(out) => (decision_signature(&out), false),
+            Err(e) => (format!("error({e})"), true),
         };
-        *before_decisions.entry(b_label.clone()).or_default() += 1;
-        *after_decisions.entry(a_label.clone()).or_default() += 1;
-        if b_label == a_label {
-            unchanged += 1;
-        } else {
-            changed += 1;
-            *transitions
-                .entry(format!("{b_label} -> {a_label}"))
-                .or_default() += 1;
-        }
-    }
-    CorpusDiffReport {
-        total: corpus.len(),
-        unchanged,
-        changed,
-        errors,
-        transitions,
-        before_decisions,
-        after_decisions,
-    }
+        (b_label, a_label, err)
+    })
 }
 
 fn run_gateway_preflight(
@@ -1789,35 +1722,40 @@ fn run_gateway_preflight(
     ca_file: Option<&Path>,
     manifest_yaml: &str,
 ) -> Result<Value> {
-    let base = validate_admin_base_url(admin_url)?;
-    let client = build_admin_client(ca_file)?;
-    let token = read_bearer_token(token_file)?;
-    let mut results = Vec::new();
-    let mut all_valid = true;
-    for doc in parse_k8s_yaml_docs(manifest_yaml)? {
-        let kind = doc["kind"].as_str().unwrap_or("");
-        if !matches!(
-            kind,
-            "Gateway" | "HTTPRoute" | "GRPCRoute" | "RoutePolicy" | "ConfigMap"
-        ) {
-            continue;
-        }
-        let mut req = client
-            .post(format!("{base}/v1/validate-gateway"))
-            .header("Content-Type", "application/json")
-            .body(serde_json::to_vec(&doc)?);
-        if let Some(t) = &token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req.send().context("POST /v1/validate-gateway")?;
-        let status = resp.status();
-        let bytes = read_response_bounded(resp, MAX_ADMIN_RESPONSE_BYTES)?;
-        let body: Value = serde_json::from_slice(&bytes)?;
-        let valid = status.is_success() && body["valid"] == true;
-        all_valid &= valid;
-        results.push(json!({"kind": kind, "name": doc["metadata"]["name"], "status": status.as_u16(), "valid": valid, "response": body}));
-    }
-    Ok(json!({ "valid": all_valid, "results": results }))
+    let docs: Vec<Value> = parse_k8s_yaml_docs(manifest_yaml)?
+        .into_iter()
+        .filter(|doc| {
+            matches!(
+                doc["kind"].as_str().unwrap_or(""),
+                "Gateway" | "HTTPRoute" | "GRPCRoute" | "RoutePolicy" | "ConfigMap"
+            )
+        })
+        .collect();
+    crate::defense::cli::with_admin_http(
+        admin_url,
+        token_file,
+        ca_file,
+        std::time::Duration::from_secs(15),
+        move |client, base, token| {
+            let mut results = Vec::new();
+            let mut all_valid = true;
+            for doc in docs {
+                let kind = doc["kind"].as_str().unwrap_or("").to_owned();
+                let (status, body) = crate::defense::cli::send_admin_json(
+                    client,
+                    reqwest::Method::POST,
+                    &format!("{base}/v1/validate-gateway"),
+                    token,
+                    Some(serde_json::to_vec(&doc)?),
+                    MAX_ADMIN_RESPONSE_BYTES,
+                )?;
+                let valid = status.is_success() && body["valid"] == true;
+                all_valid &= valid;
+                results.push(json!({"kind": kind, "name": doc["metadata"]["name"], "status": status.as_u16(), "valid": valid, "response": body}));
+            }
+            Ok(json!({ "valid": all_valid, "results": results }))
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2010,70 +1948,46 @@ pub fn handle_mcp_message_with_guard(
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}})),
         "tools/list" => id.map(|id| {
+            let tool = |name: &str, desc: &str, req: &[&str], strs: &[&str], extra: &[(&str, Value)]| {
+                let mut props = serde_json::Map::new();
+                for &k in strs {
+                    props.insert(k.into(), json!({"type": "string"}));
+                }
+                for (k, v) in extra {
+                    props.insert((*k).into(), v.clone());
+                }
+                let mut schema = json!({"type": "object", "properties": props});
+                if !req.is_empty() {
+                    schema["required"] = json!(req);
+                }
+                json!({"name": name, "description": desc, "inputSchema": schema})
+            };
+            let ty = |t: &str| json!({"type": t});
+            let def = |t: &str, v: Value| json!({"type": t, "default": v});
             let mut tools = vec![
-                json!({
-                    "name": "rgnix_inspect_route",
-                    "description": "Inspect a K8s Gateway route contract (backends, Service labels, RGL API, capabilities, TTL, live status). Supports K8s API (k8s_namespace), local manifest, or admin_url.",
-                    "inputSchema": { "type": "object", "properties": {
-                        "route": {"type": "string"}, "k8s_namespace": {"type": "string"},
-                        "manifest_path": {"type": "string"}, "manifest_yaml": {"type": "string"},
-                        "admin_url": {"type": "string"}, "token_file": {"type": "string"},
-                        "ca_file": {"type": "string"}
-                    }}
-                }),
-                json!({
-                    "name": "rgnix_verify_rgl",
-                    "description": "Verify Agent RGL script or scriptless declarative params.json rules: strict null-safety, capabilities (incl. allowProxy), TTL/warmup, unit tests, fuzz + fuel, corpus diff & preflight.",
-                    "inputSchema": { "type": "object", "properties": {
-                        "source": {"type": "string"}, "source_path": {"type": "string"},
-                        "params": {"type": "object"}, "contract": {"type": "object"},
-                        "strict": {"type": "boolean", "default": true},
-                        "fuzz_cases": {"type": "integer", "default": 100, "minimum": 0, "maximum": 1000},
-                        "max_fuel_pct": {"type": "number", "default": 50.0},
-                        "tests": {"type": "object"}, "before_source": {"type": "string"},
-                        "before_params": {"type": "object"}, "corpus": {"type": "array"},
-                        "validate_admin_url": {"type": "string"}, "validate_token_file": {"type": "string"},
-                        "validate_manifest_yaml": {"type": "string"}
-                    }}
-                }),
-                json!({
-                    "name": "rgnix_wait_ready",
-                    "description": "Wait for Gateway replicas to converge on expected_sha256 via K8s RoutePolicy.status (preferred single-channel) or legacy admin_url.",
-                    "inputSchema": { "type": "object", "required": ["expected_sha256"], "properties": {
-                        "k8s_namespace": {"type": "string"}, "route_policy": {"type": "string"},
-                        "admin_url": {"type": "string"}, "token_file": {"type": "string"},
-                        "expected_sha256": {"type": "string"},
-                        "replicas": {"type": "integer", "default": 1},
-                        "timeout_seconds": {"type": "integer", "default": 60}, "ca_file": {"type": "string"}
-                    }}
-                }),
-                json!({"name": "rgnix_defense_inspect", "description": "Inspect a K8s SecurityPolicy (rgnix.io/v1beta1) or Standalone defense policy file, merged effective policy, sha256 digest, taint scope, and convergence status.",
-                    "inputSchema": {"type": "object", "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "file_path": {"type": "string"}, "gateway_baseline_path": {"type": "string"}}}}),
-                json!({"name": "rgnix_defense_verify", "description": "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.",
-                    "inputSchema": {"type": "object", "properties": {"policy_yaml": {"type": "string"}, "policy_json": {"type": "object"}, "file_path": {"type": "string"}, "gateway_policy_yaml": {"type": "string"}, "gateway_policy_json": {"type": "object"}, "corpus": {"type": "array"}, "attacks": {"type": "array"}}}}),
-                json!({"name": "rgnix_defense_wait", "description": "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.",
-                    "inputSchema": {"type": "object", "required": ["k8s_namespace", "policy", "expected_sha256"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "expected_sha256": {"type": "string"}, "replicas": {"type": "integer", "default": 1}, "timeout_seconds": {"type": "integer", "default": 60}}}}),
-                json!({"name": "rgnix_defense_taint_list", "description": "Inspect live top tainted/trapped/banned sources and gossip peer status via the rgnix Admin API.",
-                    "inputSchema": {"type": "object", "required": ["admin_url"], "properties": {"admin_url": {"type": "string"}, "token_file": {"type": "string"}, "ca_file": {"type": "string"}, "limit": {"type": "integer", "default": 100}}}}),
-                json!({"name": "rgnix_defense_events", "description": "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the rgnix Admin API.",
-                    "inputSchema": {"type": "object", "required": ["admin_url"], "properties": {"admin_url": {"type": "string"}, "token_file": {"type": "string"}, "ca_file": {"type": "string"}, "limit": {"type": "integer", "default": 50}, "route": {"type": "string"}, "action": {"type": "string"}, "ip": {"type": "string"}}}}),
+                tool("rgnix_inspect_route", "Inspect a K8s Gateway route contract (backends, Service labels, RGL API, capabilities, TTL, live status). Supports K8s API (k8s_namespace), local manifest, or admin_url.", &[], &["route", "k8s_namespace", "manifest_path", "manifest_yaml", "admin_url", "token_file", "ca_file"], &[]),
+                tool("rgnix_verify_rgl", "Verify Agent RGL script or scriptless declarative params.json rules: strict null-safety, capabilities (incl. allowProxy), TTL/warmup, unit tests, fuzz + fuel, corpus diff & preflight.", &[], &["source", "source_path", "before_source", "validate_admin_url", "validate_token_file", "validate_manifest_yaml"], &[
+                    ("params", ty("object")), ("contract", ty("object")), ("strict", def("boolean", json!(true))),
+                    ("fuzz_cases", json!({"type": "integer", "default": 100, "minimum": 0, "maximum": 1000})),
+                    ("max_fuel_pct", def("number", json!(50.0))), ("tests", ty("object")),
+                    ("before_params", ty("object")), ("corpus", ty("array")),
+                ]),
+                tool("rgnix_wait_ready", "Wait for Gateway replicas to converge on expected_sha256 via K8s RoutePolicy.status (preferred single-channel) or legacy admin_url.", &["expected_sha256"], &["k8s_namespace", "route_policy", "admin_url", "token_file", "expected_sha256", "ca_file"], &[("replicas", def("integer", json!(1))), ("timeout_seconds", def("integer", json!(60)))]),
+                tool("rgnix_defense_inspect", "Inspect a K8s SecurityPolicy (rgnix.io/v1beta1) or Standalone defense policy file, merged effective policy, sha256 digest, taint scope, and convergence status.", &[], &["k8s_namespace", "policy", "file_path", "gateway_baseline_path"], &[]),
+                tool("rgnix_defense_verify", "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.", &[], &["policy_yaml", "file_path", "gateway_policy_yaml"], &[("policy_json", ty("object")), ("gateway_policy_json", ty("object")), ("corpus", ty("array")), ("attacks", ty("array"))]),
+                tool("rgnix_defense_wait", "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.", &["k8s_namespace", "policy", "expected_sha256"], &["k8s_namespace", "policy", "expected_sha256"], &[("replicas", def("integer", json!(1))), ("timeout_seconds", def("integer", json!(60)))]),
+                tool("rgnix_defense_taint_list", "Inspect live top tainted/trapped/banned sources and gossip peer status via the rgnix Admin API.", &["admin_url"], &["admin_url", "token_file", "ca_file"], &[("limit", def("integer", json!(100)))]),
+                tool("rgnix_defense_events", "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the rgnix Admin API.", &["admin_url"], &["admin_url", "token_file", "ca_file", "route", "action", "ip"], &[("limit", def("integer", json!(50)))]),
             ];
             if guard.enabled {
                 tools.extend([
-                    json!({"name": "rgnix_defense_apply", "description": "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.",
-                        "inputSchema": {"type": "object", "required": ["reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "manifest_yaml": {"type": "string"}, "spec": {"type": "object"}, "expected_sha256": {"type": "string"}, "reason": {"type": "string"}, "dry_run": {"type": "boolean", "default": false}, "allow_downgrade": {"type": "boolean", "default": false}}}}),
-                    json!({"name": "rgnix_defense_patch", "description": "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.",
-                        "inputSchema": {"type": "object", "required": ["ops", "reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "ops": {"type": "array"}, "expected_sha256": {"type": "string"}, "reason": {"type": "string"}, "dry_run": {"type": "boolean", "default": false}, "allow_downgrade": {"type": "boolean", "default": false}}}}),
-                    json!({"name": "rgnix_defense_rollback", "description": "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).",
-                        "inputSchema": {"type": "object", "required": ["reason"], "properties": {"k8s_namespace": {"type": "string"}, "policy": {"type": "string"}, "target_file": {"type": "string"}, "history_dir": {"type": "string"}, "to_sha256": {"type": "string"}, "emergency_observe": {"type": "boolean", "default": false}, "reason": {"type": "string"}}}}),
-                    json!({"name": "rgnix_defense_taint_clear", "description": "Emergency untaint/unban a false-positive source IP (or all entries) via the rgnix Admin API, propagating gossip clear and XDP unban.",
-                        "inputSchema": {"type": "object", "required": ["admin_url", "reason"], "properties": {"admin_url": {"type": "string"}, "token_file": {"type": "string"}, "ca_file": {"type": "string"}, "ip": {"type": "string"}, "route_hash": {"type": "integer"}, "all": {"type": "boolean", "default": false}, "reason": {"type": "string"}}}}),
+                    tool("rgnix_defense_apply", "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.", &["reason"], &["k8s_namespace", "policy", "target_file", "manifest_yaml", "expected_sha256", "reason"], &[("spec", ty("object")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
+                    tool("rgnix_defense_patch", "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.", &["ops", "reason"], &["k8s_namespace", "policy", "target_file", "expected_sha256", "reason"], &[("ops", ty("array")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
+                    tool("rgnix_defense_rollback", "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).", &["reason"], &["k8s_namespace", "policy", "target_file", "history_dir", "to_sha256", "reason"], &[("emergency_observe", def("boolean", json!(false)))]),
+                    tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP (or all entries) via the rgnix Admin API, propagating gossip clear and XDP unban.", &["admin_url", "reason"], &["admin_url", "token_file", "ca_file", "ip", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
                 ]);
             }
-            json!({
-                "jsonrpc": "2.0", "id": id,
-                "result": { "tools": tools }
-            })
+            json!({"jsonrpc": "2.0", "id": id, "result": { "tools": tools }})
         }),
         "tools/call" => id.map(|id| {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
@@ -2147,7 +2061,7 @@ fn dispatch_mcp_tool(
                     .transpose()?,
                 strict: args["strict"].as_bool().unwrap_or(true),
                 tests: args.get("tests").filter(|v| !v.is_null()).cloned(),
-                fuzz_cases: args["fuzz_cases"].as_u64().unwrap_or(100) as usize,
+                fuzz_cases: args["fuzz_cases"].as_u64().unwrap_or(100).min(1000) as usize,
                 max_fuel_pct: args["max_fuel_pct"].as_f64().unwrap_or(50.0),
                 before_source: args["before_source"].as_str().map(str::to_owned),
                 before_params: args.get("before_params").filter(|v| !v.is_null()).cloned(),

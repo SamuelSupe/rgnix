@@ -6,8 +6,8 @@ use super::{
     compile_with_options, extract_diagnostic,
 };
 use crate::model::{
-    Action, ExperimentPolicy, MirrorGuard, PathMatch, Route, RuntimeSnapshot, ScriptCapabilities,
-    ScriptErrorMode, ScriptPolicy, Settings,
+    Action, ExperimentPolicy, MirrorGuard, PathMatch, Route, ScriptCapabilities, ScriptErrorMode,
+    ScriptPolicy, Settings,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -228,13 +228,7 @@ async fn spawn_capture_server(body_reply: &'static str) -> (SocketAddr, Captured
                     cap.lock().unwrap().push((hdrs, body));
                 }
                 let _ = stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_reply}",
-                            body_reply.len()
-                        )
-                        .as_bytes(),
-                    )
+                    .write_all(http_reply("200 OK", "", body_reply).as_bytes())
                     .await;
             });
         }
@@ -242,13 +236,9 @@ async fn spawn_capture_server(body_reply: &'static str) -> (SocketAddr, Captured
     (addr, captured)
 }
 
-async fn send_raw_http(addr: SocketAddr, raw: &str) -> String {
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    s.write_all(raw.as_bytes()).await.unwrap();
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
-    String::from_utf8_lossy(&out).into_owned()
-}
+use crate::prop_tests::agent_gateway_invariants::{
+    TestProxy, gw_single_backend, http_reply, send_raw_http,
+};
 
 fn tagged_backend(
     addr: SocketAddr,
@@ -300,20 +290,11 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
         false,
     )?;
 
-    let std_sock = std::net::TcpListener::bind("127.0.0.1:0")?;
-    std_sock.set_nonblocking(true)?;
-    let proxy_addr = std_sock.local_addr()?;
     let allowed = BTreeMap::from([
         ("query-v1:8080".into(), "b-v1".into()),
         ("query-v2:8080".into(), "b-v2".into()),
         ("query-v3:8080".into(), "b-v3".into()),
     ]);
-    let gw = || {
-        Some(crate::gateway::Policy {
-            backends: vec![(Some("b-v1".into()), 100)],
-            ..Default::default()
-        })
-    };
     let mk_route = |id: &str, path: &str, settings: Settings, script, plugin_config| {
         Arc::new(Route {
             metrics: Default::default(),
@@ -329,38 +310,28 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
             allowed_backends: allowed.clone(),
         })
     };
-    let listener_cfg = crate::model::Listener {
-        address: proxy_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let mut snap = RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-    snap.backends.insert(
-        "b-v1".into(),
-        tagged_backend(v1_addr, "query-v1", "baseline-v1", "v1.59.1", "4f38c28"),
-    );
-    snap.backends.insert(
-        "b-v2".into(),
-        tagged_backend(v2_addr, "query-v2", "candidate-v2", "v1.59.2", "a82b37f"),
-    );
-    snap.backends.insert(
-        "b-v3".into(),
-        tagged_backend(v3_addr, "query-v3", "candidate-v3", "v1.59.3", "9c12e4b"),
-    );
-    snap.hosts.push(crate::model::VirtualHost {
-        listener: proxy_addr,
-        names: vec!["query.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![
+    let proxy = TestProxy::start_host(
+        "query.test",
+        vec![
+            (
+                "b-v1",
+                tagged_backend(v1_addr, "query-v1", "baseline-v1", "v1.59.1", "4f38c28"),
+            ),
+            (
+                "b-v2",
+                tagged_backend(v2_addr, "query-v2", "candidate-v2", "v1.59.2", "a82b37f"),
+            ),
+            (
+                "b-v3",
+                tagged_backend(v3_addr, "query-v3", "candidate-v3", "v1.59.3", "9c12e4b"),
+            ),
+        ],
+        vec![
             mk_route(
                 "guancedb/plain-stain",
                 "/plain",
                 Settings {
-                    gateway: gw(),
+                    gateway: gw_single_backend("b-v1"),
                     experiment: ExperimentPolicy {
                         experiment_id: Some("exp-stain-001".into()),
                         ..Default::default()
@@ -374,7 +345,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 "guancedb/mirror",
                 "/api/v1/query",
                 Settings {
-                    gateway: gw(),
+                    gateway: gw_single_backend("b-v1"),
                     body_policy: crate::body::BodyPolicy {
                         inspection: crate::body::Inspection::Full(64 * 1024),
                         timeout: std::time::Duration::from_secs(5),
@@ -387,7 +358,6 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                             max_concurrency: Some(10),
                             max_body_bytes: 64 * 1024,
                             timeout_ms: 5000,
-                            new_trace_id: false,
                             strip_headers: vec!["cookie".into(), "authorization".into()],
                             replace_headers: vec![(
                                 "authorization".into(),
@@ -406,7 +376,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 "guancedb/failopen",
                 "/failopen",
                 Settings {
-                    gateway: gw(),
+                    gateway: gw_single_backend("b-v1"),
                     script_policy: ScriptPolicy {
                         on_error: ScriptErrorMode::FailOpen,
                         ..Default::default()
@@ -420,7 +390,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 "guancedb/bypass",
                 "/bypass",
                 Settings {
-                    gateway: gw(),
+                    gateway: gw_single_backend("b-v1"),
                     ..Default::default()
                 },
                 Some(reply_script),
@@ -430,23 +400,10 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 )?)),
             ),
         ],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = crate::runtime::Shared::for_test(snap);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let listener =
-        crate::proxy::hyper::Listener::for_test_bound(shared.clone(), listener_cfg, std_sock);
-    let server = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(shutdown_rx).await;
-    });
-    for _ in 0..50 {
-        if tokio::net::TcpStream::connect(proxy_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    )
+    .await;
+    let proxy_addr = proxy.addr;
+    let shared = proxy.shared.clone();
 
     // 1. Zero-RGL staining + anti-spoofing
     let resp = send_raw_http(proxy_addr, "GET /plain HTTP/1.1\r\nHost: query.test\r\nX-Rgnix-Variant: spoofed\r\nX-Rgnix-Traffic-Type: shadow\r\nBaggage: rgnix.variant=evil,tenant=t1\r\nConnection: close\r\n\r\n").await;
@@ -574,8 +531,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
         1
     );
 
-    let _ = shutdown_tx.send(true);
-    let _ = server.await;
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -658,17 +614,10 @@ data:
         source: contract.current_script.clone().unwrap(),
         params: contract.current_params.clone(),
         contract: Some(contract.clone()),
-        strict: true,
-        tests: None,
         fuzz_cases: 100,
-        max_fuel_pct: 50.0,
         before_source: Some("function on_request() return route.pass() end".into()),
-        before_params: None,
         corpus: Some(corpus),
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })?;
     assert!(report.ok, "verify failed: {report:?}");
     let fuzz = report.fuzz.as_ref().unwrap();

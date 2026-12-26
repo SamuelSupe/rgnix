@@ -406,97 +406,87 @@ impl DeceptionPolicy {
 }
 
 pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
-    let hdr = |ct: &str| {
-        BTreeMap::from([
-            ("Content-Type".into(), ct.into()),
-            ("Cache-Control".into(), "no-store".into()),
-        ])
+    let spec = |name: &str, paths: &[&str], ct: &str, body: &str, capture_credentials: bool| {
+        vec![DecoySpec {
+            name: name.into(),
+            match_paths: paths.iter().map(|s| (*s).into()).collect(),
+            action: DecoyAction::DecoyAndTaint,
+            taint_points: 15,
+            status: 200,
+            headers: BTreeMap::from([
+                ("Content-Type".into(), ct.into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ]),
+            body: body.into(),
+            canary_cookie: Some("rgnix_canary".into()),
+            capture_credentials,
+            ..Default::default()
+        }]
     };
     match pack {
-        "cloud-creds" => vec![DecoySpec {
-            name: "pack-cloud-creds".into(),
-            match_paths: vec![
-                "/.env".into(),
-                "/.env.production".into(),
-                "/.aws/credentials".into(),
-                "/latest/meta-data/iam/security-credentials*".into(),
+        "cloud-creds" => spec(
+            "pack-cloud-creds",
+            &[
+                "/.env",
+                "/.env.production",
+                "/.aws/credentials",
+                "/latest/meta-data/iam/security-credentials*",
             ],
-            action: DecoyAction::DecoyAndTaint,
-            taint_points: 15,
-            status: 200,
-            headers: hdr("text/plain; charset=utf-8"),
-            body: "APP_ENV=production\nAWS_ACCESS_KEY_ID=AKIA_CANARY_DECOY_001\nAWS_SECRET_ACCESS_KEY=canary-decoy-secret-do-not-use\n".into(),
-            canary_cookie: Some("rgnix_canary".into()),
-            ..Default::default()
-        }],
-        "k8s-secrets" => vec![DecoySpec {
-            name: "pack-k8s-secrets".into(),
-            match_paths: vec![
-                "/.kube/config".into(),
-                "/kube-config".into(),
-                "/var/run/secrets/kubernetes.io/*".into(),
-                "/api/v1/namespaces/default/secrets".into(),
+            "text/plain; charset=utf-8",
+            "APP_ENV=production\nAWS_ACCESS_KEY_ID=AKIA_CANARY_DECOY_001\nAWS_SECRET_ACCESS_KEY=canary-decoy-secret-do-not-use\n",
+            false,
+        ),
+        "k8s-secrets" => spec(
+            "pack-k8s-secrets",
+            &[
+                "/.kube/config",
+                "/kube-config",
+                "/var/run/secrets/kubernetes.io/*",
+                "/api/v1/namespaces/default/secrets",
             ],
-            action: DecoyAction::DecoyAndTaint,
-            taint_points: 15,
-            status: 200,
-            headers: hdr("application/yaml; charset=utf-8"),
-            body: "apiVersion: v1\nkind: Config\ncurrent-context: prod-canary\nusers:\n- name: cluster-admin\n  user:\n    token: k8s-canary-decoy-token-001\n".into(),
-            canary_cookie: Some("rgnix_canary".into()),
-            ..Default::default()
-        }],
-        "git-devops" => vec![DecoySpec {
-            name: "pack-git-devops".into(),
-            match_paths: vec![
-                "/.git/config".into(),
-                "/.git/HEAD".into(),
-                "/.svn/entries".into(),
-                "/docker-compose.yml".into(),
-                "/jenkins/script".into(),
+            "application/yaml; charset=utf-8",
+            "apiVersion: v1\nkind: Config\ncurrent-context: prod-canary\nusers:\n- name: cluster-admin\n  user:\n    token: k8s-canary-decoy-token-001\n",
+            false,
+        ),
+        "git-devops" => spec(
+            "pack-git-devops",
+            &[
+                "/.git/config",
+                "/.git/HEAD",
+                "/.svn/entries",
+                "/docker-compose.yml",
+                "/jenkins/script",
             ],
-            action: DecoyAction::DecoyAndTaint,
-            taint_points: 15,
-            status: 200,
-            headers: hdr("text/plain; charset=utf-8"),
-            body: "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n[remote \"origin\"]\n\turl = https://git-canary.internal/platform/core.git\n".into(),
-            canary_cookie: Some("rgnix_canary".into()),
-            ..Default::default()
-        }],
-        "cms-admin" => vec![DecoySpec {
-            name: "pack-cms-admin".into(),
-            match_paths: vec![
-                "/wp-login.php".into(),
-                "/xmlrpc.php".into(),
-                "/phpmyadmin*".into(),
-                "/adminer.php".into(),
-                "/administrator/".into(),
+            "text/plain; charset=utf-8",
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n[remote \"origin\"]\n\turl = https://git-canary.internal/platform/core.git\n",
+            false,
+        ),
+        "cms-admin" => spec(
+            "pack-cms-admin",
+            &[
+                "/wp-login.php",
+                "/xmlrpc.php",
+                "/phpmyadmin*",
+                "/adminer.php",
+                "/administrator/",
             ],
-            action: DecoyAction::DecoyAndTaint,
-            taint_points: 15,
-            status: 200,
-            headers: hdr("text/html; charset=utf-8"),
-            body: "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\" action=\"/wp-login.php\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><button type=\"submit\">Log In</button></form></body></html>\n".into(),
-            canary_cookie: Some("rgnix_canary".into()),
-            capture_credentials: true,
-            ..Default::default()
-        }],
-        "api-swagger" => vec![DecoySpec {
-            name: "pack-api-swagger".into(),
-            match_paths: vec![
-                "/actuator/env".into(),
-                "/actuator/heapdump".into(),
-                "/v2/api-docs".into(),
-                "/swagger.json".into(),
-                "/debug/pprof/*".into(),
+            "text/html; charset=utf-8",
+            "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\" action=\"/wp-login.php\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><button type=\"submit\">Log In</button></form></body></html>\n",
+            true,
+        ),
+        "api-swagger" => spec(
+            "pack-api-swagger",
+            &[
+                "/actuator/env",
+                "/actuator/heapdump",
+                "/v2/api-docs",
+                "/swagger.json",
+                "/debug/pprof/*",
             ],
-            action: DecoyAction::DecoyAndTaint,
-            taint_points: 15,
-            status: 200,
-            headers: hdr("application/json; charset=utf-8"),
-            body: "{\"activeProfiles\":[\"prod\"],\"propertySources\":[{\"name\":\"canaryConfig\",\"properties\":{\"service.token\":{\"value\":\"canary-token-001\"}}}]}\n".into(),
-            canary_cookie: Some("rgnix_canary".into()),
-            ..Default::default()
-        }],
+            "application/json; charset=utf-8",
+            "{\"activeProfiles\":[\"prod\"],\"propertySources\":[{\"name\":\"canaryConfig\",\"properties\":{\"service.token\":{\"value\":\"canary-token-001\"}}}]}\n",
+            false,
+        ),
         _ => vec![],
     }
 }

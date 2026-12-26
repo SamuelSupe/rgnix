@@ -334,6 +334,13 @@ pub mod forensic {
         (!out.is_empty()).then_some(out)
     }
 
+    fn body_preview(req: &RequestData, max_bytes: usize) -> Option<String> {
+        (max_bytes > 0)
+            .then(|| req.body.as_ref().filter(|b| !b.bytes.is_empty()))
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b.bytes[..b.bytes.len().min(max_bytes)]).into_owned())
+    }
+
     pub fn build_forensic_event(
         route_id: &str,
         req: &RequestData,
@@ -351,13 +358,7 @@ pub mod forensic {
             .capture_headers
             .then(|| format_headers_redacted(req, v.capture_credentials))
             .flatten();
-        let body_preview = (pol.max_body_preview_bytes > 0)
-            .then(|| req.body.as_ref().filter(|b| !b.bytes.is_empty()))
-            .flatten()
-            .map(|b| {
-                let n = b.bytes.len().min(pol.max_body_preview_bytes);
-                String::from_utf8_lossy(&b.bytes[..n]).into_owned()
-            });
+        let body_preview = body_preview(req, pol.max_body_preview_bytes);
         ForensicEvent {
             timestamp,
             route: route_id.into(),
@@ -526,15 +527,8 @@ pub mod forensic {
         {
             attrs.push(kvs("rgnix.defense.headers", &out));
         }
-        if pol.max_body_preview_bytes > 0
-            && let Some(body) = &req.body
-            && !body.bytes.is_empty()
-        {
-            let n = body.bytes.len().min(pol.max_body_preview_bytes);
-            attrs.push(kvs(
-                "rgnix.defense.body_preview",
-                &String::from_utf8_lossy(&body.bytes[..n]),
-            ));
+        if let Some(preview) = body_preview(req, pol.max_body_preview_bytes) {
+            attrs.push(kvs("rgnix.defense.body_preview", &preview));
         }
         let err = v.effective_action.is_intervening();
         let now = SystemTime::now()
@@ -808,6 +802,59 @@ fn merge_keyed<T: Clone + PartialEq>(
     Ok(map.into_values().collect())
 }
 
+fn validate_cidr_list(cidrs: &[String], label: &str) -> Result<()> {
+    ensure!(cidrs.len() <= 64, "{label} max 64");
+    for raw in cidrs {
+        let net: IpNet = raw
+            .parse()
+            .with_context(|| format!("invalid {label} {raw:?}"))?;
+        ensure!(net.prefix_len() > 0, "catch-all {label} {raw:?}");
+    }
+    Ok(())
+}
+
+fn extend_unique_strings(dst: &mut Vec<String>, extra: &[String], case_insensitive: bool) {
+    for item in extra {
+        let exists = dst.iter().any(|x| {
+            if case_insensitive {
+                x.eq_ignore_ascii_case(item)
+            } else {
+                x == item
+            }
+        });
+        if !exists {
+            dst.push(item.clone());
+        }
+    }
+}
+
+fn union_sorted_strings(a: &[String], b: &[String]) -> Vec<String> {
+    a.iter()
+        .chain(b)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn check_locked_backend(
+    gw_name: &Option<String>,
+    gw_ref: &Option<deception::BackendObjectRef>,
+    rt_name: &Option<String>,
+    rt_ref: &Option<deception::BackendObjectRef>,
+    label: &str,
+) -> Result<()> {
+    if gw_name.is_some() || gw_ref.is_some() {
+        let rt_has = rt_name.is_some() || rt_ref.is_some();
+        let same = rt_name == gw_name && rt_ref == gw_ref;
+        ensure!(
+            !rt_has || same,
+            "PolicyLocked: route cannot override locked {label}"
+        );
+    }
+    Ok(())
+}
+
 impl DefensePolicy {
     pub fn digest(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
@@ -815,20 +862,8 @@ impl DefensePolicy {
 
     pub fn validate(&self) -> Result<()> {
         let (t, w) = (&self.taint, &self.waf);
-        ensure!(self.bypass_cidrs.len() <= 64, "bypassCidrs max 64");
-        for raw in &self.bypass_cidrs {
-            let net: IpNet = raw
-                .parse()
-                .with_context(|| format!("invalid CIDR {raw:?}"))?;
-            ensure!(net.prefix_len() > 0, "catch-all bypassCidr {raw:?}");
-        }
-        ensure!(t.no_xdp_ban_cidrs.len() <= 64, "taint.noXdpBanCidrs max 64");
-        for raw in &t.no_xdp_ban_cidrs {
-            let net: IpNet = raw
-                .parse()
-                .with_context(|| format!("invalid noXdpBanCidr {raw:?}"))?;
-            ensure!(net.prefix_len() > 0, "catch-all noXdpBanCidr {raw:?}");
-        }
+        validate_cidr_list(&self.bypass_cidrs, "bypassCidrs")?;
+        validate_cidr_list(&t.no_xdp_ban_cidrs, "taint.noXdpBanCidrs")?;
         match t.key_mode {
             taint::TaintKeyMode::Ip | taint::TaintKeyMode::IpUa => {}
             taint::TaintKeyMode::IpHeader => {
@@ -1040,8 +1075,7 @@ impl DefensePolicy {
                 lock(rtt.ttl == "30m", "route cannot shorten taint.ttl")?;
                 m.taint.ttl = gt.ttl.clone();
             }
-            let rs: BTreeSet<_> = gww.rulesets.iter().chain(&rtw.rulesets).cloned().collect();
-            m.waf.rulesets = rs.into_iter().collect();
+            m.waf.rulesets = union_sorted_strings(&gww.rulesets, &rtw.rulesets);
             let mut merged_modes = gww.ruleset_modes.clone();
             for (k, &rv) in &rtw.ruleset_modes {
                 let gw_eff = gww.ruleset_modes.get(k).copied().unwrap_or_else(|| {
@@ -1060,20 +1094,8 @@ impl DefensePolicy {
             m.waf.ruleset_modes = merged_modes;
             m.waf.paranoia_level = gww.paranoia_level.max(rtw.paranoia_level);
             if let Some(rt_exts) = &rtw.dangerous_upload_exts {
-                let gw_eff: BTreeSet<String> = match &gww.dangerous_upload_exts {
-                    Some(list) => list
-                        .iter()
-                        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-                        .collect(),
-                    None => waf::DEFAULT_DANGEROUS_UPLOAD_EXTS
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect(),
-                };
-                let rt_set: BTreeSet<String> = rt_exts
-                    .iter()
-                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-                    .collect();
+                let gw_eff = waf::normalize_upload_exts(gww.dangerous_upload_exts.as_deref());
+                let rt_set = waf::normalize_upload_exts(Some(rt_exts));
                 lock(
                     gw_eff.iter().all(|e| rt_set.contains(e)),
                     "route waf.dangerousUploadExts removes locked Gateway upload extensions",
@@ -1083,14 +1105,8 @@ impl DefensePolicy {
             } else {
                 m.waf.dangerous_upload_exts = gww.dangerous_upload_exts.clone();
             }
-            let packs: BTreeSet<_> = gw
-                .deception
-                .decoy_packs
-                .iter()
-                .chain(&rt.deception.decoy_packs)
-                .cloned()
-                .collect();
-            m.deception.decoy_packs = packs.into_iter().collect();
+            m.deception.decoy_packs =
+                union_sorted_strings(&gw.deception.decoy_packs, &rt.deception.decoy_packs);
             lock(
                 rt.forensic.otlp_enabled || !gw.forensic.otlp_enabled,
                 "route cannot disable locked forensic.otlpEnabled",
@@ -1112,41 +1128,29 @@ impl DefensePolicy {
                     "route cannot weaken locked deception.onHoneypotUnavailable",
                 )?;
             }
-            if gw.deception.honeypot_backend.is_some()
-                || gw.deception.honeypot_backend_ref.is_some()
-            {
-                let rt_has_hp = rt.deception.honeypot_backend.is_some()
-                    || rt.deception.honeypot_backend_ref.is_some();
-                let same_hp = rt.deception.honeypot_backend == gw.deception.honeypot_backend
-                    && rt.deception.honeypot_backend_ref == gw.deception.honeypot_backend_ref;
-                lock(
-                    !rt_has_hp || same_hp,
-                    "route cannot override locked deception.honeypotBackend",
-                )?;
-            }
-            if gw.forensic.mirror_backend.is_some() || gw.forensic.mirror_backend_ref.is_some() {
-                let rt_has_fm = rt.forensic.mirror_backend.is_some()
-                    || rt.forensic.mirror_backend_ref.is_some();
-                let same_fm = rt.forensic.mirror_backend == gw.forensic.mirror_backend
-                    && rt.forensic.mirror_backend_ref == gw.forensic.mirror_backend_ref;
-                lock(
-                    !rt_has_fm || same_fm,
-                    "route cannot override locked forensic.mirrorBackend",
-                )?;
-            }
+            check_locked_backend(
+                &gw.deception.honeypot_backend,
+                &gw.deception.honeypot_backend_ref,
+                &rt.deception.honeypot_backend,
+                &rt.deception.honeypot_backend_ref,
+                "deception.honeypotBackend",
+            )?;
+            check_locked_backend(
+                &gw.forensic.mirror_backend,
+                &gw.forensic.mirror_backend_ref,
+                &rt.forensic.mirror_backend,
+                &rt.forensic.mirror_backend_ref,
+                "forensic.mirrorBackend",
+            )?;
         } else {
             m.bypass_cidrs = gw.bypass_cidrs.clone();
-            for c in &rt.bypass_cidrs {
-                if !m.bypass_cidrs.contains(c) {
-                    m.bypass_cidrs.push(c.clone());
-                }
-            }
+            extend_unique_strings(&mut m.bypass_cidrs, &rt.bypass_cidrs, false);
             m.taint.no_xdp_ban_cidrs = gw.taint.no_xdp_ban_cidrs.clone();
-            for c in &rt.taint.no_xdp_ban_cidrs {
-                if !m.taint.no_xdp_ban_cidrs.contains(c) {
-                    m.taint.no_xdp_ban_cidrs.push(c.clone());
-                }
-            }
+            extend_unique_strings(
+                &mut m.taint.no_xdp_ban_cidrs,
+                &rt.taint.no_xdp_ban_cidrs,
+                false,
+            );
             if !m.taint.response_feedback.enabled && gw.taint.response_feedback.enabled {
                 m.taint.response_feedback = gw.taint.response_feedback.clone();
             }
@@ -1164,30 +1168,13 @@ impl DefensePolicy {
                 m.waf.dangerous_upload_exts = gw.waf.dangerous_upload_exts.clone();
             }
             let mut merged_modes = gw.waf.ruleset_modes.clone();
-            for (k, &v) in &rt.waf.ruleset_modes {
-                merged_modes.insert(k.clone(), v);
-            }
+            merged_modes.extend(rt.waf.ruleset_modes.iter().map(|(k, &v)| (k.clone(), v)));
             m.waf.ruleset_modes = merged_modes;
-            let packs: BTreeSet<_> = gw
-                .deception
-                .decoy_packs
-                .iter()
-                .chain(&rt.deception.decoy_packs)
-                .cloned()
-                .collect();
-            m.deception.decoy_packs = packs.into_iter().collect();
+            m.deception.decoy_packs =
+                union_sorted_strings(&gw.deception.decoy_packs, &rt.deception.decoy_packs);
         }
         m.waf.extra_headers = gw.waf.extra_headers.clone();
-        for h in &rt.waf.extra_headers {
-            if !m
-                .waf
-                .extra_headers
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(h))
-            {
-                m.waf.extra_headers.push(h.clone());
-            }
-        }
+        extend_unique_strings(&mut m.waf.extra_headers, &rt.waf.extra_headers, true);
         m.waf.exclusions = gw
             .waf
             .exclusions
@@ -1268,13 +1255,10 @@ impl DefensePolicy {
             }
         }
         let extra: Vec<String> = extra_set.into_iter().collect();
-        let dangerous_upload_exts = w.dangerous_upload_exts.as_ref().map(|exts| {
-            exts.iter()
-                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        });
+        let dangerous_upload_exts = w
+            .dangerous_upload_exts
+            .as_deref()
+            .map(|exts| waf::normalize_upload_exts(Some(exts)).into_iter().collect());
         let cidrs = self
             .bypass_cidrs
             .iter()
@@ -2227,148 +2211,156 @@ fn inspect_multipart_body(
     let lim = bytes.len().min(crate::body::MAX_INSPECT_BYTES);
     let text = String::from_utf8_lossy(&bytes[..lim]);
     let delim = extract_multipart_boundary(ct_header).map(|b| format!("--{b}"));
-    let chk_rce = c.enabled_rulesets.has_bit(1 << 3);
-    let custom_upload_exts = c.dangerous_upload_exts.as_deref();
-
-    let mut state = State::Preamble;
-    let mut headers: Vec<String> = Vec::new();
-    let mut body_buf = String::new();
-    let mut part_name = String::new();
-    let mut part_is_file = false;
-    let mut part_is_binary = false;
-    let mut inspected_items = 0usize;
-    let mut overflowed = false;
-
-    let flush_headers = |st: &mut EvalState<'_>,
-                         headers: &mut Vec<String>,
-                         part_name: &mut String,
-                         part_is_file: &mut bool,
-                         part_is_binary: &mut bool,
-                         inspected_items: &mut usize,
-                         overflowed: &mut bool| {
-        for h in headers.drain(..) {
-            let hb = h.as_bytes();
-            let cd = hb.len() >= 20 && hb[..20].eq_ignore_ascii_case(b"content-disposition:");
-            let cth = hb.len() >= 13 && hb[..13].eq_ignore_ascii_case(b"content-type:");
-            if !cd && !cth {
-                continue;
-            }
-            if cd {
-                let (nm, is_file) = parse_cd_meta(&h);
-                if !nm.is_empty() {
-                    *part_name = nm;
+    struct MultipartAcc<'a> {
+        chk_rce: bool,
+        custom_upload_exts: Option<&'a [String]>,
+        headers: Vec<String>,
+        body_buf: String,
+        part_name: String,
+        part_is_file: bool,
+        part_is_binary: bool,
+        inspected_items: usize,
+        overflowed: bool,
+    }
+    impl MultipartAcc<'_> {
+        fn flush_headers(&mut self, st: &mut EvalState<'_>) {
+            for h in self.headers.drain(..) {
+                let hb = h.as_bytes();
+                let cd = hb.len() >= 20 && hb[..20].eq_ignore_ascii_case(b"content-disposition:");
+                let cth = hb.len() >= 13 && hb[..13].eq_ignore_ascii_case(b"content-type:");
+                if !cd && !cth {
+                    continue;
                 }
-                *part_is_file |= is_file;
-                // Always check dangerous upload filenames even past MAX_EXTRACTED_FIELDS so
-                // padding 128 dummy parts can never bypass `WAF-UPLOAD-001`.
-                if chk_rce
-                    && let Some((fname, _reason)) =
-                        waf::detect_dangerous_multipart_filename_with_exts(&h, custom_upload_exts)
-                    && !st.excluded(
-                        FieldKind::BodyRaw,
-                        "body:multipart_filename",
-                        "rce",
-                        "WAF-UPLOAD-001",
-                    )
-                {
-                    st.tags.insert("upload");
-                    st.hit(
-                        FieldKind::BodyRaw,
-                        3,
-                        "WAF-UPLOAD-001".into(),
-                        10,
-                        "body:multipart_filename",
-                        &fname,
+                if cd {
+                    let (nm, is_file) = parse_cd_meta(&h);
+                    if !nm.is_empty() {
+                        self.part_name = nm;
+                    }
+                    self.part_is_file |= is_file;
+                    // Always check dangerous upload filenames even past MAX_EXTRACTED_FIELDS so
+                    // padding 128 dummy parts can never bypass `WAF-UPLOAD-001`.
+                    if self.chk_rce
+                        && let Some((fname, _reason)) =
+                            waf::detect_dangerous_multipart_filename_with_exts(
+                                &h,
+                                self.custom_upload_exts,
+                            )
+                        && !st.excluded(
+                            FieldKind::BodyRaw,
+                            "body:multipart_filename",
+                            "rce",
+                            "WAF-UPLOAD-001",
+                        )
+                    {
+                        st.tags.insert("upload");
+                        st.hit(
+                            FieldKind::BodyRaw,
+                            3,
+                            "WAF-UPLOAD-001".into(),
+                            10,
+                            "body:multipart_filename",
+                            &fname,
+                        );
+                    }
+                } else if cth && is_binary_part_ct(&h) {
+                    self.part_is_binary = true;
+                }
+                if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                    self.overflowed = true;
+                    continue;
+                }
+                self.inspected_items += 1;
+                if cd && !self.part_name.is_empty() {
+                    st.inspect(
+                        FieldKind::FormArg,
+                        &format!("multipart_name:{}", self.part_name),
+                        &self.part_name,
+                        CleanMode::Plain,
+                        false,
                     );
                 }
-            } else if cth && is_binary_part_ct(&h) {
-                *part_is_binary = true;
-            }
-            if *inspected_items >= waf::MAX_EXTRACTED_FIELDS {
-                *overflowed = true;
-                continue;
-            }
-            *inspected_items += 1;
-            if cd && !part_name.is_empty() {
                 st.inspect(
-                    FieldKind::FormArg,
-                    &format!("multipart_name:{part_name}"),
-                    part_name,
-                    CleanMode::Plain,
+                    FieldKind::BodyRaw,
+                    "body:multipart_header",
+                    truncate_utf8(&h, 1024),
+                    CleanMode::Header,
                     false,
                 );
             }
-            st.inspect(
-                FieldKind::BodyRaw,
-                "body:multipart_header",
-                truncate_utf8(&h, 1024),
-                CleanMode::Header,
-                false,
-            );
         }
-    };
-
-    let flush_body = |st: &mut EvalState<'_>,
-                      body_buf: &mut String,
-                      part_name: &str,
-                      part_is_file: bool,
-                      part_is_binary: bool,
-                      inspected_items: &mut usize,
-                      overflowed: &mut bool| {
-        if !part_is_file && !part_is_binary && !body_buf.is_empty() {
-            let trimmed = body_buf.trim_end_matches(['\r', '\n']);
-            if !trimmed.is_empty() {
-                if *inspected_items >= waf::MAX_EXTRACTED_FIELDS {
-                    *overflowed = true;
-                } else {
-                    *inspected_items += 1;
-                    let tgt = if part_name.is_empty() {
-                        Cow::Borrowed("multipart:field")
+        fn flush_body(&mut self, st: &mut EvalState<'_>) {
+            if !self.part_is_file && !self.part_is_binary && !self.body_buf.is_empty() {
+                let trimmed = self.body_buf.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                        self.overflowed = true;
                     } else {
-                        Cow::Owned(format!("multipart:{part_name}"))
-                    };
-                    st.inspect(FieldKind::FormArg, &tgt, trimmed, CleanMode::Plain, false);
+                        self.inspected_items += 1;
+                        let tgt = if self.part_name.is_empty() {
+                            Cow::Borrowed("multipart:field")
+                        } else {
+                            Cow::Owned(format!("multipart:{}", self.part_name))
+                        };
+                        st.inspect(FieldKind::FormArg, &tgt, trimmed, CleanMode::Plain, false);
+                    }
                 }
             }
+            self.body_buf.clear();
         }
-        body_buf.clear();
+        fn flush(&mut self, state: State, st: &mut EvalState<'_>) {
+            match state {
+                State::Headers => self.flush_headers(st),
+                State::Body => self.flush_body(st),
+                State::Preamble => {}
+            }
+        }
+    }
+
+    let mut state = State::Preamble;
+    let mut acc = MultipartAcc {
+        chk_rce: c.enabled_rulesets.has_bit(1 << 3),
+        custom_upload_exts: c.dangerous_upload_exts.as_deref(),
+        headers: Vec::new(),
+        body_buf: String::new(),
+        part_name: String::new(),
+        part_is_file: false,
+        part_is_binary: false,
+        inspected_items: 0,
+        overflowed: false,
+    };
+
+    let is_multipart_sig_header = |line: &str| {
+        let lb = line.as_bytes();
+        (lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:"))
+            || (lb.len() >= 13 && lb[..13].eq_ignore_ascii_case(b"content-type:"))
     };
 
     for raw_line in text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let is_boundary = match &delim {
-            Some(d) => line.starts_with(d.as_str()),
-            None => line.starts_with("--") && line.len() >= 4,
-        };
-        if is_boundary {
-            if state == State::Headers {
-                flush_headers(
-                    st,
-                    &mut headers,
-                    &mut part_name,
-                    &mut part_is_file,
-                    &mut part_is_binary,
-                    &mut inspected_items,
-                    &mut overflowed,
-                );
-            } else if state == State::Body {
-                flush_body(
-                    st,
-                    &mut body_buf,
-                    &part_name,
-                    part_is_file,
-                    part_is_binary,
-                    &mut inspected_items,
-                    &mut overflowed,
-                );
+        // RFC 2046 §5.1.1: boundary lines allow only optional linear whitespace (or `--` + LWSP
+        // for the closing delimiter), preventing `--<boundary>--bypass` inside a field value from
+        // prematurely closing the multipart parser and hiding later parts.
+        let boundary_hit = match &delim {
+            Some(d) => line.strip_prefix(d.as_str()).and_then(|rest| {
+                let lwsp = |s: &str| s.bytes().all(|b| matches!(b, b' ' | b'\t'));
+                if lwsp(rest) {
+                    Some(false)
+                } else if rest.strip_prefix("--").is_some_and(lwsp) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }),
+            None if line.starts_with("--") && line.len() >= 4 => {
+                Some(line.ends_with("--") && line.len() >= 6)
             }
-            part_name.clear();
-            part_is_file = false;
-            part_is_binary = false;
-            let is_closing = match &delim {
-                Some(d) => line[d.len()..].starts_with("--"),
-                None => line.ends_with("--") && line.len() >= 6,
-            };
+            None => None,
+        };
+        if let Some(is_closing) = boundary_hit {
+            acc.flush(state, st);
+            acc.part_name.clear();
+            acc.part_is_file = false;
+            acc.part_is_binary = false;
             if is_closing {
                 state = State::Preamble;
                 break;
@@ -2381,71 +2373,57 @@ fn inspect_multipart_body(
                 // Fallback for malformed multipart lacking a valid leading boundary line.
                 let lb = line.as_bytes();
                 if lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:") {
-                    headers.push(line.to_owned());
+                    acc.headers
+                        .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
                     state = State::Headers;
                 }
             }
             State::Headers => {
                 if line.is_empty() {
-                    if headers.is_empty() {
+                    if acc.headers.is_empty() {
                         continue;
                     }
-                    flush_headers(
-                        st,
-                        &mut headers,
-                        &mut part_name,
-                        &mut part_is_file,
-                        &mut part_is_binary,
-                        &mut inspected_items,
-                        &mut overflowed,
-                    );
+                    acc.flush_headers(st);
                     state = State::Body;
                 } else if line.starts_with([' ', '\t']) {
-                    // RFC 5322 folded header continuation (closes folded filename="shell.php" bypass, R3-CRIT-2).
-                    if let Some(last) = headers.last_mut()
-                        && last.len() < 2048
+                    // RFC 5322 folded header continuation up to MAX_FIELD_BYTES (closes folded
+                    // padding + filename="shell.php" bypasses).
+                    if let Some(last) = acc.headers.last_mut()
+                        && last.len() < waf::MAX_FIELD_BYTES
                     {
                         last.push(' ');
-                        let rem = 2048 - last.len();
+                        let rem = waf::MAX_FIELD_BYTES - last.len();
                         last.push_str(truncate_utf8(line.trim_start(), rem));
                     }
-                } else if headers.len() < 16 {
-                    headers.push(truncate_utf8(line, 2048).to_owned());
+                } else if acc.headers.len() < 16 {
+                    acc.headers
+                        .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                } else {
+                    // Never allow >16 dummy part headers to silently drop Content-Disposition or
+                    // Content-Type and bypass WAF-UPLOAD-001.
+                    acc.overflowed = true;
+                    if is_multipart_sig_header(line) && acc.headers.len() < 64 {
+                        acc.headers
+                            .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                    }
                 }
             }
             State::Body => {
-                if !part_is_file && !part_is_binary && body_buf.len() < waf::MAX_FIELD_BYTES {
-                    if !body_buf.is_empty() {
-                        body_buf.push('\n');
+                if !acc.part_is_file
+                    && !acc.part_is_binary
+                    && acc.body_buf.len() < waf::MAX_FIELD_BYTES
+                {
+                    if !acc.body_buf.is_empty() {
+                        acc.body_buf.push('\n');
                     }
-                    let rem = waf::MAX_FIELD_BYTES.saturating_sub(body_buf.len());
-                    body_buf.push_str(truncate_utf8(line, rem));
+                    let rem = waf::MAX_FIELD_BYTES.saturating_sub(acc.body_buf.len());
+                    acc.body_buf.push_str(truncate_utf8(line, rem));
                 }
             }
         }
     }
-    if state == State::Headers {
-        flush_headers(
-            st,
-            &mut headers,
-            &mut part_name,
-            &mut part_is_file,
-            &mut part_is_binary,
-            &mut inspected_items,
-            &mut overflowed,
-        );
-    } else if state == State::Body {
-        flush_body(
-            st,
-            &mut body_buf,
-            &part_name,
-            part_is_file,
-            part_is_binary,
-            &mut inspected_items,
-            &mut overflowed,
-        );
-    }
-    if overflowed {
+    acc.flush(state, st);
+    if acc.overflowed {
         st.emit_field_overflow(
             FieldKind::BodyRaw,
             "body:multipart",
@@ -3603,6 +3581,89 @@ mod audit_regression_tests {
         );
         assert!(v_ck.was_trapped);
         assert!(v_ck.tags.contains("canary"));
+
+        // 16+ dummy part headers before Content-Disposition must NOT bypass WAF-UPLOAD-001.
+        let mut h_pad = http::HeaderMap::new();
+        h_pad.insert(
+            "content-type",
+            "multipart/form-data; boundary=bpad".parse().unwrap(),
+        );
+        let mut padded_mp = String::from("--bpad\r\n");
+        for i in 0..20 {
+            padded_mp.push_str(&format!("X-Dummy-{i}: padding\r\n"));
+        }
+        padded_mp.push_str(
+            "Content-Disposition: form-data; name=\"f\"; filename=\"shell.php\"\r\n\r\nhi\r\n--bpad--\r\n",
+        );
+        let v_pad = evaluate(
+            &compiled,
+            "r1",
+            &make_req(
+                "POST",
+                "/upload",
+                "",
+                h_pad.clone(),
+                Some(padded_mp.as_bytes()),
+            ),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert!(v_pad.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"));
+
+        // Fake closing boundary `--bpad--bypass` inside part 1 body must NOT hide part 2 upload.
+        let fake_close = concat!(
+            "--bpad\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n",
+            "hello\r\n--bpad--bypass\r\n",
+            "--bpad\r\nContent-Disposition: form-data; name=\"f\"; filename=\"evil.jsp\"\r\n\r\nhi\r\n--bpad--\r\n"
+        );
+        let v_fc = evaluate(
+            &compiled,
+            "r1",
+            &make_req(
+                "POST",
+                "/upload",
+                "",
+                h_pad.clone(),
+                Some(fake_close.as_bytes()),
+            ),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert!(v_fc.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"));
+
+        // Folded Content-Disposition > 2048 bytes before filename="shell.php" must still block.
+        let folded_big = format!(
+            "--bpad\r\nContent-Disposition: form-data; name=\"f\"; x=\"{}\";\r\n filename=\"shell.php\"\r\n\r\nhi\r\n--bpad--\r\n",
+            "a".repeat(2500)
+        );
+        let v_fb = evaluate(
+            &compiled,
+            "r1",
+            &make_req("POST", "/upload", "", h_pad, Some(folded_big.as_bytes())),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert!(v_fb.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"));
+
+        // NUL-interleaved HTML entity (`%26%00lt%3Bscript%26gt%3B`) must decode and block.
+        let v_nul = evaluate(
+            &compiled,
+            "r1",
+            &make_req(
+                "GET",
+                "/search",
+                "q=%26%00lt%3Bscript%26gt%3Balert(1)",
+                http::HeaderMap::new(),
+                None,
+            ),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert!(v_nul.tags.contains("xss"));
     }
 
     #[test]

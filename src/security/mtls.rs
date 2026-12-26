@@ -1,3 +1,4 @@
+use super::{env_clamped, monotonic_ns};
 use anyhow::{Result, ensure};
 use openssl::{
     asn1::Asn1Time,
@@ -10,12 +11,9 @@ use openssl::{
     },
 };
 use serde::Serialize;
-use std::{
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
@@ -24,20 +22,12 @@ pub const DEFAULT_MAX_CA_CERTS: usize = 256;
 const MAX_CA_CERTS_CEILING: usize = 4096;
 
 fn max_ca_certs() -> usize {
-    std::env::var("RGNIX_MTLS_MAX_CA_CERTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, MAX_CA_CERTS_CEILING))
-        .unwrap_or(DEFAULT_MAX_CA_CERTS)
-}
-
-fn monotonic_ns() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_nanos()
-        .min(u64::MAX as u128) as u64
+    env_clamped(
+        "RGNIX_MTLS_MAX_CA_CERTS",
+        DEFAULT_MAX_CA_CERTS,
+        1,
+        MAX_CA_CERTS_CEILING,
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -283,62 +273,59 @@ mod tests {
         },
     };
 
-    fn make_long_lived_cert_pair(days: u32) -> (String, X509) {
-        let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut ca_name = X509NameBuilder::new().unwrap();
-        ca_name
-            .append_entry_by_text("CN", "LongLivedTestCA")
+    fn build_test_cert(
+        cn: &str,
+        serial: u32,
+        not_before: &Asn1Time,
+        not_after: &Asn1Time,
+        issuer: Option<(&openssl::x509::X509NameRef, &PKey<openssl::pkey::Private>)>,
+        is_ca: bool,
+    ) -> (X509, PKey<openssl::pkey::Private>) {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut nb = X509NameBuilder::new().unwrap();
+        nb.append_entry_by_text("CN", cn).unwrap();
+        let subject = nb.build();
+        let mut b = X509Builder::new().unwrap();
+        b.set_version(2).unwrap();
+        b.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
             .unwrap();
-        let ca_name = ca_name.build();
-        let mut ca_b = X509Builder::new().unwrap();
-        ca_b.set_version(2).unwrap();
-        ca_b.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+        b.set_subject_name(&subject).unwrap();
+        b.set_issuer_name(issuer.map_or(subject.as_ref(), |(n, _)| n))
             .unwrap();
-        ca_b.set_subject_name(&ca_name).unwrap();
-        ca_b.set_issuer_name(&ca_name).unwrap();
-        ca_b.set_pubkey(&ca_key).unwrap();
-        ca_b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(not_before).unwrap();
+        b.set_not_after(not_after).unwrap();
+        if is_ca {
+            b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                .unwrap();
+            b.append_extension(KeyUsage::new().key_cert_sign().crl_sign().build().unwrap())
+                .unwrap();
+        } else {
+            b.append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
+                .unwrap();
+        }
+        b.sign(issuer.map_or(&key, |(_, k)| k), MessageDigest::sha256())
             .unwrap();
-        ca_b.set_not_after(&Asn1Time::days_from_now(days).unwrap())
-            .unwrap();
-        ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-            .unwrap();
-        ca_b.append_extension(KeyUsage::new().key_cert_sign().crl_sign().build().unwrap())
-            .unwrap();
-        ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-        let ca = ca_b.build();
+        (b.build(), key)
+    }
 
-        let leaf_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut leaf_name = X509NameBuilder::new().unwrap();
-        leaf_name
-            .append_entry_by_text("CN", "long-lived-client")
-            .unwrap();
-        let leaf_name = leaf_name.build();
-        let mut leaf_b = X509Builder::new().unwrap();
-        leaf_b.set_version(2).unwrap();
-        leaf_b
-            .set_serial_number(&BigNum::from_u32(2).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        leaf_b.set_subject_name(&leaf_name).unwrap();
-        leaf_b.set_issuer_name(&ca_name).unwrap();
-        leaf_b.set_pubkey(&leaf_key).unwrap();
-        leaf_b
-            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        leaf_b
-            .set_not_after(&Asn1Time::days_from_now(days).unwrap())
-            .unwrap();
-        leaf_b
-            .append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
-            .unwrap();
-        leaf_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-        let leaf = leaf_b.build();
+    fn make_long_lived_cert_pair(days: u32) -> (String, X509) {
+        let nb = Asn1Time::days_from_now(0).unwrap();
+        let na = Asn1Time::days_from_now(days).unwrap();
+        let (ca, ca_key) = build_test_cert("LongLivedTestCA", 1, &nb, &na, None, true);
+        let (leaf, _) = build_test_cert(
+            "long-lived-client",
+            2,
+            &nb,
+            &na,
+            Some((ca.subject_name(), &ca_key)),
+            false,
+        );
         (String::from_utf8(ca.to_pem().unwrap()).unwrap(), leaf)
     }
 
     #[test]
     fn mtls_lockfree_cache_handles_long_lived_certs_and_40bit_boundary() {
-        // 50-year validity cert must populate lock-free verified_fast cache and hit on repeat calls.
         let (ca_pem, leaf) = make_long_lived_cert_pair(365 * 50);
         let mut policy = Policy {
             mode: Mode::Required,
@@ -355,15 +342,12 @@ mod tests {
         );
         assert_eq!(packed >> 40, policy.store_id);
         assert!((packed & FAST_UNTIL_MS_MASK) > 0);
-        // Second authorize hits the lock-free cache.
         assert!(policy.authorize(Some(&peer)));
 
-        // Boundary check: until_ms > FAST_UNTIL_MS_MASK clamps cleanly without overflowing store_id bits.
         let near_edge_packed = pack_verified_fast(policy.store_id, FAST_UNTIL_MS_MASK + 60_000);
         assert_eq!(near_edge_packed >> 40, policy.store_id);
         assert_eq!(near_edge_packed & FAST_UNTIL_MS_MASK, FAST_UNTIL_MS_MASK);
 
-        // Different CA produces a new store_id and rejects the peer cleanly.
         let (other_ca_pem, _) = make_long_lived_cert_pair(365 * 50);
         let mut other_policy = Policy {
             mode: Mode::Required,
@@ -374,29 +358,15 @@ mod tests {
     }
 
     fn make_expired_ca_pem() -> String {
-        let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut ca_name = X509NameBuilder::new().unwrap();
-        ca_name
-            .append_entry_by_text("CN", "ExpiredRotatedCA")
-            .unwrap();
-        let ca_name = ca_name.build();
-        let mut ca_b = X509Builder::new().unwrap();
-        ca_b.set_version(2).unwrap();
-        ca_b.set_serial_number(&BigNum::from_u32(99).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        ca_b.set_subject_name(&ca_name).unwrap();
-        ca_b.set_issuer_name(&ca_name).unwrap();
-        ca_b.set_pubkey(&ca_key).unwrap();
-        ca_b.set_not_before(&Asn1Time::from_unix(1_500_000_000).unwrap())
-            .unwrap();
-        ca_b.set_not_after(&Asn1Time::from_unix(1_500_086_400).unwrap())
-            .unwrap();
-        ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-            .unwrap();
-        ca_b.append_extension(KeyUsage::new().key_cert_sign().crl_sign().build().unwrap())
-            .unwrap();
-        ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-        String::from_utf8(ca_b.build().to_pem().unwrap()).unwrap()
+        let (ca, _) = build_test_cert(
+            "ExpiredRotatedCA",
+            99,
+            &Asn1Time::from_unix(1_500_000_000).unwrap(),
+            &Asn1Time::from_unix(1_500_086_400).unwrap(),
+            None,
+            true,
+        );
+        String::from_utf8(ca.to_pem().unwrap()).unwrap()
     }
 
     #[test]

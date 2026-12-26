@@ -39,8 +39,305 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn dyn_obj(val: serde_json::Value) -> Arc<DynamicObject> {
+pub(crate) fn dyn_obj(val: serde_json::Value) -> Arc<DynamicObject> {
     Arc::new(serde_json::from_value(val).expect("valid dynamic object"))
+}
+
+pub(crate) fn plain_listener(address: SocketAddr) -> Listener {
+    Listener {
+        address,
+        tls: false,
+        http2: false,
+        proxy_protocol: false,
+        proxy_trusted: vec![],
+        tls_policy: Default::default(),
+    }
+}
+
+pub(crate) fn mk_backend(
+    address: SocketAddr,
+    name: &str,
+    svc: &str,
+    variant: Option<&str>,
+    version: Option<&str>,
+) -> Arc<Backend> {
+    let mut b = Backend::new(
+        vec![Endpoint { address, weight: 1 }],
+        false,
+        name.into(),
+        svc.into(),
+    );
+    b.tags.variant = variant.map(str::to_owned);
+    b.tags.version = version.map(str::to_owned);
+    Arc::new(b)
+}
+
+pub(crate) fn gw_single_backend(key: &str) -> Option<crate::gateway::Policy> {
+    Some(crate::gateway::Policy {
+        backends: vec![(Some(key.into()), 100)],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn http_reply(status: &str, extra_headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+pub(crate) async fn send_raw_http(addr: SocketAddr, req: &str) -> String {
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut resp)).await;
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+pub(crate) async fn spawn_http_responder(
+    handler: impl Fn(String) -> String + Send + Sync + 'static,
+) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let mut acc = Vec::new();
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => {
+                            acc.extend_from_slice(&buf[..n]);
+                            if acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if acc.is_empty() {
+                    return;
+                }
+                let resp = h(String::from_utf8_lossy(&acc).into_owned());
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_capture_upstream(
+    reply: &'static str,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (h, l) = (hits.clone(), log.clone());
+    let addr = spawn_http_responder(move |req| {
+        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        l.lock().unwrap().push(req);
+        http_reply("200 OK", "", reply)
+    })
+    .await;
+    (addr, hits, log)
+}
+
+pub(crate) struct TestProxy {
+    pub addr: SocketAddr,
+    pub shared: Arc<Shared>,
+    tx: tokio::sync::watch::Sender<bool>,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+impl TestProxy {
+    pub fn bind_sock() -> (std::net::TcpListener, SocketAddr, Listener) {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let addr = sock.local_addr().unwrap();
+        (sock, addr, plain_listener(addr))
+    }
+
+    pub async fn start(
+        mut snap: RuntimeSnapshot,
+        lcfg: Listener,
+        sock: std::net::TcpListener,
+    ) -> Self {
+        let addr = lcfg.address;
+        snap.reindex();
+        let shared = Shared::for_test(snap);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let listener = crate::proxy::hyper::Listener::for_test_bound(shared.clone(), lcfg, sock);
+        let srv = tokio::spawn(async move {
+            use crate::runtime::BackgroundService;
+            listener.start(rx).await;
+        });
+        for _ in 0..40 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        Self {
+            addr,
+            shared,
+            tx,
+            srv,
+        }
+    }
+
+    pub async fn start_host(
+        host: &str,
+        backends: Vec<(&str, Arc<Backend>)>,
+        routes: Vec<Arc<Route>>,
+    ) -> Self {
+        let (sock, addr, lcfg) = Self::bind_sock();
+        let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
+        snap.ready = true;
+        for (k, b) in backends {
+            snap.backends.insert(k.into(), b);
+        }
+        snap.hosts.push(VirtualHost {
+            listener: addr,
+            names: vec![host.into()],
+            default: true,
+            ingress: false,
+            routes,
+            rewrites: vec![],
+        });
+        Self::start(snap, lcfg, sock).await
+    }
+
+    pub async fn send_raw(&self, req: &str) -> String {
+        send_raw_http(self.addr, req).await
+    }
+
+    pub async fn get(&self, host: &str, path: &str) -> String {
+        self.send_raw(&format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        ))
+        .await
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.tx.send(true);
+        let _ = self.srv.await;
+    }
+}
+
+pub(crate) fn k8s_options(namespace: &str, name: &str, http_port: u16) -> Options {
+    Options {
+        namespace: namespace.into(),
+        name: name.into(),
+        namespaces: vec![],
+        publish_namespace: namespace.into(),
+        publish_service: namespace.into(),
+        identity: "rgnix-test".into(),
+        http_port,
+        https_port: 443,
+        identity_policy: Default::default(),
+        cache_zone: None,
+        upload_temp_dir: None,
+        artifact_policy: Default::default(),
+    }
+}
+
+pub(crate) fn k8s_gateway_base(gw_ns: &str, gw_name: &str, gw_port: u16) -> Resources {
+    let mut res = Resources::default();
+    res.insert(
+        "GatewayClass".into(),
+        vec![dyn_obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+            "metadata": {"name": "edge", "uid": "gc-1"},
+            "spec": {"controllerName": crate::gateway::CONTROLLER}
+        }))],
+    );
+    res.insert(
+        "Gateway".into(),
+        vec![dyn_obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+            "metadata": {"name": gw_name, "namespace": gw_ns, "uid": "gw-1"},
+            "spec": {
+                "gatewayClassName": "edge",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": gw_port, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    res
+}
+
+pub(crate) fn k8s_add_service(
+    res: &mut Resources,
+    ns: &str,
+    name: &str,
+    uid: &str,
+    port: u16,
+    target_port: u16,
+    ip: &str,
+) {
+    res.upsert(
+        "Service",
+        dyn_obj(json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": name, "namespace": ns, "uid": uid},
+            "spec": {"ports": [{"port": port, "targetPort": target_port, "protocol": "TCP"}]}
+        })),
+    );
+    res.upsert(
+        "EndpointSlice",
+        dyn_obj(json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {
+                "name": format!("{name}-ep"), "namespace": ns,
+                "labels": {"kubernetes.io/service-name": name},
+                "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": uid}]
+            },
+            "addressType": "IPv4", "ports": [{"port": target_port, "protocol": "TCP"}],
+            "endpoints": [{"addresses": [ip], "conditions": {"ready": true}}]
+        })),
+    );
+}
+
+fn backend_contract(alias: &str) -> BackendContract {
+    BackendContract {
+        alias: alias.into(),
+        backend_key: None,
+        variant: None,
+        version: None,
+        commit: None,
+        healthy: true,
+    }
+}
+
+fn gw_route(
+    id: &str,
+    ns: &str,
+    path: &str,
+    settings: Settings,
+    script: Option<Arc<crate::script::CompiledScript>>,
+    rollout: Option<Arc<crate::rollout::State>>,
+    allowed: &[(&str, &str)],
+) -> Arc<Route> {
+    Arc::new(Route {
+        metrics: Default::default(),
+        id: id.into(),
+        namespace: Some(ns.into()),
+        tenant: None,
+        rollout,
+        matcher: PathMatch::GatewayPrefix(path.into()),
+        action: Action::Unavailable,
+        settings,
+        script,
+        plugin_config: None,
+        allowed_backends: allowed
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect(),
+    })
 }
 
 // ===========================================================================
@@ -72,19 +369,7 @@ async fn prop_b01_response_plugin_protected_headers_failopen_and_bypass() {
     // Live proxy verification of B1: dynamic on_response modifying protected header OR trapping
     // MUST fail-closed (500) under FailClosed and fail-open (200, header untouched) under FailOpen,
     // and MUST be bypassed completely when experiments_disabled=true.
-    let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let up_addr = up.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = up.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nX-Upstream: yes\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                    .await;
-            });
-        }
-    });
+    let up_addr = spawn_http_responder(|_| http_reply("200 OK", "X-Upstream: yes\r\n", "ok")).await;
 
     // Dynamic protected header write in on_response bypasses static literal guard, testing runtime B1 fix.
     let bad_resp_src = r#"
@@ -97,34 +382,13 @@ end
     let compiler = Compiler::new().unwrap();
     let script = compiler.from_bytes(bad_resp_src.as_bytes(), false).unwrap();
 
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let proxy_addr = sock.local_addr().unwrap();
-    let listener_cfg = Listener {
-        address: proxy_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let gw = || {
-        Some(crate::gateway::Policy {
-            backends: vec![(Some("b1".into()), 100)],
-            ..Default::default()
-        })
-    };
     let mk_route = |id: &str, path: &str, mode: ScriptErrorMode, disabled: bool| {
-        Arc::new(Route {
-            metrics: Default::default(),
-            id: id.into(),
-            namespace: Some("app".into()),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::GatewayPrefix(path.into()),
-            action: Action::Unavailable,
-            settings: Settings {
-                gateway: gw(),
+        gw_route(
+            id,
+            "app",
+            path,
+            Settings {
+                gateway: gw_single_backend("b1"),
                 script_policy: ScriptPolicy {
                     on_error: mode,
                     ..Default::default()
@@ -135,82 +399,40 @@ end
                 },
                 ..Default::default()
             },
-            script: Some(script.clone()),
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("up:80".into(), "b1".into())]),
-        })
+            Some(script.clone()),
+            None,
+            &[("up:80", "b1")],
+        )
     };
-    let mut snap = RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-    snap.backends.insert(
-        "b1".into(),
-        Arc::new(Backend::new(
-            vec![Endpoint {
-                address: up_addr,
-                weight: 1,
-            }],
-            false,
-            "up".into(),
-            "up:80".into(),
-        )),
-    );
-    snap.hosts.push(VirtualHost {
-        listener: proxy_addr,
-        names: vec!["resp.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![
+    let proxy = TestProxy::start_host(
+        "resp.test",
+        vec![("b1", mk_backend(up_addr, "up", "up:80", None, None))],
+        vec![
             mk_route("app/closed", "/closed", ScriptErrorMode::FailClosed, false),
             mk_route("app/open", "/open", ScriptErrorMode::FailOpen, false),
             mk_route("app/bypass", "/bypass", ScriptErrorMode::FailClosed, true),
         ],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared, listener_cfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(proxy_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    )
+    .await;
 
-    let get = |path: &'static str| async move {
-        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-        s.write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: resp.test\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
-        String::from_utf8_lossy(&out).into_owned()
-    };
-    let r_closed = get("/closed").await;
+    let r_closed = proxy.get("resp.test", "/closed").await;
     assert!(
         r_closed.starts_with("HTTP/1.1 500"),
         "FailClosed must reject protected resp header write: {r_closed}"
     );
-    let r_open = get("/open").await;
+    let r_open = proxy.get("resp.test", "/open").await;
     assert!(
         r_open.starts_with("HTTP/1.1 200")
             && !r_open.to_ascii_lowercase().contains("x-rgnix-variant"),
         "FailOpen must pass 200 without spoofed header: {r_open}"
     );
-    let r_bypass = get("/bypass").await;
+    let r_bypass = proxy.get("resp.test", "/bypass").await;
     assert!(
         r_bypass.starts_with("HTTP/1.1 200")
             && !r_bypass.to_ascii_lowercase().contains("x-rgnix-variant"),
         "experiments_disabled must bypass on_response: {r_bypass}"
     );
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }
 
 // ===========================================================================
@@ -346,42 +568,17 @@ fn prop_b04_max_experiment_ttl_never_unbounded() {
         let contract = RouteContract {
             route: "app/q".into(),
             namespace: "app".into(),
-            allowed_backends: vec![BackendContract {
-                alias: "v1:8080".into(),
-                backend_key: None,
-                variant: None,
-                version: None,
-                commit: None,
-                healthy: true,
-            }],
+            allowed_backends: vec![backend_contract("v1:8080")],
             strict_null_check: true,
             on_error: "failOpen".into(),
-            fallback_backend: None,
-            capabilities: ScriptCapabilities::default(),
-            fuel_limit: crate::script::FUEL,
-            body_mode: "off".into(),
-            body_max_bytes: 0,
             max_experiment_ttl_secs: Some(max_ttl),
-            rgl_builtins: vec![],
-            current_script: None,
-            current_params: None,
             ..Default::default()
         };
         let rep_missing = verify_rgl(VerifyInput {
             source: "function on_request() return route.pass() end".into(),
             params: Some(json!({"enabled": true})),
             contract: Some(contract.clone()),
-            strict: true,
-            tests: None,
-            fuzz_cases: 0,
-            max_fuel_pct: 50.0,
-            before_source: None,
-            before_params: None,
-            corpus: None,
-            validate_admin_url: None,
-            validate_token_file: None,
-            validate_ca_file: None,
-            validate_manifest_yaml: None,
+            ..Default::default()
         })
         .unwrap();
         assert!(!rep_missing.ok);
@@ -397,17 +594,7 @@ fn prop_b04_max_experiment_ttl_never_unbounded() {
             source: "function on_request() return route.pass() end".into(),
             params: Some(json!({"enabled": false})),
             contract: Some(contract),
-            strict: true,
-            tests: None,
-            fuzz_cases: 0,
-            max_fuel_pct: 50.0,
-            before_source: None,
-            before_params: None,
-            corpus: None,
-            validate_admin_url: None,
-            validate_token_file: None,
-            validate_ca_file: None,
-            validate_manifest_yaml: None,
+            ..Default::default()
         })
         .unwrap();
         assert!(
@@ -422,36 +609,10 @@ fn prop_b04_max_experiment_ttl_never_unbounded() {
 // ===========================================================================
 #[tokio::test]
 async fn prop_b05_multi_route_configmap_admission_strict_completeness() {
-    let listeners = vec![Listener {
-        address: "127.0.0.1:8080".parse().unwrap(),
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    }];
-    let mut resources = Resources::default();
-    resources.insert("GatewayClass".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
-        "metadata": {"name": "edge", "uid": "gc-1"}, "spec": {"controllerName": "rgnix.io/gateway-controller"}
-    }))]);
-    resources.insert("Gateway".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
-        "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
-        "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
-    }))]);
+    let listeners = vec![plain_listener("127.0.0.1:8080".parse().unwrap())];
+    let mut resources = k8s_gateway_base("edge", "edge", 80);
     for (name, uid, ip) in [("v1", "s1", "10.0.0.1"), ("v2", "s2", "10.0.0.2")] {
-        resources.upsert("Service", dyn_obj(json!({
-            "apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "app", "uid": uid},
-            "spec": {"ports": [{"port": 8080, "targetPort": 8080}]}
-        })));
-        resources.upsert("EndpointSlice", dyn_obj(json!({
-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
-            "metadata": {"name": format!("{name}-ep"), "namespace": "app", "labels": {"kubernetes.io/service-name": name},
-                "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": uid}]},
-            "addressType": "IPv4", "ports": [{"port": 8080}],
-            "endpoints": [{"addresses": [ip], "conditions": {"ready": true}}]
-        })));
+        k8s_add_service(&mut resources, "app", name, uid, 8080, 8080, ip);
     }
     // Route 1 declares [v1, v2]; Route 2 declares ONLY [v1]; BOTH reference ConfigMap/shared-rgl!
     resources.insert("HTTPRoute".into(), vec![
@@ -491,20 +652,7 @@ async fn prop_b05_multi_route_configmap_admission_strict_completeness() {
     });
     resources.insert("ConfigMap".into(), vec![dyn_obj(good_cm)]);
 
-    let options = Options {
-        namespace: "edge".into(),
-        name: "edge".into(),
-        namespaces: vec![],
-        publish_namespace: "edge".into(),
-        publish_service: "edge".into(),
-        identity: "rgnix-test".into(),
-        http_port: 80,
-        https_port: 443,
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-        artifact_policy: Default::default(),
-    };
+    let options = k8s_options("edge", "edge", 80);
     let shared = Shared::for_test(RuntimeSnapshot::empty(listeners));
     // Prime History with accepted scripts on BOTH r1 and r2 so non-strict would silently retain old r2!
     let mut init_hist = History::default();
@@ -541,23 +689,8 @@ async fn prop_b05_multi_route_configmap_admission_strict_completeness() {
 // ===========================================================================
 #[tokio::test]
 async fn prop_b06_kill_switch_and_expiry_halt_canary_rollout() {
-    let spawn = |tag: &'static str| async move {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
-                tokio::spawn(async move {
-                    let mut b = [0u8; 512];
-                    let _ = s.read(&mut b).await;
-                    let _ = s
-                        .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tag}", tag.len()).as_bytes())
-                        .await;
-                });
-            }
-        });
-        addr
-    };
-    let (v1_addr, v2_addr) = (spawn("v1").await, spawn("v2").await);
+    let v1_addr = spawn_http_responder(|_| http_reply("200 OK", "", "v1")).await;
+    let v2_addr = spawn_http_responder(|_| http_reply("200 OK", "", "v2")).await;
     let policy = RolloutPolicy::parse(
         &json!({
             "revision": "canary-100",
@@ -574,70 +707,28 @@ async fn prop_b06_kill_switch_and_expiry_halt_canary_rollout() {
         policy,
         BTreeMap::from([("v1:80".into(), "b1".into()), ("v2:80".into(), "b2".into())]),
     );
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let paddr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: paddr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
     let mk_route = |id: &str, path: &str, exp: ExperimentPolicy| {
-        Arc::new(Route {
-            metrics: Default::default(),
-            id: id.into(),
-            namespace: Some("app".into()),
-            tenant: None,
-            rollout: Some(rollout.clone()),
-            matcher: PathMatch::GatewayPrefix(path.into()),
-            action: Action::Unavailable,
-            settings: Settings {
-                gateway: Some(crate::gateway::Policy {
-                    backends: vec![(Some("b1".into()), 100)],
-                    ..Default::default()
-                }),
+        gw_route(
+            id,
+            "app",
+            path,
+            Settings {
+                gateway: gw_single_backend("b1"),
                 experiment: exp,
                 ..Default::default()
             },
-            script: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::new(),
-        })
+            None,
+            Some(rollout.clone()),
+            &[],
+        )
     };
-    let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
-    snap.backends.insert(
-        "b1".into(),
-        Arc::new(Backend::new(
-            vec![Endpoint {
-                address: v1_addr,
-                weight: 1,
-            }],
-            false,
-            "v1".into(),
-            "v1:80".into(),
-        )),
-    );
-    snap.backends.insert(
-        "b2".into(),
-        Arc::new(Backend::new(
-            vec![Endpoint {
-                address: v2_addr,
-                weight: 1,
-            }],
-            false,
-            "v2".into(),
-            "v2:80".into(),
-        )),
-    );
-    snap.hosts.push(VirtualHost {
-        listener: paddr,
-        names: vec!["k.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![
+    let proxy = TestProxy::start_host(
+        "k.test",
+        vec![
+            ("b1", mk_backend(v1_addr, "v1", "v1:80", None, None)),
+            ("b2", mk_backend(v2_addr, "v2", "v2:80", None, None)),
+        ],
+        vec![
             mk_route("app/active", "/active", ExperimentPolicy::default()),
             mk_route(
                 "app/killed",
@@ -656,46 +747,20 @@ async fn prop_b06_kill_switch_and_expiry_halt_canary_rollout() {
                 },
             ),
         ],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared, lcfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(paddr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let fetch = |path: &'static str| async move {
-        let mut s = tokio::net::TcpStream::connect(paddr).await.unwrap();
-        s.write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: k.test\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
-        String::from_utf8_lossy(&out).into_owned()
-    };
-    assert!(fetch("/active").await.ends_with("v2"));
+    )
+    .await;
+    assert!(proxy.get("k.test", "/active").await.ends_with("v2"));
     for _ in 0..16 {
         assert!(
-            fetch("/killed").await.ends_with("v1"),
+            proxy.get("k.test", "/killed").await.ends_with("v1"),
             "kill switch MUST revert 100% to baseline"
         );
         assert!(
-            fetch("/expired").await.ends_with("v1"),
+            proxy.get("k.test", "/expired").await.ends_with("v1"),
             "expired experiment MUST revert 100% to baseline"
         );
     }
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }
 
 // ===========================================================================
@@ -866,19 +931,9 @@ end
 "#;
     let rep = verify_rgl(VerifyInput {
         source: trap_resp.into(),
-        params: None,
-        contract: None,
         strict: false,
-        tests: None,
         fuzz_cases: 10,
-        max_fuel_pct: 50.0,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(!rep.ok && rep.fuzz.as_ref().unwrap().traps > 0);
@@ -892,35 +947,15 @@ end
 "#;
     let rep2 = verify_rgl(VerifyInput {
         source: spoof_resp.into(),
-        params: None,
         contract: Some(RouteContract {
             route: "app/r".into(),
             namespace: "app".into(),
-            allowed_backends: vec![],
             strict_null_check: true,
             on_error: "failOpen".into(),
-            fallback_backend: None,
-            capabilities: ScriptCapabilities::default(),
-            fuel_limit: crate::script::FUEL,
-            body_mode: "off".into(),
-            body_max_bytes: 0,
-            max_experiment_ttl_secs: None,
-            rgl_builtins: vec![],
-            current_script: None,
-            current_params: None,
             ..Default::default()
         }),
-        strict: true,
-        tests: None,
         fuzz_cases: 10,
-        max_fuel_pct: 50.0,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(!rep2.ok && rep2.fuzz.as_ref().unwrap().capability_violations > 0);
@@ -928,19 +963,8 @@ end
     // B9: NaN max_fuel_pct is rejected with diagnostic.
     let rep_nan = verify_rgl(VerifyInput {
         source: "function on_request() return route.pass() end".into(),
-        params: None,
-        contract: None,
-        strict: true,
-        tests: None,
-        fuzz_cases: 0,
         max_fuel_pct: f64::NAN,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(!rep_nan.ok);
@@ -1293,21 +1317,7 @@ fn prop_b12_fast_request_plan_wasmtime_differential_oracle_and_cohort() {
 #[tokio::test]
 async fn e2e_stability_mirror_dead_hang_and_budget_recovery() {
     // Fast primary upstream (< 2ms)
-    let p_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let p_addr = p_up.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = p_up.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-            });
-        }
-    });
+    let p_addr = spawn_http_responder(|_| http_reply("200 OK", "", "ok")).await;
 
     // Hanging mirror upstream: accepts socket and holds it silently until client times out.
     let hang_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1322,25 +1332,7 @@ async fn e2e_stability_mirror_dead_hang_and_budget_recovery() {
     });
 
     // Healthy recovery mirror upstream
-    let ok_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let ok_hits_bg = ok_hits.clone();
-    let ok_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ok_addr = ok_up.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = ok_up.accept().await {
-            let hits = ok_hits_bg.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-            });
-        }
-    });
+    let (ok_addr, ok_hits, _) = spawn_capture_upstream("ok").await;
 
     let compiler = Compiler::new().unwrap();
     let script = compiler
@@ -1357,125 +1349,58 @@ async fn e2e_stability_mirror_dead_hang_and_budget_recovery() {
         )
         .unwrap();
 
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let proxy_addr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: proxy_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
-    snap.backends.insert(
-        "b-p".into(),
-        Arc::new(Backend::new(
-            vec![Endpoint {
-                address: p_addr,
-                weight: 1,
-            }],
-            false,
-            "primary".into(),
-            "primary:80".into(),
-        )),
-    );
-    snap.backends.insert(
-        "b-hang".into(),
-        Arc::new(Backend::new(
-            vec![Endpoint {
-                address: hang_addr,
-                weight: 1,
-            }],
-            false,
-            "hang".into(),
-            "hang:80".into(),
-        )),
-    );
-    snap.backends.insert(
-        "b-ok".into(),
-        Arc::new(Backend::new(
-            vec![Endpoint {
-                address: ok_addr,
-                weight: 1,
-            }],
-            false,
-            "ok".into(),
-            "ok:80".into(),
-        )),
-    );
-    snap.hosts.push(VirtualHost {
-        listener: proxy_addr,
-        names: vec!["hang.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![Arc::new(Route {
-            metrics: Default::default(),
-            id: "app/hang-iso".into(),
-            namespace: Some("app".into()),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::GatewayPrefix("/".into()),
-            action: Action::Unavailable,
-            settings: Settings {
-                gateway: Some(crate::gateway::Policy {
-                    backends: vec![(Some("b-p".into()), 100)],
-                    ..Default::default()
-                }),
+    let proxy = TestProxy::start_host(
+        "hang.test",
+        vec![
+            (
+                "b-p",
+                mk_backend(p_addr, "primary", "primary:80", None, None),
+            ),
+            (
+                "b-hang",
+                mk_backend(hang_addr, "hang", "hang:80", None, None),
+            ),
+            ("b-ok", mk_backend(ok_addr, "ok", "ok:80", None, None)),
+        ],
+        vec![gw_route(
+            "app/hang-iso",
+            "app",
+            "/",
+            Settings {
+                gateway: gw_single_backend("b-p"),
                 experiment: ExperimentPolicy {
                     mirror_guard: Some(crate::model::MirrorGuard {
                         max_qps: Some(100),
                         max_concurrency: Some(2),
                         max_body_bytes: 4096,
                         timeout_ms: 80,
-                        new_trace_id: false,
-                        strip_headers: vec![],
-                        replace_headers: vec![],
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
                 ..Default::default()
             },
-            script: Some(script),
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([
-                ("hang-m:80".into(), "b-hang".into()),
-                ("ok-m:80".into(), "b-ok".into()),
-            ]),
-        })],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared.clone(), lcfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(proxy_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+            Some(script),
+            None,
+            &[("hang-m:80", "b-hang"), ("ok-m:80", "b-ok")],
+        )],
+    )
+    .await;
 
     // Blast 16 concurrent requests hitting the hanging mirror: ALL 16 primary replies MUST succeed fast!
     let t0 = std::time::Instant::now();
-    let mut joins = Vec::new();
-    for _ in 0..16 {
-        joins.push(tokio::spawn(async move {
-            let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-            s.write_all(b"GET /q HTTP/1.1\r\nHost: hang.test\r\nConnection: close\r\n\r\n")
+    let proxy_addr = proxy.addr;
+    let joins: Vec<_> = (0..16)
+        .map(|_| {
+            tokio::spawn(async move {
+                send_raw_http(
+                    proxy_addr,
+                    "GET /q HTTP/1.1\r\nHost: hang.test\r\nConnection: close\r\n\r\n",
+                )
                 .await
-                .unwrap();
-            let mut out = Vec::new();
-            s.read_to_end(&mut out).await.unwrap();
-            String::from_utf8_lossy(&out).into_owned()
-        }));
-    }
+            })
+        })
+        .collect();
     for j in joins {
         let resp = j.await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
@@ -1487,7 +1412,8 @@ async fn e2e_stability_mirror_dead_hang_and_budget_recovery() {
     );
     // Excess concurrent mirrors beyond max_concurrency=2 must have been dropped by MirrorGuard.
     assert!(
-        shared
+        proxy
+            .shared
             .telemetry
             .mirror_results
             .with_label_values(&["budget_dropped"])
@@ -1498,13 +1424,10 @@ async fn e2e_stability_mirror_dead_hang_and_budget_recovery() {
 
     // Wait for the 80ms hanging mirror timeout to release its permits, then verify full recovery!
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-    s.write_all(b"GET /q HTTP/1.1\r\nHost: hang.test\r\nX-Target: ok\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
-    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200 OK"));
+    let resp = proxy
+        .send_raw("GET /q HTTP/1.1\r\nHost: hang.test\r\nX-Target: ok\r\nConnection: close\r\n\r\n")
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
     for _ in 0..40 {
         if ok_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
             break;
@@ -1515,8 +1438,7 @@ async fn e2e_stability_mirror_dead_hang_and_budget_recovery() {
         ok_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "MirrorGuard concurrency permits must recover after timeout"
     );
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }
 
 // ===========================================================================
@@ -1572,79 +1494,31 @@ async fn e2e_stability_live_trailer_smuggling_and_rgl_anti_spoofing() {
         )
         .unwrap();
 
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let proxy_addr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: proxy_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let mut b1 = Backend::new(
-        vec![Endpoint {
-            address: up_addr,
-            weight: 1,
-        }],
-        false,
-        "v1".into(),
-        "v1:80".into(),
-    );
-    b1.tags = BackendTags {
-        variant: Some("baseline".into()),
-        version: Some("v1.0.0".into()),
-        commit: None,
-    };
-    let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
-    snap.backends.insert("b1".into(), Arc::new(b1));
-    snap.hosts.push(VirtualHost {
-        listener: proxy_addr,
-        names: vec!["smuggle.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![Arc::new(Route {
-            metrics: Default::default(),
-            id: "app/smuggle".into(),
-            namespace: Some("app".into()),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::GatewayPrefix("/".into()),
-            action: Action::Unavailable,
-            settings: Settings {
-                gateway: Some(crate::gateway::Policy {
-                    backends: vec![(Some("b1".into()), 100)],
-                    ..Default::default()
-                }),
+    let proxy = TestProxy::start_host(
+        "smuggle.test",
+        vec![(
+            "b1",
+            mk_backend(up_addr, "v1", "v1:80", Some("baseline"), Some("v1.0.0")),
+        )],
+        vec![gw_route(
+            "app/smuggle",
+            "app",
+            "/",
+            Settings {
+                gateway: gw_single_backend("b1"),
                 experiment: ExperimentPolicy {
                     experiment_id: Some("exp-real".into()),
                     ..Default::default()
                 },
                 ..Default::default()
             },
-            script: Some(script),
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([("v1:80".into(), "b1".into())]),
-        })],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared, lcfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(proxy_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+            Some(script),
+            None,
+            &[("v1:80", "b1")],
+        )],
+    )
+    .await;
 
-    let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
     let payload = concat!(
         "POST /submit HTTP/1.1\r\n",
         "Host: smuggle.test\r\n",
@@ -1660,10 +1534,8 @@ async fn e2e_stability_live_trailer_smuggling_and_rgl_anti_spoofing() {
         "Baggage: rgnix.variant=trailer-spoof\r\n",
         "X-Safe-Trailer: keep-me\r\n\r\n"
     );
-    s.write_all(payload.as_bytes()).await.unwrap();
-    let mut resp = Vec::new();
-    s.read_to_end(&mut resp).await.unwrap();
-    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+    let resp = proxy.send_raw(payload).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
 
     let wire = raw_wire.lock().unwrap().to_ascii_lowercase();
     assert!(
@@ -1682,8 +1554,7 @@ async fn e2e_stability_live_trailer_smuggling_and_rgl_anti_spoofing() {
         wire.contains("user=legit"),
         "legitimate client baggage lost: {wire}"
     );
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }
 
 // ===========================================================================
@@ -1800,17 +1671,8 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
         source: contract.current_script.clone().unwrap(),
         params: contract.current_params.clone(),
         contract: Some(contract),
-        strict: true,
-        tests: None,
         fuzz_cases: 100,
-        max_fuel_pct: 50.0,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(
@@ -1818,24 +1680,8 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
         "example pilot YAML must verify cleanly: {verify_rep:?}"
     );
 
-    let listeners = vec![Listener {
-        address: "127.0.0.1:8080".parse().unwrap(),
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    }];
-    let mut resources = Resources::default();
-    resources.insert("GatewayClass".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
-        "metadata": {"name": "edge", "uid": "gc-1"}, "spec": {"controllerName": "rgnix.io/gateway-controller"}
-    }))]);
-    resources.insert("Gateway".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
-        "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
-        "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
-    }))]);
+    let listeners = vec![plain_listener("127.0.0.1:8080".parse().unwrap())];
+    let mut resources = k8s_gateway_base("edge", "edge", 80);
     for mut doc in parse_k8s_yaml_docs(&raw_yaml).unwrap() {
         let kind = doc["kind"].as_str().unwrap_or("").to_owned();
         if matches!(
@@ -1857,20 +1703,7 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
             }
         }
     }
-    let options = Options {
-        namespace: "edge".into(),
-        name: "edge".into(),
-        namespaces: vec![],
-        publish_namespace: "edge".into(),
-        publish_service: "edge".into(),
-        identity: "rgnix-test".into(),
-        http_port: 80,
-        https_port: 443,
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-        artifact_policy: Default::default(),
-    };
+    let options = k8s_options("edge", "edge", 80);
     let shared = Shared::for_test(RuntimeSnapshot::empty(listeners));
     let mut hist = History::default();
     hist.strict.insert("uid-HTTPRoute-query-node".into());
@@ -1997,50 +1830,8 @@ fn prop_p0_allow_proxy_false_blocks_static_runtime_and_declarative() {
 // ===========================================================================
 #[tokio::test]
 async fn e2e_p0_anti_self_mirror_and_p1_allowlist_method_path_readonly_warmup() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn spawn_capture_upstream() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
-        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let log_bg = log.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
-                let log_req = log_bg.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    let mut acc = Vec::new();
-                    loop {
-                        match tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf))
-                            .await
-                        {
-                            Ok(Ok(0)) | Err(_) => break,
-                            Ok(Ok(n)) => {
-                                acc.extend_from_slice(&buf[..n]);
-                                if acc.windows(4).any(|w| w == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                            Ok(Err(_)) => break,
-                        }
-                    }
-                    log_req
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&acc).into_owned());
-                    let _ = s
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                });
-            }
-        });
-        (addr, log)
-    }
-
-    let (v1_addr, v1_log) = spawn_capture_upstream().await;
-    let (v2_addr, v2_log) = spawn_capture_upstream().await;
+    let (v1_addr, _, v1_log) = spawn_capture_upstream("ok").await;
+    let (v2_addr, _, v2_log) = spawn_capture_upstream("ok").await;
 
     // Script mirrors BOTH v1:80 (same as primary -> must be skipped!) and v2:80.
     let compiler = Compiler::new().unwrap();
@@ -2055,59 +1846,25 @@ async fn e2e_p0_anti_self_mirror_and_p1_allowlist_method_path_readonly_warmup() 
         )
         .unwrap();
 
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let listen_addr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: listen_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
-    let mut b1 = Backend::new(
-        vec![Endpoint {
-            address: v1_addr,
-            weight: 1,
-        }],
-        false,
-        "v1".into(),
-        "v1:80".into(),
-    );
-    b1.tags.variant = Some("baseline".into());
-    let mut b2 = Backend::new(
-        vec![Endpoint {
-            address: v2_addr,
-            weight: 1,
-        }],
-        false,
-        "v2".into(),
-        "v2:80".into(),
-    );
-    b2.tags.variant = Some("candidate-v2".into());
-    snap.backends.insert("b-v1".into(), Arc::new(b1));
-    snap.backends.insert("b-v2".into(), Arc::new(b2));
     let future_warmup = (chrono::Utc::now() + chrono::Duration::seconds(300)).timestamp();
-    snap.hosts.push(VirtualHost {
-        listener: listen_addr,
-        names: vec!["q.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![Arc::new(Route {
-            metrics: Default::default(),
-            id: "guancedb/query-node".into(),
-            namespace: Some("guancedb".into()),
-            tenant: None,
-            rollout: None,
-            matcher: PathMatch::GatewayPrefix("/".into()),
-            action: Action::Unavailable,
-            settings: Settings {
-                gateway: Some(crate::gateway::Policy {
-                    backends: vec![(Some("b-v1".into()), 100)],
-                    ..Default::default()
-                }),
+    let proxy = TestProxy::start_host(
+        "q.test",
+        vec![
+            (
+                "b-v1",
+                mk_backend(v1_addr, "v1", "v1:80", Some("baseline"), None),
+            ),
+            (
+                "b-v2",
+                mk_backend(v2_addr, "v2", "v2:80", Some("candidate-v2"), None),
+            ),
+        ],
+        vec![gw_route(
+            "guancedb/query-node",
+            "guancedb",
+            "/",
+            Settings {
+                gateway: gw_single_backend("b-v1"),
                 experiment: ExperimentPolicy {
                     experiment_id: Some("exp-p1".into()),
                     warmup_until_unix: Some(future_warmup),
@@ -2123,61 +1880,30 @@ async fn e2e_p0_anti_self_mirror_and_p1_allowlist_method_path_readonly_warmup() 
                 },
                 ..Default::default()
             },
-            script: Some(script),
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([
-                ("v1:80".into(), "b-v1".into()),
-                ("v2:80".into(), "b-v2".into()),
-            ]),
-        })],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared, lcfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(listen_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    async fn send_raw(addr: SocketAddr, req: &str) -> String {
-        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-        c.write_all(req.as_bytes()).await.unwrap();
-        let mut resp = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut resp)).await;
-        String::from_utf8_lossy(&resp).into_owned()
-    }
-
-    // 1. Allowed POST /api/v1/query with sensitive headers + spoofed x-rgnix headers.
-    let r1 = send_raw(
-        listen_addr,
-        "POST /api/v1/query HTTP/1.1\r\nHost: q.test\r\nContent-Type: application/json\r\nX-Workspace-Uuid: ws-99\r\nCookie: session=topsecret\r\nX-Internal-Auth: root-key\r\nX-Rgnix-Warmup: false\r\nX-Rgnix-Mirror-ReadOnly: false\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            Some(script),
+            None,
+            &[("v1:80", "b-v1"), ("v2:80", "b-v2")],
+        )],
     )
     .await;
+
+    // 1. Allowed POST /api/v1/query with sensitive headers + spoofed x-rgnix headers.
+    let r1 = proxy
+        .send_raw("POST /api/v1/query HTTP/1.1\r\nHost: q.test\r\nContent-Type: application/json\r\nX-Workspace-Uuid: ws-99\r\nCookie: session=topsecret\r\nX-Internal-Auth: root-key\r\nX-Rgnix-Warmup: false\r\nX-Rgnix-Mirror-ReadOnly: false\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        .await;
     assert!(r1.starts_with("HTTP/1.1 200"));
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     // 2. Disallowed method DELETE /api/v1/query -> must NOT mirror to V2.
-    let r2 = send_raw(
-        listen_addr,
-        "DELETE /api/v1/query HTTP/1.1\r\nHost: q.test\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r2 = proxy
+        .send_raw("DELETE /api/v1/query HTTP/1.1\r\nHost: q.test\r\nConnection: close\r\n\r\n")
+        .await;
     assert!(r2.starts_with("HTTP/1.1 200"));
 
     // 3. Disallowed path POST /api/v1/write -> must NOT mirror to V2.
-    let r3 = send_raw(
-        listen_addr,
-        "POST /api/v1/write HTTP/1.1\r\nHost: q.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-    )
-    .await;
+    let r3 = proxy
+        .send_raw("POST /api/v1/write HTTP/1.1\r\nHost: q.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        .await;
     assert!(r3.starts_with("HTTP/1.1 200"));
     tokio::time::sleep(Duration::from_millis(150)).await;
 
@@ -2236,8 +1962,7 @@ async fn e2e_p0_anti_self_mirror_and_p1_allowlist_method_path_readonly_warmup() 
         v2_reqs[0]
     );
 
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }
 
 // ===========================================================================
@@ -2246,26 +1971,8 @@ async fn e2e_p0_anti_self_mirror_and_p1_allowlist_method_path_readonly_warmup() 
 // ===========================================================================
 #[test]
 fn prop_p0_replica_aware_budget_scaling_and_k8s_status_convergence_and_rollback() {
-    use crate::gateway::{build, build::History, controller::Options, controller::Resources};
-
-    let listeners = vec![Listener {
-        address: "127.0.0.1:80".parse().unwrap(),
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    }];
-    let mut resources = Resources::default();
-    resources.insert("GatewayClass".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
-        "metadata": {"name": "edge", "uid": "gc-1"}, "spec": {"controllerName": "rgnix.io/gateway-controller"}
-    }))]);
-    resources.insert("Gateway".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
-        "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
-        "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
-    }))]);
+    let listeners = vec![plain_listener("127.0.0.1:80".parse().unwrap())];
+    let mut resources = k8s_gateway_base("edge", "edge", 80);
     // 4 Ready Gateway replicas in publish_service EndpointSlice (+ 1 not-ready replica ignored).
     resources.upsert("EndpointSlice", dyn_obj(json!({
         "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
@@ -2289,22 +1996,15 @@ fn prop_p0_replica_aware_budget_scaling_and_k8s_status_convergence_and_rollback(
         ]
     })));
     for svc in ["v1", "v2"] {
-        resources.upsert(
-            "Service",
-            dyn_obj(json!({
-                "apiVersion": "v1", "kind": "Service",
-                "metadata": {"name": svc, "namespace": "app", "uid": format!("uid-svc-{svc}")},
-                "spec": {"ports": [{"port": 8080}]}
-            })),
+        k8s_add_service(
+            &mut resources,
+            "app",
+            svc,
+            &format!("uid-svc-{svc}"),
+            8080,
+            8080,
+            "10.10.0.1",
         );
-        resources.upsert("EndpointSlice", dyn_obj(json!({
-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
-            "metadata": {"name": format!("{svc}-ep"), "namespace": "app",
-                "labels": {"kubernetes.io/service-name": svc},
-                "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": svc, "uid": format!("uid-svc-{svc}")}]},
-            "addressType": "IPv4", "ports": [{"port": 8080}],
-            "endpoints": [{"addresses": ["10.10.0.1"], "conditions": {"ready": true}}]
-        })));
     }
     resources.upsert("HTTPRoute", dyn_obj(json!({
         "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
@@ -2352,20 +2052,7 @@ fn prop_p0_replica_aware_budget_scaling_and_k8s_status_convergence_and_rollback(
         }
     })));
 
-    let options = Options {
-        namespace: "edge".into(),
-        name: "edge".into(),
-        namespaces: vec![],
-        publish_namespace: "edge".into(),
-        publish_service: "edge".into(),
-        identity: "rgnix-test".into(),
-        http_port: 80,
-        https_port: 443,
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-        artifact_policy: Default::default(),
-    };
+    let options = k8s_options("edge", "edge", 80);
     let shared = Shared::for_test(RuntimeSnapshot::empty(listeners));
     let mut init_hist = History::default();
     init_hist.strict.insert("uid-rt-api".into());
@@ -2504,34 +2191,8 @@ fn prop_p0_replica_aware_budget_scaling_and_k8s_status_convergence_and_rollback(
 // ===========================================================================
 #[tokio::test]
 async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
-    use crate::gateway::{build, build::History, controller::Options, controller::Resources};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let v1_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let v2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    async fn spawn_counter(counter: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
-                let c = counter.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(100), s.read(&mut buf)).await;
-                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = s
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                });
-            }
-        });
-        addr
-    }
-    let v1_addr = spawn_counter(v1_hits.clone()).await;
-    let v2_addr = spawn_counter(v2_hits.clone()).await;
+    let (v1_addr, v1_hits, _) = spawn_capture_upstream("ok").await;
+    let (v2_addr, v2_hits, _) = spawn_capture_upstream("ok").await;
 
     let exp = (chrono::Utc::now() + chrono::Duration::seconds(1800)).to_rfc3339();
     let decl_params = json!({
@@ -2554,41 +2215,18 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
     });
 
     // 1. Verify full K8s Gateway build with NO route.rgl (only configRef -> params.json).
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let listen_addr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: listen_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let mut resources = Resources::default();
-    resources.insert("GatewayClass".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
-        "metadata": {"name": "edge", "uid": "gc-1"}, "spec": {"controllerName": "rgnix.io/gateway-controller"}
-    }))]);
-    resources.insert("Gateway".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
-        "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
-        "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": listen_addr.port(), "allowedRoutes": {"namespaces": {"from": "All"}}}]}
-    }))]);
+    let (sock, listen_addr, lcfg) = TestProxy::bind_sock();
+    let mut resources = k8s_gateway_base("edge", "edge", listen_addr.port());
     for (name, addr) in [("query-v1", v1_addr), ("query-v2", v2_addr)] {
-        resources.upsert("Service", dyn_obj(json!({
-            "apiVersion": "v1", "kind": "Service",
-            "metadata": {"name": name, "namespace": "guancedb", "uid": format!("uid-svc-{name}")},
-            "spec": {"ports": [{"port": 8080, "targetPort": addr.port()}]}
-        })));
-        resources.upsert("EndpointSlice", dyn_obj(json!({
-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
-            "metadata": {"name": format!("{name}-ep"), "namespace": "guancedb",
-                "labels": {"kubernetes.io/service-name": name},
-                "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": format!("uid-svc-{name}")}]},
-            "addressType": "IPv4", "ports": [{"port": addr.port()}],
-            "endpoints": [{"addresses": ["127.0.0.1"], "conditions": {"ready": true}}]
-        })));
+        k8s_add_service(
+            &mut resources,
+            "guancedb",
+            name,
+            &format!("uid-svc-{name}"),
+            8080,
+            addr.port(),
+            "127.0.0.1",
+        );
     }
     resources.upsert(
         "HTTPRoute",
@@ -2639,20 +2277,7 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
             }
         }
     })));
-    let options = Options {
-        namespace: "edge".into(),
-        name: "edge".into(),
-        namespaces: vec![],
-        publish_namespace: "edge".into(),
-        publish_service: "edge".into(),
-        identity: "rgnix-test".into(),
-        http_port: listen_addr.port(),
-        https_port: 443,
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-        artifact_policy: Default::default(),
-    };
+    let options = k8s_options("edge", "edge", listen_addr.port());
     let mut initial = RuntimeSnapshot::empty(vec![lcfg.clone()]);
     initial.reindex();
     let shared = Shared::for_test(initial);
@@ -2713,11 +2338,11 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
             "POST /api/v1/query HTTP/1.1\r\nHost: q.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let mut c = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
-        c.write_all(req.as_bytes()).await.unwrap();
-        let mut resp = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut resp)).await;
-        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        assert!(
+            send_raw_http(listen_addr, &req)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(v1_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -2734,22 +2359,8 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         route: "guancedb/query-node".into(),
         namespace: "guancedb".into(),
         allowed_backends: vec![
-            BackendContract {
-                alias: "query-v1:8080".into(),
-                backend_key: None,
-                variant: None,
-                version: None,
-                commit: None,
-                healthy: true,
-            },
-            BackendContract {
-                alias: "query-v2:8080".into(),
-                backend_key: None,
-                variant: None,
-                version: None,
-                commit: None,
-                healthy: true,
-            },
+            backend_contract("query-v1:8080"),
+            backend_contract("query-v2:8080"),
         ],
         capabilities: ScriptCapabilities {
             allow_proxy: false,
@@ -2778,20 +2389,12 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         },
     ];
     let rep = verify_rgl(VerifyInput {
-        source: String::new(),
         params: Some(decl_params.clone()),
         contract: Some(contract.clone()),
-        strict: true,
-        tests: None,
         fuzz_cases: 50,
-        max_fuel_pct: 50.0,
-        before_source: None,
         before_params: Some(json!({"enabled": true, "rules": []})),
         corpus: Some(corpus),
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(rep.ok, "declarative verify failed: {:?}", rep.diagnostics);
@@ -2816,7 +2419,7 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
 // ===========================================================================
 #[tokio::test]
 async fn adversarial_security_and_stability_r1_through_r7() {
-    use crate::gateway::{build, build::History, controller::Options, controller::Resources};
+    use crate::gateway::{build, build::History, controller::Resources};
 
     // R1: replaceHeaderFromSecret MUST reject framing, trace, and x-rgnix-* header overrides.
     for forbidden in [
@@ -2855,20 +2458,7 @@ async fn adversarial_security_and_stability_r1_through_r7() {
                 }
             }
         })));
-        let opts = Options {
-            namespace: "edge".into(),
-            name: "edge".into(),
-            namespaces: vec![],
-            publish_namespace: "edge".into(),
-            publish_service: "edge".into(),
-            identity: "t".into(),
-            http_port: 80,
-            https_port: 443,
-            identity_policy: Default::default(),
-            cache_zone: None,
-            upload_temp_dir: None,
-            artifact_policy: Default::default(),
-        };
+        let opts = k8s_options("edge", "edge", 80);
         let mut updates = Vec::new();
         let _ = crate::gateway::route_policy::Policies::build(&res, &opts, &mut updates);
         let cond = &updates[0].status["ancestors"][0]["conditions"][0];
@@ -2924,14 +2514,7 @@ async fn adversarial_security_and_stability_r1_through_r7() {
     let base_contract = RouteContract {
         route: "app/q".into(),
         namespace: "app".into(),
-        allowed_backends: vec![BackendContract {
-            alias: "v2:80".into(),
-            backend_key: None,
-            variant: None,
-            version: None,
-            commit: None,
-            healthy: true,
-        }],
+        allowed_backends: vec![backend_contract("v2:80")],
         body_mode: "off".into(),
         capabilities: ScriptCapabilities {
             allow_proxy: false,
@@ -2942,7 +2525,6 @@ async fn adversarial_security_and_stability_r1_through_r7() {
     };
     // json_eq with body.mode=off MUST fail verify_rgl.
     let rep_body_off = verify_rgl(VerifyInput {
-        source: String::new(),
         params: Some(json!({
             "rules": [{
                 "name": "needs-body",
@@ -2951,17 +2533,7 @@ async fn adversarial_security_and_stability_r1_through_r7() {
             }]
         })),
         contract: Some(base_contract.clone()),
-        strict: true,
-        tests: None,
-        fuzz_cases: 0,
-        max_fuel_pct: 50.0,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(
@@ -2976,17 +2548,7 @@ async fn adversarial_security_and_stability_r1_through_r7() {
             "rules": [{"name": "hijack", "proxy": "v2:80"}]
         })),
         contract: Some(base_contract),
-        strict: true,
-        tests: None,
-        fuzz_cases: 0,
-        max_fuel_pct: 50.0,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(
@@ -2996,39 +2558,17 @@ async fn adversarial_security_and_stability_r1_through_r7() {
 
     // R4: Conflicted RoutePolicy must NOT receive Converged/observedScriptDigest,
     // and check_policy_status_converged must fail fast on Accepted=False & reject prefix matches.
-    let listeners = vec![Listener {
-        address: "127.0.0.1:80".parse().unwrap(),
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    }];
-    let mut resources = Resources::default();
-    resources.insert("GatewayClass".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
-        "metadata": {"name": "edge", "uid": "gc-1"}, "spec": {"controllerName": "rgnix.io/gateway-controller"}
-    }))]);
-    resources.insert("Gateway".into(), vec![dyn_obj(json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
-        "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
-        "spec": {"gatewayClassName": "edge", "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]}
-    }))]);
-    resources.upsert(
-        "Service",
-        dyn_obj(json!({
-            "apiVersion": "v1", "kind": "Service",
-            "metadata": {"name": "v1", "namespace": "app", "uid": "uid-svc-v1"},
-            "spec": {"ports": [{"port": 8080}]}
-        })),
+    let listeners = vec![plain_listener("127.0.0.1:80".parse().unwrap())];
+    let mut resources = k8s_gateway_base("edge", "edge", 80);
+    k8s_add_service(
+        &mut resources,
+        "app",
+        "v1",
+        "uid-svc-v1",
+        8080,
+        8080,
+        "10.1.0.1",
     );
-    resources.upsert("EndpointSlice", dyn_obj(json!({
-        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
-        "metadata": {"name": "v1-ep", "namespace": "app", "labels": {"kubernetes.io/service-name": "v1"},
-            "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "v1", "uid": "uid-svc-v1"}]},
-        "addressType": "IPv4", "ports": [{"port": 8080}],
-        "endpoints": [{"addresses": ["10.1.0.1"], "conditions": {"ready": true}}]
-    })));
     resources.upsert(
         "HTTPRoute",
         dyn_obj(json!({
@@ -3065,20 +2605,7 @@ async fn adversarial_security_and_stability_r1_through_r7() {
             "script": {"configRef": {"configMapRef": "p-win", "key": "params.json"}}
         }
     })));
-    let opts = Options {
-        namespace: "edge".into(),
-        name: "edge".into(),
-        namespaces: vec![],
-        publish_namespace: "edge".into(),
-        publish_service: "edge".into(),
-        identity: "t".into(),
-        http_port: 80,
-        https_port: 443,
-        identity_policy: Default::default(),
-        cache_zone: None,
-        upload_temp_dir: None,
-        artifact_policy: Default::default(),
-    };
+    let opts = k8s_options("edge", "edge", 80);
     let shared = Shared::for_test(RuntimeSnapshot::empty(listeners));
     let (built, _) = build::build(&resources, &opts, &shared, History::default());
     let win_upd = built
@@ -3184,19 +2711,8 @@ async fn adversarial_security_and_stability_r1_through_r7() {
     for bad_pct in [f64::NAN, f64::INFINITY, -1.0, 150.0] {
         let rep = verify_rgl(VerifyInput {
             source: "function on_request() return route.pass() end".into(),
-            params: None,
-            contract: None,
-            strict: true,
-            tests: None,
-            fuzz_cases: 0,
             max_fuel_pct: bad_pct,
-            before_source: None,
-            before_params: None,
-            corpus: None,
-            validate_admin_url: None,
-            validate_token_file: None,
-            validate_ca_file: None,
-            validate_manifest_yaml: None,
+            ..Default::default()
         })
         .unwrap();
         assert!(!rep.ok, "bad max_fuel_pct {bad_pct} must fail verify");
@@ -3213,8 +2729,6 @@ async fn adversarial_security_and_stability_r1_through_r7() {
 // ===========================================================================
 #[tokio::test]
 async fn adversarial_security_and_stability_t1_through_t6() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     // T1: Baggage starvation/eviction attack — 10 KiB client junk baggage MUST NOT evict
     // authoritative rgnix.* entries, and spoofed rgnix.* must remain stripped.
     let junk = format!(
@@ -3370,42 +2884,8 @@ spec:
 
     // T5 & T6: Live proxy — Auto-Rollback immediately bypasses RGL & clears stale Exp-Id/Warmup;
     // inbound X-Rgnix-Mirror: true prevents mirror loops.
-    let v1_reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let v2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let v1_addr = l1.local_addr().unwrap();
-    let v1_bg = v1_reqs.clone();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = l1.accept().await {
-            let log = v1_bg.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await
-                {
-                    log.lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                }
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-            });
-        }
-    });
-    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let v2_addr = l2.local_addr().unwrap();
-    let v2_bg = v2_hits.clone();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = l2.accept().await {
-            v2_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let _ = s
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await;
-        }
-    });
+    let (v1_addr, _, v1_reqs) = spawn_capture_upstream("ok").await;
+    let (v2_addr, v2_hits, _) = spawn_capture_upstream("ok").await;
 
     let script = compiler
         .from_bytes(
@@ -3417,17 +2897,6 @@ spec:
             false,
         )
         .unwrap();
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let listen_addr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: listen_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
     let rollouts = crate::rollout::Rollouts::default();
     let rpol = crate::rollout::Policy::parse(
         &json!({
@@ -3449,48 +2918,25 @@ spec:
         ]),
     );
 
-    let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
-    let mut b1 = Backend::new(
-        vec![Endpoint {
-            address: v1_addr,
-            weight: 1,
-        }],
-        false,
-        "v1".into(),
-        "v1:80".into(),
-    );
-    b1.tags.variant = Some("baseline".into());
-    let mut b2 = Backend::new(
-        vec![Endpoint {
-            address: v2_addr,
-            weight: 1,
-        }],
-        false,
-        "v2".into(),
-        "v2:80".into(),
-    );
-    b2.tags.variant = Some("candidate-v2".into());
-    snap.backends.insert("b-v1".into(), Arc::new(b1));
-    snap.backends.insert("b-v2".into(), Arc::new(b2));
     let future_warmup = (chrono::Utc::now() + chrono::Duration::seconds(300)).timestamp();
-    snap.hosts.push(VirtualHost {
-        listener: listen_addr,
-        names: vec!["t5.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![Arc::new(Route {
-            metrics: Default::default(),
-            id: "app/t5".into(),
-            namespace: Some("app".into()),
-            tenant: None,
-            rollout: Some(rollout_state.clone()),
-            matcher: PathMatch::GatewayPrefix("/".into()),
-            action: Action::Unavailable,
-            settings: Settings {
-                gateway: Some(crate::gateway::Policy {
-                    backends: vec![(Some("b-v1".into()), 100)],
-                    ..Default::default()
-                }),
+    let proxy = TestProxy::start_host(
+        "t5.test",
+        vec![
+            (
+                "b-v1",
+                mk_backend(v1_addr, "v1", "v1:80", Some("baseline"), None),
+            ),
+            (
+                "b-v2",
+                mk_backend(v2_addr, "v2", "v2:80", Some("candidate-v2"), None),
+            ),
+        ],
+        vec![gw_route(
+            "app/t5",
+            "app",
+            "/",
+            Settings {
+                gateway: gw_single_backend("b-v1"),
                 experiment: ExperimentPolicy {
                     experiment_id: Some("exp-t5".into()),
                     warmup_until_unix: Some(future_warmup),
@@ -3498,41 +2944,19 @@ spec:
                 },
                 ..Default::default()
             },
-            script: Some(script),
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([
-                ("v1:80".into(), "b-v1".into()),
-                ("v2:80".into(), "b-v2".into()),
-            ]),
-        })],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared, lcfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(listen_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+            Some(script),
+            Some(rollout_state.clone()),
+            &[("v1:80", "b-v1"), ("v2:80", "b-v2")],
+        )],
+    )
+    .await;
 
     // T6: Before rollback, inbound X-Rgnix-Mirror: true must skip mirroring (anti-loop).
-    {
-        let mut c = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
-        c.write_all(
-            b"GET / HTTP/1.1\r\nHost: t5.test\r\nX-Rgnix-Mirror: true\r\nConnection: close\r\n\r\n",
+    let _ = proxy
+        .send_raw(
+            "GET / HTTP/1.1\r\nHost: t5.test\r\nX-Rgnix-Mirror: true\r\nConnection: close\r\n\r\n",
         )
-        .await
-        .unwrap();
-        let mut out = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut out)).await;
-    }
+        .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Note: rollout might have routed this 1 request to v1 or v2; ensure no extra mirror loop fired!
     let hits_before_rb = v2_hits.load(std::sync::atomic::Ordering::SeqCst);
@@ -3552,15 +2976,8 @@ spec:
         epoch
     ));
     v1_reqs.lock().unwrap().clear();
-    {
-        let mut c = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
-        c.write_all(b"GET /after-rb HTTP/1.1\r\nHost: t5.test\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut out = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut out)).await;
-        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
-    }
+    let out = proxy.get("t5.test", "/after-rb").await;
+    assert!(out.starts_with("HTTP/1.1 200"));
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         v2_hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -3583,8 +3000,7 @@ spec:
     assert!(lower.contains("x-rgnix-traffic-type: primary"));
     assert!(lower.contains("x-rgnix-variant: baseline"));
 
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }
 
 /// Regression E1 + E2: When a pre-provisioned RoutePolicy attaches BOTH an RGL script
@@ -3593,53 +3009,8 @@ spec:
 /// `RoutePolicy.status.observedParamsDigest` must match `decl.digest` returned by `verify_rgl`.
 #[tokio::test]
 async fn live_e1_e2_declarative_precedence_over_rgl_and_status_digest() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn spawn_backend(
-        tag: &'static str,
-    ) -> (
-        SocketAddr,
-        Arc<std::sync::atomic::AtomicUsize>,
-        Arc<std::sync::Mutex<Vec<String>>>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let hits_c = hits.clone();
-        let reqs_c = reqs.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else {
-                    break;
-                };
-                let hits_c = hits_c.clone();
-                let reqs_c = reqs_c.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = s.read(&mut buf).await
-                        && n > 0
-                    {
-                        hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        reqs_c
-                            .lock()
-                            .unwrap()
-                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                        let body = format!("ok-{tag}");
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = s.write_all(resp.as_bytes()).await;
-                    }
-                });
-            }
-        });
-        (addr, hits, reqs)
-    }
-
-    let (v1_addr, _, v1_reqs) = spawn_backend("v1").await;
-    let (v2_addr, v2_hits, _) = spawn_backend("v2").await;
+    let (v1_addr, _, v1_reqs) = spawn_capture_upstream("ok-v1").await;
+    let (v2_addr, v2_hits, _) = spawn_capture_upstream("ok-v2").await;
 
     // RGL script marks X-Rgl-Ran: yes if it executes.
     let rgl = r#"
@@ -3672,27 +3043,22 @@ end
     let decl_digest = decl.digest.clone();
 
     let verify_rep = verify_rgl(VerifyInput {
-        source: String::new(),
         params: Some(params_val),
         contract: Some(RouteContract {
             route: "ns/r".into(),
             namespace: "ns".into(),
             allowed_backends: vec![
                 BackendContract {
-                    alias: "v1:80".into(),
                     backend_key: Some("b-v1".into()),
                     variant: Some("baseline".into()),
                     version: Some("v1".into()),
-                    commit: None,
-                    healthy: true,
+                    ..backend_contract("v1:80")
                 },
                 BackendContract {
-                    alias: "v2:80".into(),
                     backend_key: Some("b-v2".into()),
                     variant: Some("candidate-v2".into()),
                     version: Some("v2".into()),
-                    commit: None,
-                    healthy: true,
+                    ..backend_contract("v2:80")
                 },
             ],
             capabilities: ScriptCapabilities {
@@ -3702,17 +3068,8 @@ end
             },
             ..Default::default()
         }),
-        strict: true,
-        tests: None,
         fuzz_cases: 10,
-        max_fuel_pct: 50.0,
-        before_source: None,
-        before_params: None,
-        corpus: None,
-        validate_admin_url: None,
-        validate_token_file: None,
-        validate_ca_file: None,
-        validate_manifest_yaml: None,
+        ..Default::default()
     })
     .unwrap();
     assert!(verify_rep.ok);
@@ -3731,43 +3088,6 @@ end
         .unwrap()
     );
 
-    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let listen_addr = sock.local_addr().unwrap();
-    let lcfg = Listener {
-        address: listen_addr,
-        tls: false,
-        http2: false,
-        proxy_protocol: false,
-        proxy_trusted: vec![],
-        tls_policy: Default::default(),
-    };
-    let mut snap = RuntimeSnapshot::empty(vec![lcfg.clone()]);
-    snap.ready = true;
-    let mut b1 = Backend::new(
-        vec![Endpoint {
-            address: v1_addr,
-            weight: 1,
-        }],
-        false,
-        "v1".into(),
-        "v1:80".into(),
-    );
-    b1.tags.variant = Some("baseline".into());
-    b1.tags.version = Some("v1".into());
-    let mut b2 = Backend::new(
-        vec![Endpoint {
-            address: v2_addr,
-            weight: 1,
-        }],
-        false,
-        "v2".into(),
-        "v2:80".into(),
-    );
-    b2.tags.variant = Some("candidate-v2".into());
-    b2.tags.version = Some("v2".into());
-    snap.backends.insert("b-v1".into(), Arc::new(b1));
-    snap.backends.insert("b-v2".into(), Arc::new(b2));
     let settings = Settings {
         gateway: Some(crate::gateway::Policy {
             backends: vec![(Some("b-v1".into()), 100), (Some("b-v2".into()), 0)],
@@ -3780,54 +3100,38 @@ end
         },
         ..Default::default()
     };
-    snap.hosts.push(VirtualHost {
-        listener: listen_addr,
-        names: vec!["e1.test".into()],
-        default: true,
-        ingress: false,
-        routes: vec![Arc::new(Route {
-            metrics: Default::default(),
-            id: "r-e1".into(),
-            namespace: Some("ns".into()),
-            matcher: PathMatch::GatewayPrefix("/api".into()),
-            action: Action::Proxy {
-                backend: "b-v1".into(),
-                uri: None,
-            },
-            settings,
-            script: Some(compiled),
-            tenant: None,
-            rollout: None,
-            plugin_config: None,
-            allowed_backends: BTreeMap::from([
-                ("v1:80".into(), "b-v1".into()),
-                ("v2:80".into(), "b-v2".into()),
-            ]),
-        })],
-        rewrites: vec![],
-    });
-    snap.reindex();
-    let shared = Shared::for_test(snap);
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let listener = crate::proxy::hyper::Listener::for_test_bound(shared, lcfg, sock);
-    let srv = tokio::spawn(async move {
-        use crate::runtime::BackgroundService;
-        listener.start(rx).await;
-    });
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(listen_addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let mut route = (*gw_route(
+        "r-e1",
+        "ns",
+        "/api",
+        settings,
+        Some(compiled),
+        None,
+        &[("v1:80", "b-v1"), ("v2:80", "b-v2")],
+    ))
+    .clone();
+    route.action = Action::Proxy {
+        backend: "b-v1".into(),
+        uri: None,
+    };
+    let proxy = TestProxy::start_host(
+        "e1.test",
+        vec![
+            (
+                "b-v1",
+                mk_backend(v1_addr, "v1", "v1:80", Some("baseline"), Some("v1")),
+            ),
+            (
+                "b-v2",
+                mk_backend(v2_addr, "v2", "v2:80", Some("candidate-v2"), Some("v2")),
+            ),
+        ],
+        vec![Arc::new(route)],
+    )
+    .await;
 
-    let mut c = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
-    c.write_all(b"GET /api/test HTTP/1.1\r\nHost: e1.test\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut out)).await;
-    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+    let out = proxy.get("e1.test", "/api/test").await;
+    assert!(out.starts_with("HTTP/1.1 200"));
     for _ in 0..40 {
         if v2_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
             break;
@@ -3845,6 +3149,5 @@ end
         "RGL script must not execute when declarative params.json rules are active: {captured}"
     );
 
-    let _ = tx.send(true);
-    let _ = srv.await;
+    proxy.shutdown().await;
 }

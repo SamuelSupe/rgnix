@@ -1185,14 +1185,19 @@ fn eval_expr<'a>(
                     None
                 };
                 let v = if let Some(ed) = edited {
-                    ed.and_then(|v| {
-                        v.split(';')
-                            .filter_map(|p| p.trim().split_once('='))
-                            .find(|(ck, _)| *ck == k)
-                            .map(|(_, cv)| Cow::Owned(cv.to_owned()))
-                    })
+                    ed.and_then(|v| super::headers::find_cookie_in_header(v, k))
+                        .map(|cv| Cow::Owned(cv.to_owned()))
+                } else if let Some(rh) = ctx.req_headers {
+                    rh.cookie(k).map(Cow::Borrowed)
                 } else {
-                    ctx.req_headers.and_then(|h| h.cookie(k).map(Cow::Borrowed))
+                    headers.and_then(|hm| {
+                        hm.get_all(http::header::COOKIE).iter().find_map(|hv| {
+                            hv.to_str()
+                                .ok()
+                                .and_then(|s| super::headers::find_cookie_in_header(s, k))
+                                .map(Cow::Borrowed)
+                        })
+                    })
                 };
                 if let Some(s) = &v {
                     state.charge(0, s.len())?;
@@ -1310,17 +1315,7 @@ fn eval_expr<'a>(
                     "cohort.bucket buckets must be 1..=1000000",
                 ));
             }
-            let mut d = Sha256::new();
-            d.update(ss.as_bytes());
-            d.update([0]);
-            d.update(ks.as_bytes());
-            let hash: [u8; 32] = d.finalize().into();
-            let raw = u64::from_be_bytes(hash[..8].try_into().unwrap());
-            FastValue::Int(crate::rollout::cohort_bucket(
-                raw,
-                buckets as u64,
-                crate::rollout::CohortHash::Full64,
-            ) as i64)
+            FastValue::Int(i64::from(super::cohort_bucket_u32(ks, ss, buckets as u32)))
         }
         FastExpr::Un(op, a) => {
             let va = eval_expr(a, ctx, headers, state, locals)?;
@@ -1561,9 +1556,7 @@ where
             FastStmt::SetPath(expr) => {
                 let v = eval_expr(expr, ctx, headers, state, locals)?;
                 let raw = v.as_str().ok_or(FastEvalError::NilString)?;
-                validate_rewrite_uri(raw, true)
-                    .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
-                let norm = crate::proxy::normalized_decoded_path(raw)
+                let norm = super::validate_and_normalize_path(raw)
                     .map_err(|e| FastEvalError::BadPathRewrite(e.to_string()))?;
                 state.charge(1, norm.len())?;
                 state.path_buf = Some(norm);
@@ -1737,6 +1730,24 @@ end
         assert!(rw_plan.eval_request_detailed(&mut rw_req).is_err());
         assert!(rw_req.headers().get("x-should-not-leak").is_none());
         assert_eq!(rw_req.headers().get("x-orig").unwrap(), "keep");
+
+        // Cookie lookup handles whitespace around `=` and works on eval_request_detailed HeaderMap.
+        let ck_plan = FastRequestPlan::compile(
+            r#"function on_request()
+                if req.cookie("sid") == "vip" then return route.proxy("vip") end
+                return route.pass()
+            end"#,
+        )
+        .unwrap();
+        let mut ck_req = http::Request::builder()
+            .uri("/test")
+            .header("cookie", "a=1; sid = vip")
+            .body(())
+            .unwrap();
+        assert!(matches!(
+            ck_plan.eval_request(&mut ck_req).unwrap(),
+            FastDecisionRef::Proxy("vip")
+        ));
     }
 
     #[test]

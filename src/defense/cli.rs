@@ -153,6 +153,21 @@ pub struct ParsedManifest {
     pub ignored_kinds: Vec<String>,
 }
 
+pub(crate) fn parse_yaml_docs(raw: &str, max_docs: usize) -> Result<Vec<Value>> {
+    let mut vals = Vec::new();
+    for doc in serde_yaml_ng::Deserializer::from_str(raw) {
+        let v = Value::deserialize(doc).context("parse Kubernetes YAML document")?;
+        if !v.is_null() {
+            ensure!(
+                vals.len() < max_docs,
+                "manifest exceeds maximum of {max_docs} YAML documents"
+            );
+            vals.push(v);
+        }
+    }
+    Ok(vals)
+}
+
 /// Parses single-document JSON/YAML OR multi-document Kubernetes YAML bundles
 /// (e.g. Gateway `SecurityPolicy` + Route `SecurityPolicy` + `ReferenceGrant` + RBAC).
 pub fn parse_policy_documents(raw: &str) -> Result<ParsedManifest> {
@@ -162,18 +177,7 @@ pub fn parse_policy_documents(raw: &str) -> Result<ParsedManifest> {
     let docs: Vec<Value> = if trimmed.starts_with('{') {
         vec![serde_json::from_str(trimmed)?]
     } else {
-        let mut vals = Vec::new();
-        for doc in serde_yaml_ng::Deserializer::from_str(raw) {
-            ensure!(
-                vals.len() < MAX_MANIFEST_DOCS,
-                "manifest exceeds maximum of {MAX_MANIFEST_DOCS} YAML documents"
-            );
-            let v = Value::deserialize(doc)?;
-            if !v.is_null() {
-                vals.push(v);
-            }
-        }
-        vals
+        parse_yaml_docs(raw, MAX_MANIFEST_DOCS)?
     };
     for val in docs {
         if let Some(kind) = val.get("kind").and_then(Value::as_str) {
@@ -500,20 +504,8 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         }
     }
     if bw.dangerous_upload_exts != aw.dangerous_upload_exts {
-        let norm_exts = |opt: &Option<Vec<String>>| -> std::collections::BTreeSet<String> {
-            match opt {
-                Some(list) => list
-                    .iter()
-                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-                    .collect(),
-                None => super::waf::DEFAULT_DANGEROUS_UPLOAD_EXTS
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-            }
-        };
-        let b_exts = norm_exts(&bw.dangerous_upload_exts);
-        let a_exts = norm_exts(&aw.dangerous_upload_exts);
+        let b_exts = super::waf::normalize_upload_exts(bw.dangerous_upload_exts.as_deref());
+        let a_exts = super::waf::normalize_upload_exts(aw.dangerous_upload_exts.as_deref());
         for removed in b_exts.difference(&a_exts) {
             down(format!("waf.dangerousUploadExts {removed:?} removed"));
         }
@@ -1282,11 +1274,18 @@ pub fn rollback_file(
     apply_to_file(&resolved, &restored, &rb, None, false, true, reload_pid)
 }
 
-fn run_k8s<F: std::future::Future<Output = Result<T>> + Send, T: Send>(fut: F) -> Result<T> {
+/// Runs a short-lived single-threaded Tokio future safely whether or not the caller is
+/// already inside a Tokio runtime (shared between `defense::cli` and `script::agent`).
+pub(crate) fn run_k8s_blocking<F, T>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>> + Send,
+    T: Send,
+{
     let exec = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?
+            .build()
+            .context("create tokio runtime for K8s API client")?
             .block_on(fut)
     };
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -1314,7 +1313,7 @@ fn k8s_get(ns: &str, name: &str) -> Result<DynamicObject> {
         crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
         "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
     );
-    run_k8s(async move {
+    run_k8s_blocking(async move {
         k8s_api(ns)
             .await?
             .get(name)
@@ -1326,18 +1325,25 @@ fn k8s_spec(obj: &DynamicObject) -> Result<K8sSpec> {
     Ok(serde_json::from_value(obj.data["spec"].clone())?)
 }
 
+fn effective_for_inspect(
+    entry: &ParsedPolicyEntry,
+    gw: Option<&DefensePolicy>,
+) -> Result<DefensePolicy> {
+    match gw {
+        Some(g) => DefensePolicy::merge_gateway_and_route(g, &entry.policy),
+        None => {
+            entry.policy.validate()?;
+            Ok(entry.policy.clone())
+        }
+    }
+}
+
 pub fn inspect_file(path: &Path, gw_path: Option<&Path>) -> Result<Value> {
     let manifest = load_policy_manifest(path)?;
     let ext_gw = gw_path.map(load_policy_file).transpose()?.map(|(p, _)| p);
     if manifest.policies.len() == 1 {
         let entry = &manifest.policies[0];
-        let eff = match ext_gw.as_ref() {
-            Some(g) => DefensePolicy::merge_gateway_and_route(g, &entry.policy)?,
-            None => {
-                entry.policy.validate()?;
-                entry.policy.clone()
-            }
-        };
+        let eff = effective_for_inspect(entry, ext_gw.as_ref())?;
         return Ok(json!({
             "target": path.display().to_string(),
             "kind": if entry.k8s_doc.is_some() { SECURITY_POLICY_KIND } else { "StandaloneDefensePolicy" },
@@ -1354,13 +1360,7 @@ pub fn inspect_file(path: &Path, gw_path: Option<&Path>) -> Result<Value> {
     let mut items = Vec::with_capacity(manifest.policies.len());
     for entry in &manifest.policies {
         let is_gw = entry.target_kind.as_deref() == Some("Gateway");
-        let eff = match if is_gw { None } else { gw } {
-            Some(g) => DefensePolicy::merge_gateway_and_route(g, &entry.policy)?,
-            None => {
-                entry.policy.validate()?;
-                entry.policy.clone()
-            }
-        };
+        let eff = effective_for_inspect(entry, (!is_gw).then_some(gw).flatten())?;
         items.push(json!({
             "name": entry.name,
             "namespace": entry.namespace,
@@ -1449,7 +1449,7 @@ pub fn apply_to_k8s(
     );
     guard.check_k8s_target(ns, spec.target_refs[0].kind.as_deref().unwrap_or(""))?;
     let cand = spec.to_defense_policy();
-    run_k8s(async move {
+    run_k8s_blocking(async move {
         let api = k8s_api(ns).await?;
         let (prev, prev_sha, prev_raw, prev_rv) = if let Some(obj) = api.get_opt(name).await? {
             let ps = k8s_spec(&obj)?;
@@ -1711,7 +1711,7 @@ fn wait_for_policy(
         crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
         "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
     );
-    run_k8s(async move {
+    run_k8s_blocking(async move {
         let (api, deadline) = (
             k8s_api(ns).await?,
             Instant::now() + Duration::from_secs(timeout_s.max(1)),
@@ -1737,17 +1737,12 @@ fn wait_for_policy(
 }
 
 // ---------------------------------------------------------------------------
-// Live Admin API Clients (Taint Inspection, Emergency Untaint, Forensic Events)
+// Live Admin API Clients (Shared between `defense::cli` and `script::agent`)
 // ---------------------------------------------------------------------------
 
-fn admin_http_json(
-    method: reqwest::Method,
-    admin_url: &str,
-    path_and_query: &str,
-    token_file: Option<&Path>,
-    ca_file: Option<&Path>,
-) -> Result<Value> {
-    let url_parsed = url::Url::parse(admin_url).context("invalid admin_url")?;
+pub(crate) fn validate_admin_origin(admin_url: &str) -> Result<String> {
+    let url_parsed =
+        url::Url::parse(admin_url).with_context(|| format!("invalid admin_url {admin_url:?}"))?;
     ensure!(
         matches!(url_parsed.scheme(), "http" | "https") && url_parsed.host_str().is_some(),
         "admin_url must be http:// or https://"
@@ -1762,8 +1757,19 @@ fn admin_http_json(
             && (url_parsed.path().is_empty() || url_parsed.path() == "/"),
         "admin_url must be a clean origin without path, query, or fragment"
     );
-    let base = admin_url.trim_end_matches('/').to_owned();
-    let full = format!("{base}{path_and_query}");
+    Ok(admin_url.trim_end_matches('/').to_owned())
+}
+
+/// Runs a Tokio-safe blocking Admin HTTP client session (isolating `reqwest::blocking::Client`
+/// onto a scoped OS thread whenever invoked inside a Tokio runtime to avoid drop panics).
+pub(crate) fn with_admin_http<T: Send>(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    timeout: Duration,
+    f: impl FnOnce(&reqwest::blocking::Client, &str, Option<&str>) -> Result<T> + Send,
+) -> Result<T> {
+    let base = validate_admin_origin(admin_url)?;
     let token = token_file
         .map(|p| {
             Ok::<_, anyhow::Error>(
@@ -1776,12 +1782,11 @@ fn admin_http_json(
     let ca_pem = ca_file
         .map(|p| crate::controls::read_bounded(p, 1024 * 1024))
         .transpose()?;
-    let exec = move || -> Result<Value> {
-        use std::io::Read;
+    let exec = move || -> Result<T> {
         crate::tls_policy::init_crypto_provider();
         let mut b = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(10))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(pem) = &ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem)? {
@@ -1789,24 +1794,7 @@ fn admin_http_json(
             }
         }
         let client = b.build().context("build admin HTTP client")?;
-        let mut req = client.request(method.clone(), &full);
-        if let Some(t) = &token {
-            req = req.bearer_auth(t);
-        }
-        let mut resp = req.send().with_context(|| format!("{method} {full}"))?;
-        let status = resp.status();
-        let mut bytes = Vec::new();
-        resp.by_ref()
-            .take((MAX_ADMIN_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .context("read admin response")?;
-        ensure!(
-            bytes.len() <= MAX_ADMIN_RESPONSE_BYTES,
-            "admin response exceeds {MAX_ADMIN_RESPONSE_BYTES} byte limit"
-        );
-        let val: Value = serde_json::from_slice(&bytes).context("decode admin JSON")?;
-        ensure!(status.is_success(), "admin API returned {status}: {val}");
-        Ok(val)
+        f(&client, &base, token.as_deref())
     };
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|s| {
@@ -1817,6 +1805,64 @@ fn admin_http_json(
     } else {
         exec()
     }
+}
+
+pub(crate) fn send_admin_json(
+    client: &reqwest::blocking::Client,
+    method: reqwest::Method,
+    url: &str,
+    token: Option<&str>,
+    body: Option<Vec<u8>>,
+    max_bytes: usize,
+) -> Result<(reqwest::StatusCode, Value)> {
+    use std::io::Read;
+    let mut req = client.request(method.clone(), url);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    if let Some(payload) = body {
+        req = req.header("Content-Type", "application/json").body(payload);
+    }
+    let mut resp = req.send().with_context(|| format!("{method} {url}"))?;
+    let status = resp.status();
+    let mut bytes = Vec::new();
+    resp.by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .context("read admin response")?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "admin response exceeds {max_bytes} byte limit"
+    );
+    let val: Value = serde_json::from_slice(&bytes).context("decode admin JSON")?;
+    Ok((status, val))
+}
+
+fn admin_http_json(
+    method: reqwest::Method,
+    admin_url: &str,
+    path_and_query: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+) -> Result<Value> {
+    with_admin_http(
+        admin_url,
+        token_file,
+        ca_file,
+        Duration::from_secs(10),
+        |client, base, token| {
+            let (status, val) = send_admin_json(
+                client,
+                method,
+                &format!("{base}{path_and_query}"),
+                token,
+                None,
+                MAX_ADMIN_RESPONSE_BYTES,
+            )?;
+            ensure!(status.is_success(), "admin API returned {status}: {val}");
+            Ok(val)
+        },
+    )
 }
 
 pub fn admin_taint_list(

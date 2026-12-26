@@ -1446,13 +1446,14 @@ fn overlay_count(base_count: usize, ops: &[HeaderOp], name: &str) -> usize {
 }
 
 #[inline]
-fn overlay_nth<'a>(
+fn overlay_nth_as<'a, T>(
     base_count: usize,
-    base_nth: impl FnOnce(usize) -> Option<&'a str>,
+    base_nth: impl FnOnce(usize) -> Option<T>,
     ops: &'a [HeaderOp],
     name: &str,
     idx: usize,
-) -> Option<&'a str> {
+    map_str: impl FnOnce(&'a str) -> T + Copy,
+) -> Option<T> {
     let (use_base, set_val, tail) = overlay_tail(ops, name);
     let head_len = if use_base {
         if idx < base_count {
@@ -1461,7 +1462,7 @@ fn overlay_nth<'a>(
         base_count
     } else if let Some(val) = set_val {
         if idx == 0 {
-            return Some(val);
+            return Some(map_str(val));
         }
         1
     } else {
@@ -1470,38 +1471,7 @@ fn overlay_nth<'a>(
     let tail_idx = idx - head_len;
     tail.iter()
         .filter_map(|op| match op {
-            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => Some(v.as_str()),
-            _ => None,
-        })
-        .nth(tail_idx)
-}
-
-#[inline]
-fn overlay_nth_bytes<'a>(
-    base_count: usize,
-    base_nth: impl FnOnce(usize) -> Option<&'a [u8]>,
-    ops: &'a [HeaderOp],
-    name: &str,
-    idx: usize,
-) -> Option<&'a [u8]> {
-    let (use_base, set_val, tail) = overlay_tail(ops, name);
-    let head_len = if use_base {
-        if idx < base_count {
-            return base_nth(idx);
-        }
-        base_count
-    } else if let Some(val) = set_val {
-        if idx == 0 {
-            return Some(val.as_bytes());
-        }
-        1
-    } else {
-        0
-    };
-    let tail_idx = idx - head_len;
-    tail.iter()
-        .filter_map(|op| match op {
-            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => Some(v.as_bytes()),
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => Some(map_str(v.as_str())),
             _ => None,
         })
         .nth(tail_idx)
@@ -1524,13 +1494,19 @@ pub(crate) fn effective_header_nth_bytes<'a>(
     name: &str,
     idx: usize,
 ) -> Option<&'a [u8]> {
-    let (use_base, _, _) = overlay_tail(ops, name);
-    let base_count = if use_base {
+    let base_count = if overlay_tail(ops, name).0 {
         base.count_raw_all(name)
     } else {
         0
     };
-    overlay_nth_bytes(base_count, |i| base.nth_raw_bytes(name, i), ops, name, idx)
+    overlay_nth_as(
+        base_count,
+        |i| base.nth_raw_bytes(name, i),
+        ops,
+        name,
+        idx,
+        str::as_bytes,
+    )
 }
 
 #[inline]
@@ -1541,9 +1517,12 @@ pub(crate) fn effective_header_nth<'a>(
     name: &str,
     idx: usize,
 ) -> Option<&'a str> {
-    let (use_base, _, _) = overlay_tail(ops, name);
-    let base_count = if use_base { base.count_all(name) } else { 0 };
-    overlay_nth(base_count, |i| base.nth_all(name, i), ops, name, idx)
+    let base_count = if overlay_tail(ops, name).0 {
+        base.count_all(name)
+    } else {
+        0
+    };
+    overlay_nth_as(base_count, |i| base.nth_all(name, i), ops, name, idx, |s| s)
 }
 
 #[inline]
@@ -1575,24 +1554,17 @@ pub(crate) fn effective_cookie_find<'a>(
     ops: &'a [HeaderOp],
     cookie_name: &str,
 ) -> Option<&'a str> {
-    fn find_in_header<'a>(header: &'a str, cookie_name: &str) -> Option<&'a str> {
-        header
-            .split(';')
-            .filter_map(|p| p.trim().split_once('='))
-            .find(|(k, _)| *k == cookie_name)
-            .map(|(_, v)| v)
-    }
     let (use_base, set_val, tail) = overlay_tail(ops, "cookie");
     if use_base {
         if let Some(v) = base.cookie(cookie_name) {
             return Some(v);
         }
-    } else if let Some(v) = set_val.and_then(|h| find_in_header(h, cookie_name)) {
+    } else if let Some(v) = set_val.and_then(|h| headers::find_cookie_in_header(h, cookie_name)) {
         return Some(v);
     }
     tail.iter().find_map(|op| match op {
         HeaderOp::Append(k, v) if k.eq_ignore_ascii_case("cookie") => {
-            find_in_header(v, cookie_name)
+            headers::find_cookie_in_header(v, cookie_name)
         }
         _ => None,
     })
@@ -1632,7 +1604,7 @@ pub(crate) fn effective_resp_header_nth_bytes<'a>(
     } else {
         0
     };
-    overlay_nth_bytes(
+    overlay_nth_as(
         base_count,
         |i| match map {
             Some(m) => m
@@ -1647,6 +1619,7 @@ pub(crate) fn effective_resp_header_nth_bytes<'a>(
         ops,
         name,
         idx,
+        str::as_bytes,
     )
 }
 
@@ -1671,7 +1644,7 @@ pub(crate) fn effective_resp_header_nth<'a>(
     } else {
         0
     };
-    overlay_nth(
+    overlay_nth_as(
         base_count,
         |i| match map {
             Some(m) => m
@@ -1686,6 +1659,7 @@ pub(crate) fn effective_resp_header_nth<'a>(
         ops,
         name,
         idx,
+        |s| s,
     )
 }
 
@@ -1716,28 +1690,32 @@ pub(crate) fn effective_resp_header_last<'a>(
 }
 
 #[cfg(test)]
-pub(crate) fn effective_header_values(
-    base: &RequestHeaders,
-    ops: &[HeaderOp],
-    name: &str,
-) -> Vec<String> {
-    let mut vals: Vec<String> = base.get_all(name).into_iter().map(str::to_owned).collect();
+fn apply_header_ops_vec(mut vals: Vec<String>, ops: &[HeaderOp], name: &str) -> Vec<String> {
     for op in ops {
         match op {
             HeaderOp::Set(k, v) if k.eq_ignore_ascii_case(name) => {
                 vals.clear();
                 vals.push(v.clone());
             }
-            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => {
-                vals.push(v.clone());
-            }
-            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => {
-                vals.clear();
-            }
+            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => vals.push(v.clone()),
+            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => vals.clear(),
             _ => {}
         }
     }
     vals
+}
+
+#[cfg(test)]
+pub(crate) fn effective_header_values(
+    base: &RequestHeaders,
+    ops: &[HeaderOp],
+    name: &str,
+) -> Vec<String> {
+    apply_header_ops_vec(
+        base.get_all(name).into_iter().map(str::to_owned).collect(),
+        ops,
+        name,
+    )
 }
 
 #[cfg(test)]
@@ -1747,53 +1725,45 @@ pub(crate) fn effective_resp_header_values(
     ops: &[HeaderOp],
     name: &str,
 ) -> Vec<String> {
-    let mut vals: Vec<String> = if let Some(map) = map {
-        map.get_all(name)
+    let vals = match map {
+        Some(map) => map
+            .get_all(name)
             .iter()
             .filter_map(|v| v.to_str().ok().map(str::to_owned))
-            .collect()
-    } else {
-        legacy.get(name).cloned().into_iter().collect()
+            .collect(),
+        None => legacy.get(name).cloned().into_iter().collect(),
     };
-    for op in ops {
-        match op {
-            HeaderOp::Set(k, v) if k.eq_ignore_ascii_case(name) => {
-                vals.clear();
-                vals.push(v.clone());
-            }
-            HeaderOp::Append(k, v) if k.eq_ignore_ascii_case(name) => {
-                vals.push(v.clone());
-            }
-            HeaderOp::Remove(k) if k.eq_ignore_ascii_case(name) => {
-                vals.clear();
-            }
-            _ => {}
-        }
-    }
-    vals
+    apply_header_ops_vec(vals, ops, name)
+}
+
+pub(crate) fn validate_and_normalize_path(value: &str) -> Result<String> {
+    ensure!(
+        value.len() <= 8192
+            && !value.contains(['\r', '\n', '#', '\0'])
+            && value.starts_with('/')
+            && !value.contains('?'),
+        "set_path requires an absolute path without query"
+    );
+    crate::proxy::normalized_decoded_path(value)
 }
 
 pub(crate) fn validate_rewrite_uri(value: &str, is_path: bool) -> Result<()> {
+    if is_path {
+        validate_and_normalize_path(value)?;
+        return Ok(());
+    }
     ensure!(
         value.len() <= 8192 && !value.contains(['\r', '\n', '#', '\0']),
         "invalid rewritten URI"
     );
-    if is_path {
-        ensure!(
-            value.starts_with('/') && !value.contains('?'),
-            "set_path requires an absolute path without query"
-        );
-        crate::proxy::normalized_decoded_path(value)?;
-    } else {
-        ensure!(
-            value.bytes().all(|b| (0x21..=0x7e).contains(&b)
-                && !matches!(
-                    b,
-                    b'<' | b'>' | b'"' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
-                )),
-            "set_query requires valid RFC 3986 ASCII URI query characters"
-        );
-    }
+    ensure!(
+        value.bytes().all(|b| (0x21..=0x7e).contains(&b)
+            && !matches!(
+                b,
+                b'<' | b'>' | b'"' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+            )),
+        "set_query requires valid RFC 3986 ASCII URI query characters"
+    );
     Ok(())
 }
 
@@ -2227,12 +2197,7 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                     .unwrap_or(&host.request.query);
                 fast::query_arg_fast(query, key).map(std::borrow::Cow::into_owned)
             } else if let Some(edited) = host.outcome.edits.get_last("cookie") {
-                edited.and_then(|v| {
-                    v.split(';')
-                        .filter_map(|part| part.trim().split_once('='))
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| v.to_owned())
-                })
+                edited.and_then(|v| headers::find_cookie_in_header(v, key).map(str::to_owned))
             } else {
                 host.request.headers.cookie(key).map(str::to_owned)
             };
@@ -2312,17 +2277,7 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
                 (1..=1_000_000).contains(&buckets),
                 "cohort.bucket buckets must be 1..=1000000"
             );
-            let mut digest = Sha256::new();
-            digest.update(salt.as_bytes());
-            digest.update([0]);
-            digest.update(key.as_bytes());
-            let hash: [u8; 32] = digest.finalize().into();
-            let raw = u64::from_be_bytes(hash[..8].try_into().unwrap());
-            Ok(crate::rollout::cohort_bucket(
-                raw,
-                buckets as u64,
-                crate::rollout::CohortHash::Full64,
-            ) as i64)
+            Ok(i64::from(cohort_bucket_u32(key, salt, buckets as u32)))
         }
         "exp.set_reason" => {
             host.request_phase()?;
@@ -2402,10 +2357,10 @@ fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<
             host.request_phase()?;
             let raw = host.string(args[0])?;
             let is_path = name == "req.set_path";
-            validate_rewrite_uri(raw, is_path)?;
             let value = if is_path {
-                crate::proxy::normalized_decoded_path(raw)?
+                validate_and_normalize_path(raw)?
             } else {
+                validate_rewrite_uri(raw, false)?;
                 raw.to_owned()
             };
             host.charge(value.len())?;

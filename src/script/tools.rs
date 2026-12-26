@@ -530,8 +530,7 @@ pub fn format_rgl(source: &str) -> Result<String> {
         out.push('\n');
 
         let opens_block = matches!(leading, "function" | "if" | "elseif" | "else" | "while");
-        let closes_same_line =
-            opens_block && last_word(code) == "end" && leading != "else" && leading != "elseif";
+        let closes_same_line = opens_block && last_word(code) == "end";
         if opens_block && !closes_same_line {
             indent += 1;
         }
@@ -1282,7 +1281,11 @@ fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
         if let Some((hdr, val)) = trimmed.split_once(':')
             && hdr.trim().eq_ignore_ascii_case("content-length")
         {
-            content_length = Some(val.trim().parse().context("invalid Content-Length")?);
+            let parsed: usize = val.trim().parse().context("invalid Content-Length")?;
+            if let Some(prev) = content_length {
+                ensure!(prev == parsed, "conflicting Content-Length headers");
+            }
+            content_length = Some(parsed);
         }
     }
     let Some(len) = content_length else {
@@ -1315,6 +1318,15 @@ mod tests {
             "-- route canary\nfunction on_request()\n    if req.header(\"x-canary\") == \"1\" then\n        return route.proxy(\"canary\")\n    else\n        return route.pass()\n    end\nend\n"
         );
         assert_eq!(format_rgl(&formatted).unwrap(), formatted);
+
+        // Single-line `else ... end` / `elseif ... end` must close the block without drifting indent.
+        let single_else = "function on_request()\nif req.path() == \"/a\" then\nreturn route.proxy(\"a\")\nelse return route.pass() end\nend\n";
+        let fmt_else = format_rgl(single_else).unwrap();
+        assert_eq!(
+            fmt_else,
+            "function on_request()\n    if req.path() == \"/a\" then\n        return route.proxy(\"a\")\n    else return route.pass() end\nend\n"
+        );
+        assert_eq!(format_rgl(&fmt_else).unwrap(), fmt_else);
     }
 
     #[test]
@@ -1406,5 +1418,14 @@ end
         let many_hdrs = "X-A: 1\r\n".repeat(40) + "\r\n";
         let mut cursor_many = std::io::Cursor::new(many_hdrs.as_bytes());
         assert!(read_lsp_message(&mut cursor_many).is_err());
+
+        // Conflicting Content-Length headers must be rejected.
+        let conflict = format!(
+            "Content-Length: {}\r\nContent-Length: 99\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut cursor_conflict = std::io::Cursor::new(conflict.as_bytes());
+        assert!(read_lsp_message(&mut cursor_conflict).is_err());
     }
 }
