@@ -28,7 +28,26 @@ rgnix migrate ingress -f ingress-and-services.yaml \
 
 Input accepts multi-document YAML, JSON objects and Kubernetes Lists. Named Service ports require matching Service manifests in the input. Numeric ports do not require access to the cluster. The output contains a GatewayClass, one Gateway per input namespace, HTTPRoutes, and (when `--emit-policy-crd` is set) typed [`RoutePolicy`](route-policy.md) objects when a policy needs to be emitted. Install the RoutePolicy CRD before applying those objects; referenced Services, Secrets and plugin ConfigMaps remain external dependencies.
 
-Selected `ingress-nginx` annotations (`rewrite-target` without capture variables, `proxy-body-size`, `proxy-connect/read/send-timeout`, `whitelist-source-range`, `ssl-redirect`) are converted with explicit review findings. Unknown or unmapped security/authentication annotations (such as `nginx.ingress.kubernetes.io/auth-url`) continue to block conversion so protection never disappears silently. Ingress wildcard hosts block conversion because Gateway wildcards can authorize deeper subdomains. ImplementationSpecific becomes rgnix's segment-prefix interpretation and produces a review finding. A legacy ingress.class annotation is removed because the target Gateway binding replaces class selection.
+Supported high-frequency `ingress-nginx` annotations include:
+- **Rewrites, regex & redirects:** `rewrite-target` (without capture groups), `use-regex`, `ssl-redirect` / `force-ssl-redirect`, `permanent-redirect` / `temporal-redirect`
+- **Authentication & ACLs:** `auth-url` + `auth-response-headers` (mapped to `externalAuth`), `whitelist-source-range`
+- **Rate limits, concurrency & timeouts:** `limit-rps` / `limit-rpm` / `limit-burst-multiplier`, `limit-connections`, `proxy-body-size`, `proxy-connect/read/send-timeout`
+- **Declarative CORS:** `enable-cors`, `cors-allow-origin/methods/headers/credentials`, `cors-expose-headers`, `cors-max-age` (mapped to native `RoutePolicy.spec.cors` or Gateway `CORS` filters)
+- **Canary & session affinity:** `canary` + `canary-weight` / `canary-by-header` / `canary-by-cookie` (automatically merged into the primary `HTTPRoute` when present in the same manifest bundle), `affinity: cookie` + `session-cookie-name`, `load-balance`, `upstream-hash-by`
+- **Upstream protocol, retries & custom headers:** `backend-protocol` (`HTTP`/`HTTPS`/`GRPC`/`GRPCS`), `proxy-ssl-name` / `proxy-ssl-secret`, `proxy-next-upstream*`, `proxy-request-buffering`, `custom-headers` / `proxy-set-headers` (resolving ConfigMaps in the input bundle)
+- **ModSecurity / WAF:** `enable-modsecurity`, `enable-owasp-core-rules`, `modsecurity-snippet` (automatically emits a companion `rgnix.io/v1beta1` `SecurityPolicy`)
+
+## ModSecurity / Coraza rules to `SecurityPolicy`
+
+```sh
+rgnix migrate modsec -f crs-custom.conf \
+  --name api-waf --namespace prod \
+  --target-kind HTTPRoute --target-name api-route \
+  --enable-owasp-defaults -o security-policy.yaml > modsec-report.json
+rgnix defense verify -f security-policy.yaml --corpus benign.json --attacks attacks.json
+```
+
+Parses `SecRuleEngine`, `SecAction` (`paranoia_level` / `inbound_anomaly_score_threshold`), `SecRule` (`@rx`, `@pm`, `@contains`, `@streq`, `@beginsWith`, `@endsWith`, `@detectSQLi`, `@detectXSS`, `@ipMatch`), `SecRuleRemoveById`, and `SecRuleUpdateTargetById`. Emits schema-verified `rgnix.io/v1beta1` `SecurityPolicy` YAML and flags unsupported PCRE backtracking or response-phase (`phase:3/4`) rules in the JSON report.
 
 Review the candidate against the source deployment before cutover. The converter handles the listed annotations and reports the rest according to its compatibility rules. Conflicting source routes and overlapping default/hostless fallback rules block conversion because creation order and fallback priority cannot be copied reliably to new resources. Generated route names include a source-identity digest to prevent truncation collisions.
 

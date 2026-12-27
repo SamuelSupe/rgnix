@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" fill="none" role="img" aria-labelledby="title desc">
-  <title id="title">rgnix 2.1 — Agent-Native Traffic &amp; Security Gateway for Kubernetes</title>
-  <desc id="desc">The Agent-Native Kubernetes Traffic &amp; Security Gateway — Guardrailed Shadowing, Auto-Staining, ~60 ns Fast-Path OWASP WAF &amp; Active Honeypot Deception.</desc>
+  <title id="title">rgnix 2.2 — Agent-Native Traffic &amp; Security Gateway for Kubernetes</title>
+  <desc id="desc">The Agent-Native Kubernetes Traffic &amp; Security Gateway — Multi-Gateway Operator, L4 TLS/TCP, Built-in ACME v2, ~60 ns Fast-Path OWASP WAF, Active Honeypot &amp; Embedded Web Console.</desc>
   <rect width="1280" height="440" rx="20" fill="#F3F2EC"/>
   <path d="M44 362H564M44 386H564M44 410H564" stroke="#DDDFD5"/>
   <path d="M48 53H76L94 71H125M76 53L94 35H125" stroke="#087F70" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -9,10 +9,10 @@
   <text x="152" y="58" fill="#4F5E59" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13" letter-spacing="1.4">AGENT-NATIVE TRAFFIC &amp; SECURITY GATEWAY · K8S</text>
   <text x="42" y="182" fill="#152D28" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="750" font-size="108" letter-spacing="-6">rgnix<tspan fill="#EA6A31">.</tspan></text>
   <rect x="386" y="148" width="76" height="32" rx="16" fill="#087F70"/>
-  <text x="424" y="169" text-anchor="middle" fill="#F3F2EC" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="700">v2.1</text>
+  <text x="424" y="169" text-anchor="middle" fill="#F3F2EC" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="700">v2.2</text>
   <text x="48" y="230" fill="#1F3B33" font-family="Inter,Arial,Helvetica,sans-serif" font-size="24" font-weight="650">Traffic &amp; Security Gateway for Kubernetes</text>
-  <text x="48" y="264" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">~60 ns Fast-Path OWASP WAF, Active Honeypot</text>
-  <text x="48" y="290" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">&amp; Guardrailed Agent Shadowing in One Binary.</text>
+  <text x="48" y="264" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">Multi-Gateway Operator, L4/L7, ACME v2, ~60 ns WAF,</text>
+  <text x="48" y="290" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">Active Honeypot &amp; Embedded Web Console in One Binary.</text>
   <rect x="48" y="316" width="68" height="30" rx="15" fill="#DFE7DC"/>
   <text x="82" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">RUST</text>
   <rect x="124" y="316" width="76" height="30" rx="15" fill="#DFE7DC"/>
@@ -43,6 +43,6 @@
   </g>
   <path d="M626 340H1218" stroke="#30453E"/>
   <circle cx="632" cy="376" r="5" fill="#81B598"/>
-  <text x="648" y="381" fill="#C5D5C8" font-family="ui-monospace,Consolas,monospace" font-size="13">SIMD WAF · active honeypot · UDP taint gossip · rgnix mcp · MirrorGuard</text>
-  <text x="48" y="405" fill="#607068" font-family="ui-monospace,Consolas,monospace" font-size="12" letter-spacing="1.1">FAST-PATH WAF · ACTIVE HONEYPOT · GUARDRAILED SHADOWING</text>
+  <text x="648" y="381" fill="#C5D5C8" font-family="ui-monospace,Consolas,monospace" font-size="13">SIMD WAF · Operator · L4 TLS/TCP · ACME v2 · RGL1 gossip · /ui</text>
+  <text x="48" y="405" fill="#607068" font-family="ui-monospace,Consolas,monospace" font-size="12" letter-spacing="1.1">OPERATOR · L4/L7 · ACME V2 · WAF · HONEYPOT · WEB CONSOLE</text>
 </svg>

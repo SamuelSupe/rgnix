@@ -6,9 +6,9 @@ rgnix `v2.x` is Generally Available (GA). Security maintenance follows the suppo
 
 | Release Line | Security Fix Status | Notes |
 | --- | --- | --- |
-| `2.x` (GA) | Active security maintenance | Current `2.N` minor (e.g. `2.1.x`) and previous `2.(N-1)` minor receive security patch releases |
-| `1.x` | Migration window | Upgrade to `2.1.2`; see [Upgrade Guide (2.0)](docs/upgrade-2.0.md) |
-| `< 1.0` | End of life | Unsupported; upgrade to `2.1.2` |
+| `2.x` (GA) | Active security maintenance | Current `2.N` minor (e.g. `2.2.x`) and previous `2.(N-1)` minor receive security patch releases |
+| `1.x` | Migration window | Upgrade to `2.2.0`; see [Upgrade Guide (2.0)](docs/upgrade-2.0.md) |
+| `< 1.0` | End of life | Unsupported; upgrade to `2.2.0` |
 
 ## Reporting a Vulnerability
 

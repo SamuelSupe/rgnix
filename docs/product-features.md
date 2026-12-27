@@ -204,8 +204,8 @@ trace 支持 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT/HEADERS/CERTIFICATE/TIMEOUT/PRO
 
 `rgnix_otlp_traces_exported_total/dropped_total/export_errors_total/retries_total/partial_success_total/pending` 与 logs 指标对应。访问日志 off 不关闭单独启用的 trace。Helm 提供 `otlpTraces.*`、`admin.tokenSecret` 和可信代理配置。
 
-源码已加入预置数据面的 [Gateway API](gateway-api.md)、[迁移工具](migration.md)和[正式发行流水线](releases.md)。Gateway 预览支持 GatewayClass、Gateway、HTTPRoute、GRPCRoute 和 ReferenceGrant；尚未获得上游 conformance 认证，有效插件与策略已使用绑定 UID 的 ConfigMap 检查点持久化；异步写入边界及不支持的字段见兼容说明。
+产品包含 [Gateway API](gateway-api.md)（同时支持单预置 Gateway 与多 Gateway 自动置备 Operator `rgnix operator`）、[迁移工具](migration.md)（`nginx`、`ingress`、`modsec`、`compare`）和[正式发行流水线](releases.md)。Gateway 支持 `GatewayClass`、`Gateway`、`HTTPRoute`、`GRPCRoute`、L4 `TLSRoute`/`TCPRoute`、`ReferenceGrant`、`BackendTLSPolicy`、前端 mTLS、原生 `CORS` 与每规则最多 4 路 `RequestMirror`。独立模式额外提供声明式 `rgnix_cors`、内置零依赖 RFC 8555 ACME v2（`rgnix_acme on`，HTTP-01 / TLS-ALPN-01 / DNS-01）、零外部依赖 `RGL1` 多副本 Gossip 限流（`scope=gossip`）以及挂载在管理端端口的 SHA-256 CSP 嵌入式 Web 控制台 `/ui`（`/v1/topology`）。有效插件与策略通过绑定 UID 的 ConfigMap 检查点持久化；异步写入边界及不支持的字段见兼容说明。
 
-rgnix 支持[代理响应缓存与缓冲](proxy-cache.md)、[可选 HTTP/3](hyper-experimental.md#可选-http3)，以及[正则 location 和受限 rewrite](compatibility.md)。嵌套或命名 location、`map`、`if`、OpenResty Lua 模块和 Gateway 基础设施自动置备仍超出支持范围。
+rgnix 支持[代理响应缓存与缓冲](proxy-cache.md)、[可选 HTTP/3](hyper-experimental.md#可选-http3)，以及[正则 location 和受限 rewrite](compatibility.md)。嵌套或命名 location、`map`、`if` 与 OpenResty Lua 模块仍超出支持范围。
 
 命名空间配额、Service 灰度、镜像、自动回退、管理角色和日志字段策略参见[平台策略及变更管理](platform-policies.zh-CN.md)。

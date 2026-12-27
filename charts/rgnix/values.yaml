@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.1.2"
+  tag: "2.2.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress
@@ -23,7 +23,7 @@ gateway:
           from: Same
   # Optional additional Gateway listener port bindings for multi-port Gateways:
   # - name: http-alt
-  #   protocol: http        # http or https
+  #   protocol: http        # http, https, tls (passthrough), or tcp
   #   port: 8080            # Gateway listener & Service port
   #   containerPort: 8081   # optional; defaults to port
   extraPorts: []

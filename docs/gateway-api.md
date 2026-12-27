@@ -1,22 +1,25 @@
 # Gateway API
 
-This guide covers **rgnix 2.0** with the **Gateway API v1.6.1 standard CRDs**. The optional native `HTTPRoute` retry field requires a CRD schema that includes `spec.rules[].retry`. The v1.6.1 standard schema omits this field. See the [Gateway API support matrix](gateway-conformance.md) for implementation limits and the status of upstream conformance testing.
+This guide covers **rgnix 2.2** with the **Gateway API v1.6.1 standard CRDs** (and Experimental CRDs for `TCPRoute`/`TLSRoute` where needed). The optional native `HTTPRoute` retry field requires a CRD schema that includes `spec.rules[].retry`. The v1.6.1 standard schema omits this field. See the [Gateway API support matrix](gateway-conformance.md) for implementation limits and the status of upstream conformance testing.
 
 ## Deployment model
 
-Each rgnix deployment serves one explicitly bound `namespace/name` Gateway. Helm provisions its Deployment and Service; the controller does not dynamically create infrastructure for arbitrary Gateway objects. Replicas independently watch resources and publish immutable snapshots. A Lease selects the status writer.
+rgnix supports two Kubernetes Gateway deployment models:
+
+1. **Multi-Gateway Auto-Provisioning Operator (`rgnix operator` / Helm `mode=operator`):** Watches `GatewayClass` and `Gateway` objects (cluster-wide or scoped via `--watch-namespace`), exposes `:9090/healthz` and `/readyz`, automatically reconciles owner-referenced per-Gateway `Deployment` and `Service` resources across HTTP/HTTPS/TLS/TCP ports, propagates `spec.infrastructure` labels/annotations while protecting controller-managed labels, and synchronizes `Gateway.status.addresses`.
+2. **Pre-provisioned single-Gateway (`rgnix gateway` / Helm `mode=gateway`):** Each rgnix deployment serves one explicitly bound `namespace/name` Gateway provisioned by Helm. Replicas independently watch resources and publish immutable snapshots, with a Lease selecting the status writer.
 
 The writer preserves other controllers' parent and ancestor entries. It keeps `lastTransitionTime` when the same controller reports an unchanged condition status for the same object, listener or reference. Reconciliation skips the status patch when all managed fields already match.
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.0.0 -n edge --create-namespace \
-  --set mode=gateway --set gateway.className=edge
+  --version 2.2.0 -n edge --create-namespace \
+  --set mode=operator --set gateway.className=rgnix
 kubectl -n edge rollout status deployment/edge
 ```
 
-The chart creates an `edge/edge` Gateway with an HTTP listener on port 80. Apply an HTTPRoute in `edge` referencing that Gateway and an existing Service, or configure `gateway.listeners[].allowedRoutes` to authorize application namespaces. Set `gateway.createClass=false` to reuse a GatewayClass managed outside this Helm release. The [HTTPRoute example](../examples/gateway.yaml) assumes `stable` and `canary` Services on port 80 in `edge`. The chart installs its bundled `RoutePolicy` CRD on first installation. For existing installations, apply the updated CRD explicitly before using new fields.
+Replace `--set mode=operator` with `--set mode=gateway --set gateway.className=edge` to create a single pre-provisioned `edge/edge` Gateway with an HTTP listener on port 80. Apply an HTTPRoute in `edge` referencing that Gateway and an existing Service, or configure `gateway.listeners[].allowedRoutes` to authorize application namespaces. Set `gateway.createClass=false` to reuse a GatewayClass managed outside this Helm release. The [HTTPRoute example](../examples/gateway.yaml) assumes `stable` and `canary` Services on port 80 in `edge`. The chart installs its bundled `RoutePolicy` CRD on first installation. For existing installations, apply the updated CRD explicitly before using new fields.
 
 The equivalent process command is:
 
@@ -33,14 +36,15 @@ External listener ports must match `--http-port` / `--https-port`; socket addres
 | Resource / behavior | Current implementation |
 | --- | --- |
 | GatewayClass | `controllerName: rgnix.io/gateway-controller`; matching classes receive Accepted status; parametersRef is rejected |
-| Gateway | HTTP and terminating HTTPS; multiple hostnames on the two configured ports; hostname-specific listener isolation |
+| Gateway | HTTP, terminating HTTPS (with frontend mTLS via `spec.tls.frontend`), TLS `Passthrough`, and TCP listeners; multi-port bindings (`rgnix operator` / `--gateway-extra-ports`); hostname-specific listener isolation |
 | Listener authorization | Same, All and namespace label Selector; allowed route kinds; parentRef sectionName and port |
 | HTTPRoute | Exact, segment PathPrefix, and bounded linear-time `RegularExpression` path/header/query matches; method matching; native `rule.retry` (`codes`, `attempts`, `backoff`) |
 | Route precedence | Specific hostname, Exact > longest PathPrefix > RegularExpression, method, header/query specificity, creation time, namespace/name and rule order |
 | GRPCRoute | Exact and `RegularExpression` service/method and header matching, case-insensitive recognition of `application/grpc` and `application/grpc+…`, HTTP/2 and h2c, unary and bidirectional streams, trailers |
+| TLSRoute & TCPRoute | L4 TLS SNI passthrough (zero TLS termination, exact & wildcard hostnames, PQC-sized ClientHello support) and raw TCP proxying (`v1`/`v1alpha2` CRD discovery) with weighted backends and `ReferenceGrant` |
 | Backend references | Numeric Service ports, ready/non-terminating IPv4/IPv6 EndpointSlice addresses; Service UID ownership checks |
 | Traffic split | Relative Service weights independent of each Service's endpoint count; zero weight receives no traffic |
-| HTTP filters | RequestHeaderModifier, ResponseHeaderModifier, RequestRedirect, URLRewrite and one RequestMirror; validated literal header values, full/prefix path replacement |
+| HTTP filters | RequestHeaderModifier, ResponseHeaderModifier, declarative `CORS`, RequestRedirect, URLRewrite, and up to 4 `RequestMirror` filters per rule; validated literal header values, full/prefix path replacement |
 | Timeouts | HTTPRoute request and backendRequest transaction deadlines, including continuously streaming responses; zero disables that deadline |
 | Change validation | Management preflight for Gateway, HTTPRoute, GRPCRoute and RoutePolicy. Optional TLS validating admission for selected Gateway, HTTPRoute and GRPCRoute changes |
 | Publication | Optional per-Pod Lease reports and expected-digest/minimum-replica CLI gate |
@@ -154,7 +158,7 @@ The CA object contains `ca.crt`. One Service target per policy is supported; omi
 
 ## Boundaries
 
-No Gateway infrastructure provisioning, addresses override, parametersRef, ListenerSet, TCP/UDP/TLSRoute, frontend TLS client-certificate validation, session persistence, backend-level filters, multiple RequestMirror filters or ExtensionRef. See the full [Gateway API conformance matrix](gateway-conformance.md). Gateway backends use cleartext HTTP/1.1 by default; GRPCRoute and Services declaring `appProtocol: kubernetes.io/h2c` use h2c. A Service declaring `appProtocol: https` requires a usable TLS policy or explicit HTTPS backend annotation; it cannot silently fall back to plaintext. Unsupported fields and filters receive status diagnostics.
+Remaining unsupported Gateway API features are addresses override, `parametersRef`, `ListenerSet`, `UDPRoute`, session persistence, backend-level filters, and `ExtensionRef`. See the full [Gateway API conformance matrix](gateway-conformance.md). Gateway backends use cleartext HTTP/1.1 by default; GRPCRoute and Services declaring `appProtocol: kubernetes.io/h2c` use h2c. A Service declaring `appProtocol: https` requires a usable TLS policy or explicit HTTPS backend annotation; it cannot silently fall back to plaintext. Unsupported fields and filters receive status diagnostics.
 
 The same [application annotations](product-features.md#ingress-应用注解) now apply to HTTPRoute and GRPCRoute, except frontend client-certificate annotations (rejected explicitly). JWT and external authentication resolve same-namespace dependencies; secret/endpoint withdrawal remains effective during plugin recovery. `auth-service` uses the existing HTTP auth-Service contract. With `traffic-policy`, every target and mirror must appear as a same-namespace numeric-port Service backendRef in every affected rule. A zero-weight ref may declare a mirror-only Service; traffic-policy weights govern the primary split. Missing or unauthorized rollout references fail the rule closed. Mirroring uses the existing bounded HTTP mirror implementation; gRPC/WebSocket and oversized streaming bodies are skipped, with counters. Standard RequestMirror uses the same bounded transport; it does not require a duplicate primary backendRef.
 

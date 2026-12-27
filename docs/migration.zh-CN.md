@@ -28,7 +28,26 @@ rgnix migrate ingress -f ingress-and-services.yaml \
 
 接受多文档 YAML、JSON 对象及 Kubernetes List。使用命名端口时输入必须包含对应 Service 清单。数字端口无需访问集群。输出包含一个 GatewayClass、每个输入命名空间一个 Gateway 和相应 HTTPRoute。设置 `--emit-policy-crd` 后，还会按需输出类型化的 [`RoutePolicy`](route-policy.md) 对象。应用这些对象前先安装 RoutePolicy CRD。引用的 Service、Secret 和插件 ConfigMap 仍需单独提供。
 
-可转换的 `ingress-nginx` 注解包括不含捕获变量的 `rewrite-target`、`proxy-body-size`、`proxy-connect/read/send-timeout`、`whitelist-source-range` 和 `ssl-redirect`。转换时会明确提示复核。未知或未映射的安全及认证注解（如 `nginx.ingress.kubernetes.io/auth-url`）会阻止转换，避免无提示地丢失保护。Ingress 通配主机名也会阻止转换，因为 Gateway 通配符可以授权更深层的子域。ImplementationSpecific 将采用 rgnix 的路径段前缀语义，并提示复核。目标 Gateway 绑定已替代类选择，因此移除旧 ingress.class 注解。
+可转换的 `ingress-nginx` 高频注解包括：
+- **重写、正则与跳转**：`rewrite-target`（无捕获组）、`use-regex`、`ssl-redirect` / `force-ssl-redirect`、`permanent-redirect` / `temporal-redirect`
+- **认证与访问控制**：`auth-url` + `auth-response-headers`（转换为 `externalAuth`）、`whitelist-source-range`
+- **限流、并发与超时**：`limit-rps` / `limit-rpm` / `limit-burst-multiplier`、`limit-connections`、`proxy-body-size`、`proxy-connect/read/send-timeout`
+- **声明式 CORS**：`enable-cors`、`cors-allow-origin/methods/headers/credentials`、`cors-expose-headers`、`cors-max-age`（转换为原生 `RoutePolicy.spec.cors` 或 Gateway `CORS` 过滤器）
+- **灰度与会话保持**：`canary` + `canary-weight` / `canary-by-header` / `canary-by-cookie`（同清单内自动合并到主 `HTTPRoute` 的权重与 Header 匹配规则）、`affinity: cookie` + `session-cookie-name`、`load-balance`、`upstream-hash-by`
+- **上游协议、重试与自定义头**：`backend-protocol`（HTTP/HTTPS/GRPC/GRPCS）、`proxy-ssl-name` / `proxy-ssl-secret`、`proxy-next-upstream*`、`proxy-request-buffering`、`custom-headers` / `proxy-set-headers`（解析同清单 ConfigMap）
+- **WAF / ModSecurity**：`enable-modsecurity`、`enable-owasp-core-rules`、`modsecurity-snippet`（自动生成配套 `rgnix.io/v1beta1` `SecurityPolicy` CRD）
+
+## 从 ModSecurity / Coraza 规则迁移至 `SecurityPolicy`
+
+```sh
+rgnix migrate modsec -f crs-custom.conf \
+  --name api-waf --namespace prod \
+  --target-kind HTTPRoute --target-name api-route \
+  --enable-owasp-defaults -o security-policy.yaml > modsec-report.json
+rgnix defense verify -f security-policy.yaml --corpus benign.json --attacks attacks.json
+```
+
+支持解析 `SecRuleEngine`、`SecAction`（`paranoia_level` / `inbound_anomaly_score_threshold`）、`SecRule`（`@rx`/`@pm`/`@contains`/`@streq`/`@beginsWith`/`@endsWith`/`@detectSQLi`/`@detectXSS`/`@ipMatch`）、`SecRuleRemoveById` 与 `SecRuleUpdateTargetById`，自动校验线性时间 Rust 正则并通过 `DefensePolicy` Schema 自检，不支持的 PCRE 回溯语法或响应阶段（phase 3/4）规则将在 JSON 报告中逐行标出。
 
 切流前请对照源部署复核候选清单。转换器处理上述注解，并按兼容性规则报告其余注解。存在冲突的源路由，或默认与无主机名的回退规则重叠时，无法在新资源中可靠复现创建顺序及回退优先级，因此会阻止转换。生成的路由名称含源标识摘要，避免截断后重名。
 

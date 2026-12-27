@@ -10,7 +10,9 @@ rgnix 采用单引擎 Hyper + Tokio 数据面（支持 HTTP/1.1、HTTP/2、HTTP/
 
 rgnix 在 10 种负载中的 6 种取得了更高的吞吐量中位数：16 KiB 静态文件 +60.4%、16 KiB 流式代理 64 并发 +49.3%、1 KiB 热缓存命中 +26.0%、1 KiB 流式代理 256 并发 +21.4%、16 KiB 流式代理 256 并发 +16.0%、16 KiB 缓冲代理 +7.0%；2 B 直接响应（-1.9%）与 RGL `FastRequestPlan` 对比 NGINX `map` 头路由（-1.6%）接近持平；NGINX 1.28.0 在 TLS 1.3 1 KiB（-16.9%）、1 KiB 流式代理 64 并发（-15.2%）、静态文件 P99 及全场景峰值 PSS 上保持领先。10 种 wrk 负载均未通过严格的共享主机重复性门禁。详见[完整 v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)。
 
-### v1.1.0、v2.0.0 与 v2.1.x 数据面演进
+### v1.1.0、v2.0.0、v2.1.x 与 v2.2.0 数据面演进
+
+- **v2.2.0 新子系统热路径与代码瘦身（v2.2.0）：** 经过两轮深度加固与代码精简（v2.2 主模块代码减少 **-46.8%**，`52/52` Z3 形式化证明通过），Release 全量 LTO 微基准中 ACME 校验/密钥生成最高提速 **284.9×**，L4 TLS ClientHello SNI 解析提速 **116.4×**（**9.3 ns/op**，兼容多记录 PQC 长度 ClientHello），声明式 CORS 热路径提速 **66.9×–291×**（**5.01 ns/op**），ModSec 规则迁移提速 **58.7×**（`2.53 ms`），`/v1/topology` 拓扑序列化提速 **30.6×**（`0.22 ms`），Ingress 迁移提速 **6.4×–11.3×**，Gateway L4/mTLS 快照构建提速 **8.5×**。详见 [v2.2.0 发布说明](releases/v2.2.0.md)。
 
 - **Linux `io_uring`（v1.1.0）：** 官方 Linux 发行包内置 `--features io-uring`，为每个单线程 worker 提供独立 `io_uring` 环用于异步文件/缓存/日志 I/O（默认 `--io-uring auto`），并支持可选的 multishot `accept`/`recv`/provided buffer ring/`IORING_OP_SEND_ZC` 网络 I/O（`--io-uring-net auto|on`、`--io-uring-send-zc`），同时保留明文 HTTP/1.1 静态文件 `sendfile` 零拷贝路径。详见 [Hyper 数据面 — Linux `io_uring`](hyper-experimental.md#linux-io-uring)。
 - **无脚本声明式实验与零开销旁路（v2.0.0）：** 采用声明式 `params.json` `rules` 的 Agent 原生流量实验直接在 Rust 原生热路径求值，**零 Wasmtime 实例化与 fuel 开销**；当 `"enabled": false` 或超过 `expires_at` 时，立即跳过请求体预读与策略执行，不对主流量增加额外延迟。详见 [Agent 原生流量实验网关](agent-gateway.md)。

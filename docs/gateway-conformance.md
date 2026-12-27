@@ -6,26 +6,27 @@ rgnix 使用 Gateway API v1.6.1 的标准 CRD。下表记录实现范围、行�
 
 | 能力 | 范围与限制 |
 | --- | --- |
-| `GatewayClass` 与 `Gateway` | 使用 `rgnix.io/gateway-controller`，每个 Deployment 绑定一个预置 Gateway。支持 HTTP 和终止 TLS 的 HTTPS，监听端口须与部署配置匹配。Gateway 至少需要一个可接受的监听器。监听器的 `supportedKinds` 仅报告实际支持且允许的路由类型，未知类型报告 `ResolvedRefs=False` / `InvalidRouteKinds`。`parametersRef` 不受支持。 |
+| `GatewayClass` 与 `Gateway` | 使用 `rgnix.io/gateway-controller`，支持预置单 Gateway 模式与多 Gateway 自动置备 Operator 模式（`rgnix operator`，自动调谐 Deployment/Service、传播 `spec.infrastructure` 标签/注解并同步 `status.addresses`）。支持 HTTP、终止 TLS 的 HTTPS、TLS 透传（`Passthrough`）及 TCP 监听器；支持前端客户端证书校验（`spec.tls.frontend` / `tls.frontendValidation`）及多端口监听（`--gateway-extra-ports`）。 |
 | `HTTPRoute` | 支持域名交集、方法、请求头、查询参数与路径匹配。路径优先级依次为精确、最长段前缀和正则。 |
 | `GRPCRoute` | 支持精确或正则服务名、方法名及请求头匹配，支持 HTTP/2、h2c、双向流及 trailers。 |
+| `TLSRoute` 与 `TCPRoute` | 支持 L4 TLS SNI 透传（不终止 TLS 握手、支持精确与通配主机名）与原始 TCP 代理，支持加权后端、跨命名空间 `ReferenceGrant` 授权及优雅排空。 |
 | 正则匹配 | 使用 Rust `regex`，单条模式为 1–512 字节，有编译和缓存大小上限。 |
-| `ReferenceGrant` | 授权跨命名空间引用 Service 或 TLS Secret。授权变更与撤销会重新评估现有路由。 |
+| `ReferenceGrant` | 授权跨命名空间引用 Service、TLS Secret 或前端 mTLS CA ConfigMap/Secret。授权变更与撤销会重新评估现有路由。 |
 | `BackendTLSPolicy` | 验证上游主机名，支持同命名空间 CA ConfigMap/Secret、系统信任库、上游 PQC 策略及按 TLS 策略隔离连接池。 |
-| HTTP 过滤器 | 支持请求和响应头修改、重定向、URL 重写和每条规则一个镜像。镜像正文上限 64 KiB，发送期限 500 ms。 |
+| HTTP 过滤器 | 支持请求和响应头修改、声明式 `CORS`、重定向、URL 重写和每条规则最多 4 个 `RequestMirror` 过滤器。镜像正文上限 64 KiB，发送期限 500 ms。 |
 | 超时与重试 | `HTTPRoute` 支持 `request` 与 `backendRequest` 总期限。默认不重试。原生 `retry.codes`、`attempts` 和 `backoff` 需要包含 `rules[].retry` 的 CRD，v1.6.1 标准 CRD 不含此字段。重试受请求可重放性、后端范围与期限约束。 |
 | `RoutePolicy` | rgnix 扩展 CRD（`rgnix.io/v1beta1`，兼容双服务已弃用的 `v1alpha1`）在同一命名空间为单个 HTTPRoute 或 GRPCRoute 附加策略。旧策略优先，检查 `status.ancestors` 获取结果。 |
 
 HTTPS 监听器指定域名时，引用的证书须覆盖该域名。监听器无法加载证书时，仍会报告已获准绑定的路由数量和路由引用的解析状态，监听器保持 `Programmed=False`。
 
-`parentRef.port` 可选择已配置的 HTTP 或 HTTPS 端口。上游 `HTTPRouteListenerPortMatching` 用例要求同一 Gateway 同时绑定多个 HTTP 端口，超出当前部署模型。
+`parentRef.port` 可选择已配置的 HTTP/HTTPS/TLS/TCP 端口；通过 `rgnix operator`（或 `--gateway-extra-ports`）可自动为同一 Gateway 绑定多个端口（如 `80` + `8080` + `443` + `8443`）。
 
-当前范围之外的能力包括自动置备 Gateway 基础设施、任意监听端口、`ListenerSet`、`TCPRoute`、`TLSRoute`、`UDPRoute`、前端 TLS 客户端证书校验、`ExtensionRef`、后端级过滤器、标准会话持久性字段，以及同一规则中的多个 `RequestMirror` 过滤器。部署、超时和授权细节见 [Gateway API 部署指南](gateway-api.md)。
+当前范围之外的能力包括 `ListenerSet`、`UDPRoute`、`ExtensionRef`、后端级过滤器及标准会话持久性字段。部署、超时和授权细节见 [Gateway API 部署指南](gateway-api.md)。
 
 ## 验证行为与上游 Conformance Suite { #running-the-behavioral-gateway-harness }
 
-1. **仓库内多节点行为门禁**：[v2.0.0 发行工作流](https://github.com/SamuelSupe/rgnix/actions/runs/51630713408)在 kind 多节点集群运行 Gateway 行为门禁（`scripts/gateway_e2e.py`）。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。
-2. **上游 Gateway API v1.6.1 Conformance Suite 集成**：仓库内置了锁定到 `sigs.k8s.io/gateway-api/conformance v1.6.1` 的 Go 测试套件（[`tests/gateway-conformance/`](../tests/gateway-conformance/conformance_test.go)）及包装脚本（[`scripts/gateway_conformance.py`](../scripts/gateway_conformance.py)），支持 `GATEWAY-HTTP` 与 `GATEWAY-GRPC` Profile 并输出标准 YAML `ConformanceReport`：
+1. **仓库内多节点行为门禁**：[v2.2.0 发行工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.2.0+event%3Apush)在 kind 多节点集群运行 Gateway 行为门禁（`scripts/gateway_e2e.py`）。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。
+2. **上游 Gateway API v1.6.1 Conformance Suite 集成**：仓库内置了锁定到 `sigs.k8s.io/gateway-api/conformance v1.6.1` 的 Go 测试套件（[`tests/gateway-conformance/`](../tests/gateway-conformance/conformance_test.go)）及包装脚本（[`scripts/gateway_conformance.py`](../scripts/gateway_conformance.py)），支持 `GATEWAY-HTTP` 与 `GATEWAY-GRPC` Profile 并输出标准 YAML `ConformanceReport`。在 v2.2.0 基于 `rgnix operator` 的真机集群验证中，`HTTPRouteSimpleSameNamespace`、`HTTPRouteRequestMirror`、`HTTPRouteRequestMultipleMirrors`、`HTTPRouteRequestPercentageMirror`、`GatewayInfrastructure`、`GatewayFrontendClientCertificateValidation` 与 `TLSRouteSimpleSameNamespace` 全部通过（**7/7**）；`HTTPRouteCORS` 通过 **13/17** 项子测试（其余 4 项属于上游组合 `allowOrigins: ["*"]` 与 `allowCredentials: true` 的 `cors-wildcard-methods-headers` 路由，被 rgnix 按 CWE-942 刻意 fail-closed 拦截）：
 
 ```sh
 # 离线校验 Conformance Profile 与特性清单（无需 Kubernetes 集群）

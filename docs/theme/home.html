@@ -31,10 +31,10 @@
        "~60 ns 零分配 SIMD OWASP WAF、内置诱饵包、双作用域污点 Gossip 与独立 SecurityPolicy CRD。", "~60 ns zero-alloc SIMD OWASP WAF, decoy packs, dual-scope taint gossip & SecurityPolicy CRD."),
       ("cpu-24", "agent-gateway/", "Agent 原生流量实验", "Agent-Native Gateway",
        "全流量自动染色、声明式镜像验证、MCP 门禁与硬护栏灰度。", "Auto-staining, guardrailed shadowing, MCP verification gates & safe delivery."),
-      ("share-android-24", "gateway-api/", "Kubernetes Gateway API", "Gateway API",
-       "部署网关，挂载 RoutePolicy 与 SecurityPolicy 治理流量与安全。", "Deploy a Gateway and attach typed RoutePolicy & SecurityPolicy CRDs."),
-      ("terminal-24", "install-binary/", "安装与快速上手", "Installation",
-       "安装 v2.1 Linux 二进制、Helm Chart 或双 AI Agent 插件。", "Install the v2.1 Linux binary, Helm chart, or AI Agent plugins.")
+      ("share-android-24", "gateway-api/", "Kubernetes Gateway API 与 Operator", "Gateway API & Operator",
+       "多 Gateway 自动编排、L4 TLSRoute/TCPRoute、前端 mTLS、CORS、多目标镜像与 CRD 治理。", "Multi-Gateway Operator, L4 TLSRoute/TCPRoute, frontend mTLS, CORS & multi-mirror."),
+      ("terminal-24", "install-binary/", "安装、ACME 与控制台", "Installation & v2.2",
+       "安装 v2.2 Linux 二进制、Helm Operator/Gateway、内置 ACME v2、/ui 控制台与双 AI Agent 插件。", "Install v2.2 Linux binaries, Helm Operator/Gateway, built-in ACME v2, /ui console & AI Agent plugins.")
     ] %}
     <nav class="guides" aria-label="{{ '使用指南' if zh else 'Guides' }}">
       {% for icon, url, title_zh, title, text_zh, text in guides %}

@@ -1,6 +1,6 @@
 INHERIT: mkdocs.yml
 site_name: rgnix 文档
-site_description: 面向软件自主演进的 K8s 流量与安全网关：全流量自动染色、零风险镜像验证、~60 ns 内建高速 OWASP WAF 与主动蜜罐诱捕。
+site_description: 面向软件自主演进的 K8s 流量与安全网关：多 Gateway Operator、L4/L7 Gateway API、内置 ACME v2、~60 ns 高速 OWASP WAF、主动蜜罐与嵌入式 Web 控制台。
 site_url: https://samuelsupe.github.io/rgnix/zh/
 site_dir: dist/docs/zh
 theme:
@@ -59,6 +59,7 @@ nav:
       - 性能与复现: performance.md
       - PGO 构建: pgo.md
   - 版本发布:
+      - v2.2.0: releases/v2.2.0.md
       - v2.1.2: releases/v2.1.2.md
       - v2.1.1: releases/v2.1.1.md
       - v2.1.0: releases/v2.1.0.md

@@ -6,26 +6,27 @@ rgnix uses the Gateway API v1.6.1 Standard CRDs. This page covers supported feat
 
 | Feature | Scope and limitations |
 | --- | --- |
-| `GatewayClass` and `Gateway` | Use `rgnix.io/gateway-controller`. Each Deployment binds to one pre-provisioned Gateway. HTTP and TLS-terminating HTTPS listener ports must match the deployment configuration. At least one listener must be accepted. Listener `supportedKinds` lists only supported and permitted route kinds. Unknown kinds produce `ResolvedRefs=False` / `InvalidRouteKinds`. No `parametersRef` support. |
+| `GatewayClass` and `Gateway` | Use `rgnix.io/gateway-controller`. Supports both pre-provisioned single-Gateway mode and multi-Gateway auto-provisioning Operator mode (`rgnix operator`, reconciling Deployment/Service, propagating `spec.infrastructure` labels/annotations, and syncing `status.addresses`). Supports HTTP, TLS-terminating HTTPS, TLS passthrough (`Passthrough`), and TCP listeners, frontend client certificate validation (`spec.tls.frontend` / `tls.frontendValidation`), and multi-port listeners (`--gateway-extra-ports`). |
 | `HTTPRoute` | Hostname intersection, method, header, query parameter and path matches. Path precedence is exact, longest segment prefix, then regex. |
 | `GRPCRoute` | Exact or regex service, method and header matching, HTTP/2, h2c, bidirectional streaming and trailers. |
+| `TLSRoute` and `TCPRoute` | L4 TLS SNI passthrough (without TLS termination; exact and wildcard hostnames) and raw TCP proxying with weighted backends, cross-namespace `ReferenceGrant`, and graceful drain. |
 | Regex matching | Rust `regex` patterns of 1–512 bytes each, with limits on compiled size and cache size. |
-| `ReferenceGrant` | Authorizes cross-namespace Service and TLS Secret references. Changes and revocations trigger reevaluation of existing routes. |
+| `ReferenceGrant` | Authorizes cross-namespace Service, TLS Secret, and frontend mTLS CA ConfigMap/Secret references. Changes and revocations trigger reevaluation of existing routes. |
 | `BackendTLSPolicy` | Upstream hostname verification, same-namespace CA ConfigMap or Secret, system trust store, upstream PQC policy and separate connection pools per TLS policy. |
-| HTTP filters | Request and response header modification, redirects, URL rewrites and one mirror per rule. Mirror bodies are limited to 64 KiB with a 500 ms send deadline. |
+| HTTP filters | Request and response header modification, declarative `CORS`, redirects, URL rewrites, and up to 4 `RequestMirror` filters per rule. Mirror bodies are limited to 64 KiB with a 500 ms send deadline. |
 | Timeouts and retries | `HTTPRoute` supports overall `request` and `backendRequest` deadlines. Retries are off by default. Native `retry.codes`, `attempts` and `backoff` require a CRD with `rules[].retry`, which the v1.6.1 Standard CRDs omit. Request replayability, backend scope and deadlines constrain retries. |
 | `RoutePolicy` | This rgnix extension CRD (`rgnix.io/v1beta1`, also serving the deprecated `v1alpha1`) attaches a policy to one HTTPRoute or GRPCRoute in the same namespace. The oldest policy wins. Check `status.ancestors` for the result. |
 
 When an HTTPS listener specifies a hostname, its certificate must cover that name. If the certificate fails to load, the listener stays `Programmed=False` but still reports the number of permitted route attachments and the resolution status of route references.
 
-`parentRef.port` selects a configured HTTP or HTTPS port. The upstream `HTTPRouteListenerPortMatching` test requires multiple HTTP ports on a single Gateway, outside the current deployment model.
+`parentRef.port` selects any configured HTTP/HTTPS/TLS/TCP port; `rgnix operator` (or `--gateway-extra-ports`) binds multiple listener ports (e.g., `80` + `8080` + `443` + `8443`) on a single Gateway.
 
-Other unsupported features include automatic Gateway infrastructure provisioning, arbitrary listener ports, `ListenerSet`, `TCPRoute`, `TLSRoute`, `UDPRoute`, frontend TLS client certificate verification, `ExtensionRef`, backend-level filters, standard session persistence fields and multiple `RequestMirror` filters on one rule. See the [Gateway API deployment guide](gateway-api.md) for deployment, timeout and authorization details.
+Other unsupported features remain `ListenerSet`, `UDPRoute`, `ExtensionRef`, backend-level filters, and standard session persistence fields. See the [Gateway API deployment guide](gateway-api.md) for deployment, timeout and authorization details.
 
 ## Behavioral checks and upstream conformance { #running-the-behavioral-gateway-harness }
 
-1. **Multi-node behavior checks.** The [v2.0.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/runs/51630713408) runs `scripts/gateway_e2e.py` on a multi-node kind cluster. See [Production readiness](production-readiness.md) for images, namespaces and checks.
-2. **Gateway API v1.6.1 conformance suite.** The repository includes a [Go test suite](../tests/gateway-conformance/conformance_test.go) pinned to `sigs.k8s.io/gateway-api/conformance v1.6.1` and a [wrapper script](../scripts/gateway_conformance.py). They support the `GATEWAY-HTTP` and `GATEWAY-GRPC` profiles and generate a standard YAML `ConformanceReport`.
+1. **Multi-node behavior checks.** The [v2.2.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.2.0+event%3Apush) runs `scripts/gateway_e2e.py` on a multi-node kind cluster. See [Production readiness](production-readiness.md) for images, namespaces and checks.
+2. **Gateway API v1.6.1 conformance suite.** The repository includes a [Go test suite](../tests/gateway-conformance/conformance_test.go) pinned to `sigs.k8s.io/gateway-api/conformance v1.6.1` and a [wrapper script](../scripts/gateway_conformance.py). They support the `GATEWAY-HTTP` and `GATEWAY-GRPC` profiles and generate a standard YAML `ConformanceReport`. In v2.2.0 live cluster validation against `rgnix operator`, `HTTPRouteSimpleSameNamespace`, `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`, `HTTPRouteRequestPercentageMirror`, `GatewayInfrastructure`, `GatewayFrontendClientCertificateValidation`, and `TLSRouteSimpleSameNamespace` passed (**7/7**); `HTTPRouteCORS` passed **13/17** subtests (the remaining 4 belong to upstream's `cors-wildcard-methods-headers` route combining `allowOrigins: ["*"]` with `allowCredentials: true`, intentionally rejected fail-closed per CWE-942).
 
 ```sh
 # Validate profiles and features offline without a Kubernetes cluster

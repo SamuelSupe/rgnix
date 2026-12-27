@@ -1,22 +1,25 @@
 # Gateway API
 
-本指南适用于 **rgnix 2.0** 和 **Gateway API v1.6.1 标准 CRD**。要使用可选的原生 `HTTPRoute` 重试，已安装的 CRD 模式必须包含 `spec.rules[].retry`。v1.6.1 标准模式未提供此字段。实现限制和上游一致性测试状态见 [Gateway API 支持矩阵](gateway-conformance.md)。
+本指南适用于 **rgnix 2.2** 和 **Gateway API v1.6.1 标准 CRD**（如需 `TCPRoute`/`TLSRoute` 可配合 Experimental CRD）。要使用可选的原生 `HTTPRoute` 重试，已安装的 CRD 模式必须包含 `spec.rules[].retry`。v1.6.1 标准模式未提供此字段。实现限制和上游一致性测试状态见 [Gateway API 支持矩阵](gateway-conformance.md)。
 
 ## 部署模型
 
-每个 rgnix 部署仅服务一个通过 `namespace/name` 显式绑定的 Gateway。Helm 创建 Deployment 和 Service，控制器不会为任意 Gateway 动态创建基础设施。各副本独立监听资源并发布不可变快照，通过 Lease 选出负责写入状态的副本。
+rgnix 支持两种 Kubernetes Gateway 部署模型：
+
+1. **多 Gateway 自动置备 Operator 模式（`rgnix operator` / Helm `mode=operator`）：** 监听 `GatewayClass` 与 `Gateway`（支持全集群或 `--watch-namespace` 命名空间隔离），在 `:9090/healthz` 与 `/readyz` 提供探针，自动调谐带 `OwnerReference` 的每 Gateway `Deployment` 与 `Service`（覆盖 HTTP/HTTPS/TLS/TCP 多端口），传播 `spec.infrastructure` 标签与注解并保护受管标签，同时统一同步 `Gateway.status.addresses`。
+2. **单预置 Gateway 模式（`rgnix gateway` / Helm `mode=gateway`）：** 每个 rgnix 部署仅服务一个通过 `namespace/name` 显式绑定的 Gateway（由 Helm 预置 Deployment 和 Service）。各副本独立监听资源并发布不可变快照，通过 Lease 选出负责写入状态的副本。
 
 写入时保留其他控制器的父级和祖先条目。同一控制器对同一对象、监听器或引用报告的条件状态不变时，保留 `lastTransitionTime`。所有受管字段都相符时跳过状态补丁。
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.0.0 -n edge --create-namespace \
-  --set mode=gateway --set gateway.className=edge
+  --version 2.2.0 -n edge --create-namespace \
+  --set mode=operator --set gateway.className=rgnix
 kubectl -n edge rollout status deployment/edge
 ```
 
-Chart 创建 `edge/edge` Gateway，在 80 端口监听 HTTP。可在 `edge` 中应用引用此 Gateway 和已有 Service 的 HTTPRoute，或通过 `gateway.listeners[].allowedRoutes` 授权应用命名空间。设置 `gateway.createClass=false` 可复用其他 Helm 发布或外部管理的 GatewayClass。[HTTPRoute 示例](../examples/gateway.yaml)假定 `edge` 中的 `stable` 和 `canary` 两个 Service 均使用 80 端口。首次安装时，Chart 会安装自带的 `RoutePolicy` CRD。已有部署在使用新增字段前需显式应用更新后的 CRD。
+将 `--set mode=operator` 改为 `--set mode=gateway --set gateway.className=edge`，则创建单个预置 `edge/edge` Gateway（80 端口 HTTP）。可在 `edge` 中应用引用此 Gateway 和已有 Service 的 HTTPRoute，或通过 `gateway.listeners[].allowedRoutes` 授权应用命名空间。设置 `gateway.createClass=false` 可复用其他 Helm 发布或外部管理的 GatewayClass。[HTTPRoute 示例](../examples/gateway.yaml)假定 `edge` 中的 `stable` 和 `canary` 两个 Service 均使用 80 端口。首次安装时，Chart 会安装自带的 `RoutePolicy` CRD。已有部署在使用新增字段前需显式应用更新后的 CRD。
 
 等效的进程启动命令如下。
 
@@ -33,14 +36,15 @@ rgnix gateway --gateway edge/edge --publish-service edge/edge \
 | 资源或行为 | 当前实现 |
 | --- | --- |
 | GatewayClass | `controllerName: rgnix.io/gateway-controller`，匹配的类获得 Accepted 状态，拒绝 parametersRef |
-| Gateway | HTTP 和终止 TLS 的 HTTPS。两个已配置端口可共用多个主机名，监听器按主机名隔离 |
+| Gateway | HTTP、终止 TLS 的 HTTPS（支持 `spec.tls.frontend` 前端 mTLS）、TLS `Passthrough` 与 TCP 监听器；支持 `rgnix operator` / `--gateway-extra-ports` 多端口监听与按主机名隔离 |
 | 监听器授权 | Same、All、命名空间标签 Selector、允许的路由类型、parentRef 的 sectionName 和 port |
 | HTTPRoute | Exact、按段匹配的 PathPrefix、有界线性时间 `RegularExpression` 路径、头字段及查询匹配，方法匹配，原生 `rule.retry`（`codes`、`attempts`、`backoff`） |
 | 路由优先级 | 具体主机名、Exact > 最长 PathPrefix > RegularExpression、方法、头与查询条件的具体程度、创建时间、命名空间/名称及规则顺序 |
 | GRPCRoute | 服务、方法和头字段支持 Exact 与 `RegularExpression`。识别 `application/grpc` 和 `application/grpc+…` 时不区分大小写。支持 HTTP/2、h2c、一元调用、双向流及尾部字段 |
+| TLSRoute 与 TCPRoute | L4 TLS SNI 透传（不终止 TLS、精确与通配主机名、兼容 PQC 长度 ClientHello）与原始 TCP 代理（自动发现 `v1`/`v1alpha2` CRD），支持加权后端与跨命名空间 `ReferenceGrant` |
 | 后端引用 | 数字 Service 端口，已就绪且未终止的 IPv4/IPv6 EndpointSlice 地址，Service UID 归属校验 |
 | 分流 | 按 Service 相对权重分配，与各自的端点数量无关。零权重不分配流量 |
-| HTTP 过滤器 | RequestHeaderModifier、ResponseHeaderModifier、RequestRedirect、URLRewrite 及一个 RequestMirror。校验头字段字面值，支持完整路径或前缀替换 |
+| HTTP 过滤器 | RequestHeaderModifier、ResponseHeaderModifier、声明式 `CORS`、RequestRedirect、URLRewrite 及每条规则最多 4 个 `RequestMirror`。校验头字段字面值，支持完整路径或前缀替换 |
 | 超时 | HTTPRoute 的 request 与 backendRequest 事务时限覆盖持续流式响应。零值关闭相应时限 |
 | 变更校验 | 管理端预检 Gateway、HTTPRoute、GRPCRoute 和 RoutePolicy。可为选定的 Gateway、HTTPRoute、GRPCRoute 变更启用 TLS 准入校验 |
 | 发布 | 可选的逐 Pod Lease 报告及 CLI 预期摘要和最小副本数门禁 |
@@ -154,7 +158,7 @@ CA 对象需包含 `ca.crt`。每条策略仅支持一个 Service 目标，省�
 
 ## 功能边界
 
-不支持自动创建 Gateway 基础设施、覆盖 addresses、parametersRef、ListenerSet、TCP/UDP/TLSRoute、前端 TLS 客户端证书校验、会话保持、后端级过滤器、多个 RequestMirror 或 ExtensionRef。详见 [Gateway API 支持矩阵](gateway-conformance.md)。Gateway 后端默认使用明文 HTTP/1.1。GRPCRoute 和声明 `appProtocol: kubernetes.io/h2c` 的 Service 使用 h2c。声明 `appProtocol: https` 的 Service 必须有可用的 TLS 策略或显式 HTTPS 后端注解，不能静默回退到明文。不支持的字段及过滤器会通过状态报告诊断信息。
+当前仍不支持的 Gateway API 特性包括覆盖 addresses、`parametersRef`、`ListenerSet`、`UDPRoute`、会话保持、后端级过滤器与 `ExtensionRef`。详见 [Gateway API 支持矩阵](gateway-conformance.md)。Gateway 后端默认使用明文 HTTP/1.1。GRPCRoute 和声明 `appProtocol: kubernetes.io/h2c` 的 Service 使用 h2c。声明 `appProtocol: https` 的 Service 必须有可用的 TLS 策略或显式 HTTPS 后端注解，不能静默回退到明文。不支持的字段及过滤器会通过状态报告诊断信息。
 
 除明确拒绝的前端客户端证书注解外，HTTPRoute 和 GRPCRoute 也支持相同的[应用注解](product-features.md#ingress-应用注解)。JWT 和外部认证解析同命名空间依赖，恢复插件时撤销 Secret 或端点仍会生效。`auth-service` 遵循已有的 HTTP 认证 Service 契约。使用 `traffic-policy` 时，每条受影响的规则都必须通过同命名空间、数字端口的 Service backendRef 声明所有目标和镜像。仅供镜像的 Service 可设为零权重。主流量按 traffic-policy 的权重分配。发布引用缺失或未授权时，规则拒绝请求。镜像沿用有界 HTTP 实现，跳过并统计 gRPC、WebSocket 和超大流式请求体。标准 RequestMirror 使用相同的有界传输，无需重复声明主 backendRef。
 
