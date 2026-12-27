@@ -133,6 +133,31 @@ enum Command {
         #[command(subcommand)]
         command: rgnix::migration::Command,
     },
+    /// Run the multi-Gateway auto-provisioning Operator (provisions Deployment & Service per Gateway).
+    Operator {
+        /// Restrict Gateway watches to these namespaces; omit to watch all namespaces.
+        #[arg(long = "watch-namespace")]
+        watch_namespaces: Vec<String>,
+        /// Container image for provisioned rgnix data-plane Deployments.
+        #[arg(long, env = "RGNIX_DATA_PLANE_IMAGE")]
+        data_plane_image: Option<String>,
+        /// ServiceAccount name attached to provisioned data-plane Pods.
+        #[arg(
+            long,
+            default_value = "rgnix",
+            env = "RGNIX_DATA_PLANE_SERVICE_ACCOUNT"
+        )]
+        service_account: String,
+        /// Replicas for each provisioned Gateway data-plane Deployment.
+        #[arg(long, default_value_t = 2)]
+        replicas: i32,
+        /// Kubernetes Service type for provisioned Gateways (LoadBalancer, ClusterIP, NodePort).
+        #[arg(long, default_value = "LoadBalancer")]
+        service_type: String,
+        /// Admin port exposed by provisioned data-plane Pods.
+        #[arg(long, default_value_t = 9090)]
+        admin_port: u16,
+    },
     /// Run a pre-provisioned Gateway API data plane bound to namespace/name.
     Gateway {
         #[arg(long)]
@@ -141,8 +166,8 @@ enum Command {
         http_port: u16,
         #[arg(long, default_value_t = 443)]
         https_port: u16,
-        /// Additional Gateway listener bindings: `http:<ext_port>[=<listen_addr_or_port>]` or
-        /// `https:<ext_port>[=<listen_addr_or_port>]` (repeatable or comma-separated).
+        /// Additional Gateway listener bindings: `http|https|tls|tcp:<ext_port>[=<listen_addr_or_port>]`
+        /// (repeatable or comma-separated).
         #[arg(long = "gateway-extra-ports", value_delimiter = ',')]
         extra_ports: Vec<String>,
         #[command(flatten)]
@@ -584,6 +609,35 @@ fn main() -> Result<()> {
         Command::Wait(options) => options.run(),
         Command::Xdp { command } => rgnix::xdp::run(command),
         Command::Migrate { command } => rgnix::migration::run(command),
+        Command::Operator {
+            watch_namespaces,
+            data_plane_image,
+            service_account,
+            replicas,
+            service_type,
+            admin_port,
+        } => {
+            let mut opts = rgnix::gateway::operator::OperatorOptions {
+                watch_namespaces,
+                service_account,
+                replicas,
+                service_type,
+                admin_port,
+                ..Default::default()
+            };
+            if let Some(img) = data_plane_image {
+                opts.data_plane_image = img;
+            }
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    let _ = shut_tx.send(true);
+                });
+                rgnix::gateway::operator::run(opts, shut_rx).await
+            })
+        }
         Command::Gateway {
             gateway,
             http_port,
@@ -605,7 +659,7 @@ fn main() -> Result<()> {
                 publish_service,
                 &common.watch_namespaces,
             )?;
-            let (listeners, gateway_ports) =
+            let (listeners, gateway_ports, l4_ports) =
                 build_gateway_listeners(&common, http_port, https_port, &extra_ports)?;
             let identity = common.identity();
             let cache_zone = common.cache_zone()?;
@@ -632,6 +686,7 @@ fn main() -> Result<()> {
             };
             let mut initial = RuntimeSnapshot::empty(listeners);
             initial.gateway_ports = gateway_ports;
+            initial.l4_ports = l4_ports;
             runtime::serve(
                 initial,
                 Arc::new(Compiler::for_runtime(common.limits.max_plugin_instances)?),
@@ -1425,34 +1480,42 @@ fn validate_gateway_identity(
     Ok(())
 }
 
+enum ExtraPortKind {
+    Http,
+    Https,
+    TlsPassthrough,
+    Tcp,
+}
+
 fn parse_gateway_extra_port(
     raw: &str,
     http_listen: SocketAddr,
     https_listen: SocketAddr,
-) -> Result<(bool, u16, SocketAddr)> {
+) -> Result<(ExtraPortKind, u16, SocketAddr)> {
     let raw = raw.trim();
     let (lhs, rhs) = match raw.split_once('=') {
         Some((l, r)) => (l.trim(), Some(r.trim())),
         None => (raw, None),
     };
-    let (proto, port_str) = lhs.split_once(':').context(
-        "gateway extra port must be http:<port>[=<addr_or_port>] or https:<port>[=<addr_or_port>]",
-    )?;
-    let tls = match proto.to_ascii_lowercase().as_str() {
-        "http" => false,
-        "https" => true,
+    let (proto, port_str) = lhs
+        .split_once(':')
+        .context("gateway extra port must be http|https|tls|tcp:<port>[=<addr_or_port>]")?;
+    let kind = match proto.to_ascii_lowercase().as_str() {
+        "http" => ExtraPortKind::Http,
+        "https" => ExtraPortKind::Https,
+        "tls" => ExtraPortKind::TlsPassthrough,
+        "tcp" => ExtraPortKind::Tcp,
         other => anyhow::bail!(
-            "unsupported gateway extra port protocol {other:?}; expected http or https"
+            "unsupported gateway extra port protocol {other:?}; expected http, https, tls, or tcp"
         ),
     };
     let ext_port: u16 = port_str
         .parse()
         .with_context(|| format!("invalid external port {port_str:?}"))?;
     anyhow::ensure!(ext_port > 0, "gateway extra external port must be nonzero");
-    let default_ip = if tls {
-        https_listen.ip()
-    } else {
-        http_listen.ip()
+    let default_ip = match kind {
+        ExtraPortKind::Https | ExtraPortKind::TlsPassthrough => https_listen.ip(),
+        ExtraPortKind::Http | ExtraPortKind::Tcp => http_listen.ip(),
     };
     let bind_addr = match rhs {
         None => SocketAddr::new(default_ip, ext_port),
@@ -1469,17 +1532,18 @@ fn parse_gateway_extra_port(
             }
         }
     };
-    Ok((tls, ext_port, bind_addr))
+    Ok((kind, ext_port, bind_addr))
 }
 
 type GatewayPortMap = std::collections::BTreeMap<(bool, u16), SocketAddr>;
+type GatewayL4PortMap = std::collections::BTreeMap<(rgnix::proxy::l4::L4Mode, u16), SocketAddr>;
 
 fn build_gateway_listeners(
     common: &ControllerArgs,
     http_port: u16,
     https_port: u16,
     extra_ports: &[String],
-) -> Result<(Vec<Listener>, GatewayPortMap)> {
+) -> Result<(Vec<Listener>, GatewayPortMap, GatewayL4PortMap)> {
     anyhow::ensure!(
         http_port > 0
             && https_port > 0
@@ -1489,6 +1553,7 @@ fn build_gateway_listeners(
     );
     let mut listeners = common.listeners(true);
     let mut gateway_ports = std::collections::BTreeMap::new();
+    let mut l4_ports = std::collections::BTreeMap::new();
     let mut used_external_ports = std::collections::BTreeSet::from([http_port, https_port]);
     let mut used_bind_addrs =
         std::collections::BTreeSet::from([common.http_listen, common.https_listen]);
@@ -1497,7 +1562,7 @@ fn build_gateway_listeners(
         gateway_ports.insert((true, https_port), common.https_listen);
     }
     for entry in extra_ports {
-        let (tls, ext_port, bind_addr) =
+        let (kind, ext_port, bind_addr) =
             parse_gateway_extra_port(entry, common.http_listen, common.https_listen)?;
         anyhow::ensure!(
             used_external_ports.insert(ext_port),
@@ -1507,17 +1572,31 @@ fn build_gateway_listeners(
             used_bind_addrs.insert(bind_addr),
             "duplicate Gateway listen address {bind_addr}"
         );
-        gateway_ports.insert((tls, ext_port), bind_addr);
-        listeners.push(Listener {
-            address: bind_addr,
-            tls,
-            http2: true,
-            proxy_protocol: common.forwarding.proxy_protocol,
-            proxy_trusted: common.forwarding.trusted_proxy.clone(),
-            tls_policy: Default::default(),
-        });
+        match kind {
+            ExtraPortKind::Http | ExtraPortKind::Https => {
+                let tls = matches!(kind, ExtraPortKind::Https);
+                gateway_ports.insert((tls, ext_port), bind_addr);
+                listeners.push(Listener {
+                    address: bind_addr,
+                    tls,
+                    http2: true,
+                    proxy_protocol: common.forwarding.proxy_protocol,
+                    proxy_trusted: common.forwarding.trusted_proxy.clone(),
+                    tls_policy: Default::default(),
+                });
+            }
+            ExtraPortKind::TlsPassthrough => {
+                l4_ports.insert(
+                    (rgnix::proxy::l4::L4Mode::TlsPassthrough, ext_port),
+                    bind_addr,
+                );
+            }
+            ExtraPortKind::Tcp => {
+                l4_ports.insert((rgnix::proxy::l4::L4Mode::Tcp, ext_port), bind_addr);
+            }
+        }
     }
-    Ok((listeners, gateway_ports))
+    Ok((listeners, gateway_ports, l4_ports))
 }
 
 #[cfg(test)]
@@ -1564,14 +1643,32 @@ mod tests {
             "namespaces must remain strict DNS labels"
         );
 
-        let (listeners, map) =
+        let (listeners, map, l4_map) =
             build_gateway_listeners(&common, http_port, https_port, &extra_ports).unwrap();
         assert_eq!(listeners.len(), 5);
+        assert!(l4_map.is_empty());
         assert_eq!(map.get(&(false, 80)), Some(&"[::]:8080".parse().unwrap()));
         assert_eq!(map.get(&(true, 443)), Some(&"[::]:8443".parse().unwrap()));
         assert_eq!(map.get(&(false, 8080)), Some(&"[::]:8081".parse().unwrap()));
         assert_eq!(map.get(&(true, 8443)), Some(&"[::]:8444".parse().unwrap()));
         assert_eq!(map.get(&(false, 9080)), Some(&"[::]:9080".parse().unwrap()));
+
+        // Verify L4 tls/tcp extra-port bindings.
+        let (_, _, l4_ports) = build_gateway_listeners(
+            &common,
+            80,
+            443,
+            &["tls:9443=19443".into(), "tcp:5432=15432".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            l4_ports.get(&(rgnix::proxy::l4::L4Mode::TlsPassthrough, 9443)),
+            Some(&"[::]:19443".parse().unwrap())
+        );
+        assert_eq!(
+            l4_ports.get(&(rgnix::proxy::l4::L4Mode::Tcp, 5432)),
+            Some(&"[::]:15432".parse().unwrap())
+        );
 
         // Colliding external port or bind address must be rejected.
         assert!(build_gateway_listeners(&common, 80, 443, &["http:80=8081".into()]).is_err());

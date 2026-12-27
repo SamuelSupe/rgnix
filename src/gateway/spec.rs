@@ -113,6 +113,7 @@ pub struct Filter {
     pub request_redirect: Option<Redirect>,
     pub url_rewrite: Option<Rewrite>,
     pub request_mirror: Option<Mirror>,
+    pub cors: Option<crate::cors::CorsPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -134,10 +135,15 @@ impl Rule {
     pub fn mirror(&self) -> Option<&Mirror> {
         self.filters.iter().find_map(|f| f.request_mirror.as_ref())
     }
+    pub fn mirrors(&self) -> impl Iterator<Item = &Mirror> {
+        self.filters
+            .iter()
+            .filter_map(|f| f.request_mirror.as_ref())
+    }
     pub fn all_backends(&self) -> impl Iterator<Item = &BackendRef> {
         self.backend_refs
             .iter()
-            .chain(self.mirror().map(|m| &m.backend_ref))
+            .chain(self.mirrors().map(|m| &m.backend_ref))
     }
 }
 

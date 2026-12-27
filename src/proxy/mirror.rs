@@ -1,41 +1,68 @@
 use super::*;
+use crate::otlp::trace::ClientSpan as Span;
+use crate::telemetry::Telemetry as Tel;
+use crate::traffic as tr;
 use bytes::{Bytes, BytesMut};
-
-struct MirrorTarget {
-    backend: String,
-    timeout: std::time::Duration,
-    preserve_host: bool,
-    new_trace_id: bool,
-    is_defense: bool,
-    trace: Option<crate::otlp::trace::ClientSpan>,
-    staining: StainingContext,
+use http::header::{HeaderName, HeaderValue};
+use std::time::Duration;
+type Sel = (String, usize, Duration, bool, bool);
+type Sem = tokio::sync::OwnedSemaphorePermit;
+type Permits = (Sem, Option<crate::tenancy::Permit>, Option<tr::Permit>);
+type Snap = Arc<RuntimeSnapshot>;
+struct Target(
+    String,
+    usize,
+    Duration,
+    [bool; 3],
+    Option<Span>,
+    StainingContext,
+);
+struct Cfg(
+    Arc<Route>,
+    Snap,
+    Arc<Tel>,
+    RequestHeader,
+    Option<MirrorGuard>,
+);
+pub(crate) struct MirrorRequest(Cfg, Vec<Target>, BytesMut, usize, Permits);
+#[inline]
+pub(crate) fn should_sample_mirror(num: u32, denom: u32, draw: u32) -> bool {
+    denom > 0 && num > 0 && (num >= denom || (draw % denom) < num)
 }
-
-pub(crate) struct MirrorRequest {
-    route: Arc<Route>,
-    snapshot: Arc<RuntimeSnapshot>,
-    telemetry: Arc<crate::telemetry::Telemetry>,
-    targets: Vec<MirrorTarget>,
-    header: RequestHeader,
-    body: BytesMut,
-    limit: usize,
-    strip_headers: Vec<String>,
-    allow_headers: Vec<String>,
-    replace_headers: Vec<(String, String)>,
-    read_only_header: bool,
-    _global: tokio::sync::OwnedSemaphorePermit,
-    _tenant: Option<crate::tenancy::Permit>,
-    _guard_permit: Option<crate::traffic::Permit>,
+fn inc(t: &Tel, l: &str) {
+    t.mirror_results.with_label_values(&[l]).inc();
 }
-
-fn generate_pair_id() -> String {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    let rnd: u64 = rand::random();
-    format!("{now_ms:016x}{rnd:016x}")
+fn pair_id() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let ms = d.map_or(0, |d| d.as_millis() as u64);
+    format!("{ms:016x}{:016x}", rand::random::<u64>())
 }
-
+fn build_target(t: Sel, snap: &RuntimeSnapshot, ctx: &Context, pid: &str, f: [bool; 3]) -> Target {
+    let ([warmup, new_tid, force], (be_key, lim, to, host, def)) = (f, t);
+    let be = snap.backends.get(&be_key);
+    let tt = if def { "forensic_mirror" } else { "shadow" };
+    let bv = be.and_then(|b| b.tags.variant.clone());
+    let var = bv.or_else(|| be.map(|b| b.hostname.clone()));
+    let mut st = ctx.staining.clone();
+    (st.traffic_type, st.pair_id, st.warmup) = (tt, Some(pid.into()), warmup);
+    st.variant = var.or_else(|| Some(be_key.clone()));
+    st.version = be.and_then(|b| b.tags.version.clone());
+    st.commit = be.and_then(|b| b.tags.commit.clone());
+    let mut ex = vec![("rgnix.traffic_type", tt), ("rgnix.pair_id", pid)];
+    warmup.then(|| ex.push(("rgnix.warmup", "true")));
+    let kvs = [
+        ("rgnix.variant", st.variant.as_deref()),
+        ("rgnix.service.version", st.version.as_deref()),
+        ("rgnix.exp.id", st.experiment_id.as_deref()),
+    ];
+    ex.extend(kvs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))));
+    let nt = new_tid && !def;
+    let mk = |t: &crate::otlp::trace::Trace| {
+        t.client_with_options(&ctx.request.method, &be_key, "mirror", nt, force, &ex)
+    };
+    let sp = ctx.trace.as_deref().map(mk);
+    Target(be_key, lim, to, [host, nt, def], sp, st)
+}
 impl Proxy {
     pub(super) fn prepare_mirror_headers(
         &self,
@@ -47,579 +74,775 @@ impl Proxy {
         let Some(route) = ctx.route.clone() else {
             return;
         };
-        let exp_disabled = route.settings.experiment.experiments_disabled
-            || route.settings.experiment.is_expired_now()
-            || route
-                .rollout
-                .as_ref()
-                .is_some_and(|r| r.is_expired() || r.rolled_back());
-        let guard = route.settings.experiment.mirror_guard.as_ref();
-        let guard_allows_exp = guard.is_none_or(|g| {
-            g.allows_request(&ctx.request.method, &ctx.request.path, header.uri.path())
-        });
-        if !guard_allows_exp && ctx.defense_mirror.is_none() {
-            self.shared
-                .telemetry
-                .mirror_results
-                .with_label_values(&["skipped"])
-                .inc();
-            return;
+        let exp = &route.settings.experiment;
+        let ro_off = route
+            .rollout
+            .as_ref()
+            .is_some_and(|r| r.is_expired() || r.rolled_back());
+        let exp_off = exp.experiments_disabled || exp.is_expired_now() || ro_off;
+        let guard = exp.mirror_guard.as_ref();
+        let req = &ctx.request;
+        let allow_exp =
+            guard.is_none_or(|g| g.allows_request(&req.method, &req.path, header.uri.path()));
+        if !allow_exp && ctx.defense_mirror.is_none() {
+            return inc(&self.shared.telemetry, "skipped");
         }
         let allow_self = guard.is_some_and(|g| g.allow_self_mirror);
-        let primary_backend = ctx.backend.as_deref();
-        let is_self_mirror = |candidate: &str| !allow_self && primary_backend == Some(candidate);
-        let mut selected: Vec<(String, usize, std::time::Duration, bool, bool)> = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-
-        if guard_allows_exp
-            && let Some(policy) = route
-                .settings
-                .gateway
-                .as_ref()
-                .and_then(|p| p.mirror.as_ref())
-            && let Some(backend) = &policy.backend
-            && !is_self_mirror(backend)
-        {
-            use rand::Rng;
-            if rand::thread_rng().gen_range(0..policy.denominator) < policy.numerator
-                && seen.insert(backend.clone())
-            {
-                selected.push((
-                    backend.clone(),
-                    guard.map_or(64 * 1024, |g| g.max_body_bytes),
-                    std::time::Duration::from_millis(guard.map_or(500, |g| g.timeout_ms)),
-                    true,
-                    false,
-                ));
-            }
-        }
-        if guard_allows_exp
-            && !exp_disabled
-            && let Some(rollout) = &route.rollout
-        {
-            use rand::Rng;
-            for policy in rollout.policy.all_mirrors() {
-                if selected.len() >= 4 {
-                    break;
-                }
-                if let Some(backend) = rollout.backends.get(&policy.service)
-                    && !is_self_mirror(backend)
-                    && rand::thread_rng().gen_range(0..100) < policy.percent
-                    && seen.insert(backend.clone())
+        let primary = ctx.backend.as_deref();
+        let (mut sel, mut seen) = (Vec::<Sel>::new(), std::collections::BTreeSet::new());
+        let mut rng = rand::thread_rng();
+        let mut push = |be: String, lim: usize, ms: u64, host: bool, def: bool| -> bool {
+            let ok = (def || sel.len() < 4) && (allow_self || primary != Some(be.as_str()));
+            let ok = ok && seen.insert(be.clone());
+            ok.then(|| sel.push((be, lim, Duration::from_millis(ms.max(1)), host, def)));
+            ok
+        };
+        if allow_exp && let Some(gw) = route.settings.gateway.as_ref() {
+            let ms = if gw.mirrors.is_empty() {
+                gw.mirror.as_slice()
+            } else {
+                &gw.mirrors
+            };
+            let lim = guard.map_or(64 * 1024, |g| g.max_body_bytes);
+            let to = guard.map_or(500, |g| g.timeout_ms);
+            for p in ms {
+                let need = p.denominator > 0 && p.numerator < p.denominator;
+                let d = if need {
+                    rand::Rng::gen_range(&mut rng, 0..p.denominator)
+                } else {
+                    0
+                };
+                if let Some(be) = &p.backend
+                    && should_sample_mirror(p.numerator, p.denominator, d)
                 {
-                    let limit = guard.map_or(policy.max_body_bytes, |g| {
-                        policy.max_body_bytes.min(g.max_body_bytes)
-                    });
-                    let timeout_ms =
-                        guard.map_or(policy.timeout_ms, |g| policy.timeout_ms.min(g.timeout_ms));
-                    selected.push((
-                        backend.clone(),
-                        limit,
-                        std::time::Duration::from_millis(timeout_ms),
-                        false,
-                        false,
-                    ));
+                    push(be.clone(), lim, to, true, false);
                 }
             }
         }
-        if guard_allows_exp && !exp_disabled && !ctx.script_mirrors.is_empty() {
-            let script_cap = route
+        if allow_exp
+            && !exp_off
+            && let Some(ro) = &route.rollout
+        {
+            for p in ro.policy.all_mirrors() {
+                if let Some(be) = ro.backends.get(&p.service)
+                    && rand::Rng::gen_range(&mut rng, 0..100) < p.percent
+                {
+                    let lim =
+                        guard.map_or(p.max_body_bytes, |g| p.max_body_bytes.min(g.max_body_bytes));
+                    let to = guard.map_or(p.timeout_ms, |g| p.timeout_ms.min(g.timeout_ms));
+                    push(be.clone(), lim, to, false, false);
+                }
+            }
+        }
+        if allow_exp && !exp_off && !ctx.script_mirrors.is_empty() {
+            let cap = route
                 .settings
                 .script_policy
                 .capabilities
                 .max_mirrors_per_request
                 .min(4);
-            let limit = guard.map_or(256 * 1024, |g| g.max_body_bytes);
-            let timeout = std::time::Duration::from_millis(guard.map_or(5000, |g| g.timeout_ms));
-            let mut added_from_script = 0usize;
-            for backend_key in &ctx.script_mirrors {
-                if added_from_script >= script_cap || selected.len() >= 4 {
-                    break;
-                }
-                if !is_self_mirror(backend_key) && seen.insert(backend_key.clone()) {
-                    added_from_script += 1;
-                    selected.push((backend_key.clone(), limit, timeout, false, false));
-                }
+            let lim = guard.map_or(256 * 1024, |g| g.max_body_bytes);
+            let to = guard.map_or(5000, |g| g.timeout_ms);
+            let mut n = 0usize;
+            for be in &ctx.script_mirrors {
+                (n < cap && push(be.clone(), lim, to, false, false)).then(|| n += 1);
             }
         }
-        let has_exp_mirrors = !selected.is_empty();
-        // Forensic mirroring from L1 defense runs independently of experiment kill switches & MirrorGuard method filters (R2-CRIT-2).
-        if let Some(backend_key) = ctx.defense_mirror.as_deref()
-            && selected.len() < 4
-            && !is_self_mirror(backend_key)
-            && seen.insert(backend_key.to_owned())
-        {
-            selected.push((
-                backend_key.to_owned(),
-                256 * 1024,
-                std::time::Duration::from_millis(5000),
-                false,
-                true,
-            ));
+        if let Some(be) = ctx.defense_mirror.as_deref() {
+            push(be.to_owned(), 256 * 1024, 5000, false, true);
         }
-        if selected.is_empty() {
+        drop(push);
+        if sel.is_empty() {
             return;
         }
-
-        let effective_limit = selected
+        let cl_s = header
+            .headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok());
+        if let Some(cl) = cl_s.and_then(|s| s.trim().parse::<u64>().ok()) {
+            sel.retain(|t| cl <= t.1 as u64);
+            if sel.is_empty() {
+                return inc(&self.shared.telemetry, "skipped");
+            }
+        }
+        let has_exp = sel.iter().any(|t| !t.4);
+        let limit = sel
             .iter()
-            .map(|(_, limit, _, _, _)| *limit)
-            .min()
-            .unwrap_or(64 * 1024);
-
-        let skip = upgraded
-            || header.headers.contains_key("upgrade")
-            || header.headers.contains_key("x-rgnix-mirror")
-            || ctx.request.headers.get("x-rgnix-mirror").is_some()
-            || ctx
-                .request
-                .headers
-                .get("content-type")
-                .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()))
-            || header
-                .headers
-                .get("content-length")
-                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
-                .is_some_and(|n| n > effective_limit);
-        if skip {
-            self.shared
-                .telemetry
-                .mirror_results
-                .with_label_values(&["skipped"])
-                .inc();
-            return;
+            .map(|t| t.1)
+            .max()
+            .unwrap_or(64 * 1024)
+            .min(256 * 1024);
+        let ct = ctx.request.headers.get("content-type");
+        let grpc = ct.is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
+        let looped = header.headers.contains_key("x-rgnix-mirror")
+            || ctx.request.headers.get("x-rgnix-mirror").is_some();
+        if upgraded || header.headers.contains_key("upgrade") || looped || grpc {
+            return inc(&self.shared.telemetry, "skipped");
         }
-
-        // Acquire global/tenant semaphores before consuming a MirrorGuard QPS token.
         let global = self.shared.mirrors.clone().try_acquire_owned();
-        let tenant = route
-            .tenant
-            .as_ref()
-            .map(|t| t.acquire(crate::tenancy::Resource::Mirror))
-            .transpose();
+        let acq = |t: &Arc<crate::tenancy::Tenant>| t.acquire(crate::tenancy::Resource::Mirror);
+        let tenant = route.tenant.as_ref().map(acq).transpose();
         if global.is_err() || tenant.is_err() {
-            if let Some(namespace) = &route.tenant
+            if let Some(ns) = &route.tenant
                 && tenant.is_err()
             {
-                self.shared
-                    .telemetry
-                    .namespace_rejected(&namespace.name, "mirror");
+                self.shared.telemetry.namespace_rejected(&ns.name, "mirror");
             }
-            self.shared
-                .telemetry
-                .mirror_results
-                .with_label_values(&["budget_dropped"])
-                .inc();
-            return;
+            return inc(&self.shared.telemetry, "budget_dropped");
         }
-
-        let guard_permit = if has_exp_mirrors
-            && let Some(guard) = guard
-            && (guard.max_qps.is_some() || guard.max_concurrency.is_some())
+        let mut gp = None;
+        if has_exp
+            && let Some(g) = guard
+            && (g.max_qps.is_some() || g.max_concurrency.is_some())
         {
-            let policy = crate::traffic::Policy {
-                rate: guard.max_qps.map(|qps| crate::traffic::Rate {
-                    per_second: qps,
-                    burst: qps,
-                    key: crate::traffic::Key::Route,
-                }),
-                concurrency: guard
-                    .max_concurrency
-                    .map(|limit| crate::traffic::Concurrency {
-                        limit: limit as u32,
-                        key: crate::traffic::Key::Route,
-                    }),
+            let mk_r = |q| tr::Rate {
+                per_second: q,
+                burst: q,
+                key: tr::Key::Route,
+                scope: tr::RateScope::Local,
+            };
+            let mk_c = |l| tr::Concurrency {
+                limit: l as u32,
+                key: tr::Key::Route,
+            };
+            let pol = tr::Policy {
+                rate: g.max_qps.map(mk_r),
+                concurrency: g.max_concurrency.map(mk_c),
                 external_rate: None,
             };
-            match self.shared.traffic.acquire(
-                &format!("mirror:{}", route.id),
-                &policy,
-                &ctx.request,
-                &ctx.request.claims,
-            ) {
-                Ok(permit) => permit,
+            let rk = format!("mirror:{}", route.id);
+            match self
+                .shared
+                .traffic
+                .acquire(&rk, &pol, &ctx.request, &ctx.request.claims)
+            {
+                Ok(p) => gp = p,
                 Err(_) => {
-                    self.shared
-                        .telemetry
-                        .mirror_results
-                        .with_label_values(&["budget_dropped"])
-                        .inc();
-                    return;
+                    inc(&self.shared.telemetry, "budget_dropped");
+                    sel.retain(|t| t.4);
+                    if sel.is_empty() {
+                        return;
+                    }
                 }
             }
-        } else {
-            None
-        };
-
-        let pair_id = generate_pair_id();
-        let force_sample = route.settings.experiment.force_trace_sample
-            || route
-                .rollout
-                .as_ref()
-                .is_some_and(|r| r.policy.force_trace_sample);
-        let new_trace_id = guard.is_some_and(|g| g.new_trace_id);
-
-        ctx.staining.pair_id = Some(pair_id.clone());
+        }
+        let (pid, new_tid) = (pair_id(), guard.is_some_and(|g| g.new_trace_id));
+        let r_f = route
+            .rollout
+            .as_ref()
+            .is_some_and(|r| r.policy.force_trace_sample);
+        let force = exp.force_trace_sample || r_f;
+        ctx.staining.pair_id = Some(pid.clone());
         if route.settings.gateway.is_some() {
             let _ = super::policy::apply_staining_headers(&mut header.headers, &ctx.staining);
-        } else if let Ok(hv) = http::HeaderValue::from_str(&pair_id) {
+        } else if let Ok(hv) = HeaderValue::from_str(&pid) {
             header
                 .headers
-                .insert(http::header::HeaderName::from_static("x-rgnix-pair-id"), hv);
+                .insert(HeaderName::from_static("x-rgnix-pair-id"), hv);
         }
-        if force_sample {
-            let trace = ctx
+        if force {
+            let tr = ctx
                 .trace
                 .get_or_insert_with(|| Box::new(crate::otlp::trace::Trace::new_forced_sample()));
-            if trace.upstream.is_none() {
-                trace.upstream = Some(trace.client(
-                    &ctx.request.method,
-                    ctx.backend.as_deref().unwrap_or("-"),
-                    "proxy",
-                ));
+            if tr.upstream.is_none() {
+                let be = ctx.backend.as_deref().unwrap_or("-");
+                tr.upstream = Some(tr.client(&ctx.request.method, be, "proxy"));
             }
-            trace.force_sample();
-            if trace.should_inject()
-                && let Some(span) = &trace.upstream
+            tr.force_sample();
+            if tr.should_inject()
+                && let Some(sp) = &tr.upstream
             {
                 header.headers.remove("tracestate");
-                span.inject(&mut header.headers);
+                sp.inject(&mut header.headers);
             }
         }
-
-        let warmup = ctx.staining.warmup || route.settings.experiment.is_warming_up_now();
-        let snapshot = ctx.snapshot.as_ref().unwrap().clone();
-        let targets: Vec<MirrorTarget> = selected
+        let f = [
+            ctx.staining.warmup || exp.is_warming_up_now(),
+            new_tid,
+            force,
+        ];
+        let snap = ctx.snapshot.as_ref().unwrap().clone();
+        let targets = sel
             .into_iter()
-            .map(
-                |(backend_key, _limit, timeout, preserve_host, is_defense)| {
-                    let backend = snapshot.backends.get(&backend_key);
-                    let traffic_type = if is_defense {
-                        "forensic_mirror"
-                    } else {
-                        "shadow"
-                    };
-                    let staining = StainingContext {
-                        traffic_type,
-                        variant: backend
-                            .and_then(|b| b.tags.variant.clone())
-                            .or_else(|| backend.map(|b| b.hostname.clone()))
-                            .or_else(|| Some(backend_key.clone())),
-                        version: backend.and_then(|b| b.tags.version.clone()),
-                        commit: backend.and_then(|b| b.tags.commit.clone()),
-                        experiment_id: ctx.staining.experiment_id.clone(),
-                        agent_task_id: ctx.staining.agent_task_id.clone(),
-                        pair_id: Some(pair_id.clone()),
-                        warmup,
-                        script_digest: ctx.staining.script_digest.clone(),
-                        script_decision: ctx.staining.script_decision,
-                        script_reason: ctx.staining.script_reason.clone(),
-                    };
-                    let mut extra = vec![
-                        ("rgnix.traffic_type", traffic_type),
-                        ("rgnix.pair_id", pair_id.as_str()),
-                    ];
-                    if warmup {
-                        extra.push(("rgnix.warmup", "true"));
-                    }
-                    if let Some(v) = staining.variant.as_deref() {
-                        extra.push(("rgnix.variant", v));
-                    }
-                    if let Some(v) = staining.version.as_deref() {
-                        extra.push(("rgnix.service.version", v));
-                    }
-                    if let Some(v) = staining.experiment_id.as_deref() {
-                        extra.push(("rgnix.exp.id", v));
-                    }
-                    let trace = ctx.trace.as_ref().map(|t| {
-                        t.client_with_options(
-                            ctx.request.method.as_str(),
-                            &backend_key,
-                            "mirror",
-                            new_trace_id && !is_defense,
-                            force_sample,
-                            &extra,
-                        )
-                    });
-                    MirrorTarget {
-                        backend: backend_key,
-                        timeout,
-                        preserve_host,
-                        new_trace_id: new_trace_id && !is_defense,
-                        is_defense,
-                        trace,
-                        staining,
-                    }
-                },
-            )
+            .map(|t| build_target(t, &snap, ctx, &pid, f))
             .collect();
-
-        let strip_headers = guard.map(|g| g.strip_headers.clone()).unwrap_or_default();
-        let allow_headers = guard.map(|g| g.allow_headers.clone()).unwrap_or_default();
-        let replace_headers = guard.map(|g| g.replace_headers.clone()).unwrap_or_default();
-        let read_only_header = guard.is_some();
-        ctx.mirror = Some(Box::new(MirrorRequest {
+        let g_o = guard.cloned();
+        let cfg = Cfg(
             route,
-            snapshot,
-            telemetry: self.shared.telemetry.clone(),
+            snap,
+            self.shared.telemetry.clone(),
+            header.clone(),
+            g_o,
+        );
+        let perms = (global.unwrap(), tenant.unwrap(), gp);
+        ctx.mirror = Some(Box::new(MirrorRequest(
+            cfg,
             targets,
-            header: header.clone(),
-            body: BytesMut::new(),
-            limit: effective_limit,
-            strip_headers,
-            allow_headers,
-            replace_headers,
-            read_only_header,
-            _global: global.unwrap(),
-            _tenant: tenant.unwrap(),
-            _guard_permit: guard_permit,
-        }));
-        if empty {
-            self.send_mirror(ctx);
-        }
-    }
-    fn send_mirror(&self, ctx: &mut Context) {
-        if let Some(mirror) = ctx.mirror.take() {
-            mirror.send();
+            BytesMut::new(),
+            limit,
+            perms,
+        )));
+        if empty && let Some(m) = ctx.mirror.take() {
+            m.send();
         }
     }
 }
-
 pub(super) fn feed(mirror: &mut Option<Box<MirrorRequest>>, body: Option<&Bytes>, end: bool) {
-    let Some(active) = mirror else {
-        return;
-    };
-    if let Some(bytes) = body {
-        if active.body.len() + bytes.len() > active.limit {
-            active
-                .telemetry
-                .mirror_results
-                .with_label_values(&["skipped"])
-                .inc();
+    let Some(a) = mirror else { return };
+    if let Some(b) = body {
+        if a.2.len().saturating_add(b.len()) > a.3 {
+            inc(&a.0.2, "skipped");
             *mirror = None;
             return;
         }
-        active.body.extend_from_slice(bytes);
+        a.2.extend_from_slice(b);
     }
-    if end && let Some(mirror) = mirror.take() {
-        mirror.send();
+    if end && let Some(m) = mirror.take() {
+        m.send();
     }
 }
-
 impl MirrorRequest {
     fn send(self: Box<Self>) {
-        let MirrorRequest {
-            route,
-            snapshot,
-            telemetry,
-            targets,
-            header,
-            body,
-            strip_headers,
-            allow_headers,
-            replace_headers,
-            read_only_header,
-            _global,
-            _tenant,
-            _guard_permit,
-            ..
-        } = *self;
-        let shared_body = body.freeze();
-        let header = Arc::new(header);
-        let strip_headers = Arc::new(strip_headers);
-        let allow_headers = Arc::new(allow_headers);
-        let replace_headers = Arc::new(replace_headers);
+        let MirrorRequest(cfg, targets, body, _, permits) = *self;
+        let (cfg, body) = (Arc::new(cfg), body.freeze());
         tokio::spawn(async move {
-            let mut handles = Vec::with_capacity(targets.len());
-            for target in targets {
-                let (route, snapshot, telemetry, header, body, strip, allow, replace) = (
-                    route.clone(),
-                    snapshot.clone(),
-                    telemetry.clone(),
-                    header.clone(),
-                    shared_body.clone(),
-                    strip_headers.clone(),
-                    allow_headers.clone(),
-                    replace_headers.clone(),
-                );
-                handles.push(tokio::spawn(async move {
-                    send_single_target(
-                        route,
-                        snapshot,
-                        telemetry,
-                        target,
-                        header,
-                        body,
-                        strip,
-                        allow,
-                        replace,
-                        read_only_header,
-                    )
-                    .await;
-                }));
-            }
-            for h in handles {
+            let hs: Vec<_> = targets
+                .into_iter()
+                .map(|t| tokio::spawn(send_one(cfg.clone(), body.clone(), t)))
+                .collect();
+            for h in hs {
                 let _ = h.await;
             }
-            drop((_global, _tenant, _guard_permit));
+            drop(permits);
         });
     }
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn send_single_target(
-    route: Arc<Route>,
-    snapshot: Arc<RuntimeSnapshot>,
-    telemetry: Arc<crate::telemetry::Telemetry>,
-    mut target: MirrorTarget,
-    header: Arc<RequestHeader>,
-    shared_body: Bytes,
-    strip_headers: Arc<Vec<String>>,
-    allow_headers: Arc<Vec<String>>,
-    replace_headers: Arc<Vec<(String, String)>>,
-    read_only_header: bool,
-) {
-    let result = async {
-        let backend = snapshot
+pub(crate) fn prepare_mirror_outbound_headers(
+    src: &RequestHeader,
+    [preserve_host, new_tid, forensic]: [bool; 3],
+    be_host: &str,
+    guard: Option<&MirrorGuard>,
+    staining: &StainingContext,
+    span: Option<&Span>,
+) -> anyhow::Result<(http::HeaderMap, HeaderValue)> {
+    let mut hs = src.headers.clone();
+    let mut host = if preserve_host && let Some(h) = hs.get("host").cloned() {
+        h
+    } else if preserve_host && let Some(a) = src.uri.authority() {
+        HeaderValue::from_str(a.as_str())?
+    } else {
+        HeaderValue::from_str(be_host)?
+    };
+    crate::proxy::strip_hop_headers(&mut hs);
+    for n in ["host", "content-length", "expect"] {
+        hs.remove(n);
+    }
+    if new_tid {
+        hs.remove("traceparent");
+        hs.remove("tracestate");
+    }
+    if !forensic && let Some(g) = guard {
+        if !g.allow_headers.is_empty() {
+            let mut f = http::HeaderMap::new();
+            for (n, v) in &hs {
+                if g.allow_headers
+                    .iter()
+                    .any(|a| n.as_str().eq_ignore_ascii_case(a))
+                {
+                    f.append(n.clone(), v.clone());
+                }
+            }
+            hs = f;
+        }
+        for n in &g.strip_headers {
+            hs.remove(n.as_str());
+        }
+        for (n, v) in &g.replace_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(n.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                if hn == http::header::HOST {
+                    host = hv;
+                } else {
+                    hs.insert(hn, hv);
+                }
+            }
+        }
+    }
+    let _ = super::policy::apply_staining_headers(&mut hs, staining);
+    if let Some(sp) = span {
+        sp.inject(&mut hs);
+    }
+    let mut set =
+        |k: &'static str| hs.insert(HeaderName::from_static(k), HeaderValue::from_static("true"));
+    (guard.is_some() && !forensic).then(|| set("x-rgnix-mirror-readonly"));
+    forensic.then(|| set("x-rgnix-defense-mirror"));
+    set("x-rgnix-mirror");
+    Ok((hs, host))
+}
+async fn send_one(ctx: Arc<Cfg>, body: Bytes, mut t: Target) {
+    if body.len() > t.1 {
+        return inc(&ctx.2, "skipped");
+    }
+    let res = async {
+        let be = ctx
+            .1
             .backends
-            .get(&target.backend)
-            .ok_or_else(|| anyhow::anyhow!("mirror backend withdrawn"))?;
-        let transport = if route.settings.gateway.is_some() {
-            &backend.profile
+            .get(&t.0)
+            .ok_or_else(|| anyhow::anyhow!("withdrawn"))?;
+        let tr = if ctx.0.settings.gateway.is_some() {
+            &be.profile
         } else {
-            &route.settings.upstream
+            &ctx.0.settings.upstream
         };
-        let lease = backend
+        let lease = be
             .select("")
             .ok_or_else(|| anyhow::anyhow!("mirror unavailable"))?;
-        let uri = header.uri.path_and_query().map_or("/", |p| p.as_str());
-        anyhow::ensure!(
-            uri.starts_with('/'),
-            "mirror URI must be origin-form starting with '/'"
-        );
-        let mut headers = header.headers.clone();
-        let host_header = match (target.preserve_host, headers.get("host")) {
-            (true, Some(host)) => host.clone(),
-            _ => http::HeaderValue::from_str(&backend.host_header)?,
-        };
-        for name in [
-            "host",
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "upgrade",
-            "expect",
-            "trailer",
-            "te",
-        ] {
-            headers.remove(name);
-        }
-        if target.new_trace_id {
-            headers.remove("traceparent");
-            headers.remove("tracestate");
-        }
-        if !target.is_defense {
-            if !allow_headers.is_empty() {
-                let mut filtered = http::HeaderMap::new();
-                for (name, val) in &headers {
-                    if allow_headers
-                        .iter()
-                        .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
-                    {
-                        filtered.append(name.clone(), val.clone());
-                    }
-                }
-                headers = filtered;
-            }
-            // Always enforce explicit strip_headers even when allow_headers is set so security
-            // deny-list rules can never be silently shadowed.
-            for name in strip_headers.iter() {
-                headers.remove(name.as_str());
-            }
-            for (name, val) in replace_headers.iter() {
-                if let (Ok(hn), Ok(hv)) = (
-                    http::header::HeaderName::from_bytes(name.as_bytes()),
-                    http::HeaderValue::from_str(val),
-                ) {
-                    headers.insert(hn, hv);
-                }
-            }
-        }
-        let _ = super::policy::apply_staining_headers(&mut headers, &target.staining);
-        if read_only_header && !target.is_defense {
-            headers.insert(
-                http::header::HeaderName::from_static("x-rgnix-mirror-readonly"),
-                http::HeaderValue::from_static("true"),
-            );
-        }
-        if target.is_defense {
-            headers.insert(
-                http::header::HeaderName::from_static("x-rgnix-defense-mirror"),
-                http::HeaderValue::from_static("true"),
-            );
-        }
-        if let Some(span) = &target.trace {
-            span.inject(&mut headers);
-        }
-        headers.insert(
-            http::header::HeaderName::from_static("x-rgnix-mirror"),
-            http::HeaderValue::from_static("true"),
-        );
-        if !backend.tls && transport.protocol == crate::upstream::Protocol::Http2 {
-            // Preserve the logical `:authority` over h2c while still dialing `lease.address`.
-            let authority: http::uri::Authority = host_header
-                .to_str()
-                .map_err(|_| anyhow::anyhow!("invalid h2c mirror Host header"))?
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid h2c mirror authority"))?;
-            let endpoint_uri: http::Uri = format!("http://{}{uri}", lease.address).parse()?;
+        let uri = ctx.3.uri.path_and_query().map_or("/", |p| p.as_str());
+        anyhow::ensure!(uri.starts_with('/'), "mirror URI must start with '/'");
+        let (hs, host) = prepare_mirror_outbound_headers(
+            &ctx.3,
+            t.3,
+            &be.host_header,
+            ctx.4.as_ref(),
+            &t.5,
+            t.4.as_ref(),
+        )?;
+        let code = if tr.protocol == crate::upstream::Protocol::Http2 {
+            let h_s = host.to_str().map_err(|_| anyhow::anyhow!("bad h2 host"))?;
+            let auth: http::uri::Authority = h_s.parse()?;
+            let sc = if be.tls { "https" } else { "http" };
+            let u: http::Uri = format!("{sc}://{}{uri}", lease.address).parse()?;
             let mut req = http::Request::builder()
-                .method(header.method.clone())
-                .uri(endpoint_uri)
-                .body(http_body_util::Full::new(shared_body))?;
-            *req.headers_mut() = headers;
+                .method(ctx.3.method.clone())
+                .uri(u)
+                .body(http_body_util::Full::new(body))?;
+            *req.headers_mut() = hs;
             req.extensions_mut()
-                .insert(hyper_util::client::legacy::RequestAuthority(authority));
-            let client = backend.h2c_mirror_client(transport, target.timeout)?;
-            let response = tokio::time::timeout(target.timeout, client.request(req)).await??;
-            if let Some(span) = &mut target.trace {
-                span.status = Some(response.status().as_u16());
+                .insert(hyper_util::client::legacy::RequestAuthority(auth));
+            let cli = be.h2c_mirror_client(tr, t.2)?;
+            tokio::time::timeout(t.2, cli.request(req))
+                .await??
+                .status()
+                .as_u16()
+        } else {
+            let sni = be
+                .tls
+                .then(|| tr.server_name.as_deref().unwrap_or(&be.hostname));
+            let url = crate::upstream::endpoint_url(be.tls, sni.unwrap_or(""), lease.address, uri)?;
+            let cli = be.mirror_client(tr, sni, lease.address)?;
+            let mut req = cli
+                .request(ctx.3.method.clone(), url)
+                .timeout(t.2)
+                .headers(hs)
+                .header("Host", host);
+            if !body.is_empty() {
+                req = req.body(body);
             }
-            drop(response);
-            return anyhow::Ok(());
-        }
-        let sni = backend.tls.then(|| {
-            transport
-                .server_name
-                .as_deref()
-                .unwrap_or(&backend.hostname)
-        });
-        let url =
-            crate::upstream::endpoint_url(backend.tls, sni.unwrap_or(""), lease.address, uri)?;
-        let client = backend.mirror_client(transport, sni, lease.address)?;
-        let mut req = client
-            .request(header.method.clone(), url)
-            .timeout(target.timeout)
-            .headers(headers);
-        if transport.protocol != crate::upstream::Protocol::Http2 {
-            req = req.header("Host", host_header);
-        }
-        if !shared_body.is_empty() {
-            req = req.body(shared_body);
-        }
-        let response = req.send().await?;
-        if let Some(span) = &mut target.trace {
-            span.status = Some(response.status().as_u16());
-        }
-        drop(response);
-        anyhow::Ok(())
+            tokio::time::timeout(t.2, req.send())
+                .await??
+                .status()
+                .as_u16()
+        };
+        anyhow::Ok(code)
     }
     .await;
-    if let (Some(span), Some(exporter)) = (&target.trace, &telemetry.traces) {
-        span.export(exporter, result.is_err().then_some("mirror_request"), None);
+    if let (Ok(code), Some(sp)) = (&res, &mut t.4) {
+        sp.status = Some(*code);
     }
-    telemetry
-        .mirror_results
-        .with_label_values(&[if result.is_ok() { "sent" } else { "error" }])
-        .inc();
+    if let (Some(sp), Some(exp)) = (&t.4, &ctx.2.traces) {
+        sp.export(exp, res.is_err().then_some("mirror_request"), None);
+    }
+    inc(&ctx.2, if res.is_ok() { "sent" } else { "error" });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prop_tests::{Rng, cases, forall};
+
+    #[test]
+    fn prop_v22_mirror_fraction_sampling_and_forensic_isolation() {
+        forall(
+            "v22_mirror_fraction_sampling",
+            cases(256),
+            |rng: &mut Rng| {
+                let denom = if rng.chance(1, 8) {
+                    0
+                } else {
+                    rng.range_u64(1, 100) as u32
+                };
+                let num = if denom == 0 {
+                    rng.range_u64(0, 10) as u32
+                } else {
+                    rng.range_u64(0, u64::from(denom) + 2) as u32
+                };
+                (num, denom)
+            },
+            |&(num, denom)| {
+                if denom == 0 || num == 0 {
+                    if should_sample_mirror(num, denom, 0) {
+                        return Err("zero num/denom must never sample".into());
+                    }
+                    return Ok(());
+                }
+                let mut hits = 0u32;
+                for draw in 0..denom {
+                    if should_sample_mirror(num, denom, draw) {
+                        hits += 1;
+                    }
+                }
+                let expected = num.min(denom);
+                if hits != expected {
+                    return Err(format!(
+                        "fraction {num}/{denom}: got {hits} hits, expected {expected}"
+                    ));
+                }
+                Ok(())
+            },
+        );
+
+        let snap = Arc::new(RuntimeSnapshot::empty(vec![Listener::for_test(
+            "127.0.0.1:8080",
+            false,
+        )]));
+        let mut route = Route::for_test("app.test", PathMatch::GatewayPrefix("/".into()));
+        route.settings.experiment.mirror_guard = Some(MirrorGuard {
+            max_body_bytes: 1024,
+            ..MirrorGuard::default()
+        });
+        route.settings.gateway = Some(crate::gateway::Policy {
+            mirrors: (0..5)
+                .map(|i| crate::gateway::routes::MirrorPolicy {
+                    backend: Some(format!("shadow-{i}")),
+                    numerator: 1,
+                    denominator: 1,
+                })
+                .collect(),
+            ..crate::gateway::Policy::default()
+        });
+        let route = Arc::new(route);
+        let shared = Shared::for_test((*snap).clone());
+        let proxy = Proxy {
+            shared: shared.clone(),
+            listener: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+        };
+        let make_hdr = |cl: &'static str| {
+            let mut h = http::Request::builder()
+                .method("POST")
+                .uri("/submit")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            h.headers
+                .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static(cl));
+            h
+        };
+        let make_ctx = || {
+            let mut ctx = proxy.new_ctx();
+            ctx.snapshot = Some(snap.clone());
+            ctx.route = Some(route.clone());
+            ctx.request.method = "POST".into();
+            ctx.request.path = "/submit".into();
+            ctx.defense_mirror = Some("forensic-sink".into());
+            ctx
+        };
+        let mut hdr = make_hdr("4096");
+        let mut ctx = make_ctx();
+        proxy.prepare_mirror_headers(&mut hdr, &mut ctx, false, false);
+        let mirror = ctx
+            .mirror
+            .as_ref()
+            .expect("forensic mirror must survive when 4 user mirrors exceed 1 KiB guard limit");
+        assert_eq!(mirror.1.len(), 1);
+        assert_eq!(mirror.1[0].0, "forensic-sink");
+        assert!(mirror.1[0].3[2]);
+        assert_eq!(mirror.1[0].1, 256 * 1024);
+
+        let mut hdr2 = make_hdr("512");
+        let mut ctx2 = make_ctx();
+        proxy.prepare_mirror_headers(&mut hdr2, &mut ctx2, false, false);
+        let mirror2 = ctx2.mirror.as_ref().expect("mirrors prepared");
+        assert_eq!(mirror2.1.len(), 5, "4 user mirrors + 1 forensic mirror");
+        assert_eq!(mirror2.1.iter().filter(|t| !t.3[2]).count(), 4);
+        assert_eq!(mirror2.1.iter().filter(|t| t.3[2]).count(), 1);
+        assert!(mirror2.1.iter().filter(|t| !t.3[2]).all(|t| t.1 == 1024));
+        assert_eq!(mirror2.1.iter().find(|t| t.3[2]).unwrap().1, 256 * 1024);
+        assert_eq!(mirror2.3, 256 * 1024);
+
+        let mut qps_route = Route::for_test("qps.test", PathMatch::GatewayPrefix("/".into()));
+        qps_route.settings.experiment.mirror_guard = Some(MirrorGuard {
+            max_qps: Some(1),
+            ..MirrorGuard::default()
+        });
+        qps_route.settings.gateway = Some(crate::gateway::Policy {
+            mirrors: vec![crate::gateway::routes::MirrorPolicy {
+                backend: Some("shadow-qps".into()),
+                numerator: 1,
+                denominator: 1,
+            }],
+            ..crate::gateway::Policy::default()
+        });
+        let qps_route = Arc::new(qps_route);
+        let mk_qps_ctx = || {
+            let mut ctx = proxy.new_ctx();
+            ctx.snapshot = Some(snap.clone());
+            ctx.route = Some(qps_route.clone());
+            ctx.request.method = "POST".into();
+            ctx.request.path = "/attack".into();
+            ctx.defense_mirror = Some("forensic-sink".into());
+            ctx
+        };
+        let mut h_ok = make_hdr("128");
+        let mut c_ok = mk_qps_ctx();
+        proxy.prepare_mirror_headers(&mut h_ok, &mut c_ok, false, false);
+        assert_eq!(
+            c_ok.mirror.as_ref().unwrap().1.len(),
+            2,
+            "first request gets both user + forensic mirror"
+        );
+        let mut h_flood = make_hdr("128");
+        let mut c_flood = mk_qps_ctx();
+        proxy.prepare_mirror_headers(&mut h_flood, &mut c_flood, false, false);
+        let flood_m = c_flood
+            .mirror
+            .as_ref()
+            .expect("forensic mirror MUST survive MirrorGuard QPS exhaustion");
+        assert_eq!(flood_m.1.len(), 1);
+        assert_eq!(flood_m.1[0].0, "forensic-sink");
+        assert!(flood_m.1[0].3[2]);
+    }
+
+    #[test]
+    fn prop_r2_mirror_outbound_headers_hop_by_hop_h2_authority_and_chunked_limit() {
+        // 1. Hop-by-hop + Connection-nominated header stripping + Host / H2 :authority handling
+        let mut h1 = http::Request::builder()
+            .method("POST")
+            .uri("/v1/orders")
+            .header("host", "gw.example.test")
+            .header("connection", "keep-alive, x-custom-hop")
+            .header("keep-alive", "timeout=5")
+            .header("proxy-connection", "keep-alive")
+            .header("proxy-authenticate", "Basic")
+            .header("te", "trailers")
+            .header("trailer", "x-checksum")
+            .header("transfer-encoding", "chunked")
+            .header("upgrade", "h2c")
+            .header("x-custom-hop", "secret-hop-val")
+            .header("expect", "100-continue")
+            .header("content-length", "42")
+            .header("x-app", "keep-me")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let st = StainingContext::default();
+        let (hs, host) = prepare_mirror_outbound_headers(
+            &h1,
+            [true, false, false],
+            "backend.svc:8080",
+            None,
+            &st,
+            None,
+        )
+        .unwrap();
+        assert_eq!(host, "gw.example.test");
+        assert_eq!(hs.get("x-app").unwrap(), "keep-me");
+        assert_eq!(hs.get("x-rgnix-mirror").unwrap(), "true");
+        for stripped in [
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authenticate",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "x-custom-hop",
+            "expect",
+            "content-length",
+        ] {
+            assert!(
+                !hs.contains_key(stripped),
+                "hop-by-hop/prohibited header {stripped} must be stripped"
+            );
+        }
+
+        // 2. HTTP/2 incoming request without Host header falls back to URI :authority
+        h1.headers.remove("host");
+        h1.uri = "https://h2-gw.example.test/v2/items".parse().unwrap();
+        let (_, h2_host) = prepare_mirror_outbound_headers(
+            &h1,
+            [true, false, false],
+            "backend.svc:8443",
+            None,
+            &st,
+            None,
+        )
+        .unwrap();
+        assert_eq!(h2_host, "h2-gw.example.test");
+        let (_, be_host) = prepare_mirror_outbound_headers(
+            &h1,
+            [false, false, false],
+            "backend.svc:8443",
+            None,
+            &st,
+            None,
+        )
+        .unwrap();
+        assert_eq!(be_host, "backend.svc:8443");
+
+        // 3. MirrorGuard replace_headers overriding Host updates host cleanly without duplicating Host
+        let mut guard = MirrorGuard::default();
+        guard
+            .replace_headers
+            .push(("Host".into(), "override.example.test".into()));
+        let (hs_ov, host_ov) = prepare_mirror_outbound_headers(
+            &h1,
+            [true, false, false],
+            "backend.svc:8443",
+            Some(&guard),
+            &st,
+            None,
+        )
+        .unwrap();
+        assert_eq!(host_ov, "override.example.test");
+        assert!(!hs_ov.contains_key("host"));
+
+        // 4. Huge chunked body feed() safely drops mirror on overflow without panic
+        let snap = Arc::new(RuntimeSnapshot::empty(vec![Listener::for_test(
+            "127.0.0.1:8080",
+            false,
+        )]));
+        let mut route = Route::for_test("chunk.test", PathMatch::GatewayPrefix("/".into()));
+        route.settings.experiment.mirror_guard = Some(MirrorGuard {
+            max_body_bytes: 16,
+            ..MirrorGuard::default()
+        });
+        route.settings.gateway = Some(crate::gateway::Policy {
+            mirrors: vec![crate::gateway::routes::MirrorPolicy {
+                backend: Some("shadow".into()),
+                numerator: 1,
+                denominator: 1,
+            }],
+            ..crate::gateway::Policy::default()
+        });
+        let shared = Shared::for_test((*snap).clone());
+        let proxy = Proxy {
+            shared: shared.clone(),
+            listener: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+        };
+        let mut hdr = http::Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut ctx = proxy.new_ctx();
+        ctx.snapshot = Some(snap);
+        ctx.route = Some(Arc::new(route));
+        ctx.request.method = "POST".into();
+        ctx.request.path = "/upload".into();
+        proxy.prepare_mirror_headers(&mut hdr, &mut ctx, false, false);
+        assert!(ctx.mirror.is_some());
+        feed(
+            &mut ctx.mirror,
+            Some(&Bytes::from_static(b"0123456789")),
+            false,
+        );
+        assert!(ctx.mirror.is_some());
+        feed(
+            &mut ctx.mirror,
+            Some(&Bytes::from_static(b"0123456789")),
+            false,
+        );
+        assert!(
+            ctx.mirror.is_none(),
+            "chunked body exceeding limit must cleanly drop mirror"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r2_tarpit_mirror_never_blocks_primary_and_releases_permit() {
+        let tarpit = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tarpit_addr = tarpit.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = tarpit.accept().await {
+                held.push(s);
+            }
+        });
+        let mut snap = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:8080", false)]);
+        snap.backends.insert(
+            "slow-shadow".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![crate::model::Endpoint {
+                    address: tarpit_addr,
+                    weight: 1,
+                }],
+                false,
+                "slow.test".into(),
+                "slow.test".into(),
+            )),
+        );
+        let snap = Arc::new(snap);
+        let shared = Shared::for_test((*snap).clone());
+        let before_permits = shared.mirrors.available_permits();
+        let mut route = Route::for_test("app.test", PathMatch::GatewayPrefix("/".into()));
+        route.settings.experiment.mirror_guard = Some(MirrorGuard {
+            timeout_ms: 80,
+            ..MirrorGuard::default()
+        });
+        route.settings.gateway = Some(crate::gateway::Policy {
+            mirrors: vec![crate::gateway::routes::MirrorPolicy {
+                backend: Some("slow-shadow".into()),
+                numerator: 1,
+                denominator: 1,
+            }],
+            ..crate::gateway::Policy::default()
+        });
+        let proxy = Proxy {
+            shared: shared.clone(),
+            listener: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+        };
+        let mut hdr = http::Request::builder()
+            .method("GET")
+            .uri("/fast-primary")
+            .header("host", "app.test")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut ctx = proxy.new_ctx();
+        ctx.snapshot = Some(snap);
+        ctx.route = Some(Arc::new(route));
+        ctx.request.method = "GET".into();
+        ctx.request.path = "/fast-primary".into();
+
+        let t0 = std::time::Instant::now();
+        proxy.prepare_mirror_headers(&mut hdr, &mut ctx, false, true);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "stalled mirror must NEVER block primary request path"
+        );
+        // Wait for mirror timeout (80ms) to fire and release semaphore permit
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.mirrors.available_permits() < before_permits
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            shared.mirrors.available_permits(),
+            before_permits,
+            "stalled mirror timeout must release global mirror permit"
+        );
+    }
 }

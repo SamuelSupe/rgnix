@@ -1,0 +1,77 @@
+{
+  "annotations": { "list": [] },
+  "description": "rgnix eBPF/XDP Kernel Packet Filter — Pass/Drop/Would-Drop PPS, Named Rules, Token Bucket Denials, and Convergence",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "XDP Pass PPS",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(rate(rgnix_xdp_packets_total{action=\"pass\"}[1m]))", "legendFormat": "pass pps" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "title": "XDP Drop PPS",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(rate(rgnix_xdp_packets_total{action=\"drop\"}[1m]))", "legendFormat": "drop pps" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "title": "Observe Would-Drop PPS",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(rate(rgnix_xdp_would_drop_total[1m]))", "legendFormat": "would_drop pps" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "title": "Config Converged",
+      "type": "stat",
+      "targets": [
+        { "expr": "min(rgnix_xdp_config_converged)", "legendFormat": "converged" }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "title": "Packets by Rule & Action",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (rule, action) (rate(rgnix_xdp_rule_packets_total[1m]))",
+          "legendFormat": "{{rule}} ({{action}})"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "title": "Rate Bucket Denials & Contention",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "sum(rate(rgnix_xdp_rate_denied_total[1m]))", "legendFormat": "rate denied/s" },
+        { "expr": "sum(rate(rgnix_xdp_rate_contention_total[1m]))", "legendFormat": "CAS contention/s" },
+        { "expr": "sum(rate(rgnix_xdp_malformed_total[1m]))", "legendFormat": "malformed/s" }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["rgnix", "xdp", "ebpf", "security"],
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "rgnix — eBPF/XDP Packet Defense",
+  "uid": "rgnix-xdp-defense",
+  "version": 1
+}

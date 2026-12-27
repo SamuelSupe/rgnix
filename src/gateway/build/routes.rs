@@ -1,34 +1,35 @@
-use super::{
-    History, TypedEntries,
-    backends::{
-        BackendContext, apply_gateway_retry, resolve_rule_backends, validate_gateway_retry,
-    },
-    canonical_timestamp_order, collect_declared_backends, conditions, parent_targets,
-    parse_spec_cached,
-    policies::{PolicyObservation, PolicyObservations, route_settings},
-    rule_matches,
-    scripts::resolve_script,
-};
+use super::{backends::*, policies::*, scripts::resolve_script, *};
 use crate::gateway::{
     CONTROLLER,
     controller::{Options, Resources},
-    references::{allows, find, objects, parse_parent_refs, text},
+    references::*,
     route_policy,
     routes::{self, Entry},
     security_policy,
     spec::{self, Reference, RouteSpec},
-    status::{Update, condition},
+    status::{Update, condition, owns_parent},
     tls_policy,
 };
 use crate::{model::*, runtime::Shared};
 use anyhow::{Context, Result, ensure};
-use kube::{ResourceExt, core::DynamicObject};
+use kube::{ResourceExt, core::DynamicObject as Dyn};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-
+use std::{borrow::Cow, collections::*, sync::Arc};
+type Counts = BTreeMap<String, (usize, usize, BTreeSet<String>)>;
+type Compiled = Vec<Vec<(spec::Match, PathMatch, routes::Policy)>>;
+type RouteSett = (
+    Settings,
+    crate::backend::Options,
+    bool,
+    Option<Arc<crate::script::PluginConfig>>,
+);
+type Plan = (
+    Arc<RouteSpec>,
+    Compiled,
+    Option<Arc<crate::script::CompiledScript>>,
+    RouteSett,
+    Option<crate::rollout::Policy>,
+);
 pub(super) struct RouteBuildContext<'a> {
     pub resources: &'a Resources,
     pub options: &'a Options,
@@ -45,7 +46,6 @@ pub(super) struct RouteBuildContext<'a> {
     pub controls: &'a crate::controls::State,
     pub prev_routes: &'a TypedEntries<RouteSpec>,
 }
-
 pub(super) struct RouteBuildOutputs {
     pub domains: BTreeMap<usize, BTreeSet<(&'static str, String, String)>>,
     pub live_scripts: BTreeSet<String>,
@@ -53,7 +53,135 @@ pub(super) struct RouteBuildOutputs {
     pub policy_observations: PolicyObservations,
     pub next_routes: TypedEntries<RouteSpec>,
 }
-
+fn eff_hosts(
+    c: &RouteBuildContext<'_>,
+    ps: &[&Reference],
+    ns: &str,
+    k: &str,
+    s: &RouteSpec,
+) -> Vec<String> {
+    let emp = [String::new()];
+    let rhs = sel(s.hostnames.is_empty(), &emp[..], &s.hostnames);
+    let mut out = BTreeSet::new();
+    for p in ps {
+        for &(li, _, _) in c.active {
+            let l = &c.listeners[li];
+            let sn = p
+                .section_name
+                .as_deref()
+                .is_some_and(|s| s != text(l, "name", ""));
+            let pt = p
+                .port
+                .is_some_and(|p| Some(u64::from(p)) != l["port"].as_u64());
+            if sn || pt || !allows(c.resources, l, &c.options.namespace, ns, k) {
+                continue;
+            }
+            let lh = text(l, "hostname", "");
+            out.extend(rhs.iter().filter_map(|h| routes::intersect(lh, h)));
+        }
+    }
+    out.into_iter().collect()
+}
+fn quota_metrics(s: &RouteSpec, ns: &str, act: usize) -> (usize, BTreeSet<String>) {
+    let f = |b: &spec::BackendRef| {
+        format!(
+            "{}/{}:{}",
+            b.namespace.as_deref().unwrap_or(ns),
+            b.name,
+            b.port.unwrap_or(0)
+        )
+    };
+    let bs = s
+        .rules
+        .iter()
+        .flat_map(|r| r.all_backends())
+        .map(f)
+        .collect();
+    let r_m: usize = s.rules.iter().map(|r| r.matches.len().max(1)).sum();
+    (r_m * s.hostnames.len().max(1) * act.max(1), bs)
+}
+fn within_quota(
+    q: Option<&crate::tenancy::Quota>,
+    cnts: &Counts,
+    ns: &str,
+    s: &RouteSpec,
+    act: usize,
+) -> bool {
+    q.is_none_or(|q| {
+        let c = cnts.get(ns);
+        let (c0, c1, c2) = (c.map_or(0, |x| x.0), c.map_or(0, |x| x.1), c.map(|x| &x.2));
+        let (ms, bs) = quota_metrics(s, ns, act);
+        let add = bs
+            .iter()
+            .filter(|b| c2.is_none_or(|set| !set.contains(*b)))
+            .count();
+        c0 < q.max_ingresses
+            && c1 + ms <= q.max_routes
+            && c2.map_or(0, BTreeSet::len) + add <= q.max_backends
+    })
+}
+fn load_plugin_cfg(
+    res: &Resources,
+    ns: &str,
+    ps: &route_policy::ScriptSpec,
+) -> Result<(Option<Arc<crate::script::PluginConfig>>, Option<Value>)> {
+    let inline = ps.config.clone().unwrap_or_else(|| json!({}));
+    let rval = if let Some(cr) = &ps.config_ref {
+        let cm = find(res, "ConfigMap", ns, &cr.config_map_ref)
+            .with_context(|| format!("script configRef ConfigMap {} missing", cr.config_map_ref))?;
+        let raw = cm.data["data"][&cr.key].as_str().with_context(|| {
+            format!(
+                "script configRef key {} missing in {}",
+                cr.key, cr.config_map_ref
+            )
+        })?;
+        Some(
+            serde_json::from_str::<Value>(raw)
+                .context("script configRef value must be valid JSON")?,
+        )
+    } else {
+        None
+    };
+    if ps.config.is_some() || rval.is_some() || !ps.metrics.is_empty() || ps.fuel.is_some() {
+        let cfg = crate::script::PluginConfig::from_value(&inline, rval.as_ref())?
+            .with_policy(&ps.metrics, ps.fuel)?;
+        Ok((Some(Arc::new(cfg)), rval.or_else(|| ps.config.clone())))
+    } else {
+        Ok((None, None))
+    }
+}
+fn compile_rules(
+    spec: &RouteSpec,
+    kind: &str,
+    q: Option<&crate::tenancy::Quota>,
+) -> Result<Compiled> {
+    let mut out = Vec::with_capacity(spec.rules.len());
+    for rule in &spec.rules {
+        let ok_g = kind != "GRPCRoute" || (rule.timeouts.is_none() && rule.retry.is_none());
+        ensure!(ok_g, "GRPCRoute timeouts/retry unsupported");
+        if let Some(r) = &rule.retry {
+            validate_gateway_retry(r)?;
+        }
+        let ok_m = rule.mirror().is_none() || q.is_none_or(|q| q.allow_mirroring);
+        ensure!(ok_m, "administrator policy forbids mirroring");
+        let ok_n = rule
+            .name
+            .as_deref()
+            .is_none_or(crate::tenancy::dns_subdomain_name);
+        ensure!(ok_n, "invalid rule name");
+        let mut ms = Vec::with_capacity(rule.matches.len().max(1));
+        for m in rule_matches(rule) {
+            let path = m.path_match(kind == "GRPCRoute")?;
+            let pfx = matches!(
+                path,
+                PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
+            );
+            ms.push((m, path, routes::filters(rule, 80, pfx)?));
+        }
+        out.push(ms);
+    }
+    Ok(out)
+}
 pub(super) fn process_routes(
     ctx: &RouteBuildContext<'_>,
     history: &mut History,
@@ -61,53 +189,43 @@ pub(super) fn process_routes(
     updates: &mut Vec<Update>,
 ) -> RouteBuildOutputs {
     let tenants = ctx.controls.tenant_policy.as_ref();
-    let domain_grants = tenants.and_then(|p| p.domains.as_ref());
-    let empty_domain_owners = BTreeMap::<String, String>::new();
-    let mut counts = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
-    let mut domains: BTreeMap<usize, BTreeSet<(&'static str, String, String)>> = BTreeMap::new();
-    let mut live_scripts = BTreeSet::new();
+    let grants = tenants.and_then(|p| p.domains.as_ref());
+    let emp_own = BTreeMap::<String, String>::new();
+    let (mut counts, mut domains, mut live_scripts) = (
+        Counts::new(),
+        BTreeMap::<usize, BTreeSet<(&'static str, String, String)>>::new(),
+        BTreeSet::new(),
+    );
     let mut policy_observations = PolicyObservations::new();
-    let mut next_routes = super::new_typed_entries(ctx.prev_routes.len());
-
-    let mut route_objects: Vec<_> = ["HTTPRoute", "GRPCRoute"]
+    let mut next_routes = new_typed_entries(ctx.prev_routes.len());
+    let mut objs: Vec<_> = ["HTTPRoute", "GRPCRoute"]
         .into_iter()
-        .flat_map(|kind| objects(ctx.resources, kind).iter().map(move |o| (kind, o)))
+        .flat_map(|k| objects(ctx.resources, k).iter().map(move |o| (k, o)))
         .collect();
-    // Timestamped cluster routes strictly sort ahead of untimestamped drafts (CE-20).
-    route_objects.sort_by(|(_, a), (_, b)| crate::gateway::references::compare_objects(a, b));
-
-    for (kind, object) in route_objects {
-        let ns = object.namespace().unwrap_or_default();
-        let route_name = object.name_any();
+    objs.sort_by(|(_, a), (_, b)| compare_objects(a, b));
+    for (kind, object) in objs {
+        let (ns, rname) = (object.namespace().unwrap_or_default(), object.name_any());
         let parsed = parse_spec_cached(object, ctx.prev_routes, &mut next_routes);
-        let fallback_parents: Vec<Reference>;
-        let parents: Vec<&Reference> = match &parsed {
-            Ok(spec) => spec
-                .parent_refs
-                .iter()
-                .filter(|p| parent_targets(p, &ns, ctx.options))
-                .collect(),
+        let fb_ps;
+        let ps = match &parsed {
+            Ok(s) => s.parent_refs.as_slice(),
             Err(_) => {
-                fallback_parents = parse_parent_refs(object);
-                fallback_parents
-                    .iter()
-                    .filter(|p| parent_targets(p, &ns, ctx.options))
-                    .collect()
+                fb_ps = parse_parent_refs(object);
+                &fb_ps
             }
         };
+        let parents: Vec<_> = ps
+            .iter()
+            .filter(|p| parent_targets(p, &ns, ctx.options))
+            .collect();
         if parents.is_empty() {
+            let own = |p: &Value| {
+                p["controllerName"] == CONTROLLER
+                    && owns_parent(&p["parentRef"], object, ctx.options)
+            };
             if object.data["status"]["parents"]
                 .as_array()
-                .is_some_and(|parents| {
-                    parents.iter().any(|p| {
-                        p["controllerName"] == CONTROLLER
-                            && crate::gateway::status::owns_parent(
-                                &p["parentRef"],
-                                object,
-                                ctx.options,
-                            )
-                    })
-                })
+                .is_some_and(|a| a.iter().any(own))
             {
                 updates.push(Update::new(kind, object, json!({"parents":[]})));
             }
@@ -115,87 +233,21 @@ pub(super) fn process_routes(
         }
         let uid = object.uid().unwrap_or_default();
         live_scripts.insert(uid.clone());
-        let previous_script = history.scripts.get(&uid).cloned();
+        let prev_script = history.scripts.get(&uid).cloned();
         let quota = tenants.and_then(|p| p.quota(&ns));
-        let owner_key = format!("{ns}/{route_name}");
-        let timestamp_order = canonical_timestamp_order(object.creation_timestamp());
-
-        let effective_hosts_for = |target: &RouteSpec| -> Vec<String> {
-            let route_hosts = if target.hostnames.is_empty() {
-                vec![String::new()]
-            } else {
-                target.hostnames.clone()
-            };
-            let mut effective_hosts = BTreeSet::new();
-            for parent in &parents {
-                for (listener_index, _, _) in ctx.active {
-                    let listener = &ctx.listeners[*listener_index];
-                    if parent
-                        .section_name
-                        .as_ref()
-                        .is_some_and(|s| s != text(listener, "name", ""))
-                        || parent
-                            .port
-                            .is_some_and(|p| Some(u64::from(p)) != listener["port"].as_u64())
-                        || !allows(ctx.resources, listener, &ctx.options.namespace, &ns, kind)
-                    {
-                        continue;
-                    }
-                    for h in &route_hosts {
-                        if let Some(host) = routes::intersect(text(listener, "hostname", ""), h) {
-                            effective_hosts.insert(host);
-                        }
-                    }
+        let owner = format!("{ns}/{rname}");
+        let ts_ord = canonical_timestamp_order(object.creation_timestamp());
+        let (mut stale, mut rej_spec, mut evict) = (false, None, false);
+        let check_dom = |s: &RouteSpec| -> Result<()> {
+            if let Some(g) = grants {
+                let hs = eff_hosts(ctx, &parents, &ns, kind, s);
+                if !hs.is_empty() {
+                    crate::tenancy::domains::check_gateway(&ns, &hs, Some(g), &emp_own)?;
                 }
             }
-            effective_hosts.into_iter().collect()
+            Ok(())
         };
-        let quota_metrics_for = |target: &RouteSpec| -> (usize, BTreeSet<String>) {
-            let backends: BTreeSet<_> = target
-                .rules
-                .iter()
-                .flat_map(|r| r.all_backends())
-                .map(|b| {
-                    format!(
-                        "{}/{}:{}",
-                        b.namespace.as_deref().unwrap_or(&ns),
-                        b.name,
-                        b.port.unwrap_or(0)
-                    )
-                })
-                .collect();
-            let matches = target
-                .rules
-                .iter()
-                .map(|r| r.matches.len().max(1))
-                .sum::<usize>()
-                * target.hostnames.len().max(1)
-                * ctx.active.len().max(1);
-            (matches, backends)
-        };
-        let within_quota = |target: &RouteSpec,
-                            counts: &BTreeMap<String, (usize, usize, BTreeSet<String>)>|
-         -> bool {
-            quota.is_none_or(|q| {
-                let count = counts.get(&ns);
-                let c0 = count.map_or(0, |c| c.0);
-                let c1 = count.map_or(0, |c| c.1);
-                let c2 = count.map(|c| &c.2);
-                let (matches, backends) = quota_metrics_for(target);
-                let added_backends = backends
-                    .iter()
-                    .filter(|b| c2.is_none_or(|set| !set.contains(*b)))
-                    .count();
-                c0 < q.max_ingresses
-                    && c1 + matches <= q.max_routes
-                    && c2.map_or(0, BTreeSet::len) + added_backends <= q.max_backends
-            })
-        };
-
-        let mut stale = false;
-        let mut rejected_spec = None;
-        let mut evict_retained_script = false;
-        let prepared = (|| -> Result<_> {
+        let prepared: Result<Plan> = (|| {
             ensure!(
                 ctx.options.watches_namespace(&ns),
                 "namespace is outside watch scope"
@@ -208,62 +260,43 @@ pub(super) fn process_routes(
                 .as_ref()
                 .map(Arc::clone)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let lim = spec.rules.len() <= 64
+                && spec.hostnames.len() <= 16
+                && spec.parent_refs.len() <= 16;
             ensure!(
-                spec.rules.len() <= 64
-                    && spec.hostnames.len() <= 16
-                    && spec.parent_refs.len() <= 16,
-                "route specification exceeds limits"
-            );
-            ensure!(
-                spec.rules
+                lim && spec
+                    .rules
                     .iter()
                     .all(|r| r.matches.len() <= 8 && r.backend_refs.len() <= 16),
-                "route rule matches or backendRefs exceed limits"
+                "route specification exceeds limits"
             );
             ensure!(
                 spec.hostnames.iter().all(|h| routes::valid_hostname(h)),
                 "invalid route hostname"
             );
-            // Enforce explicit administrator domain grants on live spec (including multi-label
-            // wildcards). Without explicit grants, Gateway `allowedRoutes` governs cross-namespace
-            // attachment and multiple authorized namespaces may share a hostname on disjoint matches.
-            if let Some(grants) = domain_grants {
-                let hosts_vec = effective_hosts_for(&spec);
-                if !hosts_vec.is_empty() {
-                    crate::tenancy::domains::check_gateway(
-                        &ns,
-                        &hosts_vec,
-                        Some(grants),
-                        &empty_domain_owners,
-                    )?;
-                }
-            }
-            let policy_script = ctx.route_policies.script_spec(&ns, kind, &route_name);
-            // Fail closed before `resolve_script()` whenever ANY RoutePolicy (valid OR invalid)
-            // targets this route or the route carries explicit auth annotations, so broken
-            // protected routes never drop out and fall through to broader unauthenticated routes.
-            let has_policy_or_auth = policy_script.is_some()
-                || ctx.route_policies.targets_route(&ns, kind, &route_name)
-                || object.annotations().keys().any(|k| {
-                    matches!(
-                        k.as_str(),
-                        "rgnix.io/auth-service"
-                            | "rgnix.io/jwt-secret"
-                            | "rgnix.io/jwt-jwks-configmap"
-                            | "rgnix.io/jwt-jwks-url"
-                    )
-                });
-            // Validate quota, path matchers, AND rule filters before arming fail-closed
-            // `rejected_spec` so over-quota or malformed routes cannot inject entries or panic.
-            if has_policy_or_auth && within_quota(&spec, &counts) {
-                let initial_rules_valid = spec.rules.iter().all(|rule| {
-                    rule_matches(rule).all(|m| {
-                        m.path_match(kind == "GRPCRoute").is_ok_and(|path| {
+            check_dom(&spec)?;
+            let ps_spec = ctx.route_policies.script_spec(&ns, kind, &rname);
+            let auth_an = |k: &String| {
+                matches!(
+                    k.as_str(),
+                    "rgnix.io/auth-service"
+                        | "rgnix.io/jwt-secret"
+                        | "rgnix.io/jwt-jwks-configmap"
+                        | "rgnix.io/jwt-jwks-url"
+                )
+            };
+            let prot = ps_spec.is_some()
+                || ctx.route_policies.targets_route(&ns, kind, &rname)
+                || object.annotations().keys().any(auth_an);
+            if prot && within_quota(quota, &counts, &ns, &spec, ctx.active.len()) {
+                let ok_r = spec.rules.iter().all(|r| {
+                    rule_matches(r).all(|m| {
+                        m.path_match(kind == "GRPCRoute").is_ok_and(|p| {
                             routes::filters(
-                                rule,
+                                r,
                                 80,
                                 matches!(
-                                    path,
+                                    p,
                                     PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
                                 ),
                             )
@@ -271,48 +304,11 @@ pub(super) fn process_routes(
                         })
                     })
                 });
-                if initial_rules_valid {
-                    rejected_spec = Some(spec.clone());
-                }
+                ok_r.then(|| rej_spec = Some(spec.clone()));
             }
-            let (plugin_config, raw_params_val) = if let Some(ps) = policy_script {
-                let inline_val = ps.config.clone().unwrap_or_else(|| json!({}));
-                let ref_val = if let Some(cfg_ref) = &ps.config_ref {
-                    let cm = find(ctx.resources, "ConfigMap", &ns, &cfg_ref.config_map_ref)
-                        .with_context(|| {
-                            format!(
-                                "script configRef ConfigMap {} missing",
-                                cfg_ref.config_map_ref
-                            )
-                        })?;
-                    let raw = cm.data["data"][&cfg_ref.key].as_str().with_context(|| {
-                        format!(
-                            "script configRef key {} missing in {}",
-                            cfg_ref.key, cfg_ref.config_map_ref
-                        )
-                    })?;
-                    Some(
-                        serde_json::from_str::<serde_json::Value>(raw)
-                            .context("script configRef value must be valid JSON")?,
-                    )
-                } else {
-                    None
-                };
-                if ps.config.is_some()
-                    || ref_val.is_some()
-                    || !ps.metrics.is_empty()
-                    || ps.fuel.is_some()
-                {
-                    let cfg =
-                        crate::script::PluginConfig::from_value(&inline_val, ref_val.as_ref())?
-                            .with_policy(&ps.metrics, ps.fuel)?;
-                    let effective_val = ref_val.or_else(|| ps.config.clone());
-                    (Some(Arc::new(cfg)), effective_val)
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
+            let (pcfg, raw_p) = match ps_spec {
+                Some(ps) => load_plugin_cfg(ctx.resources, &ns, ps)?,
+                None => (None, None),
             };
             let (spec, script, retained) = resolve_script(
                 ctx.resources,
@@ -321,96 +317,43 @@ pub(super) fn process_routes(
                 ctx.shared,
                 history,
                 quota,
-                (ctx.options, kind, policy_script),
+                (ctx.options, kind, ps_spec),
             )?;
             stale = retained;
-            // Re-validate explicit administrator domain grants on the EFFECTIVE spec (including any
-            // retained checkpointed `previous.spec`) so a revoked domain grant cannot be hijacked
-            // via script retention.
-            if retained && let Some(grants) = domain_grants {
-                let hosts_vec = effective_hosts_for(&spec);
-                if !hosts_vec.is_empty()
-                    && let Err(err) = crate::tenancy::domains::check_gateway(
-                        &ns,
-                        &hosts_vec,
-                        Some(grants),
-                        &empty_domain_owners,
-                    )
-                {
-                    evict_retained_script = true;
-                    return Err(err);
-                }
+            if retained && let Err(e) = check_dom(&spec) {
+                evict = true;
+                return Err(e);
             }
             ensure!(
-                within_quota(&spec, &counts),
+                within_quota(quota, &counts, &ns, &spec, ctx.active.len()),
                 "namespace configuration quota exceeded"
             );
-            let accepted_object: std::borrow::Cow<'_, DynamicObject> =
-                if retained && let Some(previous) = history.scripts.get(&uid) {
-                    let mut cloned = (**object).clone();
-                    cloned.metadata.annotations = Some(previous.annotations.clone());
-                    std::borrow::Cow::Owned(cloned)
-                } else {
-                    std::borrow::Cow::Borrowed(object.as_ref())
-                };
-            let mut compiled_rules: Vec<Vec<(spec::Match, PathMatch, routes::Policy)>> =
-                Vec::with_capacity(spec.rules.len());
-            for rule in &spec.rules {
-                ensure!(
-                    kind != "GRPCRoute" || rule.timeouts.is_none(),
-                    "GRPCRoute timeouts are not supported"
-                );
-                ensure!(
-                    kind != "GRPCRoute" || rule.retry.is_none(),
-                    "GRPCRoute retry is not supported"
-                );
-                if let Some(retry) = &rule.retry {
-                    validate_gateway_retry(retry)?;
-                }
-                ensure!(
-                    rule.mirror().is_none() || quota.is_none_or(|q| q.allow_mirroring),
-                    "administrator policy forbids mirroring"
-                );
-                ensure!(
-                    rule.name
-                        .as_deref()
-                        .is_none_or(crate::tenancy::dns_subdomain_name),
-                    "invalid rule name"
-                );
-                let mut compiled_matches = Vec::with_capacity(rule.matches.len().max(1));
-                for matcher in rule_matches(rule) {
-                    let path = matcher.path_match(kind == "GRPCRoute")?;
-                    let policy = routes::filters(
-                        rule,
-                        80,
-                        matches!(
-                            path,
-                            PathMatch::IngressPrefix(_) | PathMatch::GatewayPrefix(_)
-                        ),
-                    )?;
-                    compiled_matches.push((matcher, path, policy));
-                }
-                compiled_rules.push(compiled_matches);
-            }
-            // An unavailable auth dependency must not expose a broader unauthenticated route.
-            rejected_spec = Some(spec.clone());
-            let (mut settings, mut backend_opts, backend_tls) = route_settings(
-                &accepted_object,
+            let acc_obj: Cow<'_, Dyn> = if retained && let Some(prev) = history.scripts.get(&uid) {
+                let mut c = (**object).clone();
+                c.metadata.annotations = Some(prev.annotations.clone());
+                Cow::Owned(c)
+            } else {
+                Cow::Borrowed(object.as_ref())
+            };
+            let compiled = compile_rules(&spec, kind, quota)?;
+            rej_spec = Some(spec.clone());
+            let (mut settings, mut bopts, btls) = route_settings(
+                &acc_obj,
                 ctx.options,
                 quota,
                 kind == "GRPCRoute",
                 ctx.dependencies,
                 ctx.backend_index,
             )?;
-            let mut traffic = accepted_object
+            let mut traffic = acc_obj
                 .annotations()
                 .get("rgnix.io/traffic-policy")
                 .map(|v| crate::rollout::Policy::parse(v))
                 .transpose()?;
             ctx.route_policies.apply(
-                (&ns, kind, &route_name),
+                (&ns, kind, &rname),
                 &mut settings,
-                &mut backend_opts,
+                &mut bopts,
                 &mut traffic,
                 (ctx.dependencies, ctx.backend_index),
                 ctx.options,
@@ -425,463 +368,394 @@ pub(super) fn process_routes(
                 ctx.options.cache_zone.as_ref(),
                 ctx.options.upload_temp_dir.as_deref(),
             )?;
-            if let Some(quota) = quota {
-                quota.constrain(&mut settings);
+            if let Some(q) = quota {
+                q.constrain(&mut settings);
             }
             settings.experiment.experiments_disabled |= ctx.experiments_disabled;
-            if let Some(guard) = settings.experiment.mirror_guard.as_mut() {
-                guard.scale_for_replicas(ctx.budget_replicas);
+            if let Some(g) = settings.experiment.mirror_guard.as_mut() {
+                g.scale_for_replicas(ctx.budget_replicas);
             }
-            if settings.script_policy.fallback_backend.is_some() || raw_params_val.is_some() {
-                let declared_backends = collect_declared_backends(&spec, &ns);
+            if settings.script_policy.fallback_backend.is_some() || raw_p.is_some() {
+                let decl_bs = collect_declared_backends(&spec, &ns);
                 if let Some(fb) = settings.script_policy.fallback_backend.as_deref() {
                     ensure!(
-                        declared_backends.contains(fb),
-                        "RoutePolicy script.fallbackBackend {fb:?} is not a declared backendRef in this route"
+                        decl_bs.contains(fb),
+                        "RoutePolicy script.fallbackBackend {fb:?} not declared"
                     );
                 }
-                if let Some(params_val) = &raw_params_val
-                    && let Some(decl) =
-                        crate::model::DeclarativeExperiment::from_params_value(params_val)?
+                if let Some(pv) = &raw_p
+                    && let Some(d) = DeclarativeExperiment::from_params_value(pv)?
                 {
-                    decl.validate_against(&settings.script_policy.capabilities, |b| {
-                        declared_backends.contains(b)
+                    d.validate_against(&settings.script_policy.capabilities, |b| {
+                        decl_bs.contains(b)
                     })?;
-                    if decl.needs_body {
-                        ensure!(
-                            settings.body_policy.inspection != crate::body::Inspection::Off,
-                            "declarative params.json json_eq requires RoutePolicy body.mode=full or prefix"
-                        );
-                    }
-                    settings.experiment.declarative = Some(Arc::new(decl));
+                    ensure!(
+                        !d.needs_body
+                            || settings.body_policy.inspection != crate::body::Inspection::Off,
+                        "declarative json_eq requires body inspection"
+                    );
+                    settings.experiment.declarative = Some(Arc::new(d));
                 }
             }
-            if let Some(cfg) = &plugin_config
-                && let Some(exp_str) = cfg.lookup("expires_at")
-            {
-                let exp_unix = crate::model::ExperimentPolicy::validate_expires_at(
-                    exp_str,
-                    settings.experiment.max_experiment_ttl_secs,
-                )
-                .context("invalid params.json expires_at")?;
-                settings.experiment.expires_at_unix = Some(
-                    settings
-                        .experiment
-                        .expires_at_unix
-                        .map_or(exp_unix, |p| p.min(exp_unix)),
-                );
-            }
-            if let Some(cfg) = &plugin_config
-                && let Some(warmup_str) = cfg.lookup("warmup_until")
-            {
-                let warmup_unix = crate::model::parse_rfc3339_unix(warmup_str)
-                    .context("invalid params.json warmup_until")?;
-                if let Some(exp_unix) = settings.experiment.expires_at_unix {
-                    ensure!(
-                        warmup_unix <= exp_unix,
-                        "params.json warmup_until ({warmup_str}) must not exceed expires_at"
+            if let Some(cfg) = &pcfg {
+                if let Some(es) = cfg.lookup("expires_at") {
+                    let eu = ExperimentPolicy::validate_expires_at(
+                        es,
+                        settings.experiment.max_experiment_ttl_secs,
+                    )
+                    .context("invalid params.json expires_at")?;
+                    settings.experiment.expires_at_unix = Some(
+                        settings
+                            .experiment
+                            .expires_at_unix
+                            .map_or(eu, |p| p.min(eu)),
                     );
                 }
-                settings.experiment.warmup_until_unix = Some(warmup_unix);
+                if let Some(ws) = cfg.lookup("warmup_until") {
+                    let wu = parse_rfc3339_unix(ws).context("invalid params.json warmup_until")?;
+                    ensure!(
+                        settings
+                            .experiment
+                            .expires_at_unix
+                            .is_none_or(|eu| wu <= eu),
+                        "warmup_until exceeds expires_at"
+                    );
+                    settings.experiment.warmup_until_unix = Some(wu);
+                }
             }
-            let disabled_by_params = plugin_config
+            let dis_p = pcfg
                 .as_ref()
                 .is_some_and(|c| c.lookup("enabled") == Some("false"));
+            let has_exp =
+                script.is_some() || settings.experiment.declarative.is_some() || traffic.is_some();
             if settings.experiment.max_experiment_ttl_secs.is_some()
                 && !settings.experiment.experiments_disabled
-                && !disabled_by_params
-                && (script.is_some()
-                    || settings.experiment.declarative.is_some()
-                    || traffic.is_some())
+                && !dis_p
+                && has_exp
             {
                 ensure!(
                     settings.experiment.expires_at_unix.is_some(),
-                    "RoutePolicy maxExperimentTtl requires expires_at in params.json or traffic.expiresAt"
+                    "maxExperimentTtl requires expires_at"
                 );
             }
-            let settings = (settings, backend_opts, backend_tls, plugin_config);
-            if let Some(traffic) = &traffic {
+            if let Some(t) = &traffic {
                 ensure!(
-                    traffic.metric_gates.iter().all(|name| ctx
-                        .controls
-                        .metrics
-                        .gates
-                        .contains_key(name)),
-                    "traffic policy references an unconfigured metric gate"
+                    t.metric_gates
+                        .iter()
+                        .all(|n| ctx.controls.metrics.gates.contains_key(n)),
+                    "unconfigured metric gate"
                 );
                 ensure!(
-                    !traffic.has_mirrors() || spec.rules.iter().all(|r| r.mirror().is_none()),
-                    "standard RequestMirror and traffic-policy mirror cannot be combined"
+                    !t.has_mirrors() || spec.rules.iter().all(|r| r.mirror().is_none()),
+                    "RequestMirror and traffic-policy mirror conflict"
                 );
                 ensure!(
-                    !traffic.has_mirrors() || quota.is_none_or(|q| q.allow_mirroring),
+                    !t.has_mirrors() || quota.is_none_or(|q| q.allow_mirroring),
                     "administrator policy forbids mirroring"
                 );
                 for rule in &spec.rules {
-                    ensure!(
-                        traffic
-                            .services()
-                            .all(|alias| rule.backend_refs.iter().any(|b| b
-                                .namespace
-                                .as_deref()
-                                .unwrap_or(&ns)
-                                == ns
+                    let has_al = |al: &str| {
+                        rule.backend_refs.iter().any(|b| {
+                            b.namespace.as_deref().unwrap_or(&ns) == ns
                                 && b.group.as_deref().unwrap_or("").is_empty()
                                 && b.kind.as_deref().unwrap_or("Service") == "Service"
-                                && alias == format!("{}:{}", b.name, b.port.unwrap_or(0)))),
-                        "traffic policy targets must be numeric-port Service backendRefs in every rule in this namespace"
+                                && al == format!("{}:{}", b.name, b.port.unwrap_or(0))
+                        })
+                    };
+                    ensure!(
+                        t.services().all(has_al),
+                        "traffic policy targets must be Service backendRefs"
                     );
                     ensure!(
                         !rule.filters.iter().any(|f| f.type_ == "RequestRedirect"),
-                        "traffic policy cannot be combined with RequestRedirect"
+                        "traffic policy cannot combine with RequestRedirect"
                     );
                 }
             }
-            Ok((spec, compiled_rules, script, settings, traffic))
+            Ok((
+                spec,
+                compiled,
+                script,
+                (settings, bopts, btls, pcfg),
+                traffic,
+            ))
         })();
-
         if prepared.is_err() {
-            let policy_script = ctx.route_policies.script_spec(&ns, kind, &route_name);
-            let previous_script = (!evict_retained_script)
-                .then_some(previous_script)
+            let ps_spec = ctx.route_policies.script_spec(&ns, kind, &rname);
+            let keep = (!evict)
+                .then_some(prev_script)
                 .flatten()
-                .filter(|previous| {
-                    previous.source_still_valid(ctx.resources, &ns, object, policy_script)
-                });
-            if let Some(previous) = previous_script {
-                history.scripts.insert(uid.clone(), previous);
+                .filter(|p| p.source_still_valid(ctx.resources, &ns, object, ps_spec));
+            if let Some(p) = keep {
+                history.scripts.insert(uid.clone(), p);
             } else {
                 history.scripts.remove(&uid);
             }
         }
-
-        let rejected = if prepared.is_err() {
-            rejected_spec
-                .filter(|spec| {
-                    within_quota(spec, &counts)
-                        && domain_grants.is_none_or(|grants| {
-                            let hosts_vec = effective_hosts_for(spec);
-                            hosts_vec.is_empty()
-                                || crate::tenancy::domains::check_gateway(
-                                    &ns,
-                                    &hosts_vec,
-                                    Some(grants),
-                                    &empty_domain_owners,
-                                )
-                                .is_ok()
-                        })
-                })
-                .map(|spec| {
-                    let compiled_rules: Vec<Vec<(spec::Match, PathMatch, routes::Policy)>> = spec
-                        .rules
-                        .iter()
-                        .map(|rule| {
-                            rule_matches(rule)
-                                .map(|m| {
-                                    let path = m.path_match(kind == "GRPCRoute").unwrap();
-                                    (m, path, routes::Policy::default())
-                                })
-                                .collect()
-                        })
-                        .collect();
+        let rejected = prepared
+            .is_err()
+            .then(|| {
+                let s = rej_spec.filter(|s| {
+                    within_quota(quota, &counts, &ns, s, ctx.active.len()) && check_dom(s).is_ok()
+                })?;
+                let cr = s
+                    .rules
+                    .iter()
+                    .map(|r| {
+                        rule_matches(r)
+                            .map(|m| {
+                                let p = m.path_match(kind == "GRPCRoute").unwrap();
+                                (m, p, routes::Policy::default())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Some((
+                    s,
+                    cr,
+                    None,
                     (
-                        spec,
-                        compiled_rules,
+                        Settings::default(),
+                        crate::backend::Options::default(),
+                        false,
                         None,
-                        (
-                            Settings::default(),
-                            crate::backend::Options::default(),
-                            false,
-                            None,
-                        ),
-                        None,
-                    )
-                })
-        } else {
-            None
-        };
+                    ),
+                    None,
+                ))
+            })
+            .flatten();
         let failed_policy = rejected.is_some();
         let plan = prepared.as_ref().ok().or(rejected.as_ref());
-        // Charge namespace quotas ONLY when a route is actually programmed (either active or
-        // fail-closed `rejected`), preventing unbounded fail-closed entry injection.
         if let Some((spec, _, _, _, _)) = plan {
-            let (matches, backends) = quota_metrics_for(spec);
-            let count = counts.entry(ns.clone()).or_default();
-            count.0 += 1;
-            count.1 += matches;
-            count.2.extend(backends);
+            let (ms, bs) = quota_metrics(spec, &ns, ctx.active.len());
+            let c = counts.entry(ns.clone()).or_default();
+            (c.0, c.1) = (c.0 + 1, c.1 + ms);
+            c.2.extend(bs);
         }
-
-        let mut parent_statuses = Vec::with_capacity(parents.len());
-        let mut programmed_listeners: BTreeSet<usize> = BTreeSet::new();
-        let mut policy_programmed = false;
-        let mut any_rule_failed = false;
-        let mut route_rollback_reason: Option<String> = None;
-
+        let (mut p_sts, mut prog_l) = (Vec::with_capacity(parents.len()), BTreeSet::new());
+        let (mut pol_prog, mut any_fail, mut rb_reason) = (false, false, None::<String>);
         for parent in parents {
-            let mut accepted = false;
-            let mut resolved = true;
-            let mut ref_reason = "ResolvedRefs";
-            let mut reason = "NoMatchingParent";
-            let mut message = "No matching listener".to_owned();
-            if let Some((
-                spec,
-                compiled_rules,
-                script,
-                (settings, backend_options, backend_tls, plugin_config),
-                traffic,
-            )) = plan
-            {
-                for (listener_index, route_index, valid) in ctx.active {
-                    let listener = &ctx.listeners[*listener_index];
-                    if parent
+            let (mut acc, mut res_ok, mut r_ref) = (false, true, "ResolvedRefs");
+            let (mut rs, mut ms) = ("NoMatchingParent", String::from("No matching listener"));
+            if let Some((spec, compiled, script, (settings, bopts, btls, pcfg), traffic)) = plan {
+                for &(li, ri, valid) in ctx.active {
+                    let l = &ctx.listeners[li];
+                    let sn = parent
                         .section_name
-                        .as_ref()
-                        .is_some_and(|s| s != text(listener, "name", ""))
-                        || parent
-                            .port
-                            .is_some_and(|p| Some(u64::from(p)) != listener["port"].as_u64())
-                    {
+                        .as_deref()
+                        .is_some_and(|s| s != text(l, "name", ""));
+                    let pt = parent
+                        .port
+                        .is_some_and(|p| Some(u64::from(p)) != l["port"].as_u64());
+                    if sn || pt {
                         continue;
                     }
-                    if !allows(ctx.resources, listener, &ctx.options.namespace, &ns, kind) {
-                        if !accepted {
-                            reason = "NotAllowedByListeners";
-                            message = "Listener does not allow this route".into();
-                        }
+                    if !allows(ctx.resources, l, &ctx.options.namespace, &ns, kind) {
+                        (!acc).then(|| {
+                            (rs, ms) = (
+                                "NotAllowedByListeners",
+                                "Listener does not allow this route".into(),
+                            )
+                        });
                         continue;
                     }
-                    let route_hosts = if spec.hostnames.is_empty() {
-                        vec![String::new()]
-                    } else {
-                        spec.hostnames.clone()
-                    };
-                    let hosts: Vec<_> = route_hosts
+                    let emp = [String::new()];
+                    let rhs = sel(spec.hostnames.is_empty(), &emp[..], &spec.hostnames);
+                    let hs: Vec<_> = rhs
                         .iter()
-                        .filter_map(|h| routes::intersect(text(listener, "hostname", ""), h))
+                        .filter_map(|h| routes::intersect(text(l, "hostname", ""), h))
                         .collect();
-                    if hosts.is_empty() {
-                        if !accepted {
-                            reason = "NoMatchingListenerHostname";
-                            message = "Route and listener hostnames do not intersect".into();
-                        }
+                    if hs.is_empty() {
+                        (!acc).then(|| {
+                            (rs, ms) = (
+                                "NoMatchingListenerHostname",
+                                "No hostname intersection".into(),
+                            )
+                        });
                         continue;
                     }
-                    accepted = !failed_policy;
-                    reason = if failed_policy {
-                        "UnsupportedValue"
+                    (acc, rs) = (
+                        !failed_policy,
+                        sel(failed_policy, "UnsupportedValue", "Accepted"),
+                    );
+                    ms = if failed_policy {
+                        (res_ok, r_ref) = (false, "InvalidPolicy");
+                        format!("{:#}", prepared.as_ref().err().unwrap())
                     } else {
-                        "Accepted"
+                        domains
+                            .entry(li)
+                            .or_default()
+                            .insert((kind, ns.clone(), rname.clone()));
+                        sel(stale, "Previous valid plugin retained", "Route accepted").into()
                     };
-                    message = if stale {
-                        "Previous valid plugin and route retained after compilation failure"
-                    } else {
-                        "Route accepted"
-                    }
-                    .into();
-                    if failed_policy {
-                        resolved = false;
-                        ref_reason = "InvalidPolicy";
-                        message = format!("{:#}", prepared.as_ref().err().unwrap());
-                    } else {
-                        domains.entry(*listener_index).or_default().insert((
-                            kind,
-                            ns.clone(),
-                            route_name.clone(),
-                        ));
-                    }
-                    // Duplicate or overlapping parentRefs targeting the same Gateway listener
-                    // still receive accurate parent status, but must only program the listener once.
-                    if !programmed_listeners.insert(*listener_index) {
+                    if !prog_l.insert(li) {
                         continue;
                     }
-                    let backend_ctx = BackendContext {
+                    let bctx = BackendContext {
                         resources: ctx.resources,
                         backend_index: ctx.backend_index,
                         tls_policies: ctx.tls_policies,
                         ns: &ns,
                         kind,
                         uid: &uid,
-                        listener_valid: *valid,
+                        listener_valid: valid,
                         failed_policy,
                         allow_zero_weight: traffic.is_some()
                             || script.is_some()
                             || settings.experiment.declarative.is_some(),
                         settings,
-                        backend_options,
-                        backend_tls: *backend_tls,
+                        backend_options: bopts,
+                        backend_tls: *btls,
                     };
-                    for (rule_index, rule) in spec.rules.iter().enumerate() {
-                        let resolved_rule = resolve_rule_backends(
-                            &backend_ctx,
+                    let lport = l["port"].as_u64().unwrap() as u16;
+                    for (r_idx, rule) in spec.rules.iter().enumerate() {
+                        let rb = resolve_rule_backends(
+                            &bctx,
                             rule,
                             &mut snapshot.backends,
-                            &mut resolved,
-                            &mut ref_reason,
+                            &mut res_ok,
+                            &mut r_ref,
                         );
-                        let mut weights = resolved_rule.weights;
-                        let mut bindings = resolved_rule.bindings;
-                        let mirror_backend = resolved_rule.mirror_backend;
-
-                        // Attachment and reference status still apply when a listener cannot serve traffic.
+                        let (mut wts, mut binds, mirs) =
+                            (rb.weights, rb.bindings, rb.mirror_backends);
                         if !valid {
                             continue;
                         }
-                        let rollout = traffic.as_ref().and_then(|policy| {
-                            if !policy.services().all(|s| bindings.contains_key(s)) {
-                                return None;
-                            }
-                            let state = ctx.shared.rollouts.get_for(
+                        let rollout = traffic.as_ref().and_then(|pol| {
+                            pol.services()
+                                .all(|s| binds.contains_key(s))
+                                .then_some(())?;
+                            let st = ctx.shared.rollouts.get_for(
                                 kind,
-                                &owner_key,
+                                &owner,
                                 &uid,
-                                policy.clone(),
-                                bindings.clone(),
+                                pol.clone(),
+                                binds.clone(),
                             );
-                            if state
-                                .sync_progress(
-                                    object
-                                        .annotations()
-                                        .get(crate::ingress::release::PROGRESS)
-                                        .map(String::as_str),
-                                )
-                                .is_err()
-                            {
-                                return None;
-                            }
+                            let pg = object
+                                .annotations()
+                                .get(crate::ingress::release::PROGRESS)
+                                .map(String::as_str);
+                            st.sync_progress(pg).ok()?;
                             if object.annotations().get("rgnix.io/rolled-back-revision")
-                                == Some(&policy.revision)
+                                == Some(&pol.revision)
                             {
-                                state.force_rollback();
+                                st.force_rollback();
                             }
-                            Some(state)
+                            Some(st)
                         });
-                        let invalid_traffic = traffic.is_some() && rollout.is_none();
-                        if invalid_traffic {
-                            resolved = false;
-                            ref_reason = "BackendNotFound";
-                            weights = vec![(None, 1)];
-                            bindings.clear();
-                            any_rule_failed = true;
+                        let bad_tr = traffic.is_some() && rollout.is_none();
+                        if bad_tr {
+                            (res_ok, r_ref, wts, any_fail) =
+                                (false, "BackendNotFound", vec![(None, 1)], true);
+                            binds.clear();
                         }
-                        let mut route_defense = None;
-                        let mut invalid_security = false;
-                        if !failed_policy && !invalid_traffic {
+                        let (mut def, mut bad_sec) = (None, false);
+                        if !failed_policy && !bad_tr {
                             match ctx.security_policies.resolve_for_route(
                                 &ns,
                                 kind,
-                                &route_name,
-                                &bindings,
+                                &rname,
+                                &binds,
                                 updates,
                                 &mut snapshot.backends,
                             ) {
-                                Ok(def) => route_defense = def,
-                                Err(err) => {
-                                    // Fail-closed: invalid SecurityPolicy blocks serving unprotected route
-                                    // across backends, rollouts, redirects, mirrors, scripts, and declarative rules.
-                                    invalid_security = true;
-                                    any_rule_failed = true;
-                                    resolved = false;
-                                    ref_reason = "InvalidSecurityPolicy";
-                                    message = format!("{err:#}");
-                                    weights = vec![(None, 1)];
-                                    bindings.clear();
+                                Ok(d) => def = d,
+                                Err(e) => {
+                                    (bad_sec, any_fail, res_ok, r_ref, ms, wts) = (
+                                        true,
+                                        true,
+                                        false,
+                                        "InvalidSecurityPolicy",
+                                        format!("{e:#}"),
+                                        vec![(None, 1)],
+                                    );
+                                    binds.clear();
                                 }
                             }
                         }
-                        let rule_fail_closed = failed_policy || invalid_traffic || invalid_security;
-                        let effective_rollout = if rule_fail_closed {
+                        let fc = failed_policy || bad_tr || bad_sec;
+                        let eff_ro = if fc {
                             None
                         } else {
-                            if route_rollback_reason.is_none()
-                                && let Some(reason) =
-                                    rollout.as_ref().and_then(|r| r.rollback_reason())
-                            {
-                                route_rollback_reason = Some(reason);
+                            if rb_reason.is_none() {
+                                rb_reason = rollout.as_ref().and_then(|r| r.rollback_reason());
                             }
                             rollout
                         };
-                        let listener_port = listener["port"].as_u64().unwrap() as u16;
-                        for (match_index, (matcher, path, compiled_policy)) in
-                            compiled_rules[rule_index].iter().enumerate()
-                        {
-                            let mut policy = if rule_fail_closed {
+                        for (mi, (matcher, path, cpol)) in compiled[r_idx].iter().enumerate() {
+                            let mut pol = if fc {
                                 Default::default()
                             } else {
-                                let mut p = compiled_policy.clone();
-                                p.listener_port = listener_port;
+                                let mut p = cpol.clone();
+                                p.listener_port = lport;
                                 p
                             };
-                            policy.backends = weights.clone();
-                            if !rule_fail_closed && let Some(mirror) = &mut policy.mirror {
-                                mirror.backend = mirror_backend.clone();
+                            pol.backends = wts.clone();
+                            if !fc {
+                                for (i, m) in pol.mirrors.iter_mut().enumerate() {
+                                    m.backend = mirs.get(i).cloned().flatten();
+                                }
+                                pol.mirror = pol
+                                    .mirrors
+                                    .iter()
+                                    .find(|m| m.backend.is_some())
+                                    .or_else(|| pol.mirrors.first())
+                                    .cloned();
                             }
-                            if let Some(quota) = quota {
-                                let ceiling =
-                                    std::time::Duration::from_secs(quota.max_timeout_seconds);
-                                policy.timeouts.request =
-                                    policy.timeouts.request.map(|v| v.min(ceiling));
-                                policy.timeouts.backend_request =
-                                    policy.timeouts.backend_request.map(|v| v.min(ceiling));
+                            if let Some(q) = quota {
+                                let ceil = std::time::Duration::from_secs(q.max_timeout_seconds);
+                                pol.timeouts.request = pol.timeouts.request.map(|v| v.min(ceil));
+                                pol.timeouts.backend_request =
+                                    pol.timeouts.backend_request.map(|v| v.min(ceil));
                             }
-                            let mut route_settings = if rule_fail_closed {
+                            let mut rset = if fc {
                                 Settings::default()
                             } else {
                                 let mut s = settings.clone();
-                                s.defense = route_defense.clone();
-                                if let Some(retry) = &rule.retry {
+                                s.defense = def.clone();
+                                if s.cors.is_none()
+                                    && let Some(c) = &pol.cors
+                                {
+                                    s.cors = Some(c.clone());
+                                }
+                                if let Some(rt) = &rule.retry {
                                     apply_gateway_retry(
-                                        retry,
+                                        rt,
                                         &mut s.proxy_request,
                                         ctx.options.upload_temp_dir.as_deref(),
                                     );
                                 }
                                 s
                             };
-                            route_settings.gateway = Some(policy);
-                            let id = format!(
-                                "{owner_key}:gateway:{kind}:{listener_index}:{rule_index}:{match_index}"
-                            );
+                            rset.gateway = Some(pol);
+                            let id = format!("{owner}:gateway:{kind}:{li}:{r_idx}:{mi}");
                             let route = Arc::new(Route {
                                 metrics: Default::default(),
                                 id: id.clone(),
                                 namespace: Some(ns.clone()),
                                 tenant: quota.map(|q| ctx.shared.tenants.tenant(&ns, q)),
-                                rollout: effective_rollout.clone(),
+                                rollout: eff_ro.clone(),
                                 matcher: path.clone(),
                                 action: Action::Unavailable,
-                                settings: route_settings,
-                                script: if rule_fail_closed {
-                                    None
-                                } else {
-                                    script.clone()
-                                },
-                                plugin_config: if rule_fail_closed {
-                                    None
-                                } else {
-                                    plugin_config.clone()
-                                },
-                                allowed_backends: bindings.clone(),
+                                settings: rset,
+                                script: sel(fc, None, script.clone()),
+                                plugin_config: sel(fc, None, pcfg.clone()),
+                                allowed_backends: binds.clone(),
                             });
-                            policy_programmed |= !rule_fail_closed;
-                            for host in &hosts {
+                            pol_prog |= !fc;
+                            for host in &hs {
                                 let routing = snapshot.gateway.as_mut().unwrap();
-                                routing.listeners[*route_index].entries.push(Entry {
+                                routing.listeners[ri].entries.push(Entry {
                                     hostname: host.clone(),
                                     matcher: matcher.clone(),
                                     grpc: kind == "GRPCRoute",
-                                    order: (
-                                        timestamp_order.clone(),
-                                        ns.clone(),
-                                        route_name.clone(),
-                                        rule_index,
-                                        match_index,
-                                    ),
+                                    order: (ts_ord.clone(), ns.clone(), rname.clone(), r_idx, mi),
                                     route_id: id.clone(),
                                     route: route.clone(),
                                 });
                                 snapshot.hosts.push(VirtualHost {
-                                    listener: routing.listeners[*route_index].address,
+                                    listener: routing.listeners[ri].address,
                                     names: vec![host.clone()],
                                     default: host.is_empty(),
                                     ingress: false,
@@ -892,67 +766,47 @@ pub(super) fn process_routes(
                         }
                     }
                 }
-            } else if let Err(error) = &prepared {
-                reason = "UnsupportedValue";
-                message = format!("{error:#}");
+            } else if let Err(e) = &prepared {
+                (rs, ms) = ("UnsupportedValue", format!("{e:#}"));
             }
-            let mut route_conditions =
-                conditions(object, accepted, reason, &message, resolved, ref_reason);
+            let mut cs = conditions(object, acc, rs, &ms, res_ok, r_ref);
             if stale {
-                route_conditions.push(condition(
+                cs.push(condition(
                     object,
                     "rgnix.io/PluginReady",
                     false,
                     "CompilationFailed",
-                    "Previous valid plugin retained; current references and endpoint withdrawals still apply",
+                    "Previous valid plugin retained",
                 ));
             }
-            parent_statuses.push(json!({"parentRef":parent,"controllerName":CONTROLLER,"conditions":route_conditions}));
+            p_sts
+                .push(json!({"parentRef": parent, "controllerName": CONTROLLER, "conditions": cs}));
         }
-
-        if policy_programmed
-            && !any_rule_failed
+        if pol_prog
+            && !any_fail
             && !stale
-            && let Ok((_, _, script, (settings, _, _, plugin_config), _)) = &prepared
+            && let Ok((_, _, script, (settings, _, _, pcfg), _)) = &prepared
         {
-            let script_digest = script.as_ref().map(|s| s.digest.clone()).or_else(|| {
-                settings
-                    .experiment
-                    .declarative
-                    .as_ref()
-                    .map(|d| d.digest.clone())
-            });
-            let params_digest = settings
-                .experiment
-                .declarative
+            let decl = settings.experiment.declarative.as_ref();
+            let sd = script
                 .as_ref()
-                .map(|d| d.digest.clone())
-                .or_else(|| {
-                    plugin_config.as_ref().map(|c| {
-                        let mut hex = String::with_capacity(64);
-                        for b in c.digest {
-                            use std::fmt::Write;
-                            let _ = write!(&mut hex, "{b:02x}");
-                        }
-                        hex
-                    })
-                });
+                .map(|s| s.digest.clone())
+                .or_else(|| decl.map(|d| d.digest.clone()));
+            let pd = decl.map(|d| d.digest.clone()).or_else(|| {
+                pcfg.as_ref()
+                    .map(|c| c.digest.iter().map(|b| format!("{b:02x}")).collect())
+            });
             policy_observations.insert(
-                (ns.clone(), kind.to_owned(), route_name),
+                (ns.clone(), kind.to_owned(), rname),
                 PolicyObservation {
-                    script_digest,
-                    params_digest,
-                    rollback_reason: route_rollback_reason,
+                    script_digest: sd,
+                    params_digest: pd,
+                    rollback_reason: rb_reason,
                 },
             );
         }
-        updates.push(Update::new(
-            kind,
-            object,
-            json!({"parents": parent_statuses}),
-        ));
+        updates.push(Update::new(kind, object, json!({"parents": p_sts})));
     }
-
     RouteBuildOutputs {
         domains,
         live_scripts,

@@ -16,6 +16,7 @@ pub(super) fn apply_spec_fields(
                 per_second: local.requests_per_second,
                 burst: local.burst.unwrap_or(local.requests_per_second),
                 key: traffic::Key::parse(&local.key)?,
+                scope: local.scope,
             });
         }
         if let Some(ext) = &rl.external {
@@ -463,6 +464,10 @@ pub(super) fn apply_spec_fields(
 
     if let Some(enabled) = spec.access_log {
         settings.access_log = enabled.then(|| "/dev/stdout".into());
+    }
+    if let Some(cors) = &spec.cors {
+        cors.validate()?;
+        settings.cors = Some(cors.clone());
     }
     Ok(())
 }

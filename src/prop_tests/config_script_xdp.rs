@@ -138,6 +138,7 @@ http {
                     per_second: 10,
                     burst: 10,
                     key: rate_key.clone(),
+                    scope: crate::traffic::RateScope::Local,
                 }),
                 concurrency: Some(Concurrency {
                     limit: 5,

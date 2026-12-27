@@ -48,6 +48,8 @@ struct Scope {
     brotli_level: Option<u32>,
     defense_policy: Option<Arc<crate::defense::DefensePolicy>>,
     defense_policy_paths: Vec<PathBuf>,
+    acme_enabled: bool,
+    acme: Option<crate::acme::AcmeConfig>,
 }
 
 pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
@@ -177,6 +179,15 @@ pub(crate) const SUPPORTED_DIRECTIVES: &[&str] = &[
     "rgnix_balance",
     "rgnix_max_inflight",
     "rgnix_health_check",
+    "rgnix_cors",
+    "rgnix_acme",
+    "rgnix_acme_directory",
+    "rgnix_acme_email",
+    "rgnix_acme_storage",
+    "rgnix_acme_challenge",
+    "rgnix_acme_dns_command",
+    "rgnix_acme_dns_webhook",
+    "rgnix_acme_domains",
 ];
 
 pub(super) fn read_asset_bytes(
@@ -478,19 +489,41 @@ pub(crate) fn load_nodes_with_assets(
             }
             let default = explicit_default || first;
             if tls {
-                let certificate = certificate
-                    .as_ref()
-                    .context("TLS listener requires a certificate")?;
-                for name in &names {
-                    certificate.validate_name(name)?;
-                    result.certificates.push(TlsHost {
-                        listener: address,
-                        name: name.clone(),
-                        ingress: false,
-                        default,
-                        certificate: Some(certificate.clone()),
-                        client_auth: local.settings.security.mtls.clone(),
-                    });
+                if let Some(certificate) = certificate.as_ref() {
+                    for name in &names {
+                        certificate.validate_name(name)?;
+                        result.certificates.push(TlsHost {
+                            listener: address,
+                            name: name.clone(),
+                            ingress: false,
+                            default,
+                            certificate: Some(certificate.clone()),
+                            client_auth: local.settings.security.mtls.clone(),
+                        });
+                    }
+                } else if local.acme_enabled {
+                    let acme = scope
+                        .acme
+                        .get_or_insert_with(crate::acme::AcmeConfig::default);
+                    for name in &names {
+                        if name == "_" {
+                            continue;
+                        }
+                        acme.domains.insert(name.clone());
+                        let cert = crate::acme::load_cached_certificate(&acme.storage_dir, name)
+                            .filter(|c| c.valid_time().is_ok())
+                            .map_or_else(|| crate::acme::build_bootstrap_certificate(name), Ok)?;
+                        result.certificates.push(TlsHost {
+                            listener: address,
+                            name: name.clone(),
+                            ingress: false,
+                            default,
+                            certificate: Some(cert),
+                            client_auth: local.settings.security.mtls.clone(),
+                        });
+                    }
+                } else {
+                    bail!("TLS listener requires a certificate or rgnix_acme on");
                 }
             }
             result.hosts.push(VirtualHost {
@@ -507,6 +540,10 @@ pub(crate) fn load_nodes_with_assets(
         !result.hosts.is_empty(),
         "http requires at least one server"
     );
+    if let Some(acme) = scope.acme {
+        acme.validate()?;
+        result.acme = Some(acme);
+    }
     let has_scripts = result
         .hosts
         .iter()
@@ -1127,6 +1164,51 @@ fn apply(
                 );
                 s.tls_policy.groups = crate::tls_policy::TlsPolicy::parse_groups_list(&n.args[0])?;
                 s.tls_policy.validate(false)?;
+            }
+            "rgnix_acme" => {
+                one(n)?;
+                ensure!(
+                    context != "location",
+                    "rgnix_acme belongs in http or server"
+                );
+                s.acme_enabled = policy::switch(&n.args[0])?;
+                if s.acme_enabled && s.acme.is_none() {
+                    s.acme = Some(crate::acme::AcmeConfig::default());
+                }
+            }
+            "rgnix_acme_directory"
+            | "rgnix_acme_email"
+            | "rgnix_acme_storage"
+            | "rgnix_acme_challenge"
+            | "rgnix_acme_dns_command"
+            | "rgnix_acme_dns_webhook"
+            | "rgnix_acme_domains" => {
+                ensure!(context == "http", "{} belongs in http", n.name);
+                let acme = s.acme.get_or_insert_with(crate::acme::AcmeConfig::default);
+                if n.name == "rgnix_acme_domains" {
+                    ensure!(
+                        !n.args.is_empty(),
+                        "rgnix_acme_domains expects domain names"
+                    );
+                    acme.domains
+                        .extend(n.args.iter().map(|d| d.to_ascii_lowercase()));
+                } else {
+                    one(n)?;
+                    match n.name.as_str() {
+                        "rgnix_acme_directory" => acme.directory = n.args[0].clone(),
+                        "rgnix_acme_email" => acme.email = Some(n.args[0].clone()),
+                        "rgnix_acme_storage" => {
+                            acme.storage_dir = resolve_asset_path(assets, base, &n.args[0])
+                        }
+                        "rgnix_acme_challenge" => {
+                            acme.challenge = crate::acme::ChallengeType::parse(&n.args[0])?
+                        }
+                        "rgnix_acme_dns_command" => {
+                            acme.dns_command = Some(resolve_asset_path(assets, base, &n.args[0]))
+                        }
+                        _ => acme.dns_webhook = Some(n.args[0].clone()),
+                    }
+                }
             }
             "http2" => {
                 one(n)?;

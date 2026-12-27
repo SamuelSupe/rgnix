@@ -226,12 +226,16 @@ pub(crate) fn parse(
                 let limit = args[0].parse()?;
                 let mut selector = crate::traffic::Key::Ip;
                 let mut burst = limit;
+                let mut scope = crate::traffic::RateScope::Local;
                 for arg in &args[1..] {
                     if let Some(v) = arg.strip_prefix("key=") {
                         selector = crate::traffic::Key::parse(v)?;
                     } else if let Some(v) = arg.strip_prefix("burst=") {
                         ensure!(key == "limit-rate", "burst is only valid for rate limits");
                         burst = v.parse()?;
+                    } else if let Some(v) = arg.strip_prefix("scope=") {
+                        ensure!(key == "limit-rate", "scope is only valid for rate limits");
+                        scope = crate::traffic::RateScope::parse(v)?;
                     } else {
                         bail!("unknown traffic option {arg}");
                     }
@@ -241,6 +245,7 @@ pub(crate) fn parse(
                         per_second: limit,
                         burst,
                         key: selector,
+                        scope,
                     });
                 } else {
                     settings.traffic.concurrency = Some(crate::traffic::Concurrency {

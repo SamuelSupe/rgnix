@@ -187,6 +187,7 @@ pub async fn simulate(
                                 per_second: quota.requests_per_second,
                                 burst: quota.burst,
                                 key: crate::traffic::Key::Route,
+                                scope: crate::traffic::RateScope::Local,
                             }),
                             concurrency: None,
                             external_rate: None,

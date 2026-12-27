@@ -155,6 +155,7 @@ fn prop_a01_sharded_limiter_no_deadlock_under_capacity_saturation() {
                 key: Key::Ip,
                 per_second: 100,
                 burst: 5,
+                scope: crate::traffic::RateScope::Local,
             }),
             concurrency: Some(Concurrency {
                 key: Key::Ip,

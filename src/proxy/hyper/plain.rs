@@ -212,6 +212,7 @@ impl Action {
             || route.rollout.is_some()
             || s.gateway.is_some()
             || s.experiment.declarative.is_some()
+            || s.cors.is_some()
             || s.defense.as_ref().is_some_and(|d| d.is_active())
             || (route.script.is_some() && s.access_log.is_some())
             || !s.identity.trusted.is_empty()

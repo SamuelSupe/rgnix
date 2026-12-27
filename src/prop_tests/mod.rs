@@ -23,6 +23,7 @@ pub mod v104_bugfixes_invariants;
 pub mod v105_audit_invariants;
 pub mod v106_round2_invariants;
 pub mod v107_round3_invariants;
+pub mod v22_traffic_acme;
 
 /// Deterministic SplitMix64 PRNG with zero external dependencies.
 #[derive(Clone, Debug)]

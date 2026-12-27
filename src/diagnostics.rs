@@ -2,6 +2,7 @@ pub(crate) mod auth;
 mod outbound;
 pub mod preflight;
 mod simulation;
+pub mod ui;
 use crate::runtime::http::{Handler, Session as ServerSession};
 use crate::{
     model::RuntimeSnapshot,
@@ -55,6 +56,9 @@ pub struct Options {
     /// Kubernetes service-account identity permitted to update controller rollout metadata.
     #[arg(long)]
     pub admission_controller_user: Option<String>,
+    /// Disable the embedded lightweight Web Console at /ui on the admin listener.
+    #[arg(long, env = "RGNIX_DISABLE_ADMIN_UI", default_value_t = false)]
+    pub disable_admin_ui: bool,
 }
 impl Options {
     pub fn token_hash(path: &Option<PathBuf>) -> Result<Option<[u8; 32]>> {
@@ -80,6 +84,12 @@ pub struct Admin {
 impl Handler for Admin {
     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
         let path = session.req_header().uri.path();
+        if self.shared.admin_ui
+            && session.req_header().method == http::Method::GET
+            && matches!(path, "/ui" | "/ui/")
+        {
+            return ui::ui_response();
+        }
         let (status, body, content_type) = if !path.starts_with("/v1/") {
             self.shared.telemetry.render(path)
         } else {
@@ -108,6 +118,7 @@ impl Handler for Admin {
             } else {
                 match path {
                     "/v1/config"
+                    | "/v1/topology"
                     | "/v1/diagnostics"
                     | "/v1/fleet"
                     | "/v1/routes"
@@ -128,33 +139,63 @@ impl Handler for Admin {
                 .to_string()
             };
             let version = self.shared.snapshot.load().version;
-            let result = match principal.as_ref() {
+            let (st, body) = match principal.as_ref() {
                 None => (
                     401,
-                    json!({"error":"diagnostics require a configured bearer token"}),
+                    serde_json::to_vec(
+                        &json!({"error":"diagnostics require a configured bearer token"}),
+                    )
+                    .unwrap_or_default(),
                 ),
-                Some(p) if operation == "rollback" && !(p.writer() && p.global()) => {
-                    (403, json!({"error":"rollback requires a global writer"}))
-                }
+                Some(p) if operation == "rollback" && !(p.writer() && p.global()) => (
+                    403,
+                    serde_json::to_vec(&json!({"error":"rollback requires a global writer"}))
+                        .unwrap_or_default(),
+                ),
                 Some(_)
                     if self
                         .audit
                         .record(actor, &audit_operation, version, "attempt")
                         .is_err() =>
                 {
-                    (503, json!({"error":"audit output unavailable"}))
+                    (
+                        503,
+                        serde_json::to_vec(&json!({"error":"audit output unavailable"}))
+                            .unwrap_or_default(),
+                    )
                 }
-                Some(p) => self.handle(session, p).await,
+                Some(p)
+                    if path == "/v1/topology"
+                        && session.req_header().method == http::Method::GET =>
+                {
+                    let current = self.shared.snapshot.load_full();
+                    let scoped;
+                    let snapshot: &RuntimeSnapshot = if p.global() {
+                        &current
+                    } else {
+                        scoped = p.view(&current);
+                        &scoped
+                    };
+                    topology_query_bytes(
+                        &self.shared,
+                        snapshot,
+                        p,
+                        session.req_header().uri.query(),
+                    )
+                }
+                Some(p) => {
+                    let (code, val) = self.handle(session, p).await;
+                    (code, serde_json::to_vec(&val).unwrap_or_default())
+                }
             };
             if let Err(e) = self.audit.record(
                 actor,
                 &audit_operation,
                 self.shared.snapshot.load().version,
-                &result.0.to_string(),
+                &st.to_string(),
             ) {
                 log::error!("admin audit: {e}");
             }
-            let body = serde_json::to_vec(&result.1).unwrap_or_default();
             if body.len() > 8 * 1024 * 1024 {
                 (
                     413,
@@ -162,7 +203,7 @@ impl Handler for Admin {
                     "application/json",
                 )
             } else {
-                (result.0, body, "application/json")
+                (st, body, "application/json")
             }
         };
         http::Response::builder()
@@ -322,26 +363,19 @@ impl Admin {
                         return (400, json!({"error":"specify ?ip=<addr> or ?all=true"}));
                     };
                     let stats = self.shared.taint.stats();
-                    self.shared
-                        .telemetry
-                        .defense_taint_entries
-                        .with_label_values(&["gateway"])
-                        .set(stats.gateway_entries as i64);
-                    self.shared
-                        .telemetry
-                        .defense_taint_entries
-                        .with_label_values(&["route"])
-                        .set(stats.route_entries as i64);
+                    for (k, v) in [
+                        ("gateway", stats.gateway_entries),
+                        ("route", stats.route_entries),
+                    ] {
+                        self.shared
+                            .telemetry
+                            .defense_taint_entries
+                            .with_label_values(&[k])
+                            .set(v as i64);
+                    }
                     (
                         200,
-                        json!({
-                            "cleared": cleared,
-                            "all": clear_all,
-                            "ip": ip_str,
-                            "route_hash": route_hash,
-                            "xdp_unban_sent": xdp_unban_sent,
-                            "stats": stats,
-                        }),
+                        json!({"cleared": cleared, "all": clear_all, "ip": ip_str, "route_hash": route_hash, "xdp_unban_sent": xdp_unban_sent, "stats": stats}),
                     )
                 }
                 _ => (405, json!({"error":"GET or DELETE required"})),
@@ -370,7 +404,13 @@ impl Admin {
             return (405, json!({"error":"diagnostics require GET"}));
         }
         let current = self.shared.snapshot.load_full();
-        let snapshot = principal.view(&current);
+        let scoped;
+        let snapshot: &RuntimeSnapshot = if principal.global() {
+            &current
+        } else {
+            scoped = principal.view(&current);
+            &scoped
+        };
         let data = match path {
             "/v1/fleet" if principal.global() => {
                 let summary = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
@@ -382,43 +422,28 @@ impl Admin {
                 }
             }
             "/v1/fleet" => return (403, json!({"error":"replica status requires global scope"})),
-            "/v1/config" => {
-                let mut value = describe(&snapshot);
-                value["controls_sha256"] = json!(self.shared.controls.active.load().digest);
-                value["rate_limit_scope"] = json!("process");
-                value["principal"] = json!({"name":principal.name,"role":principal.role,"namespaces":principal.namespaces});
-                let gates: std::collections::BTreeSet<_> = snapshot
-                    .hosts
-                    .iter()
-                    .flat_map(|h| &h.routes)
-                    .filter_map(|r| r.rollout.as_ref())
-                    .flat_map(|r| r.policy.metric_gates.iter().map(String::as_str))
-                    .collect();
-                value["metric_gates"] = crate::rollout::metrics::diagnostic(&self.shared, gates);
-                value
-            }
-            "/v1/diagnostics" => describe(&snapshot),
-            "/v1/routes" => routes(&snapshot),
-            "/v1/backends" => backends(&snapshot),
+            "/v1/config" => config_payload(&self.shared, snapshot, principal),
+            "/v1/topology" => match parse_topology_query(uri.query()) {
+                Ok((offset, limit)) => {
+                    ui::topology_payload_paged(&self.shared, snapshot, principal, offset, limit)
+                }
+                Err(msg) => return (400, json!({"error": msg})),
+            },
+            "/v1/diagnostics" => describe(snapshot),
+            "/v1/routes" => routes(snapshot),
+            "/v1/backends" => backends(snapshot),
             "/v1/history" if principal.global() => self.shared.history(),
             "/v1/history" => return (403, json!({"error":"history requires global scope"})),
             "/v1/defense/events" if principal.global() => {
                 let args = query_params(uri.query());
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(50);
-                let events = self.shared.forensic_ring.query(
-                    limit,
+                let lim = args.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+                let evs = self.shared.forensic_ring.query(
+                    lim,
                     args.get("route").map(String::as_str),
                     args.get("action").map(String::as_str),
                     args.get("ip").map(String::as_str),
                 );
-                json!({
-                    "count": events.len(),
-                    "capacity": self.shared.forensic_ring.capacity(),
-                    "events": events,
-                })
+                json!({"count": evs.len(), "capacity": self.shared.forensic_ring.capacity(), "events": evs})
             }
             "/v1/defense/events" => {
                 return (
@@ -427,7 +452,7 @@ impl Admin {
                 );
             }
             "/v1/explain" => {
-                return explain_query(&current, &snapshot, principal, uri.query());
+                return explain_query(&current, snapshot, principal, uri.query());
             }
             _ => return (404, json!({"error":"not found"})),
         };
@@ -436,32 +461,13 @@ impl Admin {
 }
 pub fn tls_summary(snapshot: &RuntimeSnapshot) -> Value {
     let caps = crate::tls_policy::CryptoCapabilities::detect();
-    let listeners: Vec<Value> = snapshot
-        .listeners
-        .iter()
-        .map(|l| {
-            json!({
-                "address": l.address,
-                "tls": l.tls,
-                "http2": l.http2,
-                "tls_policy": l.tls_policy,
-            })
-        })
-        .collect();
-    let backends: BTreeMap<&str, &crate::tls_policy::TlsPolicy> = snapshot
+    let listeners: Vec<Value> = snapshot.listeners.iter().map(|l| json!({"address": l.address, "tls": l.tls, "http2": l.http2, "tls_policy": l.tls_policy})).collect();
+    let backends: BTreeMap<_, _> = snapshot
         .backends
         .iter()
-        .map(|(name, backend)| (name.as_str(), &backend.profile.tls_policy))
+        .map(|(n, b)| (n.as_str(), &b.profile.tls_policy))
         .collect();
-    json!({
-        "openssl_version": caps.openssl_version,
-        "openssl_pqc_capable": caps.openssl_pqc_ready(),
-        "rustls_provider": caps.rustls_provider,
-        "rustls_pqc_capable": caps.rustls_pqc_ready(),
-        "pqc_groups": caps.pqc_groups(),
-        "listeners": listeners,
-        "backends": backends,
-    })
+    json!({"openssl_version": caps.openssl_version, "openssl_pqc_capable": caps.openssl_pqc_ready(), "rustls_provider": caps.rustls_provider, "rustls_pqc_capable": caps.rustls_pqc_ready(), "pqc_groups": caps.pqc_groups(), "listeners": listeners, "backends": backends})
 }
 
 pub fn describe(snapshot: &RuntimeSnapshot) -> Value {
@@ -469,14 +475,25 @@ pub fn describe(snapshot: &RuntimeSnapshot) -> Value {
 }
 fn route(route: &crate::model::Route) -> Value {
     let mut settings = serde_json::to_value(&route.settings).unwrap();
-    for pointer in ["/security/external/url", "/security/jwt/spec/source"] {
-        if let Some(value) = settings.pointer_mut(pointer)
-            && let Some(text) = value.as_str()
-            && let Ok(mut url) = url::Url::parse(text)
+    for p in [
+        "/security/external/url",
+        "/security/jwt/spec/source",
+        "/traffic/external_rate/endpoint",
+    ] {
+        if let Some(v) = settings.pointer_mut(p)
+            && let Some(t) = v.as_str()
+            && let Ok(mut u) = url::Url::parse(t)
         {
-            url.set_query(None);
-            *value = Value::String(url.to_string());
+            let _ = (u.set_username(""), u.set_password(None));
+            u.set_query(None);
+            u.set_fragment(None);
+            *v = Value::String(u.into());
         }
+    }
+    if let Some(v) = settings.pointer_mut("/traffic/external_rate/ca_pem")
+        && !v.is_null()
+    {
+        *v = json!("[redacted]");
     }
     if let Some(v) = settings.get_mut("request_headers") {
         *v = json!(
@@ -498,15 +515,15 @@ fn route(route: &crate::model::Route) -> Value {
                 .collect::<Vec<_>>()
         );
     }
-    for pointer in [
+    for p in [
         "/gateway/request_headers/set",
         "/gateway/request_headers/add",
         "/gateway/response_headers/set",
         "/gateway/response_headers/add",
     ] {
-        if let Some(headers) = settings.pointer_mut(pointer).and_then(Value::as_array_mut) {
-            for header in headers {
-                header["value"] = json!("[redacted]");
+        if let Some(hs) = settings.pointer_mut(p).and_then(Value::as_array_mut) {
+            for h in hs {
+                h["value"] = json!("[redacted]");
             }
         }
     }
@@ -528,6 +545,75 @@ fn query_params(query: Option<&str>) -> BTreeMap<String, String> {
     url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
         .into_owned()
         .collect()
+}
+
+pub(crate) fn config_payload(
+    shared: &Shared,
+    snapshot: &RuntimeSnapshot,
+    principal: &auth::Principal,
+) -> Value {
+    let mut value = describe(snapshot);
+    value["controls_sha256"] = json!(shared.controls.active.load().digest);
+    let has_gossip_route = snapshot.hosts.iter().flat_map(|h| &h.routes).any(|r| {
+        r.settings
+            .traffic
+            .rate
+            .as_ref()
+            .is_some_and(|rl| rl.scope == crate::traffic::RateScope::Gossip)
+    });
+    value["rate_limit_scope"] = json!(if shared.taint_gossip.enabled && has_gossip_route {
+        "gossip"
+    } else {
+        "process"
+    });
+    value["principal"] =
+        json!({"name":principal.name,"role":principal.role,"namespaces":principal.namespaces});
+    let gates: std::collections::BTreeSet<_> = snapshot
+        .hosts
+        .iter()
+        .flat_map(|h| &h.routes)
+        .filter_map(|r| r.rollout.as_ref())
+        .flat_map(|r| r.policy.metric_gates.iter().map(String::as_str))
+        .collect();
+    value["metric_gates"] = crate::rollout::metrics::diagnostic(shared, gates);
+    value
+}
+
+pub(crate) fn parse_topology_query(
+    query: Option<&str>,
+) -> std::result::Result<(usize, usize), &'static str> {
+    let args = query_params(query);
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(v) => v.parse::<usize>().map_err(|_| "invalid offset parameter")?,
+    };
+    let limit = match args.get("limit") {
+        None => ui::DEFAULT_TOPOLOGY_LIMIT,
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or("invalid limit parameter")?,
+    };
+    Ok((offset, limit))
+}
+
+pub(crate) fn topology_query_bytes(
+    shared: &Shared,
+    snapshot: &RuntimeSnapshot,
+    principal: &auth::Principal,
+    query: Option<&str>,
+) -> (u16, Vec<u8>) {
+    match parse_topology_query(query) {
+        Ok((offset, limit)) => (
+            200,
+            ui::topology_json_paged(shared, snapshot, principal, offset, limit),
+        ),
+        Err(msg) => (
+            400,
+            serde_json::to_vec(&json!({"error": msg})).unwrap_or_default(),
+        ),
+    }
 }
 
 fn explain_query(

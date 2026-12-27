@@ -34,6 +34,8 @@ pub struct Spec {
     pub timeouts: Option<IoTimeoutsSpec>,
     #[serde(default)]
     pub access_log: Option<bool>,
+    #[serde(default)]
+    pub cors: Option<crate::cors::CorsPolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,6 +195,8 @@ pub struct LocalRateSpec {
     pub burst: Option<u32>,
     #[serde(default = "default_ip")]
     pub key: String,
+    #[serde(default)]
+    pub scope: traffic::RateScope,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

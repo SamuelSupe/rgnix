@@ -1,0 +1,89 @@
+{
+  "annotations": { "list": [] },
+  "description": "rgnix Agent-Native Traffic Experiments (AutoLoop) — Shadow Mirroring, RGL/Declarative Evaluations, Rollbacks, and OTLP Export Health",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Shadow Mirrors Sent (/s)",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(rate(rgnix_mirror_requests_total{result=\"sent\"}[5m]))", "legendFormat": "sent/s" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "title": "Shadow Mirror Errors (/s)",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(rate(rgnix_mirror_requests_total{result=\"error\"}[5m]))", "legendFormat": "err/s" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "title": "Auto Rollbacks (1h)",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(increase(rgnix_traffic_rollbacks_total[1h]))", "legendFormat": "rollbacks" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "title": "OTLP Traces Dropped (5m)",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(increase(rgnix_otlp_traces_dropped_total[5m]))", "legendFormat": "dropped" }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "title": "Plugin / Declarative Experiment Decisions",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (route, decision) (rate(rgnix_plugin_evaluations_total[5m]))",
+          "legendFormat": "{{route}} · {{decision}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "title": "Mirror Outcomes (sent / skipped / error)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (result) (rate(rgnix_mirror_requests_total[5m]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 },
+      "id": 7,
+      "title": "OTLP Trace & Log Export Pipeline",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "sum(rate(rgnix_otlp_traces_exported_total[5m]))", "legendFormat": "traces exported/s" },
+        { "expr": "sum(rate(rgnix_otlp_traces_export_errors_total[5m]))", "legendFormat": "trace errors/s" },
+        { "expr": "sum(rate(rgnix_otlp_logs_exported_total[5m]))", "legendFormat": "logs exported/s" }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["rgnix", "autoloop", "experiments"],
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "rgnix — AutoLoop Traffic Experiments",
+  "uid": "rgnix-autoloop-experiments",
+  "version": 1
+}

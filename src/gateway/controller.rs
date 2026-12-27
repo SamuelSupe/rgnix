@@ -112,6 +112,8 @@ pub(crate) fn resource_with_policy_version(kind: &str, policy_version: &str) -> 
 
 const OPTIONAL_DISCOVERED_KINDS: &[&str] = &[
     "GRPCRoute",
+    "TLSRoute",
+    "TCPRoute",
     "ReferenceGrant",
     "BackendTLSPolicy",
     POLICY_KIND,
@@ -126,6 +128,8 @@ fn candidate_versions(kind: &str) -> &'static [&'static str] {
         ],
         SECURITY_POLICY_KIND => &[super::security_policy::SECURITY_POLICY_VERSION],
         "GRPCRoute" => &["v1", "v1alpha2"],
+        "TLSRoute" => &["v1", "v1alpha3", "v1alpha2"],
+        "TCPRoute" => &["v1", "v1alpha2"],
         "ReferenceGrant" => &["v1", "v1beta1"],
         "BackendTLSPolicy" => &["v1", "v1alpha3"],
         _ => &["v1"],
@@ -1170,5 +1174,14 @@ mod tests {
             ReprobeOutcome::Forbidden(_)
         ));
         srv.abort();
+    }
+
+    #[test]
+    fn test_e2e_regression_tcproute_discovers_v1_before_v1alpha2() {
+        assert_eq!(candidate_versions("TCPRoute"), &["v1", "v1alpha2"]);
+        assert_eq!(
+            candidate_versions("TLSRoute"),
+            &["v1", "v1alpha3", "v1alpha2"]
+        );
     }
 }

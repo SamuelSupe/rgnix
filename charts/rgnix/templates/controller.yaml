@@ -5,8 +5,8 @@
 {{- if le (int $shutdown.terminationGracePeriodSeconds) (int (add $shutdown.preStopSeconds $shutdown.graceSeconds $shutdown.timeoutSeconds)) }}
 {{- fail "terminationGracePeriodSeconds must exceed preStopSeconds + graceSeconds + timeoutSeconds" }}
 {{- end }}
-{{- if not (has .Values.mode (list "ingress" "gateway")) }}
-{{- fail "mode must be ingress or gateway" }}
+{{- if not (has .Values.mode (list "ingress" "gateway" "operator")) }}
+{{- fail "mode must be ingress, gateway, or operator" }}
 {{- end }}
 {{- $engine := default "hyper" .Values.engine }}
 {{- if ne $engine "hyper" }}
@@ -45,7 +45,7 @@ kind: ClusterRole
 metadata:
   name: {{ .Release.Namespace }}-{{ .Release.Name }}
 rules:
-  {{- if eq .Values.mode "gateway" }}
+  {{- if or (eq .Values.mode "gateway") (eq .Values.mode "operator") }}
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gatewayclasses]
     verbs: [get, list, watch]
@@ -57,6 +57,9 @@ rules:
     verbs: [get, list, watch]
   {{- if not .Values.watchNamespaces }}
   {{- include "rgnix.gatewayRbacRules" . | nindent 2 }}
+  {{- if eq .Values.mode "operator" }}
+  {{- include "rgnix.operatorRbacRules" . | nindent 2 }}
+  {{- end }}
   {{- end }}
   {{- end }}
   - apiGroups: [networking.k8s.io]
@@ -86,8 +89,11 @@ metadata:
   name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-watch
   namespace: {{ . | quote }}
 rules:
-  {{- if eq $.Values.mode "gateway" }}
+  {{- if or (eq $.Values.mode "gateway") (eq $.Values.mode "operator") }}
   {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  {{- if eq $.Values.mode "operator" }}
+  {{- include "rgnix.operatorRbacRules" $ | nindent 2 }}
+  {{- end }}
   {{- end }}
   {{- include "rgnix.namespaceDataRbacRules" $ | nindent 2 }}
 ---
@@ -168,8 +174,9 @@ metadata:
   name: {{ .Values.gateway.className }}
 spec:
   controllerName: rgnix.io/gateway-controller
----
 {{- end }}
+{{- if eq .Values.mode "gateway" }}
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -178,6 +185,7 @@ spec:
   gatewayClassName: {{ .Values.gateway.className }}
   listeners:
     {{- toYaml .Values.gateway.listeners | nindent 4 }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -261,6 +269,17 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
+            {{- if eq .Values.mode "operator" }}
+            - operator
+            - --data-plane-image={{ .Values.image.repository }}:{{ .Values.image.tag }}
+            - --service-account={{ .Release.Name }}
+            - --replicas={{ .Values.replicaCount }}
+            - --service-type={{ .Values.service.type }}
+            - --admin-port={{ $adminContainerPort }}
+            {{- range .Values.watchNamespaces }}
+            - --watch-namespace={{ . }}
+            {{- end }}
+            {{- else }}
             {{- if eq .Values.mode "gateway" }}
             - gateway
             - --gateway={{ .Release.Namespace }}/{{ default .Release.Name .Values.gateway.name }}
@@ -378,6 +397,7 @@ spec:
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
+            {{- end }}
           env:
             - name: RGNIX_ENGINE
               value: {{ $engine | quote }}
@@ -432,6 +452,7 @@ spec:
             capabilities:
               drop: [ALL]
           ports:
+            {{- if ne .Values.mode "operator" }}
             {{- if .Values.admission.enabled }}
             - name: admission
               containerPort: {{ $admissionContainerPort }}
@@ -453,6 +474,7 @@ spec:
             - name: {{ include "rgnix.udpPortName" .name }}
               containerPort: {{ default .port .containerPort }}
               protocol: UDP
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -635,6 +657,7 @@ spec:
             path: {{ $xdpBan.hostPath | quote }}
             type: DirectoryOrCreate
         {{- end }}
+{{- if ne .Values.mode "operator" }}
 ---
 apiVersion: v1
 kind: Service
@@ -691,6 +714,7 @@ spec:
     {{- end }}
     {{- end }}
     {{- end }}
+{{- end }}
 {{- if and $pdb.enabled (gt (int .Values.replicaCount) 1) }}
 ---
 apiVersion: policy/v1

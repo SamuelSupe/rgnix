@@ -875,6 +875,27 @@ pub async fn run_gossip_loop(
     origin_id: u64,
     taint: Arc<TaintTable>,
     peers: Arc<GossipPeers>,
+    rx: mpsc::Receiver<GossipEvent>,
+    telemetry: Option<Arc<crate::telemetry::Telemetry>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    run_gossip_loop_with_rate_limiter(
+        socket, secret, [0u8; 32], origin_id, taint, None, peers, rx, telemetry, shutdown,
+    )
+    .await;
+}
+
+/// Runs the unified authenticated UDP gossip loop handling both WAF taint (`RGT2`/`RGT1`)
+/// and soft-consistent distributed rate-limit deltas (`RGL1`, domain-separated `rate_secret`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_gossip_loop_with_rate_limiter(
+    socket: UdpSocket,
+    secret: [u8; 32],
+    rate_secret: [u8; 32],
+    origin_id: u64,
+    taint: Arc<TaintTable>,
+    limiter: Option<Arc<crate::traffic::Limiter>>,
+    peers: Arc<GossipPeers>,
     mut rx: mpsc::Receiver<GossipEvent>,
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -885,10 +906,19 @@ pub async fn run_gossip_loop(
     let local_addr = socket.local_addr().ok();
     let v6_only = local_addr.is_some_and(|a| a.is_ipv6()) && socket_is_v6_only(&socket);
     let wire_mode = configured_wire_mode();
-    let mut recv_buf = [0u8; 256];
+    let mut recv_buf = [0u8; 1400];
     let mut replay_cache = GossipReplayCache::default();
+    let mut rate_replay_cache = GossipReplayCache::default();
     let mut legacy_v1_peers: HashMap<IpAddr, Instant> = HashMap::new();
     let mut next_seq: u64 = 1;
+    let mut next_rate_seq: u64 = 1;
+    let flush_ms = std::env::var("RGNIX_RATELIMIT_GOSSIP_FLUSH_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(20, 2000))
+        .unwrap_or(100);
+    let mut rate_tick = tokio::time::interval(Duration::from_millis(flush_ms));
+    rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut invalid_window_start = Instant::now();
     let mut invalid_total = 0u32;
     let mut invalid_by_src: HashMap<IpAddr, u32> = HashMap::new();
@@ -914,6 +944,20 @@ pub async fn run_gossip_loop(
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
+            _ = rate_tick.tick(), if limiter.is_some() => {
+                let batches = limiter.as_ref().map_or_else(Vec::new, |l| l.drain_gossip_batches());
+                let targets = if batches.is_empty() { Vec::new() } else { peers.snapshot() };
+                let now_u = now_unix_secs();
+                for batch in batches.into_iter().filter(|_| !targets.is_empty()) {
+                    let seq = next_rate_seq;
+                    next_rate_seq = next_rate_seq.wrapping_add(1).max(1);
+                    let pkt = crate::traffic::gossip::encode_rate_packet(&rate_secret, origin_id, seq, now_u, &batch);
+                    for &addr in targets.iter().filter(|_| !pkt.is_empty()) {
+                        let Some(dest) = local_addr.map_or(Some(addr), |la| adapt_peer_for_socket(la, v6_only, addr)) else { continue };
+                        inc("sent", if socket.send_to(&pkt, dest).await.is_ok() { "ok" } else { "error" });
+                    }
+                }
+            }
             maybe_ev = rx.recv() => {
                 let Some(ev) = maybe_ev else { break };
                 let targets = peers.snapshot();
@@ -977,6 +1021,33 @@ pub async fn run_gossip_loop(
                     || (invalid_total >= MAX_GLOBAL_INVALID_PER_SEC && !peers.contains_ip(src_ip))
                 {
                     inc("received", "rate_limited");
+                    continue;
+                }
+                if n >= 4 && recv_buf[0..4] == crate::traffic::gossip::RATE_GOSSIP_MAGIC {
+                    if let Some(ref lim) = limiter {
+                        use crate::traffic::gossip::{RateDecodeError::SelfOrigin, decode_rate_packet};
+                        match decode_rate_packet(&rate_secret, origin_id, now_unix_secs(), &recv_buf[..n]) {
+                            Ok(d) if !rate_replay_cache.check_and_insert_seq(d.origin_id, d.seq, now_inst) => {
+                                inc("received", "replay");
+                            }
+                            Ok(d) => {
+                                for e in d.entries {
+                                    lim.apply_remote_hits(e.key, e.hits, e.per_second, e.burst);
+                                }
+                                inc("received", "ok");
+                            }
+                            Err(SelfOrigin) => {}
+                            Err(_) => {
+                                invalid_total = invalid_total.saturating_add(1);
+                                if let Some(c) = invalid_by_src.get_mut(&src_ip) {
+                                    *c = c.saturating_add(1);
+                                } else if invalid_by_src.len() < MAX_TRACKED_INVALID_SRCS {
+                                    invalid_by_src.insert(src_ip, 1);
+                                }
+                                inc("received", "invalid");
+                            }
+                        }
+                    }
                     continue;
                 }
                 match decode_packet_with_meta(&secret, origin_id, now_unix_secs(), &recv_buf[..n]) {

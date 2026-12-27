@@ -19,6 +19,9 @@ pub struct Policy {
     pub backends: Vec<(Option<String>, u32)>,
     pub listener_port: u16,
     pub mirror: Option<MirrorPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<MirrorPolicy>,
+    pub cors: Option<crate::cors::CorsPolicy>,
     pub timeouts: super::timeouts::Budgets,
     /// Only HTTPRoute rule.retry allows status retries on an already tried address.
     pub native_retry: bool,
@@ -31,6 +34,10 @@ pub struct MirrorPolicy {
     pub denominator: u32,
 }
 impl Policy {
+    #[inline]
+    pub fn has_mirrors(&self) -> bool {
+        self.mirror.is_some() || !self.mirrors.is_empty()
+    }
     pub fn select(&self) -> Option<String> {
         if let [(backend, weight)] = self.backends.as_slice() {
             return (*weight > 0).then(|| backend.clone()).flatten();
@@ -436,13 +443,16 @@ pub fn filters(rule: &Rule, port: u16, prefix: bool) -> Result<Policy> {
     };
     let mut seen = BTreeSet::new();
     for filter in &rule.filters {
-        ensure!(seen.insert(&filter.type_), "repeated filter type");
+        if filter.type_ != "RequestMirror" {
+            ensure!(seen.insert(&filter.type_), "repeated filter type");
+        }
         ensure!(
             usize::from(filter.request_header_modifier.is_some())
                 + usize::from(filter.response_header_modifier.is_some())
                 + usize::from(filter.request_redirect.is_some())
                 + usize::from(filter.url_rewrite.is_some())
                 + usize::from(filter.request_mirror.is_some())
+                + usize::from(filter.cors.is_some())
                 == 1,
             "filter must contain exactly one configuration"
         );
@@ -495,11 +505,24 @@ pub fn filters(rule: &Rule, port: u16, prefix: bool) -> Result<Policy> {
                         && mirror.percent.is_none_or(|p| p <= 100),
                     "invalid mirror fraction or percent"
                 );
-                policy.mirror = Some(MirrorPolicy {
+                ensure!(
+                    policy.mirrors.len() < 4,
+                    "at most 4 RequestMirror filters are supported per rule"
+                );
+                let mp = MirrorPolicy {
                     backend: None,
                     numerator,
                     denominator,
-                });
+                };
+                if policy.mirror.is_none() {
+                    policy.mirror = Some(mp.clone());
+                }
+                policy.mirrors.push(mp);
+            }
+            "CORS" => {
+                let cors = filter.cors.clone().context("missing cors")?;
+                cors.validate()?;
+                policy.cors = Some(cors);
             }
             _ => anyhow::bail!("unsupported filter {}", filter.type_),
         }

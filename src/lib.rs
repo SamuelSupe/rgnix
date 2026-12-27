@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod acme;
 mod admission;
 pub mod audit;
 pub mod backend;
@@ -9,6 +10,7 @@ mod certificates;
 pub mod compression;
 pub mod config;
 pub(crate) mod controls;
+pub mod cors;
 pub mod defense;
 pub mod diagnostics;
 pub mod error;

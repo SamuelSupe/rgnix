@@ -204,6 +204,7 @@ spec:
                         requestsPerSecond: { type: integer, minimum: 1, maximum: 1000000 }
                         burst: { type: integer, minimum: 1, maximum: 1000000 }
                         key: { type: string, default: ip }
+                        scope: { type: string, enum: [local, gossip], default: local }
                     external:
                       type: object
                       description: Standard Envoy RateLimitService (envoy.service.ratelimit.v3) gRPC endpoint.
@@ -381,6 +382,35 @@ spec:
                     clientBodyTotal: { type: string }
                 accessLog:
                   type: boolean
+                cors:
+                  type: object
+                  description: Declarative Cross-Origin Resource Sharing (CORS) policy.
+                  required: [allowOrigins]
+                  properties:
+                    allowOrigins:
+                      type: array
+                      minItems: 1
+                      maxItems: 64
+                      items: { type: string }
+                    allowMethods:
+                      type: array
+                      maxItems: 16
+                      items: { type: string }
+                    allowHeaders:
+                      type: array
+                      maxItems: 64
+                      items: { type: string }
+                    exposeHeaders:
+                      type: array
+                      maxItems: 64
+                      items: { type: string }
+                    allowCredentials:
+                      type: boolean
+                      default: false
+                    maxAge:
+                      type: integer
+                      minimum: 0
+                      maximum: 86400
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true
@@ -570,6 +600,7 @@ spec:
                         requestsPerSecond: { type: integer, minimum: 1, maximum: 1000000 }
                         burst: { type: integer, minimum: 1, maximum: 1000000 }
                         key: { type: string, default: ip }
+                        scope: { type: string, enum: [local, gossip], default: local }
                     external:
                       type: object
                       description: Standard Envoy RateLimitService (envoy.service.ratelimit.v3) gRPC endpoint.
@@ -736,6 +767,35 @@ spec:
                     clientBodyTotal: { type: string }
                 accessLog:
                   type: boolean
+                cors:
+                  type: object
+                  description: Declarative Cross-Origin Resource Sharing (CORS) policy.
+                  required: [allowOrigins]
+                  properties:
+                    allowOrigins:
+                      type: array
+                      minItems: 1
+                      maxItems: 64
+                      items: { type: string }
+                    allowMethods:
+                      type: array
+                      maxItems: 16
+                      items: { type: string }
+                    allowHeaders:
+                      type: array
+                      maxItems: 64
+                      items: { type: string }
+                    exposeHeaders:
+                      type: array
+                      maxItems: 64
+                      items: { type: string }
+                    allowCredentials:
+                      type: boolean
+                      default: false
+                    maxAge:
+                      type: integer
+                      minimum: 0
+                      maximum: 86400
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true

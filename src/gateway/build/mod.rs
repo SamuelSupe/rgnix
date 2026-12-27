@@ -1,10 +1,14 @@
 mod backends;
+mod l4;
 mod listeners;
 mod policies;
 mod routes;
 mod scripts;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../v22_prop_tests.rs"]
+mod v22_prop_tests;
 
 use self::{
     listeners::{emit_gateway_class_statuses, finalize_gateway_status, prepare_gateway},
@@ -18,7 +22,7 @@ use super::{
     references::objects,
     routes::Routing,
     spec::{Reference, RouteSpec},
-    status::{Update, condition},
+    status::Update,
 };
 use crate::{
     certificates::{FastBuildHasher, FastMap},
@@ -45,13 +49,26 @@ pub(super) fn new_typed_entries<T>(cap: usize) -> TypedEntries<T> {
 }
 
 #[derive(Clone, Default)]
+struct CachedList<T> {
+    raw: Vec<Arc<DynamicObject>>,
+    typed: Vec<Arc<T>>,
+    map: TypedEntries<T>,
+}
+
+#[derive(Clone, Default)]
 struct TypedCache {
-    services: TypedEntries<Service>,
-    slices: TypedEntries<EndpointSlice>,
-    secrets: TypedEntries<Secret>,
+    services: CachedList<Service>,
+    slices: CachedList<EndpointSlice>,
+    secrets: CachedList<Secret>,
+    peers: (String, String, Vec<std::net::IpAddr>, usize),
     routes: TypedEntries<RouteSpec>,
+    l4_routes: TypedEntries<RouteSpec>,
+    l4_steady: l4::L4Steady,
+    certs: super::references::CertCache,
+    mtls: super::references::MtlsCache,
     route_policies: TypedEntries<super::route_policy::Spec>,
     security_policies: TypedEntries<super::security_policy::Spec>,
+    had_l7: bool,
 }
 
 pub(super) fn parse_spec_cached<T: serde::de::DeserializeOwned>(
@@ -72,29 +89,40 @@ pub(super) fn parse_spec_cached<T: serde::de::DeserializeOwned>(
     Ok(arc)
 }
 
-fn convert_cached_with<T>(
+pub(super) fn ptr_eq_slice(a: &[Arc<DynamicObject>], b: &[Arc<DynamicObject>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+fn convert_cached_list<T>(
     items: &[Arc<DynamicObject>],
-    prev: &TypedEntries<T>,
+    prev: CachedList<T>,
     convert: impl Fn(&DynamicObject) -> Option<T>,
-) -> (Vec<Arc<T>>, TypedEntries<T>) {
-    let mut out = Vec::with_capacity(items.len());
-    let mut next = new_typed_entries(items.len());
+) -> CachedList<T> {
+    if ptr_eq_slice(&prev.raw, items) {
+        return prev;
+    }
+    let mut typed = Vec::with_capacity(items.len());
+    let mut map = new_typed_entries(items.len());
     for obj in items {
         let key = Arc::as_ptr(obj) as usize;
-        if let Some((cached_dyn, cached_typed)) = prev.get(&key)
+        if let Some((cached_dyn, cached_typed)) = prev.map.get(&key)
             && Arc::ptr_eq(cached_dyn, obj)
         {
-            out.push(cached_typed.clone());
-            next.insert(key, (cached_dyn.clone(), cached_typed.clone()));
+            typed.push(cached_typed.clone());
+            map.insert(key, (cached_dyn.clone(), cached_typed.clone()));
             continue;
         }
         if let Some(parsed) = convert(obj) {
             let arc = Arc::new(parsed);
-            out.push(arc.clone());
-            next.insert(key, (obj.clone(), arc));
+            typed.push(arc.clone());
+            map.insert(key, (obj.clone(), arc));
         }
     }
-    (out, next)
+    CachedList {
+        raw: items.to_vec(),
+        typed,
+        map,
+    }
 }
 
 /// Direct typed decoders from `DynamicObject` avoid double-serde (`to_value` + `from_value`)
@@ -214,17 +242,41 @@ pub(super) fn collect_declared_backends(spec: &RouteSpec, ns: &str) -> BTreeSet<
     out
 }
 
-pub(super) fn conditions(
+pub(super) fn cond_at(
+    object: &DynamicObject,
+    type_: &str,
+    status: bool,
+    reason: &str,
+    message: &str,
+    ts: &str,
+) -> Value {
+    let msg = if message.len() <= 2048 {
+        Value::String(message.into())
+    } else {
+        Value::String(message.chars().take(2048).collect())
+    };
+    serde_json::json!({
+        "type": type_,
+        "status": if status { "True" } else { "False" },
+        "reason": reason,
+        "message": msg,
+        "observedGeneration": object.metadata.generation.unwrap_or(1),
+        "lastTransitionTime": ts
+    })
+}
+
+pub(super) fn conditions_at(
     object: &DynamicObject,
     accepted: bool,
     reason: &str,
     message: &str,
     resolved: bool,
     ref_reason: &str,
+    ts: &str,
 ) -> Vec<Value> {
     vec![
-        condition(object, "Accepted", accepted, reason, message),
-        condition(
+        cond_at(object, "Accepted", accepted, reason, message, ts),
+        cond_at(
             object,
             "ResolvedRefs",
             resolved,
@@ -236,8 +288,22 @@ pub(super) fn conditions(
             } else {
                 "A backend or certificate reference cannot be used"
             },
+            ts,
         ),
     ]
+}
+
+pub(super) fn conditions(
+    object: &DynamicObject,
+    accepted: bool,
+    reason: &str,
+    message: &str,
+    resolved: bool,
+    ref_reason: &str,
+) -> Vec<Value> {
+    let ts = k8s_openapi::chrono::Utc::now()
+        .to_rfc3339_opts(k8s_openapi::chrono::SecondsFormat::Secs, true);
+    conditions_at(object, accepted, reason, message, resolved, ref_reason, &ts)
 }
 
 pub(super) fn parent_targets(parent: &Reference, route_ns: &str, options: &Options) -> bool {
@@ -275,30 +341,124 @@ pub(crate) fn build(
     let mut snapshot =
         RuntimeSnapshot::empty(Listener::controller_bindings(&current_snapshot.listeners));
     snapshot.gateway_ports = current_snapshot.gateway_ports.clone();
+    snapshot.l4_ports = current_snapshot.l4_ports.clone();
     snapshot.ready = false;
     snapshot.gateway = Some(Routing::default());
+    let ts = k8s_openapi::chrono::Utc::now()
+        .to_rfc3339_opts(k8s_openapi::chrono::SecondsFormat::Secs, true);
     let mut updates = vec![];
-    emit_gateway_class_statuses(resources, &mut updates);
-    let Some(prepared_gw) = prepare_gateway(resources, options, &mut snapshot) else {
+    emit_gateway_class_statuses(resources, &ts, &mut updates);
+    let prev_certs = std::mem::take(&mut history.typed.certs);
+    let prev_mtls = std::mem::take(&mut history.typed.mtls);
+    let mut next_certs =
+        std::collections::HashMap::with_capacity_and_hasher(prev_certs.len(), *prev_certs.hasher());
+    let mut next_mtls =
+        std::collections::HashMap::with_capacity_and_hasher(prev_mtls.len(), *prev_mtls.hasher());
+    let mut tls_caches =
+        super::references::TlsCaches(&prev_certs, &mut next_certs, &prev_mtls, &mut next_mtls);
+    let Some(prepared_gw) =
+        prepare_gateway((resources, options, &ts), &mut snapshot, &mut tls_caches)
+    else {
         history.scripts.clear();
         return (Built { snapshot, updates }, history);
     };
 
-    let (services, next_services) = convert_cached_with(
+    let next_services = convert_cached_list(
         objects(resources, "Service"),
-        &history.typed.services,
+        std::mem::take(&mut history.typed.services),
         convert_service,
     );
-    let (slices, next_slices) = convert_cached_with(
-        objects(resources, "EndpointSlice"),
-        &history.typed.slices,
+    let raw_slices = objects(resources, "EndpointSlice");
+    let slices_same = ptr_eq_slice(&history.typed.slices.raw, raw_slices)
+        && history.typed.peers.0 == options.publish_namespace
+        && history.typed.peers.1 == options.publish_service
+        && history.typed.peers.3 > 0;
+    let next_slices = convert_cached_list(
+        raw_slices,
+        std::mem::take(&mut history.typed.slices),
         convert_endpoint_slice,
     );
-    let (secrets, next_secrets) = convert_cached_with(
+    let next_secrets = convert_cached_list(
         objects(resources, "Secret"),
-        &history.typed.secrets,
+        std::mem::take(&mut history.typed.secrets),
         convert_secret,
     );
+    let next_peers = if slices_same {
+        std::mem::take(&mut history.typed.peers)
+    } else {
+        let (peer_ips, budget_replicas) = ready_gateway_peers(
+            &next_slices.typed,
+            &options.publish_namespace,
+            &options.publish_service,
+        );
+        shared.taint_gossip.update_k8s_peers(&peer_ips);
+        (
+            options.publish_namespace.clone(),
+            options.publish_service.clone(),
+            peer_ips,
+            budget_replicas,
+        )
+    };
+    let budget_replicas = next_peers.3;
+
+    let has_l7 = !objects(resources, "HTTPRoute").is_empty()
+        || !objects(resources, "GRPCRoute").is_empty()
+        || !objects(resources, "BackendTLSPolicy").is_empty()
+        || !objects(resources, super::route_policy::POLICY_KIND).is_empty()
+        || !objects(resources, super::security_policy::SECURITY_POLICY_KIND).is_empty();
+    let mut l4_steady = std::mem::take(&mut history.typed.l4_steady);
+    let prev_l4_routes = std::mem::take(&mut history.typed.l4_routes);
+
+    if !has_l7
+        && !prepared_gw.3.2.is_empty()
+        && l4::try_reuse_steady(
+            &l4_steady,
+            (&prepared_gw, resources, options),
+            (None, &mut snapshot, &mut updates),
+        )
+    {
+        let l4_st = l4_steady;
+        let cnt_fn = |i| {
+            l4_st
+                .1
+                .3
+                .iter()
+                .find(|&&(k, _)| k == i)
+                .map_or(0, |&(_, n)| n)
+        };
+        finalize_gateway_status(
+            prepared_gw,
+            cnt_fn,
+            (
+                current_snapshot.ready,
+                history.pending_restores.is_empty(),
+                &ts,
+            ),
+            &mut snapshot,
+            &mut updates,
+        );
+        let had_l7 = history.typed.had_l7;
+        history.typed = TypedCache {
+            services: next_services,
+            slices: next_slices,
+            secrets: next_secrets,
+            peers: next_peers,
+            routes: new_typed_entries(0),
+            l4_routes: prev_l4_routes,
+            l4_steady: l4_st,
+            certs: next_certs,
+            mtls: next_mtls,
+            route_policies: new_typed_entries(0),
+            security_policies: new_typed_entries(0),
+            had_l7: false,
+        };
+        history.scripts.clear();
+        if had_l7 {
+            shared.tenants.retain(&BTreeSet::new());
+        }
+        return (Built { snapshot, updates }, history);
+    }
+
     let prev_routes = std::mem::take(&mut history.typed.routes);
     let prev_route_policies = std::mem::take(&mut history.typed.route_policies);
     let prev_security_policies = std::mem::take(&mut history.typed.security_policies);
@@ -307,9 +467,9 @@ pub(crate) fn build(
     let dependencies = crate::ingress::Resources {
         ingresses: vec![],
         classes: vec![],
-        services,
-        slices,
-        secrets,
+        services: next_services.typed.clone(),
+        slices: next_slices.typed.clone(),
+        secrets: next_secrets.typed.clone(),
         maps: vec![],
     };
     let backend_index =
@@ -323,12 +483,6 @@ pub(crate) fn build(
         &prev_route_policies,
         &mut next_route_policies,
     );
-    let (peer_ips, budget_replicas) = ready_gateway_peers(
-        &dependencies.slices,
-        &options.publish_namespace,
-        &options.publish_service,
-    );
-    shared.taint_gossip.update_k8s_peers(&peer_ips);
     let security_policies = super::security_policy::Policies::build_cached(
         resources,
         options,
@@ -342,9 +496,9 @@ pub(crate) fn build(
         resources,
         options,
         shared,
-        listeners: &prepared_gw.listeners,
-        active: &prepared_gw.active,
-        experiments_disabled: prepared_gw.experiments_disabled,
+        listeners: prepared_gw.2,
+        active: &prepared_gw.3.1,
+        experiments_disabled: prepared_gw.1[2],
         budget_replicas,
         dependencies: &dependencies,
         backend_index: &backend_index,
@@ -354,14 +508,46 @@ pub(crate) fn build(
         controls: &controls,
         prev_routes: &prev_routes,
     };
-    let route_out = process_routes(&route_ctx, &mut history, &mut snapshot, &mut updates);
+    let mut route_out = process_routes(&route_ctx, &mut history, &mut snapshot, &mut updates);
+    let next_l4_routes = if !prepared_gw.3.2.is_empty() {
+        if l4::try_reuse_steady(
+            &l4_steady,
+            (&prepared_gw, resources, options),
+            (Some(&mut route_out.domains), &mut snapshot, &mut updates),
+        ) {
+            prev_l4_routes
+        } else {
+            let l4_ctx = (
+                resources,
+                options,
+                &prepared_gw,
+                &backend_index,
+                ts.as_str(),
+            );
+            l4::process_l4_routes(
+                &l4_ctx,
+                &prev_l4_routes,
+                &mut l4_steady,
+                (Some(&mut route_out.domains), &mut snapshot, &mut updates),
+            )
+        }
+    } else {
+        l4_steady = l4::L4Steady::default();
+        new_typed_entries(0)
+    };
     history.typed = TypedCache {
         services: next_services,
         slices: next_slices,
         secrets: next_secrets,
+        peers: next_peers,
         routes: route_out.next_routes,
+        l4_routes: next_l4_routes,
+        l4_steady,
+        certs: next_certs,
+        mtls: next_mtls,
         route_policies: next_route_policies,
         security_policies: next_security_policies,
+        had_l7: !route_out.active_namespaces.is_empty(),
     };
     enrich_policy_statuses(&mut updates, &route_out.policy_observations);
     history
@@ -370,9 +556,12 @@ pub(crate) fn build(
     shared.tenants.retain(&route_out.active_namespaces);
     finalize_gateway_status(
         prepared_gw,
-        &route_out.domains,
-        shared.snapshot.load().ready,
-        history.pending_restores.is_empty(),
+        |i| route_out.domains.get(&i).map_or(0, BTreeSet::len),
+        (
+            current_snapshot.ready,
+            history.pending_restores.is_empty(),
+            &ts,
+        ),
         &mut snapshot,
         &mut updates,
     );

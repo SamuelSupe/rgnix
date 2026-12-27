@@ -326,6 +326,22 @@ pub fn serve(
             && (1..=3600).contains(&limits.hyper_worker_stall_timeout_seconds),
         "Hyper admission limits must be 0..1000000 and worker stall timeout 1..3600 seconds"
     );
+    let acme_config = snapshot.acme.clone();
+    let acme_state = acme_config.as_ref().map(|cfg| {
+        let state = crate::acme::AcmeState::new();
+        for domain in &cfg.domains {
+            if let Some(cert) = crate::acme::load_cached_certificate(&cfg.storage_dir, domain)
+                .filter(|c| c.valid_time().is_ok())
+            {
+                state.set_issued(domain, cert);
+            }
+        }
+        state
+    });
+    if let Some(state) = &acme_state {
+        state.hydrate_hosts(&mut snapshot.certificates);
+    }
+    snapshot.acme_state = acme_state.clone();
     snapshot.reindex();
     {
         snapshot.hyper = Some(Arc::new(crate::proxy::hyper::Prepared::new(
@@ -354,6 +370,7 @@ pub fn serve(
         .ready
         .store(matches!(source, Source::File(_)), Ordering::Release);
     let listeners = snapshot.listeners.clone();
+    let l4_ports = snapshot.l4_ports.clone();
     telemetry.listeners_ready.store(true, Ordering::Release);
     let file_mode = matches!(source, Source::File(_));
     let config_dir = match &source {
@@ -438,6 +455,8 @@ pub fn serve(
         ban_client,
         taint,
         taint_gossip,
+        acme: acme_state,
+        admin_ui: !diagnostics.disable_admin_ui,
         io_uring,
         max_plugins: limits.max_plugin_instances,
         max_mirrors: limits.max_mirrors,
@@ -479,6 +498,14 @@ pub fn serve(
             service.use_io_uring = true;
             server.add_service(service);
         }
+    }
+    for ((mode, ext_port), addr) in l4_ports {
+        let mut l4_service = background_service(
+            &format!("l4-{mode:?}-{ext_port}-{addr}"),
+            crate::proxy::l4::Listener::bind(shared.clone(), addr, mode)?,
+        );
+        l4_service.threads = Some(1);
+        server.add_service(l4_service);
     }
     let admin_cert = match (&diagnostics.admin_tls_cert, &diagnostics.admin_tls_key) {
         (Some(cert), Some(key)) => Some(crate::admission::tls::ReloadingCertificate::new_for(
@@ -542,16 +569,32 @@ pub fn serve(
         crate::rollout::metrics::Poller(shared.clone()),
     ));
     if let Some((std_sock, rx)) = gossip_task {
+        let bucket_key: [u8; 16] =
+            crate::defense::gossip::derive_subkey(&cluster_key, b"rgnix:ratelimit:bucket:v1")[..16]
+                .try_into()
+                .unwrap();
+        shared.traffic.set_gossip_key(bucket_key);
         server.add_service(background_service(
             "defense-taint-gossip",
             TaintGossipService {
                 socket: Mutex::new(Some(std_sock)),
                 secret: crate::defense::gossip::derive_gossip_key(&cluster_key),
+                rate_secret: crate::traffic::gossip::derive_rate_limit_gossip_key(&cluster_key),
                 origin_id: rand::random(),
                 taint: shared.taint.clone(),
+                limiter: shared.traffic.clone(),
                 peers: shared.taint_gossip.peers.clone(),
                 rx: Mutex::new(Some(rx)),
                 telemetry: telemetry.clone(),
+            },
+        ));
+    }
+    if let Some(cfg) = acme_config {
+        server.add_service(background_service(
+            "acme-certificates",
+            crate::acme::AcmeService {
+                shared: shared.clone(),
+                config: cfg,
             },
         ));
     }
@@ -580,8 +623,10 @@ pub fn serve(
 struct TaintGossipService {
     socket: Mutex<Option<std::net::UdpSocket>>,
     secret: [u8; 32],
+    rate_secret: [u8; 32],
     origin_id: u64,
     taint: Arc<crate::defense::taint::TaintTable>,
+    limiter: Arc<crate::traffic::Limiter>,
     peers: Arc<crate::defense::gossip::GossipPeers>,
     rx: Mutex<Option<tokio::sync::mpsc::Receiver<crate::defense::gossip::GossipEvent>>>,
     telemetry: Arc<Telemetry>,
@@ -601,11 +646,13 @@ impl BackgroundService for TaintGossipService {
             let _ = shutdown.changed().await;
             return;
         };
-        crate::defense::gossip::run_gossip_loop(
+        crate::defense::gossip::run_gossip_loop_with_rate_limiter(
             sock,
             self.secret,
+            self.rate_secret,
             self.origin_id,
             self.taint.clone(),
+            Some(self.limiter.clone()),
             self.peers.clone(),
             rx,
             Some(self.telemetry.clone()),

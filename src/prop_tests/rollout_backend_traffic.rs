@@ -373,6 +373,7 @@ fn prop_ce08_p02_limiter_budget_conservation_and_atomic_rejection() {
                     per_second: case.rate_burst,
                     burst: case.rate_burst,
                     key: Key::Ip,
+                    scope: crate::traffic::RateScope::Local,
                 }),
                 external_rate: None,
             };

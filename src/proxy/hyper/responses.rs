@@ -159,6 +159,19 @@ pub(crate) fn prepare(
                 }
             }
         }
+        if !response.status().is_informational() || ctx.status == 101 {
+            if let Some(compiled) = &prepared.cors {
+                compiled.apply_response_headers(ctx.cors_origin.as_deref(), response.headers_mut());
+            } else if let Some(cors) = &route.settings.cors {
+                for (name, val) in cors.response_headers(ctx.cors_origin.as_deref()) {
+                    if name == http::header::VARY {
+                        crate::cors::append_vary_dedup(response.headers_mut(), "Origin");
+                    } else {
+                        response.headers_mut().insert(name, val);
+                    }
+                }
+            }
+        }
         return Ok(());
     }
     let empty = Response::new(Payload::Full(Full::new(Bytes::new())));

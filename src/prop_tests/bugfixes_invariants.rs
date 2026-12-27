@@ -313,6 +313,7 @@ fn prop_bug4_and_inv_limiter_sharded_inductive_invariant() {
                 per_second: 100_000,
                 burst: 100_000,
                 key: Key::Ip,
+                scope: crate::traffic::RateScope::Local,
             }),
             concurrency: Some(Concurrency {
                 limit: 3,
@@ -325,6 +326,7 @@ fn prop_bug4_and_inv_limiter_sharded_inductive_invariant() {
                 per_second: 100_000,
                 burst: 100_000,
                 key: Key::Ip,
+                scope: crate::traffic::RateScope::Local,
             }),
             concurrency: Some(Concurrency {
                 limit: 2,

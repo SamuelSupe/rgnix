@@ -22,6 +22,71 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[inline]
+pub(crate) fn normalize_http01_host(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with('[') {
+        return None;
+    }
+    let host = match raw.rsplit_once(':') {
+        Some((h, p))
+            if !h.contains(':')
+                && (1..=5).contains(&p.len())
+                && !p.starts_with('0')
+                && p.parse::<u16>().is_ok() =>
+        {
+            h
+        }
+        Some(_) => return None,
+        None => raw,
+    };
+    let host = host.trim_end_matches('.');
+    (!host.is_empty() && crate::cors::is_dns_host(host)).then_some(host)
+}
+
+#[inline]
+fn acme_http01_response(
+    listener: &Listener,
+    request: &Request<Payload>,
+    connection: &Arc<Connection>,
+) -> Option<Response<ResponseBody>> {
+    if connection.tls || request.method() != http::Method::GET {
+        return None;
+    }
+    let acme = listener
+        .shared
+        .acme
+        .as_ref()
+        .filter(|a| a.has_active_http01())?;
+    let tok = request
+        .uri()
+        .path()
+        .strip_prefix(crate::acme::HTTP01_PREFIX)?;
+    let raw_host = crate::cors::single_header(request.headers(), &header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            request
+                .headers()
+                .get_all(header::HOST)
+                .iter()
+                .next()
+                .is_none()
+                .then(|| request.uri().authority().map(http::uri::Authority::as_str))
+                .flatten()
+        })?;
+    let host = normalize_http01_host(raw_host)?;
+    let ka = acme.lookup_http01_for_host(tok, Some(host))?;
+    http::Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(ResponseBody::untracked(
+            Payload::Full(Full::new(Bytes::from(ka))),
+            connection.clone(),
+        ))
+        .ok()
+}
+
 pub(crate) fn serve_h1(
     listener: &Arc<Listener>,
     request: Request<Payload>,
@@ -39,6 +104,9 @@ pub(crate) fn serve_h1(
         http::Version::HTTP_10 | http::Version::HTTP_11
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
+    }
+    if let Some(resp) = acme_http01_response(listener, &request, connection) {
+        return super::plain::PlainFuture::ready(resp);
     }
     if let Some(selected) = super::plain::select(
         listener,
@@ -87,6 +155,9 @@ pub(crate) async fn serve(
         http::Version::HTTP_10 | http::Version::HTTP_11
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
+    }
+    if let Some(resp) = acme_http01_response(listener, &request, &connection) {
+        return Ok(resp);
     }
     if let Some(selected) = super::plain::select(
         listener,

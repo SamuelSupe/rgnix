@@ -917,6 +917,7 @@ fn ce08_rejected_limiter_acquire_does_not_leak_zero_active_bucket() {
             per_second: 1,
             burst: 1,
             key: Key::Ip,
+            scope: crate::traffic::RateScope::Local,
         }),
         external_rate: None,
     };

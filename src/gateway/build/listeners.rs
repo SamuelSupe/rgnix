@@ -1,300 +1,147 @@
-use super::conditions;
-use crate::gateway::{
-    CONTROLLER, GROUP,
-    controller::{Options, Resources},
-    references::{certificate, find, listener_route_kinds, objects, text},
-    routes::{self, ListenerRoutes},
-    status::{Update, condition},
-};
-use crate::model::RuntimeSnapshot;
-use kube::{ResourceExt, core::DynamicObject};
-use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-
-pub(super) struct PreparedGateway<'a> {
-    pub gateway: &'a Arc<DynamicObject>,
-    pub class_valid: bool,
-    pub gateway_valid: bool,
-    pub experiments_disabled: bool,
-    pub listeners: Vec<Value>,
-    pub listener_statuses: Vec<Value>,
-    pub active: Vec<(usize, usize, bool)>,
-}
-
-pub(super) fn emit_gateway_class_statuses(resources: &Resources, updates: &mut Vec<Update>) {
-    for class in objects(resources, "GatewayClass")
-        .iter()
-        .filter(|class| text(&class.data["spec"], "controllerName", "") == CONTROLLER)
-    {
-        let accepted = class.data["spec"]
-            .get("parametersRef")
-            .is_none_or(Value::is_null);
-        let (reason, message) = if accepted {
-            (
-                "Accepted",
-                "GatewayClass accepted for pre-provisioned Gateways",
-            )
-        } else {
-            (
-                "InvalidParameters",
-                "GatewayClass parametersRef is unsupported",
-            )
-        };
-        updates.push(Update::new(
-            "GatewayClass",
-            class,
-            json!({
-                "conditions": [condition(class, "Accepted", accepted, reason, message)]
-            }),
-        ));
-    }
-}
-
-pub(super) fn prepare_gateway<'a>(
-    resources: &'a Resources,
-    options: &Options,
-    snapshot: &mut RuntimeSnapshot,
-) -> Option<PreparedGateway<'a>> {
-    let gateway = find(resources, "Gateway", &options.namespace, &options.name)?;
-    let class_name = text(&gateway.data["spec"], "gatewayClassName", "");
-    let class = find(resources, "GatewayClass", "", class_name)?;
-    if text(&class.data["spec"], "controllerName", "") != CONTROLLER {
-        return None;
-    }
-    let class_valid = class.data["spec"]
-        .get("parametersRef")
-        .is_none_or(Value::is_null);
-    let spec = &gateway.data["spec"];
-    let experiments_disabled = gateway
-        .annotations()
-        .get("rgnix.io/experiments-disabled")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let gateway_tls_policy = crate::ingress::policy::parse_listener_tls_policy(
-        &crate::ingress::policy::annotations(gateway.annotations()),
-    );
-    let gateway_spec_valid = spec.as_object().is_some_and(|s| {
-        s.keys().all(|k| {
-            matches!(
-                k.as_str(),
-                "gatewayClassName" | "listeners" | "infrastructure" | "addresses"
-            )
-        }) && match s.get("addresses") {
-            None | Some(Value::Null) => true,
-            Some(Value::Array(addrs)) => addrs.is_empty(),
-            Some(_) => false,
-        } && match s.get("infrastructure") {
-            None | Some(Value::Null) => true,
-            Some(Value::Object(infra)) => {
-                infra
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "labels" | "annotations" | "parametersRef"))
-                    && infra.get("parametersRef").is_none_or(Value::is_null)
-                    && ["labels", "annotations"]
-                        .into_iter()
-                        .all(|field| match infra.get(field) {
-                            None | Some(Value::Null) => true,
-                            Some(Value::Object(map)) => map.values().all(Value::is_string),
-                            Some(_) => false,
-                        })
-            }
-            Some(_) => false,
+use super::{cond_at, conditions_at, l4::ActiveL4Listener as L4L};
+use crate::gateway::{CONTROLLER, GROUP, controller::*, references::*, routes::*, status::*};
+use crate::{ingress::policy as ip, model::*, proxy::l4::L4Mode};
+use kube::{ResourceExt, core::DynamicObject as Dyn};
+use serde_json::{Value as Val, json};
+use std::{collections::*, net::SocketAddr as Sa, sync::Arc};
+type Obj = Arc<Dyn>;
+type Act = (usize, usize, bool);
+type In<'a> = (&'a Resources, &'a Options, &'a str);
+type Pg<'a> = PreparedGateway<'a>;
+type Tc<'a> = TlsCaches<'a>;
+type Snap = RuntimeSnapshot;
+type PVecs = (Vec<Val>, Vec<Act>, Vec<L4L>);
+const UV: &str = "UnsupportedValue";
+pub(super) struct PreparedGateway<'a>(pub &'a Obj, pub [bool; 3], pub &'a [Val], pub PVecs);
+pub(super) fn emit_gateway_class_statuses(res: &Resources, ts: &str, up: &mut Vec<Update>) {
+    for c in objects(res, "GatewayClass") {
+        if text(&c.data["spec"], "controllerName", "") == CONTROLLER {
+            let ok = c.data["spec"]["parametersRef"].is_null();
+            let (r, m) = sel(ok, ("Accepted", "Ok"), ("InvalidParameters", "Bad"));
+            let st = json!({"conditions": [cond_at(c, "Accepted", ok, r, m, ts)]});
+            up.push(Update::new("GatewayClass", c, st));
         }
+    }
+}
+fn gw_spec_ok(s: &Val, ls: &[Val]) -> bool {
+    let vs = |o: &serde_json::Map<String, Val>| o.values().all(Val::is_string);
+    let sm = |v: &Val| v.as_object().is_some_and(vs);
+    let inf = |v: &Val| {
+        let ok = keys_only(v, "labels annotations parametersRef") && v["parametersRef"].is_null();
+        ok && is_null_or(v.get("labels"), sm) && is_null_or(v.get("annotations"), sm)
+    };
+    let emp = |v: &Val| v.as_array().is_some_and(Vec::is_empty);
+    let k = keys_only(s, "gatewayClassName listeners infrastructure addresses tls");
+    let t = is_null_or(s.get("tls"), |v| validate_gateway_tls_spec(v, ls));
+    k && t && is_null_or(s.get("addresses"), emp) && is_null_or(s.get("infrastructure"), inf)
+}
+fn resolve_addr(s: &Snap, o: &Options, pr: &str, l4: L4Mode, p: u64) -> Option<Sa> {
+    let ext = u16::try_from(p).ok().filter(|&p| p > 0)?;
+    let l7 = (l4 == L4Mode::None && matches!(pr, "HTTP" | "HTTPS")).then(|| {
+        let (t, w) = (pr == "HTTPS", sel(pr == "HTTPS", o.https_port, o.http_port));
+        let bp = s.gateway_ports.get(&(t, ext)).copied();
+        let hit = |l: &&Listener| l.tls == t && bp.map_or(ext == w, |b| l.address == b);
+        s.listeners.iter().find(hit).map(|l| l.address)
     });
-    let gateway_valid = class_valid && gateway_tls_policy.is_ok() && gateway_spec_valid;
-    if let Ok(Some(policy)) = gateway_tls_policy {
-        for l in snapshot.listeners.iter_mut().filter(|l| l.tls) {
-            l.tls_policy = policy.clone();
-        }
-    }
-    let listeners = spec["listeners"].as_array().cloned().unwrap_or_default();
-    let mut listener_statuses = Vec::with_capacity(listeners.len());
-    let mut active = Vec::with_capacity(listeners.len());
-    let mut seen = BTreeSet::new();
-    for (index, listener) in listeners.iter().enumerate() {
-        let name = text(listener, "name", "");
-        let hostname = text(listener, "hostname", "");
-        let protocol = text(listener, "protocol", "");
-        let port = listener["port"].as_u64().unwrap_or(0);
-        let (supported_kinds, invalid_route_kinds) = listener_route_kinds(listener);
-        let address = u16::try_from(port)
-            .ok()
-            .filter(|&p| p > 0)
-            .and_then(|ext_port| {
-                let want_tls = match protocol {
-                    "HTTP" => false,
-                    "HTTPS" => true,
-                    _ => return None,
-                };
-                if let Some(&bound) = snapshot.gateway_ports.get(&(want_tls, ext_port)) {
-                    return snapshot
-                        .listeners
-                        .iter()
-                        .find(|l| l.tls == want_tls && l.address == bound)
-                        .map(|l| l.address);
-                }
-                snapshot
-                    .listeners
-                    .iter()
-                    .find(|l| {
-                        (!want_tls && !l.tls && ext_port == options.http_port)
-                            || (want_tls && l.tls && ext_port == options.https_port)
-                    })
-                    .map(|l| l.address)
-            });
-        let mut valid = gateway_valid
-            && address.is_some()
-            && (hostname.is_empty() || routes::valid_hostname(hostname));
-        valid &= listener.as_object().is_some_and(|o| {
-            o.keys().all(|k| {
-                [
-                    "name",
-                    "hostname",
-                    "port",
-                    "protocol",
-                    "tls",
-                    "allowedRoutes",
-                ]
-                .contains(&k.as_str())
-            })
-        });
-        let unique = seen.insert((port, hostname));
-        valid &= unique;
-        let mut reason = if valid {
-            "Accepted"
-        } else if !matches!(protocol, "HTTP" | "HTTPS") {
-            "UnsupportedProtocol"
-        } else if address.is_none() {
-            "PortUnavailable"
-        } else {
-            "UnsupportedValue"
-        };
-        let mut message = if valid {
-            "Listener accepted".into()
-        } else {
-            "Listener requires a unique hostname, HTTP/HTTPS and a configured external port; unsupported fields are rejected".into()
-        };
-        let mut resolved = true;
-        let mut ref_reason = "ResolvedRefs";
-        if valid
-            && protocol == "HTTPS"
-            && let Err(error) =
-                certificate(resources, gateway, listener, snapshot, address.unwrap())
-        {
-            resolved = false;
-            valid = false;
-            reason = "Invalid";
-            message = format!("{error:#}");
-            ref_reason = if message.contains("RefNotPermitted") {
-                "RefNotPermitted"
-            } else {
-                "InvalidCertificateRef"
-            };
-        }
-        if protocol == "HTTP" && listener.get("tls").is_some_and(|v| !v.is_null()) {
-            valid = false;
-            reason = "UnsupportedValue";
-            message = "HTTP listener cannot configure TLS".into();
-        }
-        if resolved && invalid_route_kinds {
-            resolved = false;
-            ref_reason = "InvalidRouteKinds";
-        }
-        let mut conds = conditions(gateway, valid, reason, &message, resolved, ref_reason);
-        conds.push(condition(
-            gateway,
-            "Programmed",
-            valid,
-            if valid { "Programmed" } else { "Invalid" },
-            &message,
-        ));
-        let supported_kinds: Vec<_> = supported_kinds
-            .into_iter()
-            .map(|kind| json!({"group": GROUP, "kind": kind}))
-            .collect();
-        listener_statuses.push(json!({
-            "name": name,
-            "supportedKinds": supported_kinds,
-            "attachedRoutes": 0,
-            "conditions": conds
-        }));
-        // Retain the hostname even when its TLS configuration is invalid, preventing fallback to a broader listener.
-        // Never overwrite an earlier accepted listener with a duplicate invalid listener on the same (port, hostname).
-        if unique && let Some(address) = address {
-            let routing = snapshot.gateway.as_mut().unwrap();
-            routing.listeners.push(ListenerRoutes {
-                address,
-                hostname: hostname.into(),
-                entries: vec![],
-            });
-            active.push((index, routing.listeners.len() - 1, valid));
-        }
-    }
-    Some(PreparedGateway {
-        gateway,
-        class_valid,
-        gateway_valid,
-        experiments_disabled,
-        listeners,
-        listener_statuses,
-        active,
-    })
+    l7.unwrap_or_else(|| s.l4_ports.get(&(l4, ext)).copied())
 }
-
-pub(super) fn finalize_gateway_status(
-    mut prepared: PreparedGateway<'_>,
-    domains: &BTreeMap<usize, BTreeSet<(&'static str, String, String)>>,
-    snapshot_ready_prior: bool,
-    pending_restores_empty: bool,
-    snapshot: &mut RuntimeSnapshot,
-    updates: &mut Vec<Update>,
-) {
-    for (index, status) in prepared.listener_statuses.iter_mut().enumerate() {
-        status["attachedRoutes"] = json!(domains.get(&index).map_or(0, BTreeSet::len));
+pub(super) fn prepare_gateway<'a>(i: In<'a>, s: &mut Snap, c: &mut Tc<'_>) -> Option<Pg<'a>> {
+    let (r, o, ts) = i;
+    let gw = find(r, "Gateway", &o.namespace, &o.name)?;
+    let cn = text(&gw.data["spec"], "gatewayClassName", "");
+    let cls = find(r, "GatewayClass", "", cn)?;
+    (text(&cls.data["spec"], "controllerName", "") == CONTROLLER).then_some(())?;
+    let (spec, an) = (&gw.data["spec"], gw.annotations());
+    let cok = cls.data["spec"]["parametersRef"].is_null();
+    let ev = an.get("rgnix.io/experiments-disabled");
+    let exp = ev.is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let tpol = (!an.is_empty()).then(|| ip::parse_listener_tls_policy(&ip::annotations(an)));
+    let tpol = tpol.transpose().map(Option::flatten);
+    let ls = spec["listeners"].as_array().map_or(&[][..], Vec::as_slice);
+    let gok = cok && tpol.is_ok() && gw_spec_ok(spec, ls);
+    if let Ok(Some(pol)) = tpol {
+        for l in &mut s.listeners {
+            l.tls.then(|| l.tls_policy = pol.clone());
+        }
     }
-    let accepted_listeners = prepared
-        .active
-        .iter()
-        .filter(|(_, _, valid)| *valid)
-        .count();
-    let listeners_ready = accepted_listeners > 0;
-    snapshot.ready = listeners_ready && (snapshot_ready_prior || pending_restores_empty);
-    let programmed = snapshot.ready;
-    let spec = &prepared.gateway.data["spec"];
-    let (accepted_reason, accepted_message) = if !prepared.class_valid
-        || spec["infrastructure"]
-            .get("parametersRef")
-            .is_some_and(|v| !v.is_null())
-    {
-        ("InvalidParameters", "Gateway parametersRef is unsupported")
-    } else if !prepared.gateway_valid {
-        ("UnsupportedValue", "Unsupported Gateway configuration")
-    } else if accepted_listeners != prepared.listeners.len() || !listeners_ready {
-        (
-            "ListenersNotValid",
-            "One or more Gateway listeners could not be accepted",
-        )
-    } else {
-        ("Accepted", "All Gateway listeners accepted")
-    };
-    let (programmed_reason, programmed_message) = if programmed {
-        ("Programmed", "Configuration published")
-    } else if listeners_ready {
-        ("Pending", "Waiting for accepted plugins to restore")
-    } else {
-        ("Invalid", "No valid listener")
-    };
-    updates.push(Update::new(
-        "Gateway",
-        prepared.gateway,
-        json!({
-            "listeners": prepared.listener_statuses,
-            "conditions": [
-                condition(prepared.gateway, "Accepted", listeners_ready, accepted_reason, accepted_message),
-                condition(prepared.gateway, "Programmed", programmed, programmed_reason, programmed_message)
-            ]
-        }),
-    ));
+    let (mut sts, mut act, mut l4s) = (Vec::with_capacity(ls.len()), vec![], vec![]);
+    let (mut seen, mut pmap) = (BTreeSet::new(), BTreeMap::<u64, &str>::new());
+    for (idx, l) in ls.iter().enumerate() {
+        let nm = text(l, "name", "");
+        let (h, pr) = (text(l, "hostname", ""), text(l, "protocol", ""));
+        let (p, (kinds, bad_k)) = (l["port"].as_u64().unwrap_or(0), listener_route_kinds(l));
+        let pass = pr == "TLS" && text(&l["tls"], "mode", "Terminate") == "Passthrough";
+        let l4 = sel(pr == "TCP", L4Mode::Tcp, L4Mode::None);
+        let l4 = sel(pass, L4Mode::TlsPassthrough, l4);
+        let addr = resolve_addr(s, o, pr, l4, p);
+        let conf = p > 0 && *pmap.entry(p).or_insert(pr) != pr;
+        let uniq = seen.insert((p, h));
+        let keys = keys_only(l, "name hostname port protocol tls allowedRoutes");
+        let u1 = (matches!(pr, "HTTP" | "TCP") && !l["tls"].is_null()) || (pr == "TLS" && !pass);
+        let u = u1 || (pass && !keys_only(&l["tls"], "mode")) || (pr == "TCP" && !h.is_empty());
+        let bad_p = !matches!(pr, "HTTP" | "HTTPS" | "TLS" | "TCP");
+        let bad_l = !(gok && uniq && keys && (h.is_empty() || valid_hostname(h)));
+        let rs = sel(bad_l, UV, "Accepted");
+        let rs = sel(addr.is_none(), "PortUnavailable", rs);
+        let rs = sel(conf, "ProtocolConflict", sel(u, UV, rs));
+        let mut rs = sel(bad_p, "UnsupportedProtocol", rs);
+        let (mut ok, mut rok, mut rr) = (rs == "Accepted", true, "ResolvedRefs");
+        let mut ms = rs.to_owned();
+        let cerr = (ok && pr == "HTTPS").then(|| certificate((r, gw, l), s, addr.unwrap(), c));
+        if let Some(Err(e)) = cerr {
+            (rok, ok, rs, ms) = (false, false, "Invalid", format!("{e:#}"));
+            let k = "RefNotPermitted InvalidFrontendValidation InvalidCACertificateRef";
+            let hit = k.split(' ').find(|t| ms.contains(t));
+            rr = hit.unwrap_or("InvalidCertificateRef");
+        }
+        (rok && bad_k).then(|| (rok, rr) = (false, "InvalidRouteKinds"));
+        let mut cs = conditions_at(gw, ok, rs, &ms, rok, rr, ts);
+        let prg = sel(ok, "Programmed", "Invalid");
+        cs.push(cond_at(gw, "Programmed", ok, prg, &ms, ts));
+        let mk = |k| json!({"group": GROUP, "kind": k});
+        let sk: Vec<_> = kinds.into_iter().map(mk).collect();
+        sts.push(json!({"name": nm, "supportedKinds": sk, "attachedRoutes": 0, "conditions": cs}));
+        if let Some(address) = addr.filter(|_| uniq && !conf) {
+            if l4 != L4Mode::None {
+                l4s.push(L4L(idx, address, l4, ok));
+            } else {
+                let ls = &mut s.gateway.as_mut().unwrap().listeners;
+                ls.push(ListenerRoutes {
+                    address,
+                    hostname: h.into(),
+                    entries: vec![],
+                });
+                act.push((idx, ls.len() - 1, ok));
+            }
+        }
+    }
+    Some(PreparedGateway(gw, [cok, gok, exp], ls, (sts, act, l4s)))
+}
+pub(super) fn finalize_gateway_status(
+    mut p: Pg<'_>,
+    att: impl Fn(usize) -> usize,
+    (rp, pe, ts): (bool, bool, &str),
+    snap: &mut Snap,
+    up: &mut Vec<Update>,
+) {
+    for (i, st) in p.3.0.iter_mut().enumerate() {
+        st["attachedRoutes"] = json!(att(i));
+    }
+    let acc = p.3.1.iter().filter(|x| x.2).count() + p.3.2.iter().filter(|l| l.3).count();
+    let ready = acc > 0;
+    snap.ready = ready && (rp || pe);
+    let bp = !p.1[0] || !p.0.data["spec"]["infrastructure"]["parametersRef"].is_null();
+    let a0 = ("Accepted", "All listeners accepted");
+    let a_b = ("ListenersNotValid", "Invalid listener");
+    let a_u = (UV, "Unsupported Gateway config");
+    let a_p = ("InvalidParameters", "parametersRef unsupported");
+    let a1 = sel(acc != p.2.len() || !ready, a_b, a0);
+    let (ar, am) = sel(bp, a_p, sel(!p.1[1], a_u, a1));
+    let pw = ("Pending", "Waiting");
+    let pi = ("Invalid", "No valid listener");
+    let (pr, pm) = sel(snap.ready, ("Programmed", "Published"), sel(ready, pw, pi));
+    let c1 = cond_at(p.0, "Accepted", ready, ar, am, ts);
+    let c2 = cond_at(p.0, "Programmed", snap.ready, pr, pm, ts);
+    let st = json!({"listeners": p.3.0, "conditions": [c1, c2]});
+    up.push(Update::new("Gateway", p.0, st));
 }

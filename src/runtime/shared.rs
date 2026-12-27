@@ -56,6 +56,8 @@ pub(super) struct SharedInit<'a> {
     pub(super) ban_client: Arc<crate::xdp::handoff::BanClient>,
     pub(super) taint: Arc<crate::defense::taint::TaintTable>,
     pub(super) taint_gossip: Arc<crate::defense::gossip::TaintGossip>,
+    pub(super) acme: Option<Arc<crate::acme::AcmeState>>,
+    pub(super) admin_ui: bool,
     pub(super) io_uring: crate::io_uring::RuntimeConfig,
     pub(super) max_plugins: usize,
     pub(super) max_mirrors: usize,
@@ -101,6 +103,8 @@ pub struct Shared {
     pub(crate) response_feedback: Arc<crate::defense::taint::ResponseFeedbackTracker>,
     pub(crate) forensic_ring: Arc<crate::defense::forensic::ForensicRing>,
     pub(crate) tarpits: Arc<crate::defense::deception::TarpitBudget>,
+    pub(crate) acme: Option<Arc<crate::acme::AcmeState>>,
+    pub(crate) admin_ui: bool,
     pub(crate) io_uring: crate::io_uring::RuntimeConfig,
 }
 
@@ -215,6 +219,7 @@ impl Shared {
             crate::tls_policy::init_crypto_provider();
             reqwest::Client::builder().no_proxy().build().unwrap()
         };
+        let acme = snapshot.acme_state.clone();
         Self::new_arc(SharedInit {
             limits: &limits,
             listener_count: snapshot.listeners.len().max(1),
@@ -232,6 +237,8 @@ impl Shared {
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
             taint: Arc::new(crate::defense::taint::TaintTable::default()),
             taint_gossip: crate::defense::gossip::TaintGossip::disabled(),
+            acme,
+            admin_ui: true,
             io_uring: crate::io_uring::RuntimeConfig::disabled(),
             max_plugins,
             max_mirrors: 4,
@@ -293,6 +300,8 @@ impl Shared {
                 init.limits.max_tarpit_concurrent,
                 Some(init.telemetry.defense_tarpit_active.clone()),
             )),
+            acme: init.acme,
+            admin_ui: init.admin_ui,
             io_uring: init.io_uring,
         })
     }
@@ -338,6 +347,8 @@ impl Shared {
             response_feedback: self.response_feedback.clone(),
             forensic_ring: self.forensic_ring.clone(),
             tarpits: self.tarpits.clone(),
+            acme: self.acme.clone(),
+            admin_ui: self.admin_ui,
             io_uring: self.io_uring.clone(),
         }
     }
@@ -420,6 +431,10 @@ impl Shared {
             "changing listener addresses or TLS/http2 options requires restart"
         );
         snapshot.version = current.version + 1;
+        snapshot.acme_state = self.acme.clone();
+        if let Some(state) = &self.acme {
+            state.hydrate_hosts(&mut snapshot.certificates);
+        }
         crate::backend::Backend::reuse_on_reload(&mut snapshot.backends, &current.backends);
         snapshot.reindex();
         let prev_hyper = current.hyper.as_ref().unwrap();
@@ -503,5 +518,20 @@ impl Shared {
         }
         self.finish_publication(ready);
         Ok(())
+    }
+
+    pub(crate) fn refresh_acme_certificates(&self, state: &crate::acme::AcmeState) {
+        let mut publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        if self.publication_failed() {
+            return;
+        }
+        let current = self.snapshot.load_full();
+        let mut updated = (*current).clone();
+        updated.hyper = None;
+        if state.hydrate_hosts(&mut updated.certificates)
+            && let Err(e) = self.publish_locked(updated, &mut publication)
+        {
+            log::error!("ACME certificate snapshot refresh failed: {e:#}");
+        }
     }
 }

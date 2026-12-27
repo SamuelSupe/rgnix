@@ -305,18 +305,9 @@ async fn service_addresses(client: &Client, options: &Options) -> Result<Value> 
         tokio::time::timeout(API_TIMEOUT, api.get_opt(&options.publish_service)).await??;
     Ok(json!(
         service
-            .and_then(|s| s.status)
-            .and_then(|s| s.load_balancer)
-            .and_then(|l| l.ingress)
+            .as_ref()
+            .map(super::operator::gateway_status_addresses)
             .unwrap_or_default()
-            .into_iter()
-            .filter_map(|a| a
-                .ip
-                .map(|ip| json!({"type":"IPAddress","value":ip}))
-                .or_else(|| a
-                    .hostname
-                    .map(|host| json!({"type":"Hostname","value":host}))))
-            .collect::<Vec<_>>()
     ))
 }
 

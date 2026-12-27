@@ -1,0 +1,652 @@
+//! Standalone built-in ACME v2 (RFC 8555) certificate manager (HTTP-01, TLS-ALPN-01, DNS-01).
+use crate::{
+    certificates::normalize_sni as nsni, defense::gossip::now_unix_secs, model::Certificate,
+    script::artifact::is_forbidden_redirect_ip as bad_ip,
+};
+use anyhow::{Context, Result, bail, ensure};
+use openssl::x509::{self, extension::SubjectAlternativeName as San};
+use openssl::{asn1::Asn1Time, bn::*, ec::*, ecdsa::EcdsaSig, hash::MessageDigest, nid::Nid};
+use openssl::{pkey::*, sign::Signer, stack::Stack};
+use reqwest::Client as Http;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, RwLock, RwLockReadGuard, atomic::AtomicUsize, atomic::Ordering::*};
+use std::{collections::*, path::*, process::Stdio, time::*};
+
+pub const LETS_ENCRYPT_PROD: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+pub const HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
+const MAX_BODY: usize = 256 * 1024;
+const P256: Nid = Nid::X9_62_PRIME256V1;
+type Cert = Arc<Certificate>;
+type Key = PKey<Private>;
+type Resp = (Option<String>, Option<u64>, Vec<u8>);
+type H01 = (Option<Box<str>>, String);
+macro_rules! run { ($($e:expr;)+) => {{ $($e?;)+ }}; }
+macro_rules! fns {
+    ($($(#[$a:meta])* $v:vis fn $f:ident($($p:tt)*) $(-> $r:ty)? => $e:expr;)*) => {
+        $($(#[$a])* $v fn $f($($p)*) $(-> $r)? { $e })*
+    };
+}
+macro_rules! afns {
+    ($($(#[$a:meta])* $v:vis async fn $f:ident($($p:tt)*) $(-> $r:ty)? => $e:expr;)*) => {
+        $($(#[$a])* $v async fn $f($($p)*) $(-> $r)? { $e })*
+    };
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChallengeType {
+    #[default]
+    Http01,
+    TlsAlpn01,
+    Dns01,
+}
+impl ChallengeType {
+    fns! {
+        pub fn parse(raw: &str) -> Result<Self> => match raw.trim().to_ascii_lowercase().as_str() {
+            "http-01" | "http01" => Ok(Self::Http01),
+            "tls-alpn-01" | "tlsalpn01" | "alpn" => Ok(Self::TlsAlpn01),
+            "dns-01" | "dns01" => Ok(Self::Dns01),
+            o => bail!("unsupported ACME challenge `{o}`"),
+        };
+        pub fn acme_type(self) -> &'static str => ["http-01", "tls-alpn-01", "dns-01"][self as usize];
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeConfig {
+    pub directory: String,
+    pub email: Option<String>,
+    pub storage_dir: PathBuf,
+    pub challenge: ChallengeType,
+    pub domains: BTreeSet<String>,
+    pub dns_command: Option<PathBuf>,
+    pub dns_webhook: Option<String>,
+    pub ca_pem: Option<String>,
+    pub check_interval_secs: u64,
+}
+impl Default for AcmeConfig {
+    fns! {
+        fn default() -> Self => Self {
+            directory: LETS_ENCRYPT_PROD.into(), email: None, storage_dir: "/var/lib/rgnix/acme".into(),
+            challenge: ChallengeType::Http01, domains: BTreeSet::new(), dns_command: None,
+            dns_webhook: None, ca_pem: None, check_interval_secs: 3600,
+        };
+    }
+}
+impl AcmeConfig {
+    fns! {
+        pub fn validate(&self) -> Result<()> => {
+            let em = |e: &str| !e.trim().is_empty() && e.contains('@') && e.len() <= 254 && !e.bytes().any(|c| c < 0x21 || c == 0x7f);
+            let dns = self.challenge == ChallengeType::Dns01;
+            run! {
+                http_url(&self.directory);
+                ok(!self.storage_dir.as_os_str().is_empty(), "empty storage");
+                ok(self.email.as_deref().is_none_or(em), "bad email");
+                self.dns_webhook.as_deref().map(http_url).transpose();
+                ok(!dns || self.dns_command.is_some() || self.dns_webhook.is_some(), "dns-01 hook");
+            }
+            for d in &self.domains {
+                run! { validate_acme_domain(d); ok(!d.starts_with("*.") || dns, "wildcard needs dns-01"); }
+            }
+            Ok(())
+        };
+    }
+}
+fns! {
+    fn ok(c: bool, m: &'static str) -> Result<()> => c.then_some(()).context(m);
+    pub(crate) fn validate_acme_domain(d: &str) -> Result<()> => { let b = d.strip_prefix("*.").unwrap_or(d); ok(d.is_ascii() && b.contains('.') && crate::cors::is_dns_host(b), "bad domain") };
+    pub(crate) fn validate_acme_token(t: &str) -> Result<()> => ok((1..=256).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "bad token");
+    pub(crate) fn domain_dir_name(d: &str) -> Result<String> => { validate_acme_domain(d)?; let l = d.to_ascii_lowercase(); Ok(l.strip_prefix("*.").map_or_else(|| l.clone(), |r| format!("_wildcard_.{r}"))) };
+    fn http_url(raw: &str) -> Result<url::Url> => { let u = url::Url::parse(raw)?; let cl = u.username().is_empty() && u.password().is_none() && u.fragment().is_none(); ok(matches!(u.scheme(), "https" | "http") && u.host().is_some() && cl, "bad URL")?; Ok(u) };
+    pub(crate) fn base64url(d: &[u8]) -> String => openssl::base64::encode_block(d).trim_end_matches('=').replace('+', "-").replace('/', "_");
+    pub(crate) fn generate_p256_key() -> Result<Key> => { let g = EcGroup::from_curve_name(P256)?; Ok(PKey::from_ec_key(EcKey::generate(&g)?)?) };
+    pub(crate) fn key_authorization(tok: &str, k: &Key) -> Result<String> => { validate_acme_token(tok)?; Ok(format!("{tok}.{}", base64url(&Sha256::digest(jwk_p256(k)?.as_bytes())))) };
+    pub(crate) fn dns01_txt_value(ka: &str) -> String => base64url(&Sha256::digest(ka.as_bytes()));
+    fn cn(d: &str) -> Result<x509::X509Name> => { let mut n = x509::X509NameBuilder::new()?; n.append_entry_by_text("CN", d)?; Ok(n.build()) };
+    pub(crate) fn build_tls_alpn01_certificate(d: &str, ka: &str) -> Result<Cert> => self_signed(d, 3600, Some(Sha256::digest(ka.as_bytes()).into()));
+    pub fn build_bootstrap_certificate(d: &str) -> Result<Cert> => self_signed(d, 86_400, None);
+    pub(crate) fn cert_needs_renewal_at(nb: i64, na: i64, now: i64) -> bool => { let l = na.saturating_sub(nb); l <= 0 || now < nb || now >= na || na.saturating_sub(now) < (30 * 86_400).min(l / 3) };
+    pub(crate) fn validate_acme_url(dir: &url::Url, target: &str) -> Result<url::Url> => {
+        let u = http_url(target)?;
+        ok(dir.scheme() != "https" || u.scheme() == "https", "downgrade")?;
+        let same = u.host_str().zip(dir.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) && u.port_or_known_default() == dir.port_or_known_default();
+        let bad = !same && match u.host() {
+            Some(url::Host::Ipv4(v)) => bad_ip(v.into()),
+            Some(url::Host::Ipv6(v)) => bad_ip(v.into()),
+            Some(url::Host::Domain(d)) => {
+                let l = d.trim_end_matches('.').to_ascii_lowercase();
+                ["localhost", "metadata", "metadata.goog", "instance-data"].contains(&l.as_str()) || l.ends_with(".localhost") || l.ends_with(".internal") || l.parse().is_ok_and(bad_ip)
+            }
+            None => true,
+        };
+        ok(!bad, "ACME SSRF blocked")?;
+        Ok(u)
+    };
+    fn jwk_p256(key: &Key) -> Result<String> => {
+        let ec = key.ec_key().context("need EC P-256")?;
+        run! { ok(ec.group().curve_name() == Some(P256), "not P-256"); ec.check_key().context("invalid P-256 key"); }
+        let (mut c, mut x, mut y) = (BigNumContext::new()?, BigNum::new()?, BigNum::new()?);
+        ec.public_key().affine_coordinates_gfp(ec.group(), &mut x, &mut y, &mut c)?;
+        Ok(format!(r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#, base64url(&x.to_vec_padded(32)?), base64url(&y.to_vec_padded(32)?)))
+    };
+    pub(crate) fn ecdsa_der_to_jws_rs(der: &[u8]) -> Result<[u8; 64]> => {
+        let (s, ck, mut out) = (EcdsaSig::from_der(der)?, |c: &BigNumRef| !c.is_negative() && c.num_bits() > 0 && c.num_bytes() <= 32, [0u8; 64]);
+        ok(ck(s.r()) && ck(s.s()), "bad ES256 sig")?;
+        out[..32].copy_from_slice(&s.r().to_vec_padded(32)?);
+        out[32..].copy_from_slice(&s.s().to_vec_padded(32)?);
+        Ok(out)
+    };
+    fn self_signed(d: &str, ttl: i64, dig: Option<[u8; 32]>) -> Result<Cert> => {
+        validate_acme_domain(d)?;
+        let (k, mut b, nm, t, mut sr) = (generate_p256_key()?, x509::X509Builder::new()?, cn(d)?, now_unix_secs() as i64, rand::random::<[u8; 16]>());
+        (sr[0], sr[15]) = (sr[0] & 0x7f, sr[15] | 1);
+        let (ser, nb, na) = (BigNum::from_slice(&sr)?.to_asn1_integer()?, Asn1Time::from_unix(t - 60)?, Asn1Time::from_unix(t + ttl)?);
+        let san = San::new().dns(d).build(&b.x509v3_context(None, None))?;
+        run! { b.set_version(2); b.set_serial_number(&ser); b.set_subject_name(&nm); b.set_issuer_name(&nm); b.set_pubkey(&k); b.set_not_before(&nb); b.set_not_after(&na); b.append_extension(san); }
+        if let Some(dg) = dig {
+            let (ctx, v) = (b.x509v3_context(None, None), format!("critical,DER:0420{}", dg.iter().map(|x| format!("{x:02X}")).collect::<String>()));
+            #[allow(deprecated)]
+            b.append_extension(x509::X509Extension::new(None, Some(&ctx), "1.3.6.1.5.5.7.1.31", &v)?)?;
+        }
+        b.sign(&k, MessageDigest::sha256())?;
+        Ok(Arc::new(Certificate::parse(&b.build().to_pem()?, &k.private_key_to_pem_pkcs8()?)?))
+    };
+    fn write_priv(path: &Path, bytes: &[u8]) -> Result<()> => {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+            #[cfg(unix)]
+            let _ = std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        }
+        crate::controls::write_atomic(path, bytes, Some(0o600), true)
+    };
+    pub fn load_or_create_account_key(dir: &Path) -> Result<Key> => {
+        let p = dir.join("account.pem");
+        if p.exists() { let k = PKey::private_key_from_pem(&crate::controls::read_bounded(&p, 64 * 1024)?)?; return jwk_p256(&k).map(|_| k); }
+        let k = generate_p256_key()?;
+        write_priv(&p, &k.private_key_to_pem_pkcs8()?)?;
+        Ok(k)
+    };
+    pub fn load_cached_certificate(dir: &Path, d: &str) -> Option<Cert> => {
+        let dp = dir.join("certs").join(domain_dir_name(d).ok()?);
+        let (cp, kp) = (crate::controls::read_bounded(&dp.join("fullchain.pem"), MAX_BODY).ok()?, crate::controls::read_bounded(&dp.join("privkey.pem"), 64 * 1024).ok()?);
+        Certificate::parse(&cp, &kp).ok().filter(|c| c.matches_name(d)).map(Arc::new)
+    };
+}
+#[repr(align(128))]
+struct FastMap<V>(AtomicUsize, RwLock<HashMap<String, V>>);
+impl<V> Default for FastMap<V> {
+    fns! { fn default() -> Self => Self(0.into(), RwLock::default()); }
+}
+impl<V> FastMap<V> {
+    fns! {
+        #[inline] fn rd(&self) -> Option<RwLockReadGuard<'_, HashMap<String, V>>> => (self.0.load(Acquire) != 0).then(|| self.1.read().unwrap_or_else(|e| e.into_inner()));
+        fn set(&self, k: String, v: Option<V>) => { let mut m = self.1.write().unwrap_or_else(|e| e.into_inner()); let _ = match v { Some(x) => m.insert(k, x), None => m.remove(&k) }; self.0.store(m.len(), Release); };
+    }
+}
+/// Runtime ACME store with lock-serialized `AtomicUsize` fast-skip counters.
+#[derive(Default)]
+pub struct AcmeState(FastMap<H01>, FastMap<Cert>, FastMap<Cert>);
+impl AcmeState {
+    fns! {
+        pub fn new() -> Arc<Self> => Arc::new(Self::default());
+        pub fn has_active_http01(&self) -> bool => self.0.0.load(Acquire) != 0;
+        pub fn has_active_alpn01(&self) -> bool => self.1.0.load(Acquire) != 0;
+        pub fn set_http01(&self, tok: String, ka: String) => self.set_http01_for_domain(tok, None, ka);
+        pub fn set_http01_for_domain(&self, tok: String, dom: Option<&str>, ka: String) => { let d = dom.map(|x| nsni(x).into()); let _ = validate_acme_token(&tok).map(|()| self.0.set(tok, Some((d, ka)))); };
+        pub fn clear_http01(&self, tok: &str) => self.0.set(tok.into(), None);
+        #[inline] pub fn lookup_http01(&self, tok: &str) -> Option<String> => self.lookup_http01_for_host(tok, None);
+        #[inline] pub fn lookup_http01_for_host(&self, tok: &str, host: Option<&str>) -> Option<String> => { let (m, _) = (self.0.rd()?, validate_acme_token(tok).ok()?); let (dom, ka) = m.get(tok)?; (!dom.as_deref().zip(host).is_some_and(|(e, g)| nsni(g) != e)).then(|| ka.clone()) };
+        pub fn set_tls_alpn01(&self, d: &str, c: Cert) => self.1.set(nsni(d).into(), Some(c));
+        pub fn clear_tls_alpn01(&self, d: &str) => self.1.set(nsni(d).into(), None);
+        #[inline] pub fn lookup_tls_alpn01(&self, sni: &str) -> Option<Cert> => self.1.rd()?.get(nsni(sni).as_ref()).cloned();
+        pub fn set_issued(&self, d: &str, c: Cert) => self.2.set(nsni(d).into(), Some(c));
+        pub fn lookup_issued(&self, sni: &str) -> Option<Cert> => { let (m, k) = (self.2.rd()?, nsni(sni)); let wc = || k.split_once('.').filter(|(l, _)| !l.is_empty()).and_then(|(_, s)| m.get(&format!("*.{s}"))); m.get(k.as_ref()).or_else(wc).cloned() };
+        pub fn list_issued_domains(&self) -> Vec<String> => self.2.rd().map_or(Vec::new(), |m| m.keys().cloned().collect());
+        pub(crate) fn hydrate_hosts(&self, hosts: &mut [crate::model::TlsHost]) -> bool => {
+            let mut ch = false;
+            for h in hosts {
+                let valid = |c: &Cert| c.valid_time().is_ok() && c.matches_name(&h.name) && h.certificate.as_ref().is_none_or(|o| !Arc::ptr_eq(o, c));
+                if let Some(c) = self.lookup_issued(&h.name).filter(valid) { (h.certificate, ch) = (Some(c), true); }
+            }
+            ch
+        };
+    }
+}
+pub struct AcmeClient(AcmeConfig, url::Url, Http, Key, Arc<AcmeState>);
+afns! {
+    async fn read_body(mut r: reqwest::Response) -> Result<Vec<u8>> => {
+        ok(r.content_length().is_none_or(|n| n <= MAX_BODY as u64), "ACME body > max")?;
+        let mut out = Vec::new();
+        while let Some(c) = r.chunk().await? { ok(out.len().saturating_add(c.len()) <= MAX_BODY, "body")?; out.extend_from_slice(&c); }
+        Ok(out)
+    };
+}
+struct Sess<'a>(&'a AcmeClient, String, Option<String>, String);
+impl Sess<'_> {
+    fns! { fn u(&self, v: &Value, k: &str) -> Result<String> => self.0.url(v[k].as_str().context("acme json")?); }
+    afns! {
+        async fn req(&mut self, u: &str, p: Option<&Value>) -> Result<Resp> => {
+            let (hdr, http, safe) = (|r: &reqwest::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), &self.0.2, self.0.url(u)?);
+            for i in 0..2 {
+                if self.3.is_empty() { self.3 = hdr(&http.head(&self.1).send().await?, "replay-nonce").context("nonce")?; }
+                ok(self.3.len() <= 512, "bad nonce")?;
+                let mut prot = json!({"alg": "ES256", "nonce": &self.3, "url": &safe});
+                match &self.2 { Some(kid) => prot["kid"] = json!(kid), None => prot["jwk"] = serde_json::from_str(&jwk_p256(&self.0.3)?)? }
+                let (pb, db) = (base64url(&serde_json::to_vec(&prot)?), p.map(|v| serde_json::to_vec(v).map(|b| base64url(&b))).transpose()?.unwrap_or_default());
+                let mut sg = Signer::new(MessageDigest::sha256(), &self.0.3)?;
+                sg.update(format!("{pb}.{db}").as_bytes())?;
+                let j = json!({"protected": pb, "payload": db, "signature": base64url(&ecdsa_der_to_jws_rs(&sg.sign_to_vec()?)?)});
+                let r = http.post(&safe).header("content-type", "application/jose+json").body(serde_json::to_vec(&j)?).send().await?;
+                self.3 = hdr(&r, "replay-nonce").unwrap_or_default();
+                let (st, loc, ra, body) = (r.status(), hdr(&r, "location"), hdr(&r, "retry-after").and_then(|s| s.trim().parse().ok()), read_body(r).await?);
+                if st.as_u16() == 400 && i == 0 && String::from_utf8_lossy(&body).contains("badNonce") { continue; }
+                ensure!(st.is_success(), "ACME HTTP {st}: {}", String::from_utf8_lossy(&body[..body.len().min(256)]));
+                return Ok((loc, ra, body));
+            }
+            bail!("ACME badNonce")
+        };
+        async fn json(&mut self, u: &str, p: Option<&Value>) -> Result<(Option<String>, Value)> => { let (l, _, b) = self.req(u, p).await?; Ok((l, serde_json::from_slice(&b)?)) };
+        async fn poll(&mut self, u: &str, pred: impl Fn(&Value) -> bool) -> Result<Value> => {
+            let (dl, mut ms) = (Instant::now() + Duration::from_secs(60), 100u64);
+            loop {
+                let (_, ra, b) = self.req(u, None).await?;
+                let v: Value = serde_json::from_slice(&b)?;
+                ensure!(v["status"] != "invalid", "ACME invalid: {}", v);
+                if pred(&v) { return Ok(v); }
+                ok(Instant::now() < dl, "ACME timeout")?;
+                let w = ra.map_or(ms, |s| s.saturating_mul(1000).clamp(100, 10_000));
+                tokio::time::sleep(Duration::from_millis(w).min(dl.saturating_duration_since(Instant::now()))).await;
+                ms = (ms * 2).min(5_000);
+            }
+        };
+    }
+}
+impl AcmeClient {
+    fns! {
+        fn url(&self, t: &str) -> Result<String> => Ok(validate_acme_url(&self.1, t)?.into());
+        pub fn new(config: AcmeConfig, state: Arc<AcmeState>) -> Result<Self> => {
+            config.validate()?;
+            let (dir, sec) = (url::Url::parse(&config.directory)?, Duration::from_secs);
+            crate::tls_policy::init_crypto_provider();
+            let mut b = Http::builder().user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION"))).no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(sec(10)).timeout(sec(30));
+            if let Some(ca) = &config.ca_pem { b = b.add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?); }
+            let key = load_or_create_account_key(&config.storage_dir)?;
+            Ok(Self(config, dir, b.build()?, key, state))
+        };
+    }
+    afns! {
+        pub(crate) async fn dns_hook(&self, action: &str, d: &str, txt: &str) -> Result<()> => {
+            run! { ok(matches!(action, "present" | "cleanup"), "bad action"); validate_acme_domain(d); validate_acme_token(txt); }
+            let (rec, sec) = (format!("_acme-challenge.{}", d.trim_start_matches("*.")), Duration::from_secs);
+            if let Some(cmd) = &self.0.dns_command {
+                let (mut c, n) = (tokio::process::Command::new(cmd), Stdio::null);
+                c.args([action, "--", d, txt]).kill_on_drop(true).stdin(n()).stdout(n()).stderr(n());
+                c.envs([("RGNIX_ACME_ACTION", action), ("RGNIX_ACME_DOMAIN", d), ("RGNIX_ACME_RECORD_NAME", &rec), ("RGNIX_ACME_VALUE", txt)]);
+                ok(tokio::time::timeout(sec(30), c.status()).await??.success(), "DNS hook failed")?;
+            }
+            if let Some(wh) = &self.0.dns_webhook {
+                let body = serde_json::to_vec(&json!({"action": action, "domain": d, "record_name": rec, "value": txt}))?;
+                for i in 0..2 {
+                    match self.2.post(wh).timeout(sec(10)).header("content-type", "application/json").body(body.clone()).send().await {
+                        Ok(r) if r.status().is_success() => return Ok(()),
+                        Ok(r) if i == 0 && r.status().is_server_error() => {}
+                        Ok(r) => bail!("DNS webhook HTTP {}", r.status().as_u16()),
+                        Err(e) if i == 0 && (e.is_timeout() || e.is_connect()) => {}
+                        Err(e) => bail!("DNS webhook request failed: {}", e.without_url()),
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            Ok(())
+        };
+        pub async fn obtain_certificate(&self, d: &str) -> Result<Cert> => {
+            use ChallengeType::*;
+            validate_acme_domain(d)?;
+            let ((cfg, st), dr) = ((&self.0, &self.4), self.2.get(&self.0.directory).send().await?);
+            ensure!(dr.status().is_success(), "ACME directory HTTP {}", dr.status().as_u16());
+            let dir: Value = serde_json::from_slice(&read_body(dr).await?)?;
+            let mut s = Sess(self, self.url(dir["newNonce"].as_str().context("newNonce")?)?, None, String::new());
+            let mut acct = json!({"termsOfServiceAgreed": true});
+            if let Some(e) = &cfg.email { acct["contact"] = json!([format!("mailto:{e}")]); }
+            let (loc, _) = s.json(&s.u(&dir, "newAccount")?, Some(&acct)).await?;
+            s.2 = Some(self.url(&loc.context("Location")?)?);
+            let (ou, ord) = s.json(&s.u(&dir, "newOrder")?, Some(&json!({"identifiers": [{"type": "dns", "value": d}]}))).await?;
+            let (fin_u, kind, azs) = (s.u(&ord, "finalize")?, cfg.challenge, ord["authorizations"].as_array().context("authzs")?);
+            ok(!azs.is_empty() && azs.len() <= 32, "bad authzs")?;
+            for av in azs {
+                let au = self.url(av.as_str().context("authz")?)?;
+                let (_, az) = s.json(&au, None).await?;
+                if az["status"] == "valid" { continue; }
+                let ch = az["challenges"].as_array().context("challenges")?.iter().find(|c| c["type"] == kind.acme_type()).context("ch")?;
+                let (tok, cu) = (ch["token"].as_str().context("token")?, s.u(ch, "url")?);
+                let ka = key_authorization(tok, &self.3)?;
+                let txt = (kind == Dns01).then(|| dns01_txt_value(&ka));
+                let t = txt.as_deref().unwrap_or("");
+                match kind {
+                    Http01 => st.set_http01_for_domain(tok.into(), Some(d), ka),
+                    TlsAlpn01 => st.set_tls_alpn01(d, build_tls_alpn01_certificate(d, &ka)?),
+                    Dns01 => self.dns_hook("present", d, t).await?,
+                }
+                let r = async { s.json(&cu, Some(&json!({}))).await?; s.poll(&au, |v| v["status"] == "valid").await }.await;
+                match kind {
+                    Http01 => st.clear_http01(tok),
+                    TlsAlpn01 => st.clear_tls_alpn01(d),
+                    Dns01 => if let Err(e) = self.dns_hook("cleanup", d, t).await { log::warn!("ACME DNS cleanup {d}: {e:#}"); },
+                }
+                r?;
+            }
+            let (dk, nm, mut req, mut ex) = (generate_p256_key()?, cn(d)?, x509::X509ReqBuilder::new()?, Stack::new()?);
+            let san = San::new().dns(d).build(&req.x509v3_context(None))?;
+            run! { req.set_subject_name(&nm); req.set_pubkey(&dk); ex.push(san); req.add_extensions(&ex); req.sign(&dk, MessageDigest::sha256()); }
+            let (_, mut fin) = s.json(&fin_u, Some(&json!({"csr": base64url(&req.build().to_der()?)}))).await?;
+            if let Some(u) = ou.filter(|_| fin["certificate"].as_str().is_none()) { fin = s.poll(&u, |v| v["certificate"].as_str().is_some()).await?; }
+            let (cp, kp) = (s.req(&s.u(&fin, "certificate")?, None).await?.2, dk.private_key_to_pem_pkcs8()?);
+            let (cert, dp) = (Arc::new(Certificate::parse(&cp, &kp)?), cfg.storage_dir.join("certs").join(domain_dir_name(d)?));
+            run! { cert.valid_time(); cert.validate_name(d); write_priv(&dp.join("fullchain.pem"), &cp); write_priv(&dp.join("privkey.pem"), &kp); }
+            st.set_issued(d, cert.clone());
+            Ok(cert)
+        };
+        pub async fn sync_all(&self) -> Vec<(String, Result<Cert>)> => {
+            let ts = |t: &openssl::asn1::Asn1TimeRef| Asn1Time::from_unix(0).and_then(|e| e.diff(t)).ok().map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
+            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at(a, b, now_unix_secs() as i64));
+            let mut out = Vec::new();
+            for d in &self.0.domains {
+                match load_cached_certificate(&self.0.storage_dir, d).filter(fresh) {
+                    Some(c) => self.4.set_issued(d, c),
+                    None => out.push((d.clone(), self.obtain_certificate(d).await)),
+                }
+            }
+            out
+        };
+    }
+}
+pub(crate) struct AcmeService {
+    pub shared: Arc<crate::runtime::Shared>,
+    pub config: AcmeConfig,
+}
+#[async_trait::async_trait]
+impl crate::runtime::BackgroundService for AcmeService {
+    async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
+        let Some(st) = self.shared.acme.clone() else {
+            return;
+        };
+        let cli = match AcmeClient::new(self.config.clone(), st.clone()) {
+            Ok(c) => c,
+            Err(e) => return log::error!("ACME init: {e:#}"),
+        };
+        let dur = Duration::from_secs(self.config.check_interval_secs.max(30));
+        let (mut fail_backoff, mut init) = (Duration::from_secs(5), true);
+        // Yield briefly on startup so HTTP/TLS listeners finish binding before the first HTTP-01/ALPN-01 challenge.
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        loop {
+            let res = cli.sync_all().await;
+            let (mut ok, mut any_err) = (false, false);
+            for (d, r) in res {
+                match r {
+                    Ok(_) => {
+                        log::info!("ACME cert ready: {d}");
+                        ok = true;
+                    }
+                    Err(e) => {
+                        log::error!("ACME {d}: {e:#}");
+                        any_err = true;
+                    }
+                }
+            }
+            if ok || std::mem::take(&mut init) {
+                let (sh, s2) = (self.shared.clone(), st.clone());
+                let _ =
+                    tokio::task::spawn_blocking(move || sh.refresh_acme_certificates(&s2)).await;
+            }
+            let wait = if any_err {
+                let w = fail_backoff.min(dur);
+                fail_backoff = (fail_backoff * 2).min(Duration::from_secs(300));
+                w
+            } else {
+                fail_backoff = Duration::from_secs(5);
+                dur
+            };
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn sign_csr_for_test(csr_der: &[u8]) -> Result<Vec<u8>> {
+    let req = x509::X509Req::from_der(csr_der)?;
+    let (pubkey, ca_key) = (req.public_key()?, generate_p256_key()?);
+    let mut b = x509::X509Builder::new()?;
+    b.set_version(2)?;
+    let serial = BigNum::from_u32(42)?.to_asn1_integer()?;
+    b.set_serial_number(&serial)?;
+    b.set_subject_name(req.subject_name())?;
+    b.set_issuer_name(req.subject_name())?;
+    b.set_pubkey(&pubkey)?;
+    let now = now_unix_secs() as i64;
+    let (nb, na) = (
+        Asn1Time::from_unix(now - 60)?,
+        Asn1Time::from_unix(now + 90 * 86_400)?,
+    );
+    b.set_not_before(&nb)?;
+    b.set_not_after(&na)?;
+    for ext in req.extensions()? {
+        b.append_extension(ext)?;
+    }
+    b.sign(&ca_key, MessageDigest::sha256())?;
+    Ok(b.build().to_pem()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, service::service_fn};
+    use std::sync::Mutex;
+
+    #[test]
+    fn tls_alpn01_cert_contains_san_and_acme_identifier_extension() {
+        let key = generate_p256_key().unwrap();
+        let ka = key_authorization("tok-123", &key).unwrap();
+        let cert = build_tls_alpn01_certificate("app.example.test", &ka).unwrap();
+        assert!(cert.valid_time().is_ok());
+        assert!(cert.matches_name("app.example.test"));
+        assert!(!cert.matches_name("other.example.test"));
+        assert_eq!(dns01_txt_value(&ka).len(), 43);
+    }
+
+    #[tokio::test]
+    async fn full_rfc8555_http01_and_tls_alpn01_issuance_against_mock_acme_server() {
+        #[derive(Default)]
+        struct MockState {
+            expected_token: String,
+            issued_pem: Vec<u8>,
+            challenged: bool,
+        }
+        let mock = Arc::new(Mutex::new(MockState {
+            expected_token: "test-token-abc123".into(),
+            ..Default::default()
+        }));
+        let acme_state = AcmeState::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (mock_srv, state_srv, base_srv) = (mock.clone(), acme_state.clone(), base.clone());
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (mock, st, base) = (mock_srv.clone(), state_srv.clone(), base_srv.clone());
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let (mock, st, base) = (mock.clone(), st.clone(), base.clone());
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let json_resp = |status: u16, val: Value, loc: Option<String>| {
+                                let mut b = Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .header("replay-nonce", "nonce-12345");
+                                if let Some(l) = loc {
+                                    b = b.header("location", l);
+                                }
+                                b.body(Full::new(bytes::Bytes::from(
+                                    serde_json::to_vec(&val).unwrap(),
+                                )))
+                                .unwrap()
+                            };
+                            let resp = match path.as_str() {
+                                "/directory" => json_resp(
+                                    200,
+                                    json!({"newNonce": format!("{base}/nonce"), "newAccount": format!("{base}/account"), "newOrder": format!("{base}/order")}),
+                                    None,
+                                ),
+                                "/nonce" => Response::builder()
+                                    .status(204)
+                                    .header("replay-nonce", "nonce-12345")
+                                    .body(Full::new(bytes::Bytes::new()))
+                                    .unwrap(),
+                                "/account" => json_resp(
+                                    201,
+                                    json!({"status": "valid"}),
+                                    Some(format!("{base}/acct/1")),
+                                ),
+                                "/order" => json_resp(
+                                    201,
+                                    json!({"status": "pending", "authorizations": [format!("{base}/authz/1")], "finalize": format!("{base}/finalize/1")}),
+                                    Some(format!("{base}/order/1")),
+                                ),
+                                "/authz/1" => {
+                                    let g = mock.lock().unwrap();
+                                    let status = if g.challenged { "valid" } else { "pending" };
+                                    json_resp(
+                                        200,
+                                        json!({
+                                            "status": status, "identifier": {"type": "dns", "value": "edge.example.test"},
+                                            "challenges": [
+                                                {"type": "http-01", "url": format!("{base}/chal/http01"), "token": g.expected_token, "status": status},
+                                                {"type": "tls-alpn-01", "url": format!("{base}/chal/alpn01"), "token": g.expected_token, "status": status}
+                                            ]
+                                        }),
+                                        None,
+                                    )
+                                }
+                                "/chal/http01" => {
+                                    let mut g = mock.lock().unwrap();
+                                    assert!(st.lookup_http01(&g.expected_token).is_some());
+                                    g.challenged = true;
+                                    json_resp(200, json!({"status": "valid"}), None)
+                                }
+                                "/chal/alpn01" => {
+                                    let mut g = mock.lock().unwrap();
+                                    assert!(st.lookup_tls_alpn01("edge.example.test").is_some());
+                                    g.challenged = true;
+                                    json_resp(200, json!({"status": "valid"}), None)
+                                }
+                                "/finalize/1" => {
+                                    let jws: Value = serde_json::from_slice(&body_bytes).unwrap();
+                                    let payload: Value = serde_json::from_slice(
+                                        &decode_base64url(jws["payload"].as_str().unwrap())
+                                            .unwrap(),
+                                    )
+                                    .unwrap();
+                                    let csr_der =
+                                        decode_base64url(payload["csr"].as_str().unwrap()).unwrap();
+                                    mock.lock().unwrap().issued_pem =
+                                        sign_csr_for_test(&csr_der).unwrap();
+                                    json_resp(
+                                        200,
+                                        json!({"status": "valid", "certificate": format!("{base}/cert/1")}),
+                                        None,
+                                    )
+                                }
+                                "/cert/1" => Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/pem-certificate-chain")
+                                    .header("replay-nonce", "nonce-99999")
+                                    .body(Full::new(bytes::Bytes::from(
+                                        mock.lock().unwrap().issued_pem.clone(),
+                                    )))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(404)
+                                    .body(Full::new(bytes::Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, hyper::Error>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        for challenge in [ChallengeType::Http01, ChallengeType::TlsAlpn01] {
+            mock.lock().unwrap().challenged = false;
+            let storage = dir.path().join(challenge.acme_type());
+            let mut domains = BTreeSet::new();
+            domains.insert("edge.example.test".into());
+            let cfg = AcmeConfig {
+                directory: format!("{base}/directory"),
+                email: Some("ops@example.test".into()),
+                storage_dir: storage.clone(),
+                challenge,
+                domains,
+                dns_command: None,
+                dns_webhook: None,
+                ca_pem: None,
+                check_interval_secs: 3600,
+            };
+            let client = AcmeClient::new(cfg, acme_state.clone()).unwrap();
+            let cert = client
+                .obtain_certificate("edge.example.test")
+                .await
+                .unwrap();
+            assert!(cert.matches_name("edge.example.test"));
+            assert!(cert.valid_time().is_ok());
+            assert!(load_cached_certificate(&storage, "edge.example.test").is_some());
+            assert!(acme_state.lookup_http01("test-token-abc123").is_none());
+            assert!(acme_state.lookup_tls_alpn01("edge.example.test").is_none());
+        }
+        server_task.abort();
+    }
+
+    fn decode_base64url(s: &str) -> Result<Vec<u8>> {
+        let (mut out, mut buf, mut bits) = (Vec::new(), 0u32, 0u8);
+        for b in s.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                b'=' => continue,
+                _ => bail!("invalid base64url byte"),
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+        Ok(out)
+    }
+}

@@ -1,0 +1,542 @@
+//! L4 TCP & TLS Passthrough (SNI-based without TLS termination) proxy data plane.
+use crate::runtime::{BackgroundService, Shared, ShutdownWatch as Sw};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex, OnceLock, atomic::*};
+use std::{borrow::Cow, collections::*, hash::BuildHasher, net::SocketAddr as Sa, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, tcp::*};
+use tokio::time::{Instant, timeout, timeout_at};
+const MAX_CH: usize = 16 * 1024;
+const IDLE: Duration = Duration::from_secs(300);
+const EMPTY: u32 = u32::MAX;
+type Bes = Vec<(Option<String>, u32)>;
+type Slots = Box<[(u64, u32, u32, u32)]>;
+type OptU = Option<usize>;
+type StdL = Mutex<Option<std::net::TcpListener>>;
+type Idx = (Sa, L4Mode, Vec<L4Route>, SniTable, SniTable, OptU, OptU);
+type Pr<'a> = ClientHelloParse<'a>;
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum L4Mode {
+    #[default]
+    None,
+    TlsPassthrough,
+    Tcp,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct L4Route {
+    pub id: String,
+    pub hostnames: Vec<String>,
+    pub backends: Bes,
+    pub connect_timeout: Duration,
+}
+impl L4Route {
+    pub(crate) fn new(id: String, hostnames: Vec<String>, backends: Bes) -> Self {
+        Self {
+            id,
+            hostnames,
+            backends,
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+    pub fn total_weight(&self) -> u64 {
+        self.backends.iter().map(|(_, w)| u64::from(*w)).sum()
+    }
+    pub fn select_backend_at(&self, sample: u64) -> Option<&str> {
+        let mut d = sample.checked_rem(self.total_weight())?;
+        for (b, w) in &self.backends {
+            let w = u64::from(*w);
+            if d < w {
+                return b.as_deref();
+            }
+            d -= w;
+        }
+        None
+    }
+    pub fn select_backend(&self) -> Option<String> {
+        let t = self.total_weight();
+        let m = t > 1 && self.backends.len() > 1;
+        let s = m.then(|| rand::Rng::gen_range(&mut rand::thread_rng(), 0..t));
+        self.select_backend_at(s.unwrap_or(0)).map(str::to_owned)
+    }
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct L4ListenerRoutes {
+    pub mode: L4Mode,
+    pub routes: Vec<L4Route>,
+}
+#[inline(always)]
+fn hash_ci(seed: u64, mut b: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(K);
+    let mut h = seed ^ (b.len() as u64).wrapping_mul(K);
+    while let Some((c, r)) = b.split_first_chunk::<8>() {
+        let w = u64::from_ne_bytes(*c);
+        let (hi, lo) = (!w & 0x8080_8080_8080_8080, w & 0x7f7f_7f7f_7f7f_7f7f);
+        let a = lo.wrapping_add(0x3f3f_3f3f_3f3f_3f3f) & hi;
+        let m = a & !(lo.wrapping_add(0x2525_2525_2525_2525) & hi);
+        (h, b) = (mix(h, w | (m >> 2)), r);
+    }
+    b.iter()
+        .for_each(|&c| h = mix(h, u64::from(c.to_ascii_lowercase())));
+    h ^ (h >> 33)
+}
+#[inline(always)]
+fn valid_host(b: &[u8]) -> bool {
+    let ok = !b.is_empty() && b[0] != b'.' && *b.last().unwrap() != b'.';
+    ok && !b.contains(&b'*') && !b.windows(2).any(|w| w == b"..")
+}
+#[derive(Debug, Default)]
+struct SniTable(Slots, Box<[u8]>, usize, u64, u128, usize);
+impl SniTable {
+    fn build(es: &[(String, usize)], seed: u64) -> Self {
+        let cap = (es.len() * 2).next_power_of_two().max(4);
+        let (mask, mut slots) = (cap - 1, vec![(0, 0, 0, EMPTY); cap]);
+        let (mut ar, mut lm, mut mn) = (vec![], 0u128, usize::MAX);
+        for (k, r) in es {
+            let (kb, h) = (k.as_bytes(), hash_ci(seed, k.as_bytes()));
+            let mut i = (h as usize) & mask;
+            while slots[i].3 != EMPTY {
+                let (sh, o, l, _) = slots[i];
+                if sh == h && &ar[o as usize..o as usize + l as usize] == kb {
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+            if slots[i].3 == EMPTY {
+                slots[i] = (h, ar.len() as u32, kb.len() as u32, *r as u32);
+                ar.extend_from_slice(kb);
+                (lm, mn) = (lm | (1u128 << kb.len().min(127)), mn.min(kb.len()));
+            }
+        }
+        Self(slots.into(), ar.into(), mask, seed, lm, mn)
+    }
+    #[inline(always)]
+    fn get_ci(&self, k: &[u8]) -> OptU {
+        ((self.4 & (1u128 << k.len().min(127))) != 0).then_some(())?;
+        let h = hash_ci(self.3, k);
+        let mut i = (h as usize) & self.2;
+        while self.0[i].3 != EMPTY {
+            let (sh, o, l, r) = self.0[i];
+            let sl = &self.1[o as usize..o as usize + l as usize];
+            if sh == h && (sl == k || sl.eq_ignore_ascii_case(k)) {
+                return Some(r as usize);
+            }
+            i = (i + 1) & self.2;
+        }
+        None
+    }
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct L4Routing {
+    pub listeners: BTreeMap<Sa, L4ListenerRoutes>,
+    #[serde(skip)]
+    index: Arc<OnceLock<Vec<Idx>>>,
+}
+impl L4Routing {
+    fn build(&self) -> Vec<Idx> {
+        let seed = hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64);
+        let mut out = Vec::with_capacity(self.listeners.len());
+        for (&a, c) in &self.listeners {
+            let (mut ex, mut wc, mut fb, mut tcp) = (vec![], vec![], None, None);
+            if c.mode == L4Mode::TlsPassthrough {
+                for (i, r) in c.routes.iter().enumerate() {
+                    r.hostnames.is_empty().then(|| fb.get_or_insert(i));
+                    for raw in &r.hostnames {
+                        let p = raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
+                        match p.strip_prefix("*.") {
+                            _ if p.is_empty() => _ = fb.get_or_insert(i),
+                            Some(s) if valid_host(s.as_bytes()) => wc.push((s.into(), i)),
+                            None if valid_host(p.as_bytes()) => ex.push((p, i)),
+                            _ => {}
+                        }
+                    }
+                }
+            } else if c.mode == L4Mode::Tcp {
+                tcp = c.routes.iter().position(|r| r.total_weight() > 0);
+            }
+            let (et, wt) = (SniTable::build(&ex, seed), SniTable::build(&wc, seed));
+            out.push((a, c.mode, c.routes.clone(), et, wt, fb, tcp));
+        }
+        out
+    }
+    pub fn reindex(&mut self) {
+        self.index = Arc::new(OnceLock::from(self.build()));
+    }
+    #[inline(always)]
+    fn idx(&self, a: Sa) -> Option<&Idx> {
+        let v = self.index.get_or_init(|| self.build());
+        let one = v.first().filter(|l| v.len() == 1 && l.0 == a);
+        one.or_else(|| v.iter().find(|l| l.0 == a))
+    }
+    #[inline(always)]
+    pub fn match_tls(&self, l: Sa, sni: &str) -> Option<&L4Route> {
+        let li = self.idx(l).filter(|li| li.1 == L4Mode::TlsPassthrough)?;
+        let b = sni.as_bytes().strip_suffix(b".").unwrap_or(sni.as_bytes());
+        if let Some(i) = li.3.get_ci(b) {
+            return li.2.get(i);
+        }
+        if li.4.4 != 0 && b.len() > li.4.5 {
+            for (d, &c) in b[..b.len() - li.4.5].iter().enumerate() {
+                let hit = (c == b'.').then(|| li.4.get_ci(&b[d + 1..])).flatten();
+                if let Some(i) = hit {
+                    return li.2.get(if valid_host(&b[..d]) { i } else { li.5? });
+                }
+            }
+        }
+        li.2.get(li.5?)
+    }
+    #[inline(always)]
+    pub fn match_tcp(&self, l: Sa) -> Option<&L4Route> {
+        let li = self.idx(l)?;
+        (li.1 == L4Mode::Tcp).then(|| li.2.get(li.6?))?
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientHelloParse<'a> {
+    Complete(Option<Cow<'a, str>>),
+    Incomplete,
+    NotTls,
+}
+#[inline(always)]
+fn ch_sni(ch: &[u8]) -> Option<Option<&str>> {
+    fn u16s(b: &[u8]) -> Option<(usize, &[u8])> {
+        Some((u16::from_be_bytes(*b.first_chunk::<2>()?) as usize, &b[2..]))
+    }
+    let sid = usize::from(*ch.get(34)?);
+    let ok = ch[0] == 0x03 && (1..=3).contains(&ch[1]) && sid <= 32;
+    let r = ok.then(|| ch.get(35 + sid..))??;
+    let (cs, r) = u16s(r).filter(|&(n, _)| n >= 2 && n.is_multiple_of(2))?;
+    let (&cm, r) = r.get(cs..)?.split_first().filter(|&(&c, _)| c > 0)?;
+    let r = r.get(usize::from(cm)..)?;
+    if r.is_empty() {
+        return Some(None);
+    }
+    let (el, mut ex) = u16s(r)?;
+    (el == ex.len()).then_some(())?;
+    let (mut sni, mut seen) = (None, false);
+    while let Some(([t0, t1, l0, l1], r)) = ex.split_first_chunk::<4>() {
+        let (body, nxt) = r.split_at_checked(u16::from_be_bytes([*l0, *l1]) as usize)?;
+        if [*t0, *t1] == [0, 0] {
+            let (sl, mut b) = (!seen).then(|| u16s(body))??;
+            (sl == b.len()).then_some(())?;
+            seen = true;
+            while let Some(([nt, n0, n1], r)) = b.split_first_chunk::<3>() {
+                let (raw, en) = r.split_at_checked(u16::from_be_bytes([*n0, *n1]) as usize)?;
+                if *nt == 0 {
+                    (!raw.is_empty() && sni.is_none() && !raw.contains(&0)).then_some(())?;
+                    sni = Some(std::str::from_utf8(raw).ok()?);
+                }
+                b = en;
+            }
+            b.is_empty().then_some(())?;
+        }
+        ex = nxt;
+    }
+    ex.is_empty().then_some(sni)
+}
+#[inline(always)]
+fn parse_hs(hs: &[u8]) -> Pr<'_> {
+    let Some((&[ht, h0, h1, h2], body)) = hs.split_first_chunk::<4>() else {
+        return Pr::Incomplete;
+    };
+    let hl = ((h0 as usize) << 16) | (u16::from_be_bytes([h1, h2]) as usize);
+    let ok = |ch| ch_sni(ch).map_or(Pr::NotTls, |s| Pr::Complete(s.map(Cow::Borrowed)));
+    let v = ht == 0x01 && (38..=MAX_CH).contains(&hl);
+    let r = v.then(|| body.get(..hl).map_or(Pr::Incomplete, ok));
+    r.unwrap_or(Pr::NotTls)
+}
+#[inline(always)]
+fn read_rec(r: &[u8]) -> Result<&[u8], Pr<'static>> {
+    let Some((&[t, v0, v1, n0, n1], rest)) = r.split_first_chunk::<5>() else {
+        let bad = !r.is_empty()
+            && (r[0] != 0x16 || (r.len() > 1 && r[1] != 0x03) || (r.len() > 2 && r[2] > 0x04));
+        return Err(if bad { Pr::NotTls } else { Pr::Incomplete });
+    };
+    let n = u16::from_be_bytes([n0, n1]) as usize;
+    let ok = t == 0x16 && v0 == 0x03 && v1 <= 0x04 && (1..=MAX_CH).contains(&n);
+    ok.then_some(()).ok_or(Pr::NotTls)?;
+    rest.get(..n).ok_or(Pr::Incomplete)
+}
+#[cold]
+#[inline(never)]
+fn reassemble_ch(buf: &[u8], first: &[u8]) -> Result<Pr<'static>, Pr<'static>> {
+    let (mut acc, mut off) = (first.to_vec(), 5 + first.len());
+    for _ in 1..16 {
+        let rec = read_rec(&buf[off..])?;
+        off += 5 + rec.len();
+        let fit = acc.len() + rec.len() <= 4 + MAX_CH;
+        fit.then_some(()).ok_or(Pr::NotTls)?;
+        acc.extend_from_slice(rec);
+        match parse_hs(&acc) {
+            Pr::Complete(s) => return Ok(Pr::Complete(s.map(|v| Cow::Owned(v.into_owned())))),
+            Pr::NotTls => return Ok(Pr::NotTls),
+            Pr::Incomplete => {}
+        }
+    }
+    Ok(Pr::NotTls)
+}
+/// Zero-panic RFC 5246/8446 ClientHello SNI extractor (zero-alloc 1-record fast path, <=16 recs / 16 KiB).
+#[inline]
+pub fn extract_client_hello_sni(buf: &[u8]) -> Pr<'_> {
+    let run = |rec| match parse_hs(rec) {
+        Pr::Incomplete => reassemble_ch(buf, rec).unwrap_or_else(|e| e),
+        r => r,
+    };
+    read_rec(buf).map_or_else(|e| e, run)
+}
+pub(crate) struct Listener(Arc<Shared>, Sa, L4Mode, StdL);
+impl Listener {
+    pub fn bind(shared: Arc<Shared>, addr: Sa, mode: L4Mode) -> Result<Self> {
+        let l = std::net::TcpListener::bind(addr).with_context(|| format!("L4 {addr}"))?;
+        l.set_nonblocking(true)?;
+        Ok(Self(shared, addr, mode, Mutex::new(Some(l))))
+    }
+}
+#[async_trait::async_trait]
+impl BackgroundService for Listener {
+    async fn start(&self, mut stop: Sw) {
+        let sl = self.3.lock().ok().and_then(|mut g| g.take());
+        if let Some(l) = sl.and_then(|l| TcpListener::from_std(l).ok()) {
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    res = l.accept() => match res {
+                        Ok((s, _)) => { let _ = s.set_nodelay(true); let (sh, a, m, st) = (self.0.clone(), self.1, self.2, stop.clone()); tokio::spawn(async move { handle(sh, a, m, s, st).await; }); }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                }
+            }
+        }
+    }
+}
+async fn relay(mut r: ReadHalf<'_>, mut w: WriteHalf<'_>, act: &AtomicBool) -> Result<(), ()> {
+    let mut b = [0u8; 16 * 1024];
+    loop {
+        match timeout(IDLE, r.read(&mut b)).await {
+            Ok(Ok(0)) => {
+                let _ = w.shutdown().await;
+                return Ok(());
+            }
+            Ok(Ok(n)) => {
+                act.store(true, Ordering::Relaxed);
+                let ok = matches!(timeout(IDLE, w.write_all(&b[..n])).await, Ok(Ok(())));
+                ok.then_some(()).ok_or(())?;
+            }
+            Err(_) if act.swap(false, Ordering::Relaxed) => {}
+            _ => return Err(()),
+        }
+    }
+}
+async fn handle(sh: Arc<Shared>, a: Sa, m: L4Mode, mut ds: TcpStream, mut s: Sw) -> Option<()> {
+    let _p = sh.requests.clone().try_acquire_worker(0).ok()?;
+    let (mut init, mut sni) = (vec![], None);
+    if m == L4Mode::TlsPassthrough {
+        let (dl, mut tmp) = (Instant::now() + Duration::from_secs(5), [0u8; 2048]);
+        sni = loop {
+            match extract_client_hello_sni(&init) {
+                Pr::Complete(v) => break v.map(Cow::into_owned),
+                Pr::NotTls => return None,
+                Pr::Incomplete => {
+                    let cap = (4 + MAX_CH + 80).saturating_sub(init.len()).min(tmp.len());
+                    let n = timeout_at(dl, ds.read(&mut tmp[..cap])).await.ok()?.ok()?;
+                    (n > 0 && cap > 0).then(|| init.extend_from_slice(&tmp[..n]))?;
+                }
+            }
+        };
+    }
+    let snap = sh.snapshot.load_full();
+    let rt = match m {
+        L4Mode::TlsPassthrough => snap.l4.match_tls(a, sni.as_deref().unwrap_or(""))?,
+        L4Mode::Tcp => snap.l4.match_tcp(a)?,
+        L4Mode::None => return None,
+    };
+    let (t, d) = (rt.connect_timeout, Duration::from_secs(10));
+    let to = if t.is_zero() { d } else { t };
+    let (pri, mut conn) = (rt.select_backend()?, None);
+    let alt = |x: &&(Option<String>, u32)| x.1 > 0 && x.0.as_deref() != Some(&pri);
+    let rest = rt.backends.iter().filter(alt);
+    'dial: for k in std::iter::once(pri.as_str()).chain(rest.filter_map(|(b, _)| b.as_deref())) {
+        let b_opt = snap.backends.get(k);
+        if let Some(be) = b_opt.filter(|b| k == pri || b.is_healthy_for_routing()) {
+            let (mut tried, max) = (vec![], be.endpoints.len().clamp(1, 3));
+            while tried.len() < max
+                && let Some(lease) = be.select_excluding("", &tried)
+            {
+                let res = timeout(to, TcpStream::connect(lease.address)).await;
+                let (mf, ft) = (sh.upstream_max_fails, sh.upstream_fail_timeout);
+                be.record_result(lease.address, !matches!(res, Ok(Ok(_))), mf, ft);
+                if let Ok(Ok(us)) = res {
+                    conn = Some((lease, us));
+                    break 'dial;
+                }
+                tried.push(lease.address);
+            }
+        }
+    }
+    let (_lease, mut us) = conn?;
+    let _ = us.set_nodelay(true);
+    timeout(to, us.write_all(&init)).await.ok()?.ok()?;
+    let (act, (dr, dw), (ur, uw)) = (AtomicBool::new(false), ds.split(), us.split());
+    let mut io = std::pin::pin!(async {
+        let _ = tokio::try_join!(relay(dr, uw, &act), relay(ur, dw, &act));
+    });
+    tokio::select! { _ = &mut io => {}, _ = s.changed() => { let _ = timeout(Duration::from_secs(5), io).await; } }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_client_hello_packet(sni: &str) -> Vec<u8> {
+        let name = sni.as_bytes();
+        let entry_len = 1 + 2 + name.len();
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        sni_ext.push(0);
+        sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(name);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_ext);
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0xaa; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        let hs_len = body.len();
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+        let mut rec = Vec::new();
+        rec.push(0x16);
+        rec.extend_from_slice(&[0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[test]
+    fn extracts_sni_from_raw_tls_client_hello_and_handles_fragmentation() {
+        let pkt = build_client_hello_packet("db.prod.example.test");
+        assert_eq!(
+            extract_client_hello_sni(&pkt[..10]),
+            ClientHelloParse::Incomplete
+        );
+        assert_eq!(
+            extract_client_hello_sni(&pkt),
+            ClientHelloParse::Complete(Some(Cow::Borrowed("db.prod.example.test")))
+        );
+        assert_eq!(
+            extract_client_hello_sni(b"GET / HTTP/1.1\r\n"),
+            ClientHelloParse::NotTls
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_passthrough_routes_by_sni_without_terminating_tls() {
+        let spawn_echo = |tag: &'static [u8]| async move {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = l.accept().await {
+                    let mut buf = [0u8; 512];
+                    let n = s.read(&mut buf).await.unwrap();
+                    let _ = s.write_all(tag).await;
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+            addr
+        };
+        let be_a = spawn_echo(b"BACKEND_A:").await;
+        let be_b = spawn_echo(b"BACKEND_B:").await;
+        let l4_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l4_addr = l4_sock.local_addr().unwrap();
+        drop(l4_sock);
+
+        let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        snap.l4_ports
+            .insert((L4Mode::TlsPassthrough, l4_addr.port()), l4_addr);
+        snap.backends.insert(
+            "be_a".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![crate::model::Endpoint {
+                    address: be_a,
+                    weight: 1,
+                }],
+                false,
+                "a".into(),
+                "a".into(),
+            )),
+        );
+        snap.backends.insert(
+            "be_b".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![crate::model::Endpoint {
+                    address: be_b,
+                    weight: 1,
+                }],
+                false,
+                "b".into(),
+                "b".into(),
+            )),
+        );
+        snap.l4.listeners.insert(
+            l4_addr,
+            L4ListenerRoutes {
+                mode: L4Mode::TlsPassthrough,
+                routes: vec![
+                    L4Route {
+                        id: "r-a".into(),
+                        hostnames: vec!["alpha.example.test".into()],
+                        backends: vec![(Some("be_a".into()), 1)],
+                        connect_timeout: Duration::from_secs(2),
+                    },
+                    L4Route {
+                        id: "r-b".into(),
+                        hostnames: vec!["*.wild.test".into()],
+                        backends: vec![(Some("be_b".into()), 1)],
+                        connect_timeout: Duration::from_secs(2),
+                    },
+                ],
+            },
+        );
+
+        let shared = Shared::for_test(snap);
+        let listener = Listener::bind(shared, l4_addr, L4Mode::TlsPassthrough).unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(async move { listener.start(shut_rx).await });
+
+        let pkt_a = build_client_hello_packet("alpha.example.test");
+        let mut c1 = TcpStream::connect(l4_addr).await.unwrap();
+        c1.write_all(&pkt_a).await.unwrap();
+        let mut resp1 = vec![0u8; 512];
+        let n1 = c1.read(&mut resp1).await.unwrap();
+        assert!(resp1[..n1].starts_with(b"BACKEND_A:"));
+        assert_eq!(&resp1[10..n1], pkt_a.as_slice());
+
+        let pkt_b = build_client_hello_packet("foo.wild.test");
+        let mut c2 = TcpStream::connect(l4_addr).await.unwrap();
+        c2.write_all(&pkt_b).await.unwrap();
+        let mut resp2 = vec![0u8; 512];
+        let n2 = c2.read(&mut resp2).await.unwrap();
+        assert!(resp2[..n2].starts_with(b"BACKEND_B:"));
+        assert_eq!(&resp2[10..n2], pkt_b.as_slice());
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+}

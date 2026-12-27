@@ -1,18 +1,13 @@
+pub mod gossip;
 pub mod rls;
 
 use crate::script::RequestData;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    borrow::Cow,
-    collections::{BTreeSet, HashMap, hash_map::RandomState},
-    hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
-    sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry, hash_map::RandomState};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::Ordering::*, atomic::*};
+use std::{borrow::Cow, cell::RefCell, time::*};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -40,222 +35,127 @@ impl ExternalRateLimit {
     pub fn parse_args(args: &[&str]) -> Result<Self> {
         Self::parse_args_with_base(args, None)
     }
-
     pub fn parse_args_with_base(args: &[&str], base: Option<&std::path::Path>) -> Result<Self> {
-        ensure!(
-            args.len() >= 2,
-            "external rate limit expects ENDPOINT[,ENDPOINT...] domain=NAME [timeout=50ms] [failure=open|closed|local] [key=...] [descriptor=...] [headers=on|off] [ca_file=PATH]"
-        );
-        let endpoint = args[0].to_owned();
-        let mut domain = String::new();
-        let mut timeout = Duration::from_millis(50);
-        let mut failure = FailureMode::Local;
-        let mut key = Key::Ip;
-        let mut descriptor_key: Option<String> = None;
-        let mut headers_passthrough = true;
-        let mut ca_pem: Option<String> = None;
+        ensure!(args.len() >= 2, "external rate limit needs ENDPOINT");
+        let (mut domain, mut timeout) = (String::new(), Duration::from_millis(50));
+        let (mut failure, mut key) = (FailureMode::Local, Key::Ip);
+        let (mut desc, mut headers_passthrough, mut ca_pem) = (None, true, None);
         for arg in &args[1..] {
-            if let Some(v) = arg.strip_prefix("domain=") {
-                domain = v.to_owned();
-            } else if let Some(v) = arg.strip_prefix("timeout=") {
-                timeout = crate::config::duration(v)?;
-            } else if let Some(v) = arg.strip_prefix("failure=") {
-                failure = match v {
-                    "open" => FailureMode::Open,
-                    "closed" => FailureMode::Closed,
-                    "local" => FailureMode::Local,
-                    _ => bail!("failure mode expects open, closed or local"),
-                };
-            } else if let Some(v) = arg.strip_prefix("key=") {
-                key = Key::parse(v)?;
-            } else if let Some(v) = arg.strip_prefix("descriptor=") {
-                descriptor_key = Some(v.to_owned());
-            } else if let Some(v) = arg.strip_prefix("headers=") {
-                headers_passthrough = match v {
-                    "on" | "true" => true,
-                    "off" | "false" => false,
-                    _ => bail!("headers expects on or off"),
-                };
-            } else if let Some(v) = arg.strip_prefix("ca_file=") {
-                let Some(dir) = base else {
-                    bail!(
-                        "ca_file is only supported in standalone configuration; use RoutePolicy caSecret in Kubernetes"
-                    );
-                };
-                let bytes = crate::controls::read_bounded(&dir.join(v), 1024 * 1024)?;
-                let pem = String::from_utf8(bytes).map_err(|_| {
-                    anyhow::anyhow!("external rate-limit CA file must be UTF-8 PEM")
-                })?;
-                ca_pem = Some(pem);
-            } else {
-                bail!("unknown external rate-limit option {arg}");
+            let (k, v) = arg.split_once('=').ok_or_else(|| anyhow!("bad {arg}"))?;
+            match k {
+                "domain" => domain = v.into(),
+                "timeout" => timeout = crate::config::duration(v)?,
+                "failure" => {
+                    failure = match v {
+                        "open" => FailureMode::Open,
+                        "closed" => FailureMode::Closed,
+                        "local" => FailureMode::Local,
+                        _ => bail!("failure expects open, closed or local"),
+                    }
+                }
+                "key" => key = Key::parse(v)?,
+                "descriptor" => desc = Some(v.into()),
+                "headers" => {
+                    ensure!(matches!(v, "on" | "true" | "off" | "false"), "bad headers");
+                    headers_passthrough = matches!(v, "on" | "true");
+                }
+                "ca_file" => {
+                    let dir = base.ok_or_else(|| anyhow!("ca_file needs standalone"))?;
+                    let b = crate::controls::read_bounded(&dir.join(v), 1024 * 1024)?;
+                    ca_pem = Some(String::from_utf8(b).map_err(|_| anyhow!("bad CA"))?);
+                }
+                _ => bail!("unknown external rate-limit option {arg}"),
             }
         }
-        let descriptor_key = descriptor_key.unwrap_or_else(|| key.default_descriptor_key());
         let policy = Self {
-            endpoint,
+            endpoint: args[0].into(),
             domain,
             timeout,
             failure,
+            descriptor_key: desc.unwrap_or_else(|| key.default_descriptor_key()),
             key,
-            descriptor_key,
             headers_passthrough,
             ca_pem,
         };
         policy.validate()?;
         Ok(policy)
     }
-
     fn parse_endpoint_urls(&self) -> Result<Vec<(&str, url::Url)>> {
         self.endpoint
             .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|raw| {
-                let parsed = url::Url::parse(raw).map_err(|e| {
-                    anyhow::anyhow!("invalid external rate-limit endpoint `{raw}`: {e}")
-                })?;
-                Ok((raw, parsed))
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                Ok((
+                    r,
+                    url::Url::parse(r).map_err(|e| anyhow!("bad `{r}`: {e}"))?,
+                ))
             })
             .collect()
     }
-
     pub fn endpoints(&self) -> Result<Vec<http::Uri>> {
         let raw_list = self.parse_endpoint_urls()?;
-        ensure!(
-            !raw_list.is_empty() && raw_list.len() <= 16,
-            "external rate-limit requires 1..=16 endpoints"
-        );
-        let mut out = Vec::with_capacity(raw_list.len());
-        let mut expected_scheme: Option<&str> = None;
-        for (raw, parsed_url) in raw_list {
-            ensure!(
-                matches!(parsed_url.scheme(), "http" | "https")
-                    && parsed_url.host_str().is_some()
-                    && parsed_url.username().is_empty()
-                    && parsed_url.password().is_none()
-                    && parsed_url.fragment().is_none()
-                    && parsed_url.query().is_none(),
-                "external rate-limit endpoint must be an http(s)://host[:port] URL without credentials, query or fragment"
-            );
-            let uri: http::Uri = raw
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid external rate-limit URI `{raw}`: {e}"))?;
-            let scheme: &'static str = match uri.scheme_str() {
-                Some("http") => "http",
-                Some("https") => "https",
-                _ => bail!("external rate-limit endpoint must use http:// or https://"),
+        ensure!((1..=16).contains(&raw_list.len()), "needs 1..=16 endpoints");
+        let (mut out, mut exp) = (Vec::with_capacity(raw_list.len()), None);
+        for (raw, u) in raw_list {
+            let cl = u.username().is_empty() && u.password().is_none() && u.fragment().is_none();
+            let ok = matches!(u.scheme(), "http" | "https") && u.host().is_some() && cl;
+            ensure!(ok && u.query().is_none(), "bad endpoint");
+            let uri: http::Uri = raw.parse().map_err(|e| anyhow!("bad URI `{raw}`: {e}"))?;
+            let sc = match uri.scheme_str() {
+                Some("http") => false,
+                Some("https") => true,
+                _ => bail!("expected http(s)://"),
             };
-            if let Some(prev) = expected_scheme {
-                ensure!(
-                    prev == scheme,
-                    "all external rate-limit endpoints must use the same scheme"
-                );
-            } else {
-                expected_scheme = Some(scheme);
-            }
+            ensure!(*exp.get_or_insert(sc) == sc, "mixed endpoint schemes");
             out.push(uri);
         }
         Ok(out)
     }
-
-    /// Rejects raw IP addresses and localhost/cloud-metadata hostnames when
-    /// `ExternalRateLimit` is supplied by untrusted Kubernetes tenants (Ingress
-    /// annotations or RoutePolicy CRDs), preventing SSRF against loopback,
-    /// link-local IMDS, or arbitrary internal pod/node IPs.
-    pub fn validate_kubernetes(&self) -> Result<()> {
-        for (_, parsed_url) in self.parse_endpoint_urls()? {
-            match parsed_url.host() {
-                Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
-                    bail!(
-                        "external rate-limit endpoint in Kubernetes must use a DNS Service hostname, not a literal IP address"
-                    );
-                }
-                Some(url::Host::Domain(domain)) => {
-                    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-                    let labels: Vec<&str> = lower.split('.').collect();
-                    // Reject single-label hostnames (expanded via controller pod's own search
-                    // domain) and Kubernetes pod DNS records (`<ip-dashed>.<ns>.pod[.cluster.local]`).
-                    ensure!(
-                        labels.len() >= 2 && !labels.contains(&"pod"),
-                        "external rate-limit endpoint hostname `{domain}` must be a qualified Service DNS name in Kubernetes"
-                    );
-                    let is_kube_system_svc = labels
-                        .iter()
-                        .position(|&l| l == "svc")
-                        .is_some_and(|pos| pos == 2 && labels[1] == "kube-system")
-                        || (labels.len() == 2 && labels[1] == "kube-system");
-                    let is_k8s_apiserver = lower == "kubernetes.default"
-                        || lower == "kubernetes.default.svc"
-                        || lower.starts_with("kubernetes.default.svc.");
-                    ensure!(
-                        lower != "localhost"
-                            && !lower.ends_with(".localhost")
-                            && lower != "metadata"
-                            && lower != "metadata.goog"
-                            && lower != "metadata.google.internal"
-                            && lower != "instance-data"
-                            && !is_kube_system_svc
-                            && !is_k8s_apiserver,
-                        "external rate-limit endpoint hostname `{domain}` is forbidden in Kubernetes"
-                    );
-                }
-                None => bail!("external rate-limit endpoint missing host"),
-            }
-        }
-        Ok(())
-    }
-
-    /// Enforces strict same-namespace Kubernetes Service DNS isolation so a tenant in
-    /// namespace `ns` cannot target another namespace's Service or an arbitrary external
-    /// domain (which could resolve to internal ClusterIPs/pods) in multi-tenant mode.
-    pub fn validate_kubernetes_namespace(&self, ns: &str) -> Result<()> {
-        self.validate_kubernetes()?;
-        for (_, parsed_url) in self.parse_endpoint_urls()? {
-            let Some(url::Host::Domain(domain)) = parsed_url.host() else {
-                bail!("external rate-limit endpoint must use a DNS Service hostname");
+    fn check_k8s(&self, ns: Option<&str>) -> Result<()> {
+        const BLK: &[&str] = &[
+            "localhost",
+            "metadata",
+            "metadata.goog",
+            "metadata.google.internal",
+            "instance-data",
+        ];
+        for (_, u) in self.parse_endpoint_urls()? {
+            let Some(url::Host::Domain(dom)) = u.host() else {
+                bail!("Kubernetes endpoint must use DNS Service hostname");
             };
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            let labels: Vec<&str> = lower.split('.').collect();
-            let same_ns_svc = (labels.len() == 2 && labels[1] == ns)
-                || (labels.len() >= 3 && labels[1] == ns && labels[2] == "svc");
-            ensure!(
-                same_ns_svc,
-                "external rate-limit endpoint `{domain}` must target a Kubernetes Service in namespace `{ns}`"
-            );
+            let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            let l: Vec<&str> = low.split('.').collect();
+            ensure!(l.len() >= 2 && !l.contains(&"pod"), "bad Service DNS");
+            let in_ns = |n: &str| (l.len() == 2 && l[1] == n) || l.get(1..=2) == Some(&[n, "svc"]);
+            let api = low == "kubernetes.default" || low == "kubernetes.default.svc";
+            let bad = BLK.contains(&low.as_str())
+                || low.ends_with(".localhost")
+                || in_ns("kube-system")
+                || api
+                || low.starts_with("kubernetes.default.svc.");
+            ensure!(!bad, "endpoint `{dom}` is forbidden in Kubernetes");
+            ensure!(ns.is_none_or(in_ns), "endpoint `{dom}` crosses namespace");
         }
         Ok(())
     }
-
+    pub fn validate_kubernetes(&self) -> Result<()> {
+        self.check_k8s(None)
+    }
+    pub fn validate_kubernetes_namespace(&self, ns: &str) -> Result<()> {
+        self.check_k8s(Some(ns))
+    }
     pub fn validate(&self) -> Result<()> {
         let uris = self.endpoints()?;
-        let is_https = uris
-            .first()
-            .is_some_and(|u| u.scheme_str() == Some("https"));
         if let Some(pem) = &self.ca_pem {
-            ensure!(
-                is_https,
-                "external rate-limit CA certificate requires an https:// endpoint"
-            );
-            let certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())
-                .map_err(|e| anyhow::anyhow!("invalid external rate-limit CA PEM: {e}"))?;
-            ensure!(
-                !certs.is_empty(),
-                "external rate-limit CA bundle contains no certificates"
-            );
+            ensure!(uris[0].scheme_str() == Some("https"), "CA needs https");
+            let cs = openssl::x509::X509::stack_from_pem(pem.as_bytes())?;
+            ensure!(!cs.is_empty(), "empty CA");
         }
-        ensure!(
-            !self.domain.is_empty() && self.domain.len() <= 128,
-            "external rate-limit domain must be 1..=128 bytes"
-        );
-        ensure!(
-            !self.descriptor_key.is_empty() && self.descriptor_key.len() <= 128,
-            "external rate-limit descriptor_key must be 1..=128 bytes"
-        );
-        ensure!(
-            self.timeout >= Duration::from_millis(5) && self.timeout <= Duration::from_secs(5),
-            "external rate-limit timeout must be 5ms..=5s"
-        );
+        let ok = (1..=128).contains(&self.domain.len());
+        let ok = ok && (1..=128).contains(&self.descriptor_key.len());
+        let ok = ok && (Duration::from_millis(5)..=Duration::from_secs(5)).contains(&self.timeout);
+        ensure!(ok, "bad ext rl");
         Ok(())
     }
 }
@@ -267,11 +167,29 @@ pub struct Policy {
     #[serde(default)]
     pub external_rate: Option<ExternalRateLimit>,
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum RateScope {
+    #[default]
+    Local,
+    Gossip,
+}
+impl RateScope {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "gossip" => Ok(Self::Gossip),
+            other => bail!("unsupported rate scope `{other}`"),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Rate {
     pub per_second: u32,
     pub burst: u32,
     pub key: Key,
+    #[serde(default)]
+    pub scope: RateScope,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Concurrency {
@@ -286,25 +204,22 @@ pub enum Key {
     Cookie(String),
     Claim(String),
 }
-
 impl Key {
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "route" => Ok(Self::Route),
             "ip" => Ok(Self::Ip),
             _ => {
-                let (kind, value) = value.split_once(':').ok_or_else(|| {
-                    anyhow::anyhow!("key expects route, ip, header:NAME, cookie:NAME or jwt:CLAIM")
-                })?;
-                ensure!(!value.is_empty() && value.len() <= 128, "invalid key name");
-                Ok(match kind {
+                let (k, v) = value.split_once(':').ok_or_else(|| anyhow!("bad key"))?;
+                ensure!((1..=128).contains(&v.len()), "invalid key name");
+                Ok(match k {
                     "header" => {
-                        http::header::HeaderName::from_bytes(value.as_bytes())?;
-                        Self::Header(value.to_ascii_lowercase())
+                        http::header::HeaderName::from_bytes(v.as_bytes())?;
+                        Self::Header(v.to_ascii_lowercase())
                     }
-                    "cookie" => Self::Cookie(value.into()),
-                    "jwt" => Self::Claim(value.into()),
-                    _ => bail!("unsupported key kind {kind}"),
+                    "cookie" => Self::Cookie(v.into()),
+                    "jwt" => Self::Claim(v.into()),
+                    _ => bail!("unsupported key kind {k}"),
                 })
             }
         }
@@ -313,85 +228,77 @@ impl Key {
         match self {
             Self::Route => "route_key".into(),
             Self::Ip => "remote_address".into(),
-            Self::Header(name) => format!("header_{}", name.replace('-', "_")),
-            Self::Cookie(name) => format!("cookie_{name}"),
-            Self::Claim(name) => format!("jwt_{name}"),
+            Self::Header(n) => format!("header_{}", n.replace('-', "_")),
+            Self::Cookie(n) => format!("cookie_{n}"),
+            Self::Claim(n) => format!("jwt_{n}"),
         }
     }
-    pub fn value(
-        &self,
-        request: &RequestData,
-        claims: &std::collections::BTreeMap<String, String>,
-    ) -> String {
-        self.value_ref(request, claims).into_owned()
+    pub fn value(&self, req: &RequestData, claims: &Claims) -> String {
+        self.value_ref(req, claims).into_owned()
     }
-    pub(crate) fn value_ref<'a>(
-        &self,
-        request: &'a RequestData,
-        claims: &'a std::collections::BTreeMap<String, String>,
-    ) -> Cow<'a, str> {
+    pub(crate) fn value_ref<'a>(&self, req: &'a RequestData, claims: &'a Claims) -> Cow<'a, str> {
+        Cow::Borrowed(match self {
+            Self::Route => "",
+            Self::Ip => &req.remote_addr,
+            Self::Header(n) => req.headers.get(n).unwrap_or(""),
+            Self::Claim(n) => claims.get(n).map_or("", String::as_str),
+            Self::Cookie(n) => req.headers.cookie(n).unwrap_or(""),
+        })
+    }
+    #[inline]
+    fn tag_and_sel(&self) -> (u8, &str) {
         match self {
-            Self::Route => Cow::Borrowed(""),
-            Self::Ip => Cow::Borrowed(&request.remote_addr),
-            Self::Header(name) => Cow::Borrowed(request.headers.get(name).unwrap_or("")),
-            Self::Claim(name) => Cow::Borrowed(claims.get(name).map_or("", String::as_str)),
-            Self::Cookie(name) => Cow::Borrowed(request.headers.cookie(name).unwrap_or("")),
+            Self::Route => (0, ""),
+            Self::Ip => (1, ""),
+            Self::Header(n) => (2, n),
+            Self::Cookie(n) => (3, n),
+            Self::Claim(n) => (4, n),
         }
     }
 }
 impl Policy {
-    pub fn phase(&self, before_auth: bool) -> Self {
-        let before = |key: &Key| matches!(key, Key::Ip | Key::Route);
+    pub fn phase(&self, pre_auth: bool) -> Self {
+        let p = |k: &Key| matches!(k, Key::Ip | Key::Route) == pre_auth;
         Self {
-            rate: self.rate.clone().filter(|r| before(&r.key) == before_auth),
-            concurrency: self
-                .concurrency
-                .clone()
-                .filter(|c| before(&c.key) == before_auth),
-            external_rate: self
-                .external_rate
-                .clone()
-                .filter(|r| before(&r.key) == before_auth),
+            rate: self.rate.clone().filter(|r| p(&r.key)),
+            concurrency: self.concurrency.clone().filter(|c| p(&c.key)),
+            external_rate: self.external_rate.clone().filter(|r| p(&r.key)),
         }
     }
     pub fn local_only(&self) -> Self {
         Self {
-            rate: self.rate.clone(),
-            concurrency: self.concurrency.clone(),
             external_rate: None,
+            ..self.clone()
         }
     }
     pub fn concurrency_only(&self) -> Self {
         Self {
             rate: None,
-            concurrency: self.concurrency.clone(),
             external_rate: None,
+            ..self.clone()
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if let Some(r) = &self.rate {
-            ensure!(
-                (1..=1_000_000).contains(&r.per_second) && (1..=1_000_000).contains(&r.burst),
-                "rate and burst must be 1..1000000"
-            );
-        }
-        if let Some(c) = &self.concurrency {
-            ensure!(
-                (1..=1_000_000).contains(&c.limit),
-                "concurrency must be 1..1000000"
-            );
-        }
-        if let Some(ext) = &self.external_rate {
-            ext.validate()?;
-        }
-        Ok(())
+        let ok = |v: u32| (1..=1_000_000).contains(&v);
+        let ro = self
+            .rate
+            .as_ref()
+            .is_none_or(|r| ok(r.per_second) && ok(r.burst));
+        ensure!(
+            ro && self.concurrency.as_ref().is_none_or(|c| ok(c.limit)),
+            "bad limit"
+        );
+        self.external_rate
+            .as_ref()
+            .map_or(Ok(()), ExternalRateLimit::validate)
     }
 }
 
+type Claims = BTreeMap<String, String>;
+type LimRes = std::result::Result<Option<Permit>, u16>;
 type BucketKey = (u64, u64);
-
 #[derive(Default)]
-struct BucketKeyHasher(u64);
+pub(super) struct BucketKeyHasher(u64);
 impl Hasher for BucketKeyHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
@@ -408,119 +315,243 @@ impl Hasher for BucketKeyHasher {
         self.0
     }
 }
-
 type BucketMap = HashMap<BucketKey, Bucket, BuildHasherDefault<BucketKeyHasher>>;
 
 fn hash_bucket_key(route: &str, kind: u8, policy: &Policy, value: &str) -> BucketKey {
     static STATES: OnceLock<(RandomState, RandomState)> = OnceLock::new();
     let (s1, s2) = STATES.get_or_init(|| (RandomState::new(), RandomState::new()));
-    fn feed<H: Hasher>(h: &mut H, route: &str, kind: u8, policy: &Policy, value: &str) {
-        route.hash(h);
-        0u8.hash(h);
-        kind.hash(h);
-        // Key concurrency buckets (kind=1) strictly by concurrency policy and rate
-        // buckets (kind=2) strictly by rate policy so RLS FailureMode::Local fallback
-        // never splits concurrency tracking across two buckets.
-        if kind == 2
-            && let Some(r) = &policy.rate
-        {
-            1u8.hash(h);
-            r.per_second.hash(h);
-            r.burst.hash(h);
-            hash_selector(&r.key, h);
-        } else {
-            0u8.hash(h);
-        }
-        if kind == 1
-            && let Some(c) = &policy.concurrency
-        {
-            1u8.hash(h);
-            c.limit.hash(h);
-            hash_selector(&c.key, h);
-        } else {
-            0u8.hash(h);
-        }
-        0u8.hash(h);
-        value.hash(h);
-    }
-    fn hash_selector<H: Hasher>(key: &Key, h: &mut H) {
-        match key {
-            Key::Route => 0u8.hash(h),
-            Key::Ip => 1u8.hash(h),
-            Key::Header(n) => {
-                2u8.hash(h);
-                n.hash(h);
+    let feed = |h: &mut std::collections::hash_map::DefaultHasher| {
+        (route, 0u8, kind).hash(h);
+        match (kind, &policy.rate, &policy.concurrency) {
+            (2, Some(r), _) => {
+                let (t, s) = r.key.tag_and_sel();
+                (1u8, r.per_second, r.burst, t, s).hash(h);
             }
-            Key::Cookie(n) => {
-                3u8.hash(h);
-                n.hash(h);
+            (1, _, Some(c)) => {
+                let (t, s) = c.key.tag_and_sel();
+                (2u8, c.limit, t, s).hash(h);
             }
-            Key::Claim(n) => {
-                4u8.hash(h);
-                n.hash(h);
-            }
+            _ => 0u8.hash(h),
         }
-    }
-    let mut h1 = s1.build_hasher();
-    feed(&mut h1, route, kind, policy, value);
-    let mut h2 = s2.build_hasher();
-    feed(&mut h2, route, kind, policy, value);
+        (0u8, value).hash(h);
+    };
+    let (mut h1, mut h2) = (s1.build_hasher(), s2.build_hasher());
+    feed(&mut h1);
+    feed(&mut h2);
     (h1.finish(), h2.finish())
+}
+
+#[inline(always)]
+fn sip_round(v: &mut [u64; 4]) {
+    v[0] = v[0].wrapping_add(v[1]);
+    v[1] = v[1].rotate_left(13) ^ v[0];
+    v[0] = v[0].rotate_left(32);
+    v[2] = v[2].wrapping_add(v[3]);
+    v[3] = v[3].rotate_left(16) ^ v[2];
+    v[0] = v[0].wrapping_add(v[3]);
+    v[3] = v[3].rotate_left(21) ^ v[0];
+    v[2] = v[2].wrapping_add(v[1]);
+    v[1] = v[1].rotate_left(17) ^ v[2];
+    v[2] = v[2].rotate_left(32);
+}
+#[inline]
+fn siphash24_128(k0: u64, k1: u64, groups: &[&[&[u8]]]) -> BucketKey {
+    let mut v = [
+        k0 ^ 0x736f_6d65_7073_6575,
+        k1 ^ 0x646f_7261_6e64_6f6d ^ 0xee,
+        k0 ^ 0x6c79_6765_6e65_7261,
+        k1 ^ 0x7465_6462_7974_6573,
+    ];
+    let step = |v: &mut [u64; 4], m: u64| {
+        v[3] ^= m;
+        sip_round(v);
+        sip_round(v);
+        v[0] ^= m;
+    };
+    let (mut buf, mut blen, mut tlen) = (0u64, 0usize, 0usize);
+    for &g in groups {
+        for &part in g {
+            tlen = tlen.wrapping_add(part.len());
+            for &b in part {
+                buf |= u64::from(b) << (blen * 8);
+                blen += 1;
+                if blen == 8 {
+                    step(&mut v, buf);
+                    (buf, blen) = (0, 0);
+                }
+            }
+        }
+    }
+    step(&mut v, buf | (((tlen & 0xff) as u64) << 56));
+    v[2] ^= 0xee;
+    (0..4).for_each(|_| sip_round(&mut v));
+    let h0 = v[0] ^ v[1] ^ v[2] ^ v[3];
+    v[1] ^= 0xdd;
+    (0..4).for_each(|_| sip_round(&mut v));
+    (h0, v[0] ^ v[1] ^ v[2] ^ v[3])
+}
+
+const DEFAULT_GOSSIP_K0: u64 = 0x7267_6e69_785f_7267;
+const DEFAULT_GOSSIP_K1: u64 = 0x6c31_5f62_7563_6b65;
+#[derive(Clone, Copy)]
+struct GkSlot((u64, u64), (u32, u32, u8), [u8; 4], [u8; 64], BucketKey);
+const GK_EMPTY: GkSlot = GkSlot((0, 0), (0, 0, 0), [0, 255, 0, 0], [0; 64], (0, 0));
+thread_local! { static GK_CACHE: RefCell<[GkSlot; 64]> = const { RefCell::new([GK_EMPTY; 64]) }; }
+
+/// Deterministic 128-bit cross-replica keyed bucket key for `scope=gossip` rate limits.
+#[inline]
+pub(crate) fn hash_gossip_bucket_key_scoped(
+    k0: u64,
+    k1: u64,
+    ns: Option<&str>,
+    route: &str,
+    rate: &Rate,
+    val: &str,
+) -> BucketKey {
+    let (tag, sel) = rate.key.tag_and_sel();
+    let (nb, rb) = (ns.unwrap_or("").as_bytes(), route.as_bytes());
+    let (sb, vb) = (sel.as_bytes(), val.as_bytes());
+    let tot = nb.len() + rb.len() + sb.len() + vb.len();
+    if tot <= 64 {
+        let p = (
+            rate.per_second,
+            rate.burst,
+            tag | (u8::from(ns.is_some()) << 7),
+        );
+        let lens = [
+            nb.len() as u8,
+            rb.len() as u8,
+            sb.len() as u8,
+            vb.len() as u8,
+        ];
+        let (o1, o2, o3) = (
+            nb.len(),
+            nb.len() + rb.len(),
+            nb.len() + rb.len() + sb.len(),
+        );
+        let last = vb.last().copied().unwrap_or(0) as usize;
+        let prev = if vb.len() > 1 {
+            vb[vb.len() - 2] as usize
+        } else {
+            0
+        };
+        let idx = (vb.len() ^ last ^ (prev << 2) ^ (rb.len() << 3)) & 63;
+        let hit = GK_CACHE.with(|c| {
+            let s = &c.borrow()[idx];
+            let m = s.0 == (k0, k1) && s.1 == p && s.2 == lens;
+            let e = m && &s.3[o1..o2] == rb && &s.3[o3..tot] == vb;
+            (e && &s.3[..o1] == nb && &s.3[o2..o3] == sb).then_some(s.4)
+        });
+        if let Some(h) = hit {
+            return h;
+        }
+        let out = compute_gossip_key(k0, k1, ns, route, rate, val);
+        GK_CACHE.with(|c| {
+            let s = &mut c.borrow_mut()[idx];
+            (s.0, s.1, s.2, s.4) = ((k0, k1), p, lens, out);
+            s.3[..o1].copy_from_slice(nb);
+            s.3[o1..o2].copy_from_slice(rb);
+            s.3[o2..o3].copy_from_slice(sb);
+            s.3[o3..tot].copy_from_slice(vb);
+        });
+        return out;
+    }
+    compute_gossip_key(k0, k1, ns, route, rate, val)
+}
+#[cold]
+fn compute_gossip_key(
+    k0: u64,
+    k1: u64,
+    ns: Option<&str>,
+    route: &str,
+    r: &Rate,
+    val: &str,
+) -> BucketKey {
+    let be = |n: usize| (n as u32).to_be_bytes();
+    let (tag, sel) = r.key.tag_and_sel();
+    let (rb, sb, vb) = (route.as_bytes(), sel.as_bytes(), val.as_bytes());
+    let (rl, sl, vl) = (be(rb.len()), be(sb.len()), be(vb.len()));
+    let (rps, bst, tb) = (r.per_second.to_be_bytes(), r.burst.to_be_bytes(), [tag]);
+    let nl = be(ns.map_or(0, str::len));
+    let hdr: &[&[u8]] = match ns {
+        Some(n) => &[b"rgnix:rgl1:ns", &nl, n.as_bytes()],
+        None => &[b"rgnix:rgl1:p"],
+    };
+    let tail: &[&[u8]] = &[&rl, rb, &rps, &bst, &tb, &sl, sb];
+    let (p0, p1) = siphash24_128(k0, k1, &[hdr, tail]);
+    siphash24_128(k0 ^ p0, k1 ^ p1, &[&[&vl, vb]])
 }
 
 const IDLE_BUCKET_MAX_TTL: Duration = Duration::from_secs(60);
 const TOKEN_SCALE: u64 = 1_000_000_000;
 const IDLE_BUCKET_MAX_TTL_NS: u64 = 60_000_000_000;
+const SHARDS: usize = 256;
 
+#[inline(always)]
+fn refill_tokens(tokens: u64, dt: Duration, rps: u32, bn: u64) -> u64 {
+    let add = if dt.as_secs() == 0 {
+        (u64::from(dt.subsec_nanos()) * u64::from(rps)).min(bn)
+    } else {
+        let prod = dt.as_nanos().saturating_mul(u128::from(rps));
+        prod.min(u128::from(bn)) as u64
+    };
+    tokens.min(bn).saturating_add(add).min(bn)
+}
 #[inline]
-fn rate_evict_at(now: Instant, tokens_nano: u64, per_second: u32, burst: u32) -> Instant {
-    let burst_nano = u64::from(burst).saturating_mul(TOKEN_SCALE);
-    let deficit_nano = burst_nano.saturating_sub(tokens_nano);
-    if deficit_nano == 0 {
-        return now;
+fn rate_evict_at(now: Instant, tn: u64, rps: u32, burst: u32) -> Instant {
+    let cap = u64::from(burst).saturating_mul(TOKEN_SCALE);
+    let def = cap.saturating_sub(tn);
+    if def == 0 {
+        now
+    } else if rps == 0 || def >= u64::from(rps).saturating_mul(IDLE_BUCKET_MAX_TTL_NS) {
+        now + IDLE_BUCKET_MAX_TTL
+    } else {
+        now + Duration::from_nanos(def.div_ceil(u64::from(rps)))
     }
-    if per_second == 0 {
-        return now + IDLE_BUCKET_MAX_TTL;
-    }
-    // Fast multiply-compare avoids integer division whenever capped at the 60s max TTL.
-    let max_deficit_nano = u64::from(per_second).saturating_mul(IDLE_BUCKET_MAX_TTL_NS);
-    if deficit_nano >= max_deficit_nano {
-        return now + IDLE_BUCKET_MAX_TTL;
-    }
-    let refill_ns = deficit_nano.div_ceil(u64::from(per_second));
-    now + Duration::from_nanos(refill_ns)
 }
 
 #[derive(Default)]
-struct Table {
-    buckets: BucketMap,
-    // Ordered idle-bucket eviction index: only buckets with `active == 0` live here,
-    // keyed by `(idle_evict_at, seq, key)` so full-refilled / expired buckets evict first.
+struct TMeta {
     idle: BTreeSet<(Instant, u64, BucketKey)>,
-    next_seq: u64,
+    seq: u64,
+    dirty: Vec<BucketKey>,
+    ev: Vec<gossip::RateGossipDelta>,
 }
+impl TMeta {
+    #[inline]
+    fn next_seq(&mut self) -> u64 {
+        let s = self.seq;
+        self.seq = s.wrapping_add(1);
+        s
+    }
+}
+#[derive(Default)]
+struct Table(BucketMap, TMeta);
 impl Table {
     fn evict_expired(&mut self, now: Instant) -> usize {
-        let mut removed = 0;
-        while let Some(&(hint_evict_at, seq, key)) = self.idle.first() {
-            if hint_evict_at > now {
+        let (mut removed, Table(buckets, m)) = (0, self);
+        while let Some(&(hint, seq, key)) = m.idle.first() {
+            if hint > now {
                 break;
             }
-            self.idle.remove(&(hint_evict_at, seq, key));
-            if let Some(bucket) = self.buckets.get_mut(&key)
-                && bucket.active == 0
-                && bucket.seq == seq
+            m.idle.remove(&(hint, seq, key));
+            if let Some(b) = buckets.get_mut(&key)
+                && b.active == 0
+                && b.seq == seq
             {
-                if bucket.evict_at <= now {
-                    self.buckets.remove(&key);
-                    removed += 1;
+                if b.per_second > 0 {
+                    b.evict_at = rate_evict_at(b.touched, b.tokens_nano, b.per_second, b.burst);
+                }
+                if b.evict_at <= now {
+                    if let Some(rm) = buckets.remove(&key) {
+                        if rm.gossip_pending > 0 && m.ev.len() < 64 {
+                            m.ev.push(gossip::mk(key, rm.gossip_pending, rm.per_second, rm.burst));
+                        }
+                        removed += 1;
+                    }
                 } else {
-                    // Bucket was touched while idle without retracking; re-insert lazily
-                    // at its true future `evict_at` (which is strictly > `now`).
-                    let next_at = bucket.evict_at;
-                    bucket.idle_evict_at = next_at;
-                    bucket.idle_touched = now;
-                    self.idle.insert((next_at, seq, key));
+                    b.retrack_at = now + Duration::from_secs(1);
+                    m.idle.insert((b.evict_at, seq, key));
                 }
             }
         }
@@ -528,30 +559,50 @@ impl Table {
     }
 }
 
-const SHARDS: usize = 64;
-
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Default)]
-struct Shard(Mutex<Table>);
-
-#[inline]
+struct Shard(Mutex<Table>, AtomicBool);
+#[inline(always)]
 fn shard_idx(key: BucketKey) -> usize {
     (key.0 as usize) & (SHARDS - 1)
+}
+#[inline(always)]
+fn lock_shard(s: &Shard) -> MutexGuard<'_, Table> {
+    s.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Limiter {
     capacity: AtomicUsize,
     total: AtomicUsize,
-    shards: [Shard; SHARDS],
+    gossip_k0: AtomicU64,
+    gossip_k1: AtomicU64,
+    shards: Box<[Shard]>,
 }
 struct Bucket {
     tokens_nano: u64,
     active: u32,
+    per_second: u32,
+    burst: u32,
+    gossip_pending: u32,
     touched: Instant,
-    idle_touched: Instant,
+    retrack_at: Instant,
     evict_at: Instant,
-    idle_evict_at: Instant,
     seq: u64,
+}
+impl Bucket {
+    fn new(tn: u64, rps: u32, burst: u32, now: Instant, ev: Instant, seq: u64) -> Self {
+        Self {
+            tokens_nano: tn,
+            active: 0,
+            per_second: rps,
+            burst,
+            gossip_pending: 0,
+            touched: now,
+            retrack_at: now + Duration::from_secs(1),
+            evict_at: ev,
+            seq,
+        }
+    }
 }
 pub struct Permit {
     limiter: Arc<Limiter>,
@@ -559,326 +610,383 @@ pub struct Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut table = self.limiter.shards[shard_idx(self.key)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let Table {
-            buckets,
-            idle,
-            next_seq,
-        } = &mut *table;
-        if let Some(bucket) = buckets.get_mut(&self.key) {
-            bucket.active = bucket.active.saturating_sub(1);
-            bucket.touched = now;
-            if bucket.active == 0 {
-                let seq = *next_seq;
-                *next_seq = seq.wrapping_add(1);
-                // Idle concurrency buckets carry zero state once `active == 0`, so they are
-                // immediately eligible for eviction under capacity pressure.
-                bucket.evict_at = now;
-                bucket.idle_evict_at = now;
-                bucket.idle_touched = now;
-                bucket.seq = seq;
-                idle.insert((now, seq, self.key));
+        let mut t = lock_shard(&self.limiter.shards[shard_idx(self.key)]);
+        let (now, Table(buckets, m)) = (Instant::now(), &mut *t);
+        if let Some(b) = buckets.get_mut(&self.key) {
+            (b.active, b.touched) = (b.active.saturating_sub(1), now);
+            if b.active == 0 {
+                let seq = m.next_seq();
+                (b.evict_at, b.retrack_at, b.seq) = (now, now + Duration::from_secs(1), seq);
+                m.idle.insert((now, seq, self.key));
             }
         }
     }
 }
-
 impl Default for Limiter {
     fn default() -> Self {
         Self {
-            capacity: AtomicUsize::new(16384),
-            total: AtomicUsize::new(0),
-            shards: std::array::from_fn(|_| Shard::default()),
+            capacity: 16384.into(),
+            total: 0.into(),
+            gossip_k0: DEFAULT_GOSSIP_K0.into(),
+            gossip_k1: DEFAULT_GOSSIP_K1.into(),
+            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
         }
     }
 }
-
-struct Reservation<'a> {
-    total: &'a AtomicUsize,
-    remaining: usize,
-}
+struct Reservation<'a>(&'a AtomicUsize, usize);
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if self.remaining > 0 {
-            self.total.fetch_sub(self.remaining, Ordering::AcqRel);
-        }
+        (self.1 > 0).then(|| self.0.fetch_sub(self.1, AcqRel));
     }
 }
 
+type SGuard<'a> = (MutexGuard<'a, Table>, &'a AtomicBool);
 enum ShardLock<'a> {
-    One(MutexGuard<'a, Table>),
-    Two {
-        low_idx: usize,
-        low: MutexGuard<'a, Table>,
-        high: MutexGuard<'a, Table>,
-    },
+    One(SGuard<'a>),
+    Two(usize, SGuard<'a>, SGuard<'a>),
 }
 impl<'a> ShardLock<'a> {
-    fn lock(shards: &'a [Shard; SHARDS], a: Option<BucketKey>, b: Option<BucketKey>) -> Self {
+    fn lock(shards: &'a [Shard], a: Option<BucketKey>, b: Option<BucketKey>) -> Self {
+        let g = |i: usize| (lock_shard(&shards[i]), &shards[i].1);
         match (a.map(shard_idx), b.map(shard_idx)) {
             (Some(i), Some(j)) if i != j => {
                 let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                let g_lo = shards[lo].0.lock().unwrap_or_else(|e| e.into_inner());
-                let g_hi = shards[hi].0.lock().unwrap_or_else(|e| e.into_inner());
-                Self::Two {
-                    low_idx: lo,
-                    low: g_lo,
-                    high: g_hi,
-                }
+                Self::Two(lo, g(lo), g(hi))
             }
-            (Some(i), _) | (None, Some(i)) => {
-                Self::One(shards[i].0.lock().unwrap_or_else(|e| e.into_inner()))
-            }
+            (Some(i), _) | (None, Some(i)) => Self::One(g(i)),
             (None, None) => unreachable!(),
         }
     }
     #[inline]
     fn contains(&self, key: BucketKey) -> bool {
-        let idx = shard_idx(key);
-        match self {
-            Self::One(g) => g.buckets.contains_key(&key),
-            Self::Two { low_idx, low, high } => {
-                if idx == *low_idx {
-                    low.buckets.contains_key(&key)
+        let g = match self {
+            Self::One((g, _)) => g,
+            Self::Two(lo, a, b) => {
+                if shard_idx(key) == *lo {
+                    &a.0
                 } else {
-                    high.buckets.contains_key(&key)
+                    &b.0
                 }
             }
-        }
+        };
+        g.0.contains_key(&key)
     }
     #[inline]
-    fn table_mut(&mut self, key: BucketKey) -> &mut Table {
-        let idx = shard_idx(key);
+    fn table_and_flag(&mut self, key: BucketKey) -> (&mut Table, &'a AtomicBool) {
         match self {
-            Self::One(g) => g,
-            Self::Two { low_idx, low, high } => {
-                if idx == *low_idx {
-                    low
-                } else {
-                    high
-                }
+            Self::One((g, f)) => (g, *f),
+            Self::Two(lo, a, b) => {
+                let s = if shard_idx(key) == *lo { a } else { b };
+                (&mut s.0, s.1)
             }
         }
     }
     fn evict_locked(&mut self, now: Instant) -> usize {
         match self {
-            Self::One(g) => g.evict_expired(now),
-            Self::Two { low, high, .. } => low.evict_expired(now) + high.evict_expired(now),
+            Self::One((g, _)) => g.evict_expired(now),
+            Self::Two(_, a, b) => a.0.evict_expired(now) + b.0.evict_expired(now),
         }
     }
 }
 
+#[cold]
+#[inline(never)]
+fn retrack_idle(
+    b: &mut Bucket,
+    id: BucketKey,
+    r: &Rate,
+    now: Instant,
+    old: Option<(Instant, u64)>,
+    m: &mut TMeta,
+) {
+    b.evict_at = rate_evict_at(now, b.tokens_nano, r.per_second, r.burst);
+    old.map(|(pa, ps)| m.idle.remove(&(pa, ps, id)));
+    let seq = m.next_seq();
+    m.idle.insert((b.evict_at, seq, id));
+    (b.retrack_at, b.seq) = (now + Duration::from_secs(1), seq);
+}
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn consume_rate(
+    b: &mut Bucket,
+    id: BucketKey,
+    r: &Rate,
+    now: Instant,
+    existed: bool,
+    old: Option<(Instant, u64)>,
+    m: &mut TMeta,
+    has_gossip: &AtomicBool,
+) -> std::result::Result<(), u16> {
+    let bn = u64::from(r.burst).saturating_mul(TOKEN_SCALE);
+    (b.per_second, b.burst) = (r.per_second, r.burst);
+    let now = now.max(b.touched);
+    let dt = now.duration_since(b.touched);
+    b.tokens_nano = refill_tokens(b.tokens_nano, dt, r.per_second, bn);
+    let due = b.active == 0 && (!existed || now >= b.retrack_at);
+    if b.tokens_nano < TOKEN_SCALE {
+        b.touched = now;
+        (!existed || due).then(|| retrack_idle(b, id, r, now, old, m));
+        return Err(429);
+    }
+    (b.tokens_nano, b.touched) = (b.tokens_nano - TOKEN_SCALE, now);
+    due.then(|| retrack_idle(b, id, r, now, old, m));
+    if r.scope == RateScope::Gossip {
+        if b.gossip_pending > 0 {
+            b.gossip_pending = b.gossip_pending.saturating_add(1);
+        } else if m.dirty.len() < 64 {
+            m.dirty.push(id);
+            b.gossip_pending = 1;
+            has_gossip.store(true, Release);
+        }
+    }
+    Ok(())
+}
+
 impl Limiter {
     pub(crate) fn observation(&self) -> (usize, usize) {
-        (
-            self.total.load(Ordering::Acquire),
-            self.capacity.load(Ordering::Relaxed),
-        )
+        (self.total.load(Acquire), self.capacity.load(Relaxed))
     }
     pub fn set_capacity(&self, value: usize) {
-        self.capacity.store(value, Ordering::Relaxed);
+        self.capacity.store(value, Relaxed);
     }
-    fn try_reserve_slots(&self, needed: usize, capacity: usize) -> bool {
-        if needed == 0 {
-            return true;
-        }
-        let mut cur = self.total.load(Ordering::Acquire);
-        loop {
-            if cur.saturating_add(needed) > capacity {
-                return false;
-            }
-            match self.total.compare_exchange_weak(
-                cur,
-                cur + needed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(next) => cur = next,
-            }
-        }
+    /// Installs a cluster-derived 128-bit SipHash key for `scope=gossip` bucket IDs.
+    pub fn set_gossip_key(&self, key: [u8; 16]) {
+        let k0 = u64::from_le_bytes(key[..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
+        self.gossip_k1.store(k1, Relaxed);
+        self.gossip_k0.store(k0, Release);
     }
+    #[inline]
+    pub(crate) fn gossip_bucket_key_scoped(
+        &self,
+        ns: Option<&str>,
+        route: &str,
+        rate: &Rate,
+        val: &str,
+    ) -> BucketKey {
+        let (k0, k1) = (self.gossip_k0.load(Acquire), self.gossip_k1.load(Relaxed));
+        hash_gossip_bucket_key_scoped(k0, k1, ns, route, rate, val)
+    }
+    fn try_reserve_slots(&self, needed: usize, cap: usize) -> bool {
+        let f = |c: usize| (c.saturating_add(needed) <= cap).then_some(c + needed);
+        needed == 0 || self.total.try_update(AcqRel, Acquire, f).is_ok()
+    }
+    #[inline]
     pub fn acquire(
         self: &Arc<Self>,
         route: &str,
         policy: &Policy,
-        request: &RequestData,
-        claims: &std::collections::BTreeMap<String, String>,
-    ) -> std::result::Result<Option<Permit>, u16> {
+        req: &RequestData,
+        claims: &Claims,
+    ) -> LimRes {
+        self.acquire_scoped(None, route, policy, req, claims)
+    }
+    #[inline]
+    pub fn acquire_scoped(
+        self: &Arc<Self>,
+        ns: Option<&str>,
+        route: &str,
+        policy: &Policy,
+        req: &RequestData,
+        claims: &Claims,
+    ) -> LimRes {
         if policy.rate.is_none() && policy.concurrency.is_none() {
             return Ok(None);
         }
-        let capacity = self.capacity.load(Ordering::Relaxed);
+        let rate_id = policy.rate.as_ref().map(|r| {
+            let v = r.key.value_ref(req, claims);
+            if r.scope == RateScope::Gossip {
+                self.gossip_bucket_key_scoped(ns, route, r, &v)
+            } else {
+                hash_bucket_key(route, 2, policy, &v)
+            }
+        });
+        if policy.concurrency.is_none()
+            && let (Some(r), Some(id)) = (&policy.rate, rate_id)
+        {
+            let (now, shard) = (Instant::now(), &self.shards[shard_idx(id)]);
+            let mut t = lock_shard(shard);
+            let Table(buckets, m) = &mut *t;
+            if let Some(b) = buckets.get_mut(&id) {
+                let old = (b.active == 0).then_some((b.evict_at, b.seq));
+                consume_rate(b, id, r, now, true, old, m, &shard.1)?;
+                return Ok(None);
+            }
+        }
+        self.acquire_slow(route, policy, req, claims, rate_id)
+    }
+    #[cold]
+    #[inline(never)]
+    fn acquire_slow(
+        self: &Arc<Self>,
+        route: &str,
+        policy: &Policy,
+        req: &RequestData,
+        claims: &Claims,
+        rate_id: Option<BucketKey>,
+    ) -> LimRes {
+        let cap = self.capacity.load(Relaxed);
         let conc_id = policy
             .concurrency
             .as_ref()
-            .map(|c| hash_bucket_key(route, 1, policy, &c.key.value_ref(request, claims)));
-        let rate_id = policy
-            .rate
-            .as_ref()
-            .map(|r| hash_bucket_key(route, 2, policy, &r.key.value_ref(request, claims)));
-        let mut guards = ShardLock::lock(&self.shards, conc_id, rate_id);
+            .map(|c| hash_bucket_key(route, 1, policy, &c.key.value_ref(req, claims)));
         let mut now = Instant::now();
-        let needed_for = |g: &ShardLock<'_>| {
-            usize::from(conc_id.is_some_and(|id| !g.contains(id)))
-                + usize::from(rate_id.is_some_and(|id| Some(id) != conc_id && !g.contains(id)))
+        let mut g = ShardLock::lock(&self.shards, conc_id, rate_id);
+        let need = |g: &ShardLock<'_>| {
+            usize::from(conc_id.is_some_and(|i| !g.contains(i)))
+                + usize::from(rate_id.is_some_and(|i| Some(i) != conc_id && !g.contains(i)))
         };
-        let max_needed =
+        let max_n =
             usize::from(conc_id.is_some()) + usize::from(rate_id.is_some() && rate_id != conc_id);
-        let mut needed = needed_for(&guards);
-        if needed > 0 && !self.try_reserve_slots(needed, capacity) {
-            let freed = guards.evict_locked(now);
+        let mut needed = need(&g);
+        if needed > 0 && !self.try_reserve_slots(needed, cap) {
+            let freed = g.evict_locked(now);
             if freed > 0 {
-                self.total.fetch_sub(freed, Ordering::AcqRel);
-                // Recompute needed slots because evict_locked may have evicted conc_id/rate_id.
-                needed = needed_for(&guards);
+                self.total.fetch_sub(freed, AcqRel);
+                needed = need(&g);
             }
-            if !self.try_reserve_slots(needed, capacity) {
-                // Drop held shard locks before sweeping other shards one-by-one to prevent
-                // AB-BA deadlocks under concurrent capacity saturation.
-                drop(guards);
-                for idx in 0..SHARDS {
-                    let removed = self.shards[idx]
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .evict_expired(now);
-                    if removed > 0 {
-                        self.total.fetch_sub(removed, Ordering::AcqRel);
-                        // Use `max_needed` as the early-break threshold so evicting our own
-                        // idle `conc_id`/`rate_id` during the sweep never causes premature stop
-                        // and a false 503 while other shards still hold expired buckets.
-                        if self.total.load(Ordering::Acquire) + max_needed <= capacity {
-                            break;
-                        }
+            if !self.try_reserve_slots(needed, cap) {
+                drop(g);
+                for s in &self.shards {
+                    let rm = lock_shard(s).evict_expired(now);
+                    if rm > 0 && self.total.fetch_sub(rm, AcqRel) - rm + max_n <= cap {
+                        break;
                     }
                 }
-                guards = ShardLock::lock(&self.shards, conc_id, rate_id);
-                // Refresh `now` after re-acquiring shard locks so concurrent mutations during
-                // the cross-shard sweep can never be rewound backwards in time.
+                g = ShardLock::lock(&self.shards, conc_id, rate_id);
                 now = Instant::now();
-                needed = needed_for(&guards);
-                if needed > 0 && !self.try_reserve_slots(needed, capacity) {
+                needed = need(&g);
+                if needed > 0 && !self.try_reserve_slots(needed, cap) {
                     return Err(503);
                 }
             }
         }
-        let mut reserved = Reservation {
-            total: &self.total,
-            remaining: needed,
-        };
-        if let (Some(c), Some(id)) = (&policy.concurrency, conc_id)
-            && guards
-                .table_mut(id)
-                .buckets
-                .get(&id)
-                .is_some_and(|b| b.active >= c.limit)
-        {
-            return Err(503);
+        let mut res = Reservation(&self.total, needed);
+        if let (Some(c), Some(id)) = (&policy.concurrency, conc_id) {
+            let t = &g.table_and_flag(id).0.0;
+            if t.get(&id).is_some_and(|b| b.active >= c.limit) {
+                return Err(503);
+            }
         }
         if let (Some(r), Some(id)) = (&policy.rate, rate_id) {
-            let burst_nano = u64::from(r.burst).saturating_mul(TOKEN_SCALE);
-            let Table {
-                buckets,
-                idle,
-                next_seq,
-            } = guards.table_mut(id);
-            let (bucket, existed, old) = match buckets.entry(id) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    let b = entry.into_mut();
-                    let old = (b.active == 0).then_some((b.idle_evict_at, b.seq));
+            let bn = u64::from(r.burst).saturating_mul(TOKEN_SCALE);
+            let (Table(buckets, m), flag) = g.table_and_flag(id);
+            let (b, ex, old) = match buckets.entry(id) {
+                Entry::Occupied(e) => {
+                    let b = e.into_mut();
+                    let old = (b.active == 0).then_some((b.evict_at, b.seq));
                     (b, true, old)
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    reserved.remaining -= 1;
-                    let b = entry.insert(Bucket {
-                        tokens_nano: burst_nano,
-                        active: 0,
-                        touched: now,
-                        idle_touched: now,
-                        evict_at: now,
-                        idle_evict_at: now,
-                        seq: 0,
-                    });
-                    (b, false, None)
+                Entry::Vacant(e) => {
+                    res.1 -= 1;
+                    let nb = Bucket::new(bn, r.per_second, r.burst, now, now, 0);
+                    (e.insert(nb), false, None)
                 }
             };
-            let now = now.max(bucket.touched);
-            let elapsed_ns = now.duration_since(bucket.touched).as_nanos();
-            let refill_nano = elapsed_ns
-                .saturating_mul(u128::from(r.per_second))
-                .min(u128::from(burst_nano)) as u64;
-            bucket.tokens_nano = bucket
-                .tokens_nano
-                .saturating_add(refill_nano)
-                .min(burst_nano);
-            let should_retrack = bucket.active == 0
-                && (!existed || now.duration_since(bucket.idle_touched) >= Duration::from_secs(1));
-            let active_zero = bucket.active == 0;
-            let retrack = |b: &mut Bucket,
-                           idle: &mut BTreeSet<(Instant, u64, BucketKey)>,
-                           next_seq: &mut u64| {
-                if let Some((prev_at, prev_seq)) = old {
-                    idle.remove(&(prev_at, prev_seq, id));
-                }
-                let seq = *next_seq;
-                *next_seq = seq.wrapping_add(1);
-                let evict_at = b.evict_at;
-                idle.insert((evict_at, seq, id));
-                b.idle_evict_at = evict_at;
-                b.idle_touched = now;
-                b.seq = seq;
-            };
-            if bucket.tokens_nano < TOKEN_SCALE {
-                bucket.touched = now;
-                bucket.evict_at = rate_evict_at(now, bucket.tokens_nano, r.per_second, r.burst);
-                if !existed || should_retrack {
-                    retrack(bucket, idle, next_seq);
-                }
-                return Err(429);
-            }
-            bucket.tokens_nano -= TOKEN_SCALE;
-            bucket.touched = now;
-            bucket.evict_at = rate_evict_at(now, bucket.tokens_nano, r.per_second, r.burst);
-            if active_zero && should_retrack {
-                retrack(bucket, idle, next_seq);
-            }
+            consume_rate(b, id, r, now, ex, old, m, flag)?;
         }
         Ok(conc_id.map(|key| {
-            let Table { buckets, idle, .. } = guards.table_mut(key);
-            let bucket = match buckets.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    let b = entry.into_mut();
-                    if b.active == 0 {
-                        idle.remove(&(b.idle_evict_at, b.seq, key));
-                    }
+            let Table(buckets, m) = g.table_and_flag(key).0;
+            let b = match buckets.entry(key) {
+                Entry::Occupied(e) => {
+                    let b = e.into_mut();
+                    (b.active == 0).then(|| m.idle.remove(&(b.evict_at, b.seq, key)));
                     b
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    reserved.remaining -= 1;
-                    entry.insert(Bucket {
-                        tokens_nano: 0,
-                        active: 0,
-                        touched: now,
-                        idle_touched: now,
-                        evict_at: now,
-                        idle_evict_at: now,
-                        seq: 0,
-                    })
+                Entry::Vacant(e) => {
+                    res.1 -= 1;
+                    e.insert(Bucket::new(0, 0, 0, now, now, 0))
                 }
             };
-            let now = now.max(bucket.touched);
-            bucket.active += 1;
-            bucket.touched = now;
+            (b.active, b.touched) = (b.active + 1, now.max(b.touched));
             Permit {
                 limiter: self.clone(),
                 key,
             }
         }))
+    }
+    /// Drains accumulated local hits for `scope=gossip` buckets into bounded UDP gossip batches.
+    pub fn drain_gossip_batches(&self) -> Vec<Vec<gossip::RateGossipDelta>> {
+        let mut all = Vec::new();
+        let mut push = |key, mut h: u32, per_second, burst| {
+            while h > 0 {
+                let hits = h.min(gossip::MAX_RATE_VALUE);
+                all.push(gossip::mk(key, hits, per_second, burst));
+                h -= hits;
+            }
+        };
+        for shard in &self.shards {
+            if !shard.1.load(Acquire) {
+                continue;
+            }
+            let mut t = lock_shard(shard);
+            shard.1.store(false, Release);
+            let Table(buckets, m) = &mut *t;
+            for d in m.ev.drain(..) {
+                push(d.key, d.hits, d.per_second, d.burst);
+            }
+            for k in m.dirty.drain(..) {
+                if let Some(b) = buckets.get_mut(&k).filter(|b| b.gossip_pending > 0) {
+                    let h = std::mem::take(&mut b.gossip_pending);
+                    push(k, h, b.per_second, b.burst);
+                }
+            }
+        }
+        all.chunks(gossip::MAX_ENTRIES_PER_PACKET)
+            .map(<[_]>::to_vec)
+            .collect()
+    }
+
+    /// Applies remote peer token consumption received via authenticated `RGL1` gossip packets.
+    pub fn apply_remote_hits(&self, key: BucketKey, hits: u32, per_second: u32, burst: u32) {
+        if hits == 0 || per_second == 0 || burst == 0 {
+            return;
+        }
+        let max = gossip::MAX_RATE_VALUE;
+        let (rrps, rbst) = (per_second.min(max), burst.min(max));
+        let debit = u64::from(hits.min(max)).saturating_mul(TOKEN_SCALE);
+        let (cap, now) = (self.capacity.load(Relaxed), Instant::now());
+        let mut table = lock_shard(&self.shards[shard_idx(key)]);
+        let mut res = Reservation(&self.total, 0);
+        if !table.0.contains_key(&key) {
+            if !self.try_reserve_slots(1, cap) {
+                let rm = table.evict_expired(now);
+                (rm > 0).then(|| self.total.fetch_sub(rm, AcqRel));
+                if !self.try_reserve_slots(1, cap) {
+                    return;
+                }
+            }
+            res.1 = 1;
+        }
+        let Table(buckets, m) = &mut *table;
+        let seq = m.next_seq();
+        match buckets.entry(key) {
+            Entry::Occupied(e) => {
+                let b = e.into_mut();
+                if b.active > 0 || b.per_second == 0 || b.burst == 0 {
+                    return;
+                }
+                m.idle.remove(&(b.evict_at, b.seq, key));
+                let (rps, bst) = (b.per_second, b.burst);
+                let bn = u64::from(bst).saturating_mul(TOKEN_SCALE);
+                let t = now.max(b.touched);
+                let dt = t.duration_since(b.touched);
+                b.tokens_nano = refill_tokens(b.tokens_nano, dt, rps, bn).saturating_sub(debit);
+                b.touched = t;
+                b.evict_at = rate_evict_at(t, b.tokens_nano, rps, bst);
+                (b.retrack_at, b.seq) = (t + Duration::from_secs(1), seq);
+                m.idle.insert((b.evict_at, seq, key));
+            }
+            Entry::Vacant(e) => {
+                res.1 -= 1;
+                let tn = u64::from(rbst)
+                    .saturating_mul(TOKEN_SCALE)
+                    .saturating_sub(debit);
+                let ev = rate_evict_at(now, tn, rrps, rbst);
+                e.insert(Bucket::new(tn, rrps, rbst, now, ev, seq));
+                m.idle.insert((ev, seq, key));
+            }
+        }
     }
 }
 
@@ -886,6 +994,17 @@ impl Limiter {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    impl Permit {
+        pub(crate) fn bucket_key(&self) -> BucketKey {
+            self.key
+        }
+    }
+    impl Limiter {
+        pub(crate) fn gossip_bucket_key(&self, route: &str, rate: &Rate, val: &str) -> BucketKey {
+            self.gossip_bucket_key_scoped(None, route, rate, val)
+        }
+    }
 
     fn req_ip(ip: impl Into<String>) -> RequestData {
         RequestData {
@@ -903,6 +1022,7 @@ mod tests {
                 per_second: 200,
                 burst: 10,
                 key: Key::Ip,
+                scope: RateScope::Local,
             }),
             concurrency: None,
             external_rate: None,
@@ -934,6 +1054,101 @@ mod tests {
         assert!(limiter.observation().0 <= 32);
     }
 
+    #[tokio::test]
+    async fn gossip_scoped_rate_limit_converges_across_two_udp_replicas() {
+        let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let master = [0x5au8; 32];
+        let taint_secret = crate::defense::gossip::derive_gossip_key(&master);
+        let rate_secret = gossip::derive_rate_limit_gossip_key(&master);
+
+        let taint_a = Arc::new(crate::defense::taint::TaintTable::new(64));
+        let taint_b = Arc::new(crate::defense::taint::TaintTable::new(64));
+        let lim_a = Arc::new(Limiter::default());
+        let lim_b = Arc::new(Limiter::default());
+        let peers_a = Arc::new(crate::defense::gossip::GossipPeers::new(
+            addr_b.port(),
+            vec![addr_b],
+            Some(addr_a),
+        ));
+        let peers_b = Arc::new(crate::defense::gossip::GossipPeers::new(
+            addr_a.port(),
+            vec![addr_a],
+            Some(addr_b),
+        ));
+        let (_tx_a, rx_a) = tokio::sync::mpsc::channel(8);
+        let (_tx_b, rx_b) = tokio::sync::mpsc::channel(8);
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+
+        let task_a = tokio::spawn(crate::defense::gossip::run_gossip_loop_with_rate_limiter(
+            sock_a,
+            taint_secret,
+            rate_secret,
+            101,
+            taint_a,
+            Some(lim_a.clone()),
+            peers_a,
+            rx_a,
+            None,
+            shut_rx.clone(),
+        ));
+        let task_b = tokio::spawn(crate::defense::gossip::run_gossip_loop_with_rate_limiter(
+            sock_b,
+            taint_secret,
+            rate_secret,
+            202,
+            taint_b,
+            Some(lim_b.clone()),
+            peers_b,
+            rx_b,
+            None,
+            shut_rx,
+        ));
+
+        let policy = Policy {
+            rate: Some(Rate {
+                per_second: 1,
+                burst: 5,
+                key: Key::Ip,
+                scope: RateScope::Gossip,
+            }),
+            concurrency: None,
+            external_rate: None,
+        };
+        let claims = BTreeMap::new();
+        let req = req_ip("198.51.100.77");
+
+        // Replica A consumes all 5 burst tokens for the client IP.
+        for _ in 0..5 {
+            assert!(lim_a.acquire("api-route", &policy, &req, &claims).is_ok());
+        }
+        assert_eq!(
+            lim_a.acquire("api-route", &policy, &req, &claims).err(),
+            Some(429)
+        );
+
+        // Wait for the 100ms gossip flush tick to propagate hits to Replica B.
+        let mut rejected_on_b = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if lim_b.acquire("api-route", &policy, &req, &claims).err() == Some(429) {
+                rejected_on_b = true;
+                break;
+            }
+        }
+        assert!(
+            rejected_on_b,
+            "Replica B should reject the client IP with 429 after receiving RGL1 gossip deltas from Replica A"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = task_a.await;
+        let _ = task_b.await;
+    }
+
     #[test]
     fn unrefilled_rate_limited_bucket_is_not_evicted_early_under_pressure() {
         let limiter = Arc::new(Limiter::default());
@@ -943,6 +1158,7 @@ mod tests {
                 per_second: 1,
                 burst: 1,
                 key: Key::Ip,
+                scope: RateScope::Local,
             }),
             concurrency: None,
             external_rate: None,
@@ -1022,6 +1238,7 @@ mod tests {
                 per_second: 1000,
                 burst: 10,
                 key: Key::Ip,
+                scope: RateScope::Local,
             }),
             concurrency: Some(Concurrency {
                 limit: 2,
@@ -1200,6 +1417,7 @@ mod tests {
                 per_second: 1000,
                 burst: 2,
                 key: Key::Ip,
+                scope: RateScope::Local,
             }),
             concurrency: Some(Concurrency {
                 limit: 2,
@@ -1225,7 +1443,7 @@ mod tests {
             let shard_sum: usize = limiter
                 .shards
                 .iter()
-                .map(|s| s.0.lock().unwrap().buckets.len())
+                .map(|s| s.0.lock().unwrap().0.len())
                 .sum();
             assert_eq!(
                 total, shard_sum,

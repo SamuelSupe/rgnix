@@ -956,3 +956,215 @@ fn gateway_accepts_infrastructure_labels_empty_addresses_extra_ports_and_app_pro
         }
     }
 }
+
+#[test]
+fn gateway_supports_frontend_mtls_l4_tlsroute_tcproute_and_multiple_mirrors() {
+    let (srv_cert, srv_key, _) = crate::certificates::test_self_signed(
+        "secure.example.test",
+        &["secure.example.test"],
+        &[],
+        30,
+    );
+    let (ca_cert, _, _) =
+        crate::certificates::test_self_signed("client-ca", &["client-ca"], &[], 30);
+    let cert_b64 = openssl::base64::encode_block(&srv_cert.to_pem().unwrap());
+    let key_b64 = openssl::base64::encode_block(&srv_key.private_key_to_pem_pkcs8().unwrap());
+    let ca_pem = String::from_utf8(ca_cert.to_pem().unwrap()).unwrap();
+
+    let mut initial = RuntimeSnapshot::empty(vec![
+        Listener::for_test("127.0.0.1:8080", false),
+        Listener::for_test("127.0.0.1:8443", true),
+    ]);
+    initial.l4_ports.insert(
+        (crate::proxy::l4::L4Mode::TlsPassthrough, 9443),
+        "127.0.0.1:19443".parse().unwrap(),
+    );
+    initial.l4_ports.insert(
+        (crate::proxy::l4::L4Mode::Tcp, 5432),
+        "127.0.0.1:15432".parse().unwrap(),
+    );
+    let shared = Shared::for_test(initial);
+    let opts = Options::for_test();
+
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Secret".into(),
+        vec![obj(json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "gw-tls", "namespace": "edge"},
+            "type": "kubernetes.io/tls",
+            "data": {"tls.crt": cert_b64, "tls.key": key_b64}
+        }))],
+    );
+    r.insert(
+        "ConfigMap".into(),
+        vec![obj(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "client-ca", "namespace": "edge"},
+            "data": {"ca.crt": ca_pem}
+        }))],
+    );
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "generation": 1},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "tls": {
+                    "frontend": {
+                        "default": {
+                            "validation": {
+                                "mode": "AllowValidOnly",
+                                "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "client-ca"}]
+                            }
+                        }
+                    }
+                },
+                "listeners": [
+                    {
+                        "name": "http",
+                        "protocol": "HTTP",
+                        "port": 80,
+                        "allowedRoutes": {"namespaces": {"from": "All"}}
+                    },
+                    {
+                        "name": "https-mtls",
+                        "hostname": "secure.example.test",
+                        "protocol": "HTTPS",
+                        "port": 443,
+                        "tls": {"mode": "Terminate", "certificateRefs": [{"name": "gw-tls"}]},
+                        "allowedRoutes": {"namespaces": {"from": "All"}}
+                    },
+                    {
+                        "name": "tls-pass",
+                        "hostname": "*.pass.test",
+                        "protocol": "TLS",
+                        "port": 9443,
+                        "tls": {"mode": "Passthrough"},
+                        "allowedRoutes": {"namespaces": {"from": "All"}}
+                    },
+                    {
+                        "name": "tcp-pg",
+                        "protocol": "TCP",
+                        "port": 5432,
+                        "allowedRoutes": {"namespaces": {"from": "All"}}
+                    }
+                ]
+            }
+        }))],
+    );
+    r.insert(
+        "Service".into(),
+        vec![
+            service("app", "main-svc", 80),
+            service("app", "shadow-1", 80),
+            service("app", "shadow-2", 80),
+            service("app", "tls-backend", 8443),
+            service("app", "pg-backend", 5432),
+        ],
+    );
+    r.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("app", "main-svc", "10.0.0.1", 80),
+            endpoint_slice("app", "shadow-1", "10.0.0.2", 80),
+            endpoint_slice("app", "shadow-2", "10.0.0.3", 80),
+            endpoint_slice("app", "tls-backend", "10.0.0.4", 8443),
+            endpoint_slice("app", "pg-backend", "10.0.0.5", 5432),
+        ],
+    );
+    r.insert(
+        "HTTPRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "multi-mirror", "namespace": "app", "uid": "http-mm"},
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "http"}],
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/api"}}],
+                    "filters": [
+                        {"type": "RequestMirror", "requestMirror": {"backendRef": {"name": "shadow-1", "port": 80}, "percent": 50}},
+                        {"type": "RequestMirror", "requestMirror": {"backendRef": {"name": "shadow-2", "port": 80}, "percent": 100}}
+                    ],
+                    "backendRefs": [{"name": "main-svc", "port": 80}]
+                }]
+            }
+        }))],
+    );
+    r.insert(
+        "TLSRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": "TLSRoute",
+            "metadata": {"name": "sni-route", "namespace": "app", "uid": "tls-1"},
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "tls-pass"}],
+                "hostnames": ["db.pass.test"],
+                "rules": [{"backendRefs": [{"name": "tls-backend", "port": 8443}]}]
+            }
+        }))],
+    );
+    r.insert(
+        "TCPRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": "TCPRoute",
+            "metadata": {"name": "pg-route", "namespace": "app", "uid": "tcp-1"},
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "tcp-pg"}],
+                "rules": [{"backendRefs": [{"name": "pg-backend", "port": 5432}]}]
+            }
+        }))],
+    );
+
+    let (b, _) = build(&r, &opts, &shared, History::default());
+    assert!(b.snapshot.ready, "gateway with L7+L4+mTLS must be ready");
+
+    // 1. Verify Frontend mTLS was wired on the HTTPS listener certificate
+    let tls_host = b
+        .snapshot
+        .certificates
+        .iter()
+        .find(|c| c.name == "secure.example.test")
+        .expect("HTTPS listener TlsHost present");
+    assert_eq!(
+        tls_host.client_auth.mode,
+        crate::security::mtls::Mode::Required
+    );
+    assert!(tls_host.client_auth.store.is_some());
+
+    // 2. Verify multiple RequestMirror filters compiled onto HTTPRoute
+    let gw_entries = &b.snapshot.gateway.as_ref().unwrap().listeners[0].entries;
+    let route = &gw_entries[0].route;
+    let gw_pol = route.settings.gateway.as_ref().unwrap();
+    assert_eq!(gw_pol.mirrors.len(), 2);
+    assert!(gw_pol.mirrors[0].backend.is_some());
+    assert!(gw_pol.mirrors[1].backend.is_some());
+
+    // 3. Verify TLSRoute & TCPRoute compiled into snapshot.l4
+    let tls_match = b
+        .snapshot
+        .l4
+        .match_tls("127.0.0.1:19443".parse().unwrap(), "db.pass.test")
+        .expect("TLSRoute should match db.pass.test");
+    assert_eq!(tls_match.backends.len(), 1);
+    let tcp_match = b
+        .snapshot
+        .l4
+        .match_tcp("127.0.0.1:15432".parse().unwrap())
+        .expect("TCPRoute should attach to tcp-pg listener");
+    assert_eq!(tcp_match.backends.len(), 1);
+
+    // 4. Verify Gateway status reports all 4 listeners accepted with accurate attachedRoutes
+    let gw_status = b.updates.iter().find(|u| u.kind == "Gateway").unwrap();
+    let l_statuses = gw_status.status["listeners"].as_array().unwrap();
+    assert_eq!(l_statuses.len(), 4);
+    assert_eq!(l_statuses[2]["attachedRoutes"], 1);
+    assert_eq!(l_statuses[3]["attachedRoutes"], 1);
+}

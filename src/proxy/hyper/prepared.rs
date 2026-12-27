@@ -52,6 +52,7 @@ pub(super) struct PreparedRoute {
     pub response_headers: Vec<(HeaderName, Value, bool)>,
     pub plain_blocked_trailers: Arc<Vec<HeaderName>>,
     pub full_blocked_trailers: Arc<Vec<HeaderName>>,
+    pub cors: Option<crate::cors::CompiledCors>,
     // Dynamic templates retain the complete original view; fixed routes capture
     // only fields read by policy and completion, before outbound header edits.
     pub original_headers: Option<Vec<HeaderName>>,
@@ -515,6 +516,11 @@ impl Prepared {
                     })
                     .unwrap_or_default();
                 route_ids.insert((host.listener, Arc::as_ptr(route) as usize), routes.len());
+                let cors = settings
+                    .cors
+                    .as_ref()
+                    .map(crate::cors::CorsPolicy::compile)
+                    .transpose()?;
                 routes.push(PreparedRoute {
                     cache,
                     route: route.clone(),
@@ -525,6 +531,7 @@ impl Prepared {
                     response_headers,
                     plain_blocked_trailers,
                     full_blocked_trailers,
+                    cors,
                     original_headers,
                 });
             }
@@ -566,7 +573,11 @@ impl Prepared {
             let prior = previous.filter(|p| p.tls_keys.get(&listener.address) == Some(&key));
             let acceptor = match prior.and_then(|p| p.acceptors.get(&listener.address)) {
                 Some(acceptor) => acceptor.clone(),
-                None => super::tls::acceptor(certificates.clone(), listener)?,
+                None => super::tls::acceptor(
+                    certificates.clone(),
+                    listener,
+                    snapshot.acme_state.clone(),
+                )?,
             };
             acceptors.insert(listener.address, acceptor);
             tls_keys.insert(listener.address, key);
@@ -649,6 +660,17 @@ impl Prepared {
             .get(backend)?
             .backend
             .metrics(telemetry, backend)
+    }
+
+    pub(in crate::proxy) fn route_cors(
+        &self,
+        listener: SocketAddr,
+        route: &Arc<Route>,
+    ) -> Option<&crate::cors::CompiledCors> {
+        let idx = *self
+            .route_ids
+            .get(&(listener, Arc::as_ptr(route) as usize))?;
+        self.routes.get(idx)?.cors.as_ref()
     }
 
     pub(super) fn route(&self, listener: SocketAddr, route: &Arc<Route>) -> &PreparedRoute {

@@ -164,6 +164,11 @@ pub(super) async fn forward(
         .as_ref()
         .and_then(|p| p.timeouts.request)
         .and_then(|timeout| ctx.started.checked_add(timeout));
+    if route.settings.cors.is_some() {
+        ctx.cors_origin = crate::cors::single_header(request.headers(), &header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+    }
     ctx.route = Some(route);
     if !matches!(
         request.version(),
@@ -240,9 +245,54 @@ async fn route_request(
         .client_certificate
         .as_ref()
         .and_then(|c| c.downcast_ref());
+    guard.proxy.authorize_pre_auth(certificate, ctx).await?;
+    if let Some(cors) = &settings.cors
+        && *request.method() == http::Method::OPTIONS
+    {
+        let compiled = ctx
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.hyper.as_ref())
+            .and_then(|p| p.route_cors(listener.address, &route));
+        let mut pre_resp = None;
+        if let Some(compiled) = compiled {
+            let mut resp = reply(204, String::new(), None);
+            if compiled.write_preflight(request.method(), request.headers(), resp.headers_mut()) {
+                pre_resp = Some(resp);
+            }
+        } else if let Some(preflight) = cors.evaluate_preflight(request.method(), request.headers())
+        {
+            let mut resp = reply(preflight.status, String::new(), None);
+            for (name, val) in preflight.headers {
+                if name == header::VARY {
+                    resp.headers_mut().append(name, val);
+                } else {
+                    resp.headers_mut().insert(name, val);
+                }
+            }
+            pre_resp = Some(resp);
+        }
+        if let Some(resp) = pre_resp {
+            if let Some(defense) = settings.defense.as_deref().filter(|d| d.is_active()) {
+                let v = crate::defense::evaluate(
+                    defense,
+                    &route.id,
+                    &ctx.request,
+                    Some(&ctx.original_uri),
+                    &listener.shared.taint,
+                    Instant::now(),
+                );
+                if v.effective_action == crate::defense::DefenseAction::Block {
+                    return Err(error(403, "Forbidden"));
+                }
+            }
+            ctx.cors_origin = None;
+            return Ok(resp);
+        }
+    }
     guard
         .proxy
-        .authorize(request.headers(), certificate, ctx)
+        .authorize_post_auth(request.headers(), ctx)
         .await?;
     if redirect {
         let query = if ctx.request.query.is_empty() {

@@ -25,28 +25,24 @@ pub(super) fn apply_staining_headers(
     staining: &StainingContext,
 ) -> Result<()> {
     strip_spoofed_staining_headers(headers);
-    let insert_str = |map: &mut http::HeaderMap, key: &'static str, val: &str| {
+    fn set(h: &mut http::HeaderMap, key: &'static str, val: &str) {
         if let Ok(hv) = http::HeaderValue::from_str(val) {
-            map.insert(http::header::HeaderName::from_static(key), hv);
+            h.insert(http::header::HeaderName::from_static(key), hv);
         }
-    };
+    }
     if !staining.traffic_type.is_empty() {
-        insert_str(headers, "x-rgnix-traffic-type", staining.traffic_type);
+        set(headers, "x-rgnix-traffic-type", staining.traffic_type);
     }
-    if let Some(v) = &staining.variant {
-        insert_str(headers, "x-rgnix-variant", v);
-    }
-    if let Some(v) = &staining.version {
-        insert_str(headers, "x-rgnix-service-version", v);
-    }
-    if let Some(v) = &staining.experiment_id {
-        insert_str(headers, "x-rgnix-exp-id", v);
-    }
-    if let Some(v) = &staining.pair_id {
-        insert_str(headers, "x-rgnix-pair-id", v);
-    }
-    if staining.warmup {
-        insert_str(headers, "x-rgnix-warmup", "true");
+    for (k, v) in [
+        ("x-rgnix-variant", staining.variant.as_deref()),
+        ("x-rgnix-service-version", staining.version.as_deref()),
+        ("x-rgnix-exp-id", staining.experiment_id.as_deref()),
+        ("x-rgnix-pair-id", staining.pair_id.as_deref()),
+        ("x-rgnix-warmup", staining.warmup.then_some("true")),
+    ] {
+        if let Some(v) = v {
+            set(headers, k, v);
+        }
     }
     let entries = staining.baggage_entries();
     let merged = crate::otlp::propagation::merge_baggage_all(
@@ -57,47 +53,41 @@ pub(super) fn apply_staining_headers(
         &entries,
     );
     headers.remove("baggage");
-    if let Some(merged) = merged
-        && let Ok(hv) = http::HeaderValue::from_str(&merged)
-    {
-        headers.insert(http::header::HeaderName::from_static("baggage"), hv);
+    if let Some(m) = merged {
+        set(headers, "baggage", &m);
     }
     Ok(())
 }
 
 fn classify_plugin_error(err: &anyhow::Error) -> &'static str {
     let msg = format!("{err:#}").to_ascii_lowercase();
-    if msg.contains("nil string") {
-        "nil_trap"
-    } else if msg.contains("fuel") {
-        "fuel"
-    } else if msg.contains("epoch") {
-        "epoch"
-    } else if msg.contains("bad_backend") || msg.contains("undeclared backend") {
-        "bad_backend"
-    } else if msg.contains("capability:") || msg.contains("protected header") {
-        "capability"
-    } else if msg.contains("budget") || msg.contains("limit") {
-        "budget"
-    } else {
-        "other"
-    }
+    const PATS: &[(&[&str], &str)] = &[
+        (&["nil string"], "nil_trap"),
+        (&["fuel"], "fuel"),
+        (&["epoch"], "epoch"),
+        (&["bad_backend", "undeclared backend"], "bad_backend"),
+        (&["capability:", "protected header"], "capability"),
+        (&["budget", "limit"], "budget"),
+    ];
+    PATS.iter()
+        .find_map(|(ks, l)| ks.iter().any(|k| msg.contains(k)).then_some(*l))
+        .unwrap_or("other")
 }
 
 pub(crate) fn record_plugin_logs_and_metrics(
-    telemetry: &crate::telemetry::Telemetry,
+    tel: &crate::telemetry::Telemetry,
     route: &Route,
     logs: &[(u8, String)],
     dropped_logs: u64,
     metrics: &[(String, u64)],
 ) {
     if dropped_logs > 0 {
-        telemetry.plugin_logs_dropped.inc_by(dropped_logs);
+        tel.plugin_logs_dropped.inc_by(dropped_logs);
     }
     let ns = route.tenant.as_ref().map_or("default", |t| t.name.as_str());
     for (level, msg) in logs {
-        if !telemetry.allow_plugin_log(ns) {
-            telemetry.plugin_logs_dropped.inc();
+        if !tel.allow_plugin_log(ns) {
+            tel.plugin_logs_dropped.inc();
             continue;
         }
         match *level {
@@ -107,21 +97,15 @@ pub(crate) fn record_plugin_logs_and_metrics(
             _ => log::debug!(target: "rgnix::plugin", "[{}] {msg}", route.id),
         }
     }
+    let allowed = route.plugin_config.as_ref().map(|c| &c.allowed_metrics);
     for (name, delta) in metrics {
-        if *delta > 0
-            && route
-                .plugin_config
-                .as_ref()
-                .is_some_and(|c| c.allowed_metrics.contains(name.as_str()))
-        {
+        if *delta > 0 && allowed.is_some_and(|a| a.contains(name.as_str())) {
             let scoped = match &route.tenant {
-                Some(tenant) => std::borrow::Cow::Owned(format!("{}:{name}", tenant.name)),
+                Some(t) => std::borrow::Cow::Owned(format!("{}:{name}", t.name)),
                 None => std::borrow::Cow::Borrowed(name.as_str()),
             };
-            let label = telemetry.label("plugin_metric", &scoped);
-            telemetry
-                .plugin_metrics
-                .with_label_values(&[label])
+            tel.plugin_metrics
+                .with_label_values(&[tel.label("plugin_metric", &scoped)])
                 .inc_by(*delta);
         }
     }
@@ -132,12 +116,12 @@ fn backend_health_lookup<'a>(
     snap: Option<&'a crate::model::RuntimeSnapshot>,
     route: &'a Route,
 ) -> impl Fn(&str) -> bool + 'a {
-    move |alias: &str| {
+    move |a: &str| {
         snap.and_then(|s| {
             route
                 .allowed_backends
-                .get(alias)
-                .and_then(|key| s.backends.get(key))
+                .get(a)
+                .and_then(|k| s.backends.get(k))
         })
         .is_some_and(|b| b.is_healthy_for_routing())
     }
@@ -147,14 +131,10 @@ fn backend_health_lookup<'a>(
 fn apply_header_ops(headers: &mut impl HeaderExt, ops: &[script::HeaderOp]) -> Result<()> {
     for op in ops {
         match op {
-            script::HeaderOp::Set(name, value) => {
-                headers.insert_header(name.clone(), value.as_str())?
-            }
-            script::HeaderOp::Append(name, value) => {
-                headers.append_header(name.clone(), value.as_str())?
-            }
-            script::HeaderOp::Remove(name) => {
-                headers.remove_header(name);
+            script::HeaderOp::Set(n, v) => headers.insert_header(n.clone(), v.as_str())?,
+            script::HeaderOp::Append(n, v) => headers.append_header(n.clone(), v.as_str())?,
+            script::HeaderOp::Remove(n) => {
+                headers.remove_header(n);
             }
         }
     }
@@ -164,21 +144,51 @@ fn apply_header_ops(headers: &mut impl HeaderExt, ops: &[script::HeaderOp]) -> R
 #[inline]
 fn append_route_response_headers(
     response: &mut crate::headers::ResponseHeader,
-    route: &Route,
+    route: &Arc<Route>,
     ctx: &Context,
+    listener: std::net::SocketAddr,
     tls: bool,
     status: u16,
 ) -> Result<()> {
-    if let Some(policy) = &route.settings.gateway {
-        policy.response_headers.response(response)?;
+    if let Some(p) = &route.settings.gateway {
+        p.response_headers.response(response)?;
     }
-    let default_status = crate::proxy::ADD_HEADER_STATUSES.contains(&status);
-    for header in &route.settings.response_headers {
-        if header.always || default_status {
-            let value = expand(&header.value, ctx, tls, "");
-            if !value.is_empty() {
-                response.append_header(header.name.clone(), value)?;
+    let def_st = crate::proxy::ADD_HEADER_STATUSES.contains(&status);
+    for h in &route.settings.response_headers {
+        if h.always || def_st {
+            let v = expand(&h.value, ctx, tls, "");
+            if !v.is_empty() {
+                response.append_header(h.name.clone(), v)?;
             }
+        }
+    }
+    let compiled = ctx
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.hyper.as_ref())
+        .and_then(|p| p.route_cors(listener, route));
+    if let Some(c) = compiled {
+        c.apply_response_headers(ctx.cors_origin.as_deref(), response.headers_mut());
+    } else if let Some(cors) = &route.settings.cors {
+        for (k, v) in cors.response_headers(ctx.cors_origin.as_deref()) {
+            if k == http::header::VARY {
+                crate::cors::append_vary_dedup(response.headers_mut(), "Origin");
+            } else {
+                response.headers_mut().insert(k, v);
+            }
+        }
+    }
+    if status == 204
+        && ctx.request.method == "OPTIONS"
+        && route.settings.cors.is_some()
+        && ctx.cors_origin.is_none()
+    {
+        for t in [
+            "Origin",
+            "Access-Control-Request-Method",
+            "Access-Control-Request-Headers",
+        ] {
+            crate::cors::append_vary_dedup(response.headers_mut(), t);
         }
     }
     Ok(())
@@ -221,47 +231,43 @@ pub(super) enum Dispatch {
 impl Proxy {
     pub(super) fn dispatch(&self, ctx: &mut Context) -> Result<Dispatch> {
         let route = ctx.route.as_ref().unwrap();
-        let exp_stopped = route.settings.experiment.experiments_disabled
+        let stopped = route.settings.experiment.experiments_disabled
             || route.settings.experiment.is_expired_now();
-        let enforce_rollout = |r: &crate::rollout::State, chosen: String| -> String {
-            if exp_stopped {
-                r.fallback_backend()
-                    .map_or_else(|| r.enforce(chosen), str::to_owned)
-            } else {
-                r.enforce(chosen)
-            }
+        let enforce = |r: &crate::rollout::State, chosen: String| {
+            stopped
+                .then(|| r.fallback_backend().map(str::to_owned))
+                .flatten()
+                .unwrap_or_else(|| r.enforce(chosen))
         };
-        let select_rollout = |r: &crate::rollout::State| -> String {
-            if exp_stopped {
-                r.fallback_backend()
-                    .map_or_else(|| r.select(&ctx.request), str::to_owned)
-            } else {
-                r.select(&ctx.request)
-            }
+        let select = |r: &crate::rollout::State| {
+            stopped
+                .then(|| r.fallback_backend().map(str::to_owned))
+                .flatten()
+                .unwrap_or_else(|| r.select(&ctx.request))
         };
         if let Some(backend) = ctx.backend.take() {
             ctx.backend = Some(if ctx.defense_exempt {
                 backend
             } else {
-                match &route.rollout {
-                    Some(r) => enforce_rollout(r, backend),
-                    None => backend,
-                }
+                route
+                    .rollout
+                    .as_ref()
+                    .map_or(backend.clone(), |r| enforce(r, backend))
             });
             return Ok(Dispatch::Proxy);
         }
         if let Some(policy) = &route.settings.gateway {
             if policy.redirect.is_some() {
-                let (status, location) = policy
+                let (status, loc) = policy
                     .location(&ctx.original_uri, &ctx.request, &route.matcher, self.tls)
                     .ok_or_else(|| error(400, "Host header required for redirect"))?;
-                return Ok(Dispatch::Reply(status, String::new(), Some(location)));
+                return Ok(Dispatch::Reply(status, String::new(), Some(loc)));
             }
             ctx.backend = Some(
                 route
                     .rollout
                     .as_ref()
-                    .map_or_else(|| policy.select(), |r| Some(select_rollout(r)))
+                    .map_or_else(|| policy.select(), |r| Some(select(r)))
                     .ok_or_else(|| error(500, "Gateway backend reference is invalid or missing"))?,
             );
             return Ok(Dispatch::Proxy);
@@ -272,18 +278,19 @@ impl Proxy {
                     route
                         .rollout
                         .as_ref()
-                        .map_or_else(|| backend.clone(), |r| select_rollout(r)),
+                        .map_or_else(|| backend.clone(), |r| select(r)),
                 );
                 ctx.uri = uri.clone();
                 Ok(Dispatch::Proxy)
             }
             Action::Return { status, text } => {
-                let text = expand(text, ctx, self.tls, "");
-                if (300..400).contains(status) && !text.is_empty() {
-                    Ok(Dispatch::Reply(*status, String::new(), Some(text)))
+                let t = expand(text, ctx, self.tls, "");
+                let redir = (300..400).contains(status) && !t.is_empty();
+                Ok(if redir {
+                    Dispatch::Reply(*status, String::new(), Some(t))
                 } else {
-                    Ok(Dispatch::Reply(*status, text, None))
-                }
+                    Dispatch::Reply(*status, t, None)
+                })
             }
             Action::Unavailable => Err(error(503, "backend unavailable")),
             Action::Static => Ok(Dispatch::Static(route.clone())),
@@ -297,16 +304,15 @@ impl Proxy {
         message: &str,
     ) -> Result<Option<crate::traffic::Permit>> {
         let phase = route.settings.traffic.phase(pre_auth);
-        let validate_header_key = |key: &crate::traffic::Key| -> Result<()> {
-            if let crate::traffic::Key::Header(name) = key
-                && (ctx.request.headers.count_raw_all(name) > 1
-                    || ctx.request.headers.has_non_utf8(name))
+        let chk_hdr = |key: &crate::traffic::Key| -> Result<()> {
+            if let crate::traffic::Key::Header(n) = key
+                && (ctx.request.headers.count_raw_all(n) > 1 || ctx.request.headers.has_non_utf8(n))
             {
                 return Err(error(400, "duplicate or invalid rate-limit key header"));
             }
             Ok(())
         };
-        for key in phase
+        for k in phase
             .external_rate
             .as_ref()
             .map(|e| &e.key)
@@ -314,26 +320,26 @@ impl Proxy {
             .chain(phase.rate.as_ref().map(|r| &r.key))
             .chain(phase.concurrency.as_ref().map(|c| &c.key))
         {
-            validate_header_key(key)?;
+            chk_hdr(k)?;
         }
+        let rej = |lbl: &str| {
+            self.shared
+                .telemetry
+                .rejected
+                .with_label_values(&[lbl])
+                .inc()
+        };
         let local_policy = if let Some(ext) = &phase.external_rate {
-            let _tenant_rls_permit = if let Some(tenant) = &route.tenant {
-                Some(
-                    tenant
-                        .acquire(crate::tenancy::Resource::Auth)
-                        .map_err(|s| {
-                            self.shared
-                                .telemetry
-                                .rejected
-                                .with_label_values(&["tenant_auth"])
-                                .inc();
-                            error(s, "tenant external rate-limit concurrency limit exceeded")
-                        })?,
-                )
-            } else {
-                None
+            let _tp = match &route.tenant {
+                Some(t) => Some(t.acquire(crate::tenancy::Resource::Auth).map_err(|s| {
+                    rej("tenant_auth");
+                    error(s, "tenant external rate-limit concurrency limit exceeded")
+                })?),
+                None => None,
             };
-            match self
+            use crate::traffic::rls::Verdict::*;
+            let traces = self.shared.telemetry.traces.as_ref();
+            let v = self
                 .shared
                 .rls_client
                 .check(
@@ -342,52 +348,40 @@ impl Proxy {
                     &ctx.request,
                     &ctx.request.claims,
                     ctx.trace.as_deref(),
-                    self.shared.telemetry.traces.as_ref(),
+                    traces,
                 )
-                .await
-            {
-                crate::traffic::rls::Verdict::Allowed { request_headers } => {
-                    for (name, value) in request_headers {
-                        ctx.request.headers.insert(name.clone(), value.clone());
-                        ctx.edits.set_header(name, value);
+                .await;
+            match v {
+                Allowed { request_headers } => {
+                    for (n, v) in request_headers {
+                        ctx.request.headers.insert(n.clone(), v.clone());
+                        ctx.edits.set_header(n, v);
                     }
                     phase.concurrency_only()
                 }
-                crate::traffic::rls::Verdict::OverLimit { response_headers } => {
-                    self.shared
-                        .telemetry
-                        .rejected
-                        .with_label_values(&["rate"])
-                        .inc();
+                OverLimit { response_headers } => {
+                    rej("rate");
                     return Err(
                         error(429, "external rate limit exceeded").with_headers(response_headers)
                     );
                 }
-                crate::traffic::rls::Verdict::FailClosed => {
-                    self.shared
-                        .telemetry
-                        .rejected
-                        .with_label_values(&["rate"])
-                        .inc();
+                FailClosed => {
+                    rej("rate");
                     return Err(error(503, "external rate-limit service unavailable"));
                 }
-                crate::traffic::rls::Verdict::FallbackOpen => phase.concurrency_only(),
-                crate::traffic::rls::Verdict::FallbackLocal => {
+                FallbackOpen => phase.concurrency_only(),
+                FallbackLocal => {
                     if phase.rate.is_some() {
                         phase.local_only()
-                    } else if let Some(fallback_rate) = &route.settings.traffic.rate {
-                        validate_header_key(&fallback_rate.key)?;
+                    } else if let Some(fb) = &route.settings.traffic.rate {
+                        chk_hdr(&fb.key)?;
                         crate::traffic::Policy {
-                            rate: Some(fallback_rate.clone()),
+                            rate: Some(fb.clone()),
                             concurrency: phase.concurrency.clone(),
                             external_rate: None,
                         }
                     } else {
-                        self.shared
-                            .telemetry
-                            .rejected
-                            .with_label_values(&["rate"])
-                            .inc();
+                        rej("rate");
                         return Err(error(
                             503,
                             "external rate-limit service unavailable; no local fallback rate configured",
@@ -398,24 +392,62 @@ impl Proxy {
         } else {
             phase.local_only()
         };
-        let traffic = route
+        let map_err = |st: u16| {
+            rej(if st == 429 {
+                "rate"
+            } else {
+                "route_concurrency"
+            });
+            error(st, message)
+        };
+        if local_policy
+            .rate
+            .as_ref()
+            .is_some_and(|r| r.scope == crate::traffic::RateScope::Gossip)
+        {
+            let ns = route
+                .namespace
+                .as_deref()
+                .or_else(|| route.tenant.as_ref().map(|t| t.name.as_str()));
+            if let Some(tenant) = &route.tenant {
+                let conc = local_policy
+                    .concurrency
+                    .is_some()
+                    .then(|| local_policy.concurrency_only());
+                let g = crate::traffic::Policy {
+                    rate: local_policy.rate,
+                    concurrency: None,
+                    external_rate: None,
+                };
+                self.shared
+                    .traffic
+                    .acquire_scoped(ns, &route.id, &g, &ctx.request, &ctx.request.claims)
+                    .map_err(map_err)?;
+                return conc.map_or(Ok(None), |c| {
+                    tenant
+                        .traffic
+                        .acquire(&route.id, &c, &ctx.request, &ctx.request.claims)
+                        .map_err(map_err)
+                });
+            }
+            return self
+                .shared
+                .traffic
+                .acquire_scoped(
+                    ns,
+                    &route.id,
+                    &local_policy,
+                    &ctx.request,
+                    &ctx.request.claims,
+                )
+                .map_err(map_err);
+        }
+        let lim = route
             .tenant
             .as_ref()
             .map_or(&self.shared.traffic, |t| &t.traffic);
-        traffic
-            .acquire(&route.id, &local_policy, &ctx.request, &ctx.request.claims)
-            .map_err(|status| {
-                self.shared
-                    .telemetry
-                    .rejected
-                    .with_label_values(&[if status == 429 {
-                        "rate"
-                    } else {
-                        "route_concurrency"
-                    }])
-                    .inc();
-                error(status, message)
-            })
+        lim.acquire(&route.id, &local_policy, &ctx.request, &ctx.request.claims)
+            .map_err(map_err)
     }
     fn acquire_tenant_resource(
         &self,
@@ -445,9 +477,8 @@ impl Proxy {
             .inc();
     }
 
-    pub(super) async fn authorize(
+    pub(super) async fn authorize_pre_auth(
         &self,
-        headers: &http::HeaderMap,
         client_certificate: Option<&crate::security::mtls::Peer>,
         ctx: &mut Context,
     ) -> Result<()> {
@@ -464,11 +495,9 @@ impl Proxy {
             "request",
             "namespace request quota exhausted",
         )?;
-        if let Some(tenant) = &route.tenant {
-            tenant.rate(&ctx.request).map_err(|s| {
-                self.shared
-                    .telemetry
-                    .namespace_rejected(&tenant.name, "rate");
+        if let Some(t) = &route.tenant {
+            t.rate(&ctx.request).map_err(|s| {
+                self.shared.telemetry.namespace_rejected(&t.name, "rate");
                 error(s, "namespace rate quota exhausted")
             })?;
         }
@@ -480,55 +509,61 @@ impl Proxy {
                 "pre-authentication traffic budget exhausted",
             )
             .await?;
+        Ok(())
+    }
+
+    pub(super) async fn authorize_post_auth(
+        &self,
+        headers: &http::HeaderMap,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        let route = ctx.route.as_ref().unwrap().clone();
         if let Some(jwt) = &route.settings.security.jwt {
-            let mut tokens = headers.get_all("authorization").iter();
-            let token = tokens
+            let mut it = headers.get_all("authorization").iter();
+            let tok = it
                 .next()
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
-                .filter(|_| tokens.next().is_none())
+                .filter(|_| it.next().is_none())
                 .ok_or_else(|| error(401, "bearer token required"))?;
             ctx.request.claims = jwt
-                .verify_arc(token)
+                .verify_arc(tok)
                 .map_err(|_| error(401, "invalid bearer token"))?
                 .into();
         }
         if let Some(auth) = &route.settings.security.external {
-            let _auth_budget = self.acquire_tenant_resource(
+            let _ab = self.acquire_tenant_resource(
                 &route,
                 crate::tenancy::Resource::Auth,
                 "auth",
                 "namespace authentication quota exhausted",
             )?;
-            for name in &auth.response_headers {
-                ctx.request.headers.remove(name);
-                ctx.edits.remove_header(name.clone());
+            for n in &auth.response_headers {
+                ctx.request.headers.remove(n);
+                ctx.edits.remove_header(n.clone());
             }
-            // Pass the canonical post-normalization, post-rewrite URI to external auth so
-            // auth decisions match the exact path routed and forwarded upstream.
-            let effective_path = ctx.edits.path.as_deref().unwrap_or(&ctx.request.path);
-            let effective_query = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
-            let effective_uri = if effective_query.is_empty() {
-                crate::proxy::encode_path(effective_path)
+            let path =
+                crate::proxy::encode_path(ctx.edits.path.as_deref().unwrap_or(&ctx.request.path));
+            let q = ctx.edits.query.as_deref().unwrap_or(&ctx.request.query);
+            let uri = if q.is_empty() {
+                path
             } else {
-                format!(
-                    "{}?{effective_query}",
-                    crate::proxy::encode_path(effective_path)
-                )
+                format!("{path}?{q}")
             };
-            let headers = auth
+            let traces = self.shared.telemetry.traces.as_ref();
+            let hdrs = auth
                 .authorize(
                     &self.shared.auth_client,
                     &ctx.request,
-                    &effective_uri,
+                    &uri,
                     ctx.trace.as_deref(),
-                    self.shared.telemetry.traces.as_ref(),
+                    traces,
                 )
                 .await
-                .map_err(|status| error(status, "external authorization rejected"))?;
-            for (name, value) in headers {
-                ctx.request.headers.insert(name.clone(), value.clone());
-                ctx.edits.set_header(name, value);
+                .map_err(|s| error(s, "external authorization rejected"))?;
+            for (n, v) in hdrs {
+                ctx.request.headers.insert(n.clone(), v.clone());
+                ctx.edits.set_header(n, v);
             }
         }
         ctx.traffic_permit = self
@@ -562,37 +597,26 @@ impl Proxy {
         started: Instant,
         inspected: &Result<Option<crate::body::BodyView>>,
     ) {
-        let route = ctx.route.as_ref().unwrap();
-        if let Some(mode) = match route.settings.body_policy.inspection {
-            crate::body::Inspection::Off => None,
-            crate::body::Inspection::Full(_) => Some("full"),
-            crate::body::Inspection::Prefix(_) => Some("prefix"),
-        } {
-            let result = match inspected {
-                Ok(Some(view)) => {
-                    self.shared
-                        .telemetry
-                        .traffic
-                        .inspection_bytes
-                        .with_label_values(&[mode])
-                        .inc_by(view.bytes.len() as u64);
-                    if view.complete {
-                        "complete"
-                    } else {
-                        "truncated"
-                    }
-                }
-                Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(408) => "timeout",
-                Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(413) => "too_large",
-                _ => "error",
-            };
-            self.shared
-                .telemetry
-                .traffic
-                .inspection
-                .with_label_values(&[mode, result])
-                .observe(started.elapsed().as_secs_f64());
-        }
+        let mode = match ctx.route.as_ref().unwrap().settings.body_policy.inspection {
+            crate::body::Inspection::Off => return,
+            crate::body::Inspection::Full(_) => "full",
+            crate::body::Inspection::Prefix(_) => "prefix",
+        };
+        let tt = &self.shared.telemetry.traffic;
+        let result = match inspected {
+            Ok(Some(v)) => {
+                tt.inspection_bytes
+                    .with_label_values(&[mode])
+                    .inc_by(v.bytes.len() as u64);
+                if v.complete { "complete" } else { "truncated" }
+            }
+            Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(408) => "timeout",
+            Err(e) if e.etype() == &crate::error::ErrorType::HTTPStatus(413) => "too_large",
+            _ => "error",
+        };
+        tt.inspection
+            .with_label_values(&[mode, result])
+            .observe(started.elapsed().as_secs_f64());
     }
     pub(super) fn record_plugin_effects(
         &self,
@@ -719,13 +743,12 @@ impl Proxy {
         route: &Route,
         reason: &'static str,
         err: Box<crate::error::Error>,
-        allow_fallback_backend: bool,
+        allow_fb: bool,
     ) -> Result<()> {
-        let route_label = self.shared.telemetry.label("route", &route.id);
-        self.shared
-            .telemetry
-            .plugin_error_reasons
-            .with_label_values(&[route_label, reason])
+        let lbl = self.shared.telemetry.label("route", &route.id);
+        let tel = &self.shared.telemetry;
+        tel.plugin_error_reasons
+            .with_label_values(&[lbl, reason])
             .inc();
         match route.settings.script_policy.on_error {
             crate::model::ScriptErrorMode::FailOpen => {
@@ -735,24 +758,16 @@ impl Proxy {
             }
             crate::model::ScriptErrorMode::Fallback => {
                 release_plugin_state(ctx);
-                if allow_fallback_backend
-                    && let Some(fb) = route
-                        .settings
-                        .script_policy
-                        .fallback_backend
-                        .as_deref()
-                        .and_then(|name| route.allowed_backends.get(name))
-                {
-                    ctx.backend = Some(fb.clone());
+                let fb = route.settings.script_policy.fallback_backend.as_deref();
+                if allow_fb && let Some(k) = fb.and_then(|n| route.allowed_backends.get(n)) {
+                    ctx.backend = Some(k.clone());
                 }
                 self.record_script_decision(ctx, route, "fallback");
                 Ok(())
             }
             crate::model::ScriptErrorMode::FailClosed => {
-                self.shared
-                    .telemetry
-                    .plugin_evaluations
-                    .with_label_values(&[route_label, "error"])
+                tel.plugin_evaluations
+                    .with_label_values(&[lbl, "error"])
                     .inc();
                 Err(err)
             }
@@ -777,62 +792,53 @@ impl Proxy {
         if let Some(plugin) = &route.script {
             ctx.staining.script_digest = Some(plugin.digest.clone());
         }
-        let validated: anyhow::Result<script::RequestOutcome> = result.and_then(|outcome| {
-            route
-                .settings
-                .script_policy
-                .capabilities
-                .validate_request_outcome(&outcome, |name| {
-                    route.allowed_backends.contains_key(name)
-                })?;
-            Ok(outcome)
+        let caps = &route.settings.script_policy.capabilities;
+        let validated = result.and_then(|o| {
+            let has = |n: &str| route.allowed_backends.contains_key(n);
+            caps.validate_request_outcome(&o, has)?;
+            Ok(o)
         });
         match validated {
-            Ok(outcome) => {
-                self.record_plugin_effects(
-                    ctx,
-                    route,
-                    &outcome.logs,
-                    outcome.dropped_logs,
-                    &outcome.trace_attrs,
-                    &outcome.metrics,
-                );
-                if let Some((_, reason)) = outcome
+            Ok(o) => {
+                let (l, d, t, m) = (&o.logs, o.dropped_logs, &o.trace_attrs, &o.metrics);
+                self.record_plugin_effects(ctx, route, l, d, t, m);
+                let why = o
                     .trace_attrs
                     .iter()
-                    .find(|(k, _)| k == "rgnix.plugin.reason")
-                {
-                    ctx.staining.script_reason = Some(reason.clone());
+                    .find(|(k, _)| k == "rgnix.plugin.reason");
+                if let Some((_, r)) = why {
+                    ctx.staining.script_reason = Some(r.clone());
                 }
-                ctx.phase_ctx = outcome.phase_ctx;
-                if let Some(path) = outcome.edits.path {
-                    ctx.edits.path = Some(path);
+                ctx.phase_ctx = o.phase_ctx;
+                if let Some(p) = o.edits.path {
+                    ctx.edits.path = Some(p);
                 }
-                if let Some(query) = outcome.edits.query {
-                    ctx.edits.query = Some(query);
+                if let Some(q) = o.edits.query {
+                    ctx.edits.query = Some(q);
                 }
-                ctx.edits.headers.extend(outcome.edits.headers);
-                for name in outcome.mirrors {
-                    if let Some(key) = route.allowed_backends.get(&name)
-                        && !ctx.script_mirrors.contains(key)
+                ctx.edits.headers.extend(o.edits.headers);
+                for name in o.mirrors {
+                    if let Some(k) = route.allowed_backends.get(&name)
+                        && !ctx.script_mirrors.contains(k)
                     {
-                        ctx.script_mirrors.push(key.clone());
+                        ctx.script_mirrors.push(k.clone());
                     }
                 }
-                match outcome.decision {
+                match o.decision {
                     script::Decision::Pass => self.record_script_decision(ctx, route, "pass"),
                     script::Decision::Proxy(name) => {
-                        let Some(key) = route.allowed_backends.get(&name) else {
-                            return Err(error(500, "plugin selected undeclared backend"));
-                        };
-                        ctx.backend = Some(key.clone());
+                        let k = route
+                            .allowed_backends
+                            .get(&name)
+                            .ok_or_else(|| error(500, "undeclared backend"))?;
+                        ctx.backend = Some(k.clone());
                         self.record_script_decision(ctx, route, "proxy");
                     }
                     script::Decision::Reply {
                         status,
                         headers,
                         body,
-                        reason: _,
+                        ..
                     } => {
                         self.record_script_decision(ctx, route, "reply");
                         return Ok(Some(PluginReply {
@@ -847,13 +853,8 @@ impl Proxy {
                 let reason = classify_plugin_error(&e);
                 self.shared.telemetry.plugin_errors.inc();
                 log::error!("plugin {} ({reason}): {e:#}", route.id);
-                self.apply_script_error_mode(
-                    ctx,
-                    route,
-                    reason,
-                    error(500, "plugin execution failed"),
-                    true,
-                )?;
+                let err = error(500, "plugin execution failed");
+                self.apply_script_error_mode(ctx, route, reason, err, true)?;
             }
         }
         Ok(None)
@@ -1011,18 +1012,10 @@ impl Proxy {
                 || backend.tags.version.is_some()
                 || backend.tags.commit.is_some()
                 || gw.backends.len() > 1
-                || gw.mirror.is_some();
+                || gw.mirror.is_some()
+                || !gw.mirrors.is_empty();
             if has_experiment_context {
-                let active_experiment = !route.settings.experiment.experiments_disabled
-                    && !route.settings.experiment.is_expired_now()
-                    && !route
-                        .rollout
-                        .as_ref()
-                        .is_some_and(|r| r.is_expired() || r.rolled_back())
-                    && route.plugin_config.as_ref().is_none_or(|c| {
-                        !c.lookup("enabled")
-                            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-                    });
+                let active_experiment = !self.should_bypass_script(route);
                 let primary_backend = route
                     .rollout
                     .as_ref()
@@ -1034,10 +1027,10 @@ impl Proxy {
                             .max_by_key(|(_, w)| *w)
                             .map(|(k, _)| k)
                     });
-                let selected_key = ctx.backend.as_deref().unwrap_or("");
+                let selected = ctx.backend.as_deref().unwrap_or("");
                 let is_canary = !ctx.defense_exempt
                     && active_experiment
-                    && primary_backend.is_some_and(|base| !base.is_empty() && base != selected_key);
+                    && primary_backend.is_some_and(|b| !b.is_empty() && b != selected);
                 if !ctx.defense_exempt {
                     ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
                 }
@@ -1049,19 +1042,16 @@ impl Proxy {
                 ctx.staining.version = backend.tags.version.clone();
                 ctx.staining.commit = backend.tags.commit.clone();
                 if active_experiment {
-                    ctx.staining.warmup = route.settings.experiment.is_warming_up_now();
-                    ctx.staining.experiment_id = resolve_experiment_tag(
-                        route,
-                        "experiment_id",
-                        &route.settings.experiment.experiment_id,
-                        |r| r.policy.experiment_id.clone(),
-                    );
-                    ctx.staining.agent_task_id = resolve_experiment_tag(
-                        route,
-                        "agent_task_id",
-                        &route.settings.experiment.agent_task_id,
-                        |r| r.policy.agent_task_id.clone(),
-                    );
+                    let exp = &route.settings.experiment;
+                    ctx.staining.warmup = exp.is_warming_up_now();
+                    ctx.staining.experiment_id =
+                        resolve_experiment_tag(route, "experiment_id", &exp.experiment_id, |r| {
+                            r.policy.experiment_id.clone()
+                        });
+                    ctx.staining.agent_task_id =
+                        resolve_experiment_tag(route, "agent_task_id", &exp.agent_task_id, |r| {
+                            r.policy.agent_task_id.clone()
+                        });
                 }
                 if is_canary
                     && (route.settings.experiment.force_trace_sample
@@ -1125,12 +1115,11 @@ impl Proxy {
                 .script
                 .as_ref()
                 .is_some_and(|p| p.abi == script::PluginAbi::V2 && p.has_response_hook);
-        let has_gateway_resp = route.settings.gateway.as_ref().is_some_and(|g| {
-            !g.response_headers.set.is_empty()
-                || !g.response_headers.add.is_empty()
-                || !g.response_headers.remove.is_empty()
+        let has_gw = route.settings.gateway.as_ref().is_some_and(|g| {
+            let h = &g.response_headers;
+            !h.set.is_empty() || !h.add.is_empty() || !h.remove.is_empty()
         });
-        const CACHE_AFFECTING_HEADERS: &[&str] = &[
+        const CACHE_HDRS: &[&str] = &[
             "cache-control",
             "set-cookie",
             "vary",
@@ -1140,13 +1129,17 @@ impl Proxy {
             "age",
             "content-type",
         ];
-        let has_cache_affecting_add = route.settings.response_headers.iter().any(|h| {
-            CACHE_AFFECTING_HEADERS
-                .iter()
-                .any(|c| h.name.eq_ignore_ascii_case(c))
-        });
-        let has_affinity = ctx.affinity_cookie.is_some();
-        if !has_plugin && !has_gateway_resp && !has_cache_affecting_add && !has_affinity {
+        let has_add = route
+            .settings
+            .response_headers
+            .iter()
+            .any(|h| CACHE_HDRS.iter().any(|c| h.name.eq_ignore_ascii_case(c)));
+        let skip = !has_plugin
+            && !has_gw
+            && !has_add
+            && ctx.affinity_cookie.is_none()
+            && route.settings.cors.is_none();
+        if skip {
             return Ok(None);
         }
         ctx.status = status;
@@ -1154,15 +1147,16 @@ impl Proxy {
         preview.status =
             http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
         preview.headers = upstream_headers.clone();
-        append_route_response_headers(&mut preview, &route, ctx, self.tls, status)?;
+        let (l, tls) = (self.listener, self.tls);
+        append_route_response_headers(&mut preview, &route, ctx, l, tls, status)?;
         if has_plugin {
             let edits = self.run_response_plugin(&preview.headers, ctx)?;
             ctx.response_plugin_ran = true;
             apply_header_ops(&mut preview, &edits)?;
             ctx.pending_response_edits = Some(edits);
         }
-        if let Some(cookie) = &ctx.affinity_cookie {
-            preview.append_header("Set-Cookie", cookie.as_str())?;
+        if let Some(c) = &ctx.affinity_cookie {
+            preview.append_header("Set-Cookie", c.as_str())?;
         }
         Ok(Some(preview.headers))
     }
@@ -1220,38 +1214,23 @@ impl Proxy {
         let caps = &route.settings.script_policy.capabilities;
         let validated = result.and_then(|outcome| {
             for op in &outcome.edits {
-                if caps.is_header_protected(op.name()) {
-                    anyhow::bail!(
-                        "capability: modifying protected response header {} forbidden",
-                        op.name()
-                    );
-                }
+                let bad = caps.is_header_protected(op.name());
+                anyhow::ensure!(!bad, "capability: protected response header {}", op.name());
             }
             Ok(outcome)
         });
         match validated {
-            Ok(resp_outcome) => {
-                self.record_plugin_effects(
-                    ctx,
-                    &route,
-                    &resp_outcome.logs,
-                    resp_outcome.dropped_logs,
-                    &resp_outcome.trace_attrs,
-                    &resp_outcome.metrics,
-                );
-                Ok(resp_outcome.edits)
+            Ok(o) => {
+                let (l, d, t, m) = (&o.logs, o.dropped_logs, &o.trace_attrs, &o.metrics);
+                self.record_plugin_effects(ctx, &route, l, d, t, m);
+                Ok(o.edits)
             }
             Err(e) => {
                 let reason = classify_plugin_error(&e);
                 self.shared.telemetry.plugin_errors.inc();
                 log::error!("response plugin {} ({reason}): {e:#}", route.id);
-                self.apply_script_error_mode(
-                    ctx,
-                    &route,
-                    reason,
-                    error(500, "response plugin failed"),
-                    false,
-                )?;
+                let err = error(500, "response plugin failed");
+                self.apply_script_error_mode(ctx, &route, reason, err, false)?;
                 Ok(Vec::new())
             }
         }
@@ -1267,7 +1246,8 @@ impl Proxy {
         }
         ctx.status = response.status.as_u16();
         if let Some(route) = &ctx.route {
-            append_route_response_headers(response, route, ctx, self.tls, ctx.status)?;
+            let (l, tls, st) = (self.listener, self.tls, ctx.status);
+            append_route_response_headers(response, route, ctx, l, tls, st)?;
         }
         let edits = if let Some(pending) = ctx.pending_response_edits.take() {
             pending
@@ -1501,7 +1481,8 @@ mod tests {
 
         let mut ctx = proxy.new_ctx();
         ctx.route = Some(route);
-        proxy.authorize(&headers, None, &mut ctx).await.unwrap();
+        proxy.authorize_pre_auth(None, &mut ctx).await.unwrap();
+        proxy.authorize_post_auth(&headers, &mut ctx).await.unwrap();
         let ctx_arc = ctx.request.claims.as_arc().expect("claims arc populated");
         assert!(
             Arc::ptr_eq(&cached, ctx_arc),

@@ -1,0 +1,120 @@
+{
+  "annotations": { "list": [] },
+  "description": "rgnix Gateway & Proxy Overview — Request Throughput, Latency, Error Classes, Upstream Health, TLS Certificates, and Reloads",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Total RPS",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(rate(rgnix_route_requests_total[5m]))", "legendFormat": "req/s" }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "title": "5xx Error Ratio",
+      "type": "stat",
+      "fieldConfig": { "defaults": { "unit": "percentunit" } },
+      "targets": [
+        {
+          "expr": "sum(rate(rgnix_route_requests_total{status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(rgnix_route_requests_total[5m])), 1e-6)",
+          "legendFormat": "5xx"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "title": "Route P99 Latency (ms)",
+      "type": "stat",
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rgnix_route_request_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "title": "Min TLS Cert Days Remaining",
+      "type": "stat",
+      "fieldConfig": { "defaults": { "unit": "d" } },
+      "targets": [
+        {
+          "expr": "min((rgnix_certificate_expiry_timestamp_seconds - time()) / 86400)",
+          "legendFormat": "days"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "title": "Requests by Route & Status Class",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (route, status_class) (rate(rgnix_route_requests_total[5m]))",
+          "legendFormat": "{{route}} ({{status_class}})"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "title": "Backend Results (ok / error / timeout)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (backend, result) (rate(rgnix_backend_requests_total[5m]))",
+          "legendFormat": "{{backend}} · {{result}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "title": "Route Latency Quantiles (P50 / P95 / P99)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rgnix_route_request_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "p50 ms"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rgnix_route_request_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "p95 ms"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rgnix_route_request_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "p99 ms"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "title": "Config Reloads & Errors",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "sum(increase(rgnix_reloads_total[5m]))", "legendFormat": "reloads" },
+        { "expr": "sum(increase(rgnix_reload_errors_total[5m]))", "legendFormat": "errors" }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["rgnix", "gateway", "overview"],
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "rgnix — Gateway & Proxy Overview",
+  "uid": "rgnix-gateway-overview",
+  "version": 1
+}

@@ -107,25 +107,31 @@ pub(super) fn apply(
                 allow: n.name == "allow",
             });
         }
+        "rgnix_cors" => {
+            s.settings.cors = crate::cors::CorsPolicy::parse_directive(&n.args)?;
+        }
         "rgnix_limit_rate" => {
             s.settings.traffic.rate = if n.args == ["off"] {
                 None
             } else {
                 ensure!(
-                    (1..=3).contains(&n.args.len()),
-                    "rgnix_limit_rate expects requests-per-second [burst=N] [key=ip|route|header:NAME|cookie:NAME|jwt:CLAIM]"
+                    (1..=4).contains(&n.args.len()),
+                    "rgnix_limit_rate expects requests-per-second [burst=N] [key=ip|route|header:NAME|cookie:NAME|jwt:CLAIM] [scope=local|gossip]"
                 );
                 let per_second = n.args[0].parse()?;
                 let mut rate = Rate {
                     per_second,
                     burst: per_second,
                     key: Key::Ip,
+                    scope: crate::traffic::RateScope::Local,
                 };
                 for arg in &n.args[1..] {
                     if let Some(v) = arg.strip_prefix("burst=") {
                         rate.burst = v.parse()?;
                     } else if let Some(v) = arg.strip_prefix("key=") {
                         rate.key = Key::parse(v)?;
+                    } else if let Some(v) = arg.strip_prefix("scope=") {
+                        rate.scope = crate::traffic::RateScope::parse(v)?;
                     } else {
                         bail!("unsupported rate option {arg}");
                     }

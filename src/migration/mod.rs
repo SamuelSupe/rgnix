@@ -1,4 +1,5 @@
 mod ingress;
+mod modsec;
 mod nginx;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -31,6 +32,26 @@ pub enum Command {
         /// Emit typed rgnix.io/v1beta1 RoutePolicy CRDs instead of route annotations where applicable.
         #[arg(long)]
         emit_policy_crd: bool,
+    },
+    /// Convert ModSecurity v2/v3 or Coraza SecRule configs to an rgnix.io/v1beta1 SecurityPolicy CRD.
+    Modsec {
+        #[arg(short = 'f', long)]
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value = "migrated-waf-policy")]
+        name: String,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Target Gateway API kind: Gateway, HTTPRoute, or GRPCRoute.
+        #[arg(long, default_value = "HTTPRoute")]
+        target_kind: String,
+        /// Target Gateway or Route resource name in the same namespace.
+        #[arg(long, default_value = "app")]
+        target_name: String,
+        /// Populate all 8 built-in OWASP rulesets when no explicit attack tags are present.
+        #[arg(long)]
+        enable_owasp_defaults: bool,
     },
     /// Compare observable offline simulation results for a JSON array of request fixtures.
     Compare {
@@ -76,6 +97,23 @@ pub fn run(command: Command) -> Result<()> {
             &gateway_name,
             &namespace,
             emit_policy_crd,
+        )?,
+        Command::Modsec {
+            file,
+            output,
+            name,
+            namespace,
+            target_kind,
+            target_name,
+            enable_owasp_defaults,
+        } => modsec::convert(
+            &file,
+            output.as_deref(),
+            &name,
+            &namespace,
+            &target_kind,
+            &target_name,
+            enable_owasp_defaults,
         )?,
         Command::History {
             history_dir,
@@ -151,3 +189,6 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod v22_prop_tests;

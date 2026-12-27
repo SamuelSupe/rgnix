@@ -3,10 +3,10 @@ Shared Gateway API + rgnix CRD RBAC rules (used in ClusterRole, watchNamespaces 
 */}}
 {{- define "rgnix.gatewayRbacRules" -}}
 - apiGroups: [gateway.networking.k8s.io]
-  resources: [gateways, httproutes, grpcroutes, referencegrants, backendtlspolicies]
+  resources: [gateways, httproutes, grpcroutes, tlsroutes, tcproutes, referencegrants, backendtlspolicies]
   verbs: [get, list, watch]
 - apiGroups: [gateway.networking.k8s.io]
-  resources: [gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
+  resources: [gateways/status, httproutes/status, grpcroutes/status, tlsroutes/status, tcproutes/status, backendtlspolicies/status]
   verbs: [get, patch]
 - apiGroups: [rgnix.io]
   resources: [routepolicies, securitypolicies]
@@ -17,6 +17,18 @@ Shared Gateway API + rgnix CRD RBAC rules (used in ClusterRole, watchNamespaces 
 - apiGroups: [gateway.networking.k8s.io]
   resources: [httproutes, grpcroutes]
   verbs: [patch]
+{{- end -}}
+
+{{/*
+Additional RBAC rules when running in multi-Gateway auto-provisioning operator mode.
+*/}}
+{{- define "rgnix.operatorRbacRules" -}}
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [""]
+  resources: [services]
+  verbs: [get, list, watch, create, update, patch, delete]
 {{- end -}}
 
 {{/*

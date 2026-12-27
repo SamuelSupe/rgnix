@@ -309,7 +309,7 @@ fn prepare_upstream_request(
     if settings
         .gateway
         .as_ref()
-        .is_some_and(|p| p.mirror.is_some())
+        .is_some_and(|p| p.mirror.is_some() || !p.mirrors.is_empty())
         || route
             .rollout
             .as_ref()

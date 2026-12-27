@@ -1,5 +1,6 @@
 mod completion;
 pub(crate) mod hyper;
+pub mod l4;
 mod mirror;
 pub(crate) mod planning;
 mod policy;
@@ -124,6 +125,7 @@ pub struct Context {
     pub(crate) defense_mirror: Option<String>,
     pub(crate) defense_exempt: bool,
     pub(crate) defense_headers: Vec<(String, String)>,
+    pub(crate) cors_origin: Option<String>,
     staining: StainingContext,
     tls_protocol: Option<&'static str>,
     tls_cipher: Option<&'static str>,
@@ -346,6 +348,7 @@ impl Proxy {
             defense_mirror: None,
             defense_exempt: false,
             defense_headers: Vec::new(),
+            cors_origin: None,
             staining: StainingContext::default(),
             tls_protocol: None,
             tls_cipher: None,

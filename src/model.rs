@@ -1094,6 +1094,8 @@ pub struct Settings {
     pub rewrites: Vec<RewriteRule>,
     pub script_policy: ScriptPolicy,
     pub experiment: ExperimentPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<crate::cors::CorsPolicy>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1162,6 +1164,7 @@ impl Default for Settings {
             rewrites: vec![],
             script_policy: Default::default(),
             experiment: Default::default(),
+            cors: None,
             defense: None,
         }
     }
@@ -1243,6 +1246,11 @@ pub struct RuntimeSnapshot {
     /// Optional explicit `(tls, external_port) -> bind_address` mapping for multi-port
     /// Gateway deployments (`--gateway-extra-ports`). Empty when using default 2-port mode.
     pub gateway_ports: BTreeMap<(bool, u16), SocketAddr>,
+    /// Explicit `(L4Mode, external_port) -> bind_address` mapping for `TLSRoute`/`TCPRoute`
+    /// listeners (`--gateway-extra-ports tls:... / tcp:...`).
+    pub l4_ports: BTreeMap<(crate::proxy::l4::L4Mode, u16), SocketAddr>,
+    /// Compiled L4 routing tables (`TLSRoute` SNI passthrough and `TCPRoute`).
+    pub l4: crate::proxy::l4::L4Routing,
     pub hosts: Vec<VirtualHost>,
     pub backends: BTreeMap<String, Arc<Backend>>,
     pub certificates: Vec<TlsHost>,
@@ -1251,6 +1259,8 @@ pub struct RuntimeSnapshot {
     pub default_access_log: Option<PathBuf>,
     pub watched_defense_files: std::collections::BTreeSet<PathBuf>,
     pub(crate) defense_watch_baseline: BTreeMap<PathBuf, [u8; 32]>,
+    pub acme: Option<crate::acme::AcmeConfig>,
+    pub(crate) acme_state: Option<Arc<crate::acme::AcmeState>>,
 }
 
 impl RuntimeSnapshot {
@@ -1286,6 +1296,8 @@ impl RuntimeSnapshot {
             tls_index: crate::certificates::TlsIndex::default(),
             listeners,
             gateway_ports: BTreeMap::new(),
+            l4_ports: BTreeMap::new(),
+            l4: crate::proxy::l4::L4Routing::default(),
             hosts: vec![],
             backends: BTreeMap::new(),
             certificates: vec![],
@@ -1294,6 +1306,8 @@ impl RuntimeSnapshot {
             default_access_log: Some("/dev/stdout".into()),
             watched_defense_files: std::collections::BTreeSet::new(),
             defense_watch_baseline: BTreeMap::new(),
+            acme: None,
+            acme_state: None,
         }
     }
     pub fn fingerprint(&self) -> Result<String> {
@@ -1390,6 +1404,9 @@ impl RuntimeSnapshot {
                 )?;
             }
             serde_json::to_writer(&mut *out, &(&self.log_rotation, &self.default_access_log))?;
+            if !self.l4.listeners.is_empty() {
+                serde_json::to_writer(&mut *out, &self.l4)?;
+            }
             Ok(())
         })
     }
@@ -1398,6 +1415,9 @@ impl RuntimeSnapshot {
         self.tls_index = crate::certificates::TlsIndex::build(&self.certificates);
         if let Some(gateway) = &mut self.gateway {
             gateway.reindex();
+        }
+        if !self.l4.listeners.is_empty() {
+            self.l4.reindex();
         }
     }
     pub fn route(&self, listener: SocketAddr, host: &str, path: &str) -> Option<Arc<Route>> {
@@ -1602,10 +1622,12 @@ fn same_settings_fingerprint(a: &Settings, b: &Settings) -> bool {
         rewrites,
         script_policy,
         experiment,
+        cors,
         defense,
     } = a;
     gateway.is_none()
         && b.gateway.is_none()
+        && *cors == b.cors
         && *max_body == b.max_body
         && *connect_timeout == b.connect_timeout
         && *read_timeout == b.read_timeout

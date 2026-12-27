@@ -15,14 +15,19 @@ import (
 // features implemented by rgnix (aligned with docs/gateway-conformance.md).
 func rgnixSupportedFeatures() sets.Set[features.FeatureName] {
 	return sets.New(
-		// Core HTTP & gRPC profile features
+		// Core HTTP, gRPC & TLS profile features
 		features.SupportGateway,
 		features.SupportReferenceGrant,
 		features.SupportHTTPRoute,
 		features.SupportGRPCRoute,
+		features.SupportTLSRoute,
+		features.SupportTCPRoute,
 		features.SupportBackendTLSPolicy,
 		// Extended Gateway & HTTPRoute features supported by rgnix
+		features.SupportGatewayPort8080,
 		features.SupportGatewayHTTPListenerIsolation,
+		features.SupportGatewayInfrastructurePropagation,
+		features.SupportGatewayFrontendClientCertificateValidation,
 		features.SupportHTTPRouteQueryParamMatching,
 		features.SupportHTTPRouteMethodMatching,
 		features.SupportHTTPRouteResponseHeaderModification,
@@ -32,7 +37,9 @@ func rgnixSupportedFeatures() sets.Set[features.FeatureName] {
 		features.SupportHTTPRouteHostRewrite,
 		features.SupportHTTPRoutePathRewrite,
 		features.SupportHTTPRouteRequestMirror,
+		features.SupportHTTPRouteRequestMultipleMirrors,
 		features.SupportHTTPRouteRequestPercentageMirror,
+		features.SupportHTTPRouteCORS,
 		features.SupportHTTPRouteRequestTimeout,
 		features.SupportHTTPRouteBackendTimeout,
 		features.SupportHTTPRouteParentRefPort,
@@ -47,7 +54,7 @@ func rgnixSupportedFeatures() sets.Set[features.FeatureName] {
 func rgnixImplementation() confv1.Implementation {
 	version := os.Getenv("RGNIX_VERSION")
 	if version == "" {
-		version = "1.0.0"
+		version = "2.2.0"
 	}
 	return confv1.Implementation{
 		Organization: "SamuelSupe",
@@ -62,6 +69,7 @@ func rgnixConformanceProfiles() sets.Set[suite.ConformanceProfileName] {
 	return sets.New(
 		suite.GatewayHTTPConformanceProfileName,
 		suite.GatewayGRPCConformanceProfileName,
+		suite.GatewayTLSConformanceProfileName,
 	)
 }
 
@@ -89,13 +97,8 @@ func TestRgnixConformanceProfileInventory(t *testing.T) {
 
 	// Ensure explicitly out-of-scope features (per docs/gateway-conformance.md) are not falsely claimed.
 	for _, excluded := range []features.FeatureName{
-		features.SupportTCPRoute,
-		features.SupportTLSRoute,
 		features.SupportUDPRoute,
 		features.SupportListenerSet,
-		features.SupportGatewayInfrastructurePropagation,
-		features.SupportGatewayFrontendClientCertificateValidation,
-		features.SupportHTTPRouteRequestMultipleMirrors,
 		features.SupportMesh,
 	} {
 		if supported.Has(excluded) {
