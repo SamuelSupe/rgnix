@@ -899,7 +899,7 @@ pub struct WaitOptions {
     pub ca_file: Option<std::path::PathBuf>,
 }
 impl WaitOptions {
-    pub fn run(self) -> Result<()> {
+    pub fn wait_value(self) -> Result<Value> {
         ensure!(
             self.expected_sha256.len() == 64
                 && self.expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -908,7 +908,7 @@ impl WaitOptions {
         ensure!(
             (1..=MAX_ACTIVE_PODS).contains(&self.replicas)
                 && (1..=3600).contains(&self.timeout_seconds),
-            "replicas must be 1..={MAX_ACTIVE_PODS} and timeout-seconds 1..3600"
+            "replicas must be 1..={MAX_ACTIVE_PODS} and timeout-seconds 1..=3600"
         );
         let mut url = url::Url::parse(&self.admin_url)?;
         ensure!(
@@ -920,52 +920,74 @@ impl WaitOptions {
         url.set_path("/v1/fleet");
         url.set_query(Some("summary=true"));
         url.set_fragment(None);
-        let token = crate::controls::read_bounded(&self.token_file, 4098)?;
-        let token = std::str::from_utf8(&token)?.trim();
+        let token_bytes = crate::controls::read_bounded(&self.token_file, 4098)?;
+        let token = std::str::from_utf8(&token_bytes)?.trim().to_owned();
         ensure!(
             (32..=4096).contains(&token.len()),
             "invalid admin token length"
         );
-        crate::tls_policy::init_crypto_provider();
-        let mut builder = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5));
-        if let Some(ca_path) = &self.ca_file {
-            for cert in crate::controls::load_ca_certs(ca_path, "admin")? {
-                builder = builder.add_root_certificate(cert);
+        let ca_file = self.ca_file.clone();
+        let expected_sha256 = self.expected_sha256.to_ascii_lowercase();
+        let replicas = self.replicas;
+        let timeout_seconds = self.timeout_seconds;
+        let exec = move || -> Result<Value> {
+            crate::tls_policy::init_crypto_provider();
+            let mut builder = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5));
+            if let Some(ca_path) = &ca_file {
+                for cert in crate::controls::load_ca_certs(ca_path, "admin")? {
+                    builder = builder.add_root_certificate(cert);
+                }
             }
-        }
-        let client = builder.build()?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(self.timeout_seconds);
-        loop {
-            let response = client.get(url.clone()).bearer_auth(token).send()?;
-            ensure!(
-                response.status().is_success(),
-                "replica status returned HTTP {}",
-                response.status()
-            );
-            use std::io::Read;
-            let mut data = vec![];
-            response.take(1024 * 1024 + 1).read_to_end(&mut data)?;
-            ensure!(data.len() <= 1024 * 1024, "replica response exceeds 1 MiB");
-            let value: Value = serde_json::from_slice(&data)?;
-            if value["converged"] == true
-                && value["target"]["active_sha256"] == self.expected_sha256.to_ascii_lowercase()
-                && value["replicas"]
-                    .as_array()
-                    .is_some_and(|p| p.len() >= self.replicas)
-            {
-                println!("{}", serde_json::to_string_pretty(&value)?);
-                return Ok(());
+            let client = builder.build()?;
+            let deadline = std::time::Instant::now()
+                .checked_add(Duration::from_secs(timeout_seconds))
+                .ok_or_else(|| anyhow::anyhow!("wait timeout overflow"))?;
+            loop {
+                let response = client.get(url.clone()).bearer_auth(&token).send()?;
+                ensure!(
+                    response.status().is_success(),
+                    "replica status returned HTTP {}",
+                    response.status()
+                );
+                use std::io::Read;
+                let mut data = vec![];
+                response.take(1024 * 1024 + 1).read_to_end(&mut data)?;
+                ensure!(data.len() <= 1024 * 1024, "replica response exceeds 1 MiB");
+                let value: Value = serde_json::from_slice(&data)?;
+                if value["converged"] == true
+                    && value["target"]["active_sha256"] == expected_sha256
+                    && value["replicas"]
+                        .as_array()
+                        .is_some_and(|p| p.len() >= replicas)
+                {
+                    return Ok(value);
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "publication did not converge before timeout: {}",
+                    value
+                );
+                std::thread::sleep(Duration::from_millis(500));
             }
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "publication did not converge before timeout: {}",
-                value
-            );
-            std::thread::sleep(Duration::from_millis(500));
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                s.spawn(exec)
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("fleet wait thread panicked"))?
+            })
+        } else {
+            exec()
         }
+    }
+
+    pub fn run(self) -> Result<()> {
+        let value = self.wait_value()?;
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        Ok(())
     }
 }
 

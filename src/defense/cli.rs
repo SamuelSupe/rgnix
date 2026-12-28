@@ -1536,6 +1536,11 @@ pub fn patch_k8s(
     dry_run: bool,
     allow_down: bool,
 ) -> Result<WriteResult> {
+    guard.check_k8s_target(ns, "")?;
+    ensure!(
+        crate::tenancy::namespace_name(name),
+        "invalid Kubernetes SecurityPolicy name {name:?}"
+    );
     let spec = k8s_spec(&k8s_get(ns, name)?)?;
     let mut p = spec.to_defense_policy();
     apply_patch_ops(&mut p, ops)?;
@@ -1560,6 +1565,15 @@ pub fn rollback_k8s(
     guard: &WriteGuard,
 ) -> Result<WriteResult> {
     ensure!(!reason.trim().is_empty(), "audit reason required");
+    ensure!(
+        !emergency_observe || guard.allow_downgrade,
+        "DEFENSE_DOWNGRADE_FORBIDDEN: emergency_observe requires --allow-downgrade"
+    );
+    guard.check_k8s_target(ns, "")?;
+    ensure!(
+        crate::tenancy::namespace_name(name),
+        "invalid Kubernetes SecurityPolicy name {name:?}"
+    );
     let existing = k8s_get(ns, name)?;
     let existing_spec = k8s_spec(&existing)?;
     let target_spec = if emergency_observe {
@@ -1716,11 +1730,15 @@ fn wait_for_policy(
         crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
         "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
     );
+    ensure!(
+        (1..=3600).contains(&timeout_s),
+        "timeout_seconds must be within 1..=3600"
+    );
     run_k8s_blocking(async move {
-        let (api, deadline) = (
-            k8s_api(ns).await?,
-            Instant::now() + Duration::from_secs(timeout_s.max(1)),
-        );
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(timeout_s))
+            .context("wait timeout overflow")?;
+        let api = k8s_api(ns).await?;
         loop {
             let obj = api
                 .get(name)
@@ -1790,6 +1808,7 @@ pub(crate) fn with_admin_http<T: Send>(
     let exec = move || -> Result<T> {
         crate::tls_policy::init_crypto_provider();
         let mut b = reqwest::blocking::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(3))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());

@@ -7,13 +7,15 @@ pub const V1_MAX_FUNCTIONS: u32 = 1024;
 pub const V1_MAX_GLOBALS: u32 = 1024;
 pub const V1_MAX_INSTRUCTIONS: usize = 50_000;
 pub const V1_MAX_BULK_MEM_OPS: usize = 32;
+pub const V1_MAX_CONSECUTIVE_BULK_MEM_OPS: usize = 16;
 
 pub const V2_MAX_TYPES: u32 = 2048;
 pub const V2_MAX_FUNCTIONS: u32 = 4096;
 pub const V2_MAX_GLOBALS: u32 = 2048;
 pub const V2_MAX_TABLE_ELEMENTS: u64 = 2048;
 pub const V2_MAX_INSTRUCTIONS: usize = 200_000;
-pub const V2_MAX_BULK_MEM_OPS: usize = 1024;
+pub const V2_MAX_BULK_MEM_OPS: usize = 128;
+pub const V2_MAX_CONSECUTIVE_BULK_MEM_OPS: usize = 16;
 
 pub const MAX_FUNCTION_PARAMS: usize = 64;
 pub const MAX_FUNCTION_RESULTS: usize = 16;
@@ -69,6 +71,7 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
         max_tables,
         max_table_elems,
         max_bulk_mem_ops,
+        max_consecutive_bulk_mem_ops,
     ) = match abi {
         PluginAbi::V1 => (
             V1_MAX_TYPES,
@@ -78,6 +81,7 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
             0u32,
             0u64,
             V1_MAX_BULK_MEM_OPS,
+            V1_MAX_CONSECUTIVE_BULK_MEM_OPS,
         ),
         PluginAbi::V2 => (
             V2_MAX_TYPES,
@@ -87,6 +91,7 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
             1u32,
             V2_MAX_TABLE_ELEMENTS,
             V2_MAX_BULK_MEM_OPS,
+            V2_MAX_CONSECUTIVE_BULK_MEM_OPS,
         ),
     };
 
@@ -208,6 +213,7 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                 ensure!(total_locals <= 32768, "Wasm module exceeds 32768 locals");
                 let mut depth = 0usize;
                 let mut bulk_mem_ops = 0usize;
+                let mut consecutive_bulk_mem_ops = 0usize;
                 let mut reader = body.get_operators_reader()?;
                 while !reader.eof() {
                     instructions += 1;
@@ -216,18 +222,36 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
                         "Wasm exceeds compilation instruction budget ({max_instructions})"
                     );
                     match reader.read()? {
-                        Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+                        Operator::Loop { .. } => {
+                            depth += 1;
+                            ensure!(depth <= 128, "Wasm control nesting exceeds 128");
+                            // Wasmtime inserts epoch checks on loop headers.
+                            consecutive_bulk_mem_ops = 0;
+                        }
+                        Operator::Block { .. } | Operator::If { .. } => {
                             depth += 1;
                             ensure!(depth <= 128, "Wasm control nesting exceeds 128");
                         }
                         Operator::End => depth = depth.saturating_sub(1),
+                        Operator::Call { .. }
+                        | Operator::CallIndirect { .. }
+                        | Operator::ReturnCall { .. }
+                        | Operator::ReturnCallIndirect { .. } => {
+                            // Wasmtime inserts epoch checks on function entry.
+                            consecutive_bulk_mem_ops = 0;
+                        }
                         Operator::MemoryFill { .. }
                         | Operator::MemoryCopy { .. }
                         | Operator::MemoryInit { .. } => {
                             bulk_mem_ops += 1;
+                            consecutive_bulk_mem_ops += 1;
                             ensure!(
                                 bulk_mem_ops <= max_bulk_mem_ops,
                                 "Wasm function exceeds bulk-memory instruction budget ({max_bulk_mem_ops})"
+                            );
+                            ensure!(
+                                consecutive_bulk_mem_ops <= max_consecutive_bulk_mem_ops,
+                                "Wasm function exceeds consecutive straight-line bulk-memory budget ({max_consecutive_bulk_mem_ops}) without epoch checkpoint"
                             );
                         }
                         Operator::TableSet { .. }
@@ -288,19 +312,37 @@ mod tests {
         MemorySection, MemoryType, Module, TypeSection, ValType,
     };
 
-    fn build_bulk_and_multivalue_module(bulk_ops: usize, extra_results: usize) -> Vec<u8> {
+    fn build_bulk_and_multivalue_module(
+        bulk_ops: usize,
+        checkpoint_every: Option<usize>,
+        extra_results: usize,
+        use_memory_copy: bool,
+    ) -> Vec<u8> {
         let mut m = Module::new();
         let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I32]);
-        if extra_results > 0 {
+        types.ty().function([], [ValType::I32]); // type 0: on_request
+        let checkpoint_type_idx = if checkpoint_every.is_some() {
+            types.ty().function([], []); // type 1: epoch checkpoint helper
+            Some(1u32)
+        } else {
+            None
+        };
+        let extra_type_idx = if extra_results > 0 {
+            let idx = if checkpoint_type_idx.is_some() { 2 } else { 1 };
             let results = vec![ValType::I32; extra_results];
             types.ty().function([], results);
-        }
+            Some(idx)
+        } else {
+            None
+        };
         m.section(&types);
         let mut funcs = FunctionSection::new();
         funcs.function(0);
-        if extra_results > 0 {
-            funcs.function(1);
+        if let Some(ty) = checkpoint_type_idx {
+            funcs.function(ty);
+        }
+        if let Some(ty) = extra_type_idx {
+            funcs.function(ty);
         }
         m.section(&funcs);
         let mut mems = MemorySection::new();
@@ -318,15 +360,33 @@ mod tests {
         m.section(&exports);
         let mut code = CodeSection::new();
         let mut f = Function::new([]);
-        for _ in 0..bulk_ops {
+        for i in 0..bulk_ops {
+            if let Some(every) = checkpoint_every
+                && i > 0
+                && i % every == 0
+            {
+                f.instruction(&Instruction::Call(1));
+            }
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::I32Const(16));
-            f.instruction(&Instruction::MemoryFill(0));
+            if use_memory_copy {
+                f.instruction(&Instruction::MemoryCopy {
+                    src_mem: 0,
+                    dst_mem: 0,
+                });
+            } else {
+                f.instruction(&Instruction::MemoryFill(0));
+            }
         }
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::End);
         code.function(&f);
+        if checkpoint_type_idx.is_some() {
+            let mut nop = Function::new([]);
+            nop.instruction(&Instruction::End);
+            code.function(&nop);
+        }
         if extra_results > 0 {
             let mut helper = Function::new([]);
             for i in 0..extra_results {
@@ -341,16 +401,86 @@ mod tests {
 
     #[test]
     fn wasm_v2_budget_allows_standard_bulk_memory_and_bounded_multi_value() {
-        let ok_mod = build_bulk_and_multivalue_module(96, 4);
+        let ok_mod =
+            build_bulk_and_multivalue_module(96, Some(V2_MAX_CONSECUTIVE_BULK_MEM_OPS), 4, false);
         assert!(validate(&ok_mod, PluginAbi::V2).is_ok());
 
-        let max_results_ok = build_bulk_and_multivalue_module(1, MAX_FUNCTION_RESULTS);
+        let max_results_ok = build_bulk_and_multivalue_module(1, None, MAX_FUNCTION_RESULTS, false);
         assert!(validate(&max_results_ok, PluginAbi::V2).is_ok());
 
-        let too_many_results = build_bulk_and_multivalue_module(1, MAX_FUNCTION_RESULTS + 1);
+        let too_many_results =
+            build_bulk_and_multivalue_module(1, None, MAX_FUNCTION_RESULTS + 1, false);
         assert!(validate(&too_many_results, PluginAbi::V2).is_err());
 
-        let too_many_bulk = build_bulk_and_multivalue_module(V2_MAX_BULK_MEM_OPS + 1, 0);
+        let too_many_bulk = build_bulk_and_multivalue_module(
+            V2_MAX_BULK_MEM_OPS + 1,
+            Some(V2_MAX_CONSECUTIVE_BULK_MEM_OPS),
+            0,
+            false,
+        );
         assert!(validate(&too_many_bulk, PluginAbi::V2).is_err());
+    }
+
+    #[test]
+    fn wasm_v2_budget_rejects_straight_line_bulk_memory_flood_without_epoch_checkpoints() {
+        // Exact consecutive limit is accepted.
+        let at_limit =
+            build_bulk_and_multivalue_module(V2_MAX_CONSECUTIVE_BULK_MEM_OPS, None, 0, false);
+        assert!(validate(&at_limit, PluginAbi::V2).is_ok());
+
+        // Exceeding consecutive straight-line bulk-memory limit without Call/Loop is rejected
+        // for both memory.fill and memory.copy.
+        let flood_fill =
+            build_bulk_and_multivalue_module(V2_MAX_CONSECUTIVE_BULK_MEM_OPS + 1, None, 0, false);
+        let err_fill = validate(&flood_fill, PluginAbi::V2)
+            .expect_err("straight-line memory.fill flood must be rejected")
+            .to_string();
+        assert!(
+            err_fill.contains("consecutive straight-line bulk-memory"),
+            "unexpected error: {err_fill}"
+        );
+
+        let flood_copy =
+            build_bulk_and_multivalue_module(V2_MAX_CONSECUTIVE_BULK_MEM_OPS + 1, None, 0, true);
+        assert!(
+            validate(&flood_copy, PluginAbi::V2).is_err(),
+            "straight-line memory.copy flood must be rejected"
+        );
+
+        // Wrapping straight-line bulk ops in Block/If (which do NOT insert epoch checks) must NOT bypass the limit.
+        let mut m = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I32]);
+        m.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        m.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+        let mut code = CodeSection::new();
+        let mut f = Function::new([]);
+        for _ in 0..=V2_MAX_CONSECUTIVE_BULK_MEM_OPS {
+            f.instruction(&Instruction::Block(wasm_encoder::BlockType::Empty));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Const(16));
+            f.instruction(&Instruction::MemoryFill(0));
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::End);
+        code.function(&f);
+        m.section(&code);
+        assert!(
+            validate(&m.finish(), PluginAbi::V2).is_err(),
+            "Block wrapper must not reset consecutive bulk-memory counter"
+        );
     }
 }

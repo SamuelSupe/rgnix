@@ -3289,29 +3289,53 @@ async fn live_admin_api_taint_list_clear_xdp_unban_and_forensic_events() {
         .is_err()
     );
 
-    // MCP read-only mode can call rgnix_defense_events and rgnix_defense_taint_list, NOT clear.
-    let ro_guard = WriteGuard::default();
-    let mcp_ev = mcp_call(
-        &ro_guard,
-        10,
-        "rgnix_defense_events",
-        json!({ "admin_url": admin_url, "token_file": read_file.to_str().unwrap() }),
-    );
+    // MCP read-only mode can call rgnix_defense_events and rgnix_defense_taint_list with server-pinned admin policy, NOT clear.
+    let ro_policy = agent::McpPolicy {
+        guard: WriteGuard::default(),
+        admin_url: Some(admin_url.clone()),
+        admin_token_file: Some(read_file.clone()),
+        ..Default::default()
+    };
+    let mcp_ev = agent::handle_mcp_message_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_events",
+                "arguments": { "admin_url": admin_url, "token_file": read_file.to_str().unwrap() }
+            }
+        }),
+        &ro_policy,
+    )
+    .unwrap();
     assert_eq!(mcp_ev["result"]["isError"], false);
 
     // MCP write-enabled mode clears the IP -> local taint removed + XDP DELETE /v1/bans dispatched.
-    let rw_guard = WriteGuard::cli_default(false, None);
-    let mcp_clr = mcp_call(
-        &rw_guard,
-        11,
-        "rgnix_defense_taint_clear",
-        json!({
-            "admin_url": admin_url,
-            "token_file": write_file.to_str().unwrap(),
-            "ip": "198.51.100.77",
-            "reason": "verified false positive customer NAT"
+    let rw_policy = agent::McpPolicy {
+        guard: WriteGuard::cli_default(false, None),
+        admin_url: Some(admin_url.clone()),
+        admin_token_file: Some(write_file.clone()),
+        ..Default::default()
+    };
+    let mcp_clr = agent::handle_mcp_message_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_taint_clear",
+                "arguments": {
+                    "admin_url": admin_url,
+                    "token_file": write_file.to_str().unwrap(),
+                    "ip": "198.51.100.77",
+                    "reason": "verified false positive customer NAT"
+                }
+            }
         }),
-    );
+        &rw_policy,
+    )
+    .unwrap();
     assert_eq!(mcp_clr["result"]["isError"], false);
     let clr_json = mcp_json(&mcp_clr);
     assert_eq!(clr_json["cleared"], 1);

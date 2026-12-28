@@ -991,3 +991,118 @@ async fn prune_expired_leases_bounds_stalled_delete_without_failing_caller() {
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn wait_value_and_mcp_wait_ready_return_json_without_stdout_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("admin.token");
+    let token = "b".repeat(48);
+    std::fs::write(&token_path, &token).unwrap();
+
+    // Reject invalid timeout bounds cleanly without panicking.
+    for bad_timeout in [0u64, 3601, u64::MAX] {
+        let bad = WaitOptions {
+            admin_url: "http://127.0.0.1:1".into(),
+            token_file: token_path.clone(),
+            expected_sha256: "a".repeat(64),
+            replicas: 1,
+            timeout_seconds: bad_timeout,
+            ca_file: None,
+        };
+        assert!(bad.wait_value().is_err());
+    }
+
+    let expected_sha = "a".repeat(64);
+    let body = serde_json::json!({
+        "converged": true,
+        "target": { "active_sha256": expected_sha },
+        "replicas": [{ "replica": "pod-0" }]
+    })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body_srv = body.clone();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let body_srv = body_srv.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |_req: http::Request<hyper::body::Incoming>| {
+                        let body_srv = body_srv.clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(bytes::Bytes::from(body_srv)))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 1. Direct wait_value returns converged Value cleanly without printing to stdout.
+    let admin_url = format!("http://{addr}");
+    let wait_opts = WaitOptions {
+        admin_url: admin_url.clone(),
+        token_file: token_path.clone(),
+        expected_sha256: expected_sha.clone(),
+        replicas: 1,
+        timeout_seconds: 5,
+        ca_file: None,
+    };
+    let val = tokio::task::spawn_blocking(move || wait_opts.wait_value())
+        .await
+        .unwrap()
+        .expect("wait_value must succeed");
+    assert_eq!(val["converged"], true);
+
+    // 2. MCP rgnix_wait_ready via run_mcp_io_with_policy emits strictly valid JSON-RPC frames.
+    let policy = crate::script::agent::McpPolicy {
+        admin_url: Some(admin_url),
+        admin_token_file: Some(token_path),
+        ..Default::default()
+    };
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {
+            "name": "rgnix_wait_ready",
+            "arguments": {
+                "expected_sha256": expected_sha,
+                "replicas": 1,
+                "timeout_seconds": 5
+            }
+        }
+    });
+    let out = tokio::task::spawn_blocking(move || {
+        let mut reader = std::io::Cursor::new(format!("{req}\n").into_bytes());
+        let mut out = Vec::new();
+        crate::script::agent::run_mcp_io_with_policy(&mut reader, &mut out, &policy).unwrap();
+        out
+    })
+    .await
+    .unwrap();
+    let raw_out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = raw_out.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "MCP output must be a single JSON-RPC line: {raw_out}"
+    );
+    let reply: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(reply["id"], 77);
+    assert_eq!(reply["result"]["isError"], false);
+    let payload: serde_json::Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["converged"], true);
+    assert_eq!(payload["fleet"]["converged"], true);
+    srv.abort();
+}

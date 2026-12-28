@@ -1797,4 +1797,91 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn wasm_v2_decide_reply_header_enforces_protected_headers_capability() -> Result<()> {
+        let compiler = Compiler::for_runtime(2)?;
+        let imports = vec![
+            (
+                MODULE,
+                "decide_reply_begin",
+                vec![ValType::I32, ValType::I32, ValType::I32],
+                vec![ValType::I32],
+            ),
+            (
+                MODULE,
+                "decide_reply_header",
+                vec![
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                vec![ValType::I32],
+            ),
+        ];
+
+        let run_with_reply_header =
+            |hdr_name: &str, hdr_val: &str| -> Result<crate::script::RequestOutcome> {
+                let mut mem = vec![0u8; 256];
+                mem[0..hdr_name.len()].copy_from_slice(hdr_name.as_bytes());
+                mem[128..128 + hdr_val.len()].copy_from_slice(hdr_val.as_bytes());
+                let ops = vec![
+                    I::I32Const(200),
+                    I::I32Const(0),
+                    I::I32Const(0),
+                    I::Call(0),
+                    I::Drop,
+                    I::I32Const(0),
+                    I::I32Const(hdr_name.len() as i32),
+                    I::I32Const(128),
+                    I::I32Const(hdr_val.len() as i32),
+                    I::I32Const(0),
+                    I::Call(1),
+                    I::Drop,
+                    I::I32Const(2),
+                ];
+                let wasm = build_v2_module(&imports, &mem, &[], ops, None);
+                let script = compiler.from_bytes(&wasm, true)?;
+                Ok(script.request(RequestData::default())?.1)
+            };
+
+        let caps = crate::model::ScriptCapabilities {
+            allow_reply: true,
+            protected_headers: vec!["Set-Cookie".into(), "x-internal-*".into()],
+            ..Default::default()
+        };
+
+        // 1. Built-in x-rgnix-* header via decide_reply_header MUST be rejected.
+        let rgnix_out = run_with_reply_header("x-rgnix-variant", "canary")?;
+        let rgnix_err = caps
+            .validate_request_outcome(&rgnix_out, |_| true)
+            .expect_err("x-rgnix-* reply header must be rejected")
+            .to_string();
+        assert!(rgnix_err.contains("protected reply header"), "{rgnix_err}");
+
+        // 2. Configured exact protectedHeaders entry (case-insensitive) MUST be rejected.
+        let cookie_out = run_with_reply_header("set-cookie", "sid=hijacked")?;
+        let cookie_err = caps
+            .validate_request_outcome(&cookie_out, |_| true)
+            .expect_err("Set-Cookie reply header must be rejected")
+            .to_string();
+        assert!(
+            cookie_err.contains("protected reply header"),
+            "{cookie_err}"
+        );
+
+        // 3. Configured prefix wildcard protectedHeaders entry MUST be rejected.
+        let prefix_out = run_with_reply_header("X-Internal-Auth", "1")?;
+        assert!(
+            caps.validate_request_outcome(&prefix_out, |_| true)
+                .is_err()
+        );
+
+        // 4. Ordinary non-protected reply header remains allowed.
+        let ok_out = run_with_reply_header("x-custom-ok", "yes")?;
+        caps.validate_request_outcome(&ok_out, |_| true)?;
+        Ok(())
+    }
 }

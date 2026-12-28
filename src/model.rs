@@ -500,6 +500,13 @@ impl ScriptCapabilities {
                 );
             }
         }
+        if let crate::script::Decision::Reply { headers, .. } = &outcome.decision {
+            for (name, _, _) in headers {
+                if self.is_header_protected(name) {
+                    anyhow::bail!("capability: setting protected reply header {name} forbidden");
+                }
+            }
+        }
         if let crate::script::Decision::Proxy(name) = &outcome.decision
             && !backend_allowed(name)
         {

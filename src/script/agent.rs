@@ -726,13 +726,18 @@ pub fn wait_ready_from_k8s(
             && !expected_sha256.chars().any(char::is_whitespace),
         "expected_sha256 must be a non-empty digest token"
     );
+    ensure!(
+        (1..=3600).contains(&timeout_seconds),
+        "timeout_seconds must be within 1..=3600"
+    );
     let namespace = namespace.to_owned();
     let route_policy = route_policy.to_owned();
     let expected_sha256 = expected_sha256.to_owned();
     crate::defense::cli::run_k8s_blocking(async move {
         use kube::{Api, Client, core::DynamicObject};
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds.max(1));
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(timeout_seconds))
+            .context("wait timeout overflow")?;
         let remaining = || {
             deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -884,6 +889,8 @@ pub struct VerifyReport {
     pub gateway_preflight: Option<Value>,
 }
 
+const MAX_INLINE_CORPUS_ITEMS: usize = 10_000;
+
 pub fn parse_corpus_bytes(bytes: &[u8]) -> Result<Vec<TestRequest>> {
     let trimmed = std::str::from_utf8(bytes)
         .context("corpus must be UTF-8")?
@@ -904,7 +911,10 @@ pub fn parse_corpus_bytes(bytes: &[u8]) -> Result<Vec<TestRequest>> {
             })
             .collect::<Result<_>>()?
     };
-    ensure!(items.len() <= 10_000, "corpus exceeds 10000 requests");
+    ensure!(
+        items.len() <= MAX_INLINE_CORPUS_ITEMS,
+        "corpus exceeds {MAX_INLINE_CORPUS_ITEMS} requests"
+    );
     Ok(items)
 }
 
@@ -919,6 +929,12 @@ fn diag(code: &str, msg: impl Into<String>, hint: Option<&str>) -> CompileDiagno
 }
 
 pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
+    if let Some(corpus) = &input.corpus {
+        ensure!(
+            corpus.len() <= MAX_INLINE_CORPUS_ITEMS,
+            "corpus exceeds {MAX_INLINE_CORPUS_ITEMS} requests"
+        );
+    }
     let mut diagnostics = Vec::new();
     let allowed_set: Option<BTreeSet<String>> = input.contract.as_ref().and_then(|c| {
         (!c.allowed_backends.is_empty())
@@ -1762,14 +1778,221 @@ fn run_gateway_preflight(
 // 3. Minimal Zero-Dependency MCP Server (`rgnix mcp`)
 // ---------------------------------------------------------------------------
 
+/// Server-pinned policy for MCP tool calls.
+///
+/// Untrusted MCP JSON-RPC arguments must never choose arbitrary outbound Admin
+/// origins, arbitrary credential/CA files, or arbitrary local filesystem reads.
+#[derive(Clone, Debug, Default)]
+pub struct McpPolicy {
+    pub guard: crate::defense::cli::WriteGuard,
+    /// Server-pinned rgnix Admin API origin (e.g. `https://127.0.0.1:9090`).
+    /// Loaded from `RGNIX_MCP_ADMIN_URL` when running `rgnix mcp`.
+    pub admin_url: Option<String>,
+    /// Server-pinned Admin API bearer token file path (`RGNIX_MCP_ADMIN_TOKEN_FILE`).
+    pub admin_token_file: Option<PathBuf>,
+    /// Server-pinned Admin API HTTPS CA bundle path (`RGNIX_MCP_ADMIN_CA_FILE`).
+    pub admin_ca_file: Option<PathBuf>,
+    /// Optional server-pinned root directory for local file reads (`RGNIX_MCP_READ_ROOT`).
+    /// When `None`, arbitrary local file-path arguments are rejected (defense tools still allow
+    /// exact matches to `guard.allowed_files`; inline YAML/JSON/RGL payloads always work).
+    pub read_root: Option<PathBuf>,
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn same_pinned_path(requested: &Path, pinned: &Path) -> bool {
+    requested
+        .canonicalize()
+        .ok()
+        .zip(pinned.canonicalize().ok())
+        .map_or(requested == pinned, |(a, b)| a == b)
+}
+
+impl McpPolicy {
+    pub fn from_guard(guard: crate::defense::cli::WriteGuard) -> Self {
+        Self {
+            guard,
+            admin_url: None,
+            admin_token_file: None,
+            admin_ca_file: None,
+            read_root: None,
+        }
+    }
+
+    pub fn from_guard_and_env(guard: crate::defense::cli::WriteGuard) -> Self {
+        Self {
+            guard,
+            admin_url: env_non_empty("RGNIX_MCP_ADMIN_URL"),
+            admin_token_file: env_non_empty("RGNIX_MCP_ADMIN_TOKEN_FILE").map(PathBuf::from),
+            admin_ca_file: env_non_empty("RGNIX_MCP_ADMIN_CA_FILE").map(PathBuf::from),
+            read_root: env_non_empty("RGNIX_MCP_READ_ROOT").map(PathBuf::from),
+        }
+    }
+
+    fn resolve_admin_target(
+        &self,
+        req_url: Option<&str>,
+        req_token_file: Option<&str>,
+        req_ca_file: Option<&str>,
+    ) -> Result<(String, Option<PathBuf>, Option<PathBuf>)> {
+        let pinned_raw = self.admin_url.as_deref().context(
+            "MCP_ADMIN_FORBIDDEN: admin_url is not configured on MCP server (set RGNIX_MCP_ADMIN_URL)",
+        )?;
+        let pinned_base = crate::defense::cli::validate_admin_origin(pinned_raw)?;
+        let pinned_parsed = url::Url::parse(&pinned_base)?;
+        if let Some(u) = req_url {
+            let req_base = crate::defense::cli::validate_admin_origin(u)
+                .map_err(|_| anyhow::anyhow!("MCP_ADMIN_FORBIDDEN: invalid admin_url override"))?;
+            let req_parsed = url::Url::parse(&req_base)?;
+            ensure!(
+                req_parsed.origin() == pinned_parsed.origin(),
+                "MCP_ADMIN_FORBIDDEN: admin_url is pinned by server policy"
+            );
+        }
+        if let Some(req_tok) = req_token_file {
+            let pinned_tok = self.admin_token_file.as_deref().context(
+                "MCP_ADMIN_FORBIDDEN: token_file is not configured on MCP server (set RGNIX_MCP_ADMIN_TOKEN_FILE)",
+            )?;
+            ensure!(
+                same_pinned_path(Path::new(req_tok), pinned_tok),
+                "MCP_ADMIN_FORBIDDEN: token_file is pinned by server policy"
+            );
+        }
+        if let Some(req_ca) = req_ca_file {
+            let pinned_ca = self.admin_ca_file.as_deref().context(
+                "MCP_ADMIN_FORBIDDEN: ca_file is not configured on MCP server (set RGNIX_MCP_ADMIN_CA_FILE)",
+            )?;
+            ensure!(
+                same_pinned_path(Path::new(req_ca), pinned_ca),
+                "MCP_ADMIN_FORBIDDEN: ca_file is pinned by server policy"
+            );
+        }
+        Ok((
+            pinned_base,
+            self.admin_token_file.clone(),
+            self.admin_ca_file.clone(),
+        ))
+    }
+
+    fn resolve_read_path(&self, raw: &Path, allow_defense_files: bool) -> Result<PathBuf> {
+        ensure!(
+            !raw.as_os_str().is_empty(),
+            "MCP_PATH_FORBIDDEN: path cannot be empty"
+        );
+        ensure!(
+            !raw.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "MCP_PATH_FORBIDDEN: parent directory traversal is not allowed ({})",
+            raw.display()
+        );
+        if let Ok(meta) = std::fs::symlink_metadata(raw) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "MCP_PATH_FORBIDDEN: symlinks are not allowed ({})",
+                raw.display()
+            );
+        }
+        if allow_defense_files
+            && !self.guard.allowed_files.is_empty()
+            && let Ok(canon_raw) = raw.canonicalize()
+        {
+            let matched = self.guard.allowed_files.iter().any(|allowed| {
+                allowed
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|canon_allowed| canon_allowed == canon_raw)
+            });
+            if matched {
+                let meta = std::fs::metadata(&canon_raw)
+                    .with_context(|| format!("stat {}", canon_raw.display()))?;
+                ensure!(
+                    meta.file_type().is_file(),
+                    "MCP_PATH_FORBIDDEN: target must be a regular file ({})",
+                    raw.display()
+                );
+                return Ok(canon_raw);
+            }
+        }
+        let root = self.read_root.as_deref().context(
+            "MCP_PATH_FORBIDDEN: local file reads require server-configured read_root (set RGNIX_MCP_READ_ROOT) or inline payload",
+        )?;
+        let canon_root = root
+            .canonicalize()
+            .with_context(|| format!("canonicalize MCP read_root {}", root.display()))?;
+        ensure!(
+            canon_root.is_dir(),
+            "MCP_PATH_FORBIDDEN: configured read_root is not a directory"
+        );
+        let candidate = if raw.is_relative() {
+            canon_root.join(raw)
+        } else {
+            raw.to_path_buf()
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "MCP_PATH_FORBIDDEN: symlinks are not allowed ({})",
+                raw.display()
+            );
+        }
+        for base in [canon_root.as_path(), root] {
+            if let Ok(rel) = candidate.strip_prefix(base) {
+                let mut cur = base.to_path_buf();
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(seg) = comp {
+                        cur.push(seg);
+                        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                            ensure!(
+                                !meta.file_type().is_symlink(),
+                                "MCP_PATH_FORBIDDEN: symlinks are not allowed ({})",
+                                raw.display()
+                            );
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        let canon_target = candidate.canonicalize().map_err(|_| {
+            anyhow::anyhow!(
+                "MCP_PATH_FORBIDDEN: path does not exist or is outside configured read_root ({})",
+                raw.display()
+            )
+        })?;
+        ensure!(
+            canon_target.starts_with(&canon_root),
+            "MCP_PATH_FORBIDDEN: path escapes configured read_root ({})",
+            raw.display()
+        );
+        let meta = std::fs::metadata(&canon_target)
+            .with_context(|| format!("stat {}", canon_target.display()))?;
+        ensure!(
+            meta.file_type().is_file(),
+            "MCP_PATH_FORBIDDEN: target must be a regular file ({})",
+            raw.display()
+        );
+        Ok(canon_target)
+    }
+}
+
 pub fn run_mcp() -> Result<()> {
     run_mcp_with_guard(&crate::defense::cli::WriteGuard::default())
 }
 
 pub fn run_mcp_with_guard(guard: &crate::defense::cli::WriteGuard) -> Result<()> {
+    let policy = McpPolicy::from_guard_and_env(guard.clone());
+    run_mcp_with_policy(&policy)
+}
+
+pub fn run_mcp_with_policy(policy: &McpPolicy) -> Result<()> {
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
     let (mut reader, mut writer) = (BufReader::new(stdin.lock()), stdout.lock());
-    run_mcp_io_with_guard(&mut reader, &mut writer, guard)
+    run_mcp_io_with_policy(&mut reader, &mut writer, policy)
 }
 
 const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -1789,10 +2012,19 @@ pub fn run_mcp_io_with_guard(
     writer: &mut impl Write,
     guard: &crate::defense::cli::WriteGuard,
 ) -> Result<()> {
+    let policy = McpPolicy::from_guard(guard.clone());
+    run_mcp_io_with_policy(reader, writer, &policy)
+}
+
+pub fn run_mcp_io_with_policy(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    policy: &McpPolicy,
+) -> Result<()> {
     loop {
         match read_mcp_message(reader) {
             Ok(Some(msg)) => {
-                if let Some(reply) = handle_mcp_message_with_guard(&msg, guard) {
+                if let Some(reply) = handle_mcp_message_with_policy(&msg, policy) {
                     writer.write_all(serde_json::to_string(&reply)?.as_bytes())?;
                     writer.write_all(b"\n")?;
                     writer.flush()?;
@@ -1935,6 +2167,12 @@ pub fn handle_mcp_message_with_guard(
     msg: &Value,
     guard: &crate::defense::cli::WriteGuard,
 ) -> Option<Value> {
+    let policy = McpPolicy::from_guard(guard.clone());
+    handle_mcp_message_with_policy(msg, &policy)
+}
+
+pub fn handle_mcp_message_with_policy(msg: &Value, policy: &McpPolicy) -> Option<Value> {
+    let guard = &policy.guard;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
     match method {
@@ -1976,15 +2214,15 @@ pub fn handle_mcp_message_with_guard(
                 tool("rgnix_defense_inspect", "Inspect a K8s SecurityPolicy (rgnix.io/v1beta1) or Standalone defense policy file, merged effective policy, sha256 digest, taint scope, and convergence status.", &[], &["k8s_namespace", "policy", "file_path", "gateway_baseline_path"], &[]),
                 tool("rgnix_defense_verify", "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.", &[], &["policy_yaml", "file_path", "gateway_policy_yaml"], &[("policy_json", ty("object")), ("gateway_policy_json", ty("object")), ("corpus", ty("array")), ("attacks", ty("array"))]),
                 tool("rgnix_defense_wait", "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.", &["k8s_namespace", "policy", "expected_sha256"], &["k8s_namespace", "policy", "expected_sha256"], &[("replicas", def("integer", json!(1))), ("timeout_seconds", def("integer", json!(60)))]),
-                tool("rgnix_defense_taint_list", "Inspect live top tainted/trapped/banned sources and gossip peer status via the rgnix Admin API.", &["admin_url"], &["admin_url", "token_file", "ca_file"], &[("limit", def("integer", json!(100)))]),
-                tool("rgnix_defense_events", "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the rgnix Admin API.", &["admin_url"], &["admin_url", "token_file", "ca_file", "route", "action", "ip"], &[("limit", def("integer", json!(50)))]),
+                tool("rgnix_defense_taint_list", "Inspect live top tainted/trapped/banned sources and gossip peer status via the server-pinned rgnix Admin API.", &[], &["admin_url", "token_file", "ca_file"], &[("limit", def("integer", json!(100)))]),
+                tool("rgnix_defense_events", "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the server-pinned rgnix Admin API.", &[], &["admin_url", "token_file", "ca_file", "route", "action", "ip"], &[("limit", def("integer", json!(50)))]),
             ];
             if guard.enabled {
                 tools.extend([
                     tool("rgnix_defense_apply", "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.", &["reason"], &["k8s_namespace", "policy", "target_file", "manifest_yaml", "expected_sha256", "reason"], &[("spec", ty("object")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
                     tool("rgnix_defense_patch", "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.", &["ops", "reason"], &["k8s_namespace", "policy", "target_file", "expected_sha256", "reason"], &[("ops", ty("array")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
                     tool("rgnix_defense_rollback", "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).", &["reason"], &["k8s_namespace", "policy", "target_file", "history_dir", "to_sha256", "reason"], &[("emergency_observe", def("boolean", json!(false)))]),
-                    tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP (or all entries) via the rgnix Admin API, propagating gossip clear and XDP unban.", &["admin_url", "reason"], &["admin_url", "token_file", "ca_file", "ip", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
+                    tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP (or all entries) via the server-pinned rgnix Admin API, propagating gossip clear and XDP unban.", &["reason"], &["admin_url", "token_file", "ca_file", "ip", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
                 ]);
             }
             json!({"jsonrpc": "2.0", "id": id, "result": { "tools": tools }})
@@ -1992,7 +2230,7 @@ pub fn handle_mcp_message_with_guard(
         "tools/call" => id.map(|id| {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
             let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_mcp_tool(name, &args, guard) {
+            match dispatch_mcp_tool(name, &args, policy) {
                 Ok((val, ok)) => json!({
                     "jsonrpc": "2.0", "id": id,
                     "result": { "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "isError": !ok }
@@ -2007,28 +2245,34 @@ pub fn handle_mcp_message_with_guard(
     }
 }
 
-fn dispatch_mcp_tool(
-    name: &str,
-    args: &Value,
-    guard: &crate::defense::cli::WriteGuard,
-) -> Result<(Value, bool)> {
+fn dispatch_mcp_tool(name: &str, args: &Value, policy: &McpPolicy) -> Result<(Value, bool)> {
     match name {
         "rgnix_inspect_route" => {
             let route = args["route"].as_str();
             let contract = if let Some(yaml) = args["manifest_yaml"].as_str() {
                 inspect_route_from_yaml(yaml, route)?
             } else if let Some(path) = args["manifest_path"].as_str() {
-                inspect_route_from_manifest(Path::new(path), route)?
+                let safe_path = policy.resolve_read_path(Path::new(path), false)?;
+                inspect_route_from_manifest(&safe_path, route)?
             } else if let Some(ns) = args["k8s_namespace"].as_str() {
                 inspect_route_from_k8s(
                     ns,
                     route.context("route is required when using k8s_namespace")?,
                 )?
-            } else if let Some(url) = args["admin_url"].as_str() {
+            } else if args["admin_url"].as_str().is_some()
+                || args["token_file"].as_str().is_some()
+                || args["ca_file"].as_str().is_some()
+                || policy.admin_url.is_some()
+            {
+                let (url, token_file, ca_file) = policy.resolve_admin_target(
+                    args["admin_url"].as_str(),
+                    args["token_file"].as_str(),
+                    args["ca_file"].as_str(),
+                )?;
                 inspect_route_from_admin(
-                    url,
-                    args["token_file"].as_str().map(Path::new),
-                    args["ca_file"].as_str().map(Path::new),
+                    &url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
                     route.context("route is required when using admin_url")?,
                 )?
             } else {
@@ -2040,7 +2284,8 @@ fn dispatch_mcp_tool(
             let source = if let Some(s) = args["source"].as_str() {
                 s.to_owned()
             } else if let Some(path) = args["source_path"].as_str() {
-                super::read_source(Path::new(path))?
+                let safe_path = policy.resolve_read_path(Path::new(path), false)?;
+                super::read_source(&safe_path)?
             } else if args
                 .get("params")
                 .and_then(|p| p.get("rules"))
@@ -2049,6 +2294,33 @@ fn dispatch_mcp_tool(
                 String::new()
             } else {
                 bail!("provide source, source_path, or declarative params.rules");
+            };
+            let corpus = match args.get("corpus").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let arr = v.as_array().context("corpus must be an array")?;
+                    ensure!(
+                        arr.len() <= MAX_INLINE_CORPUS_ITEMS,
+                        "corpus exceeds {MAX_INLINE_CORPUS_ITEMS} requests"
+                    );
+                    Some(serde_json::from_value(v.clone())?)
+                }
+                None => None,
+            };
+            let req_val_url = args["validate_admin_url"].as_str();
+            let req_val_tok = args["validate_token_file"].as_str();
+            let req_val_ca = args["validate_ca_file"].as_str();
+            let validate_manifest_yaml = args["validate_manifest_yaml"].as_str().map(str::to_owned);
+            let (validate_admin_url, validate_token_file, validate_ca_file) = if req_val_url
+                .is_some()
+                || req_val_tok.is_some()
+                || req_val_ca.is_some()
+                || validate_manifest_yaml.is_some()
+            {
+                let (url, tok, ca) =
+                    policy.resolve_admin_target(req_val_url, req_val_tok, req_val_ca)?;
+                (Some(url), tok, ca)
+            } else {
+                (None, None, None)
             };
             let report = verify_rgl(VerifyInput {
                 source,
@@ -2065,16 +2337,11 @@ fn dispatch_mcp_tool(
                 max_fuel_pct: args["max_fuel_pct"].as_f64().unwrap_or(50.0),
                 before_source: args["before_source"].as_str().map(str::to_owned),
                 before_params: args.get("before_params").filter(|v| !v.is_null()).cloned(),
-                corpus: args
-                    .get("corpus")
-                    .filter(|v| !v.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?,
-                validate_admin_url: args["validate_admin_url"].as_str().map(str::to_owned),
-                validate_token_file: args["validate_token_file"].as_str().map(PathBuf::from),
-                validate_ca_file: args["validate_ca_file"].as_str().map(PathBuf::from),
-                validate_manifest_yaml: args["validate_manifest_yaml"].as_str().map(str::to_owned),
+                corpus,
+                validate_admin_url,
+                validate_token_file,
+                validate_ca_file,
+                validate_manifest_yaml,
             })?;
             let ok = report.ok;
             Ok((serde_json::to_value(report)?, ok))
@@ -2085,30 +2352,34 @@ fn dispatch_mcp_tool(
                 .context("expected_sha256 is required")?;
             let timeout = args["timeout_seconds"].as_u64().unwrap_or(60);
             if let Some(ns) = args["k8s_namespace"].as_str() {
-                let policy = args["route_policy"]
+                let policy_name = args["route_policy"]
                     .as_str()
                     .context("route_policy is required when using k8s_namespace")?;
                 let min_replicas = args["replicas"].as_u64().unwrap_or(1) as usize;
-                let res = wait_ready_from_k8s(ns, policy, expected, min_replicas, timeout)?;
+                let res = wait_ready_from_k8s(ns, policy_name, expected, min_replicas, timeout)?;
                 return Ok((res, true));
             }
-            crate::fleet::WaitOptions {
-                admin_url: args["admin_url"]
-                    .as_str()
-                    .context("provide k8s_namespace+route_policy or admin_url+token_file")?
-                    .to_owned(),
-                token_file: PathBuf::from(
-                    args["token_file"]
-                        .as_str()
-                        .context("token_file is required with admin_url")?,
-                ),
+            let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
+                args["admin_url"].as_str(),
+                args["token_file"].as_str(),
+                args["ca_file"].as_str(),
+            )?;
+            let token_file = token_file.context(
+                "MCP_ADMIN_FORBIDDEN: token_file is not configured on MCP server (set RGNIX_MCP_ADMIN_TOKEN_FILE)",
+            )?;
+            let fleet = crate::fleet::WaitOptions {
+                admin_url,
+                token_file,
                 expected_sha256: expected.to_owned(),
                 replicas: args["replicas"].as_u64().unwrap_or(2) as usize,
                 timeout_seconds: timeout,
-                ca_file: args["ca_file"].as_str().map(PathBuf::from),
+                ca_file,
             }
-            .run()?;
-            Ok((json!({"converged": true, "mode": "admin_url"}), true))
+            .wait_value()?;
+            Ok((
+                json!({"converged": true, "mode": "admin_url", "fleet": fleet}),
+                true,
+            ))
         }
         "rgnix_defense_inspect"
         | "rgnix_defense_verify"
@@ -2118,7 +2389,7 @@ fn dispatch_mcp_tool(
         | "rgnix_defense_apply"
         | "rgnix_defense_patch"
         | "rgnix_defense_rollback"
-        | "rgnix_defense_taint_clear" => dispatch_defense_mcp_tool(name, args, guard),
+        | "rgnix_defense_taint_clear" => dispatch_defense_mcp_tool(name, args, policy),
         other => bail!("unknown MCP tool {other}"),
     }
 }
@@ -2126,10 +2397,11 @@ fn dispatch_mcp_tool(
 fn dispatch_defense_mcp_tool(
     name: &str,
     args: &Value,
-    guard: &crate::defense::cli::WriteGuard,
+    policy: &McpPolicy,
 ) -> Result<(Value, bool)> {
     use crate::defense::{DefensePolicy, cli};
     use crate::gateway::security_policy::{SECURITY_POLICY_KIND, Spec as K8sSpec};
+    let guard = &policy.guard;
     let req_s = |k: &str| args[k].as_str().with_context(|| format!("{k} required"));
     let parse_json = |o: &Value| -> Result<DefensePolicy> {
         if o.get("kind").and_then(Value::as_str) == Some(SECURITY_POLICY_KIND) {
@@ -2139,13 +2411,17 @@ fn dispatch_defense_mcp_tool(
         }
     };
     let samples = |k: &str| -> Result<Vec<cli::CorpusSample>> {
-        Ok(args
-            .get(k)
-            .filter(|v| !v.is_null())
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default())
+        let Some(v) = args.get(k).filter(|v| !v.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let arr = v
+            .as_array()
+            .with_context(|| format!("{k} must be an array"))?;
+        ensure!(
+            arr.len() <= MAX_INLINE_CORPUS_ITEMS,
+            "{k} exceeds {MAX_INLINE_CORPUS_ITEMS} samples"
+        );
+        Ok(serde_json::from_value(v.clone())?)
     };
     let req_write = || -> Result<&str> {
         ensure!(
@@ -2165,10 +2441,12 @@ fn dispatch_defense_mcp_tool(
     match name {
         "rgnix_defense_inspect" => {
             let v = if let Some(p) = args["file_path"].as_str() {
-                cli::inspect_file(
-                    Path::new(p),
-                    args["gateway_baseline_path"].as_str().map(Path::new),
-                )?
+                let safe_path = policy.resolve_read_path(Path::new(p), true)?;
+                let safe_gw = args["gateway_baseline_path"]
+                    .as_str()
+                    .map(|gw| policy.resolve_read_path(Path::new(gw), true))
+                    .transpose()?;
+                cli::inspect_file(&safe_path, safe_gw.as_deref())?
             } else if let Some(ns) = args["k8s_namespace"].as_str() {
                 cli::inspect_k8s(ns, req_s("policy")?)?
             } else {
@@ -2190,7 +2468,8 @@ fn dispatch_defense_mcp_tool(
                 let m = cli::parse_policy_documents(y)?;
                 cli::verify_manifest(&m, gw.as_ref(), &corpus, &attacks)
             } else if let Some(p) = args["file_path"].as_str() {
-                let m = cli::load_policy_manifest(Path::new(p))?;
+                let safe_path = policy.resolve_read_path(Path::new(p), true)?;
+                let m = cli::load_policy_manifest(&safe_path)?;
                 cli::verify_manifest(&m, gw.as_ref(), &corpus, &attacks)
             } else if let Some(o) = args.get("policy_json").filter(|v| !v.is_null()) {
                 cli::verify_policy(&parse_json(o)?, gw.as_ref(), &corpus, &attacks)
@@ -2200,34 +2479,53 @@ fn dispatch_defense_mcp_tool(
             let ok = r.ok;
             Ok((serde_json::to_value(r)?, ok))
         }
-        "rgnix_defense_taint_list" => Ok((
-            cli::admin_taint_list(
-                req_s("admin_url")?,
-                args["token_file"].as_str().map(Path::new),
-                args["ca_file"].as_str().map(Path::new),
-                args["limit"].as_u64().unwrap_or(100) as usize,
-            )?,
-            true,
-        )),
-        "rgnix_defense_events" => Ok((
-            cli::admin_defense_events(
-                req_s("admin_url")?,
-                args["token_file"].as_str().map(Path::new),
-                args["ca_file"].as_str().map(Path::new),
-                args["limit"].as_u64().unwrap_or(50) as usize,
-                args["route"].as_str(),
-                args["action"].as_str(),
-                args["ip"].as_str(),
-            )?,
-            true,
-        )),
+        "rgnix_defense_taint_list" => {
+            let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
+                args["admin_url"].as_str(),
+                args["token_file"].as_str(),
+                args["ca_file"].as_str(),
+            )?;
+            Ok((
+                cli::admin_taint_list(
+                    &admin_url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
+                    args["limit"].as_u64().unwrap_or(100) as usize,
+                )?,
+                true,
+            ))
+        }
+        "rgnix_defense_events" => {
+            let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
+                args["admin_url"].as_str(),
+                args["token_file"].as_str(),
+                args["ca_file"].as_str(),
+            )?;
+            Ok((
+                cli::admin_defense_events(
+                    &admin_url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
+                    args["limit"].as_u64().unwrap_or(50) as usize,
+                    args["route"].as_str(),
+                    args["action"].as_str(),
+                    args["ip"].as_str(),
+                )?,
+                true,
+            ))
+        }
         "rgnix_defense_taint_clear" => {
             let _rsn = req_write()?;
+            let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
+                args["admin_url"].as_str(),
+                args["token_file"].as_str(),
+                args["ca_file"].as_str(),
+            )?;
             Ok((
                 cli::admin_taint_clear(
-                    req_s("admin_url")?,
-                    args["token_file"].as_str().map(Path::new),
-                    args["ca_file"].as_str().map(Path::new),
+                    &admin_url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
                     args["ip"].as_str(),
                     args["route_hash"].as_u64(),
                     args["all"].as_bool().unwrap_or(false),

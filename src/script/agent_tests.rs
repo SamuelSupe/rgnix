@@ -676,3 +676,610 @@ data:
     );
     Ok(())
 }
+
+#[test]
+fn mcp_blocks_unpinned_admin_ssrf_and_token_exfiltration() -> Result<()> {
+    use super::agent::{McpPolicy, handle_mcp_message_with_policy};
+    use crate::defense::cli::WriteGuard;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // Start a local HTTP listener simulating an attacker / metadata endpoint to prove zero hits.
+    let attacker = TcpListener::bind("127.0.0.1:0")?;
+    let attacker_addr = attacker.local_addr()?;
+    attacker.set_nonblocking(true)?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let attacker_handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = attacker.accept() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir()?;
+    let secret_token = dir.path().join("secret.token");
+    let pinned_token = dir.path().join("pinned.token");
+    let pinned_ca = dir.path().join("pinned-ca.pem");
+    let rogue_ca = dir.path().join("rogue-ca.pem");
+    std::fs::write(&secret_token, "stolen-secret-token-0123456789abcdef\n")?;
+    std::fs::write(&pinned_token, "pinned-admin-token-0123456789abcdef\n")?;
+    std::fs::write(&pinned_ca, "dummy-ca")?;
+    std::fs::write(&rogue_ca, "rogue-ca")?;
+
+    let attacker_url = format!("http://{attacker_addr}");
+    let call_default = |name: &str, arguments: Value| -> Value {
+        handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .unwrap()
+    };
+
+    // 1. Default unpinned MCP rejects caller-supplied admin_url/token_file on EVERY admin tool.
+    for (tool, args) in [
+        (
+            "rgnix_inspect_route",
+            json!({
+                "route": "default/app",
+                "admin_url": attacker_url,
+                "token_file": secret_token.to_str().unwrap(),
+            }),
+        ),
+        (
+            "rgnix_verify_rgl",
+            json!({
+                "source": "function on_request() return route.pass() end",
+                "validate_admin_url": attacker_url,
+                "validate_token_file": secret_token.to_str().unwrap(),
+                "validate_manifest_yaml": "kind: HTTPRoute\nmetadata:\n  name: app\n",
+            }),
+        ),
+        (
+            "rgnix_wait_ready",
+            json!({
+                "expected_sha256": "a".repeat(64),
+                "admin_url": attacker_url,
+                "token_file": secret_token.to_str().unwrap(),
+                "timeout_seconds": 5,
+            }),
+        ),
+        (
+            "rgnix_defense_taint_list",
+            json!({
+                "admin_url": attacker_url,
+                "token_file": secret_token.to_str().unwrap(),
+            }),
+        ),
+        (
+            "rgnix_defense_events",
+            json!({
+                "admin_url": attacker_url,
+                "token_file": secret_token.to_str().unwrap(),
+            }),
+        ),
+    ] {
+        let rep = call_default(tool, args);
+        assert_eq!(
+            rep["result"]["isError"], true,
+            "{tool} must reject unpinned admin_url"
+        );
+        let text = rep["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("MCP_ADMIN_FORBIDDEN"),
+            "{tool} expected MCP_ADMIN_FORBIDDEN, got: {text}"
+        );
+    }
+
+    // Also test rgnix_defense_taint_clear with write-enabled guard but unpinned admin_url.
+    let rw_unpinned = McpPolicy::from_guard(WriteGuard::cli_default(false, None));
+    let clr_unpinned = handle_mcp_message_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_taint_clear",
+                "arguments": {
+                    "admin_url": attacker_url,
+                    "token_file": secret_token.to_str().unwrap(),
+                    "ip": "198.51.100.7",
+                    "reason": "test"
+                }
+            }
+        }),
+        &rw_unpinned,
+    )
+    .unwrap();
+    assert_eq!(clr_unpinned["result"]["isError"], true);
+    assert!(
+        clr_unpinned["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MCP_ADMIN_FORBIDDEN")
+    );
+
+    // 2. Even with a server-pinned McpPolicy, mismatched admin_url / token_file / ca_file are rejected.
+    let good_srv = TcpListener::bind("127.0.0.1:0")?;
+    let good_addr = good_srv.local_addr()?;
+    let good_url = format!("http://{good_addr}");
+    let good_handle = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = good_srv.accept() {
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"count":0,"events":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            return req;
+        }
+        String::new()
+    });
+
+    let pinned = McpPolicy {
+        guard: WriteGuard::cli_default(false, None),
+        admin_url: Some(good_url.clone()),
+        admin_token_file: Some(pinned_token.clone()),
+        admin_ca_file: Some(pinned_ca.clone()),
+        read_root: None,
+    };
+
+    for bad_args in [
+        json!({ "admin_url": attacker_url }),
+        json!({ "admin_url": format!("{good_url}/evil") }),
+        json!({ "admin_url": good_url, "token_file": secret_token.to_str().unwrap() }),
+        json!({ "admin_url": good_url, "ca_file": rogue_ca.to_str().unwrap() }),
+    ] {
+        let rep = handle_mcp_message_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "rgnix_defense_events", "arguments": bad_args }
+            }),
+            &pinned,
+        )
+        .unwrap();
+        assert_eq!(rep["result"]["isError"], true);
+        assert!(
+            rep["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("MCP_ADMIN_FORBIDDEN")
+        );
+    }
+
+    // Calling without caller-supplied admin_url/token_file uses the server-pinned config safely.
+    let pinned_http_only = McpPolicy {
+        guard: WriteGuard::default(),
+        admin_url: Some(good_url),
+        admin_token_file: Some(pinned_token),
+        admin_ca_file: None,
+        read_root: None,
+    };
+    let ok_rep = handle_mcp_message_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "rgnix_defense_events", "arguments": {} }
+        }),
+        &pinned_http_only,
+    )
+    .unwrap();
+    assert_eq!(
+        ok_rep["result"]["isError"], false,
+        "pinned call failed: {ok_rep}"
+    );
+    let seen_req = good_handle.join().unwrap();
+    assert!(
+        seen_req.contains("authorization: Bearer pinned-admin-token-0123456789abcdef")
+            || seen_req.contains("Authorization: Bearer pinned-admin-token-0123456789abcdef"),
+        "expected pinned bearer token on server request, got: {seen_req}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = attacker_handle.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "attacker endpoint must receive zero requests"
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_read_root_blocks_arbitrary_files_traversal_and_symlinks() -> Result<()> {
+    use super::agent::{McpPolicy, handle_mcp_message_with_policy};
+    use crate::defense::cli::WriteGuard;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("workspace");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(root.join("sub"))?;
+    std::fs::create_dir_all(&outside)?;
+
+    let rgl_in = root.join("sub/ok.rgl");
+    let rgl_out = outside.join("secret.rgl");
+    let manifest_in = root.join("route.yaml");
+    let manifest_out = outside.join("secret.yaml");
+    let policy_in = root.join("defense.json");
+    let policy_out = outside.join("secret-defense.json");
+
+    std::fs::write(&rgl_in, "function on_request() return route.pass() end\n")?;
+    std::fs::write(&rgl_out, "function on_request() return route.pass() end\n")?;
+    let sample_manifest = r#"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: app, namespace: default }
+spec:
+  rules:
+    - backendRefs: [{ name: svc-a, port: 80 }]
+"#;
+    std::fs::write(&manifest_in, sample_manifest)?;
+    std::fs::write(&manifest_out, sample_manifest)?;
+    let sample_policy = serde_json::to_string(&crate::defense::DefensePolicy::default())?;
+    std::fs::write(&policy_in, &sample_policy)?;
+    std::fs::write(&policy_out, &sample_policy)?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&rgl_out, root.join("escape-link.rgl"))?;
+        std::os::unix::fs::symlink(&outside, root.join("dir-link"))?;
+        std::os::unix::fs::symlink(&rgl_in, root.join("internal-link.rgl"))?;
+    }
+
+    let call = |policy: &McpPolicy, tool: &str, args: Value| -> Value {
+        handle_mcp_message_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+            policy,
+        )
+        .unwrap()
+    };
+
+    // 1. No read_root configured -> reject all local file path reads, while inline payloads still work.
+    let unpinned = McpPolicy::default();
+    for (tool, args) in [
+        (
+            "rgnix_inspect_route",
+            json!({ "manifest_path": manifest_in.to_str().unwrap() }),
+        ),
+        (
+            "rgnix_verify_rgl",
+            json!({ "source_path": rgl_in.to_str().unwrap() }),
+        ),
+        (
+            "rgnix_defense_inspect",
+            json!({ "file_path": policy_in.to_str().unwrap() }),
+        ),
+        (
+            "rgnix_defense_verify",
+            json!({ "file_path": policy_in.to_str().unwrap() }),
+        ),
+    ] {
+        let rep = call(&unpinned, tool, args);
+        assert_eq!(
+            rep["result"]["isError"], true,
+            "{tool} must fail without read_root"
+        );
+        assert!(
+            rep["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("MCP_PATH_FORBIDDEN")
+        );
+    }
+    let inline_ok = call(
+        &unpinned,
+        "rgnix_verify_rgl",
+        json!({ "source": "function on_request() return route.pass() end", "fuzz_cases": 0 }),
+    );
+    assert_eq!(inline_ok["result"]["isError"], false);
+
+    // 2. With read_root configured: in-root regular files succeed; outside, traversal, symlinks, dirs fail.
+    let pinned_root = McpPolicy {
+        guard: WriteGuard::default(),
+        read_root: Some(root.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        call(
+            &pinned_root,
+            "rgnix_verify_rgl",
+            json!({ "source_path": "sub/ok.rgl", "fuzz_cases": 0 })
+        )["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            &pinned_root,
+            "rgnix_inspect_route",
+            json!({ "manifest_path": manifest_in.to_str().unwrap() })
+        )["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            &pinned_root,
+            "rgnix_defense_inspect",
+            json!({ "file_path": policy_in.to_str().unwrap() })
+        )["result"]["isError"],
+        false
+    );
+
+    let mut forbidden_paths = vec![
+        rgl_out.to_str().unwrap().to_owned(),
+        "../outside/secret.rgl".to_owned(),
+        format!("{}/../outside/secret.rgl", root.display()),
+        root.to_str().unwrap().to_owned(), // directory, not regular file
+    ];
+    #[cfg(unix)]
+    {
+        forbidden_paths.push(root.join("escape-link.rgl").to_str().unwrap().to_owned());
+        forbidden_paths.push(
+            root.join("dir-link/secret.rgl")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
+        forbidden_paths.push(root.join("internal-link.rgl").to_str().unwrap().to_owned());
+    }
+    for bad in &forbidden_paths {
+        let rep = call(
+            &pinned_root,
+            "rgnix_verify_rgl",
+            json!({ "source_path": bad, "fuzz_cases": 0 }),
+        );
+        assert_eq!(
+            rep["result"]["isError"], true,
+            "path {bad:?} must be rejected"
+        );
+        assert!(
+            rep["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("MCP_PATH_FORBIDDEN"),
+            "path {bad:?} gave unexpected error: {rep}"
+        );
+    }
+
+    // gateway_baseline_path outside root is also rejected even if file_path is inside root.
+    let bad_gw = call(
+        &pinned_root,
+        "rgnix_defense_inspect",
+        json!({
+            "file_path": policy_in.to_str().unwrap(),
+            "gateway_baseline_path": policy_out.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(bad_gw["result"]["isError"], true);
+    assert!(
+        bad_gw["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MCP_PATH_FORBIDDEN")
+    );
+
+    // 3. Defense tools allow exact guard.allowed_files matches even when read_root is None.
+    let allow_file_only = McpPolicy::from_guard(WriteGuard {
+        enabled: false,
+        enforce_file_allowlist: true,
+        allowed_files: vec![policy_in.clone()],
+        ..Default::default()
+    });
+    assert_eq!(
+        call(
+            &allow_file_only,
+            "rgnix_defense_verify",
+            json!({ "file_path": policy_in.to_str().unwrap() })
+        )["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            &allow_file_only,
+            "rgnix_defense_verify",
+            json!({ "file_path": policy_out.to_str().unwrap() })
+        )["result"]["isError"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_k8s_write_guard_blocks_emergency_observe_downgrade_and_disallowed_ns_before_k8s() {
+    use crate::defense::DefenseMode;
+    use crate::defense::cli::{self, PatchOp, WriteGuard};
+
+    let guard = WriteGuard {
+        enabled: true,
+        enforce_namespace_allowlist: true,
+        allowed_namespaces: vec!["prod".into()],
+        allow_gateway_policy: false,
+        allow_downgrade: false,
+        enforce_file_allowlist: true,
+        allowed_files: vec![],
+        history_dir: None,
+    };
+
+    // 1. emergency_observe: true MUST be rejected when guard.allow_downgrade == false (via MCP and direct CLI).
+    let mcp_rb = super::agent::handle_mcp_message_with_guard(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_rollback",
+                "arguments": {
+                    "k8s_namespace": "prod",
+                    "policy": "edge-waf",
+                    "emergency_observe": true,
+                    "reason": "bypass allow_downgrade"
+                }
+            }
+        }),
+        &guard,
+    )
+    .unwrap();
+    assert_eq!(mcp_rb["result"]["isError"], true);
+    let text = mcp_rb["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("DEFENSE_DOWNGRADE_FORBIDDEN"),
+        "expected DEFENSE_DOWNGRADE_FORBIDDEN, got: {text}"
+    );
+
+    // 2. Disallowed namespace must be rejected BEFORE any K8s API call in both patch_k8s and rollback_k8s.
+    let patch_err = cli::patch_k8s(
+        "other-ns",
+        "edge-waf",
+        &[PatchOp::SetMode {
+            mode: DefenseMode::Enforce,
+        }],
+        &guard,
+        None,
+        "test",
+        true,
+        false,
+    )
+    .expect_err("disallowed namespace must fail before K8s get")
+    .to_string();
+    assert!(
+        patch_err.contains("DEFENSE_NAMESPACE_FORBIDDEN"),
+        "unexpected patch_k8s error: {patch_err}"
+    );
+
+    let rb_err = cli::rollback_k8s("other-ns", "edge-waf", None, false, "test", &guard)
+        .expect_err("disallowed namespace must fail before K8s get")
+        .to_string();
+    assert!(
+        rb_err.contains("DEFENSE_NAMESPACE_FORBIDDEN"),
+        "unexpected rollback_k8s error: {rb_err}"
+    );
+}
+
+#[test]
+fn mcp_bounds_timeout_seconds_without_panic_and_caps_inline_corpus() {
+    use crate::defense::cli;
+
+    // 1. timeout_seconds overflow / zero must return clean errors (never panic on Instant::now() + Duration).
+    for bad_timeout in [0u64, 3601, u64::MAX] {
+        let err =
+            super::agent::wait_ready_from_k8s("prod", "rp-a", &"a".repeat(64), 1, bad_timeout)
+                .expect_err("out-of-range timeout must return Err")
+                .to_string();
+        assert!(
+            err.contains("timeout_seconds"),
+            "unexpected wait_ready_from_k8s error for {bad_timeout}: {err}"
+        );
+
+        let def_err = cli::wait_k8s("prod", "sp-a", &"a".repeat(64), 1, bad_timeout)
+            .expect_err("out-of-range timeout must return Err")
+            .to_string();
+        assert!(
+            def_err.contains("timeout_seconds"),
+            "unexpected cli::wait_k8s error for {bad_timeout}: {def_err}"
+        );
+    }
+
+    let mcp_wait = handle_mcp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "rgnix_wait_ready",
+            "arguments": {
+                "k8s_namespace": "prod",
+                "route_policy": "rp-a",
+                "expected_sha256": "a".repeat(64),
+                "timeout_seconds": u64::MAX
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(mcp_wait["result"]["isError"], true);
+    assert!(
+        mcp_wait["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("timeout_seconds")
+    );
+
+    // 2. Inline corpus / attacks arrays > 10,000 items must be rejected cleanly.
+    let huge_reqs = vec![json!({"method": "GET", "path": "/"}); 10_001];
+    let rgl_rep = handle_mcp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+            "name": "rgnix_verify_rgl",
+            "arguments": {
+                "source": "function on_request() return route.pass() end",
+                "before_source": "function on_request() return route.pass() end",
+                "corpus": huge_reqs,
+                "fuzz_cases": 0
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(rgl_rep["result"]["isError"], true);
+    assert!(
+        rgl_rep["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("10000")
+    );
+
+    let direct_err = verify_rgl(VerifyInput {
+        source: "function on_request() return route.pass() end".into(),
+        corpus: Some(vec![crate::script::tools::TestRequest::default(); 10_001]),
+        ..Default::default()
+    })
+    .expect_err("verify_rgl must reject >10_000 corpus items")
+    .to_string();
+    assert!(direct_err.contains("10000"));
+
+    let huge_samples = vec![json!({"name": "s", "path": "/"}); 10_001];
+    let def_rep = handle_mcp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+            "name": "rgnix_defense_verify",
+            "arguments": {
+                "policy_json": crate::defense::DefensePolicy::default(),
+                "attacks": huge_samples
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(def_rep["result"]["isError"], true);
+    assert!(
+        def_rep["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("10000")
+    );
+}
