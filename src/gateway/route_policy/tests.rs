@@ -57,7 +57,7 @@ fn route_policy_attaches_and_enforces_older_wins_and_fail_closed() {
                     "rateLimit": {
                         "local": {"requestsPerSecond": 50, "burst": 100, "key": "ip"},
                         "external": {
-                            "endpoint": "http://rls.platform.svc:8081",
+                            "endpoint": "http://rls.app.svc:8081",
                             "domain": "checkout",
                             "timeout": "40ms",
                             "failureMode": "local",
@@ -242,4 +242,112 @@ fn route_policy_accepts_dotted_dns_subdomain_secret_and_configmap_names() {
         status["ancestors"][0]["conditions"][0]["reason"], "Accepted",
         "dotted RFC 1123 DNS-subdomain Secret/ConfigMap names must be accepted: {status}"
     );
+}
+
+#[test]
+fn route_policy_external_rate_limit_enforces_reference_grant_group_empty_and_fail_closed() {
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![
+            dyn_obj("HTTPRoute", "app", "r-cross-denied", json!({})),
+            dyn_obj("HTTPRoute", "app", "r-cross-ok", json!({})),
+            dyn_obj("HTTPRoute", "app", "r-group-empty", json!({})),
+            dyn_obj("HTTPRoute", "app", "r-bad-same-ns", json!({})),
+            dyn_obj("HTTPRoute", "victim", "r-victim", json!({})),
+        ],
+    );
+    resources.insert(
+        "ReferenceGrant".into(),
+        vec![dyn_spec(
+            "gateway.networking.k8s.io/v1beta1",
+            "ReferenceGrant",
+            "platform",
+            "allow-rls",
+            json!({
+                "from": [{"group": POLICY_GROUP, "kind": POLICY_KIND, "namespace": "app"}],
+                "to": [{"group": "", "kind": "Service", "name": "rls-shared"}]
+            }),
+        )],
+    );
+    resources.insert(
+        POLICY_KIND.into(),
+        vec![
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "p-cross-denied",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "r-cross-denied"}],
+                    "rateLimit": {"external": {"endpoint": "http://rls-private.platform.svc:8081", "domain": "api"}}
+                }),
+            ),
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "p-cross-ok",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "r-cross-ok"}],
+                    "rateLimit": {"external": {"endpoint": "http://rls-shared.platform.svc.cluster.local:8081", "domain": "api"}}
+                }),
+            ),
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "p-group-empty",
+                json!({
+                    "targetRefs": [{"group": "", "kind": "HTTPRoute", "name": "r-group-empty"}],
+                    "concurrency": {"limit": 5, "key": "ip"}
+                }),
+            ),
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "p-bad-same-ns",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "r-bad-same-ns", "namespace": "app"}],
+                    "concurrency": {"limit": 5, "key": "ip"}
+                }),
+            ),
+            dyn_obj(
+                POLICY_KIND,
+                "app",
+                "p-cross-dos",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "r-victim", "namespace": "victim"}],
+                    "concurrency": {"limit": 5, "key": "ip"}
+                }),
+            ),
+        ],
+    );
+    let options = Options::for_test();
+    let mut updates = vec![];
+    let policies = Policies::build(&resources, &options, &mut updates);
+    let reason = |name: &str| {
+        updates
+            .iter()
+            .find(|u| u.object.name_any() == name)
+            .unwrap()
+            .status["ancestors"][0]["conditions"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(reason("p-cross-denied"), "Invalid");
+    assert!(apply_empty(&policies, ("app", "HTTPRoute", "r-cross-denied"), &options).is_err());
+
+    assert_eq!(reason("p-cross-ok"), "Accepted");
+    assert!(apply_empty(&policies, ("app", "HTTPRoute", "r-cross-ok"), &options).is_ok());
+
+    assert_eq!(reason("p-group-empty"), "Accepted");
+    let (settings, _, _) =
+        apply_empty(&policies, ("app", "HTTPRoute", "r-group-empty"), &options).unwrap();
+    assert_eq!(settings.traffic.concurrency.as_ref().unwrap().limit, 5);
+
+    // Same-namespace targetRef with disallowed `namespace` field MUST fail closed.
+    assert_eq!(reason("p-bad-same-ns"), "Invalid");
+    assert!(apply_empty(&policies, ("app", "HTTPRoute", "r-bad-same-ns"), &options).is_err());
+
+    // Cross-namespace targetRef MUST NOT claim/DoS victim namespace's route.
+    assert!(apply_empty(&policies, ("victim", "HTTPRoute", "r-victim"), &options).is_ok());
 }

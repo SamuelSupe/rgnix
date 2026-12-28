@@ -35,6 +35,9 @@
 {{- if and .Values.requireMultipleNodes (lt (int .Values.replicaCount) 2) }}
 {{- fail "requireMultipleNodes requires at least two replicas" }}
 {{- end }}
+{{- $dpServiceAccount := printf "%s-dataplane" .Release.Name }}
+{{- $watchNamespaces := default (list) .Values.watchNamespaces | uniq }}
+{{- $dpNamespaces := ternary $watchNamespaces (list .Release.Namespace) (gt (len $watchNamespaces) 0) }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -45,7 +48,17 @@ kind: ClusterRole
 metadata:
   name: {{ .Release.Namespace }}-{{ .Release.Name }}
 rules:
-  {{- if or (eq .Values.mode "gateway") (eq .Values.mode "operator") }}
+  {{- if eq .Values.mode "operator" }}
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status]
+    verbs: [get, patch]
+  {{- if not $watchNamespaces }}
+  {{- include "rgnix.operatorRbacRules" . | nindent 2 }}
+  {{- end }}
+  {{- else if eq .Values.mode "gateway" }}
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gatewayclasses]
     verbs: [get, list, watch]
@@ -55,18 +68,17 @@ rules:
   - apiGroups: [""]
     resources: [namespaces]
     verbs: [get, list, watch]
-  {{- if not .Values.watchNamespaces }}
+  {{- if not $watchNamespaces }}
   {{- include "rgnix.gatewayRbacRules" . | nindent 2 }}
-  {{- if eq .Values.mode "operator" }}
-  {{- include "rgnix.operatorRbacRules" . | nindent 2 }}
+  {{- include "rgnix.gatewayDataRbacRules" . | nindent 2 }}
   {{- end }}
-  {{- end }}
-  {{- end }}
+  {{- else }}
   - apiGroups: [networking.k8s.io]
     resources: [ingressclasses]
     verbs: [get, list, watch]
-  {{- if not .Values.watchNamespaces }}
+  {{- if not $watchNamespaces }}
   {{- include "rgnix.namespaceDataRbacRules" . | nindent 2 }}
+  {{- end }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -81,7 +93,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Release.Name }}
     namespace: {{ .Release.Namespace }}
-{{- range .Values.watchNamespaces }}
+{{- range $watchNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -89,13 +101,14 @@ metadata:
   name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-watch
   namespace: {{ . | quote }}
 rules:
-  {{- if or (eq $.Values.mode "gateway") (eq $.Values.mode "operator") }}
-  {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
   {{- if eq $.Values.mode "operator" }}
   {{- include "rgnix.operatorRbacRules" $ | nindent 2 }}
-  {{- end }}
-  {{- end }}
+  {{- else if eq $.Values.mode "gateway" }}
+  {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  {{- include "rgnix.gatewayDataRbacRules" $ | nindent 2 }}
+  {{- else }}
   {{- include "rgnix.namespaceDataRbacRules" $ | nindent 2 }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -111,6 +124,122 @@ subjects:
     name: {{ $.Release.Name }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
+{{- if eq .Values.mode "operator" }}
+{{- range $dpNamespaces }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $dpServiceAccount }}
+  namespace: {{ . | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Name }}-dataplane-leader
+  namespace: {{ . | quote }}
+rules:
+  {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs:
+      - get
+      - create
+      - update
+      - list
+      - delete
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-dataplane-leader
+  namespace: {{ . | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Name }}-dataplane-leader
+subjects:
+  - kind: ServiceAccount
+    name: {{ $dpServiceAccount }}
+    namespace: {{ . | quote }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-dataplane
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch]
+  {{- if not $watchNamespaces }}
+  {{- include "rgnix.gatewayRbacRules" . | nindent 2 }}
+  {{- include "rgnix.gatewayDataRbacRules" . | nindent 2 }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-dataplane
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-dataplane
+subjects:
+  {{- range $dpNamespaces }}
+  - kind: ServiceAccount
+    name: {{ $dpServiceAccount }}
+    namespace: {{ . | quote }}
+  {{- end }}
+{{- range $watchNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-dataplane-watch
+  namespace: {{ . | quote }}
+rules:
+  {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  {{- include "rgnix.gatewayDataRbacRules" $ | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-dataplane-watch
+  namespace: {{ . | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-dataplane-watch
+subjects:
+  {{- range $dpNamespaces }}
+  - kind: ServiceAccount
+    name: {{ $dpServiceAccount }}
+    namespace: {{ . | quote }}
+  {{- end }}
+{{- end }}
+{{- else }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -156,6 +285,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Release.Name }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 ---
 {{- if eq .Values.mode "ingress" }}
 apiVersion: networking.k8s.io/v1
@@ -272,11 +402,11 @@ spec:
             {{- if eq .Values.mode "operator" }}
             - operator
             - --data-plane-image={{ .Values.image.repository }}:{{ .Values.image.tag }}
-            - --service-account={{ .Release.Name }}
+            - --service-account={{ $dpServiceAccount }}
             - --replicas={{ .Values.replicaCount }}
             - --service-type={{ .Values.service.type }}
             - --admin-port={{ $adminContainerPort }}
-            {{- range .Values.watchNamespaces }}
+            {{- range $watchNamespaces }}
             - --watch-namespace={{ . }}
             {{- end }}
             {{- else }}
@@ -530,7 +660,7 @@ spec:
             - name: xdp-ban-socket
               mountPath: {{ $xdpBan.hostPath | quote }}
             {{- end }}
-            {{- if .Values.admission.enabled }}
+            {{- if and .Values.admission.enabled (ne .Values.mode "operator") }}
             - name: admission-tls
               mountPath: /etc/rgnix/admission
               readOnly: true
@@ -573,7 +703,7 @@ spec:
       volumes:
         - name: drain
           emptyDir: {}
-        {{- if .Values.admission.enabled }}
+        {{- if and .Values.admission.enabled (ne .Values.mode "operator") }}
         - name: admission-tls
           secret:
             secretName: {{ required "admission.tlsSecret is required" .Values.admission.tlsSecret | quote }}
@@ -729,7 +859,7 @@ spec:
       app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
-{{- if .Values.admission.enabled }}
+{{- if and .Values.admission.enabled (ne .Values.mode "operator") }}
 ---
 apiVersion: v1
 kind: Service
@@ -744,7 +874,7 @@ spec:
       port: 443
       targetPort: admission
 {{- end }}
-{{- if and .Values.admission.enabled .Values.admission.register }}
+{{- if and .Values.admission.enabled .Values.admission.register (ne .Values.mode "operator") }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration

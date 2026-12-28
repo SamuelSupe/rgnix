@@ -670,9 +670,7 @@ fn build(
                     );
                 }
 
-                if tenant_policy.is_some()
-                    && let Some(ext) = &settings.traffic.external_rate
-                {
+                if let Some(ext) = &settings.traffic.external_rate {
                     ext.validate_kubernetes_namespace(&ns)?;
                 }
                 policy::apply_resources(&mut settings, &policy_values, &resources, &backends, &ns)?;
@@ -934,8 +932,7 @@ fn build(
             if let Some(accepted) = history.accepted.get(&uid) {
                 settings.body_policy = accepted.body_policy;
             }
-            if tenant_policy.is_some()
-                && let Some(ext) = &settings.traffic.external_rate
+            if let Some(ext) = &settings.traffic.external_rate
                 && let Err(error) = ext.validate_kubernetes_namespace(&ns)
             {
                 invalid = true;
@@ -1044,7 +1041,7 @@ fn build(
                     (None, Vec::new())
                 }
             };
-            if traffic_policy.as_ref().is_some_and(|p| p.mirror.is_some())
+            if traffic_policy.as_ref().is_some_and(|p| p.has_mirrors())
                 && quota.is_some_and(|q| !q.allow_mirroring)
             {
                 invalid = true;
@@ -1529,4 +1526,159 @@ pub(crate) fn service_backend(
             .err()
             .map(|e| format!("{}: {e:#}", backend_alias(reference))),
     )
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_ingress_resources(ns: &str, annotations: serde_json::Value) -> Resources {
+        let class: IngressClass = serde_json::from_value(json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IngressClass",
+            "metadata": {"name": "rgnix"},
+            "spec": {"controller": CONTROLLER}
+        }))
+        .unwrap();
+        let ing: Ingress = serde_json::from_value(json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "Ingress",
+            "metadata": {"name": "web", "namespace": ns, "uid": "ing-1", "annotations": annotations},
+            "spec": {
+                "ingressClassName": "rgnix",
+                "rules": [{
+                    "host": "web.example.test",
+                    "http": {
+                        "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": {"service": {"name": "app", "port": {"number": 80}}}
+                        }]
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let svc: Service = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "app", "namespace": ns, "uid": "svc-1"},
+            "spec": {"ports": [{"port": 80, "targetPort": 8080}]}
+        }))
+        .unwrap();
+        let shadow_svc: Service = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "shadow", "namespace": ns, "uid": "svc-2"},
+            "spec": {"ports": [{"port": 80, "targetPort": 8080}]}
+        }))
+        .unwrap();
+        let slice: EndpointSlice = serde_json::from_value(json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {"name": "app-1", "namespace": ns, "labels": {"kubernetes.io/service-name": "app"}},
+            "addressType": "IPv4",
+            "endpoints": [{"addresses": ["10.0.0.10"], "conditions": {"ready": true}}],
+            "ports": [{"port": 8080, "protocol": "TCP"}]
+        }))
+        .unwrap();
+        let shadow_slice: EndpointSlice = serde_json::from_value(json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {"name": "shadow-1", "namespace": ns, "labels": {"kubernetes.io/service-name": "shadow"}},
+            "addressType": "IPv4",
+            "endpoints": [{"addresses": ["10.0.0.11"], "conditions": {"ready": true}}],
+            "ports": [{"port": 8080, "protocol": "TCP"}]
+        }))
+        .unwrap();
+        Resources {
+            ingresses: vec![Arc::new(ing)],
+            classes: vec![Arc::new(class)],
+            services: vec![Arc::new(svc), Arc::new(shadow_svc)],
+            slices: vec![Arc::new(slice), Arc::new(shadow_slice)],
+            secrets: vec![],
+            maps: vec![],
+        }
+    }
+
+    #[test]
+    fn ingress_forbids_plural_mirrors_when_allow_mirroring_false() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener::for_test(
+            "127.0.0.1:18080",
+            false,
+        )]));
+        let mut tp = crate::tenancy::Policy::default();
+        tp.namespaces.insert(
+            "app".into(),
+            crate::tenancy::Quota {
+                allow_mirroring: false,
+                ..Default::default()
+            },
+        );
+        shared
+            .controls
+            .active
+            .store(Arc::new(crate::controls::State {
+                credentials: Default::default(),
+                tenant_policy: Some(tp),
+                digest: "no-mirror".into(),
+                metrics: Default::default(),
+            }));
+        let res = test_ingress_resources(
+            "app",
+            json!({
+                "rgnix.io/traffic-policy": r#"{"revision":"v1","backends":[{"service":"app:80","weight":100}],"mirrors":[{"service":"shadow:80","percent":50,"max_body_bytes":4096,"timeout_ms":500}]}"#
+            }),
+        );
+        let (_, diags) = preview_build_for_test(&shared, &Options::for_test(), res).unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|(r, m)| *r == "NamespaceQuota" && m.contains("mirroring")),
+            "plural mirrors must be rejected when allow_mirroring=false: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn ingress_external_rate_limit_enforces_same_namespace_and_strict_dns_without_tenant_policy() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener::for_test(
+            "127.0.0.1:18080",
+            false,
+        )]));
+        // Cross-namespace target rejected even when tenant_policy is None.
+        let cross_res = test_ingress_resources(
+            "app",
+            json!({"rgnix.io/external-rate-limit": "http://rls.other.svc:8081 domain=api"}),
+        );
+        let (_, diags_cross) =
+            preview_build_for_test(&shared, &Options::for_test(), cross_res).unwrap();
+        assert!(
+            !diags_cross.is_empty(),
+            "cross-namespace external-rate-limit must be rejected on Ingress"
+        );
+
+        // External spoofed DNS target rejected.
+        let ext_res = test_ingress_resources(
+            "app",
+            json!({"rgnix.io/external-rate-limit": "http://evil.app.svc.attacker.com:8081 domain=api"}),
+        );
+        let (_, diags_ext) =
+            preview_build_for_test(&shared, &Options::for_test(), ext_res).unwrap();
+        assert!(
+            !diags_ext.is_empty(),
+            "spoofed external DNS external-rate-limit must be rejected on Ingress"
+        );
+
+        // Same-namespace K8s Service DNS accepted.
+        let ok_res = test_ingress_resources(
+            "app",
+            json!({"rgnix.io/external-rate-limit": "http://rls.app.svc.cluster.local:8081 domain=api"}),
+        );
+        let (_, diags_ok) = preview_build_for_test(&shared, &Options::for_test(), ok_res).unwrap();
+        assert!(
+            diags_ok.is_empty(),
+            "same-namespace K8s Service DNS must be accepted: {diags_ok:?}"
+        );
+    }
 }

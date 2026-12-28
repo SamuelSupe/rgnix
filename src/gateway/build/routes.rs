@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use kube::{ResourceExt, core::DynamicObject as Dyn};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::*, sync::Arc};
-type Counts = BTreeMap<String, (usize, usize, BTreeSet<String>)>;
+pub(super) type Counts = BTreeMap<String, (usize, usize, BTreeSet<String>)>;
 type Compiled = Vec<Vec<(spec::Match, PathMatch, routes::Policy)>>;
 type RouteSett = (
     Settings,
@@ -52,6 +52,7 @@ pub(super) struct RouteBuildOutputs {
     pub active_namespaces: BTreeSet<String>,
     pub policy_observations: PolicyObservations,
     pub next_routes: TypedEntries<RouteSpec>,
+    pub counts: Counts,
 }
 fn eff_hosts(
     c: &RouteBuildContext<'_>,
@@ -287,6 +288,7 @@ pub(super) fn process_routes(
             };
             let prot = ps_spec.is_some()
                 || ctx.route_policies.targets_route(&ns, kind, &rname)
+                || ctx.security_policies.targets_route(&ns, kind, &rname)
                 || object.annotations().keys().any(auth_an);
             if prot && within_quota(quota, &counts, &ns, &spec, ctx.active.len()) {
                 let ok_r = spec.rules.iter().all(|r| {
@@ -358,10 +360,27 @@ pub(super) fn process_routes(
                 (ctx.dependencies, ctx.backend_index),
                 ctx.options,
             )?;
-            if tenants.is_some()
-                && let Some(ext) = &settings.traffic.external_rate
-            {
-                ext.validate_kubernetes_namespace(&ns)?;
+            if let Some(ext) = &settings.traffic.external_rate {
+                if tenants.is_some() {
+                    ext.validate_kubernetes_namespace(&ns)?;
+                } else {
+                    let from_policy = ctx.route_policies.has_external_rate(&ns, kind, &rname);
+                    ext.validate_kubernetes_with_grant(&ns, |tns, svc| {
+                        if from_policy {
+                            permitted_from_group(
+                                ctx.resources,
+                                route_policy::POLICY_GROUP,
+                                &ns,
+                                route_policy::POLICY_KIND,
+                                tns,
+                                "Service",
+                                svc,
+                            )
+                        } else {
+                            permitted(ctx.resources, &ns, kind, tns, "Service", svc)
+                        }
+                    })?;
+                }
             }
             crate::ingress::policy::bind_controller_storage(
                 &mut settings,
@@ -534,7 +553,7 @@ pub(super) fn process_routes(
         }
         let (mut p_sts, mut prog_l) = (Vec::with_capacity(parents.len()), BTreeSet::new());
         let (mut pol_prog, mut any_fail, mut rb_reason) = (false, false, None::<String>);
-        for parent in parents {
+        for parent in &parents {
             let (mut acc, mut res_ok, mut r_ref) = (false, true, "ResolvedRefs");
             let (mut rs, mut ms) = ("NoMatchingParent", String::from("No matching listener"));
             if let Some((spec, compiled, script, (settings, bopts, btls, pcfg), traffic)) = plan {
@@ -807,11 +826,17 @@ pub(super) fn process_routes(
         }
         updates.push(Update::new(kind, object, json!({"parents": p_sts})));
     }
+    let active_namespaces = counts.keys().cloned().collect();
     RouteBuildOutputs {
         domains,
         live_scripts,
-        active_namespaces: counts.into_keys().collect(),
+        active_namespaces,
         policy_observations,
         next_routes,
+        counts: if tenants.is_some() {
+            counts
+        } else {
+            Counts::new()
+        },
     }
 }

@@ -401,6 +401,7 @@ pub(crate) fn build(
     };
     let budget_replicas = next_peers.3;
 
+    let controls = shared.controls.active.load_full();
     let has_l7 = !objects(resources, "HTTPRoute").is_empty()
         || !objects(resources, "GRPCRoute").is_empty()
         || !objects(resources, "BackendTLSPolicy").is_empty()
@@ -408,12 +409,13 @@ pub(crate) fn build(
         || !objects(resources, super::security_policy::SECURITY_POLICY_KIND).is_empty();
     let mut l4_steady = std::mem::take(&mut history.typed.l4_steady);
     let prev_l4_routes = std::mem::take(&mut history.typed.l4_routes);
+    let empty_counts = routes::Counts::new();
 
     if !has_l7
         && !prepared_gw.3.2.is_empty()
         && l4::try_reuse_steady(
             &l4_steady,
-            (&prepared_gw, resources, options),
+            (&prepared_gw, resources, options, &controls, &empty_counts),
             (None, &mut snapshot, &mut updates),
         )
     {
@@ -491,7 +493,6 @@ pub(crate) fn build(
         &prev_security_policies,
         &mut next_security_policies,
     );
-    let controls = shared.controls.active.load_full();
     let route_ctx = RouteBuildContext {
         resources,
         options,
@@ -512,18 +513,26 @@ pub(crate) fn build(
     let next_l4_routes = if !prepared_gw.3.2.is_empty() {
         if l4::try_reuse_steady(
             &l4_steady,
-            (&prepared_gw, resources, options),
+            (
+                &prepared_gw,
+                resources,
+                options,
+                &controls,
+                &route_out.counts,
+            ),
             (Some(&mut route_out.domains), &mut snapshot, &mut updates),
         ) {
             prev_l4_routes
         } else {
-            let l4_ctx = (
-                resources,
-                options,
-                &prepared_gw,
-                &backend_index,
-                ts.as_str(),
-            );
+            let l4_ctx = l4::L4Ctx {
+                res: resources,
+                opt: options,
+                pg: &prepared_gw,
+                bidx: &backend_index,
+                controls: &controls,
+                seed_counts: &route_out.counts,
+                ts: ts.as_str(),
+            };
             l4::process_l4_routes(
                 &l4_ctx,
                 &prev_l4_routes,

@@ -112,7 +112,7 @@ impl ExternalRateLimit {
         }
         Ok(out)
     }
-    fn check_k8s(&self, ns: Option<&str>) -> Result<()> {
+    fn parse_k8s_service_dns(dom: &str) -> Result<(String, String)> {
         const BLK: &[&str] = &[
             "localhost",
             "metadata",
@@ -120,30 +120,62 @@ impl ExternalRateLimit {
             "metadata.google.internal",
             "instance-data",
         ];
+        let low = dom.trim_end_matches('.').to_ascii_lowercase();
+        ensure!(
+            !BLK.contains(&low.as_str()),
+            "endpoint `{dom}` is forbidden in Kubernetes"
+        );
+        let labels: Vec<&str> = low.split('.').collect();
+        let (svc, target_ns) = match labels.as_slice() {
+            [svc, ns] | [svc, ns, "svc"] | [svc, ns, "svc", "cluster", "local"] => (*svc, *ns),
+            _ => bail!(
+                "Kubernetes endpoint `{dom}` must use Service DNS (<service>.<namespace>[.svc[.cluster.local]])"
+            ),
+        };
+        ensure!(
+            crate::tenancy::namespace_name(svc) && crate::tenancy::namespace_name(target_ns),
+            "Kubernetes endpoint `{dom}` has invalid Service or namespace label"
+        );
+        let forbidden = target_ns == "localhost"
+            || svc == "localhost"
+            || target_ns == "kube-system"
+            || (svc == "kubernetes" && target_ns == "default");
+        ensure!(!forbidden, "endpoint `{dom}` is forbidden in Kubernetes");
+        Ok((svc.to_owned(), target_ns.to_owned()))
+    }
+    fn check_k8s(
+        &self,
+        ns: Option<&str>,
+        mut allow_cross_ns: impl FnMut(&str, &str) -> bool,
+    ) -> Result<()> {
         for (_, u) in self.parse_endpoint_urls()? {
             let Some(url::Host::Domain(dom)) = u.host() else {
                 bail!("Kubernetes endpoint must use DNS Service hostname");
             };
-            let low = dom.trim_end_matches('.').to_ascii_lowercase();
-            let l: Vec<&str> = low.split('.').collect();
-            ensure!(l.len() >= 2 && !l.contains(&"pod"), "bad Service DNS");
-            let in_ns = |n: &str| (l.len() == 2 && l[1] == n) || l.get(1..=2) == Some(&[n, "svc"]);
-            let api = low == "kubernetes.default" || low == "kubernetes.default.svc";
-            let bad = BLK.contains(&low.as_str())
-                || low.ends_with(".localhost")
-                || in_ns("kube-system")
-                || api
-                || low.starts_with("kubernetes.default.svc.");
-            ensure!(!bad, "endpoint `{dom}` is forbidden in Kubernetes");
-            ensure!(ns.is_none_or(in_ns), "endpoint `{dom}` crosses namespace");
+            let (svc, target_ns) = Self::parse_k8s_service_dns(dom)?;
+            if let Some(owner_ns) = ns
+                && target_ns != owner_ns
+            {
+                ensure!(
+                    allow_cross_ns(&target_ns, &svc),
+                    "endpoint `{dom}` crosses namespace `{owner_ns}` without ReferenceGrant"
+                );
+            }
         }
         Ok(())
     }
     pub fn validate_kubernetes(&self) -> Result<()> {
-        self.check_k8s(None)
+        self.check_k8s(None, |_, _| false)
     }
     pub fn validate_kubernetes_namespace(&self, ns: &str) -> Result<()> {
-        self.check_k8s(Some(ns))
+        self.check_k8s(Some(ns), |_, _| false)
+    }
+    pub fn validate_kubernetes_with_grant(
+        &self,
+        ns: &str,
+        allow_cross_ns: impl FnMut(&str, &str) -> bool,
+    ) -> Result<()> {
+        self.check_k8s(Some(ns), allow_cross_ns)
     }
     pub fn validate(&self) -> Result<()> {
         let uris = self.endpoints()?;
@@ -1451,5 +1483,64 @@ mod tests {
             );
         }
         drop(permits);
+    }
+
+    #[test]
+    fn external_rate_limit_k8s_dns_enforces_strict_service_grammar_and_namespace_isolation() {
+        let mk = |ep: &str| ExternalRateLimit {
+            endpoint: ep.into(),
+            domain: "api".into(),
+            timeout: Duration::from_millis(50),
+            failure: FailureMode::Closed,
+            key: Key::Ip,
+            descriptor_key: "client_ip".into(),
+            headers_passthrough: false,
+            ca_pem: None,
+        };
+        for ok in [
+            "http://rls.app:8081",
+            "http://rls.app.svc:8081",
+            "http://rls.app.svc.cluster.local:8081",
+            "https://rls.app.svc.cluster.local.:8443",
+        ] {
+            mk(ok)
+                .validate_kubernetes_namespace("app")
+                .unwrap_or_else(|e| panic!("expected valid K8s Service DNS {ok}: {e:#}"));
+        }
+        for bad in [
+            "http://evil.app.svc.attacker.com:8081",
+            "https://attacker.example.com:443",
+            "http://rls.app.pod.cluster.local:8081",
+            "http://metadata.goog:80",
+            "http://metadata.google.internal:80",
+            "http://foo.localhost:8081",
+            "http://localhost.app:8081",
+            "http://169.254.169.254:80",
+            "http://svc.kube-system.svc:8081",
+            "http://svc.kube-system:8081",
+            "http://kubernetes.default:443",
+            "http://kubernetes.default.svc:443",
+            "http://kubernetes.default.svc.cluster.local:443",
+            "http://rls.app.svc.other.local:8081",
+        ] {
+            assert!(
+                mk(bad).validate_kubernetes().is_err(),
+                "expected forbidden/invalid K8s endpoint: {bad}"
+            );
+            assert!(
+                mk(bad).validate_kubernetes_namespace("app").is_err(),
+                "expected forbidden/invalid namespaced K8s endpoint: {bad}"
+            );
+        }
+        let cross = mk("http://rls.platform.svc.cluster.local:8081");
+        assert!(cross.validate_kubernetes_namespace("app").is_err());
+        assert!(
+            cross
+                .validate_kubernetes_with_grant("app", |_, _| false)
+                .is_err()
+        );
+        cross
+            .validate_kubernetes_with_grant("app", |ns, svc| ns == "platform" && svc == "rls")
+            .unwrap();
     }
 }

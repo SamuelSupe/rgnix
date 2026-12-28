@@ -134,6 +134,17 @@ impl LabelKey {
         }
     }
 
+    fn with_labels<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        match self {
+            Self::One(a) => f(&[a.as_str()]),
+            Self::Two(a, b) => f(&[a.as_str(), b.as_str()]),
+            Self::Many(items) => {
+                let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+                f(&refs)
+            }
+        }
+    }
+
     fn push_label_pairs(&self, names: &[String], pairs: &mut Vec<proto::LabelPair>) {
         let mut push = |name: &String, value: &String| {
             let mut lp = proto::LabelPair::default();
@@ -375,6 +386,50 @@ impl<S> ShardedMap<S> {
         shards
     }
 
+    fn retain(&self, mut keep: impl FnMut(&[&str]) -> bool) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.entries.load();
+        if current.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut next = HashMap::with_capacity_and_hasher(current.len(), IdentityBuildHasher);
+        for (&h, bucket) in current.iter() {
+            match bucket {
+                Bucket::Single(k, v) => {
+                    if k.with_labels(|ls| keep(ls)) {
+                        next.insert(h, Bucket::Single(k.clone(), v.clone()));
+                    } else {
+                        changed = true;
+                    }
+                }
+                Bucket::Collision(list) => {
+                    let kept: Vec<_> = list
+                        .iter()
+                        .filter(|(k, _)| k.with_labels(|ls| keep(ls)))
+                        .cloned()
+                        .collect();
+                    if kept.len() != list.len() {
+                        changed = true;
+                    }
+                    match kept.len() {
+                        0 => {}
+                        1 => {
+                            let (k, v) = kept.into_iter().next().unwrap();
+                            next.insert(h, Bucket::Single(k, v));
+                        }
+                        _ => {
+                            next.insert(h, Bucket::Collision(kept));
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.entries.store(Arc::new(next));
+        }
+    }
+
     fn collect_family(
         &self,
         ty: MetricType,
@@ -456,6 +511,10 @@ impl CounterVec {
         self.inner.with_shard(labels, CounterShard::new, |s| {
             s.0.fetch_add(1, Ordering::Relaxed);
         });
+    }
+
+    pub(crate) fn retain(&self, keep: impl FnMut(&[&str]) -> bool) {
+        self.inner.retain(keep);
     }
 }
 
@@ -917,6 +976,10 @@ impl HistogramVec {
                 core.observe(value);
             },
         );
+    }
+
+    pub(crate) fn retain(&self, keep: impl FnMut(&[&str]) -> bool) {
+        self.inner.map.retain(keep);
     }
 }
 

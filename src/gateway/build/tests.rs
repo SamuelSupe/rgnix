@@ -1168,3 +1168,437 @@ fn gateway_supports_frontend_mtls_l4_tlsroute_tcproute_and_multiple_mirrors() {
     assert_eq!(l_statuses[2]["attachedRoutes"], 1);
     assert_eq!(l_statuses[3]["attachedRoutes"], 1);
 }
+
+#[test]
+fn security_policy_group_empty_and_invalid_target_ref_and_shadow_route_fail_closed() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-sp"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    r.insert("Service".into(), vec![service("app", "api", 8080)]);
+    r.insert(
+        "EndpointSlice".into(),
+        vec![endpoint_slice("app", "api", "10.0.0.10", 8080)],
+    );
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            http_route(
+                "app",
+                "rt-group-empty",
+                "uid-ge",
+                None,
+                json!([{"matches": [{"path": {"type": "PathPrefix", "value": "/ge"}}], "backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+            http_route(
+                "app",
+                "rt-bad-ref",
+                "uid-br",
+                None,
+                json!([{"matches": [{"path": {"type": "PathPrefix", "value": "/bad"}}], "backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+            http_route(
+                "app",
+                "rt-broken-script",
+                "uid-bs",
+                Some(json!({"rgnix.io/script": "missing-cm/missing.rgl"})),
+                json!([{"matches": [{"path": {"type": "PathPrefix", "value": "/admin"}}], "backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+        ],
+    );
+    r.insert(
+        crate::gateway::security_policy::SECURITY_POLICY_KIND.into(),
+        vec![
+            dyn_spec(
+                crate::gateway::security_policy::SECURITY_POLICY_API_VERSION,
+                crate::gateway::security_policy::SECURITY_POLICY_KIND,
+                "app",
+                "sp-group-empty",
+                json!({
+                    "targetRefs": [{"group": "", "kind": "HTTPRoute", "name": "rt-group-empty"}],
+                    "mode": "enforce"
+                }),
+            ),
+            dyn_spec(
+                crate::gateway::security_policy::SECURITY_POLICY_API_VERSION,
+                crate::gateway::security_policy::SECURITY_POLICY_KIND,
+                "app",
+                "sp-bad-section",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "rt-bad-ref", "sectionName": "http"}],
+                    "mode": "enforce"
+                }),
+            ),
+            dyn_spec(
+                crate::gateway::security_policy::SECURITY_POLICY_API_VERSION,
+                crate::gateway::security_policy::SECURITY_POLICY_KIND,
+                "app",
+                "sp-admin",
+                json!({
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "rt-broken-script"}],
+                    "mode": "enforce"
+                }),
+            ),
+        ],
+    );
+
+    let (b, _) = build(&r, &opts, &shared, History::default());
+    let entries = &b.snapshot.gateway.as_ref().unwrap().listeners[0].entries;
+
+    // 1. `group: ""` must be accepted and enforce SecurityPolicy.
+    let ge_entry = entries
+        .iter()
+        .find(|e| e.route_id.starts_with("app/rt-group-empty:"))
+        .expect("rt-group-empty programmed");
+    assert!(
+        ge_entry.route.settings.defense.is_some(),
+        "SecurityPolicy with group: \"\" must attach defense"
+    );
+
+    // 2. Invalid targetRef (`sectionName` set) must fail closed, not open.
+    let br_entry = entries
+        .iter()
+        .find(|e| e.route_id.starts_with("app/rt-bad-ref:"))
+        .expect("rt-bad-ref shadow entry programmed");
+    let br_backends = &br_entry.route.settings.gateway.as_ref().unwrap().backends;
+    assert!(
+        br_backends.iter().all(|(k, _)| k.is_none()),
+        "invalid SecurityPolicy targetRef must fail closed with no upstream backend"
+    );
+
+    // 3. Route protected solely by SecurityPolicy whose script fails to resolve MUST still install a fail-closed shadow route.
+    let bs_entry = entries
+        .iter()
+        .find(|e| e.route_id.starts_with("app/rt-broken-script:"))
+        .expect("SecurityPolicy-protected route with broken script must install fail-closed shadow route");
+    let bs_backends = &bs_entry.route.settings.gateway.as_ref().unwrap().backends;
+    assert!(
+        bs_backends.iter().all(|(k, _)| k.is_none()),
+        "shadow route must fail closed"
+    );
+}
+
+#[test]
+fn gateway_tenancy_isolates_l7_first_claim_and_l4_routes_and_invalidates_l4_cache() {
+    let mut init = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:18080", false)]);
+    init.l4_ports.insert(
+        (crate::proxy::l4::L4Mode::TlsPassthrough, 8443),
+        "127.0.0.1:19443".parse().unwrap(),
+    );
+    init.l4_ports.insert(
+        (crate::proxy::l4::L4Mode::Tcp, 5432),
+        "127.0.0.1:15432".parse().unwrap(),
+    );
+    let shared = Shared::for_test(init);
+    let opts = test_opts(Default::default());
+
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-ten"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [
+                    {"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}},
+                    {"name": "tls-pass", "protocol": "TLS", "port": 8443, "tls": {"mode": "Passthrough"}, "allowedRoutes": {"namespaces": {"from": "All"}}},
+                    {"name": "tcp-db", "protocol": "TCP", "port": 5432, "allowedRoutes": {"namespaces": {"from": "All"}}}
+                ]
+            }
+        }))],
+    );
+    for ns in ["team-a", "team-b", "rogue"] {
+        r.insert(
+            "Service".into(),
+            [
+                r.objects("Service").to_vec(),
+                vec![
+                    service(ns, "svc", 8080),
+                    service(ns, "tls-svc", 8443),
+                    service(ns, "tcp-svc", 5432),
+                ],
+            ]
+            .concat(),
+        );
+        r.insert(
+            "EndpointSlice".into(),
+            [
+                r.objects("EndpointSlice").to_vec(),
+                vec![
+                    endpoint_slice(ns, "svc", "10.0.0.10", 8080),
+                    endpoint_slice(ns, "tls-svc", "10.0.0.11", 8443),
+                    endpoint_slice(ns, "tcp-svc", "10.0.0.12", 5432),
+                ],
+            ]
+            .concat(),
+        );
+    }
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "a-shop", "namespace": "team-a", "uid": "u-a1", "creationTimestamp": "2026-01-01T00:00:00Z"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                    "hostnames": ["shop.example.com"],
+                    "rules": [{"backendRefs": [{"name": "svc", "port": 8080}]}]
+                }
+            })),
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "b-hijack", "namespace": "team-b", "uid": "u-b1", "creationTimestamp": "2026-01-02T00:00:00Z"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                    "hostnames": ["shop.example.com"],
+                    "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/login"}}], "backendRefs": [{"name": "svc", "port": 8080}]}]
+                }
+            })),
+        ],
+    );
+    r.insert(
+        "TLSRoute".into(),
+        vec![
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+                "kind": "TLSRoute",
+                "metadata": {"name": "a-db", "namespace": "team-a", "uid": "u-t1", "creationTimestamp": "2026-01-01T00:00:00Z"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "tls-pass"}],
+                    "hostnames": ["db.example.com"],
+                    "rules": [{"backendRefs": [{"name": "tls-svc", "port": 8443}]}]
+                }
+            })),
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+                "kind": "TLSRoute",
+                "metadata": {"name": "b-db-hijack", "namespace": "team-b", "uid": "u-t2", "creationTimestamp": "2026-01-02T00:00:00Z"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "tls-pass"}],
+                    "hostnames": ["db.example.com"],
+                    "rules": [{"backendRefs": [{"name": "tls-svc", "port": 8443}]}]
+                }
+            })),
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+                "kind": "TLSRoute",
+                "metadata": {"name": "rogue-tls", "namespace": "rogue", "uid": "u-t3", "creationTimestamp": "2026-01-03T00:00:00Z"},
+                "spec": {
+                    "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "tls-pass"}],
+                    "hostnames": ["rogue.example.com"],
+                    "rules": [{"backendRefs": [{"name": "tls-svc", "port": 8443}]}]
+                }
+            })),
+        ],
+    );
+    r.insert(
+        "TCPRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": "TCPRoute",
+            "metadata": {"name": "rogue-tcp", "namespace": "rogue", "uid": "u-tcp1"},
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "tcp-db"}],
+                "rules": [{"backendRefs": [{"name": "tcp-svc", "port": 5432}]}]
+            }
+        }))],
+    );
+
+    // Build 1 (no tenant policy): rogue TLS/TCP routes are accepted and cached in L4Steady.
+    let (b1, hist) = build(&r, &opts, &shared, History::default());
+    assert!(
+        b1.snapshot
+            .l4
+            .match_tls("127.0.0.1:19443".parse().unwrap(), "rogue.example.com")
+            .is_some()
+    );
+    assert!(
+        b1.snapshot
+            .l4
+            .match_tcp("127.0.0.1:15432".parse().unwrap())
+            .is_some()
+    );
+
+    // Enable TenantPolicy (team-a + team-b allowed; rogue denied; explicit domain grant for shop.example.com to team-a only,
+    // and check first-claim SNI ownership + quota + controls.digest cache invalidation on L4 routes).
+    let mut tp = crate::tenancy::Policy::default();
+    tp.namespaces.insert("team-a".into(), Default::default());
+    tp.namespaces.insert(
+        "team-b".into(),
+        crate::tenancy::Quota {
+            max_ingresses: 1,
+            max_routes: 1,
+            max_backends: 1,
+            ..Default::default()
+        },
+    );
+    shared
+        .controls
+        .active
+        .store(Arc::new(crate::controls::State {
+            credentials: Default::default(),
+            tenant_policy: Some(tp.clone()),
+            digest: "tenancy-v2".into(),
+            metrics: Default::default(),
+        }));
+
+    // Build 2 (warm History): L4Steady must invalidate on controls.digest change!
+    let (b2, hist2) = build(&r, &opts, &shared, hist);
+    assert!(
+        b2.snapshot
+            .l4
+            .match_tls("127.0.0.1:19443".parse().unwrap(), "db.example.com")
+            .is_some_and(|m| m.id.starts_with("team-a/a-db:")),
+        "team-a first-claim TLSRoute must own db.example.com"
+    );
+    let b_tls_status = b2
+        .updates
+        .iter()
+        .find(|u| u.kind == "TLSRoute" && u.object.name_any() == "b-db-hijack")
+        .unwrap();
+    assert_eq!(
+        b_tls_status.status["parents"][0]["conditions"][0]["status"],
+        "False"
+    );
+    assert!(
+        b2.snapshot
+            .l4
+            .match_tls("127.0.0.1:19443".parse().unwrap(), "rogue.example.com")
+            .is_none(),
+        "denied namespace rogue TLSRoute must be evicted on tenant policy reload"
+    );
+    assert!(
+        b2.snapshot
+            .l4
+            .match_tcp("127.0.0.1:15432".parse().unwrap())
+            .is_none(),
+        "denied namespace rogue TCPRoute must be evicted on tenant policy reload"
+    );
+
+    // Build 3: explicit domain grants isolate BOTH L7 (shop.example.com) and L4 TLSRoute (db.example.com).
+    tp.domains = Some(crate::tenancy::domains::Domains(BTreeMap::from([
+        (
+            "shop.example.com".into(),
+            BTreeSet::from(["team-a".to_owned()]),
+        ),
+        (
+            "db.example.com".into(),
+            BTreeSet::from(["team-a".to_owned()]),
+        ),
+    ])));
+    shared
+        .controls
+        .active
+        .store(Arc::new(crate::controls::State {
+            credentials: Default::default(),
+            tenant_policy: Some(tp),
+            digest: "tenancy-v3".into(),
+            metrics: Default::default(),
+        }));
+    let (b3, _) = build(&r, &opts, &shared, hist2);
+    let entries = &b3.snapshot.gateway.as_ref().unwrap().listeners[0].entries;
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.route_id.starts_with("team-a/a-shop:")),
+        "team-a HTTPRoute must be programmed when granted shop.example.com"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.route_id.starts_with("team-b/b-hijack:")),
+        "team-b must NOT hijack shop.example.com when domain grant authorizes team-a only"
+    );
+    assert!(
+        b3.snapshot
+            .l4
+            .match_tls("127.0.0.1:19443".parse().unwrap(), "db.example.com")
+            .is_some_and(|m| m.id.starts_with("team-a/a-db:")),
+        "team-a TLSRoute must remain programmed under explicit domain grants"
+    );
+}
+
+#[test]
+fn gateway_external_rate_limit_annotation_requires_same_ns_or_reference_grant() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-rls"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    r.insert("Service".into(), vec![service("app", "api", 8080)]);
+    r.insert(
+        "EndpointSlice".into(),
+        vec![endpoint_slice("app", "api", "10.0.0.10", 8080)],
+    );
+    r.insert(
+        "HTTPRoute".into(),
+        vec![http_route(
+            "app",
+            "api",
+            "uid-rls",
+            Some(
+                json!({"rgnix.io/external-rate-limit": "http://rls.platform.svc:8081 domain=api"}),
+            ),
+            json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+        )],
+    );
+
+    // Without ReferenceGrant (and even with tenant_policy = None), cross-ns RLS must be rejected.
+    let (b1, _) = build(&r, &opts, &shared, History::default());
+    let st1 = b1
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "api")
+        .unwrap();
+    assert_eq!(st1.status["parents"][0]["conditions"][0]["status"], "False");
+
+    // With ReferenceGrant authorizing HTTPRoute in app -> Service/rls in platform, accepted.
+    r.insert(
+        "ReferenceGrant".into(),
+        vec![dyn_spec(
+            "gateway.networking.k8s.io/v1beta1",
+            "ReferenceGrant",
+            "platform",
+            "allow-rls-route",
+            json!({
+                "from": [{"group": GROUP, "kind": "HTTPRoute", "namespace": "app"}],
+                "to": [{"group": "", "kind": "Service", "name": "rls"}]
+            }),
+        )],
+    );
+    let (b2, _) = build(&r, &opts, &shared, History::default());
+    let st2 = b2
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "api")
+        .unwrap();
+    assert_eq!(st2.status["parents"][0]["conditions"][0]["status"], "True");
+}

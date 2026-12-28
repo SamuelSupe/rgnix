@@ -223,7 +223,6 @@ pub fn check_gateway(
 }
 
 /// Records validated Gateway host ownership after a route is programmed.
-#[cfg(test)]
 pub fn commit_gateway(
     namespace: &str,
     names: BTreeSet<String>,

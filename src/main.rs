@@ -144,7 +144,7 @@ enum Command {
         /// ServiceAccount name attached to provisioned data-plane Pods.
         #[arg(
             long,
-            default_value = "rgnix",
+            default_value = "rgnix-dataplane",
             env = "RGNIX_DATA_PLANE_SERVICE_ACCOUNT"
         )]
         service_account: String,
@@ -632,7 +632,26 @@ fn main() -> Result<()> {
             rt.block_on(async move {
                 let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
+                    #[cfg(unix)]
+                    {
+                        match tokio::signal::unix::signal(
+                            tokio::signal::unix::SignalKind::terminate(),
+                        ) {
+                            Ok(mut term) => {
+                                tokio::select! {
+                                    _ = tokio::signal::ctrl_c() => {}
+                                    _ = term.recv() => {}
+                                }
+                            }
+                            Err(_) => {
+                                let _ = tokio::signal::ctrl_c().await;
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
                     let _ = shut_tx.send(true);
                 });
                 rgnix::gateway::operator::run(opts, shut_rx).await

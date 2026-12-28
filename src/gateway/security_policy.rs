@@ -300,13 +300,16 @@ impl Policies {
                         .into_iter()
                         .flatten()
                     {
-                        let grp = target["group"].as_str().unwrap_or(GROUP);
+                        let grp = super::references::target_group_val(target);
                         let kind = target["kind"].as_str().unwrap_or("");
                         let name = target["name"].as_str().unwrap_or("");
+                        let same_ns = target
+                            .get("namespace")
+                            .is_none_or(|v| v.is_null() || v.as_str() == Some(ns));
                         if grp != GROUP
                             || !matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
                             || name.is_empty()
-                            || !super::references::is_same_ns_route_target(target)
+                            || !same_ns
                         {
                             continue;
                         }
@@ -382,7 +385,7 @@ impl Policies {
                 );
                 continue;
             };
-            let grp = t.group.as_deref().unwrap_or(GROUP);
+            let grp = super::references::target_group(t.group.as_deref());
             let kind = t.kind.as_deref().unwrap_or("");
             let bad = grp != GROUP
                 || !matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute")
@@ -391,7 +394,15 @@ impl Policies {
                 || t.section_name.is_some()
                 || t.port.is_some();
             if bad {
-                sink.emit(obj, "Invalid", "invalid targetRef", None);
+                claim_invalid_targets(
+                    obj,
+                    &ns,
+                    "invalid targetRef",
+                    &mut gw,
+                    &mut routes,
+                    &deferred,
+                    &mut sink,
+                );
                 continue;
             }
             if kind == "Gateway" {
@@ -466,6 +477,18 @@ impl Policies {
             gateway: gw,
             routes,
         }
+    }
+
+    /// Returns true if a Route-level SecurityPolicy (valid or invalid) claims this route,
+    /// or if the Gateway SecurityPolicy itself failed validation (fail-closed).
+    #[inline]
+    pub(crate) fn targets_route(&self, namespace: &str, kind: &str, name: &str) -> bool {
+        matches!(self.gateway, Some(Err(_)))
+            || self
+                .routes
+                .get(namespace)
+                .and_then(|m| m.get(kind))
+                .is_some_and(|m| m.contains_key(name))
     }
 
     pub(crate) fn resolve_for_route(

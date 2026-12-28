@@ -58,11 +58,20 @@ pub(super) fn parse_parent_refs(r: &Dyn) -> Vec<super::spec::Reference> {
 pub(super) fn ancestor_status(o: &super::Options, c: Val) -> Val {
     json!({"ancestors": [{"ancestorRef": {"group": GROUP, "kind": "Gateway", "namespace": o.namespace, "name": o.name}, "controllerName": super::CONTROLLER, "conditions": c}]})
 }
+pub(super) fn target_group(g: Option<&str>) -> &str {
+    match g {
+        None | Some("") => GROUP,
+        Some(other) => other,
+    }
+}
+pub(super) fn target_group_val(v: &Val) -> &str {
+    target_group(v.get("group").and_then(Val::as_str))
+}
 pub(super) fn policy_target(c: &Dyn) -> Option<(String, String)> {
     let a = c.data["spec"]["targetRefs"].as_array()?;
     let t = a.first().filter(|_| a.len() == 1)?;
     let (k, n) = (t["kind"].as_str()?, t["name"].as_str()?);
-    let ok = text(t, "group", GROUP) == GROUP && matches!(k, "Gateway" | "HTTPRoute" | "GRPCRoute");
+    let ok = target_group_val(t) == GROUP && matches!(k, "Gateway" | "HTTPRoute" | "GRPCRoute");
     (ok && !n.is_empty() && is_same_ns_route_target(t)).then(|| (k.into(), n.into()))
 }
 pub(super) fn policy_in_scope(r: &Res, o: &super::Options, p: &Dyn) -> bool {

@@ -419,7 +419,7 @@ pub(super) fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
         "RoutePolicy requires exactly one targetRef"
     );
     let target = &spec.target_refs[0];
-    let group = target.group.as_deref().unwrap_or(GROUP);
+    let group = crate::gateway::references::target_group(target.group.as_deref());
     let kind = target.kind.as_deref().unwrap_or("");
     ensure!(
         group == GROUP

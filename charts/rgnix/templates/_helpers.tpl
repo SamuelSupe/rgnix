@@ -20,9 +20,16 @@ Shared Gateway API + rgnix CRD RBAC rules (used in ClusterRole, watchNamespaces 
 {{- end -}}
 
 {{/*
-Additional RBAC rules when running in multi-Gateway auto-provisioning operator mode.
+Minimal RBAC rules for multi-Gateway auto-provisioning operator mode.
+Strictly scoped to Gateway reconciliation and Deployment/Service provisioning (no Secrets/ConfigMaps/Routes).
 */}}
 {{- define "rgnix.operatorRbacRules" -}}
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gateways]
+  verbs: [get, list, watch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gateways/status]
+  verbs: [get, patch]
 - apiGroups: [apps]
   resources: [deployments]
   verbs: [get, list, watch, create, update, patch, delete]
@@ -32,12 +39,9 @@ Additional RBAC rules when running in multi-Gateway auto-provisioning operator m
 {{- end -}}
 
 {{/*
-Shared namespace-scoped data-plane RBAC rules (used in ClusterRole and watchNamespaces Role).
+Shared namespace-scoped Gateway data-plane RBAC rules (no Ingresses, no Deployments).
 */}}
-{{- define "rgnix.namespaceDataRbacRules" -}}
-- apiGroups: [networking.k8s.io]
-  resources: [ingresses, ingresses/status]
-  verbs: [get, list, watch, patch]
+{{- define "rgnix.gatewayDataRbacRules" -}}
 - apiGroups: [""]
   resources: [services, secrets, configmaps]
   verbs: [get, list, watch]
@@ -47,6 +51,16 @@ Shared namespace-scoped data-plane RBAC rules (used in ClusterRole and watchName
 - apiGroups: [""]
   resources: [events]
   verbs: [create]
+{{- end -}}
+
+{{/*
+Shared namespace-scoped data-plane RBAC rules for Ingress mode (used in ClusterRole and watchNamespaces Role).
+*/}}
+{{- define "rgnix.namespaceDataRbacRules" -}}
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses, ingresses/status]
+  verbs: [get, list, watch, patch]
+{{ include "rgnix.gatewayDataRbacRules" . }}
 {{- end -}}
 
 {{/*

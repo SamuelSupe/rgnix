@@ -4,7 +4,10 @@ use crate::runtime::ShutdownWatch;
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use k8s_openapi::api::{apps::v1::Deployment, core::v1::Service};
-use kube::runtime::watcher::{self, Event};
+use kube::runtime::{
+    WatchStreamExt,
+    watcher::{self, Event},
+};
 use kube::{Api, Client, ResourceExt, api::*, core::DynamicObject as Dyn};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -37,7 +40,7 @@ impl Default for OperatorOptions {
         Self {
             watch_namespaces: vec![],
             data_plane_image: img,
-            service_account: "rgnix".into(),
+            service_account: "rgnix-dataplane".into(),
             replicas: 2,
             service_type: "LoadBalancer".into(),
             admin_port: 9090,
@@ -344,19 +347,25 @@ pub async fn run(opts: Opts, mut shutdown: ShutdownWatch) -> Result<()> {
     let gcr = super::controller::resource("GatewayClass");
     let gwr = super::controller::resource("Gateway");
     let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
-    let mut gc_s = Box::pin(watcher::watcher(gc_api.clone(), watcher::Config::default()));
+    let mut gc_s =
+        Box::pin(watcher::watcher(gc_api.clone(), watcher::Config::default()).default_backoff());
     let mut gw_s = futures::stream::select_all(if opts.watch_namespaces.is_empty() {
         vec![Box::pin(
             watcher::watcher(
                 Api::<Dyn>::all_with(client.clone(), &gwr),
                 watcher::Config::default(),
             )
+            .default_backoff()
             .map(|e| (None::<String>, e)),
         )
             as std::pin::Pin<
                 Box<
-                    dyn futures::Stream<Item = (Option<String>, Result<Event<Dyn>, watcher::Error>)>
-                        + Send,
+                    dyn futures::Stream<
+                            Item = (
+                                Option<String>,
+                                Result<Event<Dyn>, kube::runtime::watcher::Error>,
+                            ),
+                        > + Send,
                 >,
             >]
     } else {
@@ -369,12 +378,16 @@ pub async fn run(opts: Opts, mut shutdown: ShutdownWatch) -> Result<()> {
                         Api::<Dyn>::namespaced_with(client.clone(), ns, &gwr),
                         watcher::Config::default(),
                     )
+                    .default_backoff()
                     .map(move |e| (Some(tag.clone()), e)),
                 )
                     as std::pin::Pin<
                         Box<
                             dyn futures::Stream<
-                                    Item = (Option<String>, Result<Event<Dyn>, watcher::Error>),
+                                    Item = (
+                                        Option<String>,
+                                        Result<Event<Dyn>, kube::runtime::watcher::Error>,
+                                    ),
                                 > + Send,
                         >,
                     >
@@ -392,45 +405,51 @@ pub async fn run(opts: Opts, mut shutdown: ShutdownWatch) -> Result<()> {
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
-            Some(Ok(ev)) = gc_s.next() => match ev {
-                Event::Apply(gc) | Event::InitApply(gc) if text(&gc.data["spec"], "controllerName", "") == CONTROLLER => {
-                    let (n, ok) = (gc.name_any(), gc.data["spec"].get("parametersRef").is_none_or(Value::is_null));
-                    let added = if ok { cls.insert(n.clone()) } else { cls.remove(&n); false };
-                    if let Some(p) = gateway_class_status_patch(&gc, ok)
-                        && let Err(e) = gc_api.patch_status(&n, &spp, &Patch::Merge(&p)).await
-                    {
-                        log::warn!("operator GatewayClass status {n}: {e:#}");
-                    }
-                    if added {
-                        for gw in gws.values().filter(|w: &&Arc<Dyn>| gcn(w) == n) {
-                            if let Err(e) = reconcile_one(&client, gw, &opts, &spp).await { log::warn!("operator reconcile {}/{}: {e:#}", nsf(gw), gw.name_any()); }
+            Some(res) = gc_s.next() => match res {
+                Err(e) => log::warn!("operator GatewayClass watch error: {e:#}"),
+                Ok(ev) => match ev {
+                    Event::Apply(gc) | Event::InitApply(gc) if text(&gc.data["spec"], "controllerName", "") == CONTROLLER => {
+                        let (n, ok) = (gc.name_any(), gc.data["spec"].get("parametersRef").is_none_or(Value::is_null));
+                        let added = if ok { cls.insert(n.clone()) } else { cls.remove(&n); false };
+                        if let Some(p) = gateway_class_status_patch(&gc, ok)
+                            && let Err(e) = gc_api.patch_status(&n, &spp, &Patch::Merge(&p)).await
+                        {
+                            log::warn!("operator GatewayClass status {n}: {e:#}");
+                        }
+                        if added {
+                            for gw in gws.values().filter(|w: &&Arc<Dyn>| gcn(w) == n) {
+                                if let Err(e) = reconcile_one(&client, gw, &opts, &spp).await { log::warn!("operator reconcile {}/{}: {e:#}", nsf(gw), gw.name_any()); }
+                            }
                         }
                     }
-                }
-                Event::Delete(gc) => _ = cls.remove(&gc.name_any()),
-                _ => {}
+                    Event::Delete(gc) => _ = cls.remove(&gc.name_any()),
+                    _ => {}
+                },
             },
-            Some((scope, Ok(ev))) = gw_s.next() => match ev {
-                Event::Init => { ik.entry(scope).or_default().clear(); }
-                Event::InitDone => {
-                    let keep = ik.remove(&scope).unwrap_or_default();
-                    gws.retain(|k: &(String, String), _| scope.as_deref().is_some_and(|s| k.0 != s) || keep.contains(k));
-                    seen.retain(|k, _| gws.contains_key(k));
-                }
-                Event::Delete(gw) => { let k = (nsf(&gw).into(), gw.name_any()); gws.remove(&k); seen.remove(&k); }
-                Event::InitApply(gw) | Event::Apply(gw) => {
-                    let n = nsf(&gw).to_owned();
-                    let (k, gw) = ((n, gw.name_any()), Arc::new(gw));
-                    ik.entry(scope).or_default().insert(k.clone()); gws.insert(k.clone(), gw.clone());
-                    if !cls.contains(gcn(&gw)) { seen.remove(&k); continue; }
-                    let gk = (gw.uid().unwrap_or_default(), gw.metadata.generation.unwrap_or(0));
-                    if seen.get(&k) != Some(&gk) {
-                        match reconcile_one(&client, &gw, &opts, &spp).await {
-                            Ok(()) => _ = seen.insert(k, gk),
-                            Err(e) => log::warn!("operator reconcile {}/{}: {e:#}", k.0, k.1),
+            Some((scope, res)) = gw_s.next() => match res {
+                Err(e) => log::warn!("operator Gateway watch error (scope={scope:?}): {e:#}"),
+                Ok(ev) => match ev {
+                    Event::Init => { ik.entry(scope).or_default().clear(); }
+                    Event::InitDone => {
+                        let keep = ik.remove(&scope).unwrap_or_default();
+                        gws.retain(|k: &(String, String), _| scope.as_deref().is_some_and(|s| k.0 != s) || keep.contains(k));
+                        seen.retain(|k, _| gws.contains_key(k));
+                    }
+                    Event::Delete(gw) => { let k = (nsf(&gw).into(), gw.name_any()); gws.remove(&k); seen.remove(&k); }
+                    Event::InitApply(gw) | Event::Apply(gw) => {
+                        let n = nsf(&gw).to_owned();
+                        let (k, gw) = ((n, gw.name_any()), Arc::new(gw));
+                        ik.entry(scope).or_default().insert(k.clone()); gws.insert(k.clone(), gw.clone());
+                        if !cls.contains(gcn(&gw)) { seen.remove(&k); continue; }
+                        let gk = (gw.uid().unwrap_or_default(), gw.metadata.generation.unwrap_or(0));
+                        if seen.get(&k) != Some(&gk) {
+                            match reconcile_one(&client, &gw, &opts, &spp).await {
+                                Ok(()) => _ = seen.insert(k, gk),
+                                Err(e) => log::warn!("operator reconcile {}/{}: {e:#}", k.0, k.1),
+                            }
                         }
                     }
-                }
+                },
             },
             _ = tick.tick() => for gw in gws.values().filter(|w| cls.contains(gcn(w))) {
                 if let Err(e) = reconcile_one(&client, gw, &opts, &spp).await { log::warn!("operator periodic reconcile {}/{}: {e:#}", nsf(gw), gw.name_any()); }
@@ -475,8 +494,13 @@ mod tests {
         .unwrap();
 
         let opts = OperatorOptions::default();
+        assert_eq!(opts.service_account, "rgnix-dataplane");
         let (deploy, svc) = desired_manifests(&gw, &opts);
 
+        assert_eq!(
+            deploy["spec"]["template"]["spec"]["serviceAccountName"],
+            "rgnix-dataplane"
+        );
         assert_eq!(deploy["metadata"]["name"], "rgnix-gw-multi-gw");
         assert_eq!(deploy["metadata"]["labels"]["env"], "prod");
         assert_eq!(deploy["metadata"]["labels"]["team"], "platform");

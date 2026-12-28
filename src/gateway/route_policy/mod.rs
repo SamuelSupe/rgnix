@@ -14,7 +14,10 @@ use self::{apply::apply_spec_fields, spec::validate_spec};
 use super::{
     GROUP,
     controller::{Options, Resources},
-    references::{ancestor_status, find, is_same_ns_route_target, objects, text},
+    references::{
+        ancestor_status, find, is_same_ns_route_target, objects, permitted_from_group,
+        target_group_val, text,
+    },
     status::{Update, condition},
 };
 use crate::{backend, model::Settings, rollout};
@@ -65,7 +68,7 @@ pub(crate) fn effective_traffic_policy<'a>(
                     .flatten()
                     .any(|target| {
                         is_same_ns_route_target(target)
-                            && text(target, "group", GROUP) == GROUP
+                            && target_group_val(target) == GROUP
                             && text(target, "kind", "") == kind
                             && text(target, "name", "") == name
                     })
@@ -113,7 +116,33 @@ impl Policies {
             let namespace = object.namespace().unwrap_or_default();
             let parsed = super::build::parse_spec_cached(object, prev_specs, next_specs)
                 .map_err(|e| anyhow::anyhow!("unsupported RoutePolicy: {e}"))
-                .and_then(|s| validate_spec(&s))
+                .and_then(|s| {
+                    let validated = validate_spec(&s)?;
+                    if let Some(ext) = s.rate_limit.as_ref().and_then(|rl| rl.external.as_ref()) {
+                        let probe = crate::traffic::ExternalRateLimit {
+                            endpoint: ext.endpoint.clone(),
+                            domain: ext.domain.clone(),
+                            timeout: std::time::Duration::from_millis(50),
+                            failure: ext.failure_mode,
+                            key: crate::traffic::Key::Ip,
+                            descriptor_key: "k".into(),
+                            headers_passthrough: false,
+                            ca_pem: None,
+                        };
+                        probe.validate_kubernetes_with_grant(&namespace, |tns, svc| {
+                            permitted_from_group(
+                                resources,
+                                POLICY_GROUP,
+                                &namespace,
+                                POLICY_KIND,
+                                tns,
+                                "Service",
+                                svc,
+                            )
+                        })?;
+                    }
+                    Ok(validated)
+                })
                 .map_err(|e| format!("{e:#}"));
             let mut conflicted = false;
             let mut found = false;
@@ -122,10 +151,13 @@ impl Policies {
                 .into_iter()
                 .flatten()
             {
-                let group = text(target, "group", GROUP);
+                let group = target_group_val(target);
                 let kind = text(target, "kind", "");
                 let name = text(target, "name", "");
-                if is_same_ns_route_target(target)
+                let same_ns = target
+                    .get("namespace")
+                    .is_none_or(|v| v.is_null() || v.as_str() == Some(namespace.as_str()));
+                if same_ns
                     && group == GROUP
                     && matches!(kind, "HTTPRoute" | "GRPCRoute")
                     && !name.is_empty()
@@ -188,6 +220,19 @@ impl Policies {
     #[inline]
     pub(super) fn targets_route(&self, namespace: &str, kind: &str, name: &str) -> bool {
         !self.0.is_empty() && self.lookup(namespace, kind, name).is_some()
+    }
+
+    pub(super) fn has_external_rate(&self, namespace: &str, kind: &str, name: &str) -> bool {
+        !self.0.is_empty()
+            && self
+                .lookup(namespace, kind, name)
+                .and_then(|s| s.as_ref().ok())
+                .is_some_and(|p| {
+                    p.spec
+                        .rate_limit
+                        .as_ref()
+                        .is_some_and(|rl| rl.external.is_some())
+                })
     }
 
     pub(super) fn script_spec(

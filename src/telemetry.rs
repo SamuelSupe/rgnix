@@ -11,6 +11,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use prometheus::{
     Encoder, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry, TextEncoder,
+    core::Collector,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -518,21 +519,73 @@ impl Telemetry {
             }
         }
 
-        let _guard = self.labels_write.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.labels.load();
-        if current.total == 0 {
-            return;
+        {
+            let _guard = self.labels_write.lock().unwrap_or_else(|e| e.into_inner());
+            let current = self.labels.load();
+            if current.total != 0 {
+                let mut next = (**current).clone();
+                next.known[0].retain(|v| active_routes.contains(v.as_str()));
+                next.known[1].retain(|v| active_backends.contains(v.as_str()));
+                next.known[2].retain(|v| active_namespaces.contains(v.as_str()));
+                next.known[3].retain(|v| active_variants.contains(v.as_str()));
+                next.known[4].retain(|v| active_plugin_metrics.contains(v));
+                next.recompute_total();
+                if next.total != current.total {
+                    self.labels.store(Arc::new(next));
+                }
+            }
         }
-        let mut next = (**current).clone();
-        next.known[0].retain(|v| active_routes.contains(v.as_str()));
-        next.known[1].retain(|v| active_backends.contains(v.as_str()));
-        next.known[2].retain(|v| active_namespaces.contains(v.as_str()));
-        next.known[3].retain(|v| active_variants.contains(v.as_str()));
-        next.known[4].retain(|v| active_plugin_metrics.contains(v));
-        next.recompute_total();
-        if next.total != current.total {
-            self.labels.store(Arc::new(next));
-        }
+
+        // Also evict retired series from underlying ShardedMap and Prometheus IntCounterVec
+        // collectors so config/preview churn cannot leak RAM or inflate /metrics cardinality.
+        let keep_route = |r: &str| r == "_overflow" || active_routes.contains(r);
+        let keep_backend = |b: &str| b == "_overflow" || active_backends.contains(b);
+        let keep_ns = |n: &str| n == "_overflow" || active_namespaces.contains(n);
+        let keep_variant = |v: &str| v == "_overflow" || active_variants.contains(v);
+        let keep_pm = |m: &str| m == "_overflow" || active_plugin_metrics.contains(m);
+
+        self.route_requests
+            .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
+        self.grpc_requests
+            .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
+        self.route_duration
+            .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
+        self.backend_requests
+            .retain(|ls| ls.first().is_some_and(|b| keep_backend(b)));
+        self.plugin_evaluations
+            .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
+        self.experiment_requests.retain(|ls| {
+            ls.first().is_some_and(|r| keep_route(r)) && ls.get(1).is_some_and(|v| keep_variant(v))
+        });
+        self.defense_evaluations
+            .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
+        self.traffic
+            .upstream_connect
+            .retain(|ls| ls.first().is_some_and(|b| keep_backend(b)));
+        self.traffic
+            .upstream_headers
+            .retain(|ls| ls.first().is_some_and(|b| keep_backend(b)));
+        self.traffic
+            .upstream_duration
+            .retain(|ls| ls.first().is_some_and(|b| keep_backend(b)));
+
+        prune_int_counter_vec(&self.plugin_error_reasons, &["route", "reason"], |ls| {
+            keep_route(ls[0])
+        });
+        prune_int_counter_vec(&self.plugin_metrics, &["name"], |ls| keep_pm(ls[0]));
+        prune_int_counter_vec(&self.tenant_rejected, &["namespace", "resource"], |ls| {
+            keep_ns(ls[0])
+        });
+        prune_int_counter_vec(
+            &self.defense_rule_hits,
+            &["route", "ruleset", "severity"],
+            |ls| keep_route(ls[0]),
+        );
+        prune_int_counter_vec(
+            &self.defense_response_feedback,
+            &["route", "reason"],
+            |ls| keep_route(ls[0]),
+        );
     }
     #[inline]
     pub(crate) fn label<'a>(&self, kind: &'static str, value: &'a str) -> &'a str {
@@ -671,6 +724,37 @@ impl Telemetry {
     }
 }
 
+fn prune_int_counter_vec(
+    vec: &IntCounterVec,
+    label_names: &[&str],
+    mut keep: impl FnMut(&[&str]) -> bool,
+) {
+    let families = vec.collect();
+    let mut to_remove: Vec<Vec<String>> = Vec::new();
+    for family in &families {
+        for metric in family.get_metric() {
+            let pairs = metric.get_label();
+            let mut vals: Vec<&str> = Vec::with_capacity(label_names.len());
+            let mut ok = true;
+            for &name in label_names {
+                if let Some(lp) = pairs.iter().find(|p| p.name() == name) {
+                    vals.push(lp.value());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && !keep(&vals) {
+                to_remove.push(vals.into_iter().map(str::to_owned).collect());
+            }
+        }
+    }
+    for vals in &to_remove {
+        let refs: Vec<&str> = vals.iter().map(String::as_str).collect();
+        let _ = vec.remove_label_values(&refs);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +862,142 @@ mod tests {
         // Final empty reload must prune all retired variants and plugin_metrics.
         telemetry.prune_labels_for_snapshot(&crate::model::RuntimeSnapshot::empty(vec![]));
         assert_eq!(telemetry.label_count(), 0);
+    }
+
+    #[test]
+    fn prune_labels_for_snapshot_evicts_retired_sharded_and_prometheus_series() {
+        let tel = Telemetry::with_workers_and_label_limit(test_otlp_disabled(), 2, 256).unwrap();
+        let active_route = "route-active";
+        let retired_route = "route-retired";
+        let active_backend = "be-active";
+        let retired_backend = "be-retired";
+
+        // Populate every sharded + Prometheus vec with both active, retired, and _overflow series.
+        for r in [active_route, retired_route, "_overflow"] {
+            tel.route_requests.inc_with_label_values(&[r, "2xx"]);
+            tel.grpc_requests.inc_with_label_values(&[r, "0"]);
+            tel.route_duration.observe_with_label_values(&[r], 0.01);
+            tel.plugin_evaluations.inc_with_label_values(&[r, "allow"]);
+            tel.defense_evaluations
+                .inc_with_label_values(&[r, "enforce", "allow"]);
+            tel.plugin_error_reasons
+                .with_label_values(&[r, "trap"])
+                .inc();
+            tel.defense_rule_hits
+                .with_label_values(&[r, "sqli", "high"])
+                .inc();
+            tel.defense_response_feedback
+                .with_label_values(&[r, "404"])
+                .inc();
+        }
+        tel.experiment_requests.inc_with_label_values(&[
+            active_route,
+            "v-active",
+            "primary",
+            "2xx",
+        ]);
+        tel.experiment_requests.inc_with_label_values(&[
+            active_route,
+            "v-retired",
+            "primary",
+            "2xx",
+        ]);
+        tel.experiment_requests.inc_with_label_values(&[
+            retired_route,
+            "v-active",
+            "primary",
+            "2xx",
+        ]);
+        for b in [active_backend, retired_backend, "_overflow"] {
+            tel.backend_requests.inc_with_label_values(&[b, "ok"]);
+            tel.traffic
+                .upstream_connect
+                .observe_with_label_values(&[b, "false"], 0.002);
+            tel.traffic
+                .upstream_headers
+                .observe_with_label_values(&[b], 0.003);
+            tel.traffic
+                .upstream_duration
+                .observe_with_label_values(&[b], 0.005);
+        }
+        for ns in ["ns-active", "ns-retired", "_overflow"] {
+            tel.tenant_rejected
+                .with_label_values(&[ns, "concurrency"])
+                .inc();
+        }
+        for pm in ["pm_active", "pm_retired", "_overflow"] {
+            tel.plugin_metrics.with_label_values(&[pm]).inc();
+        }
+
+        let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        let pcfg = Arc::new(crate::script::PluginConfig {
+            allowed_metrics: Arc::new(std::collections::BTreeSet::from([Box::<str>::from(
+                "pm_active",
+            )])),
+            ..Default::default()
+        });
+        snap.hosts.push(crate::model::VirtualHost {
+            listener: "127.0.0.1:8080".parse().unwrap(),
+            names: vec![String::new()],
+            default: true,
+            ingress: false,
+            routes: vec![Arc::new(crate::model::Route {
+                metrics: Default::default(),
+                id: active_route.into(),
+                namespace: Some("ns-active".into()),
+                tenant: None,
+                rollout: None,
+                matcher: crate::model::PathMatch::NginxPrefix("/".into()),
+                action: crate::model::Action::Return {
+                    status: 200,
+                    text: "ok".into(),
+                },
+                settings: Default::default(),
+                script: None,
+                plugin_config: Some(pcfg),
+                allowed_backends: Default::default(),
+            })],
+            rewrites: vec![],
+        });
+        let mut be = crate::backend::Backend::new(
+            vec![],
+            false,
+            "be-active.ns.svc".into(),
+            "be-active.ns.svc".into(),
+        );
+        be.tags.variant = Some("v-active".into());
+        snap.backends.insert(active_backend.into(), Arc::new(be));
+
+        tel.prune_labels_for_snapshot(&snap);
+        let (code, body, _) = tel.render("/metrics");
+        assert_eq!(code, 200);
+        let scraped = String::from_utf8(body).unwrap();
+
+        for retired in [
+            retired_route,
+            retired_backend,
+            "ns-retired",
+            "v-retired",
+            "pm_retired",
+        ] {
+            assert!(
+                !scraped.contains(retired),
+                "retired label `{retired}` must be evicted from /metrics after reload"
+            );
+        }
+        for kept in [
+            active_route,
+            active_backend,
+            "ns-active",
+            "v-active",
+            "pm_active",
+            "_overflow",
+        ] {
+            assert!(
+                scraped.contains(kept),
+                "active/sentinel label `{kept}` must remain in /metrics after reload"
+            );
+        }
     }
 
     #[ignore]

@@ -464,7 +464,12 @@ impl Client {
 pub(crate) fn is_forbidden_dns_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_this_network = o[0] == 0; // 0.0.0.0/8 (RFC 1122)
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10 (RFC 6598 / cloud IMDS)
             v4.is_unspecified()
+                || is_this_network
+                || is_cgnat
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_multicast()
@@ -1176,5 +1181,41 @@ mod tests {
         }
         t1.abort();
         t2.abort();
+    }
+
+    #[test]
+    fn is_forbidden_dns_ip_blocks_zero_network_and_cgnat_imds() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "::ffff:0.1.2.3",
+            "::ffff:100.100.100.200",
+            "127.0.0.1",
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let ip: std::net::IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_forbidden_dns_ip(ip),
+                "expected {blocked} to be rejected by is_forbidden_dns_ip"
+            );
+        }
+        for allowed in [
+            "10.96.0.10",
+            "100.63.255.255",
+            "100.128.0.1",
+            "203.0.113.10",
+        ] {
+            let ip: std::net::IpAddr = allowed.parse().unwrap();
+            assert!(
+                !is_forbidden_dns_ip(ip),
+                "expected {allowed} to be permitted by is_forbidden_dns_ip"
+            );
+        }
     }
 }
