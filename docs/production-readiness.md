@@ -1,6 +1,6 @@
 # 生产验收与发布门禁
 
-[v2.2.1 发布说明](releases/v2.2.1.md)列出在 v2.2 全功能平台（多 Gateway Operator、L4 `TLSRoute`/`TCPRoute`、前端 mTLS、原生 CORS 与多目标镜像、独立模式内置 ACME v2、`RGL1` Gossip 限流、嵌入式 `/ui` Web 控制台、内建 WAF/蜜罐、MCP Server 与 XDP 引擎）之上完成的 35 项安全与稳定性修复（5 项 Critical、22 项 High 含 `jsonwebtoken 10.4.0` / `CVE-2026-25537`、8 项 Medium-High）以及升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.2.1+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v2.3.0 发布说明](releases/v2.3.0.md)列出高可用多 Gateway Operator（Lease 选主、有界退避队列、真实 `/healthz`/`/readyz` 探针、`GatewayProxyConfig` CRD 支持 HPA/PDB/调度/优雅停机、按命名空间 RBAC 隔离与 Helm 模板矩阵测试）、独立控制面重载域与有界认证陈旧度（`--admin-auth-max-stale-seconds`）、不可降级 Gateway `SecurityPolicy.spec.accessBaseline`（认证/上游 TLS/mTLS/PQC 与 TTL 例外 + `rgnix.io/require-security-policy`）以及平台级 `mirrorBaseline` / `tenancy.mirror_policy` 影子流量保密治理与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.0+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
 吞吐量实测、Cachegrind 指令数基线与 Kubernetes 长测摘要见[性能记录与复现](performance.md)以及 [v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)；历史测试结果请结合对应构建、硬件与负载条件解读。
 

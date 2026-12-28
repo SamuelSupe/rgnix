@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/readme-hero.svg" alt="rgnix 2.2 — Agent 原生流量与安全网关（Kubernetes）" width="100%">
+  <img src="docs/assets/readme-hero.svg" alt="rgnix 2.3 — Agent 原生流量与安全网关（Kubernetes）" width="100%">
 </p>
 
 <h2 align="center">Agent 原生流量与安全网关 <sub>Kubernetes 生产流量验证与主动防御</sub></h2>
@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v2.2.1.zh-CN.md"><img src="https://img.shields.io/badge/version-v2.2.1-0f766e" alt="v2.2.1"></a>
+  <a href="docs/releases/v2.3.0.zh-CN.md"><img src="https://img.shields.io/badge/version-v2.3.0-0f766e" alt="v2.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -18,7 +18,7 @@
   <a href="#内建高速-waf-与主动蜜罐">WAF 与蜜罐</a> · <a href="#agent-原生流量实验网关">Agent 原生网关</a> · <a href="#为什么选择-rgnix">核心优势</a> · <a href="#3-分钟快速上手">快速上手</a> · <a href="#能力与边界">能力矩阵</a> · <a href="#文档目录">文档</a>
 </p>
 
-**rgnix 2.2** 是 **Agent 原生流量与安全网关（Kubernetes）**——一个单二进制 Rust **多 Gateway 自动编排 Operator、Kubernetes Gateway API（L4/L7）/ Ingress 控制器与独立 HTTP 反向代理**（Hyper 数据面、OpenSSL 混合后量子 TLS、内置 RFC 8555 ACME v2、可选 rustls QUIC/HTTP/3、Linux `io_uring`、可选 eBPF/XDP、零依赖 `RGL1` 多副本 Gossip 限流、内嵌 `/ui` Web 控制台以及**零外部依赖内建高速 OWASP WAF 与主动蜜罐**），同时覆盖 AI Agent 生产流量实验闭环与边缘主动安全防御。
+**rgnix 2.3** 是 **Agent 原生流量与安全网关（Kubernetes）**——一个单二进制 Rust **多 Gateway 自动编排 Operator、Kubernetes Gateway API（L4/L7）/ Ingress 控制器与独立 HTTP 反向代理**（Hyper 数据面、OpenSSL 混合后量子 TLS、内置 RFC 8555 ACME v2、可选 rustls QUIC/HTTP/3、Linux `io_uring`、可选 eBPF/XDP、零依赖 `RGL1` 多副本 Gossip 限流、内嵌 `/ui` Web 控制台以及**零外部依赖内建高速 OWASP WAF 与主动蜜罐**），同时覆盖 AI Agent 生产流量实验闭环与边缘主动安全防御。
 
 ---
 
@@ -44,7 +44,7 @@
 </p>
 
 1. **全流量自动染色（无需 RGL 即可生效）** — 自动从 Kubernetes `Service` 标签读取版本元数据（`rgnix.io/variant`、`app.kubernetes.io/version`、`rgnix.io/git-sha`），剥离客户端伪造的 `x-rgnix-*` 头与 `baggage` 中的 `rgnix.*` 键，权威注入 `X-Rgnix-*` 头、W3C `baggage` 与 OTLP 链路/日志属性（`rgnix.exp.id`、`rgnix.variant`、`rgnix.pair_id`、`rgnix.warmup`），同时保证 Prometheus 指标严格低基数。
-2. **零风险多候选异步镜像（`MirrorGuard`）** — 同时向最多 4 个候选版本（`V2`、`V3`…）异步复制生产流量，内置 fail-closed `allowHeaders` 白名单、`replaceHeaderFromSecret` 只读凭证替换、`allowedMethods` / `allowedPathPrefixes`、防自镜像环路（`X-Rgnix-Mirror: true`）、`X-Rgnix-Mirror-ReadOnly: true`、`warmup_until` 预热期隔离、强制 `expires_at` TTL 以及按副本分摊的 `budgetScope: cluster` QPS/并发上限。慢镜像或故障候选**绝不**阻塞主请求。
+2. **硬护栏非阻塞多候选异步镜像（`MirrorGuard` + 平台 `mirrorBaseline`）** — 同时向最多 4 个候选版本（`V2`、`V3`…）异步复制生产流量，内置平台级目标白名单（`allowedTargetNamespaces`/`allowedTargetServices`）、强制敏感头剥离（`mandatoryStripHeaders`）、查询参数与 JSON 指针 fail-closed 脱敏（`redactQueryKeys`/`redactJsonPointers`）、`omitBody`、`X-Rgnix-Mirror-Classification`、fail-closed `allowHeaders` 白名单、`replaceHeaderFromSecret` 只读凭证替换、`allowedMethods` / `allowedPathPrefixes`、防自镜像环路（`X-Rgnix-Mirror: true`）、`X-Rgnix-Mirror-ReadOnly: true`、`warmup_until` 预热期隔离、强制 `expires_at` TTL 以及按副本分摊的 `budgetScope: cluster` QPS/并发上限。慢镜像或故障候选**绝不**阻塞主请求（下游影子服务仍须配合独立只读 DB/IAM 隔离）。
 3. **无脚本声明式 `params.json` + RGL/Wasm 沙箱** — 约 80% 流量实验可直接通过零 Wasm 开销的声明式 `params.json` `rules`（`methods`、`path_prefix`、`headers`、`json_eq`、`request`/`cohort` 采样、`mirrors`、`require_healthy`）完成；仅在复杂分支逻辑时切入 `strictNullCheck` RGL 或 `#![no_std]` Rust Wasm SDK。
 4. **硬护栏能力隔离与安全灰度** — 通过 `allowProxy: false` 硬性禁止 Coding Agent 劫持真实用户流量；拆分 `*-params` 与 `*-rgl` ConfigMap，支持 `"enabled": false` 与 Gateway 注解 `rgnix.io/experiments-disabled: "true"` 秒级双层止血；真实流量渐进式灰度（`1% → 5% → 20% → 50% → 100%`）与指标自动回滚完全交由 `RoutePolicy` 与独立发布控制器掌控。
 5. **单通道 K8s CLI / MCP + 便携 AI Agent 插件** — 内置零依赖 `rgnix mcp` stdio Server 与 CLI（`rgnix rgl inspect|verify|wait`），直接经由 Kubernetes API 暴露 3 个无副作用原子工具（`rgnix_inspect_route`、`rgnix_verify_rgl`、`rgnix_wait_ready`），配套跨平台 [`.agents/plugins/rgnix-traffic-experiment/`](.agents/plugins/rgnix-traffic-experiment/README.md) 插件（Antigravity、Claude Code、Cursor、Codex CLI）。
@@ -55,11 +55,11 @@
 
 ## 为什么选择 rgnix
 
-| 维度 | rgnix 2.2 的做法 | 典型收益 |
+| 维度 | rgnix 2.3 的做法 | 典型收益 |
 | :--- | :--- | :--- |
-| **内建高速 WAF 与主动蜜罐** | ~60 ns 零分配 SIMD OWASP WAF、5 套内置诱饵包、HMAC 金丝雀 Cookie、异步 Tarpit、缓存/隧道隔离蜜罐、双作用域 UDP 污点 Gossip、`SecurityPolicy` CRD、`rgnix migrate modsec` 与 `rgnix-waf-defense` MCP 插件 | 零外部 Sidecar 直接在网关内拦截 OWASP Top 10、平滑迁移 ModSecurity/Coraza 规则并诱捕主动攻击者 |
-| **Agent 原生 AutoLoop** | 全流量自动染色（`X-Rgnix-*` + W3C `baggage` + OTLP）、`MirrorGuard`、无脚本 `params.json`、`allowProxy: false`、`rgnix mcp` 与便携 SOP 插件 | AI Agent 用真实生产流量验证候选代码，爆炸半径归零，无需在网关侧维护重型 Diff Worker |
-| **多 Gateway Operator 与 L4/L7** | `rgnix operator`（Helm `mode=operator`）、`HTTPRoute`、`GRPCRoute`、`TLSRoute` SNI 透传、`TCPRoute`、前端 mTLS、原生 `CORS`、最多 4 路 `RequestMirror`、`BackendTLSPolicy`、`ReferenceGrant` 与 [`RoutePolicy`](docs/route-policy.zh-CN.md) / [`SecurityPolicy`](docs/waf-honeypot.zh-CN.md) | 自动置备每 Gateway 独立数据面并支持 OwnerRef GC，统一 L4/L7 路由治理，原生 GitOps 且 fail-closed |
+| **内建高速 WAF、主动蜜罐与安全基线** | ~60 ns 零分配 SIMD OWASP WAF、5 套内置诱饵包、HMAC 金丝雀 Cookie、异步 Tarpit、缓存/隧道隔离蜜罐、双作用域 UDP 污点 Gossip、`SecurityPolicy` CRD（含不可降级 `accessBaseline` 认证/上游 TLS 基线与 TTL 例外及 `mirrorBaseline`）、`rgnix migrate modsec` 与 `rgnix-waf-defense` MCP 插件 | 零外部 Sidecar 直接在网关内拦截 OWASP Top 10、锁定平台认证与加密传输底线、平滑迁移 ModSecurity/Coraza 规则并诱捕主动攻击者 |
+| **Agent 原生 AutoLoop** | 全流量自动染色（`X-Rgnix-*` + W3C `baggage` + OTLP）、`MirrorGuard` + 平台 `mirrorBaseline`、无脚本 `params.json`、`allowProxy: false`、`rgnix mcp` 与便携 SOP 插件 | AI Agent 在严格保密脱敏与可控爆炸半径下用真实生产流量验证候选代码，无需在网关侧维护重型 Diff Worker |
+| **多 Gateway Operator 与 L4/L7** | 高可用 `rgnix operator`（Lease 选主、有界退避队列、`GatewayProxyConfig` CRD 支持 HPA/PDB/调度/优雅停机、按命名空间 RBAC 隔离）、`HTTPRoute`、`GRPCRoute`、`TLSRoute` SNI 透传、`TCPRoute`、前端 mTLS、原生 `CORS`、最多 4 路 `RequestMirror`、`BackendTLSPolicy`、`ReferenceGrant` 与 [`RoutePolicy`](docs/route-policy.zh-CN.md) / [`SecurityPolicy`](docs/waf-honeypot.zh-CN.md) | 自动置备每 Gateway 独立数据面并原生兼容 HPA 与 OwnerRef GC，统一 L4/L7 路由治理，原生 GitOps 且 fail-closed |
 | **零依赖全栈边缘能力** | 内置独立模式 RFC 8555 ACME v2（HTTP-01/TLS-ALPN-01/DNS-01）、零外部依赖 `RGL1` 多副本 Gossip 限流、**Envoy RateLimitService (gRPC v3)**、内嵌 SHA-256 CSP `/ui` Web 控制台与 4 套 Grafana 看板 | 无需 Redis 或独立控制台集群即可开箱运行自动 HTTPS、分布式协同限流与实时拓扑可视化诊断 |
 | **高性能 Linux 数据面** | Hyper HTTP/1.1/2/3、OpenSSL 3.5 混合后量子 TLS、Linux `io_uring` 异步磁盘与可选网络 I/O、磁盘缓存、RGL / `#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) 沙箱插件与可选 eBPF/XDP | 单一 Rust 二进制覆盖生产边缘网关、主动安全防御、分布式配额与自主代码演进实验 |
 
@@ -67,19 +67,20 @@
 
 ## 3 分钟快速上手
 
-在 [v2.2.1 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v2.2.1) 下载 Linux amd64/arm64 二进制包、双 AI Agent 插件包（`rgnix-traffic-experiment-plugin.tar.gz` 与 `rgnix-waf-defense-plugin.tar.gz`）及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:2.2.1`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `2.2.1`。[安装与校验](docs/install-binary.md) · [v2.2.1 发布说明](docs/releases/v2.2.1.zh-CN.md) · [WAF 与主动蜜罐指南](docs/waf-honeypot.zh-CN.md) · [Agent 原生网关指南](docs/agent-gateway.zh-CN.md)
+在 [v2.3.0 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v2.3.0) 下载 Linux amd64/arm64 二进制包、双 AI Agent 插件包（`rgnix-traffic-experiment-plugin.tar.gz` 与 `rgnix-waf-defense-plugin.tar.gz`）及 `SHA256SUMS`。发行镜像为 `ghcr.io/samuelsupe/rgnix:2.3.0`，Helm Chart 为 `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`，版本为 `2.3.0`。[安装与校验](docs/install-binary.md) · [v2.3.0 发布说明](docs/releases/v2.3.0.zh-CN.md) · [WAF 与主动蜜罐指南](docs/waf-honeypot.zh-CN.md) · [Agent 原生网关指南](docs/agent-gateway.zh-CN.md)
 
 ### 方式一：Kubernetes Gateway API（单 Gateway 或多 Gateway Operator）
 
-安装 Gateway API v1.6.1 标准 CRD、`RoutePolicy` CRD 与 `SecurityPolicy` CRD，再用 Helm 部署 rgnix 2.2（多 Gateway 自动编排请设置 `--set mode=operator`，单预置 Gateway 请设置 `--set mode=gateway`）：
+安装 Gateway API v1.6.1 标准 CRD、`RoutePolicy` CRD、`SecurityPolicy` CRD 与 `GatewayProxyConfig` CRD，再用 Helm 部署 rgnix 2.3（多 Gateway 自动编排请设置 `--set mode=operator`，单预置 Gateway 请设置 `--set mode=gateway`）：
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_routepolicies.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
+kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_gatewayproxyconfigs.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.1 -n edge --create-namespace \
+  --version 2.3.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -201,7 +202,7 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 
 ```text
 # 数据面、多 Gateway Operator 与独立代理
-rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.2.1 --service-type LoadBalancer
+rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.3.0 --service-type LoadBalancer
 rgnix gateway  --gateway ns/name --publish-service ns/svc [--gateway-extra-ports tls:8443=18443,tcp:5432=15432]
 rgnix ingress  --ingress-class rgnix --publish-service ns/svc [--cache-dir DIR]
 rgnix serve    -c nginx.conf [--admin 127.0.0.1:9090] [--threads 2]  # 管理端内置 Web 控制台 /ui
@@ -253,7 +254,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **代理、缓存与迁移** | [NGINX 兼容矩阵](docs/compatibility.md) · [响应缓存与缓冲](docs/proxy-cache.md) · [请求缓冲与安全重试](docs/proxy-request.md) · [限流范围与 RLS](docs/shared-rate-limits.md) · [迁移工具](docs/migration.zh-CN.md) |
 | **运维与可观测性** | [部署与 Helm 运维](docs/deployment.md) · [流量策略详解](docs/product-features.md) · [OTLP 日志](docs/otlp.md) · [链路追踪](docs/tracing.md) · [日志轮转](docs/log-rotation.md) · [Prometheus 指标](docs/metrics.md) · [副本发布门禁](docs/publication.md) |
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](https://samuelsupe.github.io/rgnix/zh/route-policy/#wasm-plugin-delivery) |
-| **性能与发布** | [v2.2.1 发布说明](docs/releases/v2.2.1.zh-CN.md) · [v2.2.0 发布说明](docs/releases/v2.2.0.zh-CN.md) · [v2.1.2 发布说明](docs/releases/v2.1.2.zh-CN.md) · [v2.1.1 发布说明](docs/releases/v2.1.1.zh-CN.md) · [v2.1.0 发布说明](docs/releases/v2.1.0.zh-CN.md) · [v2.0.0 发布说明](docs/releases/v2.0.0.zh-CN.md) · [v1.1.0 发布说明](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 2.0 指南](docs/upgrade-2.0.zh-CN.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) |
+| **性能与发布** | [v2.3.0 发布说明](docs/releases/v2.3.0.zh-CN.md) · [v2.2.1 发布说明](docs/releases/v2.2.1.zh-CN.md) · [v2.2.0 发布说明](docs/releases/v2.2.0.zh-CN.md) · [v2.1.2 发布说明](docs/releases/v2.1.2.zh-CN.md) · [v2.1.1 发布说明](docs/releases/v2.1.1.zh-CN.md) · [v2.1.0 发布说明](docs/releases/v2.1.0.zh-CN.md) · [v2.0.0 发布说明](docs/releases/v2.0.0.zh-CN.md) · [v1.1.0 发布说明](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4 发布说明](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0 发布说明](docs/releases/v1.0.0.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [升级至 2.0 指南](docs/upgrade-2.0.zh-CN.md) · [更新记录](CHANGELOG.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.zh-CN.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
 
 ## 许可证

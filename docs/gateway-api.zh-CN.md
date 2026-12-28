@@ -1,12 +1,12 @@
 # Gateway API
 
-本指南适用于 **rgnix 2.2** 和 **Gateway API v1.6.1 标准 CRD**（如需 `TCPRoute`/`TLSRoute` 可配合 Experimental CRD）。要使用可选的原生 `HTTPRoute` 重试，已安装的 CRD 模式必须包含 `spec.rules[].retry`。v1.6.1 标准模式未提供此字段。实现限制和上游一致性测试状态见 [Gateway API 支持矩阵](gateway-conformance.md)。
+本指南适用于 **rgnix 2.3** 和 **Gateway API v1.6.1 标准 CRD**（如需 `TCPRoute`/`TLSRoute` 可配合 Experimental CRD）。要使用可选的原生 `HTTPRoute` 重试，已安装的 CRD 模式必须包含 `spec.rules[].retry`。v1.6.1 标准模式未提供此字段。实现限制和上游一致性测试状态见 [Gateway API 支持矩阵](gateway-conformance.md)。
 
 ## 部署模型
 
 rgnix 支持两种 Kubernetes Gateway 部署模型：
 
-1. **多 Gateway 自动置备 Operator 模式（`rgnix operator` / Helm `mode=operator`）：** 监听 `GatewayClass` 与 `Gateway`（支持全集群或 `--watch-namespace` 命名空间隔离），在 `:9090/healthz` 与 `/readyz` 提供探针，自动调谐带 `OwnerReference` 的每 Gateway `Deployment` 与 `Service`（覆盖 HTTP/HTTPS/TLS/TCP 多端口），传播 `spec.infrastructure` 标签与注解并保护受管标签，同时统一同步 `Gateway.status.addresses`。Helm `mode=operator` 为 Operator（`<release>`，仅限 `GatewayClass`/`Gateway`/`Deployment`/`Service`，不含 `Secrets`/`ConfigMaps`/路由权限）与每 Gateway 数据面 Pod（`<release>-dataplane`，CLI 默认 `rgnix-dataplane`，无 `Deployments`/`Services` 写权限）拆分独立的最小权限 `ServiceAccount` 与 RBAC，并防止在 `mode=operator` 下渲染 `admission.enabled` 准入 Webhook 资源。
+1. **多 Gateway 自动置备 Operator 模式（`rgnix operator` / Helm `mode=operator`）：** 监听 `GatewayClass`、`Gateway` 与 `GatewayProxyConfig`（`rgnix.io/v1beta1`）（支持全集群或 `--watch-namespace` 命名空间隔离），通过 `coordination.k8s.io/v1` Lease 选主（`--lease-namespace`、`--lease-name`、`--identity`）避免滚动升级期间多副本并发 SSA 写入冲突，使用按 Gateway 键控的有界调谐队列与指数退避自动调谐带 `OwnerReference` 的 `Deployment`、`Service`、可选 `PodDisruptionBudget` 与可选 `HorizontalPodAutoscaler`（覆盖 HTTP/HTTPS/TLS/TCP 多端口），传播 `spec.infrastructure` 标签与注解并保护受管标签，同时统一同步 `Gateway.status.addresses`。数据面副本数、资源配额、调度约束（`nodeSelector`、`tolerations`、`affinity`、`topologySpreadConstraints`、`priorityClassName`）、HPA（启用 `autoscaling.enabled` 或 `externalManaged` 时自动省略 `Deployment.spec.replicas`，避免覆盖 HPA 扩缩容）、PDB、优雅停机（`preStop` 排空与 `terminationGracePeriodSeconds`）、Service 与运行参数均可通过 `GatewayClass.spec.parametersRef` 与逐 Gateway `Gateway.spec.infrastructure.parametersRef` 指向 `GatewayProxyConfig` 声明式配置（或通过与 Operator `replicaCount` 解耦的 Helm `operator.dataPlane.*` 配置）。其 HTTP 管理端暴露 `/healthz`（循环存活）、`/readyz`（首次 watch 同步完成且 watch 健康前返回 `503`，备副本就绪与选主身份解耦）、`/status` 与 `/metrics`。Helm `mode=operator` 在模板渲染阶段即快速拒绝不支持的 `admin.tlsSecret` 与 `admission.enabled` 选项，为 Operator（`<release>`，仅限 `GatewayClass`/`Gateway`/`GatewayProxyConfig`/`Deployment`/`Service`/`PodDisruptionBudget`/`HorizontalPodAutoscaler` 及发布命名空间内 `leases`，不含 `Secrets`/`ConfigMaps`/路由权限）与每 Gateway 数据面 Pod（`<release>-dataplane`，CLI 默认 `rgnix-dataplane`）拆分独立最小权限 `ServiceAccount` 与 RBAC，且在配置 `watchNamespaces` 时默认按命名空间隔离各数据面 SA（`--isolate-data-plane-namespace`，可通过 `rbac.operatorCrossNamespaceWatch` 显式放开）。
 2. **单预置 Gateway 模式（`rgnix gateway` / Helm `mode=gateway`）：** 每个 rgnix 部署仅服务一个通过 `namespace/name` 显式绑定的 Gateway（由 Helm 预置 Deployment 和 Service）。各副本独立监听资源并发布不可变快照，通过 Lease 选出负责写入状态的副本。
 
 写入时保留其他控制器的父级和祖先条目。同一控制器对同一对象、监听器或引用报告的条件状态不变时，保留 `lastTransitionTime`。所有受管字段都相符时跳过状态补丁。
@@ -14,7 +14,7 @@ rgnix 支持两种 Kubernetes Gateway 部署模型：
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.1 -n edge --create-namespace \
+  --version 2.3.0 -n edge --create-namespace \
   --set mode=operator --set gateway.className=rgnix
 kubectl -n edge rollout status deployment/edge
 ```
@@ -35,8 +35,8 @@ rgnix gateway --gateway edge/edge --publish-service edge/edge \
 
 | 资源或行为 | 当前实现 |
 | --- | --- |
-| GatewayClass | `controllerName: rgnix.io/gateway-controller`，匹配的类获得 Accepted 状态，拒绝 parametersRef |
-| Gateway | HTTP、终止 TLS 的 HTTPS（支持 `spec.tls.frontend` 前端 mTLS）、TLS `Passthrough` 与 TCP 监听器；支持 `rgnix operator` / `--gateway-extra-ports` 多端口监听与按主机名隔离 |
+| GatewayClass | `controllerName: rgnix.io/gateway-controller`，匹配的类获得 Accepted 状态；支持 `rgnix.io/GatewayProxyConfig` `parametersRef`（其他类型以 `InvalidParameters` 拒绝） |
+| Gateway | HTTP、终止 TLS 的 HTTPS（支持 `spec.tls.frontend` 前端 mTLS）、TLS `Passthrough` 与 TCP 监听器；支持 `rgnix operator` / `--gateway-extra-ports` 多端口监听、逐 Gateway `infrastructure.parametersRef`（`rgnix.io/GatewayProxyConfig`）、`rgnix.io/require-security-policy: "true"` 基线删除保护与按主机名隔离 |
 | 监听器授权 | Same、All、命名空间标签 Selector、允许的路由类型、parentRef 的 sectionName 和 port |
 | HTTPRoute | Exact、按段匹配的 PathPrefix、有界线性时间 `RegularExpression` 路径、头字段及查询匹配，方法匹配，原生 `rule.retry`（`codes`、`attempts`、`backoff`） |
 | 路由优先级 | 具体主机名、Exact > 最长 PathPrefix > RegularExpression、方法、头与查询条件的具体程度、创建时间、命名空间/名称及规则顺序 |
@@ -84,7 +84,7 @@ rules:
           percent: 10
 ```
 
-可用 `fraction: {numerator: 1, denominator: 10}` 替代 `percent` 按分数采样，分母默认为 100。两者都省略时镜像所有符合条件的请求，设为零则不镜像。每条规则支持一个镜像。镜像引用与主流量同样校验 Service、ReferenceGrant 和 BackendTLSPolicy，占用命名空间后端配额。已配置管理员租户策略时还需 `allow_mirroring`。无效引用会设置 `ResolvedRefs=False` 并停用镜像，保留正常主流量。镜像引用不授权 RGL 将该 Service 选为主后端。
+可用 `fraction: {numerator: 1, denominator: 10}` 替代 `percent` 按分数采样，分母默认为 100。两者都省略时镜像所有符合条件的请求，设为零则不镜像。每条规则最多支持 4 个 `RequestMirror` 过滤器。镜像引用与主流量同样校验 Service、ReferenceGrant 和 BackendTLSPolicy，占用命名空间后端配额。已配置管理员租户策略时还需 `allow_mirroring`。启用平台 `SecurityPolicy.spec.mirrorBaseline` 或 `tenancy.mirror_policy`（默认 `enforceOnGatewayApiMirrors: true`）后，标准 Gateway API `RequestMirror` 同样受目标白名单（`allowedTargetNamespaces`/`allowedTargetServices`）、强制敏感头剥离、查询/JSON 脱敏与 `omitBody` 约束，未授权目标直接以 `PolicyLocked` 拒绝。无效引用会设置 `ResolvedRefs=False` 并停用镜像，保留正常主流量。镜像引用不授权 RGL 将该 Service 选为主后端。
 
 镜像保留转发路径、Host、修改后的头字段和完整请求体。异步执行，体积上限为 64 KiB，时限为 500 ms，共享全局及命名空间镜像并发许可。超大请求体、WebSocket 和 gRPC 会跳过并计数。不允许与 traffic-policy 注解镜像同时使用。镜像失败不会引起主请求重试或失败。超大流式请求无法保证镜像。
 

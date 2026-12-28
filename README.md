@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/readme-hero.svg" alt="rgnix 2.2 — Agent-Native Traffic &amp; Security Gateway for Kubernetes" width="100%">
+  <img src="docs/assets/readme-hero.svg" alt="rgnix 2.3 — Agent-Native Traffic &amp; Security Gateway for Kubernetes" width="100%">
 </p>
 
 <h2 align="center">Agent-Native Traffic &amp; Security Gateway <sub>for Kubernetes</sub></h2>
@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v2.2.1.md"><img src="https://img.shields.io/badge/version-v2.2.1-0f766e" alt="v2.2.1"></a>
+  <a href="docs/releases/v2.3.0.md"><img src="https://img.shields.io/badge/version-v2.3.0-0f766e" alt="v2.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -18,7 +18,7 @@
   <a href="#built-in-fast-path-waf--active-honeypot">WAF &amp; Honeypot</a> · <a href="#agent-native-traffic-gateway-for-kubernetes">Agent-Native Gateway</a> · <a href="#why-rgnix">Why rgnix</a> · <a href="#quick-start">Quick start</a> · <a href="#capabilities-and-boundaries">Capabilities</a> · <a href="#documentation">Docs</a>
 </p>
 
-**rgnix 2.2** is an **Agent-Native Traffic & Security Gateway for Kubernetes** — a single-binary Rust **Multi-Gateway Operator, Kubernetes Gateway API (L4/L7) / Ingress controller, and standalone HTTP reverse proxy** (Hyper data plane, OpenSSL TCP TLS with hybrid PQC, built-in RFC 8555 ACME v2, optional rustls QUIC/HTTP/3, Linux `io_uring`, optional eBPF/XDP, zero-dependency `RGL1` gossip rate limiting, embedded `/ui` Web Console, and **zero-external-dependency Fast-Path OWASP WAF + Active Honeypot**) engineered for both autonomous code validation and active edge defense.
+**rgnix 2.3** is an **Agent-Native Traffic & Security Gateway for Kubernetes** — a single-binary Rust **Multi-Gateway Operator, Kubernetes Gateway API (L4/L7) / Ingress controller, and standalone HTTP reverse proxy** (Hyper data plane, OpenSSL TCP TLS with hybrid PQC, built-in RFC 8555 ACME v2, optional rustls QUIC/HTTP/3, Linux `io_uring`, optional eBPF/XDP, zero-dependency `RGL1` gossip rate limiting, embedded `/ui` Web Console, and **zero-external-dependency Fast-Path OWASP WAF + Active Honeypot**) engineered for both autonomous code validation and active edge defense.
 
 ---
 
@@ -44,7 +44,7 @@ See the full [Built-in Fast-Path WAF & Active Honeypot guide](docs/waf-honeypot.
 </p>
 
 1. **Full-traffic auto-staining (even without RGL)** — Automatically reads Kubernetes `Service` labels (`rgnix.io/variant`, `app.kubernetes.io/version`, `rgnix.io/git-sha`), strips client-spoofed `x-rgnix-*` headers & `rgnix.*` W3C `baggage`, and injects authoritative `X-Rgnix-*` headers, `baggage`, and OTLP trace/log attributes (`rgnix.exp.id`, `rgnix.variant`, `rgnix.pair_id`, `rgnix.warmup`) while keeping Prometheus metrics strictly low-cardinality.
-2. **Zero-risk multi-candidate shadowing (`MirrorGuard`)** — Mirror production traffic asynchronously to up to 4 candidates (`V2`, `V3`, …) with fail-closed `allowHeaders` allowlists, `replaceHeaderFromSecret` read-only credential substitution, `allowedMethods` / `allowedPathPrefixes`, anti-self-mirror loop guards (`X-Rgnix-Mirror: true`), `X-Rgnix-Mirror-ReadOnly: true`, `warmup_until` cold-start staining, mandatory `expires_at` TTLs, and `budgetScope: cluster` QPS/concurrency caps. Slow or failing shadow backends **never** block primary responses.
+2. **Guardrailed non-blocking multi-candidate shadowing (`MirrorGuard` + platform `mirrorBaseline`)** — Mirror production traffic asynchronously to up to 4 candidates (`V2`, `V3`, …) under platform-owned confidentiality & destination governance (`allowedTargetNamespaces`/`allowedTargetServices`, `mandatoryStripHeaders`, `redactQueryKeys`, fail-closed `redactJsonPointers`, `omitBody`, `X-Rgnix-Mirror-Classification`), fail-closed `allowHeaders` allowlists, `replaceHeaderFromSecret` read-only credential substitution, `allowedMethods` / `allowedPathPrefixes`, anti-self-mirror loop guards (`X-Rgnix-Mirror: true`), `X-Rgnix-Mirror-ReadOnly: true`, `warmup_until` cold-start staining, mandatory `expires_at` TTLs, and `budgetScope: cluster` QPS/concurrency caps. Slow or failing shadow backends **never** block primary responses (downstream shadow workloads remain responsible for independent read-only DB/IAM isolation).
 3. **Scriptless declarative `params.json` + sandboxed RGL/Wasm** — Cover ~80% of experiments with zero-Wasm declarative `params.json` `rules` (`methods`, `path_prefix`, `headers`, `json_eq`, `request`/`cohort` sampling, `mirrors`, `require_healthy`), and drop into `strictNullCheck` RGL or the `#![no_std]` Rust Wasm SDK only for complex branching.
 4. **Hard capability guardrails & safe delivery** — Enforce `allowProxy: false` so Coding Agents can only shadow and never hijack real user traffic; split `*-params` and `*-rgl` ConfigMaps with instant `"enabled": false` and Gateway-level `rgnix.io/experiments-disabled: "true"` kill switches; keep progressive canary rollouts (`1% -> 5% -> 20% -> 50% -> 100%`) and metric-based auto-rollback owned by `RoutePolicy` and the independent Release Controller.
 5. **Single-channel K8s CLI / MCP + Portable AI Agent Plugin** — Built-in zero-dependency `rgnix mcp` stdio server and CLI (`rgnix rgl inspect|verify|wait`) expose 3 side-effect-free atomic tools (`rgnix_inspect_route`, `rgnix_verify_rgl`, `rgnix_wait_ready`) purely over the Kubernetes API, paired with the portable [`.agents/plugins/rgnix-traffic-experiment/`](.agents/plugins/rgnix-traffic-experiment/README.md) plugin (Antigravity, Claude Code, Cursor, Codex CLI).
@@ -55,11 +55,11 @@ See the full [Agent-Native Traffic Gateway guide](docs/agent-gateway.md) and run
 
 ## Why rgnix
 
-| Pillar | What rgnix 2.2 delivers | Practical impact |
+| Pillar | What rgnix 2.3 delivers | Practical impact |
 | :--- | :--- | :--- |
-| **Fast-Path WAF & Active Honeypot** | ~60 ns zero-alloc SIMD OWASP WAF, 5 decoy packs, HMAC canary cookies, async tarpit, cache/tunnel-isolated honeypots, dual-scope UDP taint gossip, `SecurityPolicy` CRD, `rgnix migrate modsec`, and `rgnix-waf-defense` MCP plugin | Block OWASP Top 10, migrate existing ModSecurity/Coraza rules, & trap active attackers natively inside the proxy with zero external sidecars |
-| **Agent-Native AutoLoop** | Auto-staining (`X-Rgnix-*` + W3C `baggage` + OTLP), `MirrorGuard`, scriptless `params.json`, `allowProxy: false`, `rgnix mcp`, and portable SOP plugin | AI Agents verify candidate builds against live production traffic with zero blast radius and zero custom diff workers |
-| **Multi-Gateway Operator & L4/L7** | `rgnix operator` (Helm `mode=operator`), `HTTPRoute`, `GRPCRoute`, `TLSRoute` SNI passthrough, `TCPRoute`, Frontend mTLS, native `CORS`, up to 4 `RequestMirror`s, `BackendTLSPolicy`, `ReferenceGrant`, and [`RoutePolicy`](docs/route-policy.md) / [`SecurityPolicy`](docs/waf-honeypot.md) | Auto-provision per-Gateway infrastructure with OwnerRef GC and unified L4/L7 routing — GitOps-friendly and fail-closed |
+| **Fast-Path WAF, Active Honeypot & Access Baselines** | ~60 ns zero-alloc SIMD OWASP WAF, 5 decoy packs, HMAC canary cookies, async tarpit, cache/tunnel-isolated honeypots, dual-scope UDP taint gossip, `SecurityPolicy` CRD with non-weakenable `accessBaseline` (JWT/externalAuth/upstream TLS/mTLS/PQC + TTL exceptions) & `mirrorBaseline`, `rgnix migrate modsec`, and `rgnix-waf-defense` MCP plugin | Block OWASP Top 10, enforce platform-wide auth/TLS floors, migrate ModSecurity/Coraza rules, & trap active attackers natively inside the proxy with zero external sidecars |
+| **Agent-Native AutoLoop** | Auto-staining (`X-Rgnix-*` + W3C `baggage` + OTLP), `MirrorGuard` + platform `mirrorBaseline`, scriptless `params.json`, `allowProxy: false`, `rgnix mcp`, and portable SOP plugin | AI Agents verify candidate builds against live production traffic under bounded blast radius, confidentiality redaction, and zero custom diff workers |
+| **Multi-Gateway Operator & L4/L7** | HA `rgnix operator` (Lease leader election, bounded backoff queue, `GatewayProxyConfig` CRD for HPA/PDB/scheduling/shutdown, per-namespace RBAC isolation), `HTTPRoute`, `GRPCRoute`, `TLSRoute` SNI passthrough, `TCPRoute`, Frontend mTLS, native `CORS`, up to 4 `RequestMirror`s, `BackendTLSPolicy`, `ReferenceGrant`, and [`RoutePolicy`](docs/route-policy.md) / [`SecurityPolicy`](docs/waf-honeypot.md) | Auto-provision per-Gateway infrastructure with HPA compatibility, OwnerRef GC, and unified L4/L7 routing — GitOps-friendly and fail-closed |
 | **Zero-Dependency Edge Platform** | Built-in standalone RFC 8555 ACME v2 (HTTP-01/TLS-ALPN-01/DNS-01), zero-dependency `RGL1` multi-replica gossip rate limiting, **Envoy RateLimitService (gRPC v3)**, embedded CSP-hardened `/ui` Web Console, and 4 Grafana dashboards | Run standalone HTTPS + distributed rate limiting + live visual topology/diagnostics out of the box with no Redis or external UI stack |
 | **High-speed Linux data plane** | Hyper HTTP/1.1/2/3, OpenSSL 3.5 hybrid PQC TLS, Linux `io_uring` async file & opt-in network I/O, disk caching, RGL / `#![no_std]` [Rust Wasm SDK](sdk/rust/README.md) plugins, and optional eBPF/XDP | Single Rust binary covering production edge ingress, active defense, distributed quotas, and autonomous experimentation |
 
@@ -67,19 +67,20 @@ See the full [Agent-Native Traffic Gateway guide](docs/agent-gateway.md) and run
 
 ## Quick start
 
-Download the Linux amd64/arm64 binary archive, the AI Agent plugin bundles (`rgnix-traffic-experiment-plugin.tar.gz` and `rgnix-waf-defense-plugin.tar.gz`), and `SHA256SUMS` from [v2.2.1](https://github.com/SamuelSupe/rgnix/releases/tag/v2.2.1). The release also provides the signed multi-platform image `ghcr.io/samuelsupe/rgnix:2.2.1` and the OCI chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `2.2.1`. [Install and verify](docs/install-binary.en.md) · [v2.2.1 Release notes](docs/releases/v2.2.1.md) · [WAF & Active Honeypot guide](docs/waf-honeypot.md) · [Agent-Native Gateway guide](docs/agent-gateway.md)
+Download the Linux amd64/arm64 binary archive, the AI Agent plugin bundles (`rgnix-traffic-experiment-plugin.tar.gz` and `rgnix-waf-defense-plugin.tar.gz`), and `SHA256SUMS` from [v2.3.0](https://github.com/SamuelSupe/rgnix/releases/tag/v2.3.0). The release also provides the signed multi-platform image `ghcr.io/samuelsupe/rgnix:2.3.0` and the OCI chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `2.3.0`. [Install and verify](docs/install-binary.en.md) · [v2.3.0 Release notes](docs/releases/v2.3.0.md) · [WAF & Active Honeypot guide](docs/waf-honeypot.md) · [Agent-Native Gateway guide](docs/agent-gateway.md)
 
 ### Option 1: Kubernetes Gateway API (Single-Gateway or Multi-Gateway Operator)
 
-Install the Gateway API v1.6.1 standard CRDs plus `RoutePolicy` and `SecurityPolicy` CRDs, then install the rgnix 2.2 chart (use `--set mode=operator` for automatic per-Gateway provisioning, or `--set mode=gateway` for a single pre-provisioned Gateway):
+Install the Gateway API v1.6.1 standard CRDs plus `RoutePolicy`, `SecurityPolicy`, and `GatewayProxyConfig` CRDs, then install the rgnix 2.3 chart (use `--set mode=operator` for automatic per-Gateway provisioning, or `--set mode=gateway` for a single pre-provisioned Gateway):
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_routepolicies.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
+kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_gatewayproxyconfigs.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.1 -n edge --create-namespace \
+  --version 2.3.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -200,7 +201,7 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 
 ```text
 # Data plane, multi-Gateway Operator & standalone proxy
-rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.2.1 --service-type LoadBalancer
+rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.3.0 --service-type LoadBalancer
 rgnix gateway  --gateway ns/name --publish-service ns/svc [--gateway-extra-ports tls:8443=18443,tcp:5432=15432]
 rgnix ingress  --ingress-class rgnix --publish-service ns/svc [--cache-dir DIR]
 rgnix serve    -c nginx.conf [--admin 127.0.0.1:9090] [--threads 2]  # Admin embedded Web Console at /ui
@@ -252,7 +253,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.en.md) · [Proxy Cache & Buffering](docs/proxy-cache.en.md) · [Request Buffering & Retries](docs/proxy-request.en.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.en.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.en.md) · [Traffic Policies](docs/product-features.en.md) · [OTLP Logs](docs/otlp.en.md) · [Tracing](docs/tracing.en.md) · [Log Rotation](docs/log-rotation.en.md) · [Metrics](docs/metrics.en.md) · [Publication Gates](docs/publication.en.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.en.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance & Releases** | [v2.2.1 Release Notes](docs/releases/v2.2.1.md) · [v2.2.0 Release Notes](docs/releases/v2.2.0.md) · [v2.1.2 Release Notes](docs/releases/v2.1.2.md) · [v2.1.1 Release Notes](docs/releases/v2.1.1.md) · [v2.1.0 Release Notes](docs/releases/v2.1.0.md) · [v2.0.0 Release Notes](docs/releases/v2.0.0.md) · [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
+| **Performance & Releases** | [v2.3.0 Release Notes](docs/releases/v2.3.0.md) · [v2.2.1 Release Notes](docs/releases/v2.2.1.md) · [v2.2.0 Release Notes](docs/releases/v2.2.0.md) · [v2.1.2 Release Notes](docs/releases/v2.1.2.md) · [v2.1.1 Release Notes](docs/releases/v2.1.1.md) · [v2.1.0 Release Notes](docs/releases/v2.1.0.md) · [v2.0.0 Release Notes](docs/releases/v2.0.0.md) · [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License
