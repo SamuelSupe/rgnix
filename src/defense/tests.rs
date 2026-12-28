@@ -688,6 +688,804 @@ fn formal_counterexample_regressions_waf_fastpath_and_locked_merge() {
 }
 
 #[test]
+fn waf_sliding_windows_catch_payloads_past_8kib_across_all_fields() {
+    let mut pol = owasp_policy();
+    pol.waf.custom_rules.push(waf::CustomRuleSpec {
+        id: "VP-JSON-BIG".into(),
+        targets: vec!["json:/payload".into()],
+        pattern: "evil_gadget_marker".into(),
+        score: 20,
+        action: Some("block".into()),
+        ..Default::default()
+    });
+    let compiled = pol.compile(None, None).unwrap();
+    let now = Instant::now();
+    let pad9k = "a".repeat(9_000);
+    let pad_boundary = "a".repeat(8_185);
+
+    // 1. Valid JSON string value > 8 KiB (and straddling 8,192 B boundary) + custom rule > 8 KiB.
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+    for body in [
+        format!(r#"{{"q":"{pad9k}' UNION SELECT password FROM users--"}}"#),
+        format!(r#"{{"q":"{pad_boundary}' UNION SELECT password FROM users--"}}"#),
+        format!(r#"{{"{pad9k}' UNION SELECT password FROM users--":"ok"}}"#),
+    ] {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req(
+                "POST",
+                "/api/json",
+                "",
+                h_json.clone(),
+                Some(body.as_bytes()),
+            ),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Block,
+            "JSON payload past 8 KiB bypassed WAF: {v:?}"
+        );
+        assert!(v.tags.contains("sqli"));
+    }
+
+    let custom_json = format!(r#"{{"payload":"{pad9k}evil_gadget_marker"}}"#);
+    let v_cr = evaluate(
+        &compiled,
+        "r1",
+        &make_req(
+            "POST",
+            "/api/json",
+            "",
+            h_json,
+            Some(custom_json.as_bytes()),
+        ),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_cr.effective_action, DefenseAction::Block);
+    assert!(v_cr.hits.iter().any(|h| h.id == "VP-JSON-BIG"));
+
+    // 2. Form-urlencoded single value & single key > 8 KiB.
+    let mut h_form = http::HeaderMap::new();
+    h_form.insert(
+        "content-type",
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    for form_body in [
+        format!("q={pad9k}%27+UNION+SELECT+password+FROM+users--"),
+        format!("{pad9k}%27+UNION+SELECT+password+FROM+users--=1"),
+    ] {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req(
+                "POST",
+                "/api/form",
+                "",
+                h_form.clone(),
+                Some(form_body.as_bytes()),
+            ),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Block,
+            "form field past 8 KiB bypassed WAF: {v:?}"
+        );
+        assert!(v.tags.contains("sqli"));
+    }
+
+    // 3. Multipart non-file body > 8 KiB (single-line, multi-line, and boundary-straddling).
+    let mut h_mp = http::HeaderMap::new();
+    h_mp.insert(
+        "content-type",
+        "multipart/form-data; boundary=b8k".parse().unwrap(),
+    );
+    let mp_single = format!(
+        "--b8k\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{pad9k}' UNION SELECT password FROM users--\r\n--b8k--\r\n"
+    );
+    let mut mp_multi =
+        String::from("--b8k\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n");
+    for _ in 0..200 {
+        mp_multi.push_str(&"b".repeat(50));
+        mp_multi.push_str("\r\n");
+    }
+    mp_multi.push_str("' UNION SELECT password FROM users--\r\n--b8k--\r\n");
+    let mp_straddle = format!(
+        "--b8k\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\n{pad_boundary}\r\n' UNION SELECT password FROM users--\r\n--b8k--\r\n"
+    );
+    for mp_body in [mp_single, mp_multi, mp_straddle] {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req(
+                "POST",
+                "/api/mp",
+                "",
+                h_mp.clone(),
+                Some(mp_body.as_bytes()),
+            ),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Block,
+            "multipart field past 8 KiB bypassed WAF: {v:?}"
+        );
+        assert!(v.tags.contains("sqli"));
+    }
+
+    // 4. Multipart Content-Disposition padded > 8 KiB (single-line and folded) before filename="shell.php".
+    let mp_cd_single = format!(
+        "--b8k\r\nContent-Disposition: form-data; name=\"f\"; x=\"{pad9k}\"; filename=\"shell.php\"\r\n\r\nhi\r\n--b8k--\r\n"
+    );
+    let mp_cd_folded = format!(
+        "--b8k\r\nContent-Disposition: form-data; name=\"f\"; x=\"{pad9k}\";\r\n filename=\"shell.php\"\r\n\r\nhi\r\n--b8k--\r\n"
+    );
+    for mp_cd in [mp_cd_single, mp_cd_folded] {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req("POST", "/upload", "", h_mp.clone(), Some(mp_cd.as_bytes())),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert!(
+            v.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+            "multipart >8 KiB Content-Disposition bypassed WAF-UPLOAD-001: {v:?}"
+        );
+    }
+
+    // 5. Large HTTP header (>8 KiB) and large single Cookie (>8 KiB).
+    let mut h_big_ref = http::HeaderMap::new();
+    h_big_ref.insert(
+        "referer",
+        format!("https://example.com/{pad9k}/' UNION SELECT password FROM users--")
+            .parse()
+            .unwrap(),
+    );
+    let v_ref = evaluate(
+        &compiled,
+        "r1",
+        &make_req("GET", "/api/items", "", h_big_ref, None),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_ref.effective_action, DefenseAction::Block);
+    assert!(v_ref.tags.contains("sqli"));
+
+    let mut h_big_ck = http::HeaderMap::new();
+    h_big_ck.insert(
+        "cookie",
+        format!("sid={pad9k}' UNION SELECT password FROM users--")
+            .parse()
+            .unwrap(),
+    );
+    let v_ck = evaluate(
+        &compiled,
+        "r1",
+        &make_req("GET", "/api/items", "", h_big_ck, None),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_ck.effective_action, DefenseAction::Block);
+    assert!(v_ck.tags.contains("sqli"));
+}
+
+#[test]
+fn multipart_non_file_binary_ct_and_header_flood_cannot_bypass_waf() {
+    let compiled = owasp_policy().compile(None, None).unwrap();
+    let now = Instant::now();
+    let mut h_mp = http::HeaderMap::new();
+    h_mp.insert(
+        "content-type",
+        "multipart/form-data; boundary=bsec".parse().unwrap(),
+    );
+
+    // 1. Non-file form field with spoofed binary Content-Type must STILL be inspected.
+    for ct in ["image/png", "application/octet-stream", "application/pdf"] {
+        let body = format!(
+            "--bsec\r\nContent-Disposition: form-data; name=\"q\"\r\nContent-Type: {ct}\r\n\r\n1' UNION SELECT password FROM users--\r\n--bsec--\r\n"
+        );
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req("POST", "/api/form", "", h_mp.clone(), Some(body.as_bytes())),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Block,
+            "non-file multipart field with Content-Type: {ct} bypassed WAF: {v:?}"
+        );
+        assert!(v.tags.contains("sqli"));
+    }
+
+    // 2. Genuine binary file upload (with filename=) remains zero-FP allowed.
+    let legit_img = b"--bsec\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\nPNG_BIN_1' UNION SELECT 1--\r\n--bsec--\r\n";
+    let v_ok = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/upload", "", h_mp.clone(), Some(legit_img)),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_ok.effective_action, DefenseAction::Allow);
+
+    // 3. Duplicate Content-Disposition smuggling (file + non-file) fails safe and inspects body.
+    let dup_cd = b"--bsec\r\nContent-Disposition: form-data; name=\"f\"; filename=\"pic.png\"\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--bsec--\r\n";
+    let v_dup = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/api/form", "", h_mp.clone(), Some(dup_cd)),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_dup.effective_action, DefenseAction::Block);
+
+    // 4. 80 dummy Content-Type headers before Content-Disposition must NOT evict WAF-UPLOAD-001.
+    let mut ct_flood = String::from("--bsec\r\n");
+    for _ in 0..80 {
+        ct_flood.push_str("Content-Type: text/plain\r\n");
+    }
+    ct_flood.push_str(
+        "Content-Disposition: form-data; name=\"f\"; filename=\"shell.php\"\r\n\r\nhi\r\n--bsec--\r\n",
+    );
+    let v_flood = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/upload", "", h_mp, Some(ct_flood.as_bytes())),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(
+        v_flood.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+        "80 dummy Content-Type headers evicted Content-Disposition: {v_flood:?}"
+    );
+}
+
+#[test]
+fn locked_policy_forbids_route_scope_xdp_bypass_and_canonicalizes_v4_mapped_cidrs() {
+    // 1. Locked Gateway with xdpBan=true rejects Route switching to taint.scope=route even when allowRouteTaintIsolation=true.
+    let mut gw = owasp_policy();
+    gw.locked = true;
+    gw.allow_route_taint_isolation = true;
+    gw.taint.scope = taint::TaintScope::Gateway;
+    gw.taint.xdp_ban.enabled = true;
+    gw.taint.xdp_ban.ttl = "30m".into();
+
+    let mut rt_escape = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    rt_escape.taint.scope = taint::TaintScope::Route;
+    rt_escape.taint.xdp_ban.enabled = false;
+    let err = DefensePolicy::merge_gateway_and_route(&gw, &rt_escape).unwrap_err();
+    assert!(
+        err.to_string().contains("PolicyLocked"),
+        "expected PolicyLocked rejecting route-scope XDP ban bypass, got: {err:#}"
+    );
+
+    // 2. When xdpBan=false and allowRouteTaintIsolation=true, route isolation succeeds BUT forces inherit_gateway_taint=true.
+    gw.taint.xdp_ban.enabled = false;
+    rt_escape.taint.inherit_gateway_taint = false;
+    let merged = DefensePolicy::merge_gateway_and_route(&gw, &rt_escape).unwrap();
+    assert_eq!(merged.taint.scope, taint::TaintScope::Route);
+    assert!(
+        merged.taint.inherit_gateway_taint,
+        "locked Gateway taint enforcement must remain inherited on route-isolated child"
+    );
+
+    // Verify runtime: attacker banned on Gateway-scoped route is still blocked on route-isolated child.
+    let tt = taint::TaintTable::new(64);
+    let now = Instant::now();
+    let gw_compiled = gw.compile(None, None).unwrap();
+    let rt_compiled = merged.compile(None, None).unwrap();
+    let v_atk = evaluate(
+        &gw_compiled,
+        "gw-route",
+        &make_req(
+            "GET",
+            "/search",
+            "q=1'+UNION+SELECT+password+FROM+users--",
+            http::HeaderMap::new(),
+            None,
+        ),
+        None,
+        &tt,
+        now,
+    );
+    assert_eq!(v_atk.effective_action, DefenseAction::Block);
+    let v_child = evaluate(
+        &rt_compiled,
+        "child-route",
+        &make_req("GET", "/clean", "", http::HeaderMap::new(), None),
+        None,
+        &tt,
+        now,
+    );
+    assert_eq!(
+        v_child.effective_action,
+        DefenseAction::Block,
+        "gateway-banned IP must remain blocked on locked route-isolated child"
+    );
+
+    // 3. IPv4-mapped IPv6 CIDRs in bypassCidrs & noXdpBanCidrs match canonicalized IPv4 clients.
+    let mut p_cidr = owasp_policy();
+    p_cidr.taint.xdp_ban.enabled = true;
+    p_cidr.taint.no_xdp_ban_cidrs = vec!["::ffff:198.51.100.0/120".into()];
+    let c_no_xdp = p_cidr.compile(None, None).unwrap();
+    assert!(c_no_xdp.is_no_xdp_ban_ip("198.51.100.42".parse().unwrap()));
+    assert!(c_no_xdp.is_no_xdp_ban_ip("::ffff:198.51.100.42".parse().unwrap()));
+    let v_no_xdp = evaluate(
+        &c_no_xdp,
+        "r1",
+        &make_req(
+            "GET",
+            "/search",
+            "q=1'+UNION+SELECT+password+FROM+users--",
+            http::HeaderMap::new(),
+            None,
+        ),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_no_xdp.effective_action, DefenseAction::Block);
+    assert!(
+        !v_no_xdp.should_emit_xdp_ban,
+        "IPv4-mapped IPv6 noXdpBanCidr must protect canonicalized IPv4 client"
+    );
+
+    let mut p_byp = owasp_policy();
+    p_byp.bypass_cidrs = vec!["::ffff:198.51.100.0/120".into()];
+    let c_byp = p_byp.compile(None, None).unwrap();
+    assert!(c_byp.is_bypass_ip("198.51.100.42".parse().unwrap()));
+
+    // Catch-all IPv4-mapped IPv6 CIDR (::ffff:0.0.0.0/96 -> 0.0.0.0/0) must be rejected.
+    let mut p_catchall = owasp_policy();
+    p_catchall.bypass_cidrs = vec!["::ffff:0.0.0.0/96".into()];
+    assert!(p_catchall.validate().is_err());
+}
+
+#[test]
+fn forensic_defaults_and_redaction_prevent_credential_leakage() {
+    use crate::defense::forensic::{ForensicPolicy, build_forensic_event, build_forensic_log};
+
+    // 1. Default ForensicPolicy disables body preview (opt-in = 0).
+    let def_fp = ForensicPolicy::default();
+    assert_eq!(def_fp.max_body_preview_bytes, 0);
+
+    let mut pol = owasp_policy();
+    pol.waf.custom_rules.push(waf::CustomRuleSpec {
+        id: "VP-AUTH-LEAK".into(),
+        targets: vec!["header:authorization".into()],
+        pattern: "bad_tok".into(),
+        score: 20,
+        action: Some("block".into()),
+        ..Default::default()
+    });
+    let compiled = pol.compile(None, None).unwrap();
+    let now = Instant::now();
+
+    // 2. Default policy omits body_preview; explicit max_body_preview_bytes redacts JSON/form/raw secrets.
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+    let json_secret = br#"{"user":"alice","password":"super_secret_pw","api_key":"sk_live_999","q":"' UNION SELECT password FROM users--"}"#;
+    let req_json = make_req("POST", "/login", "", h_json.clone(), Some(json_secret));
+    let v_json = evaluate(
+        &compiled,
+        "r1",
+        &req_json,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_json.effective_action, DefenseAction::Block);
+
+    let ev_def = build_forensic_event("r1", &req_json, &v_json, &def_fp);
+    assert!(ev_def.body_preview.is_none());
+    assert_eq!(ev_def.sample.as_deref(), Some("[REDACTED]"));
+
+    let log_def = build_forensic_log("r1", &req_json, &v_json, &def_fp, None);
+    assert!(
+        !log_def
+            .attributes
+            .iter()
+            .any(|a| a.key == "rgnix.defense.body_preview")
+    );
+    let sample_attr = log_def
+        .attributes
+        .iter()
+        .find(|a| a.key == "rgnix.defense.sample");
+    assert!(format!("{sample_attr:?}").contains("[REDACTED]"));
+
+    let opt_in_fp = ForensicPolicy {
+        max_body_preview_bytes: 2048,
+        ..Default::default()
+    };
+    let ev_opt = build_forensic_event("r1", &req_json, &v_json, &opt_in_fp);
+    let prev = ev_opt.body_preview.as_deref().unwrap();
+    assert!(!prev.contains("super_secret_pw"));
+    assert!(!prev.contains("sk_live_999"));
+    assert!(prev.contains("[REDACTED]"));
+    assert!(prev.contains("alice"));
+
+    // Form body with percent-encoded sensitive keys also redacted in opt-in preview.
+    let mut h_form = http::HeaderMap::new();
+    h_form.insert(
+        "content-type",
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    let form_req = make_req(
+        "POST",
+        "/login",
+        "",
+        h_form,
+        Some(b"user=alice&pass%77ord=hunter2&access%5Ftoken=tok_form_1&q=1'+UNION+SELECT+1--"),
+    );
+    let v_form = evaluate(
+        &compiled,
+        "r1",
+        &form_req,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    let ev_form = build_forensic_event("r1", &form_req, &v_form, &opt_in_fp);
+    let fprev = ev_form.body_preview.as_deref().unwrap();
+    assert!(!fprev.contains("hunter2"));
+    assert!(!fprev.contains("tok_form_1"));
+    assert!(fprev.contains("user=alice"));
+    assert_eq!(ev_form.sample.as_deref(), Some("[REDACTED]"));
+
+    // Malformed JSON still scrubs password via text scrubber.
+    let bad_json_req = make_req(
+        "POST",
+        "/login",
+        "",
+        h_json,
+        Some(br#"{"password":"trunc_secret_pw","q":"' UNION SELECT 1--"#),
+    );
+    let v_bad = evaluate(
+        &compiled,
+        "r1",
+        &bad_json_req,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    let ev_bad = build_forensic_event("r1", &bad_json_req, &v_bad, &opt_in_fp);
+    let bprev = ev_bad.body_preview.as_deref().unwrap();
+    assert!(!bprev.contains("trunc_secret_pw"));
+    assert!(bprev.contains("[REDACTED]"));
+
+    // 3. Percent-encoded sensitive query keys redacted in event & OTLP log.
+    let req_enc_q = make_req(
+        "GET",
+        "/oauth",
+        "access%5Ftoken=secret_q_1&api%5fkey=secret_q_2&%70assword=secret_q_3&id=1'+UNION+SELECT+1--",
+        http::HeaderMap::new(),
+        None,
+    );
+    let v_enc_q = evaluate(
+        &compiled,
+        "r1",
+        &req_enc_q,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    let ev_q = build_forensic_event("r1", &req_enc_q, &v_enc_q, &def_fp);
+    for secret in ["secret_q_1", "secret_q_2", "secret_q_3"] {
+        assert!(
+            !ev_q.query.contains(secret),
+            "query leaked {secret}: {}",
+            ev_q.query
+        );
+        assert!(
+            !ev_q.sample.as_deref().unwrap_or("").contains(secret),
+            "sample leaked {secret}: {:?}",
+            ev_q.sample
+        );
+    }
+    let log_q = build_forensic_log("r1", &req_enc_q, &v_enc_q, &def_fp, None);
+    let log_q_dbg = format!("{:?}", log_q.attributes);
+    for secret in ["secret_q_1", "secret_q_2", "secret_q_3"] {
+        assert!(!log_q_dbg.contains(secret), "OTLP log leaked {secret}");
+    }
+
+    // 4. Cookie & Authorization header matches redact primary_sample in verdict, event, and OTLP log.
+    let mut h_ck = http::HeaderMap::new();
+    h_ck.insert(
+        "cookie",
+        "session=sess_secret_xyz' UNION SELECT password FROM users--"
+            .parse()
+            .unwrap(),
+    );
+    let req_ck = make_req("GET", "/api", "", h_ck, None);
+    let v_ck = evaluate(
+        &compiled,
+        "r1",
+        &req_ck,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_ck.effective_action, DefenseAction::Block);
+    assert_eq!(v_ck.primary_sample.as_deref(), Some("[REDACTED]"));
+    let ev_ck = build_forensic_event("r1", &req_ck, &v_ck, &def_fp);
+    assert_eq!(ev_ck.sample.as_deref(), Some("[REDACTED]"));
+    assert!(!format!("{ev_ck:?}").contains("sess_secret_xyz"));
+
+    let mut h_auth = http::HeaderMap::new();
+    h_auth.insert(
+        "authorization",
+        "Bearer bad_tok_secret_777".parse().unwrap(),
+    );
+    let req_auth = make_req("GET", "/api", "", h_auth, None);
+    let v_auth = evaluate(
+        &compiled,
+        "r1",
+        &req_auth,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_auth.effective_action, DefenseAction::Block);
+    assert_eq!(v_auth.primary_sample.as_deref(), Some("[REDACTED]"));
+    let ev_auth = build_forensic_event("r1", &req_auth, &v_auth, &def_fp);
+    assert_eq!(ev_auth.sample.as_deref(), Some("[REDACTED]"));
+    assert!(!format!("{ev_auth:?}").contains("bad_tok_secret_777"));
+}
+
+#[test]
+fn compressed_request_bodies_inspected_and_anomalies_flagged() {
+    use std::io::Write;
+
+    let compiled = owasp_policy().compile(None, None).unwrap();
+    let now = Instant::now();
+
+    let gzip_bytes = |data: &[u8]| {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+    let zlib_bytes = |data: &[u8]| {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+    let raw_deflate_bytes = |data: &[u8]| {
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+    let brotli_bytes = |data: &[u8]| {
+        let mut out = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 4, 18);
+            enc.write_all(data).unwrap();
+        }
+        out
+    };
+
+    // 1. Gzip-compressed JSON SQLi (including concatenated multi-member gzip) is caught.
+    let mut h_gz_json = http::HeaderMap::new();
+    h_gz_json.insert("content-type", "application/json".parse().unwrap());
+    h_gz_json.insert("content-encoding", "gzip".parse().unwrap());
+    let gz_sqli = gzip_bytes(br#"{"q":"1' UNION SELECT password FROM users--"}"#);
+    let v_gz = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/api/search", "", h_gz_json.clone(), Some(&gz_sqli)),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_gz.effective_action, DefenseAction::Block);
+    assert!(v_gz.tags.contains("sqli"));
+
+    let mut multi_gz = gzip_bytes(b"{\"a\":\"ok\",");
+    multi_gz.extend_from_slice(&gzip_bytes(
+        br#""q":"1' UNION SELECT password FROM users--"}"#,
+    ));
+    let v_mgz = evaluate(
+        &compiled,
+        "r1",
+        &make_req(
+            "POST",
+            "/api/search",
+            "",
+            h_gz_json.clone(),
+            Some(&multi_gz),
+        ),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_mgz.effective_action, DefenseAction::Block);
+    assert!(v_mgz.tags.contains("sqli"));
+
+    // 2. Benign gzip-compressed JSON stays Allowed at score 0 (zero FP).
+    let gz_clean = gzip_bytes(br#"{"user":"alice","page":1,"active":true}"#);
+    let v_clean = evaluate(
+        &compiled,
+        "r1",
+        &make_req(
+            "POST",
+            "/api/search",
+            "",
+            h_gz_json.clone(),
+            Some(&gz_clean),
+        ),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert_eq!(v_clean.effective_action, DefenseAction::Allow);
+    assert_eq!(v_clean.request_score, 0);
+
+    // 3. Deflate (both RFC 1950 zlib and RFC 1951 raw deflate) form SQLi/XSS caught.
+    let mut h_def_form = http::HeaderMap::new();
+    h_def_form.insert(
+        "content-type",
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    h_def_form.insert("content-encoding", "deflate".parse().unwrap());
+    for payload in [
+        zlib_bytes(b"q=1%27+UNION+SELECT+password+FROM+users--"),
+        raw_deflate_bytes(b"q=%3Cscript%3Ealert(1)%3C/script%3E"),
+    ] {
+        let v = evaluate(
+            &compiled,
+            "r1",
+            &make_req("POST", "/api/form", "", h_def_form.clone(), Some(&payload)),
+            None,
+            &taint::TaintTable::new(64),
+            now,
+        );
+        assert_eq!(v.effective_action, DefenseAction::Block);
+    }
+
+    // 4. Brotli-compressed multipart upload catches WAF-UPLOAD-001.
+    let mut h_br_mp = http::HeaderMap::new();
+    h_br_mp.insert(
+        "content-type",
+        "multipart/form-data; boundary=bbr".parse().unwrap(),
+    );
+    h_br_mp.insert("content-encoding", "br".parse().unwrap());
+    let br_mp = brotli_bytes(
+        b"--bbr\r\nContent-Disposition: form-data; name=\"f\"; filename=\"shell.php\"\r\n\r\nhi\r\n--bbr--\r\n",
+    );
+    let v_br = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/upload", "", h_br_mp, Some(&br_mp)),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(v_br.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"));
+
+    // 5. Gzip zip-bomb triggers WAF-PROTO-001 (ratio exceeded) without OOM.
+    let bomb = gzip_bytes(&vec![b'A'; 200_000]);
+    assert!(bomb.len() < 2048);
+    let v_bomb = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/api/search", "", h_gz_json.clone(), Some(&bomb)),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(v_bomb.hits.iter().any(|h| h.id == "WAF-PROTO-001"));
+    assert!(v_bomb.request_score >= 10);
+
+    // 6. Corrupted gzip, stacked encodings, and unsupported encoding (zstd) emit WAF-PROTO-001 (never score 0).
+    let v_corrupt = evaluate(
+        &compiled,
+        "r1",
+        &make_req(
+            "POST",
+            "/api/search",
+            "",
+            h_gz_json,
+            Some(b"not-valid-gzip"),
+        ),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(v_corrupt.hits.iter().any(|h| h.id == "WAF-PROTO-001"));
+    assert!(v_corrupt.request_score >= 6);
+
+    let mut h_stacked = http::HeaderMap::new();
+    h_stacked.insert("content-type", "application/json".parse().unwrap());
+    h_stacked.insert("content-encoding", "gzip, br".parse().unwrap());
+    let v_stacked = evaluate(
+        &compiled,
+        "r1",
+        &make_req("POST", "/api/search", "", h_stacked, Some(&gz_clean)),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(v_stacked.hits.iter().any(|h| h.id == "WAF-PROTO-001"));
+    assert!(v_stacked.request_score >= 6);
+
+    let mut h_zstd = http::HeaderMap::new();
+    h_zstd.insert("content-type", "application/json".parse().unwrap());
+    h_zstd.insert("content-encoding", "zstd".parse().unwrap());
+    let v_zstd = evaluate(
+        &compiled,
+        "r1",
+        &make_req(
+            "POST",
+            "/api/search",
+            "",
+            h_zstd,
+            Some(b"\x28\xb5\x2f\xfd\x00\x58\x00\x00"),
+        ),
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(v_zstd.hits.iter().any(|h| h.id == "WAF-PROTO-001"));
+    assert!(v_zstd.request_score >= 6);
+
+    // 7. Truncated prefix gzip (body.complete = false) inspects prefix cleanly without false malformed hit.
+    let mut prefix_pol = owasp_policy();
+    prefix_pol.waf.body_inspect.mode = "prefix".into();
+    let c_prefix = prefix_pol.compile(None, None).unwrap();
+    let long_clean = format!(
+        r#"{{"items":[{}]}}"#,
+        (0..500)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let gz_long = gzip_bytes(long_clean.as_bytes());
+    let trunc_len = (gz_long.len() / 2).max(32);
+    let mut h_p = http::HeaderMap::new();
+    h_p.insert("content-type", "application/json".parse().unwrap());
+    h_p.insert("content-encoding", "gzip".parse().unwrap());
+    let mut req_trunc = make_req("POST", "/api/items", "", h_p, Some(&gz_long[..trunc_len]));
+    req_trunc.body.as_mut().unwrap().complete = false;
+    let v_trunc = evaluate(
+        &c_prefix,
+        "r1",
+        &req_trunc,
+        None,
+        &taint::TaintTable::new(64),
+        now,
+    );
+    assert!(
+        !v_trunc.hits.iter().any(|h| h.id == "WAF-PROTO-001"),
+        "prefix-truncated valid gzip must not false-positive WAF-PROTO-001: {v_trunc:?}"
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_decoy_packs_and_custom_rules_fast_path() {
     let mut p = owasp_policy();

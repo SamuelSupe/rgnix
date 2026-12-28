@@ -9,8 +9,9 @@ use opentelemetry_proto::tonic::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +28,7 @@ fn is_sensitive_header(name: &str) -> bool {
         "api_key",
         "apikey",
         "access_key",
+        "access-key",
         "password",
         "passwd",
         "credential",
@@ -38,29 +40,230 @@ fn is_sensitive_header(name: &str) -> bool {
     PATS.iter().any(|p| l.contains(p))
 }
 
-fn redact_query(query: &str, capture_credentials: bool) -> String {
-    if query.is_empty() || capture_credentials {
-        return truncate_utf8(query, 1024).into();
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    if is_sensitive_header(raw_key) {
+        return true;
     }
-    let mut out = String::with_capacity(query.len().min(1024));
+    if !raw_key.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return false;
+    }
+    let d1 = url::form_urlencoded::parse(raw_key.as_bytes())
+        .next()
+        .map(|(k, _)| k)
+        .unwrap_or_default();
+    if is_sensitive_header(d1.as_ref()) {
+        return true;
+    }
+    if d1.contains('%') {
+        let d2 = percent_encoding::percent_decode_str(d1.as_ref()).decode_utf8_lossy();
+        if is_sensitive_header(d2.as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn redact_query_limited(query: &str, capture_credentials: bool, limit: usize) -> String {
+    if query.is_empty() || capture_credentials {
+        return truncate_utf8(query, limit).into();
+    }
+    let mut out = String::with_capacity(query.len().min(limit));
     for seg in query.split('&') {
         if !out.is_empty() {
-            if out.len() >= 1024 {
+            if out.len() >= limit {
                 break;
             }
             out.push('&');
         }
         if let Some((k, _)) = seg.split_once('=')
-            && is_sensitive_header(k)
+            && is_sensitive_query_key(k)
         {
-            let rem = 1024usize.saturating_sub(out.len());
+            let rem = limit.saturating_sub(out.len());
             let redacted = format!("{k}=[REDACTED]");
             out.push_str(truncate_utf8(&redacted, rem));
         } else {
-            let rem = 1024usize.saturating_sub(out.len());
+            let rem = limit.saturating_sub(out.len());
             out.push_str(truncate_utf8(seg, rem));
         }
-        if out.len() >= 1024 {
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_query(query: &str, capture_credentials: bool) -> String {
+    redact_query_limited(query, capture_credentials, 1024)
+}
+
+fn is_sensitive_body_or_credential_field(field: &str) -> bool {
+    if field == "cookie" || field.starts_with("cookie:") {
+        return true;
+    }
+    if let Some(hdr) = field.strip_prefix("header:") {
+        return is_sensitive_header(hdr);
+    }
+    if let Some(arg) = field
+        .strip_prefix("arg:")
+        .or_else(|| field.strip_prefix("arg_name:"))
+    {
+        return is_sensitive_query_key(arg);
+    }
+    matches!(
+        field,
+        "body" | "body:form" | "body:multipart" | "body:multipart_header"
+    ) || field.starts_with("json:/")
+        || field.starts_with("json_key:/")
+        || field.starts_with("form:")
+        || field.starts_with("form_name:")
+        || field.starts_with("multipart:")
+        || field.starts_with("multipart_name:")
+}
+
+fn scrub_sensitive_text(input: &str) -> Cow<'_, str> {
+    static RE_JSON: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_KV: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_AUTH: OnceLock<regex::Regex> = OnceLock::new();
+
+    let re_json = RE_JSON.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)("(?:[^"\\]*(?:auth|cookie|token|secret|api[-_]?key|access[-_]?key|passw(?:or)?d|credential|private[-_]?key|session|jwt)[^"\\]*)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|[^\s,}\]]+)"#,
+        )
+        .expect("valid json scrub regex")
+    });
+    let re_kv = RE_KV.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b([a-z0-9_.%-]*(?:auth|cookie|token|secret|api[-_]?key|access[-_]?key|passw(?:or)?d|credential|private[-_]?key|session|jwt)[a-z0-9_.%-]*)\s*([:=])\s*([^&\r\n;,}"']+)"#,
+        )
+        .expect("valid kv scrub regex")
+    });
+    let re_auth = RE_AUTH.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+            .expect("valid auth scrub regex")
+    });
+
+    let s1 = re_json.replace_all(input, r#"${1}"[REDACTED]""#);
+    let s2 = re_kv.replace_all(s1.as_ref(), "${1}${2}[REDACTED]");
+    let s3 = re_auth.replace_all(s2.as_ref(), "${1} [REDACTED]");
+    if matches!(s3, Cow::Borrowed(_))
+        && matches!(s2, Cow::Borrowed(_))
+        && matches!(s1, Cow::Borrowed(_))
+    {
+        Cow::Borrowed(input)
+    } else {
+        Cow::Owned(s3.into_owned())
+    }
+}
+
+pub(crate) fn redact_hit_sample(field: &str, sample: &str, max_len: usize) -> String {
+    if is_sensitive_body_or_credential_field(field) {
+        return "[REDACTED]".into();
+    }
+    if field == "query" {
+        return redact_query_limited(sample, false, max_len);
+    }
+    if field.starts_with("header:") {
+        let scrubbed = if let Some((prefix, q)) = sample.split_once('?') {
+            let rq = redact_query_limited(q, false, max_len);
+            Cow::Owned(format!("{prefix}?{rq}"))
+        } else {
+            Cow::Borrowed(sample)
+        };
+        let cleaned = scrub_sensitive_text(scrubbed.as_ref());
+        return truncate_utf8(cleaned.as_ref(), max_len).into();
+    }
+    truncate_utf8(sample, max_len).into()
+}
+
+pub(crate) fn redact_sample(
+    field: Option<&str>,
+    sample: Option<&str>,
+    capture_credentials: bool,
+) -> Option<String> {
+    let s = sample?;
+    if capture_credentials {
+        return Some(truncate_utf8(s, 512).into());
+    }
+    match field {
+        Some(f) => Some(redact_hit_sample(f, s, 512)),
+        None => {
+            let cleaned = scrub_sensitive_text(s);
+            Some(truncate_utf8(cleaned.as_ref(), 512).into())
+        }
+    }
+}
+
+fn redact_json_value(val: &mut serde_json::Value, depth: usize) {
+    if depth >= 32 {
+        return;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_header(k) {
+                    *v = serde_json::Value::String("[REDACTED]".into());
+                } else {
+                    redact_json_value(v, depth + 1);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_value(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_multipart_preview(text: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    let mut in_headers = false;
+    let mut redact_part = false;
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("--") && line.len() >= 4 {
+            in_headers = true;
+            redact_part = false;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let rem = max_bytes.saturating_sub(out.len());
+            out.push_str(truncate_utf8(line, rem));
+        } else if in_headers {
+            if line.is_empty() {
+                in_headers = false;
+            } else if line.len() >= 20
+                && line.as_bytes()[..20].eq_ignore_ascii_case(b"content-disposition:")
+            {
+                for seg in super::waf::split_header_params(line).into_iter().skip(1) {
+                    if let Some((k, v)) = seg.trim().split_once('=')
+                        && k.trim().eq_ignore_ascii_case("name")
+                        && is_sensitive_header(v.trim().trim_matches('"'))
+                    {
+                        redact_part = true;
+                    }
+                }
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let rem = max_bytes.saturating_sub(out.len());
+            let cleaned = scrub_sensitive_text(line);
+            out.push_str(truncate_utf8(cleaned.as_ref(), rem));
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let rem = max_bytes.saturating_sub(out.len());
+            if redact_part {
+                out.push_str(truncate_utf8("[REDACTED]", rem));
+            } else {
+                let cleaned = scrub_sensitive_text(line);
+                out.push_str(truncate_utf8(cleaned.as_ref(), rem));
+            }
+        }
+        if out.len() >= max_bytes {
             break;
         }
     }
@@ -172,11 +375,44 @@ fn format_headers_redacted(req: &RequestData, capture_credentials: bool) -> Opti
     (!out.is_empty()).then_some(out)
 }
 
-fn body_preview(req: &RequestData, max_bytes: usize) -> Option<String> {
-    (max_bytes > 0)
-        .then(|| req.body.as_ref().filter(|b| !b.bytes.is_empty()))
-        .flatten()
-        .map(|b| String::from_utf8_lossy(&b.bytes[..b.bytes.len().min(max_bytes)]).into_owned())
+fn body_preview(req: &RequestData, max_bytes: usize, capture_credentials: bool) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let b = req.body.as_ref().filter(|b| !b.bytes.is_empty())?;
+    if capture_credentials {
+        let raw = String::from_utf8_lossy(&b.bytes[..b.bytes.len().min(max_bytes)]);
+        return Some(truncate_utf8(raw.as_ref(), max_bytes).into());
+    }
+    let ct = req
+        .headers
+        .get("content-type")
+        .unwrap_or("")
+        .trim_ascii_start()
+        .to_ascii_lowercase();
+    let cap = b.bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+    let slice = &b.bytes[..cap];
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        let s = String::from_utf8_lossy(slice);
+        return Some(redact_query_limited(s.as_ref(), false, max_bytes));
+    }
+    if (ct.starts_with("application/json")
+        || ct.contains("+json")
+        || matches!(slice.trim_ascii_start().first(), Some(b'{' | b'[')))
+        && let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(slice)
+    {
+        redact_json_value(&mut val, 0);
+        if let Ok(ser) = serde_json::to_string(&val) {
+            return Some(truncate_utf8(&ser, max_bytes).into());
+        }
+    }
+    if ct.starts_with("multipart/form-data") {
+        let s = String::from_utf8_lossy(slice);
+        return Some(redact_multipart_preview(s.as_ref(), max_bytes));
+    }
+    let s = String::from_utf8_lossy(&slice[..slice.len().min(max_bytes.saturating_mul(2))]);
+    let scrubbed = scrub_sensitive_text(s.as_ref());
+    Some(truncate_utf8(scrubbed.as_ref(), max_bytes).into())
 }
 
 pub fn build_forensic_event(
@@ -196,7 +432,12 @@ pub fn build_forensic_event(
         .capture_headers
         .then(|| format_headers_redacted(req, v.capture_credentials))
         .flatten();
-    let body_preview = body_preview(req, pol.max_body_preview_bytes);
+    let body_preview = body_preview(req, pol.max_body_preview_bytes, v.capture_credentials);
+    let sample = redact_sample(
+        v.primary_field.as_deref(),
+        v.primary_sample.as_deref(),
+        v.capture_credentials,
+    );
     ForensicEvent {
         timestamp,
         route: route_id.into(),
@@ -224,10 +465,7 @@ pub fn build_forensic_event(
             .primary_field
             .as_deref()
             .map(|s| truncate_utf8(s, 256).into()),
-        sample: v
-            .primary_sample
-            .as_deref()
-            .map(|s| truncate_utf8(s, 512).into()),
+        sample,
         headers,
         body_preview,
     }
@@ -250,7 +488,7 @@ impl Default for ForensicPolicy {
         Self {
             otlp_enabled: true,
             max_events_per_second: 100,
-            max_body_preview_bytes: 2048,
+            max_body_preview_bytes: 0,
             capture_headers: true,
             mirror_backend: None,
             mirror_backend_ref: None,
@@ -342,16 +580,18 @@ pub fn build_forensic_log(
     ));
     let redacted_query =
         (!req.query.is_empty()).then(|| redact_query(&req.query, v.capture_credentials));
+    let redacted_sample = redact_sample(
+        v.primary_field.as_deref(),
+        v.primary_sample.as_deref(),
+        v.capture_credentials,
+    );
     let opt_s = [
         ("url.query", redacted_query.as_deref()),
         (
             "rgnix.defense.matched_field",
             v.primary_field.as_deref().map(|s| truncate_utf8(s, 256)),
         ),
-        (
-            "rgnix.defense.sample",
-            v.primary_sample.as_deref().map(|s| truncate_utf8(s, 512)),
-        ),
+        ("rgnix.defense.sample", redacted_sample.as_deref()),
         ("rgnix.defense.decoy", v.decoy_name.as_deref()),
     ];
     for (k, val) in opt_s {
@@ -364,7 +604,7 @@ pub fn build_forensic_log(
     {
         attrs.push(kvs("rgnix.defense.headers", &out));
     }
-    if let Some(preview) = body_preview(req, pol.max_body_preview_bytes) {
+    if let Some(preview) = body_preview(req, pol.max_body_preview_bytes, v.capture_credentials) {
         attrs.push(kvs("rgnix.defense.body_preview", &preview));
     }
     let err = v.effective_action.is_intervening();

@@ -48,8 +48,10 @@ spec:
     banScore: 25
     noXdpBanCidrs:
       - "100.64.0.0/10"
+    # Note: enabling xdpBan under `locked: true` forbids child routes from switching to
+    # `taint.scope: route` (host-wide XDP bans cannot be disabled by route-scoped isolation).
     xdpBan:
-      enabled: true
+      enabled: false
       ttl: 15m
     responseFeedback:
       enabled: true
@@ -149,7 +151,8 @@ spec:
   mode: enforce
   taint:
     scope: route
-    inheritGatewayTaint: false
+    # Locked Gateway-scoped baselines always keep Gateway-level taint enforcement inherited.
+    inheritGatewayTaint: true
     ttl: 30m
     trapScore: 10
   waf:

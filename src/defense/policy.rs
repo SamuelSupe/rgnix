@@ -277,7 +277,8 @@ fn validate_cidr_list(cidrs: &[String], label: &str) -> Result<()> {
         let net: IpNet = raw
             .parse()
             .with_context(|| format!("invalid {label} {raw:?}"))?;
-        ensure!(net.prefix_len() > 0, "catch-all {label} {raw:?}");
+        let canon = crate::identity::canonical_net(net);
+        ensure!(canon.prefix_len() > 0, "catch-all {label} {raw:?}");
     }
     Ok(())
 }
@@ -443,11 +444,19 @@ impl DefensePolicy {
                 || rtt.scope != taint::TaintScope::Route
                 || gt.scope != taint::TaintScope::Gateway;
             lock(iso_ok, "route taint isolation disallowed")?;
+            lock(
+                !(gt.xdp_ban.enabled && rtt.scope == taint::TaintScope::Route),
+                "route scope cannot disable locked taint.xdpBan",
+            )?;
             lock(rtt.enabled || !gt.enabled, "route cannot disable taint")?;
-            if gt.inherit_gateway_taint {
+            if gt.inherit_gateway_taint
+                || (gt.enabled
+                    && gt.scope == taint::TaintScope::Gateway
+                    && m.taint.scope == taint::TaintScope::Route)
+            {
                 m.taint.inherit_gateway_taint = true;
             }
-            if gt.xdp_ban.enabled && m.taint.scope != taint::TaintScope::Route {
+            if gt.xdp_ban.enabled {
                 lock(
                     rtt.xdp_ban.enabled || rtt.xdp_ban == Default::default(),
                     "route cannot disable locked taint.xdpBan",
@@ -636,9 +645,10 @@ impl DefensePolicy {
                 rt.forensic.capture_headers || !gw.forensic.capture_headers,
                 "route cannot disable locked forensic.captureHeaders",
             )?;
+            let def_f = forensic::ForensicPolicy::default();
             if rt.forensic.max_body_preview_bytes < gw.forensic.max_body_preview_bytes {
                 lock(
-                    rt.forensic.max_body_preview_bytes == 2048,
+                    rt.forensic.max_body_preview_bytes == def_f.max_body_preview_bytes,
                     "route cannot shrink locked forensic.maxBodyPreviewBytes",
                 )?;
                 m.forensic.max_body_preview_bytes = gw.forensic.max_body_preview_bytes;
@@ -789,12 +799,12 @@ impl DefensePolicy {
         let cidrs = self
             .bypass_cidrs
             .iter()
-            .map(|s| s.parse())
+            .map(|s| s.parse().map(crate::identity::canonical_net))
             .collect::<std::result::Result<_, _>>()?;
         let no_xdp_ban_cidrs = t
             .no_xdp_ban_cidrs
             .iter()
-            .map(|s| s.parse())
+            .map(|s| s.parse().map(crate::identity::canonical_net))
             .collect::<std::result::Result<_, _>>()?;
         let custom_rules: Vec<waf::CompiledCustomRule> = w
             .custom_rules

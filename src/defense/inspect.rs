@@ -3,11 +3,11 @@
 
 use super::{
     CompiledDefense, DefenseAction, DefenseMode, DefenseVerdict, RuleHit, TagMask, deception,
-    gossip, taint,
+    forensic, gossip, taint,
     waf::{self, BuiltinEngine, CleanMode, FieldKind, RulesetMask, Severity, truncate_utf8},
 };
 use crate::{body::Inspection, script::RequestData};
-use std::{borrow::Cow, net::IpAddr, time::Instant};
+use std::{borrow::Cow, io::Read, net::IpAddr, time::Instant};
 
 #[derive(Clone, Copy)]
 pub(crate) enum BodyKind {
@@ -67,11 +67,16 @@ struct EvalState<'a> {
     custom_act: Option<DefenseAction>,
     canary_observe_hit: bool,
     depth_overflow_hit: bool,
+    inspected_bytes: usize,
     hits: Vec<RuleHit>,
     tags: TagMask,
 }
 
 const MAX_HITS_PER_REQUEST: usize = 64;
+const WINDOW_OVERLAP_BYTES: usize = 512;
+const MAX_TOTAL_INSPECTED_BYTES: usize = crate::body::MAX_INSPECT_BYTES * 3;
+const MAX_DECOMPRESS_RATIO: usize = 32;
+const MIN_RATIO_CHECK_OUTPUT: usize = 4096;
 
 impl<'a> EvalState<'a> {
     #[inline]
@@ -115,13 +120,14 @@ impl<'a> EvalState<'a> {
         self.tags.set_idx(rs);
         if self.hits.len() < MAX_HITS_PER_REQUEST {
             let (ruleset, severity) = (waf::ALL_RULESETS[rs].into(), Severity::from_score(sc));
-            let sample = truncate_utf8(s, 200).into();
+            let field = Self::format_target(target.0, target.1);
+            let sample = forensic::redact_hit_sample(&field, s, 200);
             self.hits.push(RuleHit {
                 id,
                 ruleset,
                 severity,
                 score: sc,
-                field: Self::format_target(target.0, target.1),
+                field,
                 sample,
             });
         }
@@ -162,7 +168,47 @@ impl<'a> EvalState<'a> {
         if raw.is_empty() {
             return;
         }
-        let val = truncate_utf8(raw, waf::MAX_FIELD_BYTES);
+        if raw.len() <= waf::MAX_FIELD_BYTES {
+            self.inspected_bytes = self.inspected_bytes.saturating_add(raw.len());
+            self.inspect_parts_window(k, pfx, key, raw, mode, dirty);
+            return;
+        }
+        // Scan fields larger than MAX_FIELD_BYTES in overlapping 8 KiB windows (512B overlap
+        // catches boundary-straddling payloads), bounded by MAX_TOTAL_INSPECTED_BYTES.
+        let cap = raw.len();
+        let step = waf::MAX_FIELD_BYTES - WINDOW_OVERLAP_BYTES;
+        let mut start = 0usize;
+        while start < cap {
+            while start < cap && !raw.is_char_boundary(start) {
+                start += 1;
+            }
+            if start >= cap {
+                break;
+            }
+            let slice = truncate_utf8(&raw[start..cap], waf::MAX_FIELD_BYTES);
+            if slice.is_empty() {
+                break;
+            }
+            if start > 0 && self.inspected_bytes >= MAX_TOTAL_INSPECTED_BYTES {
+                break;
+            }
+            self.inspected_bytes = self.inspected_bytes.saturating_add(slice.len());
+            self.inspect_parts_window(k, pfx, key, slice, mode, false);
+            if start + slice.len() >= cap {
+                break;
+            }
+            start = start.saturating_add(step);
+        }
+    }
+    fn inspect_parts_window(
+        &mut self,
+        k: FieldKind,
+        pfx: &str,
+        key: &str,
+        val: &str,
+        mode: CleanMode,
+        dirty: bool,
+    ) {
         let has_c = !self.c.custom_rules.is_empty();
         if !dirty && !has_c && waf::is_strictly_clean(val.as_bytes(), mode, self.e) {
             return;
@@ -184,13 +230,14 @@ impl<'a> EvalState<'a> {
                 if r.regex.is_match(val) || (dec != val && r.regex.is_match(dec)) {
                     self.tags.insert("custom");
                     if self.hits.len() < MAX_HITS_PER_REQUEST {
-                        let sample = truncate_utf8(dec, 200).into();
+                        let field = Self::format_target(pfx, key);
+                        let sample = forensic::redact_hit_sample(&field, dec, 200);
                         self.hits.push(RuleHit {
                             id: r.spec.id.clone(),
                             ruleset: "custom".into(),
                             severity: r.spec.severity,
                             score: r.spec.score,
-                            field: Self::format_target(pfx, key),
+                            field,
                             sample,
                         });
                     }
@@ -260,37 +307,15 @@ impl<'a> EvalState<'a> {
     }
     fn emit_field_overflow(&mut self, k: FieldKind, target: &str, msg: &str) {
         self.tags.insert("hpp_overflow");
+        self.emit_proto_anomaly(k, target, 6, msg);
+    }
+    fn emit_proto_anomaly(&mut self, k: FieldKind, target: &str, score: u32, msg: &str) {
         if !self.excluded(k, target, "scanner", "WAF-PROTO-001") {
-            self.hit(k, 7, "WAF-PROTO-001".into(), 6, target, msg);
+            self.hit(k, 7, "WAF-PROTO-001".into(), score, target, msg);
         }
     }
     fn inspect_raw_windowed(&mut self, k: FieldKind, target: &str, txt: &str, dirty: bool) {
-        if txt.len() <= waf::MAX_FIELD_BYTES {
-            self.inspect(k, target, txt, CleanMode::Plain, dirty);
-            return;
-        }
-        // Scan the full buffered text (already bounded by `bodyInspect.maxBytes <= MAX_INSPECT_BYTES`)
-        // in overlapping 8 KiB windows (512B overlap catches boundary-straddling payloads).
-        let cap = txt.len();
-        let step = waf::MAX_FIELD_BYTES - 512;
-        let mut start = 0usize;
-        while start < cap {
-            while start < cap && !txt.is_char_boundary(start) {
-                start += 1;
-            }
-            if start >= cap {
-                break;
-            }
-            let slice = truncate_utf8(&txt[start..cap], waf::MAX_FIELD_BYTES);
-            if slice.is_empty() {
-                break;
-            }
-            self.inspect(k, target, slice, CleanMode::Plain, false);
-            if start + slice.len() >= cap {
-                break;
-            }
-            start = start.saturating_add(step);
-        }
+        self.inspect_parts(k, "", target, txt, CleanMode::Plain, dirty);
     }
     fn inspect_form(
         &mut self,
@@ -817,29 +842,6 @@ fn extract_multipart_boundary(ct: &str) -> Option<&str> {
     None
 }
 
-fn is_binary_part_ct(ct_line: &str) -> bool {
-    let val = ct_line
-        .split_once(':')
-        .map_or("", |(_, v)| v)
-        .trim()
-        .to_ascii_lowercase();
-    const BIN: &[&str] = &[
-        "image/",
-        "video/",
-        "audio/",
-        "font/",
-        "application/octet-stream",
-        "application/pdf",
-        "application/zip",
-        "application/gzip",
-        "application/wasm",
-        "application/x-tar",
-        "application/vnd.",
-        "application/msword",
-    ];
-    BIN.iter().any(|p| val.starts_with(p))
-}
-
 fn parse_cd_meta(cd_line: &str) -> (String, bool) {
     let mut name = String::new();
     let mut has_filename = false;
@@ -858,6 +860,97 @@ fn parse_cd_meta(cd_line: &str) -> (String, bool) {
     (name, has_filename)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestEncoding {
+    Identity,
+    Gzip,
+    Deflate,
+    Brotli,
+    Stacked,
+    Unsupported,
+}
+
+enum DecompressOutcome {
+    Ok(Vec<u8>),
+    RatioExceeded(Vec<u8>),
+    Malformed(Vec<u8>),
+}
+
+fn read_bounded_decompressed(
+    reader: &mut impl Read,
+    compressed_len: usize,
+    out_cap: usize,
+    body_complete: bool,
+) -> DecompressOutcome {
+    let mut out = Vec::with_capacity(compressed_len.min(out_cap));
+    let mut buf = [0u8; 4096];
+    let ratio_limit = compressed_len.saturating_mul(MAX_DECOMPRESS_RATIO);
+    loop {
+        let want = (out_cap + 1).saturating_sub(out.len()).min(buf.len());
+        if want == 0 {
+            break;
+        }
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => return DecompressOutcome::Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() >= MIN_RATIO_CHECK_OUTPUT && out.len() > ratio_limit {
+                    out.truncate(out_cap);
+                    return DecompressOutcome::RatioExceeded(out);
+                }
+                if out.len() > out_cap {
+                    out.truncate(out_cap);
+                    return DecompressOutcome::Ok(out);
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::UnexpectedEof
+                    && !body_complete
+                    && !out.is_empty() =>
+            {
+                return DecompressOutcome::Ok(out);
+            }
+            Err(_) => {
+                out.truncate(out_cap);
+                return DecompressOutcome::Malformed(out);
+            }
+        }
+    }
+    out.truncate(out_cap);
+    DecompressOutcome::Ok(out)
+}
+
+fn decompress_request_body(
+    enc: RequestEncoding,
+    bytes: &[u8],
+    out_cap: usize,
+    body_complete: bool,
+) -> DecompressOutcome {
+    match enc {
+        RequestEncoding::Gzip => {
+            let mut dec = flate2::read::MultiGzDecoder::new(bytes);
+            read_bounded_decompressed(&mut dec, bytes.len(), out_cap, body_complete)
+        }
+        RequestEncoding::Deflate => {
+            let mut zdec = flate2::read::ZlibDecoder::new(bytes);
+            match read_bounded_decompressed(&mut zdec, bytes.len(), out_cap, body_complete) {
+                DecompressOutcome::Malformed(out) if out.is_empty() => {
+                    let mut raw = flate2::read::DeflateDecoder::new(bytes);
+                    read_bounded_decompressed(&mut raw, bytes.len(), out_cap, body_complete)
+                }
+                other => other,
+            }
+        }
+        RequestEncoding::Brotli => {
+            let mut dec = brotli::Decompressor::new(bytes, 4096);
+            read_bounded_decompressed(&mut dec, bytes.len(), out_cap, body_complete)
+        }
+        RequestEncoding::Identity | RequestEncoding::Stacked | RequestEncoding::Unsupported => {
+            DecompressOutcome::Ok(Vec::new())
+        }
+    }
+}
+
 fn inspect_multipart_body(
     st: &mut EvalState<'_>,
     c: &CompiledDefense,
@@ -870,69 +963,72 @@ fn inspect_multipart_body(
         Headers,
         Body,
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LastHeader {
+        None,
+        Cd,
+        Ct,
+    }
     let lim = bytes.len().min(crate::body::MAX_INSPECT_BYTES);
     let text = String::from_utf8_lossy(&bytes[..lim]);
     let delim = extract_multipart_boundary(ct_header).map(|b| format!("--{b}"));
     struct MultipartAcc<'a> {
         chk_rce: bool,
         custom_upload_exts: Option<&'a [String]>,
-        headers: Vec<String>,
+        cd_headers: Vec<String>,
+        ct_headers: Vec<String>,
+        other_header_count: usize,
+        last_header: LastHeader,
         body_buf: String,
+        body_dirty: bool,
+        part_body_counted: bool,
         part_name: String,
         part_is_file: bool,
-        part_is_binary: bool,
         inspected_items: usize,
         overflowed: bool,
     }
     impl MultipartAcc<'_> {
         fn flush_headers(&mut self, st: &mut EvalState<'_>) {
-            for h in self.headers.drain(..) {
-                let hb = h.as_bytes();
-                let cd = hb.len() >= 20 && hb[..20].eq_ignore_ascii_case(b"content-disposition:");
-                let cth = hb.len() >= 13 && hb[..13].eq_ignore_ascii_case(b"content-type:");
-                if !cd && !cth {
-                    continue;
+            let cd_count = self.cd_headers.len();
+            let mut any_file = false;
+            for h in self.cd_headers.drain(..) {
+                let (nm, is_file) = parse_cd_meta(&h);
+                if !nm.is_empty() {
+                    self.part_name = nm;
                 }
-                if cd {
-                    let (nm, is_file) = parse_cd_meta(&h);
-                    if !nm.is_empty() {
-                        self.part_name = nm;
-                    }
-                    self.part_is_file |= is_file;
-                    // Always check dangerous upload filenames even past MAX_EXTRACTED_FIELDS so
-                    // padding 128 dummy parts can never bypass `WAF-UPLOAD-001`.
-                    if self.chk_rce
-                        && let Some((fname, _reason)) =
-                            waf::detect_dangerous_multipart_filename_with_exts(
-                                &h,
-                                self.custom_upload_exts,
-                            )
-                        && !st.excluded(
-                            FieldKind::BodyRaw,
-                            "body:multipart_filename",
-                            "rce",
-                            "WAF-UPLOAD-001",
+                any_file |= is_file;
+                // Always check dangerous upload filenames on EVERY Content-Disposition line
+                // (untruncated up to MAX_INSPECT_BYTES) even past MAX_EXTRACTED_FIELDS or
+                // after arbitrary dummy Content-Type headers.
+                if self.chk_rce
+                    && let Some((fname, _reason)) =
+                        waf::detect_dangerous_multipart_filename_with_exts(
+                            &h,
+                            self.custom_upload_exts,
                         )
-                    {
-                        st.tags.insert("upload");
-                        st.hit(
-                            FieldKind::BodyRaw,
-                            3,
-                            "WAF-UPLOAD-001".into(),
-                            10,
-                            "body:multipart_filename",
-                            &fname,
-                        );
-                    }
-                } else if cth && is_binary_part_ct(&h) {
-                    self.part_is_binary = true;
+                    && !st.excluded(
+                        FieldKind::BodyRaw,
+                        "body:multipart_filename",
+                        "rce",
+                        "WAF-UPLOAD-001",
+                    )
+                {
+                    st.tags.insert("upload");
+                    st.hit(
+                        FieldKind::BodyRaw,
+                        3,
+                        "WAF-UPLOAD-001".into(),
+                        10,
+                        "body:multipart_filename",
+                        &fname,
+                    );
                 }
                 if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
                     self.overflowed = true;
                     continue;
                 }
                 self.inspected_items += 1;
-                if cd && !self.part_name.is_empty() {
+                if !self.part_name.is_empty() {
                     st.inspect(
                         FieldKind::FormArg,
                         &format!("multipart_name:{}", self.part_name),
@@ -944,30 +1040,84 @@ fn inspect_multipart_body(
                 st.inspect(
                     FieldKind::BodyRaw,
                     "body:multipart_header",
+                    &h,
+                    CleanMode::Header,
+                    false,
+                );
+            }
+            // Only skip body inspection on unambiguous file-upload parts (`filename=...`);
+            // non-file form fields are ALWAYS inspected even with a spoofed binary Content-Type,
+            // and duplicate Content-Disposition headers on one part fail safe (do not skip).
+            if cd_count > 1 {
+                self.overflowed = true;
+                self.part_is_file = false;
+            } else {
+                self.part_is_file = any_file;
+            }
+            for h in self.ct_headers.drain(..) {
+                if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                    self.overflowed = true;
+                    continue;
+                }
+                self.inspected_items += 1;
+                st.inspect(
+                    FieldKind::BodyRaw,
+                    "body:multipart_header",
                     truncate_utf8(&h, 1024),
                     CleanMode::Header,
                     false,
                 );
             }
+            self.other_header_count = 0;
+            self.last_header = LastHeader::None;
         }
-        fn flush_body(&mut self, st: &mut EvalState<'_>) {
-            if !self.part_is_file && !self.part_is_binary && !self.body_buf.is_empty() {
-                let trimmed = self.body_buf.trim_end_matches(['\r', '\n']);
-                if !trimmed.is_empty() {
+        fn flush_body_chunk(&mut self, st: &mut EvalState<'_>, is_final: bool) {
+            if self.part_is_file || self.body_buf.is_empty() {
+                return;
+            }
+            let slice = if is_final {
+                self.body_buf.trim_end_matches(['\r', '\n'])
+            } else {
+                self.body_buf.as_str()
+            };
+            if !slice.is_empty() {
+                if !self.part_body_counted {
                     if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
                         self.overflowed = true;
                     } else {
                         self.inspected_items += 1;
-                        let tgt = if self.part_name.is_empty() {
-                            Cow::Borrowed("multipart:field")
-                        } else {
-                            Cow::Owned(format!("multipart:{}", self.part_name))
-                        };
-                        st.inspect(FieldKind::FormArg, &tgt, trimmed, CleanMode::Plain, false);
+                        self.part_body_counted = true;
                     }
                 }
+                if self.part_body_counted {
+                    let tgt = if self.part_name.is_empty() {
+                        Cow::Borrowed("multipart:field")
+                    } else {
+                        Cow::Owned(format!("multipart:{}", self.part_name))
+                    };
+                    st.inspect(FieldKind::FormArg, &tgt, slice, CleanMode::Plain, false);
+                }
+            }
+            if is_final {
+                self.body_buf.clear();
+            } else if self.body_buf.len() > WINDOW_OVERLAP_BYTES {
+                let mut keep_start = self.body_buf.len() - WINDOW_OVERLAP_BYTES;
+                while keep_start < self.body_buf.len()
+                    && !self.body_buf.is_char_boundary(keep_start)
+                {
+                    keep_start += 1;
+                }
+                self.body_buf.drain(..keep_start);
+            }
+            self.body_dirty = false;
+        }
+        fn flush_body(&mut self, st: &mut EvalState<'_>) {
+            if self.body_dirty {
+                self.flush_body_chunk(st, true);
             }
             self.body_buf.clear();
+            self.body_dirty = false;
+            self.part_body_counted = false;
         }
         fn flush(&mut self, state: State, st: &mut EvalState<'_>) {
             match state {
@@ -982,19 +1132,26 @@ fn inspect_multipart_body(
     let mut acc = MultipartAcc {
         chk_rce: c.enabled_rulesets.has_bit(1 << 3),
         custom_upload_exts: c.dangerous_upload_exts.as_deref(),
-        headers: Vec::new(),
+        cd_headers: Vec::new(),
+        ct_headers: Vec::new(),
+        other_header_count: 0,
+        last_header: LastHeader::None,
         body_buf: String::new(),
+        body_dirty: false,
+        part_body_counted: false,
         part_name: String::new(),
         part_is_file: false,
-        part_is_binary: false,
         inspected_items: 0,
         overflowed: false,
     };
 
-    let is_multipart_sig_header = |line: &str| {
+    let is_cd_header = |line: &str| {
         let lb = line.as_bytes();
-        (lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:"))
-            || (lb.len() >= 13 && lb[..13].eq_ignore_ascii_case(b"content-type:"))
+        lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:")
+    };
+    let is_ct_header = |line: &str| {
+        let lb = line.as_bytes();
+        lb.len() >= 13 && lb[..13].eq_ignore_ascii_case(b"content-type:")
     };
 
     for raw_line in text.lines() {
@@ -1022,7 +1179,10 @@ fn inspect_multipart_body(
             acc.flush(state, st);
             acc.part_name.clear();
             acc.part_is_file = false;
-            acc.part_is_binary = false;
+            acc.part_body_counted = false;
+            acc.body_dirty = false;
+            acc.other_header_count = 0;
+            acc.last_header = LastHeader::None;
             if is_closing {
                 state = State::Preamble;
                 break;
@@ -1033,53 +1193,80 @@ fn inspect_multipart_body(
         match state {
             State::Preamble => {
                 // Fallback for malformed multipart lacking a valid leading boundary line.
-                let lb = line.as_bytes();
-                if lb.len() >= 20 && lb[..20].eq_ignore_ascii_case(b"content-disposition:") {
-                    acc.headers
-                        .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                if is_cd_header(line) {
+                    acc.cd_headers.push(line.to_owned());
+                    acc.last_header = LastHeader::Cd;
                     state = State::Headers;
                 }
             }
             State::Headers => {
                 if line.is_empty() {
-                    if acc.headers.is_empty() {
+                    if acc.cd_headers.is_empty()
+                        && acc.ct_headers.is_empty()
+                        && acc.other_header_count == 0
+                    {
                         continue;
                     }
                     acc.flush_headers(st);
                     state = State::Body;
                 } else if line.starts_with([' ', '\t']) {
-                    // RFC 5322 folded header continuation up to MAX_FIELD_BYTES (closes folded
-                    // padding + filename="shell.php" bypasses).
-                    if let Some(last) = acc.headers.last_mut()
-                        && last.len() < waf::MAX_FIELD_BYTES
-                    {
-                        last.push(' ');
-                        let rem = waf::MAX_FIELD_BYTES - last.len();
-                        last.push_str(truncate_utf8(line.trim_start(), rem));
+                    // RFC 5322 folded header continuation: never truncate Content-Disposition
+                    // (bounded by MAX_INSPECT_BYTES) so >8 KiB folded padding cannot hide filename=.
+                    match acc.last_header {
+                        LastHeader::Cd => {
+                            if let Some(last) = acc.cd_headers.last_mut() {
+                                last.push(' ');
+                                last.push_str(line.trim_start());
+                            }
+                        }
+                        LastHeader::Ct => {
+                            if let Some(last) = acc.ct_headers.last_mut()
+                                && last.len() < waf::MAX_FIELD_BYTES
+                            {
+                                last.push(' ');
+                                let rem = waf::MAX_FIELD_BYTES - last.len();
+                                last.push_str(truncate_utf8(line.trim_start(), rem));
+                            }
+                        }
+                        LastHeader::None => {}
                     }
-                } else if acc.headers.len() < 16 {
-                    acc.headers
-                        .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
-                } else {
-                    // Never allow >16 dummy part headers to silently drop Content-Disposition or
-                    // Content-Type and bypass WAF-UPLOAD-001.
-                    acc.overflowed = true;
-                    if is_multipart_sig_header(line) && acc.headers.len() < 64 {
-                        acc.headers
+                } else if is_cd_header(line) {
+                    if acc.other_header_count + acc.cd_headers.len() + acc.ct_headers.len() >= 16 {
+                        acc.overflowed = true;
+                    }
+                    // Never evict or truncate Content-Disposition regardless of preceding headers.
+                    acc.cd_headers.push(line.to_owned());
+                    acc.last_header = LastHeader::Cd;
+                } else if is_ct_header(line) {
+                    if acc.other_header_count + acc.cd_headers.len() + acc.ct_headers.len() >= 16 {
+                        acc.overflowed = true;
+                    }
+                    if acc.ct_headers.len() < 16 {
+                        acc.ct_headers
                             .push(truncate_utf8(line, waf::MAX_FIELD_BYTES).to_owned());
+                        acc.last_header = LastHeader::Ct;
+                    } else {
+                        acc.other_header_count += 1;
+                        acc.last_header = LastHeader::None;
                     }
+                } else {
+                    if acc.other_header_count + acc.cd_headers.len() + acc.ct_headers.len() >= 16 {
+                        acc.overflowed = true;
+                    }
+                    acc.other_header_count += 1;
+                    acc.last_header = LastHeader::None;
                 }
             }
             State::Body => {
-                if !acc.part_is_file
-                    && !acc.part_is_binary
-                    && acc.body_buf.len() < waf::MAX_FIELD_BYTES
-                {
+                if !acc.part_is_file {
                     if !acc.body_buf.is_empty() {
                         acc.body_buf.push('\n');
                     }
-                    let rem = waf::MAX_FIELD_BYTES.saturating_sub(acc.body_buf.len());
-                    acc.body_buf.push_str(truncate_utf8(line, rem));
+                    acc.body_buf.push_str(line);
+                    acc.body_dirty = true;
+                    if acc.body_buf.len() >= waf::MAX_FIELD_BYTES {
+                        acc.flush_body_chunk(st, false);
+                    }
                 }
             }
         }
@@ -1116,6 +1303,7 @@ pub(crate) fn evaluate_slow_waf(
         custom_act: None,
         canary_observe_hit: false,
         depth_overflow_hit: false,
+        inspected_bytes: 0,
         hits: Vec::new(),
         tags: v.tags,
     };
@@ -1138,16 +1326,41 @@ pub(crate) fn evaluate_slow_waf(
             true,
         );
     }
-    let (mut ct_hdr, mut ct_count, chk_scan, mut saw_host_hdr) = (
+    let (mut ct_hdr, mut ct_count, chk_scan, mut saw_host_hdr, mut req_enc, mut unsupported_enc) = (
         None::<Cow<'_, str>>,
         0u8,
         c.enabled_rulesets.has_bit(RulesetMask::SCANNER),
         false,
+        RequestEncoding::Identity,
+        None::<String>,
     );
     req.headers.visit_all_lossy(|name, val| {
         if name == "content-type" {
             ct_count = ct_count.saturating_add(1);
             ct_hdr = Some(val.clone());
+        } else if name == "content-encoding" {
+            for tok in val.as_ref().split(',') {
+                let t = tok.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("identity") {
+                    continue;
+                }
+                let parsed = if t.eq_ignore_ascii_case("gzip") || t.eq_ignore_ascii_case("x-gzip") {
+                    RequestEncoding::Gzip
+                } else if t.eq_ignore_ascii_case("deflate") {
+                    RequestEncoding::Deflate
+                } else if t.eq_ignore_ascii_case("br") {
+                    RequestEncoding::Brotli
+                } else {
+                    if unsupported_enc.is_none() {
+                        unsupported_enc = Some(truncate_utf8(t, 32).to_owned());
+                    }
+                    RequestEncoding::Unsupported
+                };
+                req_enc = match req_enc {
+                    RequestEncoding::Identity => parsed,
+                    _ => RequestEncoding::Stacked,
+                };
+            }
         } else if name == "host" {
             saw_host_hdr = true;
         }
@@ -1239,58 +1452,115 @@ pub(crate) fn evaluate_slow_waf(
         let ct = ct_str.trim_ascii_start().as_bytes();
         let dup_ct = ct_count > 1 || req.headers.count_raw_all("content-type") > 1;
         let kind = classify_body(c, &req.path, ct, dup_ct);
-        match kind {
-            BodyKind::Skip => {}
-            BodyKind::Json => {
-                let deep = json_exceeds_depth(&body.bytes);
-                if deep {
-                    st.emit_json_depth_overflow();
+        if !matches!(kind, BodyKind::Skip) {
+            let out_cap = match c.body_inspection {
+                Inspection::Prefix(n) | Inspection::Full(n) => {
+                    n.min(crate::body::MAX_INSPECT_BYTES)
                 }
-                if has_c
-                    || deep
-                    || !waf::is_strictly_clean(&body.bytes, CleanMode::Json, e)
-                    || !is_valid_shallow_json(&body.bytes)
-                {
-                    let (parsed_ok, field_overflow) = st.inspect_json_stream(&body.bytes);
-                    if field_overflow {
-                        st.emit_field_overflow(
-                            FieldKind::Json,
-                            "json:fields",
-                            "json extracted field count exceeded 128",
+                Inspection::Off => 0,
+            };
+            let decoded_buf: Option<Vec<u8>> = match req_enc {
+                RequestEncoding::Identity => None,
+                RequestEncoding::Stacked => {
+                    st.emit_proto_anomaly(
+                        FieldKind::BodyRaw,
+                        "body:content-encoding",
+                        6,
+                        "stacked content-encoding is disallowed for body inspection",
+                    );
+                    None
+                }
+                RequestEncoding::Unsupported => {
+                    let msg = format!(
+                        "unsupported content-encoding: {}",
+                        unsupported_enc.as_deref().unwrap_or("unknown")
+                    );
+                    st.emit_proto_anomaly(FieldKind::BodyRaw, "body:content-encoding", 6, &msg);
+                    None
+                }
+                RequestEncoding::Gzip | RequestEncoding::Deflate | RequestEncoding::Brotli => {
+                    match decompress_request_body(req_enc, &body.bytes, out_cap, body.complete) {
+                        DecompressOutcome::Ok(buf) => Some(buf),
+                        DecompressOutcome::RatioExceeded(buf) => {
+                            st.emit_proto_anomaly(
+                                FieldKind::BodyRaw,
+                                "body:content-encoding",
+                                10,
+                                "compressed request body exceeded decompression ratio limit",
+                            );
+                            (!buf.is_empty()).then_some(buf)
+                        }
+                        DecompressOutcome::Malformed(buf) => {
+                            st.emit_proto_anomaly(
+                                FieldKind::BodyRaw,
+                                "body:content-encoding",
+                                6,
+                                "malformed compressed request body",
+                            );
+                            (!buf.is_empty()).then_some(buf)
+                        }
+                    }
+                }
+            };
+            let inspect_bytes: &[u8] = match &decoded_buf {
+                Some(buf) => buf.as_slice(),
+                None => &body.bytes,
+            };
+            if !inspect_bytes.is_empty() {
+                match kind {
+                    BodyKind::Skip => {}
+                    BodyKind::Json => {
+                        let deep = json_exceeds_depth(inspect_bytes);
+                        if deep {
+                            st.emit_json_depth_overflow();
+                        }
+                        if has_c
+                            || deep
+                            || !waf::is_strictly_clean(inspect_bytes, CleanMode::Json, e)
+                            || !is_valid_shallow_json(inspect_bytes)
+                        {
+                            let (parsed_ok, field_overflow) = st.inspect_json_stream(inspect_bytes);
+                            if field_overflow {
+                                st.emit_field_overflow(
+                                    FieldKind::Json,
+                                    "json:fields",
+                                    "json extracted field count exceeded 128",
+                                );
+                            }
+                            if !parsed_ok || deep || field_overflow {
+                                let cap = inspect_bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+                                let txt = String::from_utf8_lossy(&inspect_bytes[..cap]);
+                                st.inspect_raw_windowed(
+                                    FieldKind::BodyRaw,
+                                    "body",
+                                    &txt,
+                                    !has_c && !parsed_ok,
+                                );
+                            }
+                        }
+                    }
+                    BodyKind::Form
+                        if has_c || !waf::is_strictly_clean(inspect_bytes, CleanMode::Query, e) =>
+                    {
+                        st.inspect_form(
+                            inspect_bytes,
+                            FieldKind::FormArg,
+                            "form_name:",
+                            "form:",
+                            false,
                         );
                     }
-                    if !parsed_ok || deep || field_overflow {
-                        let cap = body.bytes.len().min(crate::body::MAX_INSPECT_BYTES);
-                        let txt = String::from_utf8_lossy(&body.bytes[..cap]);
-                        st.inspect_raw_windowed(
-                            FieldKind::BodyRaw,
-                            "body",
-                            &txt,
-                            !has_c && !parsed_ok,
-                        );
+                    BodyKind::Multipart => {
+                        inspect_multipart_body(&mut st, c, ct_str, inspect_bytes);
                     }
+                    BodyKind::Raw => {
+                        let cap = inspect_bytes.len().min(crate::body::MAX_INSPECT_BYTES);
+                        let txt = String::from_utf8_lossy(&inspect_bytes[..cap]);
+                        st.inspect_raw_windowed(FieldKind::BodyRaw, "body", &txt, false);
+                    }
+                    _ => {}
                 }
             }
-            BodyKind::Form
-                if has_c || !waf::is_strictly_clean(&body.bytes, CleanMode::Query, e) =>
-            {
-                st.inspect_form(
-                    &body.bytes,
-                    FieldKind::FormArg,
-                    "form_name:",
-                    "form:",
-                    false,
-                );
-            }
-            BodyKind::Multipart => {
-                inspect_multipart_body(&mut st, c, ct_str, &body.bytes);
-            }
-            BodyKind::Raw => {
-                let cap = body.bytes.len().min(crate::body::MAX_INSPECT_BYTES);
-                let txt = String::from_utf8_lossy(&body.bytes[..cap]);
-                st.inspect_raw_windowed(FieldKind::BodyRaw, "body", &txt, false);
-            }
-            _ => {}
         }
     }
     let sc = st
@@ -1622,6 +1892,12 @@ pub(crate) fn fast_check_clean(
                 }
                 ct_hdr = Some(val);
                 Some((CleanMode::Header, 1u8 << 2))
+            }
+            (16, b'c') if name == "content-encoding" => {
+                if !val.trim().eq_ignore_ascii_case("identity") {
+                    ovf = true;
+                }
+                None
             }
             _ if waf::is_default_inspected_header(name)
                 || (has_ex && c.extra_headers_lower.iter().any(|h| h == name)) =>
@@ -1969,7 +2245,11 @@ fn evaluate_slow(
         && let Some(f) = det.hits.first()
     {
         det.primary_field = Some(f.field.clone());
-        det.primary_sample = Some(f.sample.clone());
+        det.primary_sample = forensic::redact_sample(
+            Some(f.field.as_str()),
+            Some(f.sample.as_str()),
+            v.capture_credentials,
+        );
     }
     let th = &c.policy.waf.thresholds;
     let dec = if let Some(da) = d_act {
