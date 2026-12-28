@@ -1041,16 +1041,47 @@ fn build(
                     (None, Vec::new())
                 }
             };
-            if traffic_policy.as_ref().is_some_and(|p| p.has_mirrors())
-                && quota.is_some_and(|q| !q.allow_mirroring)
-            {
-                invalid = true;
-                push_diag(
-                    &mut diagnostics,
-                    ingress,
-                    "NamespaceQuota",
-                    "administrator policy forbids mirroring",
-                );
+            if traffic_policy.as_ref().is_some_and(|p| p.has_mirrors()) {
+                if quota.is_some_and(|q| !q.allow_mirroring) {
+                    invalid = true;
+                    push_diag(
+                        &mut diagnostics,
+                        ingress,
+                        "NamespaceQuota",
+                        "administrator policy forbids mirroring",
+                    );
+                } else if let Some(mp) = tenant_policy.and_then(|p| p.mirror_policy.as_ref()) {
+                    if let Some(pol) = &traffic_policy {
+                        for m in pol.all_mirrors() {
+                            let target_key = format!("{ns}/{}", m.service);
+                            if !mp.allows_target(&target_key) {
+                                invalid = true;
+                                push_diag(
+                                    &mut diagnostics,
+                                    ingress,
+                                    "PolicyLocked",
+                                    format!(
+                                        "PolicyLocked: traffic mirror target {target_key} is not allowed by platform mirror policy"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if !invalid {
+                        match mp.apply_to_guard(settings.experiment.mirror_guard.take()) {
+                            Ok(g) => settings.experiment.mirror_guard = Some(g),
+                            Err(err) => {
+                                invalid = true;
+                                push_diag(
+                                    &mut diagnostics,
+                                    ingress,
+                                    "PolicyLocked",
+                                    format!("{err:#}"),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             if !invalid {
                 match policy::parse_listener_tls_policy(effective_policy) {

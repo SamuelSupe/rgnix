@@ -108,10 +108,13 @@ impl Proxy {
             .is_some_and(|r| r.is_expired() || r.rolled_back());
         let exp_off = exp.experiments_disabled || exp.is_expired_now() || ro_off;
         let guard = exp.mirror_guard.as_ref();
+        let gw_guard = guard.filter(|g| g.enforce_on_gateway_api_mirrors);
         let req = &ctx.request;
         let allow_exp =
             guard.is_none_or(|g| g.allows_request(&req.method, &req.path, header.uri.path()));
-        if !allow_exp && ctx.defense_mirror.is_none() {
+        let allow_gw =
+            gw_guard.is_none_or(|g| g.allows_request(&req.method, &req.path, header.uri.path()));
+        if !allow_exp && !allow_gw && ctx.defense_mirror.is_none() {
             return inc(&self.shared.telemetry, "skipped");
         }
         let allow_self = guard.is_some_and(|g| g.allow_self_mirror);
@@ -119,19 +122,36 @@ impl Proxy {
         let (mut sel, mut seen) = (Vec::<Sel>::new(), std::collections::BTreeSet::new());
         let mut rng = rand::thread_rng();
         let mut push = |be: String, lim: usize, ms: u64, host: bool, def: bool| -> bool {
+            let eff_g = if def {
+                None
+            } else if host {
+                gw_guard
+            } else {
+                guard
+            };
+            if let Some(g) = eff_g
+                && !crate::model::mirror_target_allowed(
+                    &be,
+                    &g.allowed_target_namespaces,
+                    &g.allowed_target_services,
+                )
+            {
+                inc(&self.shared.telemetry, "skipped");
+                return false;
+            }
             let ok = (def || sel.len() < 4) && (allow_self || primary != Some(be.as_str()));
             let ok = ok && seen.insert(be.clone());
             ok.then(|| sel.push((be, lim, Duration::from_millis(ms.max(1)), host, def)));
             ok
         };
-        if allow_exp && let Some(gw) = route.settings.gateway.as_ref() {
+        if allow_gw && let Some(gw) = route.settings.gateway.as_ref() {
             let ms = if gw.mirrors.is_empty() {
                 gw.mirror.as_slice()
             } else {
                 &gw.mirrors
             };
-            let lim = guard.map_or(64 * 1024, |g| g.max_body_bytes);
-            let to = guard.map_or(500, |g| g.timeout_ms);
+            let lim = gw_guard.map_or(64 * 1024, |g| g.max_body_bytes);
+            let to = gw_guard.map_or(500, |g| g.timeout_ms);
             for p in ms {
                 let need = p.denominator > 0 && p.numerator < p.denominator;
                 let d = if need {
@@ -187,7 +207,13 @@ impl Proxy {
             .get("content-length")
             .and_then(|v| v.to_str().ok());
         if let Some(cl) = cl_s.and_then(|s| s.trim().parse::<u64>().ok()) {
-            sel.retain(|t| cl <= t.1 as u64);
+            sel.retain(|t| {
+                let omit = !t.4
+                    && guard
+                        .filter(|g| !t.3 || g.enforce_on_gateway_api_mirrors)
+                        .is_some_and(|g| g.omit_body);
+                omit || cl <= t.1 as u64
+            });
             if sel.is_empty() {
                 return inc(&self.shared.telemetry, "skipped");
             }
@@ -325,7 +351,15 @@ impl Proxy {
 }
 pub(super) fn feed(mirror: &mut Option<Box<MirrorRequest>>, body: Option<&Bytes>, end: bool) {
     let Some(a) = mirror else { return };
-    if let Some(b) = body {
+    let omit_all = a.1.iter().all(|t| {
+        !t.3[2]
+            && a.0
+                .4
+                .as_ref()
+                .filter(|g| !t.3[0] || g.enforce_on_gateway_api_mirrors)
+                .is_some_and(|g| g.omit_body)
+    });
+    if !omit_all && let Some(b) = body {
         if a.2.len().saturating_add(b.len()) > a.3 {
             inc(&a.0.2, "skipped");
             *mirror = None;
@@ -393,6 +427,9 @@ pub(crate) fn prepare_mirror_outbound_headers(
         for n in &g.strip_headers {
             hs.remove(n.as_str());
         }
+        for n in &g.mandatory_strip_headers {
+            hs.remove(n.as_str());
+        }
         for (n, v) in &g.replace_headers {
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(n.as_bytes()),
@@ -415,15 +452,37 @@ pub(crate) fn prepare_mirror_outbound_headers(
     (guard.is_some() && !forensic).then(|| set("x-rgnix-mirror-readonly"));
     forensic.then(|| set("x-rgnix-defense-mirror"));
     set("x-rgnix-mirror");
+    if !forensic
+        && let Some(cls) = guard.and_then(|g| g.data_classification.as_deref())
+        && let Ok(hv) = HeaderValue::from_str(cls)
+    {
+        hs.insert(HeaderName::from_static("x-rgnix-mirror-classification"), hv);
+    }
     if let Ok(hv) = HeaderValue::from_str(mirror_loop_token()) {
         hs.insert(HeaderName::from_static(MIRROR_LOOP_HEADER), hv);
     }
     Ok((hs, host))
 }
 async fn send_one(ctx: Arc<Cfg>, body: Bytes, mut t: Target) {
-    if body.len() > t.1 {
-        return inc(&ctx.2, "skipped");
-    }
+    let eff_guard = ctx
+        .4
+        .as_ref()
+        .filter(|g| !t.3[2] && (!t.3[0] || g.enforce_on_gateway_api_mirrors));
+    let body = if eff_guard.is_some_and(|g| g.omit_body) {
+        Bytes::new()
+    } else {
+        if body.len() > t.1 {
+            return inc(&ctx.2, "skipped");
+        }
+        if let Some(g) = eff_guard.filter(|g| !g.redact_json_pointers.is_empty()) {
+            match crate::model::redact_mirror_json_body(&body, &g.redact_json_pointers) {
+                Some(redacted) => Bytes::from(redacted),
+                None => return inc(&ctx.2, "skipped"),
+            }
+        } else {
+            body
+        }
+    };
     let res = async {
         let be = ctx
             .1
@@ -438,13 +497,20 @@ async fn send_one(ctx: Arc<Cfg>, body: Bytes, mut t: Target) {
         let lease = be
             .select("")
             .ok_or_else(|| anyhow::anyhow!("mirror unavailable"))?;
-        let uri = ctx.3.uri.path_and_query().map_or("/", |p| p.as_str());
-        anyhow::ensure!(uri.starts_with('/'), "mirror URI must start with '/'");
+        let raw_uri = ctx.3.uri.path_and_query().map_or("/", |p| p.as_str());
+        anyhow::ensure!(raw_uri.starts_with('/'), "mirror URI must start with '/'");
+        let uri_owned;
+        let uri = if let Some(g) = eff_guard.filter(|g| !g.redact_query_keys.is_empty()) {
+            uri_owned = crate::model::redact_mirror_uri(raw_uri, &g.redact_query_keys);
+            uri_owned.as_str()
+        } else {
+            raw_uri
+        };
         let (hs, host) = prepare_mirror_outbound_headers(
             &ctx.3,
             t.3,
             &be.host_header,
-            ctx.4.as_ref(),
+            eff_guard,
             &t.5,
             t.4.as_ref(),
         )?;
@@ -949,5 +1015,256 @@ mod tests {
             HeaderValue::from_static("00000000000000000000000000000000"),
         );
         assert!(!is_process_mirror_loop(&forged));
+    }
+
+    #[tokio::test]
+    async fn test_issue14_mirror_confidentiality_redaction_and_target_boundary_against_mock_backend()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Local non-mutating mock HTTP shadow backend capturing raw inbound mirror requests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+        let _srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected_total = None;
+                    while let Ok(n) = sock.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                        if expected_total.is_some_and(|tot| buf.len() >= tot) {
+                            break;
+                        }
+                    }
+                    cap.lock()
+                        .await
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut snap = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:8080", false)]);
+        for key in [
+            "gateway:uid1:shadow/query-v2:8080",
+            "gateway:uid1:prod/payments:8080",
+        ] {
+            snap.backends.insert(
+                key.into(),
+                Arc::new(crate::backend::Backend::new(
+                    vec![crate::model::Endpoint {
+                        address: mock_addr,
+                        weight: 1,
+                    }],
+                    false,
+                    "shadow.test".into(),
+                    "shadow.test".into(),
+                )),
+            );
+        }
+        let snap = Arc::new(snap);
+        let shared = Shared::for_test((*snap).clone());
+        let proxy = Proxy {
+            shared: shared.clone(),
+            listener: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+        };
+
+        let platform_policy = crate::model::MirrorPlatformPolicy {
+            data_classification: Some("sanitized-shadow".into()),
+            allowed_target_namespaces: vec!["shadow".into()],
+            allowed_target_services: vec!["shadow/query-*".into()],
+            require_header_allowlist: true,
+            default_allow_headers: vec!["content-type".into(), "x-request-id".into()],
+            mandatory_strip_headers: vec!["authorization".into(), "cookie".into()],
+            redact_query_keys: vec!["token".into(), "api_key".into()],
+            omit_body: false,
+            redact_json_pointers: vec!["/password".into(), "/user/ssn".into()],
+            require_replacement_identity: false,
+            max_body_bytes: Some(8192),
+            max_timeout_ms: Some(1500),
+            enforce_on_gateway_api_mirrors: true,
+        };
+        // Even if tenant tries to put `authorization` inside allow_headers, platform
+        // `mandatory_strip_headers` MUST still strip it unconditionally.
+        let tenant_guard = MirrorGuard {
+            allow_headers: vec![
+                "authorization".into(),
+                "content-type".into(),
+                "x-request-id".into(),
+            ],
+            ..MirrorGuard::default()
+        };
+        let eff_guard = platform_policy.apply_to_guard(Some(tenant_guard)).unwrap();
+
+        let mut route = Route::for_test("app.test", PathMatch::GatewayPrefix("/".into()));
+        route.settings.experiment.mirror_guard = Some(eff_guard.clone());
+        route.settings.gateway = Some(crate::gateway::Policy {
+            mirrors: vec![
+                crate::gateway::routes::MirrorPolicy {
+                    backend: Some("gateway:uid1:shadow/query-v2:8080".into()),
+                    numerator: 1,
+                    denominator: 1,
+                },
+                crate::gateway::routes::MirrorPolicy {
+                    backend: Some("gateway:uid1:prod/payments:8080".into()),
+                    numerator: 1,
+                    denominator: 1,
+                },
+            ],
+            ..crate::gateway::Policy::default()
+        });
+        let route = Arc::new(route);
+
+        // 1. Valid JSON request: sensitive headers stripped, query keys redacted, JSON fields redacted,
+        // non-allowlisted target (`prod/payments`) blocked so only 1 shadow request arrives.
+        let payload = br#"{"query":"select 1","password":"secret","user":{"ssn":"123-45-6789"}}"#;
+        let mut hdr = http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/search?token=tok-1&q=hello&api_key=k9")
+            .header("host", "app.test")
+            .header("authorization", "Bearer prod-user-jwt")
+            .header("cookie", "sid=supersecret")
+            .header("content-type", "application/json")
+            .header("x-request-id", "req-42")
+            .header("content-length", payload.len().to_string())
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut ctx = proxy.new_ctx();
+        ctx.snapshot = Some(snap.clone());
+        ctx.route = Some(route.clone());
+        ctx.request.method = "POST".into();
+        ctx.request.path = "/api/v1/search".into();
+        proxy.prepare_mirror_headers(&mut hdr, &mut ctx, false, false);
+        assert_eq!(
+            ctx.mirror.as_ref().unwrap().1.len(),
+            1,
+            "disallowed target prod/payments must be blocked at runtime"
+        );
+        feed(&mut ctx.mirror, Some(&Bytes::from_static(payload)), true);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while captured.lock().await.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let first = captured.lock().await[0].clone();
+        let (head, body_str) = first.split_once("\r\n\r\n").unwrap();
+        let head_lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with(
+                "POST /api/v1/search?token=%5BREDACTED%5D&q=hello&api_key=%5BREDACTED%5D HTTP/1.1"
+            ),
+            "query credentials must be redacted: {head}"
+        );
+        assert!(
+            !head_lower.contains("\r\nauthorization:") && !head_lower.contains("\r\ncookie:"),
+            "mandatory_strip_headers must override tenant allowHeaders: {head}"
+        );
+        assert!(head_lower.contains("x-request-id: req-42"), "{head}");
+        assert!(
+            head_lower.contains("x-rgnix-mirror-classification: sanitized-shadow"),
+            "{head}"
+        );
+        assert!(
+            head_lower.contains("x-rgnix-mirror-readonly: true"),
+            "{head}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(parsed["query"], "select 1");
+        assert_eq!(parsed["password"], "[REDACTED]");
+        assert_eq!(parsed["user"]["ssn"], "[REDACTED]");
+
+        // 2. Non-JSON body when `redact_json_pointers` is set MUST fail closed (skipped, never forwarded).
+        let mut hdr_bad = http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/search")
+            .header("host", "app.test")
+            .header("content-type", "text/plain")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut ctx_bad = proxy.new_ctx();
+        ctx_bad.snapshot = Some(snap.clone());
+        ctx_bad.route = Some(route.clone());
+        ctx_bad.request.method = "POST".into();
+        ctx_bad.request.path = "/api/v1/search".into();
+        proxy.prepare_mirror_headers(&mut hdr_bad, &mut ctx_bad, false, false);
+        feed(
+            &mut ctx_bad.mirror,
+            Some(&Bytes::from_static(b"raw-unparsed-secret")),
+            true,
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            captured.lock().await.len(),
+            1,
+            "non-JSON body with redact_json_pointers must fail closed and not forward"
+        );
+
+        // 3. `omit_body: true` sends an empty body even when payload exceeds `max_body_bytes`.
+        let mut omit_guard = eff_guard;
+        omit_guard.omit_body = true;
+        omit_guard.max_body_bytes = 8;
+        let mut omit_route = (*route).clone();
+        omit_route.settings.experiment.mirror_guard = Some(omit_guard);
+        let mut hdr_omit = http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/search?q=omit")
+            .header("host", "app.test")
+            .header("content-length", "32")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut ctx_omit = proxy.new_ctx();
+        ctx_omit.snapshot = Some(snap);
+        ctx_omit.route = Some(Arc::new(omit_route));
+        ctx_omit.request.method = "POST".into();
+        ctx_omit.request.path = "/api/v1/search".into();
+        proxy.prepare_mirror_headers(&mut hdr_omit, &mut ctx_omit, false, false);
+        feed(
+            &mut ctx_omit.mirror,
+            Some(&Bytes::from_static(b"01234567890123456789012345678901")),
+            true,
+        );
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+        while captured.lock().await.len() < 2 && std::time::Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let second = captured.lock().await[1].clone();
+        let (_, body2) = second.split_once("\r\n\r\n").unwrap();
+        assert!(
+            body2.is_empty(),
+            "omit_body: true must forward empty body, got {body2:?}"
+        );
     }
 }

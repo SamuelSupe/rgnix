@@ -1,9 +1,22 @@
 //! Multi-Gateway Auto-Provisioning Operator (`rgnix operator`).
-use super::{CONTROLLER, references::*, status::condition};
+use super::{
+    CONTROLLER,
+    proxy_config::{
+        PROXY_CONFIG_KIND, ProxyConfigSpec, parse_gateway_class_parameters_ref,
+        parse_gateway_parameters_ref,
+    },
+    references::*,
+    status::condition,
+};
+use crate::ingress::k8s::{LeaseOutcome, claim_lease_raw};
 use crate::runtime::ShutdownWatch;
 use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
 use futures::StreamExt;
-use k8s_openapi::api::{apps::v1::Deployment, core::v1::Service};
+use k8s_openapi::api::{
+    apps::v1::Deployment, autoscaling::v2::HorizontalPodAutoscaler, core::v1::Service,
+    policy::v1::PodDisruptionBudget,
+};
 use kube::runtime::{
     WatchStreamExt,
     watcher::{self, Event},
@@ -11,19 +24,48 @@ use kube::runtime::{
 use kube::{Api, Client, ResourceExt, api::*, core::DynamicObject as Dyn};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, collections::*, sync::*, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::*,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{task::JoinSet, time::Instant};
+
 const FM: &str = "rgnix-operator";
 const A0: &str = "0.0.0.0:";
 const GN: &str = "gateway.networking.k8s.io/gateway-name";
+const DEFAULT_LEASE_NAME: &str = "rgnix-operator-leader";
+const LEASE_DURATION_SECS: i32 = 30;
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+const LEASE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESYNC_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_QUEUE_KEYS: usize = 4096;
+const MAX_CONCURRENT_RECONCILES: usize = 4;
+const HEARTBEAT_STALL_SECS: i64 = 60;
+
 type Opts = OperatorOptions;
+type GwKey = (String, String);
+
 macro_rules! j {
-    ({ $($k:literal : $v:tt),* $(,)? }) => {{ let mut m = Map::new(); $(m.insert(String::from($k), j!($v));)* Value::Object(m) }};
+    ({ $($k:literal : $v:tt),* $(,)? }) => {{ #[allow(unused_mut)] let mut m = Map::new(); $(m.insert(String::from($k), j!($v));)* Value::Object(m) }};
     ([ $($v:tt),* $(,)? ]) => { Value::Array(vec![$(j!($v)),*]) };
     (@ $a:expr; $($v:tt),* $(,)?) => {{ $($a.push(j!($v));)* }};
     (@m $m:expr; $($k:expr => $v:tt),* $(,)?) => {{ $($m.insert(String::from($k), j!($v));)* }};
     (@f $a:expr, $k:literal, $it:expr) => {{ for v in $it { $a.push($k.into()); $a.push(Value::from(v)); } }};
     ($v:expr) => { Value::from($v) };
 }
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 #[derive(Clone, Debug)]
 pub struct OperatorOptions {
     pub watch_namespaces: Vec<String>,
@@ -33,7 +75,12 @@ pub struct OperatorOptions {
     pub service_type: String,
     pub admin_port: u16,
     pub extra_args: Vec<String>,
+    pub lease_namespace: Option<String>,
+    pub lease_name: String,
+    pub identity: Option<String>,
+    pub isolate_data_plane_namespace: bool,
 }
+
 impl Default for OperatorOptions {
     fn default() -> Self {
         let img = format!("ghcr.io/samuelsupe/rgnix:{}", env!("CARGO_PKG_VERSION"));
@@ -45,9 +92,14 @@ impl Default for OperatorOptions {
             service_type: "LoadBalancer".into(),
             admin_port: 9090,
             extra_args: vec![],
+            lease_namespace: None,
+            lease_name: DEFAULT_LEASE_NAME.into(),
+            identity: None,
+            isolate_data_plane_namespace: false,
         }
     }
 }
+
 impl OperatorOptions {
     pub fn validate(&self) -> Result<()> {
         let ok = |s: &str, lo: u8| !s.bytes().any(|b| b < lo || b == 0x7f);
@@ -57,11 +109,55 @@ impl OperatorOptions {
         let st = ["LoadBalancer", "ClusterIP", "NodePort"].contains(&self.service_type.as_str());
         let a = !self.data_plane_image.is_empty() && ok(&self.data_plane_image, b'!');
         let b = crate::tenancy::dns_subdomain_name(&self.service_account) && self.admin_port > 0;
+        let ln = crate::tenancy::dns_subdomain_name(&self.lease_name);
+        let lns = self
+            .lease_namespace
+            .as_deref()
+            .is_none_or(crate::tenancy::namespace_name);
+        let id_ok = self
+            .identity
+            .as_deref()
+            .is_none_or(|id| !id.is_empty() && id.len() <= 253 && ok(id, b'!'));
         let x = !self.extra_args.iter().any(bad);
-        ensure!(a && b && st && x, "bad");
+        ensure!(a && b && st && ln && lns && id_ok && x, "bad");
         Ok(())
     }
+
+    pub(crate) fn resolved_lease_namespace(&self) -> String {
+        if let Some(ns) = self.lease_namespace.as_deref().filter(|s| !s.is_empty()) {
+            return ns.to_owned();
+        }
+        if let Ok(ns) = std::env::var("POD_NAMESPACE") {
+            let trimmed = ns.trim();
+            if crate::tenancy::namespace_name(trimmed) {
+                return trimmed.to_owned();
+            }
+        }
+        if let Ok(raw) =
+            std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+        {
+            let trimmed = raw.trim();
+            if crate::tenancy::namespace_name(trimmed) {
+                return trimmed.to_owned();
+            }
+        }
+        "default".into()
+    }
+
+    pub(crate) fn resolved_identity(&self) -> String {
+        if let Some(id) = self.identity.as_deref().filter(|s| !s.is_empty()) {
+            return id.to_owned();
+        }
+        if let Ok(pod) = std::env::var("POD_NAME") {
+            let trimmed = pod.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        format!("rgnix-operator-{}", std::process::id())
+    }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListenerPortPlan {
     pub protocol: String,
@@ -69,6 +165,7 @@ pub struct ListenerPortPlan {
     pub container_port: u16,
     pub port_name: String,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayPortPlan {
     pub http_port: u16,
@@ -78,12 +175,24 @@ pub struct GatewayPortPlan {
     pub extra_port_flags: Vec<String>,
     pub ports: Vec<ListenerPortPlan>,
 }
+
+/// Complete set of child Kubernetes manifests provisioned for a single Gateway.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesiredGatewayResources {
+    pub deployment: Value,
+    pub service: Value,
+    pub pdb: Option<Value>,
+    pub hpa: Option<Value>,
+}
+
 fn nsf(w: &Dyn) -> &str {
     w.metadata.namespace.as_deref().unwrap_or("default")
 }
+
 fn gcn(w: &Dyn) -> &str {
     text(&w.data["spec"], "gatewayClassName", "")
 }
+
 fn dec(mut n: u16, b: &mut [u8; 5]) -> &str {
     let mut i = 5;
     while i == 5 || n > 0 {
@@ -92,9 +201,11 @@ fn dec(mut n: u16, b: &mut [u8; 5]) -> &str {
     }
     std::str::from_utf8(&b[i..]).unwrap()
 }
+
 pub fn compute_listener_bindings(gw: &Dyn) -> GatewayPortPlan {
     compute_listener_bindings_with_admin(gw, 9090)
 }
+
 pub fn compute_listener_bindings_with_admin(gw: &Dyn, admin: u16) -> GatewayPortPlan {
     let ups = ["HTTP", "HTTPS", "TCP", "TLS"];
     let los = ["http", "https", "tcp", "tls"];
@@ -148,6 +259,7 @@ pub fn compute_listener_bindings_with_admin(gw: &Dyn, admin: u16) -> GatewayPort
         ports,
     }
 }
+
 fn k8s_token(raw: &str, lbl: bool) -> Cow<'_, str> {
     if !lbl && raw.len() <= 54 && crate::tenancy::namespace_name(raw) {
         return Cow::Owned(["rgnix-gw-", raw].concat());
@@ -167,9 +279,11 @@ fn k8s_token(raw: &str, lbl: bool) -> Cow<'_, str> {
     let (p, sep) = (sel(lbl, "", "rgnix-gw-"), sel(t.is_empty(), "", "-"));
     Cow::Owned(format!("{p}{t}{sep}{h:08x}"))
 }
+
 pub fn managed_resource_name(gw: &str) -> String {
     k8s_token(gw, false).into_owned()
 }
+
 fn static_subs() -> &'static [Value; 6] {
     static SUBS: OnceLock<[Value; 6]> = OnceLock::new();
     SUBS.get_or_init(|| {
@@ -185,7 +299,8 @@ fn static_subs() -> &'static [Value; 6] {
         ]
     })
 }
-fn render(g: &Dyn, o: &Opts, dep: bool, svc: bool) -> (Value, Value) {
+
+pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> DesiredGatewayResources {
     let (ns, gw) = (nsf(g), g.metadata.name.as_deref().unwrap_or(""));
     let (res, lbl) = (k8s_token(gw, false), k8s_token(gw, true));
     let plan = compute_listener_bindings_with_admin(g, o.admin_port);
@@ -203,60 +318,335 @@ fn render(g: &Dyn, o: &Opts, dep: bool, svc: bool) -> (Value, Value) {
             .filter_map(keep)
             .collect()
     };
-    let (mut lm, anns) = (smap("labels", true), smap("annotations", false));
+    let (mut lm, infra_anns) = (smap("labels", true), smap("annotations", false));
     j!(@m lm; "app.kubernetes.io/managed-by" => FM, "app.kubernetes.io/name" => "rgnix", GN => (lbl.as_ref()), "rgnix.io/gateway-name" => (lbl.as_ref()));
     let uid = g.metadata.uid.as_deref().filter(|u| !u.is_empty());
     let own = uid.map(|u| j!([{"apiVersion": "gateway.networking.k8s.io/v1", "blockOwnerDeletion": true, "controller": true, "kind": "Gateway", "name": gw, "uid": u}]));
-    let mut tm = Map::from_iter([("labels".into(), Value::Object(lm))]);
-    (!anns.is_empty()).then(|| tm.insert("annotations".into(), Value::Object(anns)));
-    let tpl_m = dep.then(|| Value::Object(tm.clone()));
-    j!(@m tm; "name" => (res.as_ref()), "namespace" => ns);
-    tm.extend(own.map(|ow| ("ownerReferences".into(), ow)));
-    let mut top = Some(Value::Object(tm));
+
+    let mut pod_anns = Map::new();
+    if let Some(c) = cfg {
+        for (k, v) in &c.pod_annotations {
+            pod_anns.insert(k.clone(), Value::from(v.as_str()));
+        }
+    }
+    for (k, v) in &infra_anns {
+        pod_anns.insert(k.clone(), v.clone());
+    }
+    let mut tpl_meta = Map::from_iter([("labels".into(), Value::Object(lm.clone()))]);
+    if !pod_anns.is_empty() {
+        tpl_meta.insert("annotations".into(), Value::Object(pod_anns));
+    }
+
+    let make_top_meta = |extra_anns: &BTreeMap<String, String>| -> Value {
+        let mut anns = Map::new();
+        for (k, v) in extra_anns {
+            anns.insert(k.clone(), Value::from(v.as_str()));
+        }
+        for (k, v) in &infra_anns {
+            anns.insert(k.clone(), v.clone());
+        }
+        let mut tm = Map::from_iter([
+            ("labels".into(), Value::Object(lm.clone())),
+            ("name".into(), Value::from(res.as_ref())),
+            ("namespace".into(), Value::from(ns)),
+        ]);
+        if !anns.is_empty() {
+            tm.insert("annotations".into(), Value::Object(anns));
+        }
+        if let Some(ow) = &own {
+            tm.insert("ownerReferences".into(), ow.clone());
+        }
+        Value::Object(tm)
+    };
+    let empty_anns = BTreeMap::new();
+    let dep_meta = make_top_meta(&empty_anns);
+    let svc_meta = make_top_meta(
+        cfg.and_then(|c| c.service.as_ref())
+            .map_or(&empty_anns, |s| &s.annotations),
+    );
     let sm = j!({"app.kubernetes.io/name": "rgnix", "gateway.networking.k8s.io/gateway-name": (lbl.as_ref())});
-    let (mut sv_s, mut dv, mut sv, mut b) = (Some(sm), Value::Null, Value::Null, [0; 5]);
+
     let n = plan.ports.len();
-    let mut cp = Vec::with_capacity(sel(dep, n + 1, 0));
-    let mut sp_v = Vec::with_capacity(sel(svc, n, 0));
+    let mut cp = Vec::with_capacity(n + 1);
+    let mut sp_v = Vec::with_capacity(n);
     for p in plan.ports {
-        let (c, e, n) = (p.container_port, p.external_port, p.port_name);
-        dep.then(|| j!(@ cp; {"containerPort": c, "name": (n.as_str()), "protocol": "TCP"}));
-        svc.then(|| j!(@ sp_v; {"name": n, "port": e, "protocol": "TCP", "targetPort": c}));
+        let (c, e, pname) = (p.container_port, p.external_port, p.port_name);
+        j!(@ cp; {"containerPort": c, "name": (pname.as_str()), "protocol": "TCP"});
+        j!(@ sp_v; {"name": pname, "port": e, "protocol": "TCP", "targetPort": c});
     }
-    let get = |x: &mut Option<Value>| if svc { x.clone() } else { x.take() }.unwrap();
-    if dep {
-        let (ap, [env, res_v, csc, psc, l90, r90]) = (o.admin_port, static_subs());
-        let (ef, ws) = (plan.extra_port_flags, &o.watch_namespaces);
-        let cap = 16 + (ef.len() + ws.len()) * 2 + o.extra_args.len();
-        let mut args = Vec::<Value>::with_capacity(cap);
-        j!(@ args; "gateway", "--gateway", ([ns, "/", gw].concat()), "--publish-service", ([ns, "/", &res].concat()), "--http-listen", ([A0, dec(plan.http_container_port, &mut b)].concat()), "--https-listen", ([A0, dec(plan.https_container_port, &mut b)].concat()), "--http-port", (dec(plan.http_port, &mut b)), "--https-port", (dec(plan.https_port, &mut b)), "--admin", ([A0, dec(ap, &mut b)].concat()));
+
+    let (ap, [env, default_res, csc, default_psc, l90, r90]) = (o.admin_port, static_subs());
+    let (ef, ws) = (plan.extra_port_flags, &o.watch_namespaces);
+    let mut b = [0; 5];
+    let mut args = Vec::<Value>::new();
+    j!(@ args; "gateway", "--gateway", ([ns, "/", gw].concat()), "--publish-service", ([ns, "/", &res].concat()), "--http-listen", ([A0, dec(plan.http_container_port, &mut b)].concat()), "--https-listen", ([A0, dec(plan.https_container_port, &mut b)].concat()), "--http-port", (dec(plan.http_port, &mut b)), "--https-port", (dec(plan.https_port, &mut b)), "--admin", ([A0, dec(ap, &mut b)].concat()));
+    if o.isolate_data_plane_namespace {
+        args.push("--watch-namespace".into());
+        args.push(ns.into());
+    } else {
         j!(@f args, "--watch-namespace", ws.iter().map(String::as_str));
-        args.push("--report-replicas".into());
-        j!(@f args, "--gateway-extra-ports", ef);
-        args.extend(o.extra_args.iter().map(|a| a.as_str().into()));
-        j!(@ cp; {"containerPort": ap, "name": "admin", "protocol": "TCP"});
-        let prb = |p: &str, i: u8, d: u8, d90: &Value| {
-            let c = (ap != 9090).then(|| j!({"httpGet": {"path": p, "port": ap}, "initialDelaySeconds": i, "periodSeconds": d}));
-            c.unwrap_or_else(|| d90.clone())
-        };
-        let (lp, rp) = (prb("/healthz", 5, 10, l90), prb("/readyz", 2, 5, r90));
-        let cont = j!({"args": (Value::Array(args)), "env": (env.clone()), "image": (o.data_plane_image.as_str()), "livenessProbe": lp, "name": "rgnix", "ports": (Value::Array(cp)), "readinessProbe": rp, "resources": (res_v.clone()), "securityContext": (csc.clone())});
-        let pspec = j!({"containers": [cont], "securityContext": (psc.clone()), "serviceAccountName": (o.service_account.as_str())});
-        let (dm, ms) = (get(&mut top), get(&mut sv_s));
-        dv = j!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": dm, "spec": {"replicas": (o.replicas.clamp(1, 100)), "selector": {"matchLabels": ms}, "template": {"metadata": (tpl_m.unwrap()), "spec": pspec}}});
     }
-    svc.then(|| sv = j!({"apiVersion": "v1", "kind": "Service", "metadata": (top.unwrap()), "spec": {"ports": (Value::Array(sp_v)), "selector": (sv_s.unwrap()), "type": (o.service_type.as_str())}}));
-    (dv, sv)
+    args.push("--report-replicas".into());
+    j!(@f args, "--gateway-extra-ports", ef);
+
+    let shutdown_cfg = cfg.and_then(|c| c.shutdown.as_ref()).filter(|s| s.enabled);
+    if let Some(sh) = shutdown_cfg {
+        args.push("--drain-file=/var/run/rgnix/drain".into());
+        args.push(format!("--shutdown-grace-seconds={}", sh.grace_seconds).into());
+        args.push(format!("--shutdown-timeout-seconds={}", sh.timeout_seconds).into());
+    }
+    if let Some(rt) = cfg.and_then(|c| c.runtime.as_ref()) {
+        if let Some(t) = rt.threads {
+            args.push(format!("--threads={t}").into());
+        }
+        if let Some(mi) = rt.max_inflight {
+            args.push(format!("--max-inflight={mi}").into());
+        }
+        if let Some(mp) = rt.max_plugin_instances {
+            args.push(format!("--max-plugin-instances={mp}").into());
+        }
+    }
+    args.extend(o.extra_args.iter().map(|a| a.as_str().into()));
+    if let Some(rt) = cfg.and_then(|c| c.runtime.as_ref()) {
+        args.extend(rt.extra_args.iter().map(|a| a.as_str().into()));
+    }
+
+    j!(@ cp; {"containerPort": ap, "name": "admin", "protocol": "TCP"});
+    let prb = |p: &str, i: u8, d: u8, d90: &Value| {
+        let c = (ap != 9090).then(|| j!({"httpGet": {"path": p, "port": ap}, "initialDelaySeconds": i, "periodSeconds": d}));
+        c.unwrap_or_else(|| d90.clone())
+    };
+    let (lp, rp) = (prb("/healthz", 5, 10, l90), prb("/readyz", 2, 5, r90));
+
+    let image = cfg
+        .and_then(|c| c.image.as_deref())
+        .unwrap_or(o.data_plane_image.as_str());
+    let sa_name = cfg
+        .and_then(|c| c.service_account_name.as_deref())
+        .unwrap_or(o.service_account.as_str());
+    let resources_val = cfg
+        .and_then(|c| c.resources.clone())
+        .unwrap_or_else(|| default_res.clone());
+    let psc_val = cfg
+        .and_then(|c| c.pod_security_context.clone())
+        .unwrap_or_else(|| default_psc.clone());
+
+    let mut cont = Map::new();
+    cont.insert("args".into(), Value::Array(args));
+    cont.insert("env".into(), env.clone());
+    cont.insert("image".into(), Value::from(image));
+    cont.insert("livenessProbe".into(), lp);
+    cont.insert("name".into(), "rgnix".into());
+    cont.insert("ports".into(), Value::Array(cp));
+    cont.insert("readinessProbe".into(), rp);
+    cont.insert("resources".into(), resources_val);
+    cont.insert("securityContext".into(), csc.clone());
+    if let Some(sh) = shutdown_cfg {
+        cont.insert(
+            "lifecycle".into(),
+            j!({"preStop": {"exec": {"command": ["/bin/sh", "-c", (format!("touch /var/run/rgnix/drain; sleep {}", sh.pre_stop_seconds))]}}}),
+        );
+        cont.insert(
+            "volumeMounts".into(),
+            j!([{"mountPath": "/var/run/rgnix", "name": "drain"}]),
+        );
+    }
+
+    let mut pspec = Map::new();
+    pspec.insert("containers".into(), Value::Array(vec![Value::Object(cont)]));
+    pspec.insert("securityContext".into(), psc_val);
+    pspec.insert("serviceAccountName".into(), Value::from(sa_name));
+    if let Some(sh) = shutdown_cfg {
+        pspec.insert(
+            "terminationGracePeriodSeconds".into(),
+            Value::from(sh.termination_grace_period_seconds),
+        );
+        pspec.insert("volumes".into(), j!([{"emptyDir": {}, "name": "drain"}]));
+    }
+    if let Some(c) = cfg {
+        if let Some(pc) = &c.priority_class_name {
+            pspec.insert("priorityClassName".into(), Value::from(pc.as_str()));
+        }
+        if !c.node_selector.is_empty() {
+            let mut ns_map = Map::new();
+            for (k, v) in &c.node_selector {
+                ns_map.insert(k.clone(), Value::from(v.as_str()));
+            }
+            pspec.insert("nodeSelector".into(), Value::Object(ns_map));
+        }
+        if !c.tolerations.is_empty() {
+            pspec.insert("tolerations".into(), Value::Array(c.tolerations.clone()));
+        }
+        if let Some(aff) = &c.affinity {
+            pspec.insert("affinity".into(), aff.clone());
+        }
+        if !c.topology_spread_constraints.is_empty() {
+            pspec.insert(
+                "topologySpreadConstraints".into(),
+                Value::Array(c.topology_spread_constraints.clone()),
+            );
+        }
+    }
+
+    // When HPA (managed or external) owns scaling, OMIT spec.replicas from the SSA Deployment
+    // manifest so periodic operator reconciliation never overwrites live autoscaled replicas.
+    let mut dep_spec = Map::new();
+    if !cfg.is_some_and(ProxyConfigSpec::omits_deployment_replicas) {
+        let replicas = cfg
+            .and_then(|c| c.replicas)
+            .unwrap_or(o.replicas)
+            .clamp(1, 100);
+        dep_spec.insert("replicas".into(), Value::from(replicas));
+    }
+    dep_spec.insert("selector".into(), j!({"matchLabels": (sm.clone())}));
+    dep_spec.insert(
+        "template".into(),
+        j!({"metadata": (Value::Object(tpl_meta)), "spec": (Value::Object(pspec))}),
+    );
+    let deployment = j!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": dep_meta,
+        "spec": (Value::Object(dep_spec))
+    });
+
+    let svc_cfg = cfg.and_then(|c| c.service.as_ref());
+    let svc_type = svc_cfg
+        .and_then(|s| s.service_type.as_deref())
+        .unwrap_or(o.service_type.as_str());
+    let mut svc_spec = Map::new();
+    svc_spec.insert("ports".into(), Value::Array(sp_v));
+    svc_spec.insert("selector".into(), sm.clone());
+    svc_spec.insert("type".into(), Value::from(svc_type));
+    if let Some(sc) = svc_cfg {
+        if let Some(etp) = &sc.external_traffic_policy
+            && matches!(svc_type, "LoadBalancer" | "NodePort")
+        {
+            svc_spec.insert("externalTrafficPolicy".into(), Value::from(etp.as_str()));
+        }
+        if svc_type == "LoadBalancer" {
+            if let Some(lbc) = &sc.load_balancer_class {
+                svc_spec.insert("loadBalancerClass".into(), Value::from(lbc.as_str()));
+            }
+            if let Some(alnp) = sc.allocate_load_balancer_node_ports {
+                svc_spec.insert("allocateLoadBalancerNodePorts".into(), Value::from(alnp));
+            }
+        }
+        if let Some(ipf) = &sc.ip_family_policy {
+            svc_spec.insert("ipFamilyPolicy".into(), Value::from(ipf.as_str()));
+        }
+        if !sc.ip_families.is_empty() {
+            svc_spec.insert(
+                "ipFamilies".into(),
+                Value::Array(
+                    sc.ip_families
+                        .iter()
+                        .map(|s| Value::from(s.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+    }
+    let service = j!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": svc_meta,
+        "spec": (Value::Object(svc_spec))
+    });
+
+    let pdb = cfg
+        .and_then(|c| c.pdb.as_ref())
+        .filter(|p| p.enabled)
+        .map(|p| {
+            let mut pspec = Map::new();
+            pspec.insert("selector".into(), j!({"matchLabels": (sm.clone())}));
+            if let Some(ma) = &p.min_available {
+                pspec.insert("minAvailable".into(), ma.to_json());
+            } else if let Some(mu) = &p.max_unavailable {
+                pspec.insert("maxUnavailable".into(), mu.to_json());
+            } else {
+                pspec.insert("minAvailable".into(), Value::from(1));
+            }
+            j!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": (make_top_meta(&empty_anns)),
+                "spec": (Value::Object(pspec))
+            })
+        });
+
+    let hpa = cfg
+        .and_then(|c| c.autoscaling.as_ref())
+        .filter(|a| a.enabled && !a.external_managed)
+        .and_then(|a| {
+            let max_r = a.max_replicas?;
+            let min_r = a.min_replicas.unwrap_or(2);
+            let mut metrics = Vec::new();
+            if let Some(cpu) = a.target_cpu_utilization_percentage {
+                metrics.push(j!({
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "target": { "type": "Utilization", "averageUtilization": cpu }
+                    }
+                }));
+            }
+            if let Some(mem) = a.target_memory_utilization_percentage {
+                metrics.push(j!({
+                    "type": "Resource",
+                    "resource": {
+                        "name": "memory",
+                        "target": { "type": "Utilization", "averageUtilization": mem }
+                    }
+                }));
+            }
+            Some(j!({
+                "apiVersion": "autoscaling/v2",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": (make_top_meta(&empty_anns)),
+                "spec": {
+                    "scaleTargetRef": {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": (res.as_ref())
+                    },
+                    "minReplicas": min_r,
+                    "maxReplicas": max_r,
+                    "metrics": (Value::Array(metrics))
+                }
+            }))
+        });
+
+    DesiredGatewayResources {
+        deployment,
+        service,
+        pdb,
+        hpa,
+    }
 }
+
 pub fn desired_manifests(gw: &Dyn, opts: &Opts) -> (Value, Value) {
-    render(gw, opts, true, true)
+    let b = desired_bundle(gw, opts, None);
+    (b.deployment, b.service)
 }
+
+pub fn desired_manifests_with_config(
+    gw: &Dyn,
+    opts: &Opts,
+    cfg: Option<&ProxyConfigSpec>,
+) -> (Value, Value) {
+    let b = desired_bundle(gw, opts, cfg);
+    (b.deployment, b.service)
+}
+
 pub fn desired_deployment(gw: &Dyn, opts: &Opts) -> Value {
-    render(gw, opts, true, false).0
+    desired_bundle(gw, opts, None).deployment
 }
+
 pub fn desired_service(gw: &Dyn, opts: &Opts) -> Value {
-    render(gw, opts, false, true).1
+    desired_bundle(gw, opts, None).service
 }
+
 pub(crate) fn gateway_status_addresses(svc: &Service) -> Vec<Value> {
     let lb = svc.status.as_ref().and_then(|s| s.load_balancer.as_ref());
     let ing = lb.and_then(|b| b.ingress.as_deref()).unwrap_or(&[]);
@@ -271,23 +661,39 @@ pub(crate) fn gateway_status_addresses(svc: &Service) -> Vec<Value> {
     a.extend(ip.filter(ok).map(|v| j!({"type": "IPAddress", "value": v})));
     a
 }
+
 pub(crate) fn status_addresses_patch(gw: &Dyn, svc: &Service) -> Option<Value> {
     let a = gateway_status_addresses(svc);
     let cur = gw.data["status"]["addresses"].as_array();
     let diff = cur.map_or(&[][..], Vec::as_slice) != a;
     diff.then(|| j!({"status": {"addresses": (Value::Array(a))}}))
 }
+
+#[cfg(test)]
 pub(crate) fn gateway_class_status_patch(gc: &Dyn, ok: bool) -> Option<Value> {
+    let msg = sel(ok, "Accepted", "parametersRef unsupported");
+    gateway_class_status_patch_with_message(gc, ok, msg)
+}
+
+pub(crate) fn gateway_class_status_patch_with_message(
+    gc: &Dyn,
+    ok: bool,
+    message: &str,
+) -> Option<Value> {
     let sv = sel(ok, "True", "False");
     let g = gc.metadata.generation.unwrap_or(1);
-    let bad = ("InvalidParameters", "parametersRef unsupported");
-    let (r, m) = sel(ok, ("Accepted", "Accepted"), bad);
+    let r = sel(ok, "Accepted", "InvalidParameters");
     let ca = gc.data["status"]["conditions"].as_array();
     let cs = ca.map_or(&[][..], Vec::as_slice);
     let prev = cs.iter().find(|c| c["type"] == "Accepted");
-    let same = |c: &Value| c["status"] == sv && c["reason"] == r && c["observedGeneration"] == g;
+    let same = |c: &Value| {
+        c["status"] == sv
+            && c["reason"] == r
+            && c["observedGeneration"] == g
+            && (ok || c["message"] == message)
+    };
     (!prev.is_some_and(same)).then_some(())?;
-    let mut nc = condition(gc, "Accepted", ok, r, m);
+    let mut nc = condition(gc, "Accepted", ok, r, message);
     let lt = prev.filter(|c| c["status"] == sv);
     if let Some(t) = lt.and_then(|c| c["lastTransitionTime"].as_str()) {
         nc["lastTransitionTime"] = t.into();
@@ -297,14 +703,474 @@ pub(crate) fn gateway_class_status_patch(gc: &Dyn, ok: bool) -> Option<Value> {
     out.push(nc);
     Some(j!({"status": {"conditions": (Value::Array(out))}}))
 }
-async fn reconcile_one(c: &Client, gw: &Dyn, o: &Opts, spp: &PatchParams) -> Result<()> {
+
+type GpcMap = BTreeMap<GwKey, std::result::Result<ProxyConfigSpec, String>>;
+
+fn resolve_gateway_class_config(
+    gc: &Dyn,
+    gpc_map: &GpcMap,
+) -> std::result::Result<Option<ProxyConfigSpec>, String> {
+    let Some(pref) = parse_gateway_class_parameters_ref(gc).map_err(|e| format!("{e:#}"))? else {
+        return Ok(None);
+    };
+    let key = (pref.namespace.clone(), pref.name.clone());
+    match gpc_map.get(&key) {
+        Some(Ok(spec)) => Ok(Some(spec.clone())),
+        Some(Err(e)) => Err(format!(
+            "invalid GatewayProxyConfig {}/{}: {e}",
+            pref.namespace, pref.name
+        )),
+        None => Err(format!(
+            "GatewayProxyConfig {}/{} not found",
+            pref.namespace, pref.name
+        )),
+    }
+}
+
+fn resolve_effective_gateway_config(
+    gw: &Dyn,
+    class_cfg: Option<&ProxyConfigSpec>,
+    gpc_map: &GpcMap,
+) -> Result<Option<ProxyConfigSpec>> {
+    let gw_ns = nsf(gw);
+    let Some(pref) = parse_gateway_parameters_ref(gw, gw_ns)? else {
+        return Ok(class_cfg.cloned());
+    };
+    let key = (pref.namespace.clone(), pref.name.clone());
+    let gw_cfg = match gpc_map.get(&key) {
+        Some(Ok(spec)) => spec,
+        Some(Err(e)) => anyhow::bail!(
+            "invalid GatewayProxyConfig {}/{}: {e}",
+            pref.namespace,
+            pref.name
+        ),
+        None => anyhow::bail!(
+            "GatewayProxyConfig {}/{} not found",
+            pref.namespace,
+            pref.name
+        ),
+    };
+    let merged = match class_cfg {
+        Some(base) => base.merge(gw_cfg),
+        None => gw_cfg.clone(),
+    };
+    merged.validate()?;
+    Ok(Some(merged))
+}
+
+/// Shared runtime health and leadership state exposed via `/healthz`, `/readyz`, `/status`, and `/metrics`.
+pub struct OperatorHealth {
+    gc_synced: AtomicBool,
+    gc_watch_healthy: AtomicBool,
+    gw_expected_scopes: usize,
+    gw_synced_scopes: Mutex<BTreeSet<Option<String>>>,
+    gw_unhealthy_scopes: Mutex<BTreeSet<Option<String>>>,
+    is_leader: AtomicBool,
+    leader_until_unix: AtomicI64,
+    last_loop_heartbeat_unix: AtomicI64,
+    reconcile_success_total: AtomicU64,
+    reconcile_errors_total: AtomicU64,
+    consecutive_reconcile_errors: AtomicU64,
+    queue_depth: AtomicUsize,
+    lease_acquired_total: AtomicU64,
+    lease_contended_total: AtomicU64,
+    lease_error_total: AtomicU64,
+}
+
+impl OperatorHealth {
+    pub fn new(gw_expected_scopes: usize) -> Self {
+        Self {
+            gc_synced: AtomicBool::new(false),
+            gc_watch_healthy: AtomicBool::new(false),
+            gw_expected_scopes: gw_expected_scopes.max(1),
+            gw_synced_scopes: Mutex::new(BTreeSet::new()),
+            gw_unhealthy_scopes: Mutex::new(BTreeSet::new()),
+            is_leader: AtomicBool::new(false),
+            leader_until_unix: AtomicI64::new(0),
+            last_loop_heartbeat_unix: AtomicI64::new(now_unix_secs()),
+            reconcile_success_total: AtomicU64::new(0),
+            reconcile_errors_total: AtomicU64::new(0),
+            consecutive_reconcile_errors: AtomicU64::new(0),
+            queue_depth: AtomicUsize::new(0),
+            lease_acquired_total: AtomicU64::new(0),
+            lease_contended_total: AtomicU64::new(0),
+            lease_error_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn touch_heartbeat(&self) {
+        self.last_loop_heartbeat_unix
+            .store(now_unix_secs(), Ordering::Release);
+    }
+
+    pub fn set_gc_watch_healthy(&self, healthy: bool) {
+        self.gc_watch_healthy.store(healthy, Ordering::Release);
+    }
+
+    pub fn set_gc_synced(&self, synced: bool) {
+        self.gc_synced.store(synced, Ordering::Release);
+    }
+
+    pub fn set_gw_scope_synced(&self, scope: Option<String>, synced: bool) {
+        let mut guard = self
+            .gw_synced_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if synced {
+            guard.insert(scope);
+        } else {
+            guard.remove(&scope);
+        }
+    }
+
+    pub fn set_gw_scope_healthy(&self, scope: Option<String>, healthy: bool) {
+        let mut guard = self
+            .gw_unhealthy_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if healthy {
+            guard.remove(&scope);
+        } else {
+            guard.insert(scope);
+        }
+    }
+
+    pub fn set_leader(&self, leader: bool, until_unix: i64) {
+        self.leader_until_unix.store(until_unix, Ordering::Release);
+        self.is_leader.store(leader, Ordering::Release);
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.is_leader.load(Ordering::Acquire)
+            && now_unix_secs() < self.leader_until_unix.load(Ordering::Acquire)
+    }
+
+    pub fn is_live(&self) -> bool {
+        let hb = self.last_loop_heartbeat_unix.load(Ordering::Acquire);
+        now_unix_secs().saturating_sub(hb) <= HEARTBEAT_STALL_SECS
+    }
+
+    pub fn is_synced(&self) -> bool {
+        if !self.gc_synced.load(Ordering::Acquire) {
+            return false;
+        }
+        let synced_count = self
+            .gw_synced_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        synced_count >= self.gw_expected_scopes
+    }
+
+    pub fn is_watch_healthy(&self) -> bool {
+        if !self.gc_watch_healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        self.gw_unhealthy_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Readiness reflects initial watch synchronization and watch health, kept distinct from leadership
+    /// so standby replicas remain Ready during rolling upgrades while only the leader reconciles writes.
+    pub fn is_ready(&self) -> bool {
+        self.is_live() && self.is_synced() && self.is_watch_healthy()
+    }
+
+    pub fn record_reconcile_result(&self, ok: bool) {
+        if ok {
+            self.reconcile_success_total.fetch_add(1, Ordering::Relaxed);
+            self.consecutive_reconcile_errors
+                .store(0, Ordering::Release);
+        } else {
+            self.reconcile_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.consecutive_reconcile_errors
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn set_queue_depth(&self, depth: usize) {
+        self.queue_depth.store(depth, Ordering::Release);
+    }
+
+    pub fn status_json(&self) -> Value {
+        let gw_synced = self
+            .gw_synced_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        serde_json::json!({
+            "live": self.is_live(),
+            "ready": self.is_ready(),
+            "leader": self.is_leader(),
+            "gc_synced": self.gc_synced.load(Ordering::Acquire),
+            "gw_synced_scopes": gw_synced,
+            "gw_expected_scopes": self.gw_expected_scopes,
+            "watch_healthy": self.is_watch_healthy(),
+            "queue_depth": self.queue_depth.load(Ordering::Acquire),
+            "reconcile_success_total": self.reconcile_success_total.load(Ordering::Relaxed),
+            "reconcile_errors_total": self.reconcile_errors_total.load(Ordering::Relaxed),
+            "consecutive_reconcile_errors": self.consecutive_reconcile_errors.load(Ordering::Acquire),
+        })
+    }
+
+    pub fn metrics_text(&self) -> String {
+        format!(
+            concat!(
+                "# HELP rgnix_operator_live Operator control loop liveness\n",
+                "# TYPE rgnix_operator_live gauge\n",
+                "rgnix_operator_live {}\n",
+                "# HELP rgnix_operator_ready Operator initial watch sync and watch health\n",
+                "# TYPE rgnix_operator_ready gauge\n",
+                "rgnix_operator_ready {}\n",
+                "# HELP rgnix_operator_leader Operator holds active reconciliation lease\n",
+                "# TYPE rgnix_operator_leader gauge\n",
+                "rgnix_operator_leader {}\n",
+                "# HELP rgnix_operator_watch_healthy Operator GatewayClass and Gateway watches are healthy\n",
+                "# TYPE rgnix_operator_watch_healthy gauge\n",
+                "rgnix_operator_watch_healthy {}\n",
+                "# HELP rgnix_operator_queue_depth Pending Gateway keys in reconciliation queue\n",
+                "# TYPE rgnix_operator_queue_depth gauge\n",
+                "rgnix_operator_queue_depth {}\n",
+                "# HELP rgnix_operator_reconcile_success_total Successful Gateway reconciliations\n",
+                "# TYPE rgnix_operator_reconcile_success_total counter\n",
+                "rgnix_operator_reconcile_success_total {}\n",
+                "# HELP rgnix_operator_reconcile_errors_total Failed Gateway reconciliations\n",
+                "# TYPE rgnix_operator_reconcile_errors_total counter\n",
+                "rgnix_operator_reconcile_errors_total {}\n",
+                "# HELP rgnix_operator_consecutive_reconcile_errors Consecutive reconciliation errors\n",
+                "# TYPE rgnix_operator_consecutive_reconcile_errors gauge\n",
+                "rgnix_operator_consecutive_reconcile_errors {}\n",
+                "# HELP rgnix_operator_lease_attempts_total Operator leader Lease renewal outcomes\n",
+                "# TYPE rgnix_operator_lease_attempts_total counter\n",
+                "rgnix_operator_lease_attempts_total{{result=\"acquired\"}} {}\n",
+                "rgnix_operator_lease_attempts_total{{result=\"contended\"}} {}\n",
+                "rgnix_operator_lease_attempts_total{{result=\"error\"}} {}\n",
+            ),
+            u8::from(self.is_live()),
+            u8::from(self.is_ready()),
+            u8::from(self.is_leader()),
+            u8::from(self.is_watch_healthy()),
+            self.queue_depth.load(Ordering::Acquire),
+            self.reconcile_success_total.load(Ordering::Relaxed),
+            self.reconcile_errors_total.load(Ordering::Relaxed),
+            self.consecutive_reconcile_errors.load(Ordering::Acquire),
+            self.lease_acquired_total.load(Ordering::Relaxed),
+            self.lease_contended_total.load(Ordering::Relaxed),
+            self.lease_error_total.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct QueueEntry {
+    dirty: bool,
+    in_flight: bool,
+    failures: u32,
+    next_attempt: Instant,
+}
+
+/// Keyed, bounded reconciliation queue with per-Gateway exponential backoff and single-flight deduplication.
+struct ReconcileQueue {
+    entries: BTreeMap<GwKey, QueueEntry>,
+    max_keys: usize,
+    base_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl ReconcileQueue {
+    fn new(max_keys: usize, base_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            max_keys: max_keys.max(1),
+            base_backoff,
+            max_backoff: max_backoff.max(base_backoff),
+        }
+    }
+
+    fn enqueue(&mut self, key: GwKey, now: Instant, reset_backoff: bool) -> bool {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.dirty = true;
+            if reset_backoff {
+                entry.failures = 0;
+                entry.next_attempt = now;
+            } else if entry.next_attempt > now && entry.failures == 0 {
+                entry.next_attempt = now;
+            }
+            return true;
+        }
+        if self.entries.len() >= self.max_keys {
+            return false;
+        }
+        self.entries.insert(
+            key,
+            QueueEntry {
+                dirty: true,
+                in_flight: false,
+                failures: 0,
+                next_attempt: now,
+            },
+        );
+        true
+    }
+
+    fn remove(&mut self, key: &GwKey) {
+        self.entries.remove(key);
+    }
+
+    fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&GwKey) -> bool,
+    {
+        self.entries.retain(|k, _| keep(k));
+    }
+
+    fn pop_ready(&mut self, now: Instant, max_take: usize) -> Vec<GwKey> {
+        let mut ready = Vec::new();
+        for (key, entry) in &mut self.entries {
+            if ready.len() >= max_take {
+                break;
+            }
+            if entry.dirty && !entry.in_flight && entry.next_attempt <= now {
+                entry.dirty = false;
+                entry.in_flight = true;
+                ready.push(key.clone());
+            }
+        }
+        ready
+    }
+
+    fn complete(&mut self, key: &GwKey, ok: bool, now: Instant) {
+        let remove = if let Some(entry) = self.entries.get_mut(key) {
+            entry.in_flight = false;
+            if ok {
+                entry.failures = 0;
+                if entry.dirty {
+                    entry.next_attempt = now;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                entry.failures = entry.failures.saturating_add(1);
+                entry.dirty = true;
+                let shift = (entry.failures - 1).min(10);
+                let delay = self
+                    .base_backoff
+                    .saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
+                    .min(self.max_backoff);
+                entry.next_attempt = now + delay;
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.entries.remove(key);
+        }
+    }
+
+    fn next_wakeup(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter(|e| e.dirty && !e.in_flight)
+            .map(|e| e.next_attempt)
+            .min()
+    }
+
+    fn pending_len(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.dirty || e.in_flight)
+            .count()
+    }
+}
+
+#[async_trait]
+trait OperatorBackend: Send + Sync + 'static {
+    async fn claim_lease(&self, ns: &str, name: &str, id: &str) -> LeaseOutcome;
+    async fn patch_gateway_class_status(&self, name: &str, patch: &Value) -> Result<()>;
+    async fn reconcile_gateway(
+        &self,
+        gw: &Dyn,
+        opts: &Opts,
+        cfg: Option<&ProxyConfigSpec>,
+    ) -> Result<()>;
+}
+
+struct KubeOperatorBackend {
+    client: Client,
+    gc_api: Api<Dyn>,
+    spp: PatchParams,
+}
+
+impl KubeOperatorBackend {
+    fn new(client: Client) -> Self {
+        let gcr = super::controller::resource("GatewayClass");
+        let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
+        Self {
+            client,
+            gc_api,
+            spp: PatchParams::apply(FM),
+        }
+    }
+}
+
+#[async_trait]
+impl OperatorBackend for KubeOperatorBackend {
+    async fn claim_lease(&self, ns: &str, name: &str, id: &str) -> LeaseOutcome {
+        claim_lease_raw(
+            &self.client,
+            ns,
+            name,
+            id,
+            LEASE_DURATION_SECS,
+            LEASE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn patch_gateway_class_status(&self, name: &str, patch: &Value) -> Result<()> {
+        self.gc_api
+            .patch_status(name, &self.spp, &Patch::Merge(patch))
+            .await?;
+        Ok(())
+    }
+
+    async fn reconcile_gateway(
+        &self,
+        gw: &Dyn,
+        opts: &Opts,
+        cfg: Option<&ProxyConfigSpec>,
+    ) -> Result<()> {
+        reconcile_one(&self.client, gw, opts, cfg, &self.spp).await
+    }
+}
+
+async fn reconcile_one(
+    c: &Client,
+    gw: &Dyn,
+    o: &Opts,
+    cfg: Option<&ProxyConfigSpec>,
+    spp: &PatchParams,
+) -> Result<()> {
     let (ns, name) = (nsf(gw), gw.name_any());
-    let (res, (dep, svc_v)) = (managed_resource_name(&name), desired_manifests(gw, o));
+    let res = managed_resource_name(&name);
+    let desired = desired_bundle(gw, o, cfg);
     let pp = PatchParams::apply(FM).force();
     let da = Api::<Deployment>::namespaced(c.clone(), ns);
-    da.patch(&res, &pp, &Patch::Apply(&dep)).await?;
+    da.patch(&res, &pp, &Patch::Apply(&desired.deployment))
+        .await?;
     let sa = Api::<Service>::namespaced(c.clone(), ns);
-    let svc = sa.patch(&res, &pp, &Patch::Apply(&svc_v)).await?;
+    let svc = sa.patch(&res, &pp, &Patch::Apply(&desired.service)).await?;
+    if let Some(pdb_v) = &desired.pdb {
+        let pa = Api::<PodDisruptionBudget>::namespaced(c.clone(), ns);
+        pa.patch(&res, &pp, &Patch::Apply(pdb_v)).await?;
+    }
+    if let Some(hpa_v) = &desired.hpa {
+        let ha = Api::<HorizontalPodAutoscaler>::namespaced(c.clone(), ns);
+        ha.patch(&res, &pp, &Patch::Apply(hpa_v)).await?;
+    }
     if let Some(p) = status_addresses_patch(gw, &svc) {
         let g = super::controller::resource("Gateway");
         let gwa = Api::<Dyn>::namespaced_with(c.clone(), ns, &g);
@@ -314,157 +1180,624 @@ async fn reconcile_one(c: &Client, gw: &Dyn, o: &Opts, spp: &PatchParams) -> Res
     }
     Ok(())
 }
-async fn serve_health_on(lis: tokio::net::TcpListener, mut shutdown: ShutdownWatch) {
+
+async fn serve_health_on(
+    lis: tokio::net::TcpListener,
+    health: Arc<OperatorHealth>,
+    mut shutdown: ShutdownWatch,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             res = lis.accept() => if let Ok((mut s, _)) = res {
+                let health = health.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 512];
-                    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.ok().and_then(Result::ok).unwrap_or(0);
+                    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(0);
                     let line = std::str::from_utf8(&buf[..n]).unwrap_or("").lines().next().unwrap_or("");
-                    let ok = matches!(line.split_whitespace().nth(1), Some("/healthz" | "/readyz"));
-                    let resp: &[u8] = if ok { b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n" } else { b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
-                    let _ = s.write_all(resp).await;
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
+                        "/healthz" => {
+                            if health.is_live() {
+                                ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+                            } else {
+                                ("503 Service Unavailable", "text/plain; charset=utf-8", b"stalled\n".to_vec())
+                            }
+                        }
+                        "/readyz" => {
+                            if health.is_ready() {
+                                ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+                            } else {
+                                ("503 Service Unavailable", "text/plain; charset=utf-8", b"not ready\n".to_vec())
+                            }
+                        }
+                        "/status" => {
+                            let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
+                            ("200 OK", "application/json", body)
+                        }
+                        "/metrics" => (
+                            "200 OK",
+                            "text/plain; version=0.0.4; charset=utf-8",
+                            health.metrics_text().into_bytes(),
+                        ),
+                        _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(header.as_bytes()).await;
+                    if !body.is_empty() {
+                        let _ = s.write_all(&body).await;
+                    }
                 });
             }
         }
     }
 }
-async fn serve_health(port: u16, shutdown: ShutdownWatch) {
+
+async fn serve_health(port: u16, health: Arc<OperatorHealth>, shutdown: ShutdownWatch) {
     let Ok(lis) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await else {
         log::warn!("operator health listener failed to bind 0.0.0.0:{port}");
         return;
     };
-    serve_health_on(lis, shutdown).await;
+    serve_health_on(lis, health, shutdown).await;
 }
-pub async fn run(opts: Opts, mut shutdown: ShutdownWatch) -> Result<()> {
-    opts.validate()?;
-    crate::tls_policy::init_crypto_provider();
-    let client = Client::try_default().await.context("init k8s client")?;
-    let health = tokio::spawn(serve_health(opts.admin_port, shutdown.clone()));
-    let gcr = super::controller::resource("GatewayClass");
-    let gwr = super::controller::resource("Gateway");
-    let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
-    let mut gc_s =
-        Box::pin(watcher::watcher(gc_api.clone(), watcher::Config::default()).default_backoff());
-    let mut gw_s = futures::stream::select_all(if opts.watch_namespaces.is_empty() {
-        vec![Box::pin(
+
+#[derive(Clone, Copy)]
+struct CoordinatorTiming {
+    lease_renew: Duration,
+    resync: Duration,
+    base_backoff: Duration,
+    max_backoff: Duration,
+    max_concurrent: usize,
+}
+
+impl Default for CoordinatorTiming {
+    fn default() -> Self {
+        Self {
+            lease_renew: LEASE_RENEW_INTERVAL,
+            resync: RESYNC_INTERVAL,
+            base_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+            max_concurrent: MAX_CONCURRENT_RECONCILES,
+        }
+    }
+}
+
+type GcStream = Pin<Box<dyn futures::Stream<Item = Result<Event<Dyn>, watcher::Error>> + Send>>;
+type GwEvent = (Option<String>, Result<Event<Dyn>, watcher::Error>);
+type GwStream = Pin<Box<dyn futures::Stream<Item = GwEvent> + Send>>;
+
+async fn refresh_operator_leadership(
+    backend: &Arc<dyn OperatorBackend>,
+    lease_ns: &str,
+    lease_name: &str,
+    identity: &str,
+    health: &OperatorHealth,
+) -> bool {
+    let was_leader = health.is_leader();
+    match backend.claim_lease(lease_ns, lease_name, identity).await {
+        LeaseOutcome::Acquired(until) => {
+            health.lease_acquired_total.fetch_add(1, Ordering::Relaxed);
+            health.set_leader(true, until);
+            if !was_leader {
+                log::info!("operator acquired leader lease {lease_ns}/{lease_name} as {identity}");
+            }
+            true
+        }
+        LeaseOutcome::Contended => {
+            health.lease_contended_total.fetch_add(1, Ordering::Relaxed);
+            health.set_leader(false, 0);
+            if was_leader {
+                log::warn!("operator lost leader lease {lease_ns}/{lease_name}");
+            }
+            false
+        }
+        LeaseOutcome::Error(e) => {
+            health.lease_error_total.fetch_add(1, Ordering::Relaxed);
+            health.set_leader(false, 0);
+            log::warn!("operator lease renewal error ({lease_ns}/{lease_name}): {e:#}");
+            false
+        }
+        LeaseOutcome::Timeout => {
+            health.lease_error_total.fetch_add(1, Ordering::Relaxed);
+            health.set_leader(false, 0);
+            log::warn!("operator lease renewal timed out ({lease_ns}/{lease_name})");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_coordinator(
+    opts: Opts,
+    backend: Arc<dyn OperatorBackend>,
+    mut gc_s: GcStream,
+    mut gw_s: GwStream,
+    mut gpc_s: GwStream,
+    health: Arc<OperatorHealth>,
+    timing: CoordinatorTiming,
+    mut shutdown: ShutdownWatch,
+) {
+    let lease_ns = opts.resolved_lease_namespace();
+    let lease_name = opts.lease_name.clone();
+    let identity = opts.resolved_identity();
+    let opts = Arc::new(opts);
+
+    let mut gc_objects = BTreeMap::<String, Arc<Dyn>>::new();
+    let mut cls = BTreeMap::<String, Option<ProxyConfigSpec>>::new();
+    let mut gpc_map: GpcMap = BTreeMap::new();
+    let mut gpc_ik = BTreeMap::<Option<String>, BTreeSet<GwKey>>::new();
+    let mut ik = BTreeMap::<Option<String>, BTreeSet<GwKey>>::new();
+    let mut gws = BTreeMap::<GwKey, Arc<Dyn>>::new();
+    let mut seen = BTreeMap::<GwKey, (String, i64)>::new();
+    let mut queue = ReconcileQueue::new(MAX_QUEUE_KEYS, timing.base_backoff, timing.max_backoff);
+    let mut workers: JoinSet<(GwKey, (String, i64), Result<()>)> = JoinSet::new();
+
+    let mut lease_tick = tokio::time::interval(timing.lease_renew);
+    lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut resync_tick = tokio::time::interval_at(Instant::now() + timing.resync, timing.resync);
+    resync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut was_leader = false;
+
+    loop {
+        health.touch_heartbeat();
+        let now = Instant::now();
+        if health.is_leader() {
+            let slots = timing.max_concurrent.saturating_sub(workers.len());
+            if slots > 0 {
+                for key in queue.pop_ready(now, slots) {
+                    let Some(gw) = gws.get(&key).cloned() else {
+                        queue.remove(&key);
+                        continue;
+                    };
+                    let Some(class_cfg) = cls.get(gcn(&gw)) else {
+                        queue.remove(&key);
+                        seen.remove(&key);
+                        continue;
+                    };
+                    let gk = (
+                        gw.uid().unwrap_or_default(),
+                        gw.metadata.generation.unwrap_or(0),
+                    );
+                    let resolved_cfg =
+                        resolve_effective_gateway_config(&gw, class_cfg.as_ref(), &gpc_map);
+                    let backend = backend.clone();
+                    let opts = opts.clone();
+                    let health_w = health.clone();
+                    workers.spawn(async move {
+                        if !health_w.is_leader() {
+                            return (
+                                key,
+                                gk,
+                                Err(anyhow::anyhow!("leadership lost before write")),
+                            );
+                        }
+                        let res = match resolved_cfg {
+                            Ok(eff) => backend.reconcile_gateway(&gw, &opts, eff.as_ref()).await,
+                            Err(e) => Err(e),
+                        };
+                        (key, gk, res)
+                    });
+                }
+            }
+        }
+        health.set_queue_depth(queue.pending_len());
+
+        let next_wakeup = if health.is_leader() {
+            queue.next_wakeup()
+        } else {
+            None
+        };
+        let wakeup_sleep = async move {
+            match next_wakeup {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = lease_tick.tick() => {
+                let is_leader = refresh_operator_leadership(
+                    &backend,
+                    &lease_ns,
+                    &lease_name,
+                    &identity,
+                    &health,
+                )
+                .await;
+                if is_leader && !was_leader {
+                    for (name, gc) in &gc_objects {
+                        let res = resolve_gateway_class_config(gc, &gpc_map);
+                        let (ok, msg) = match &res {
+                            Ok(_) => (true, "Accepted".to_owned()),
+                            Err(m) => (false, m.clone()),
+                        };
+                        if let Some(p) = gateway_class_status_patch_with_message(gc, ok, &msg)
+                            && let Err(e) = backend.patch_gateway_class_status(name, &p).await
+                        {
+                            log::warn!("operator GatewayClass status {name}: {e:#}");
+                        }
+                    }
+                    let now = Instant::now();
+                    for (k, gw) in &gws {
+                        if cls.contains_key(gcn(gw)) {
+                            queue.enqueue(k.clone(), now, true);
+                        }
+                    }
+                } else if !is_leader && was_leader {
+                    workers.abort_all();
+                    while workers.join_next().await.is_some() {}
+                    for entry in queue.entries.values_mut() {
+                        entry.in_flight = false;
+                        entry.dirty = true;
+                    }
+                }
+                was_leader = is_leader;
+            }
+            Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                if let Ok((key, gk, res)) = joined {
+                    let now = Instant::now();
+                    match res {
+                        Ok(()) => {
+                            health.record_reconcile_result(true);
+                            seen.insert(key.clone(), gk);
+                            queue.complete(&key, true, now);
+                        }
+                        Err(e) => {
+                            if health.is_leader() {
+                                health.record_reconcile_result(false);
+                                log::warn!("operator reconcile {}/{}: {e:#}", key.0, key.1);
+                            }
+                            queue.complete(&key, false, now);
+                        }
+                    }
+                }
+            }
+            _ = wakeup_sleep => {}
+            Some(res) = gc_s.next() => match res {
+                Err(e) => {
+                    health.set_gc_watch_healthy(false);
+                    log::warn!("operator GatewayClass watch error: {e:#}");
+                }
+                Ok(ev) => {
+                    health.set_gc_watch_healthy(true);
+                    match ev {
+                        Event::Init => {
+                            health.set_gc_synced(false);
+                        }
+                        Event::InitDone => {
+                            health.set_gc_synced(true);
+                        }
+                        Event::Apply(gc) | Event::InitApply(gc) if text(&gc.data["spec"], "controllerName", "") == CONTROLLER => {
+                            let n = gc.name_any();
+                            let gc = Arc::new(gc);
+                            gc_objects.insert(n.clone(), gc.clone());
+                            let resolved = resolve_gateway_class_config(&gc, &gpc_map);
+                            let (ok, msg, changed) = match resolved {
+                                Ok(cfg) => {
+                                    let prev = cls.insert(n.clone(), cfg.clone());
+                                    (true, "Accepted".to_owned(), prev != Some(cfg))
+                                }
+                                Err(e) => {
+                                    cls.remove(&n);
+                                    (false, e, false)
+                                }
+                            };
+                            if health.is_leader()
+                                && let Some(p) = gateway_class_status_patch_with_message(&gc, ok, &msg)
+                                && let Err(e) = backend.patch_gateway_class_status(&n, &p).await
+                            {
+                                log::warn!("operator GatewayClass status {n}: {e:#}");
+                            }
+                            if changed {
+                                let now = Instant::now();
+                                for (k, gw) in &gws {
+                                    if gcn(gw) == n {
+                                        seen.remove(k);
+                                        queue.enqueue(k.clone(), now, true);
+                                    }
+                                }
+                            }
+                        }
+                        Event::Delete(gc) => {
+                            let n = gc.name_any();
+                            gc_objects.remove(&n);
+                            cls.remove(&n);
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            Some((scope, res)) = gpc_s.next() => match res {
+                Err(e) => log::warn!("operator GatewayProxyConfig watch error (scope={scope:?}): {e:#}"),
+                Ok(ev) => {
+                    let mut dirty = false;
+                    match ev {
+                        Event::Init => {
+                            gpc_ik.entry(scope).or_default().clear();
+                        }
+                        Event::InitDone => {
+                            let keep = gpc_ik.remove(&scope).unwrap_or_default();
+                            gpc_map.retain(|k, _| scope.as_deref().is_some_and(|s| k.0 != s) || keep.contains(k));
+                            dirty = true;
+                        }
+                        Event::Delete(obj) => {
+                            let k = (nsf(&obj).into(), obj.name_any());
+                            gpc_map.remove(&k);
+                            dirty = true;
+                        }
+                        Event::InitApply(obj) | Event::Apply(obj) => {
+                            let k = (nsf(&obj).into(), obj.name_any());
+                            gpc_ik.entry(scope).or_default().insert(k.clone());
+                            let parsed = ProxyConfigSpec::from_dynamic(&obj).map_err(|e| format!("{e:#}"));
+                            gpc_map.insert(k, parsed);
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        for (name, gc) in &gc_objects {
+                            let resolved = resolve_gateway_class_config(gc, &gpc_map);
+                            let (ok, msg) = match resolved {
+                                Ok(cfg) => {
+                                    cls.insert(name.clone(), cfg);
+                                    (true, "Accepted".to_owned())
+                                }
+                                Err(e) => {
+                                    cls.remove(name);
+                                    (false, e)
+                                }
+                            };
+                            if health.is_leader()
+                                && let Some(p) = gateway_class_status_patch_with_message(gc, ok, &msg)
+                                && let Err(e) = backend.patch_gateway_class_status(name, &p).await
+                            {
+                                log::warn!("operator GatewayClass status {name}: {e:#}");
+                            }
+                        }
+                        let now = Instant::now();
+                        for (k, gw) in &gws {
+                            if cls.contains_key(gcn(gw)) {
+                                seen.remove(k);
+                                queue.enqueue(k.clone(), now, true);
+                            }
+                        }
+                    }
+                }
+            },
+            Some((scope, res)) = gw_s.next() => match res {
+                Err(e) => {
+                    health.set_gw_scope_healthy(scope.clone(), false);
+                    log::warn!("operator Gateway watch error (scope={scope:?}): {e:#}");
+                }
+                Ok(ev) => {
+                    health.set_gw_scope_healthy(scope.clone(), true);
+                    match ev {
+                        Event::Init => {
+                            health.set_gw_scope_synced(scope.clone(), false);
+                            ik.entry(scope).or_default().clear();
+                        }
+                        Event::InitDone => {
+                            let keep = ik.remove(&scope).unwrap_or_default();
+                            gws.retain(|k: &GwKey, _| scope.as_deref().is_some_and(|s| k.0 != s) || keep.contains(k));
+                            seen.retain(|k, _| gws.contains_key(k));
+                            queue.retain(|k| gws.contains_key(k));
+                            health.set_gw_scope_synced(scope, true);
+                        }
+                        Event::Delete(gw) => {
+                            let k = (nsf(&gw).into(), gw.name_any());
+                            gws.remove(&k);
+                            seen.remove(&k);
+                            queue.remove(&k);
+                        }
+                        Event::InitApply(gw) | Event::Apply(gw) => {
+                            let n = nsf(&gw).to_owned();
+                            let (k, gw) = ((n, gw.name_any()), Arc::new(gw));
+                            ik.entry(scope).or_default().insert(k.clone());
+                            gws.insert(k.clone(), gw.clone());
+                            if !cls.contains_key(gcn(&gw)) {
+                                seen.remove(&k);
+                                queue.remove(&k);
+                                continue;
+                            }
+                            let gk = (gw.uid().unwrap_or_default(), gw.metadata.generation.unwrap_or(0));
+                            if seen.get(&k) != Some(&gk) {
+                                queue.enqueue(k, Instant::now(), true);
+                            }
+                        }
+                    }
+                }
+            },
+            _ = resync_tick.tick() => {
+                if health.is_leader() {
+                    let now = Instant::now();
+                    for (k, gw) in &gws {
+                        if cls.contains_key(gcn(gw)) {
+                            queue.enqueue(k.clone(), now, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    health.set_leader(false, 0);
+}
+
+async fn build_gpc_stream(client: &Client, opts: &Opts) -> GwStream {
+    let gpcr = super::controller::resource(PROXY_CONFIG_KIND);
+    let lease_ns = opts.resolved_lease_namespace();
+    let probe_api: Api<Dyn> = Api::namespaced_with(client.clone(), &lease_ns, &gpcr);
+    let available = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            probe_api.list(&ListParams::default().limit(1)),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    if !available {
+        log::info!(
+            "GatewayProxyConfig CRD not installed or unavailable; continuing with operator defaults"
+        );
+        return Box::pin(futures::stream::pending());
+    }
+    if opts.watch_namespaces.is_empty() {
+        Box::pin(
             watcher::watcher(
-                Api::<Dyn>::all_with(client.clone(), &gwr),
+                Api::<Dyn>::all_with(client.clone(), &gpcr),
                 watcher::Config::default(),
             )
             .default_backoff()
             .map(|e| (None::<String>, e)),
         )
-            as std::pin::Pin<
-                Box<
-                    dyn futures::Stream<
-                            Item = (
-                                Option<String>,
-                                Result<Event<Dyn>, kube::runtime::watcher::Error>,
-                            ),
-                        > + Send,
-                >,
-            >]
     } else {
-        opts.watch_namespaces
-            .iter()
-            .map(|ns| {
-                let tag = ns.clone();
-                Box::pin(
-                    watcher::watcher(
-                        Api::<Dyn>::namespaced_with(client.clone(), ns, &gwr),
-                        watcher::Config::default(),
-                    )
-                    .default_backoff()
-                    .map(move |e| (Some(tag.clone()), e)),
-                )
-                    as std::pin::Pin<
-                        Box<
-                            dyn futures::Stream<
-                                    Item = (
-                                        Option<String>,
-                                        Result<Event<Dyn>, kube::runtime::watcher::Error>,
-                                    ),
-                                > + Send,
-                        >,
-                    >
-            })
-            .collect()
-    });
-    let (mut cls, mut ik) = (
-        BTreeSet::<String>::new(),
-        BTreeMap::<Option<String>, BTreeSet<(String, String)>>::new(),
-    );
-    let (mut gws, mut seen) = (BTreeMap::new(), BTreeMap::new());
-    let mut tick = tokio::time::interval(Duration::from_secs(30));
-    let spp = PatchParams::apply(FM);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            Some(res) = gc_s.next() => match res {
-                Err(e) => log::warn!("operator GatewayClass watch error: {e:#}"),
-                Ok(ev) => match ev {
-                    Event::Apply(gc) | Event::InitApply(gc) if text(&gc.data["spec"], "controllerName", "") == CONTROLLER => {
-                        let (n, ok) = (gc.name_any(), gc.data["spec"].get("parametersRef").is_none_or(Value::is_null));
-                        let added = if ok { cls.insert(n.clone()) } else { cls.remove(&n); false };
-                        if let Some(p) = gateway_class_status_patch(&gc, ok)
-                            && let Err(e) = gc_api.patch_status(&n, &spp, &Patch::Merge(&p)).await
-                        {
-                            log::warn!("operator GatewayClass status {n}: {e:#}");
-                        }
-                        if added {
-                            for gw in gws.values().filter(|w: &&Arc<Dyn>| gcn(w) == n) {
-                                if let Err(e) = reconcile_one(&client, gw, &opts, &spp).await { log::warn!("operator reconcile {}/{}: {e:#}", nsf(gw), gw.name_any()); }
-                            }
-                        }
-                    }
-                    Event::Delete(gc) => _ = cls.remove(&gc.name_any()),
-                    _ => {}
-                },
-            },
-            Some((scope, res)) = gw_s.next() => match res {
-                Err(e) => log::warn!("operator Gateway watch error (scope={scope:?}): {e:#}"),
-                Ok(ev) => match ev {
-                    Event::Init => { ik.entry(scope).or_default().clear(); }
-                    Event::InitDone => {
-                        let keep = ik.remove(&scope).unwrap_or_default();
-                        gws.retain(|k: &(String, String), _| scope.as_deref().is_some_and(|s| k.0 != s) || keep.contains(k));
-                        seen.retain(|k, _| gws.contains_key(k));
-                    }
-                    Event::Delete(gw) => { let k = (nsf(&gw).into(), gw.name_any()); gws.remove(&k); seen.remove(&k); }
-                    Event::InitApply(gw) | Event::Apply(gw) => {
-                        let n = nsf(&gw).to_owned();
-                        let (k, gw) = ((n, gw.name_any()), Arc::new(gw));
-                        ik.entry(scope).or_default().insert(k.clone()); gws.insert(k.clone(), gw.clone());
-                        if !cls.contains(gcn(&gw)) { seen.remove(&k); continue; }
-                        let gk = (gw.uid().unwrap_or_default(), gw.metadata.generation.unwrap_or(0));
-                        if seen.get(&k) != Some(&gk) {
-                            match reconcile_one(&client, &gw, &opts, &spp).await {
-                                Ok(()) => _ = seen.insert(k, gk),
-                                Err(e) => log::warn!("operator reconcile {}/{}: {e:#}", k.0, k.1),
-                            }
-                        }
-                    }
-                },
-            },
-            _ = tick.tick() => for gw in gws.values().filter(|w| cls.contains(gcn(w))) {
-                if let Err(e) = reconcile_one(&client, gw, &opts, &spp).await { log::warn!("operator periodic reconcile {}/{}: {e:#}", nsf(gw), gw.name_any()); }
-            },
-        }
+        let mut scopes: BTreeSet<String> = opts.watch_namespaces.iter().cloned().collect();
+        scopes.insert(lease_ns);
+        Box::pin(futures::stream::select_all(
+            scopes
+                .into_iter()
+                .map(|ns| {
+                    let tag = ns.clone();
+                    Box::pin(
+                        watcher::watcher(
+                            Api::<Dyn>::namespaced_with(client.clone(), &ns, &gpcr),
+                            watcher::Config::default(),
+                        )
+                        .default_backoff()
+                        .map(move |e| (Some(tag.clone()), e)),
+                    ) as GwStream
+                })
+                .collect::<Vec<_>>(),
+        ))
     }
-    let _ = health.await;
+}
+
+pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
+    opts.validate()?;
+    crate::tls_policy::init_crypto_provider();
+    let client = Client::try_default().await.context("init k8s client")?;
+    let expected_gw_scopes = opts.watch_namespaces.len().max(1);
+    let health = Arc::new(OperatorHealth::new(expected_gw_scopes));
+    let health_task = tokio::spawn(serve_health(
+        opts.admin_port,
+        health.clone(),
+        shutdown.clone(),
+    ));
+    let gcr = super::controller::resource("GatewayClass");
+    let gwr = super::controller::resource("Gateway");
+    let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
+    let gc_s: GcStream =
+        Box::pin(watcher::watcher(gc_api, watcher::Config::default()).default_backoff());
+    let gw_s: GwStream = Box::pin(futures::stream::select_all(
+        if opts.watch_namespaces.is_empty() {
+            vec![Box::pin(
+                watcher::watcher(
+                    Api::<Dyn>::all_with(client.clone(), &gwr),
+                    watcher::Config::default(),
+                )
+                .default_backoff()
+                .map(|e| (None::<String>, e)),
+            ) as GwStream]
+        } else {
+            opts.watch_namespaces
+                .iter()
+                .map(|ns| {
+                    let tag = ns.clone();
+                    Box::pin(
+                        watcher::watcher(
+                            Api::<Dyn>::namespaced_with(client.clone(), ns, &gwr),
+                            watcher::Config::default(),
+                        )
+                        .default_backoff()
+                        .map(move |e| (Some(tag.clone()), e)),
+                    ) as GwStream
+                })
+                .collect()
+        },
+    ));
+    let gpc_s = build_gpc_stream(&client, &opts).await;
+    let backend: Arc<dyn OperatorBackend> = Arc::new(KubeOperatorBackend::new(client));
+    run_coordinator(
+        opts,
+        backend,
+        gc_s,
+        gw_s,
+        gpc_s,
+        health,
+        CoordinatorTiming::default(),
+        shutdown,
+    )
+    .await;
+    let _ = health_task.await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::proxy_config::*;
     use kube::core::DynamicObject;
     use serde_json::json;
+    use tokio::sync::mpsc;
+
+    type WriteRecord = (String, String, i64, String, DesiredGatewayResources);
+    type WriteLog = Arc<Mutex<Vec<WriteRecord>>>;
+
+    fn sample_gc(name: &str) -> DynamicObject {
+        serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": name, "generation": 1 },
+            "spec": { "controllerName": CONTROLLER }
+        }))
+        .unwrap()
+    }
+
+    fn sample_gc_with_ref(name: &str, cfg_ns: &str, cfg_name: &str) -> DynamicObject {
+        serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": name, "generation": 1 },
+            "spec": {
+                "controllerName": CONTROLLER,
+                "parametersRef": {
+                    "group": PROXY_CONFIG_GROUP,
+                    "kind": PROXY_CONFIG_KIND,
+                    "namespace": cfg_ns,
+                    "name": cfg_name
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn sample_gw(ns: &str, name: &str, generation: i64) -> DynamicObject {
+        serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": name,
+                "namespace": ns,
+                "uid": format!("uid-{ns}-{name}"),
+                "generation": generation
+            },
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }]
+            }
+        }))
+        .unwrap()
+    }
 
     #[test]
     fn provisions_multi_port_l7_and_l4_deployment_and_propagates_infrastructure_metadata() {
@@ -534,30 +1867,684 @@ mod tests {
         );
         let svc_ports = svc["spec"]["ports"].as_array().unwrap();
         assert_eq!(svc_ports.len(), 5);
+
+        let iso_opts = OperatorOptions {
+            watch_namespaces: vec!["edge".into(), "other-team".into()],
+            isolate_data_plane_namespace: true,
+            ..Default::default()
+        };
+        let iso_deploy = desired_deployment(&gw, &iso_opts);
+        let iso_args: Vec<&str> = iso_deploy["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let watch_vals: Vec<&str> = iso_args
+            .windows(2)
+            .filter(|w| w[0] == "--watch-namespace")
+            .map(|w| w[1])
+            .collect();
+        assert_eq!(watch_vals, vec!["edge"]);
+    }
+
+    #[test]
+    fn proxy_config_reaches_generated_children_and_relinquishes_replicas_for_hpa() {
+        let class_cfg = ProxyConfigSpec {
+            replicas: Some(3),
+            resources: Some(json!({
+                "requests": { "cpu": "500m", "memory": "256Mi" },
+                "limits": { "cpu": "2", "memory": "1Gi" }
+            })),
+            node_selector: BTreeMap::from([("node-pool".into(), "edge".into())]),
+            topology_spread_constraints: vec![json!({
+                "maxSkew": 1,
+                "topologyKey": "topology.kubernetes.io/zone",
+                "whenUnsatisfiable": "DoNotSchedule"
+            })],
+            pdb: Some(PdbSpec {
+                enabled: true,
+                min_available: Some(IntOrString::String("50%".into())),
+                max_unavailable: None,
+            }),
+            shutdown: Some(ShutdownSpec {
+                enabled: true,
+                pre_stop_seconds: 12,
+                grace_seconds: 5,
+                timeout_seconds: 30,
+                termination_grace_period_seconds: 65,
+            }),
+            service: Some(ServiceConfigSpec {
+                service_type: Some("LoadBalancer".into()),
+                external_traffic_policy: Some("Local".into()),
+                load_balancer_class: Some("service.k8s.aws/nlb".into()),
+                annotations: BTreeMap::from([("custom.io/tier".into(), "class".into())]),
+                ..Default::default()
+            }),
+            runtime: Some(RuntimeConfigSpec {
+                threads: Some(4),
+                max_inflight: Some(4096),
+                max_plugin_instances: Some(64),
+                extra_args: vec!["--require-pqc".into()],
+            }),
+            ..Default::default()
+        };
+        class_cfg.validate().unwrap();
+
+        let gw_override = ProxyConfigSpec {
+            autoscaling: Some(AutoscalingSpec {
+                enabled: true,
+                external_managed: false,
+                min_replicas: Some(2),
+                max_replicas: Some(12),
+                target_cpu_utilization_percentage: Some(70),
+                target_memory_utilization_percentage: Some(80),
+            }),
+            service: Some(ServiceConfigSpec {
+                annotations: BTreeMap::from([("custom.io/tier".into(), "gateway".into())]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        gw_override.validate().unwrap();
+        let effective = class_cfg.merge(&gw_override);
+        effective.validate().unwrap();
+
+        let gw = sample_gw("prod", "checkout", 1);
+        let bundle = desired_bundle(&gw, &OperatorOptions::default(), Some(&effective));
+
+        // HPA owns replicas: Deployment.spec.replicas MUST be omitted so SSA never fights HPA.
+        assert!(
+            bundle.deployment["spec"].get("replicas").is_none(),
+            "Deployment.spec.replicas must be omitted when autoscaling is enabled"
+        );
+        let pod_spec = &bundle.deployment["spec"]["template"]["spec"];
+        let cont = &pod_spec["containers"][0];
+        assert_eq!(cont["resources"]["limits"]["memory"], "1Gi");
+        assert_eq!(pod_spec["nodeSelector"]["node-pool"], "edge");
+        assert_eq!(
+            pod_spec["topologySpreadConstraints"][0]["topologyKey"],
+            "topology.kubernetes.io/zone"
+        );
+        assert_eq!(pod_spec["terminationGracePeriodSeconds"], 65);
+        assert_eq!(pod_spec["volumes"][0]["name"], "drain");
+        let args: Vec<&str> = cont["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(args.contains(&"--drain-file=/var/run/rgnix/drain"));
+        assert!(args.contains(&"--shutdown-grace-seconds=5"));
+        assert!(args.contains(&"--shutdown-timeout-seconds=30"));
+        assert!(args.contains(&"--threads=4"));
+        assert!(args.contains(&"--max-inflight=4096"));
+        assert!(args.contains(&"--max-plugin-instances=64"));
+        assert!(args.contains(&"--require-pqc"));
+
+        // Service inherits class LB settings and gateway annotation override.
+        assert_eq!(bundle.service["spec"]["externalTrafficPolicy"], "Local");
+        assert_eq!(
+            bundle.service["spec"]["loadBalancerClass"],
+            "service.k8s.aws/nlb"
+        );
+        assert_eq!(
+            bundle.service["metadata"]["annotations"]["custom.io/tier"],
+            "gateway"
+        );
+
+        // PDB and HPA generated with Gateway ownerReferences.
+        let pdb = bundle.pdb.expect("PDB must be generated");
+        assert_eq!(pdb["kind"], "PodDisruptionBudget");
+        assert_eq!(pdb["spec"]["minAvailable"], "50%");
+        assert_eq!(pdb["metadata"]["ownerReferences"][0]["name"], "checkout");
+
+        let hpa = bundle.hpa.expect("HPA must be generated");
+        assert_eq!(hpa["kind"], "HorizontalPodAutoscaler");
+        assert_eq!(hpa["spec"]["minReplicas"], 2);
+        assert_eq!(hpa["spec"]["maxReplicas"], 12);
+        assert_eq!(hpa["spec"]["scaleTargetRef"]["name"], "rgnix-gw-checkout");
+        assert_eq!(hpa["spec"]["metrics"].as_array().unwrap().len(), 2);
+
+        // External HPA mode omits BOTH Deployment.spec.replicas AND managed HPA.
+        let ext_cfg = ProxyConfigSpec {
+            autoscaling: Some(AutoscalingSpec {
+                enabled: false,
+                external_managed: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ext_bundle = desired_bundle(&gw, &OperatorOptions::default(), Some(&ext_cfg));
+        assert!(ext_bundle.deployment["spec"].get("replicas").is_none());
+        assert!(ext_bundle.hpa.is_none());
+    }
+
+    async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     #[tokio::test]
     async fn test_e2e_regression_operator_health_probe_endpoints() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = lis.local_addr().unwrap();
+        let health = Arc::new(OperatorHealth::new(1));
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let h = tokio::spawn(serve_health_on(lis, rx));
-        for (path, want) in [
-            ("/healthz", "200 OK"),
-            ("/readyz", "200 OK"),
-            ("/metrics", "404 Not Found"),
-        ] {
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        let h = tokio::spawn(serve_health_on(lis, health.clone(), rx));
+
+        assert!(http_get(addr, "/healthz").await.contains("200 OK"));
+        assert!(
+            http_get(addr, "/readyz")
                 .await
-                .unwrap();
-            let mut out = Vec::new();
-            s.read_to_end(&mut out).await.unwrap();
-            let txt = String::from_utf8_lossy(&out);
-            assert!(txt.contains(want), "path={path} got={txt:?}");
-        }
+                .contains("503 Service Unavailable")
+        );
+
+        health.set_gc_watch_healthy(true);
+        health.set_gc_synced(true);
+        health.set_gw_scope_healthy(None, true);
+        health.set_gw_scope_synced(None, true);
+        assert!(http_get(addr, "/readyz").await.contains("200 OK"));
+        assert!(!health.is_leader());
+
+        health.record_reconcile_result(false);
+        assert!(http_get(addr, "/healthz").await.contains("200 OK"));
+        let status = http_get(addr, "/status").await;
+        assert!(status.contains("200 OK") && status.contains("\"reconcile_errors_total\":1"));
+        let metrics = http_get(addr, "/metrics").await;
+        assert!(
+            metrics.contains("200 OK")
+                && metrics.contains("rgnix_operator_reconcile_errors_total 1")
+                && metrics.contains("rgnix_operator_ready 1")
+                && metrics.contains("rgnix_operator_leader 0")
+        );
+
+        health.set_gw_scope_healthy(None, false);
+        assert!(
+            http_get(addr, "/readyz")
+                .await
+                .contains("503 Service Unavailable")
+        );
+        health.set_gw_scope_healthy(None, true);
+        assert!(http_get(addr, "/readyz").await.contains("200 OK"));
+
+        assert!(http_get(addr, "/unknown").await.contains("404 Not Found"));
         let _ = tx.send(true);
         h.await.unwrap();
+    }
+
+    struct SharedMockLease {
+        holder: Mutex<Option<(String, Instant)>>,
+        ttl: Duration,
+    }
+
+    impl SharedMockLease {
+        fn new(ttl: Duration) -> Self {
+            Self {
+                holder: Mutex::new(None),
+                ttl,
+            }
+        }
+        fn claim(&self, id: &str) -> LeaseOutcome {
+            let mut g = self.holder.lock().unwrap();
+            let now = Instant::now();
+            if let Some((cur, exp)) = g.as_ref()
+                && cur != id
+                && *exp > now
+            {
+                return LeaseOutcome::Contended;
+            }
+            *g = Some((id.to_owned(), now + self.ttl));
+            LeaseOutcome::Acquired(now_unix_secs() + 30)
+        }
+        fn release(&self, id: &str) {
+            let mut g = self.holder.lock().unwrap();
+            if g.as_ref().is_some_and(|(cur, _)| cur == id) {
+                *g = None;
+            }
+        }
+    }
+
+    struct MockBackend {
+        lease: Arc<SharedMockLease>,
+        writes: WriteLog,
+        fail_counts: Arc<Mutex<BTreeMap<GwKey, usize>>>,
+        slow_keys: Arc<Mutex<BTreeMap<GwKey, Duration>>>,
+    }
+
+    #[async_trait]
+    impl OperatorBackend for MockBackend {
+        async fn claim_lease(&self, _ns: &str, _name: &str, id: &str) -> LeaseOutcome {
+            self.lease.claim(id)
+        }
+        async fn patch_gateway_class_status(&self, _name: &str, _patch: &Value) -> Result<()> {
+            Ok(())
+        }
+        async fn reconcile_gateway(
+            &self,
+            gw: &Dyn,
+            opts: &Opts,
+            cfg: Option<&ProxyConfigSpec>,
+        ) -> Result<()> {
+            let key = (nsf(gw).to_owned(), gw.name_any());
+            let delay = self.slow_keys.lock().unwrap().get(&key).copied();
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            let fail = {
+                let mut map = self.fail_counts.lock().unwrap();
+                if let Some(rem) = map.get_mut(&key)
+                    && *rem > 0
+                {
+                    *rem -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                anyhow::bail!("simulated temporary API error for {}/{}", key.0, key.1);
+            }
+            let bundle = desired_bundle(gw, opts, cfg);
+            self.writes.lock().unwrap().push((
+                opts.resolved_identity(),
+                format!("{}/{}", key.0, key.1),
+                gw.metadata.generation.unwrap_or(0),
+                opts.data_plane_image.clone(),
+                bundle,
+            ));
+            Ok(())
+        }
+    }
+
+    fn channel_gc_stream(
+        rx: mpsc::UnboundedReceiver<Result<Event<Dyn>, watcher::Error>>,
+    ) -> GcStream {
+        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }))
+    }
+
+    fn channel_gw_stream(rx: mpsc::UnboundedReceiver<GwEvent>) -> GwStream {
+        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }))
+    }
+
+    #[tokio::test]
+    async fn multi_replica_upgrade_leader_fencing_and_handoff() {
+        let lease = Arc::new(SharedMockLease::new(Duration::from_secs(5)));
+        let writes: WriteLog = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(MockBackend {
+            lease: lease.clone(),
+            writes: writes.clone(),
+            fail_counts: Arc::new(Mutex::new(BTreeMap::new())),
+            slow_keys: Arc::new(Mutex::new(BTreeMap::new())),
+        });
+        let timing = CoordinatorTiming {
+            lease_renew: Duration::from_millis(25),
+            resync: Duration::from_secs(60),
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            max_concurrent: 4,
+        };
+
+        let (gc_tx_a, gc_rx_a) = mpsc::unbounded_channel();
+        let (gw_tx_a, gw_rx_a) = mpsc::unbounded_channel();
+        let (_gpc_tx_a, gpc_rx_a) = mpsc::unbounded_channel();
+        let health_a = Arc::new(OperatorHealth::new(1));
+        let (shut_tx_a, shut_rx_a) = tokio::sync::watch::channel(false);
+        let opts_a = OperatorOptions {
+            identity: Some("op-old-a".into()),
+            data_plane_image: "ghcr.io/samuelsupe/rgnix:2.2.1".into(),
+            ..Default::default()
+        };
+        let task_a = tokio::spawn(run_coordinator(
+            opts_a,
+            backend.clone(),
+            channel_gc_stream(gc_rx_a),
+            channel_gw_stream(gw_rx_a),
+            channel_gw_stream(gpc_rx_a),
+            health_a.clone(),
+            timing,
+            shut_rx_a,
+        ));
+
+        gc_tx_a.send(Ok(Event::Init)).unwrap();
+        gc_tx_a
+            .send(Ok(Event::InitApply(sample_gc("rgnix"))))
+            .unwrap();
+        gc_tx_a.send(Ok(Event::InitDone)).unwrap();
+        gw_tx_a.send((None, Ok(Event::Init))).unwrap();
+        gw_tx_a
+            .send((None, Ok(Event::InitApply(sample_gw("edge", "gw-1", 1)))))
+            .unwrap();
+        gw_tx_a.send((None, Ok(Event::InitDone))).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = health_a.is_ready()
+                    && health_a.is_leader()
+                    && !writes.lock().unwrap().is_empty();
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica A should become leader and write v2.2.1 manifest");
+
+        let (gc_tx_b, gc_rx_b) = mpsc::unbounded_channel();
+        let (gw_tx_b, gw_rx_b) = mpsc::unbounded_channel();
+        let (_gpc_tx_b, gpc_rx_b) = mpsc::unbounded_channel();
+        let health_b = Arc::new(OperatorHealth::new(1));
+        let (shut_tx_b, shut_rx_b) = tokio::sync::watch::channel(false);
+        let opts_b = OperatorOptions {
+            identity: Some("op-new-b".into()),
+            data_plane_image: "ghcr.io/samuelsupe/rgnix:2.3.0".into(),
+            ..Default::default()
+        };
+        let task_b = tokio::spawn(run_coordinator(
+            opts_b,
+            backend.clone(),
+            channel_gc_stream(gc_rx_b),
+            channel_gw_stream(gw_rx_b),
+            channel_gw_stream(gpc_rx_b),
+            health_b.clone(),
+            timing,
+            shut_rx_b,
+        ));
+        gc_tx_b.send(Ok(Event::Init)).unwrap();
+        gc_tx_b
+            .send(Ok(Event::InitApply(sample_gc("rgnix"))))
+            .unwrap();
+        gc_tx_b.send(Ok(Event::InitDone)).unwrap();
+        gw_tx_b.send((None, Ok(Event::Init))).unwrap();
+        gw_tx_b
+            .send((None, Ok(Event::InitApply(sample_gw("edge", "gw-1", 1)))))
+            .unwrap();
+        gw_tx_b.send((None, Ok(Event::InitDone))).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !health_b.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("standby replica B should report Ready after initial sync");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!health_b.is_leader());
+        {
+            let log = writes.lock().unwrap();
+            assert!(
+                log.iter()
+                    .all(|(id, _, _, img, _)| id == "op-old-a" && img.ends_with("2.2.1")),
+                "no competing writes from standby B allowed while A is leader"
+            );
+        }
+
+        let _ = shut_tx_a.send(true);
+        task_a.await.unwrap();
+        lease.release("op-old-a");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = health_b.is_leader()
+                    && writes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(id, _, _, img, _)| id == "op-new-b" && img.ends_with("2.3.0"));
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica B should acquire lease and reconcile v2.3.0 after A exits");
+
+        let _ = shut_tx_b.send(true);
+        task_b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyed_queue_backoff_recovers_transient_error_without_blocking_other_gateways() {
+        let lease = Arc::new(SharedMockLease::new(Duration::from_secs(5)));
+        let writes: WriteLog = Arc::new(Mutex::new(Vec::new()));
+        let fail_counts = Arc::new(Mutex::new(BTreeMap::from([(
+            ("edge".into(), "gw-flaky".into()),
+            2usize,
+        )])));
+        let slow_keys = Arc::new(Mutex::new(BTreeMap::from([(
+            ("edge".into(), "gw-flaky".into()),
+            Duration::from_millis(60),
+        )])));
+        let backend = Arc::new(MockBackend {
+            lease,
+            writes: writes.clone(),
+            fail_counts,
+            slow_keys,
+        });
+        let timing = CoordinatorTiming {
+            lease_renew: Duration::from_millis(25),
+            resync: Duration::from_secs(60),
+            base_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(60),
+            max_concurrent: 4,
+        };
+        let (gc_tx, gc_rx) = mpsc::unbounded_channel();
+        let (gw_tx, gw_rx) = mpsc::unbounded_channel();
+        let (_gpc_tx, gpc_rx) = mpsc::unbounded_channel();
+        let health = Arc::new(OperatorHealth::new(1));
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let opts = OperatorOptions {
+            identity: Some("op-1".into()),
+            ..Default::default()
+        };
+        let task = tokio::spawn(run_coordinator(
+            opts,
+            backend,
+            channel_gc_stream(gc_rx),
+            channel_gw_stream(gw_rx),
+            channel_gw_stream(gpc_rx),
+            health.clone(),
+            timing,
+            shut_rx,
+        ));
+
+        gc_tx.send(Ok(Event::Init)).unwrap();
+        gc_tx
+            .send(Ok(Event::InitApply(sample_gc("rgnix"))))
+            .unwrap();
+        gc_tx.send(Ok(Event::InitDone)).unwrap();
+        gw_tx.send((None, Ok(Event::Init))).unwrap();
+        gw_tx
+            .send((None, Ok(Event::InitApply(sample_gw("edge", "gw-flaky", 1)))))
+            .unwrap();
+        gw_tx
+            .send((None, Ok(Event::InitApply(sample_gw("edge", "gw-fast", 1)))))
+            .unwrap();
+        gw_tx.send((None, Ok(Event::InitDone))).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let both = {
+                    let log = writes.lock().unwrap();
+                    let fast_ok = log
+                        .iter()
+                        .any(|(_, k, g, _, _)| k == "edge/gw-fast" && *g == 1);
+                    let flaky_ok = log
+                        .iter()
+                        .any(|(_, k, g, _, _)| k == "edge/gw-flaky" && *g == 1);
+                    fast_ok && flaky_ok
+                };
+                if both {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both fast and flaky gateways should converge after backoff recovery");
+
+        {
+            let log = writes.lock().unwrap();
+            assert_eq!(log[0].1, "edge/gw-fast");
+        }
+        assert!(health.is_live());
+        assert_eq!(health.reconcile_errors_total.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            health.consecutive_reconcile_errors.load(Ordering::Acquire),
+            0
+        );
+
+        gw_tx
+            .send((None, Ok(Event::Apply(sample_gw("edge", "gw-fast", 2)))))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = writes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, k, g, _, _)| k == "edge/gw-fast" && *g == 2);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("generation 2 must be reconciled");
+        let count_after_g2 = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, k, g, _, _)| k == "edge/gw-fast" && *g == 2)
+            .count();
+        gw_tx
+            .send((None, Ok(Event::Apply(sample_gw("edge", "gw-fast", 2)))))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let count_after_dup = writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, k, g, _, _)| k == "edge/gw-fast" && *g == 2)
+            .count();
+        assert_eq!(count_after_g2, count_after_dup);
+
+        let _ = shut_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hpa_remains_in_control_across_periodic_reconciliation_with_gateway_class_parameters_ref()
+     {
+        let lease = Arc::new(SharedMockLease::new(Duration::from_secs(5)));
+        let writes: WriteLog = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(MockBackend {
+            lease,
+            writes: writes.clone(),
+            fail_counts: Arc::new(Mutex::new(BTreeMap::new())),
+            slow_keys: Arc::new(Mutex::new(BTreeMap::new())),
+        });
+        let timing = CoordinatorTiming {
+            lease_renew: Duration::from_millis(20),
+            resync: Duration::from_millis(40),
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            max_concurrent: 4,
+        };
+        let (gc_tx, gc_rx) = mpsc::unbounded_channel();
+        let (gw_tx, gw_rx) = mpsc::unbounded_channel();
+        let (gpc_tx, gpc_rx) = mpsc::unbounded_channel();
+        let health = Arc::new(OperatorHealth::new(1));
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let opts = OperatorOptions {
+            identity: Some("op-hpa".into()),
+            ..Default::default()
+        };
+        let task = tokio::spawn(run_coordinator(
+            opts,
+            backend,
+            channel_gc_stream(gc_rx),
+            channel_gw_stream(gw_rx),
+            channel_gw_stream(gpc_rx),
+            health,
+            timing,
+            shut_rx,
+        ));
+
+        let gpc_obj: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "GatewayProxyConfig",
+            "metadata": { "name": "prod-defaults", "namespace": "rgnix-system" },
+            "spec": {
+                "autoscaling": {
+                    "enabled": true,
+                    "minReplicas": 2,
+                    "maxReplicas": 8,
+                    "targetCpuUtilizationPercentage": 65
+                },
+                "pdb": { "enabled": true, "minAvailable": 1 }
+            }
+        }))
+        .unwrap();
+
+        gpc_tx.send((None, Ok(Event::Init))).unwrap();
+        gpc_tx.send((None, Ok(Event::InitApply(gpc_obj)))).unwrap();
+        gpc_tx.send((None, Ok(Event::InitDone))).unwrap();
+        gc_tx.send(Ok(Event::Init)).unwrap();
+        gc_tx
+            .send(Ok(Event::InitApply(sample_gc_with_ref(
+                "rgnix",
+                "rgnix-system",
+                "prod-defaults",
+            ))))
+            .unwrap();
+        gc_tx.send(Ok(Event::InitDone)).unwrap();
+        gw_tx.send((None, Ok(Event::Init))).unwrap();
+        gw_tx
+            .send((None, Ok(Event::InitApply(sample_gw("edge", "gw-hpa", 1)))))
+            .unwrap();
+        gw_tx.send((None, Ok(Event::InitDone))).unwrap();
+
+        // Wait for at least 3 reconciliations (initial + 2 periodic resyncs).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count = writes.lock().unwrap().len();
+                if count >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("periodic resyncs should fire");
+
+        {
+            let log = writes.lock().unwrap();
+            assert!(log.len() >= 3);
+            for (_, _, _, _, bundle) in log.iter() {
+                assert!(
+                    bundle.deployment["spec"].get("replicas").is_none(),
+                    "periodic SSA apply must keep spec.replicas omitted so HPA stays in control"
+                );
+                assert!(bundle.hpa.is_some());
+                assert!(bundle.pdb.is_some());
+            }
+        }
+
+        let _ = shut_tx.send(true);
+        task.await.unwrap();
     }
 }

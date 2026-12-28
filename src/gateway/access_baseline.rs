@@ -1,0 +1,502 @@
+//! Non-weakenable Gateway-level platform authentication and upstream TLS baseline
+//! attached via Gateway-targeted `SecurityPolicy.spec.accessBaseline`.
+
+use super::{
+    controller::Resources,
+    references::permitted_from_group,
+    security_policy::{SECURITY_POLICY_GROUP, SECURITY_POLICY_KIND},
+};
+use crate::{model::Settings, security::jwt::Jwt, tls_policy::PqcMode};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequiredAuthMode {
+    #[default]
+    None,
+    Jwt,
+    ExternalAuth,
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BaselineJwtSpec {
+    pub secret_name: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub issuer: String,
+    pub audience: String,
+    #[serde(default = "default_rs256")]
+    pub algorithm: String,
+}
+
+fn default_rs256() -> String {
+    "RS256".into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BaselineExternalAuthSpec {
+    pub service: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default = "default_auth_timeout")]
+    pub timeout: String,
+    #[serde(default)]
+    pub response_headers: Vec<String>,
+}
+
+fn default_auth_timeout() -> String {
+    "3s".into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccessBaselineException {
+    pub namespace: String,
+    pub route_kind: String,
+    pub route_name: String,
+    pub allow_unauthenticated: bool,
+    pub allow_plaintext_upstream: bool,
+    pub allow_without_mtls: bool,
+    pub allow_without_pqc: bool,
+    pub reason: String,
+    pub expires_at: Option<String>,
+}
+
+impl Default for AccessBaselineException {
+    fn default() -> Self {
+        Self {
+            namespace: String::new(),
+            route_kind: "HTTPRoute".into(),
+            route_name: String::new(),
+            allow_unauthenticated: false,
+            allow_plaintext_upstream: false,
+            allow_without_mtls: false,
+            allow_without_pqc: false,
+            reason: String::new(),
+            expires_at: None,
+        }
+    }
+}
+
+impl AccessBaselineException {
+    pub fn validate(&self) -> Result<Option<i64>> {
+        ensure!(
+            crate::tenancy::namespace_name(&self.namespace),
+            "accessBaseline exception has invalid namespace {:?}",
+            self.namespace
+        );
+        ensure!(
+            matches!(self.route_kind.as_str(), "HTTPRoute" | "GRPCRoute"),
+            "accessBaseline exception routeKind must be HTTPRoute or GRPCRoute"
+        );
+        ensure!(
+            crate::tenancy::dns_subdomain_name(&self.route_name),
+            "accessBaseline exception has invalid routeName {:?}",
+            self.route_name
+        );
+        ensure!(
+            !self.reason.trim().is_empty() && self.reason.len() <= 512,
+            "accessBaseline exception requires a non-empty reason (<= 512 chars)"
+        );
+        ensure!(
+            self.allow_unauthenticated
+                || self.allow_plaintext_upstream
+                || self.allow_without_mtls
+                || self.allow_without_pqc,
+            "accessBaseline exception must grant at least one explicit exception flag"
+        );
+        self.expires_at
+            .as_deref()
+            .map(crate::model::parse_rfc3339_unix)
+            .transpose()
+            .context("invalid accessBaseline exception expiresAt")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccessBaselineSpec {
+    pub require_auth: RequiredAuthMode,
+    pub default_jwt: Option<BaselineJwtSpec>,
+    pub default_external_auth: Option<BaselineExternalAuthSpec>,
+    pub trusted_jwt_issuers: Vec<String>,
+    pub require_upstream_tls: bool,
+    pub require_upstream_mtls: bool,
+    pub require_upstream_pqc: bool,
+    pub approved_exceptions: Vec<AccessBaselineException>,
+}
+
+impl AccessBaselineSpec {
+    pub fn is_active(&self) -> bool {
+        self.require_auth != RequiredAuthMode::None
+            || self.default_jwt.is_some()
+            || self.default_external_auth.is_some()
+            || !self.trusted_jwt_issuers.is_empty()
+            || self.require_upstream_tls
+            || self.require_upstream_mtls
+            || self.require_upstream_pqc
+            || !self.approved_exceptions.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.trusted_jwt_issuers.len() <= 64,
+            "accessBaseline.trustedJwtIssuers allows at most 64 entries"
+        );
+        for iss in &self.trusted_jwt_issuers {
+            ensure!(
+                !iss.is_empty() && iss.len() <= 1024 && !iss.chars().any(char::is_control),
+                "invalid trustedJwtIssuers entry {iss:?}"
+            );
+        }
+        if let Some(jwt) = &self.default_jwt {
+            ensure!(
+                crate::tenancy::dns_subdomain_name(&jwt.secret_name),
+                "invalid accessBaseline.defaultJwt.secretName"
+            );
+            if let Some(ns) = &jwt.namespace {
+                ensure!(
+                    crate::tenancy::namespace_name(ns),
+                    "invalid accessBaseline.defaultJwt.namespace"
+                );
+            }
+            ensure!(
+                !jwt.issuer.is_empty()
+                    && jwt.issuer.len() <= 1024
+                    && !jwt.audience.is_empty()
+                    && jwt.audience.len() <= 1024
+                    && matches!(jwt.algorithm.as_str(), "RS256" | "ES256"),
+                "invalid accessBaseline.defaultJwt issuer/audience/algorithm"
+            );
+        }
+        if let Some(ext) = &self.default_external_auth {
+            crate::ingress::policy::auth_service(&ext.service)?;
+            if let Some(ns) = &ext.namespace {
+                ensure!(
+                    crate::tenancy::namespace_name(ns),
+                    "invalid accessBaseline.defaultExternalAuth.namespace"
+                );
+            }
+            let timeout = crate::config::duration(&ext.timeout)?;
+            ensure!(
+                !timeout.is_zero() && timeout <= Duration::from_secs(30),
+                "accessBaseline.defaultExternalAuth timeout must be 1ms..=30s"
+            );
+            let check = crate::security::External {
+                url: "http://auth/".into(),
+                timeout,
+                response_headers: ext
+                    .response_headers
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect(),
+                ..Default::default()
+            };
+            check.validate()?;
+        }
+        ensure!(
+            self.approved_exceptions.len() <= 256,
+            "accessBaseline.approvedExceptions allows at most 256 entries"
+        );
+        for exc in &self.approved_exceptions {
+            exc.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompiledException {
+    spec: AccessBaselineException,
+    expires_at_unix: Option<i64>,
+}
+
+#[derive(Clone)]
+pub struct CompiledAccessBaseline {
+    pub spec: AccessBaselineSpec,
+    default_jwt: Option<Arc<Jwt>>,
+    default_external: Option<crate::security::External>,
+    exceptions: Vec<CompiledException>,
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+impl CompiledAccessBaseline {
+    pub(crate) fn compile(
+        spec: &AccessBaselineSpec,
+        policy_ns: &str,
+        res: &Resources,
+        bidx: &crate::ingress::BackendResources<'_>,
+    ) -> Result<Self> {
+        spec.validate()?;
+        let default_jwt = if let Some(jwt) = &spec.default_jwt {
+            let tns = jwt.namespace.as_deref().unwrap_or(policy_ns);
+            if tns != policy_ns {
+                ensure!(
+                    permitted_from_group(
+                        res,
+                        SECURITY_POLICY_GROUP,
+                        policy_ns,
+                        SECURITY_POLICY_KIND,
+                        tns,
+                        "Secret",
+                        &jwt.secret_name
+                    ),
+                    "RefNotPermitted: accessBaseline.defaultJwt Secret {tns}/{} requires ReferenceGrant",
+                    jwt.secret_name
+                );
+            }
+            let sec = bidx.secret(tns, &jwt.secret_name).with_context(|| {
+                format!(
+                    "accessBaseline.defaultJwt Secret {tns}/{} not found",
+                    jwt.secret_name
+                )
+            })?;
+            let bytes = sec
+                .data
+                .as_ref()
+                .and_then(|d| d.get("jwks.json"))
+                .map(|b| b.0.as_slice())
+                .with_context(|| {
+                    format!(
+                        "accessBaseline.defaultJwt Secret {tns}/{} missing jwks.json",
+                        jwt.secret_name
+                    )
+                })?;
+            let jspec = crate::security::jwt::Spec {
+                source: format!("secret:{tns}/{}", jwt.secret_name),
+                issuer: jwt.issuer.clone(),
+                audience: jwt.audience.clone(),
+                algorithm: jwt.algorithm.clone(),
+            };
+            Some(Jwt::from_bytes(jspec, bytes)?)
+        } else {
+            None
+        };
+
+        let default_external = if let Some(ext) = &spec.default_external_auth {
+            let tns = ext.namespace.as_deref().unwrap_or(policy_ns);
+            let (svc_be, path) = crate::ingress::policy::auth_service(&ext.service)?;
+            if tns != policy_ns {
+                ensure!(
+                    permitted_from_group(
+                        res,
+                        SECURITY_POLICY_GROUP,
+                        policy_ns,
+                        SECURITY_POLICY_KIND,
+                        tns,
+                        "Service",
+                        &svc_be.name
+                    ),
+                    "RefNotPermitted: accessBaseline.defaultExternalAuth Service {tns}/{} requires ReferenceGrant",
+                    svc_be.name
+                );
+            }
+            let (backend, warning) = bidx.resolve(tns, &svc_be);
+            ensure!(
+                warning.is_none() && !backend.endpoints.is_empty(),
+                "accessBaseline.defaultExternalAuth Service {tns}/{} unavailable",
+                svc_be.name
+            );
+            let endpoints = backend.endpoints.iter().map(|e| e.address).collect();
+            let address = backend.endpoints[0].address;
+            let auth = crate::security::External {
+                url: format!("http://{address}{path}"),
+                endpoints,
+                pool: Some(Arc::new(backend)),
+                timeout: crate::config::duration(&ext.timeout)?,
+                response_headers: ext
+                    .response_headers
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect(),
+            };
+            auth.validate()?;
+            Some(auth)
+        } else {
+            None
+        };
+
+        let mut exceptions = Vec::with_capacity(spec.approved_exceptions.len());
+        for exc in &spec.approved_exceptions {
+            let exp = exc.validate()?;
+            exceptions.push(CompiledException {
+                spec: exc.clone(),
+                expires_at_unix: exp,
+            });
+        }
+        Ok(Self {
+            spec: spec.clone(),
+            default_jwt,
+            default_external,
+            exceptions,
+        })
+    }
+
+    pub fn exception_counts(&self) -> (usize, usize) {
+        let now = now_unix_secs();
+        let mut active = 0usize;
+        let mut expired = 0usize;
+        for exc in &self.exceptions {
+            if exc.expires_at_unix.is_some_and(|e| now >= e) {
+                expired += 1;
+            } else {
+                active += 1;
+            }
+        }
+        (active, expired)
+    }
+
+    fn matching_exception_at(
+        &self,
+        ns: &str,
+        kind: &str,
+        name: &str,
+        now: i64,
+    ) -> Option<&AccessBaselineException> {
+        self.exceptions
+            .iter()
+            .find(|e| {
+                e.spec.namespace == ns
+                    && e.spec.route_kind == kind
+                    && e.spec.route_name == name
+                    && e.expires_at_unix.is_none_or(|exp| now < exp)
+            })
+            .map(|e| &e.spec)
+    }
+
+    /// Applies inherited platform defaults and enforces non-weakenable authentication & upstream TLS
+    /// invariants on a route. Fails closed with `PolicyLocked:` on any unauthorized weakening.
+    pub fn enforce_route(
+        &self,
+        ns: &str,
+        kind: &str,
+        name: &str,
+        settings: &mut Settings,
+        weights: &[(Option<String>, u32)],
+        backends: &BTreeMap<String, Arc<crate::backend::Backend>>,
+    ) -> Result<()> {
+        self.enforce_route_at(
+            (ns, kind, name),
+            settings,
+            weights,
+            backends,
+            now_unix_secs(),
+        )
+    }
+
+    pub(crate) fn enforce_route_at(
+        &self,
+        (ns, kind, name): (&str, &str, &str),
+        settings: &mut Settings,
+        weights: &[(Option<String>, u32)],
+        backends: &BTreeMap<String, Arc<crate::backend::Backend>>,
+        now: i64,
+    ) -> Result<()> {
+        let exc = self.matching_exception_at(ns, kind, name, now);
+        let allow_unauth = exc.is_some_and(|e| e.allow_unauthenticated);
+        let allow_plain = exc.is_some_and(|e| e.allow_plaintext_upstream);
+        let allow_no_mtls = exc.is_some_and(|e| e.allow_without_mtls);
+        let allow_no_pqc = exc.is_some_and(|e| e.allow_without_pqc);
+
+        // 1. Inherit platform default authenticators when route omits them (unless explicitly exempt).
+        if !allow_unauth {
+            if settings.security.jwt.is_none()
+                && let Some(def_jwt) = &self.default_jwt
+            {
+                settings.security.jwt = Some(def_jwt.clone());
+            }
+            if settings.security.external.is_none()
+                && let Some(def_ext) = &self.default_external
+            {
+                settings.security.external = Some(def_ext.clone());
+            }
+        }
+
+        // 2. Enforce trusted JWT issuer allowlist whenever a JWT authenticator is active.
+        if !self.spec.trusted_jwt_issuers.is_empty()
+            && let Some(jwt) = &settings.security.jwt
+            && !self
+                .spec
+                .trusted_jwt_issuers
+                .iter()
+                .any(|iss| iss == &jwt.spec.issuer)
+        {
+            bail!(
+                "PolicyLocked: route {kind} {ns}/{name} JWT issuer {:?} is not in platform trustedJwtIssuers",
+                jwt.spec.issuer
+            );
+        }
+
+        // 3. Enforce minimum authentication requirement.
+        if !allow_unauth {
+            match self.spec.require_auth {
+                RequiredAuthMode::None => {}
+                RequiredAuthMode::Jwt => ensure!(
+                    settings.security.jwt.is_some(),
+                    "PolicyLocked: platform baseline requires JWT authentication on {kind} {ns}/{name}"
+                ),
+                RequiredAuthMode::ExternalAuth => ensure!(
+                    settings.security.external.is_some(),
+                    "PolicyLocked: platform baseline requires externalAuth on {kind} {ns}/{name}"
+                ),
+                RequiredAuthMode::Any => ensure!(
+                    settings.security.jwt.is_some() || settings.security.external.is_some(),
+                    "PolicyLocked: platform baseline requires JWT or externalAuth on {kind} {ns}/{name}"
+                ),
+            }
+        }
+
+        // 4. Enforce upstream TLS, mTLS, and PQC requirements across all resolved rule backends.
+        let need_tls = (self.spec.require_upstream_tls && !allow_plain)
+            || (self.spec.require_upstream_mtls && !allow_no_mtls)
+            || (self.spec.require_upstream_pqc && !allow_no_pqc);
+        if need_tls {
+            for (be_key_opt, _) in weights {
+                let Some(be_key) = be_key_opt.as_deref() else {
+                    continue;
+                };
+                let Some(be) = backends.get(be_key) else {
+                    continue;
+                };
+                if (self.spec.require_upstream_tls && !allow_plain) && !be.tls {
+                    bail!(
+                        "PolicyLocked: platform baseline requires encrypted upstream TLS for backend {be_key} on {kind} {ns}/{name}"
+                    );
+                }
+                if (self.spec.require_upstream_mtls && !allow_no_mtls)
+                    && !(be.tls
+                        && (be.profile.identity_pem.is_some()
+                            || settings.upstream.identity_pem.is_some()))
+                {
+                    bail!(
+                        "PolicyLocked: platform baseline requires upstream mTLS client certificate for backend {be_key} on {kind} {ns}/{name}"
+                    );
+                }
+                if (self.spec.require_upstream_pqc && !allow_no_pqc)
+                    && !(be.tls
+                        && (be.profile.tls_policy.pqc == PqcMode::Required
+                            || settings.upstream.tls_policy.pqc == PqcMode::Required))
+                {
+                    bail!(
+                        "PolicyLocked: platform baseline requires upstream hybrid PQC (sslPqc=required) for backend {be_key} on {kind} {ns}/{name}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

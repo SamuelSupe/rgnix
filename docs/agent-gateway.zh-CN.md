@@ -1,6 +1,6 @@
 # Agent 原生流量实验网关（Kubernetes）
 
-> **面向软件自主演进的 K8s 流量网关：全流量自动染色、零风险镜像验证与硬护栏灰度。**
+> **面向软件自主演进的 K8s 流量网关：全流量自动染色、硬护栏镜像验证与安全灰度。**
 
 **rgnix 2.0** 从高性能 Rust Kubernetes Gateway 演进为 **Agent 原生流量实验网关（面向 AI Agent 的生产流量验证网关）**，为软件自主演进（**AutoLoop**）提供生产级流量验证基础设施。
 
@@ -8,7 +8,7 @@
 
 | 系统 | 核心职责 |
 | :--- | :--- |
-| **rgnix（流量实验网关）** | 全流量自动版本染色（`X-Rgnix-*` + W3C `baggage`）、零风险多候选异步镜像（`MirrorGuard`）、无脚本声明式 `params.json` + RGL/Wasm 沙箱调度、硬性能力/TTL 护栏，以及 3 工具 CLI / MCP 校验门禁 |
+| **rgnix（流量实验网关）** | 全流量自动版本染色（`X-Rgnix-*` + W3C `baggage`）、硬护栏非阻塞多候选异步镜像（`MirrorGuard` + 平台 `mirrorBaseline`）、无脚本声明式 `params.json` + RGL/Wasm 沙箱调度、硬性能力/TTL 护栏，以及 3 工具 CLI / MCP 校验门禁 |
 | **可观测性平台（如观测云）** | 统一承载 Metrics、Logs、Traces 与 Profiling——按 `rgnix.pair_id`、`rgnix.variant`、`rgnix.exp.id` 配对评估 `V1` 与 `V2/V3` 效果，并过滤 `rgnix.warmup=true` |
 | **AI Coding Agent** | 探测路由契约、编写代码优化、通过 `rgnix mcp` 校验声明式 `params.json`（或 RGL）、仅 Patch 获 RBAC 授权的拆分 ConfigMap，并直接读取观测数据做出演进决策 |
 | **独立发布控制器** | 负责真实用户流量的渐进式灰度放量（`1% → 5% → 20% → 50% → 100%`）、正式晋升与自动回滚——与 Coding Agent 严格权限隔离（`allowProxy: false`） |
@@ -75,13 +75,22 @@
 
 ---
 
-## 3. 硬性安全护栏与零风险镜像（`MirrorGuard`）
+## 3. 硬性安全护栏与可控镜像（`MirrorGuard` 与平台 `mirrorBaseline`）
 
 - **Coding Agent 无法劫持真实流量：** 配置 `spec.script.capabilities.allowProxy: false`（以及 `allowReply: false`、`allowPathRewrite: false`、`allowMirror: true`、`maxMirrorsPerRequest: 2`），在离线门禁与数据面运行时双重禁止 `route.proxy(...)` 和声明式 `"proxy"`。
+- **平台级不可降级镜像治理策略（`SecurityPolicy.spec.mirrorBaseline` 与 `tenancy.mirror_policy`）：** 平台运维可对**全部**镜像路径（包括标准 Gateway API `RequestMirror`、`RoutePolicy.spec.traffic.mirror(s)` / `rgnix.io/traffic-policy` 以及 RGL/声明式 `mirrors`）统一施加目标白名单（`allowedTargetNamespaces`、`allowedTargetServices`）、强制剥离敏感头（`mandatoryStripHeaders`，优先于租户 `allowHeaders`）、查询参数键脱敏（`redactQueryKeys`）、JSON 指针 fail-closed 脱敏（`redactJsonPointers`）、完整省略请求体（`omitBody`）、`requireHeaderAllowlist`、`requireReplacementIdentity` 与 `X-Rgnix-Mirror-Classification` 分级头；越权目标或策略违背统一返回 `PolicyLocked` fail-closed。
 - **Fail-Closed 请求头白名单与只读 Secret 凭证替换：** 配置 `spec.traffic.mirrorGuard.allowHeaders` 仅向镜像候选转发显式允许的请求头（默认剥离 `Cookie` 与生产用户凭据），并通过 `replaceHeaderFromSecret` 注入只读 ServiceAccount 凭证。
 - **方法/路径白名单与防自镜像环路：** 通过 `allowedMethods`、`allowedPathPrefixes`、`maxBodyBytes`、`timeout` 与 `allowSelfMirror: false`（拦截携带 `X-Rgnix-Mirror: true` 的请求及指向主后端的镜像），在网关层杜绝写放大与镜像死循环。
 - **集群级配额分摊与非阻塞隔离：** `budgetScope: cluster` 按就绪 Gateway 副本数自动分摊 `maxQps` 与 `maxConcurrency`。镜像任务异步执行、受有界信号量保护且直接丢弃镜像响应体——慢镜像或故障候选**绝不**阻塞主请求、绝不泄漏信号量许可。
 - **双 ConfigMap 拆分与双层紧急止血开关：** 将 `*-params` 与 `*-rgl` 拆分为两个 ConfigMap，避免 SRE 止血与 Agent 改脚本冲突；平台侧还可随时通过 `RoutePolicy.spec.traffic.experimentsDisabled: true` 或 Gateway 注解 `rgnix.io/experiments-disabled: "true"` 一键强制关闭全部实验（优先级高于 `params.json`）。
+
+### 影子流量保密性与副作用边界
+
+镜像复制本身**并非**绝对“零风险”——网关层的 HTTP 方法/路径限制与请求头（`X-Rgnix-Mirror-ReadOnly: true`、`X-Rgnix-Mirror-Classification`）仅是纵深防御提示，**无法从密码学或架构上证明下游影子服务无副作用**（例如 `GET` 或 `POST /query` 处理函数仍可能写审计表、发通知、调用计费接口或污染共享缓存）。生产影子实验必须与以下下游隔离措施配合：
+
+1. **下游独立的只读凭证与权限：** 为影子工作负载授予严格只读的数据库/IAM 权限（或通过 `replaceHeaderFromSecret` 注入专用只读服务凭据），并在影子实例中关闭外部 Webhook、消息队列投递及计费副作用。
+2. **隔离的影子存储与队列：** 将影子服务指向只读副本、隔离库或沙箱队列，避免与生产写存储共享状态。
+3. **明确的数据分级与留存治理：** 通过平台 `mirrorBaseline` / `tenancy.mirror_policy`（`mandatoryStripHeaders`、`redactQueryKeys`、`redactJsonPointers`、`omitBody`、`allowedTargetNamespaces`/`allowedTargetServices`）阻止原始生产凭证和敏感 PII 跨信任边界流向低信任实验环境，并对影子日志与链路追踪执行合规留存与审计策略。
 
 完整可运行的 Kubernetes 清单（含仅授予 Coding Agent 写指定 ConfigMap 的最小权限 RBAC `Role`）见 [`examples/agent-experiment-gateway.yaml`](../examples/agent-experiment-gateway.yaml)。
 

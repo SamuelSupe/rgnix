@@ -106,6 +106,20 @@ spec:
 
 包含 Gateway 基线、Route 覆盖、`ReferenceGrant` 与最小权限 SecOps RBAC 的完整可运行清单见 [`examples/security-policy-waf-honeypot.yaml`](../examples/security-policy-waf-honeypot.yaml)。
 
+### 不可降级的平台认证、上游 TLS 与镜像基线（`v2.3.0+`）
+
+绑定到 `Gateway` 的 `SecurityPolicy` 还可在所有挂接的 `HTTPRoute` / `GRPCRoute` 上强制执行两项平台级不可降级基线（路由级 `SecurityPolicy` 若尝试声明这两项字段会被直接拒绝为 `Invalid`）：
+
+- **`spec.accessBaseline`**：
+  - `requireAuth`（`none` | `jwt` | `externalAuth` | `any`）：缺少所需认证层的租户路由直接以 `PolicyLocked` 拒绝（fail-closed）。
+  - `defaultJwt` / `defaultExternalAuth`：未显式声明认证的路由自动继承平台默认 JWT 或外部认证（跨命名空间 Secret/Service 须配合 `ReferenceGrant`）。
+  - `trustedJwtIssuers`：拦截租户路由私自替换为未受信任的 JWT 签发者（`PolicyLocked`）。
+  - `requireUpstreamTls`、`requireUpstreamMtls`、`requireUpstreamPqc`：在全部已解析后端上强制要求加密上游 TLS（`BackendTLSPolicy`/`RoutePolicy`/注解）、上游 mTLS 客户端证书或混合后量子 TLS（`sslPqc=required`），违规即返回 `PolicyLocked`。
+  - `approvedExceptions`：可审计的逐路由例外清单（`namespace`、`routeKind`、`routeName`、必填 `reason` 及可选 RFC3339 `expiresAt`）；过期例外自动失效并 fail-closed。状态字段上报 `accessBaselineEnforced`、`activeExceptions` 与 `expiredExceptions`。
+  - **基线误删保护**：在 `Gateway` 上添加注解 `rgnix.io/require-security-policy: "true"`，即使 Gateway 级 `SecurityPolicy` 被误删或失效，所有路由也会 fail-closed 返回 `PolicyLocked`，避免静默失去安全底线。
+- **`spec.mirrorBaseline`**：
+  - 对**全部**影子流量路径（默认包含标准 Gateway API `RequestMirror`，`enforceOnGatewayApiMirrors: true`）强制执行目标白名单（`allowedTargetNamespaces`、`allowedTargetServices`）、不可绕过的敏感头剥离（`mandatoryStripHeaders`）、查询参数与 JSON 指针 fail-closed 脱敏（`redactQueryKeys`/`redactJsonPointers`）、`omitBody`、`requireHeaderAllowlist`、`requireReplacementIdentity` 以及 `X-Rgnix-Mirror-Classification`。状态字段上报 `mirrorBaselineEnforced`。
+
 ### 多副本 UDP 污点 Gossip 同步
 
 启用带鉴权的 UDP Gossip 后，任一 Gateway 副本产生的污点升级、诱饵触发或应急解封可在毫秒内同步至全部兄弟副本：

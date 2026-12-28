@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Helm chart matrix regression tests for ingress, gateway, and operator modes.
+
+Verifies:
+- `helm lint charts/rgnix`
+- Fail-fast rejection of unsupported operator-mode options (`admin.tlsSecret`, `admission.enabled`)
+- Probe scheme, container port, Service targetPort, and ValidatingWebhookConfiguration consistency
+- Least-privilege RBAC isolation for operator vs data-plane ServiceAccounts across `watchNamespaces`
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    raise SystemExit("PyYAML is required to run scripts/helm_matrix_test.py")
+
+CHART = str(Path(__file__).resolve().parents[1] / "charts" / "rgnix")
+
+
+def run_helm(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["helm", *args],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def render(release: str, namespace: str, *set_args: str) -> list[dict]:
+    cmd = ["template", release, CHART, "--namespace", namespace]
+    for item in set_args:
+        cmd.extend(["--set", item])
+    proc = run_helm(*cmd)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"helm template failed unexpectedly ({' '.join(cmd)}):\n{proc.stderr}"
+        )
+    docs = [doc for doc in yaml.safe_load_all(proc.stdout) if doc]
+    assert docs, f"expected rendered manifests for {' '.join(cmd)}"
+    return docs
+
+
+def expect_render_failure(release: str, namespace: str, expected_substr: str, *set_args: str) -> None:
+    cmd = ["template", release, CHART, "--namespace", namespace]
+    for item in set_args:
+        cmd.extend(["--set", item])
+    proc = run_helm(*cmd)
+    assert proc.returncode != 0, (
+        f"expected helm template to fail for {' '.join(cmd)}, but it succeeded"
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    assert expected_substr in combined, (
+        f"expected error containing {expected_substr!r}, got:\n{combined}"
+    )
+
+
+def by_kind(docs: list[dict], kind: str) -> list[dict]:
+    return [d for d in docs if d.get("kind") == kind]
+
+
+def find_one(docs: list[dict], kind: str, name: str | None = None, namespace: str | None = None) -> dict:
+    matches = []
+    for d in by_kind(docs, kind):
+        meta = d.get("metadata") or {}
+        if name is not None and meta.get("name") != name:
+            continue
+        if namespace is not None and meta.get("namespace") != namespace:
+            continue
+        matches.append(d)
+    assert len(matches) == 1, f"expected 1 {kind}(name={name}, ns={namespace}), found {len(matches)}"
+    return matches[0]
+
+
+def container_ports(deploy: dict) -> dict[str, int]:
+    c = deploy["spec"]["template"]["spec"]["containers"][0]
+    return {p["name"]: p["containerPort"] for p in c.get("ports", [])}
+
+
+def verify_service_targets_exist(docs: list[dict], deploy: dict) -> None:
+    ports = container_ports(deploy)
+    for svc in by_kind(docs, "Service"):
+        for p in svc["spec"]["ports"]:
+            target = p["targetPort"]
+            if isinstance(target, str):
+                assert target in ports, (
+                    f"Service {svc['metadata']['name']} targetPort={target!r} missing from container ports {ports}"
+                )
+
+
+def main() -> None:
+    lint = run_helm("lint", CHART)
+    assert lint.returncode == 0, f"helm lint failed:\n{lint.stdout}\n{lint.stderr}"
+
+    # 1. Operator mode must fail fast on unsupported admin TLS and admission options.
+    expect_render_failure(
+        "op",
+        "rgnix-system",
+        "admin.tlsSecret is not supported in mode=operator",
+        "mode=operator",
+        "admin.tlsSecret=op-admin-tls",
+    )
+    expect_render_failure(
+        "op",
+        "rgnix-system",
+        "admission.enabled is not supported in mode=operator",
+        "mode=operator",
+        "admission.enabled=true",
+        "admission.register=true",
+        "admission.tlsSecret=op-admission-tls",
+        "admission.caBundle=ZmFrZQ==",
+    )
+    expect_render_failure(
+        "op",
+        "rgnix-system",
+        "admission.enabled is not supported in mode=operator",
+        "mode=operator",
+        "admission.enabled=true",
+        "admission.register=false",
+        "admission.tlsSecret=op-admission-tls",
+    )
+
+    # 2. Operator baseline: HTTP probes, admin-only port, lease election args & RBAC, zero unused secrets.
+    op_docs = render(
+        "op",
+        "rgnix-system",
+        "mode=operator",
+        "admin.tokenSecret.name=unused-admin-token",
+        "rolloutMetrics.secret.name=unused-metrics",
+        "tenancy.policyConfigMap.name=unused-tenancy",
+        "xdp.banSocket.enabled=true",
+    )
+    op_deploy = find_one(op_docs, "Deployment", "op")
+    op_pod = op_deploy["spec"]["template"]["spec"]
+    op_c = op_pod["containers"][0]
+    assert container_ports(op_deploy) == {"admin": 9090}
+    for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
+        probe = op_c[probe_name]["httpGet"]
+        assert probe["scheme"] == "HTTP", f"operator {probe_name} must use HTTP"
+        assert probe["port"] == "admin"
+    assert not op_c.get("volumeMounts"), f"operator must not mount unused volumes: {op_c.get('volumeMounts')}"
+    assert not op_pod.get("volumes"), f"operator must not attach unused volumes: {op_pod.get('volumes')}"
+    args = op_c["args"]
+    assert args[0] == "operator"
+    assert "--lease-namespace=rgnix-system" in args
+    assert "--lease-name=op-operator-leader" in args
+    assert "--isolate-data-plane-namespace" not in args
+    env_names = {e["name"] for e in op_c["env"]}
+    assert {"POD_NAME", "POD_NAMESPACE"}.issubset(env_names)
+    assert not by_kind(op_docs, "ValidatingWebhookConfiguration")
+    verify_service_targets_exist(op_docs, op_deploy)
+    op_svc_names = [s["metadata"]["name"] for s in by_kind(op_docs, "Service")]
+    assert op_svc_names == ["op-metrics"], (
+        f"operator mode must render only metrics Service (no data-plane/admission Service), got {op_svc_names}"
+    )
+    # Operator ClusterRole must not read Secrets; operator leader Role grants leases only in release ns.
+    op_cr = find_one(op_docs, "ClusterRole", "rgnix-system-op")
+    for rule in op_cr["rules"]:
+        assert "secrets" not in rule.get("resources", []), f"operator ClusterRole must not access secrets: {rule}"
+    op_lease_role = find_one(op_docs, "Role", "op-operator-leader", "rgnix-system")
+    assert op_lease_role["rules"] == [
+        {
+            "apiGroups": ["coordination.k8s.io"],
+            "resources": ["leases"],
+            "verbs": ["get", "create", "update", "list", "delete"],
+        },
+        {
+            "apiGroups": ["rgnix.io"],
+            "resources": ["gatewayproxyconfigs"],
+            "verbs": ["get", "list", "watch"],
+        },
+    ]
+
+    # 2b. Operator mode decouples operator replicas from data-plane replicas and renders GatewayProxyConfig + parametersRef.
+    dp_cfg_docs = render(
+        "op",
+        "rgnix-system",
+        "mode=operator",
+        "replicaCount=3",
+        "operator.dataPlane.replicas=5",
+        "operator.dataPlane.autoscaling.enabled=true",
+        "operator.dataPlane.autoscaling.minReplicas=2",
+        "operator.dataPlane.autoscaling.maxReplicas=10",
+        "operator.dataPlane.autoscaling.targetCpuUtilizationPercentage=70",
+        "operator.dataPlane.pdb.enabled=true",
+        "operator.dataPlane.pdb.minAvailable=1",
+        "operator.dataPlane.resources.requests.cpu=250m",
+        "operator.dataPlane.shutdown.enabled=true",
+    )
+    dp_op_deploy = find_one(dp_cfg_docs, "Deployment", "op")
+    assert dp_op_deploy["spec"]["replicas"] == 3
+    dp_op_args = dp_op_deploy["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--replicas=5" in dp_op_args
+    gc = find_one(dp_cfg_docs, "GatewayClass", "rgnix")
+    assert gc["spec"]["parametersRef"] == {
+        "group": "rgnix.io",
+        "kind": "GatewayProxyConfig",
+        "name": "op-dataplane-defaults",
+        "namespace": "rgnix-system",
+    }
+    gpc = find_one(dp_cfg_docs, "GatewayProxyConfig", "op-dataplane-defaults", "rgnix-system")
+    assert "replicas" not in gpc["spec"], "GatewayProxyConfig must omit spec.replicas when autoscaling.enabled=true"
+    assert gpc["spec"]["autoscaling"]["maxReplicas"] == 10
+    assert gpc["spec"]["pdb"]["minAvailable"] == 1
+    assert gpc["spec"]["resources"]["requests"]["cpu"] == "250m"
+    assert gpc["spec"]["shutdown"]["enabled"] is True
+
+    # 3. Operator mode + watchNamespaces: per-namespace SA isolation by default (no cross-ns Secret leak).
+    iso_docs = render(
+        "op",
+        "rgnix-system",
+        "mode=operator",
+        "watchNamespaces={team-a,team-b}",
+    )
+    iso_deploy = find_one(iso_docs, "Deployment", "op")
+    iso_args = iso_deploy["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--isolate-data-plane-namespace" in iso_args
+    dp_cr = find_one(iso_docs, "ClusterRole", "rgnix-system-op-dataplane")
+    for rule in dp_cr["rules"]:
+        assert "secrets" not in rule.get("resources", []), (
+            f"namespace-scoped dataplane ClusterRole must not access cluster-wide secrets: {rule}"
+        )
+    for ns in ("team-a", "team-b"):
+        rb = find_one(iso_docs, "RoleBinding", "op-dataplane-leader", ns)
+        assert rb["subjects"] == [
+            {"kind": "ServiceAccount", "name": "op-dataplane", "namespace": ns}
+        ], f"namespace {ns} dataplane RoleBinding leaked cross-namespace subjects: {rb['subjects']}"
+        assert not [
+            r
+            for r in by_kind(iso_docs, "RoleBinding")
+            if r["metadata"].get("namespace") == ns
+            and r["metadata"]["name"].endswith("-dataplane-watch")
+        ], "cross-namespace dataplane-watch RoleBinding must be omitted by default"
+
+    # Explicit opt-in for cross-namespace watch in operator mode restores cross-ns RoleBindings.
+    cross_docs = render(
+        "op",
+        "rgnix-system",
+        "mode=operator",
+        "watchNamespaces={team-a,team-b}",
+        "rbac.operatorCrossNamespaceWatch=true",
+    )
+    cross_deploy = find_one(cross_docs, "Deployment", "op")
+    cross_args = cross_deploy["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--isolate-data-plane-namespace" not in cross_args
+    for ns in ("team-a", "team-b"):
+        rb = find_one(cross_docs, "RoleBinding", "rgnix-system-op-dataplane-watch", ns)
+        subject_nss = {s["namespace"] for s in rb["subjects"]}
+        assert subject_nss == {"team-a", "team-b"}
+
+    # 4. Matrix over ingress and gateway modes for admin TLS, admission (register=true/false), and watchNamespaces.
+    for mode in ("ingress", "gateway"):
+        for admin_tls in ("", "adm-tls-secret"):
+            for admission_enabled in (False, True):
+                for admission_register in ((False, True) if admission_enabled else (False,)):
+                    sets = [f"mode={mode}"]
+                    if admin_tls:
+                        sets.append(f"admin.tlsSecret={admin_tls}")
+                    if admission_enabled:
+                        sets.extend(
+                            [
+                                "admission.enabled=true",
+                                f"admission.register={'true' if admission_register else 'false'}",
+                                "admission.tlsSecret=wb-tls",
+                                "admission.caBundle=ZmFrZS1jYQ==",
+                            ]
+                        )
+                    sets.append("admin.authMaxStaleSeconds=45")
+                    docs = render("rel", "edge", *sets)
+                    deploy = find_one(docs, "Deployment", "rel")
+                    verify_service_targets_exist(docs, deploy)
+                    c = deploy["spec"]["template"]["spec"]["containers"][0]
+                    args = c["args"]
+                    assert "--admin-auth-max-stale-seconds=45" in args
+                    expected_scheme = "HTTPS" if admin_tls else "HTTP"
+                    for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
+                        assert c[probe_name]["httpGet"]["scheme"] == expected_scheme
+                    if admin_tls:
+                        assert "--admin-tls-cert=/etc/rgnix/admin-tls/tls.crt" in args
+                        assert "--admin-tls-key=/etc/rgnix/admin-tls/tls.key" in args
+                    else:
+                        assert not any(a.startswith("--admin-tls-cert=") for a in args)
+
+                    ports = container_ports(deploy)
+                    webhooks = by_kind(docs, "ValidatingWebhookConfiguration")
+                    adm_svcs = [s for s in by_kind(docs, "Service") if s["metadata"]["name"] == "rel-admission"]
+                    if admission_enabled:
+                        assert "admission" in ports
+                        assert len(adm_svcs) == 1
+                        assert "--admission-listen=0.0.0.0:9443" in args
+                        assert len(webhooks) == (1 if admission_register else 0)
+                    else:
+                        assert "admission" not in ports
+                        assert not adm_svcs
+                        assert not webhooks
+
+        # Namespace-scoped watchNamespaces must not grant cluster-wide Secrets in ingress/gateway mode.
+        ns_docs = render("rel", "edge", f"mode={mode}", "watchNamespaces={app-ns}")
+        cr = find_one(ns_docs, "ClusterRole", "edge-rel")
+        for rule in cr["rules"]:
+            assert "secrets" not in rule.get("resources", []), (
+                f"{mode} watchNamespaces ClusterRole must not read cluster-wide secrets: {rule}"
+            )
+        role = find_one(ns_docs, "Role", "edge-rel-watch", "app-ns")
+        assert any("secrets" in r.get("resources", []) for r in role["rules"])
+
+    print("PASS: Helm mode/TLS/admission/RBAC matrix tests passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -93,6 +93,7 @@ pub(crate) fn resource_with_version(kind: &str, version: &str) -> ApiResource {
         super::security_policy::SECURITY_POLICY_KIND => {
             super::security_policy::SECURITY_POLICY_GROUP
         }
+        super::proxy_config::PROXY_CONFIG_KIND => super::proxy_config::PROXY_CONFIG_GROUP,
         _ => GROUP,
     };
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
@@ -105,6 +106,7 @@ pub(crate) fn resource_with_policy_version(kind: &str, policy_version: &str) -> 
         super::security_policy::SECURITY_POLICY_KIND => {
             super::security_policy::SECURITY_POLICY_VERSION
         }
+        super::proxy_config::PROXY_CONFIG_KIND => super::proxy_config::PROXY_CONFIG_VERSION,
         _ => "v1",
     };
     resource_with_version(kind, version)

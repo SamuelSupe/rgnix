@@ -510,7 +510,7 @@ fn build_ca_client(ca_path: &Path) -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metrics {
     pub gates: BTreeMap<String, Gate>,

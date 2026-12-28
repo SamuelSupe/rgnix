@@ -72,7 +72,7 @@ Kubernetes 插件 JIT 在独立后台工作线程执行，不持有编译缓存�
 
 Service 必须在同一命名空间，端口可以用名称或数字。普通权重在各副本本地调度，可配置 `cohort` 保持跨副本分组稳定。RGL 显式 `route.proxy` 可覆盖正常分流；一旦回退，稳定后端优先于脚本选择。被选后端故障不会触发业务请求重放。分阶段权重、审批、暂停/恢复及外部指标门禁见[治理操作指南](governance.md)。
 
-镜像发送真实的第二份请求，适用于能接收副本请求的影子服务。主请求流式传输，同时在限额内收集镜像体；只有完整请求体不超限时才发送。超限、WebSocket 和 gRPC 流会跳过镜像，不发送残缺请求。镜像有独立并发和超时预算，不等待镜像结果才响应主请求；状态见 `rgnix_mirror_requests_total`。
+镜像发送真实的第二份请求，本身**并非**绝对“零风险”：网关层的 HTTP 方法限制和提示头（`x-rgnix-mirror`、`x-rgnix-mirror-readonly`）无法证明下游影子服务无副作用。生产环境应配合下游独立的只读 DB/IAM 凭据、隔离的影子存储/队列，以及 `--tenant-policy-file` 中的平台 `mirror_policy`（或 Gateway 级 `SecurityPolicy.spec.mirrorBaseline`）配置 `allowedTargetNamespaces`、`allowedTargetServices`、`mandatoryStripHeaders`、`redactQueryKeys`、fail-closed `redactJsonPointers`、`omitBody`、`requireHeaderAllowlist`、`requireReplacementIdentity` 与 `dataClassification`。主请求流式传输，同时在限额内收集镜像体；只有完整请求体不超限时才发送（配置 `omitBody: true` 时则直接省略请求体）。超限、WebSocket 和 gRPC 流会跳过镜像，不发送残缺请求。镜像有独立并发和超时预算，不等待镜像结果才响应主请求；状态见 `rgnix_mirror_requests_total`。
 
 自动回退只评估非 fallback 目标的完成请求。上游传输故障、HTTP 5xx、非零或缺失的 gRPC 状态计为失败，客户端取消和镜像不参与。满足最小样本量后，错误率达到阈值或 p95 超过阈值，就锁定到稳定后端。每个副本最多保存时间窗内的 10,000 个样本。判断窗口和 p95 时保留实际时长的精度。诊断和副本上报只统计对应阶段内尚未过期的样本。
 

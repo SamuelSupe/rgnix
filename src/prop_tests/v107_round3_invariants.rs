@@ -630,6 +630,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
                     BTreeSet::from(["attacker".into()]),
                 ),
             ]))),
+            mirror_policy: None,
         };
         let set_tenant_policy = |shared: &Shared, tp: TenantPolicy| {
             shared
@@ -753,6 +754,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
                     default: Some(tight),
                     namespaces: BTreeMap::new(),
                     domains: None, // first-come domain ownership mode
+                    mirror_policy: None,
                 }),
                 digest: String::new(),
                 metrics: Default::default(),
@@ -866,6 +868,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
                     default: Some(Quota::default()),
                     namespaces: BTreeMap::new(),
                     domains: None,
+                    mirror_policy: None,
                 }),
                 digest: String::new(),
                 metrics: Default::default(),

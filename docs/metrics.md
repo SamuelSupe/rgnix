@@ -91,7 +91,8 @@ Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是�
 | 更新 | `rgnix_reloads_total`、`rgnix_reload_errors_total`、`rgnix_config_last_success_timestamp_seconds` | 发布数、拒绝更新数、最近发布 Unix 时间；独立启动也设置成功时间 |
 | 更新耗时 | `rgnix_config_update_seconds{source,result}` | SIGHUP 文件更新或 Ingress 重建与发布耗时；`source=file/ingress`，`result=success/error`；不含管理员回退和离线 preflight |
 | 配置诊断 | `rgnix_config_diagnostics` | 当前 Ingress 诊断数量；保留旧路由并发布有效部分属于成功发布，仍需观察该值和 reload_errors |
-| 控制策略 | `rgnix_control_reloads_total`、`rgnix_control_reload_errors_total` | 管理员/租户等控制文件更新成功/失败 |
+| 控制策略 | `rgnix_control_reloads_total`、`rgnix_control_reload_errors_total`、`rgnix_control_domain_reloads_total{domain}`、`rgnix_control_domain_reload_errors_total{domain}`、`rgnix_control_auth_generation`、`rgnix_control_auth_healthy`、`rgnix_control_auth_fail_closed` | `auth`/`tenancy`/`metrics` 独立控制域重载结果，以及管理认证代数、健康度与陈旧/禁用 fail-closed 状态 |
+| Operator 健康 | `rgnix_operator_live`、`rgnix_operator_ready`、`rgnix_operator_leader`、`rgnix_operator_watch_healthy`、`rgnix_operator_queue_depth`、`rgnix_operator_reconcile_success_total`、`rgnix_operator_reconcile_errors_total`、`rgnix_operator_lease_attempts_total{result}` | 多 Gateway Operator 存活、首次同步就绪度（与选主解耦）、Lease 选主、调谐队列深度与调谐成败指标（`/metrics`） |
 | 恢复 | `rgnix_checkpoint_healthy`、`rgnix_checkpoint_errors_total` | 最近持久化状态和累计失败 |
 | Watch | `rgnix_ingress_watch_streams{kind,state}` | 配置的、完成初始同步的、最近事件正常的 watch 数；`state=configured/synchronized/healthy`，多命名空间时可以大于 1 |
 | Watch 事件 | `rgnix_ingress_watch_events_total{kind,event}`、`rgnix_ingress_watch_errors_total{kind}` | apply/delete/init/init_apply/init_done 事件数、watch 错误数 |

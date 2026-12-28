@@ -443,6 +443,155 @@ spec:
                           type: integer
                           minimum: 1
                           maximum: 65535
+                accessBaseline:
+                  type: object
+                  description: Non-weakenable platform authentication and upstream TLS/mTLS/PQC baseline (Gateway-targeted SecurityPolicy only).
+                  properties:
+                    requireAuth:
+                      type: string
+                      enum: [none, jwt, externalAuth, any]
+                      default: none
+                    defaultJwt:
+                      type: object
+                      required: [secretName, issuer, audience]
+                      properties:
+                        secretName:
+                          type: string
+                          minLength: 1
+                        namespace:
+                          type: string
+                        issuer:
+                          type: string
+                          minLength: 1
+                        audience:
+                          type: string
+                          minLength: 1
+                        algorithm:
+                          type: string
+                          enum: [RS256, ES256]
+                          default: RS256
+                    defaultExternalAuth:
+                      type: object
+                      required: [service]
+                      properties:
+                        service:
+                          type: string
+                          minLength: 1
+                        namespace:
+                          type: string
+                        timeout:
+                          type: string
+                          default: 3s
+                        responseHeaders:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: string
+                    trustedJwtIssuers:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    requireUpstreamTls:
+                      type: boolean
+                      default: false
+                    requireUpstreamMtls:
+                      type: boolean
+                      default: false
+                    requireUpstreamPqc:
+                      type: boolean
+                      default: false
+                    approvedExceptions:
+                      type: array
+                      maxItems: 256
+                      items:
+                        type: object
+                        required: [namespace, routeKind, routeName, reason]
+                        properties:
+                          namespace:
+                            type: string
+                            minLength: 1
+                          routeKind:
+                            type: string
+                            enum: [HTTPRoute, GRPCRoute]
+                          routeName:
+                            type: string
+                            minLength: 1
+                          allowUnauthenticated:
+                            type: boolean
+                            default: false
+                          allowPlaintextUpstream:
+                            type: boolean
+                            default: false
+                          allowWithoutMtls:
+                            type: boolean
+                            default: false
+                          allowWithoutPqc:
+                            type: boolean
+                            default: false
+                          reason:
+                            type: string
+                            minLength: 1
+                            maxLength: 512
+                          expiresAt:
+                            type: string
+                mirrorBaseline:
+                  type: object
+                  description: Platform-owned confidentiality, redaction, and destination allowlist policy enforced across all shadow mirror paths (Gateway-targeted SecurityPolicy only).
+                  properties:
+                    dataClassification:
+                      type: string
+                      maxLength: 64
+                    allowedTargetNamespaces:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    allowedTargetServices:
+                      type: array
+                      maxItems: 128
+                      items:
+                        type: string
+                    requireHeaderAllowlist:
+                      type: boolean
+                      default: false
+                    defaultAllowHeaders:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    mandatoryStripHeaders:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    redactQueryKeys:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    omitBody:
+                      type: boolean
+                      default: false
+                    redactJsonPointers:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    requireReplacementIdentity:
+                      type: boolean
+                      default: false
+                    maxBodyBytes:
+                      type: integer
+                      minimum: 0
+                      maximum: 1048576
+                    maxTimeoutMs:
+                      type: integer
+                      minimum: 1
+                      maximum: 30000
+                    enforceOnGatewayApiMirrors:
+                      type: boolean
+                      default: true
             status:
               type: object
               properties:
@@ -458,6 +607,14 @@ spec:
                   type: string
                 taintScope:
                   type: string
+                accessBaselineEnforced:
+                  type: boolean
+                activeExceptions:
+                  type: integer
+                expiredExceptions:
+                  type: integer
+                mirrorBaselineEnforced:
+                  type: boolean
                 ancestors:
                   type: array
                   items:

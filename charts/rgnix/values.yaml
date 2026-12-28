@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.2.1"
+  tag: "2.3.0"
   pullPolicy: IfNotPresent
 ingressClass: rgnix
 mode: ingress
@@ -29,6 +29,31 @@ gateway:
   extraPorts: []
 defaultIngressClass: false
 watchNamespaces: []
+rbac:
+  # In mode=operator with watchNamespaces set, isolate each namespace's
+  # data-plane ServiceAccount to its own namespace by default (preventing
+  # cross-namespace Secret reads). Set true only when Gateways must watch
+  # routes/Secrets across all watchNamespaces.
+  operatorCrossNamespaceWatch: false
+# Multi-Gateway Operator data-plane defaults (independent of operator replicaCount).
+# When mode=operator and any dataPlane tuning is configured (or createDefaultConfig=true),
+# the chart renders a GatewayProxyConfig and wires GatewayClass.spec.parametersRef to it.
+operator:
+  dataPlane:
+    replicas: 2
+    createDefaultConfig: false
+    resources: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    topologySpreadConstraints: []
+    priorityClassName: ""
+    podAnnotations: {}
+    autoscaling: {}
+    pdb: {}
+    shutdown: {}
+    service: {}
+    runtime: {}
 httpListen: "0.0.0.0:8080"
 httpsListen: "0.0.0.0:8443"
 adminListen: "0.0.0.0:9090"
@@ -143,7 +168,11 @@ tenancy:
     key: policy.json
 admin:
   # Optional TLS Secret (tls.crt/tls.key) for HTTPS on the :9090 management listener.
+  # Not supported in mode=operator (rejected at Helm template time).
   tlsSecret: ""
+  # Optional maximum staleness in seconds for admin credential reload failures before
+  # failing closed (0 keeps last-known-good credentials for availability).
+  authMaxStaleSeconds: 0
   usersSecret:
     name: ""
     key: users.json

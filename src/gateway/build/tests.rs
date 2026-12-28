@@ -1602,3 +1602,539 @@ fn gateway_external_rate_limit_annotation_requires_same_ns_or_reference_grant() 
         .unwrap();
     assert_eq!(st2.status["parents"][0]["conditions"][0]["status"], "True");
 }
+
+#[test]
+fn gateway_class_and_gateway_accept_gateway_proxy_config_parameters_ref() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let mut r = Resources::new();
+    r.insert(
+        "GatewayClass".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": {"name": "rgnix"},
+            "spec": {
+                "controllerName": CONTROLLER,
+                "parametersRef": {
+                    "group": "rgnix.io",
+                    "kind": "GatewayProxyConfig",
+                    "namespace": "rgnix-system",
+                    "name": "edge-defaults"
+                }
+            }
+        }))],
+    );
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-pc"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "infrastructure": {
+                    "parametersRef": {
+                        "group": "rgnix.io",
+                        "kind": "GatewayProxyConfig",
+                        "name": "edge-override"
+                    }
+                },
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80}]
+            }
+        }))],
+    );
+    let (built, _) = build(&r, &opts, &shared, History::default());
+    assert!(
+        built.snapshot.ready,
+        "valid GatewayProxyConfig parametersRef must be accepted"
+    );
+    let gc = built
+        .updates
+        .iter()
+        .find(|u| u.kind == "GatewayClass")
+        .unwrap();
+    assert_eq!(gc.status["conditions"][0]["status"], "True");
+    let gw = built.updates.iter().find(|u| u.kind == "Gateway").unwrap();
+    assert_eq!(gw.status["conditions"][0]["status"], "True");
+}
+
+#[test]
+fn gateway_access_baseline_enforces_auth_tls_exceptions_and_deletion_guard() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let (_, _, jwks_bytes) = crate::security::jwt::test_rsa_jwks();
+    let jwks_b64 = openssl::base64::encode_block(&jwks_bytes);
+
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": "edge",
+                "namespace": "edge",
+                "uid": "gw-ab",
+                "annotations": {"rgnix.io/require-security-policy": "true"}
+            },
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{
+                    "name": "http",
+                    "protocol": "HTTP",
+                    "port": 80,
+                    "allowedRoutes": {"namespaces": {"from": "All"}}
+                }]
+            }
+        }))],
+    );
+    r.insert(
+        "Secret".into(),
+        vec![
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "platform-jwks", "namespace": "edge"},
+                "data": {"jwks.json": jwks_b64}
+            })),
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "evil-jwks", "namespace": "app"},
+                "data": {"jwks.json": jwks_b64}
+            })),
+        ],
+    );
+    r.insert(
+        "Service".into(),
+        vec![
+            service("app", "tls-api", 8443),
+            service("app", "plain-api", 8080),
+        ],
+    );
+    r.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("app", "tls-api", "10.0.0.10", 8443),
+            endpoint_slice("app", "plain-api", "10.0.0.11", 8080),
+        ],
+    );
+    r.insert(
+        "BackendTLSPolicy".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "BackendTLSPolicy",
+            "metadata": {"name": "tls-api-btp", "namespace": "app"},
+            "spec": {
+                "targetRefs": [{"group": "", "kind": "Service", "name": "tls-api"}],
+                "validation": {
+                    "hostname": "tls-api.internal.example.com",
+                    "wellKnownCACertificates": "System"
+                }
+            }
+        }))],
+    );
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            // 1. Compliant route: TLS upstream, omits auth -> inherits platform defaultJwt!
+            http_route(
+                "app",
+                "secure-api",
+                "uid-sec",
+                None,
+                json!([{"backendRefs": [{"name": "tls-api", "port": 8443}]}]),
+            ),
+            // 2. Non-compliant: plaintext upstream -> PolicyLocked!
+            http_route(
+                "app",
+                "plain-api",
+                "uid-plain",
+                None,
+                json!([{"backendRefs": [{"name": "plain-api", "port": 8080}]}]),
+            ),
+            // 3. Non-compliant: untrusted JWT issuer -> PolicyLocked!
+            http_route(
+                "app",
+                "untrusted-jwt",
+                "uid-badjwt",
+                Some(json!({
+                    "rgnix.io/jwt-secret": "evil-jwks",
+                    "rgnix.io/jwt-issuer": "https://evil.example",
+                    "rgnix.io/jwt-audience": "api"
+                })),
+                json!([{"backendRefs": [{"name": "tls-api", "port": 8443}]}]),
+            ),
+            // 4. Unexpired approvedException -> accepted without JWT & plaintext upstream!
+            http_route(
+                "app",
+                "public-health",
+                "uid-pub",
+                None,
+                json!([{"backendRefs": [{"name": "plain-api", "port": 8080}]}]),
+            ),
+            // 5. Expired approvedException -> fails closed with PolicyLocked!
+            http_route(
+                "app",
+                "stale-exempt",
+                "uid-stale",
+                None,
+                json!([{"backendRefs": [{"name": "plain-api", "port": 8080}]}]),
+            ),
+        ],
+    );
+    let gw_sec_pol = obj(json!({
+        "apiVersion": "rgnix.io/v1beta1",
+        "kind": "SecurityPolicy",
+        "metadata": {"name": "platform-baseline", "namespace": "edge"},
+        "spec": {
+            "targetRefs": [{"group": GROUP, "kind": "Gateway", "name": "edge"}],
+            "locked": true,
+            "accessBaseline": {
+                "requireAuth": "jwt",
+                "defaultJwt": {
+                    "secretName": "platform-jwks",
+                    "issuer": "https://idp.platform.internal",
+                    "audience": "api"
+                },
+                "trustedJwtIssuers": ["https://idp.platform.internal"],
+                "requireUpstreamTls": true,
+                "approvedExceptions": [
+                    {
+                        "namespace": "app",
+                        "routeKind": "HTTPRoute",
+                        "routeName": "public-health",
+                        "allowUnauthenticated": true,
+                        "allowPlaintextUpstream": true,
+                        "reason": "public probe endpoint",
+                        "expiresAt": "2099-01-01T00:00:00Z"
+                    },
+                    {
+                        "namespace": "app",
+                        "routeKind": "HTTPRoute",
+                        "routeName": "stale-exempt",
+                        "allowUnauthenticated": true,
+                        "allowPlaintextUpstream": true,
+                        "reason": "expired temporary exemption",
+                        "expiresAt": "2020-01-01T00:00:00Z"
+                    }
+                ]
+            }
+        }
+    }));
+    // Also add an illegal route-level SecurityPolicy attempting to set accessBaseline.
+    let bad_route_pol = obj(json!({
+        "apiVersion": "rgnix.io/v1beta1",
+        "kind": "SecurityPolicy",
+        "metadata": {"name": "tenant-override", "namespace": "app"},
+        "spec": {
+            "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "stale-exempt"}],
+            "accessBaseline": {"requireAuth": "none"}
+        }
+    }));
+    r.insert("SecurityPolicy".into(), vec![gw_sec_pol, bad_route_pol]);
+
+    let (b1, _) = build(&r, &opts, &shared, History::default());
+    let find_rt = |b: &Built, name: &str| {
+        b.updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == name)
+            .unwrap()
+            .status
+            .clone()
+    };
+
+    // 1. secure-api accepted and inherited defaultJwt
+    let st_sec = find_rt(&b1, "secure-api");
+    assert_eq!(
+        st_sec["parents"][0]["conditions"][0]["status"], "True",
+        "{st_sec}"
+    );
+    let sec_entry = b1.snapshot.gateway.as_ref().unwrap().listeners[0]
+        .entries
+        .iter()
+        .find(|e| e.route_id.starts_with("app/secure-api:"))
+        .unwrap();
+    assert_eq!(
+        sec_entry
+            .route
+            .settings
+            .security
+            .jwt
+            .as_ref()
+            .map(|j| j.spec.issuer.as_str()),
+        Some("https://idp.platform.internal"),
+        "route omitting auth must inherit platform defaultJwt"
+    );
+
+    // 2. plain-api failed closed solely due to requireUpstreamTls -> PolicyLocked!
+    let st_plain = find_rt(&b1, "plain-api");
+    assert_eq!(
+        st_plain["parents"][0]["conditions"][0]["status"], "False",
+        "{st_plain}"
+    );
+    assert_eq!(
+        st_plain["parents"][0]["conditions"][0]["reason"], "PolicyLocked",
+        "{st_plain}"
+    );
+    assert_eq!(
+        st_plain["parents"][0]["conditions"][1]["reason"], "PolicyLocked",
+        "{st_plain}"
+    );
+
+    // 3. untrusted-jwt rejected with PolicyLocked
+    let st_badjwt = find_rt(&b1, "untrusted-jwt");
+    assert_eq!(
+        st_badjwt["parents"][0]["conditions"][0]["status"], "False",
+        "{st_badjwt}"
+    );
+    assert_eq!(
+        st_badjwt["parents"][0]["conditions"][0]["reason"], "PolicyLocked",
+        "{st_badjwt}"
+    );
+
+    // 4. public-health accepted via active approvedException
+    let st_pub = find_rt(&b1, "public-health");
+    assert_eq!(
+        st_pub["parents"][0]["conditions"][0]["status"], "True",
+        "{st_pub}"
+    );
+
+    // 5. stale-exempt rejected (invalid route SecurityPolicy in b1, then pure expired exception in b1b)
+    let st_stale_invalid = find_rt(&b1, "stale-exempt");
+    assert_eq!(
+        st_stale_invalid["parents"][0]["conditions"][1]["status"], "False",
+        "{st_stale_invalid}"
+    );
+
+    // 6. Route-level SecurityPolicy setting accessBaseline must be rejected as Invalid,
+    // and Gateway SecurityPolicy status must report accessBaselineEnforced + counts.
+    let sp_gw = b1
+        .updates
+        .iter()
+        .find(|u| u.kind == "SecurityPolicy" && u.object.name_any() == "platform-baseline")
+        .unwrap();
+    assert_eq!(sp_gw.status["accessBaselineEnforced"], true);
+    assert_eq!(sp_gw.status["activeExceptions"], 1);
+    assert_eq!(sp_gw.status["expiredExceptions"], 1);
+    let sp_bad = b1
+        .updates
+        .iter()
+        .find(|u| u.kind == "SecurityPolicy" && u.object.name_any() == "tenant-override")
+        .unwrap();
+    assert_eq!(
+        sp_bad.status["ancestors"][0]["conditions"][0]["reason"],
+        "Invalid"
+    );
+
+    // 6b. Remove illegal route SecurityPolicy and verify stale-exempt fails closed purely due to expired exception.
+    let gw_pol_only = r.objects("SecurityPolicy")[0].clone();
+    r.insert("SecurityPolicy".into(), vec![gw_pol_only]);
+    let (b1b, _) = build(&r, &opts, &shared, History::default());
+    let st_stale = find_rt(&b1b, "stale-exempt");
+    assert_eq!(
+        st_stale["parents"][0]["conditions"][0]["status"], "False",
+        "{st_stale}"
+    );
+    assert_eq!(
+        st_stale["parents"][0]["conditions"][0]["reason"], "PolicyLocked",
+        "{st_stale}"
+    );
+
+    // 7. Deletion guard: removing Gateway SecurityPolicy while `rgnix.io/require-security-policy: true`
+    // is set MUST fail closed ALL routes with PolicyLocked!
+    r.insert("SecurityPolicy".into(), vec![]);
+    let (b2, _) = build(&r, &opts, &shared, History::default());
+    let st_sec_after_del = find_rt(&b2, "secure-api");
+    assert_eq!(
+        st_sec_after_del["parents"][0]["conditions"][0]["status"], "False",
+        "{st_sec_after_del}"
+    );
+    assert_eq!(
+        st_sec_after_del["parents"][0]["conditions"][0]["reason"], "PolicyLocked",
+        "{st_sec_after_del}"
+    );
+}
+
+#[test]
+fn gateway_platform_mirror_policy_governs_request_mirror_and_rejects_disallowed_targets() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-mp"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{
+                    "name": "http",
+                    "protocol": "HTTP",
+                    "port": 80,
+                    "allowedRoutes": {"namespaces": {"from": "All"}}
+                }]
+            }
+        }))],
+    );
+    r.insert(
+        "Service".into(),
+        vec![
+            service("app", "api", 8080),
+            service("shadow", "query-v2", 8080),
+            service("prod", "payments", 8080),
+        ],
+    );
+    r.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("app", "api", "10.0.0.10", 8080),
+            endpoint_slice("shadow", "query-v2", "10.0.0.20", 8080),
+            endpoint_slice("prod", "payments", "10.0.0.30", 8080),
+        ],
+    );
+    r.insert(
+        "ReferenceGrant".into(),
+        vec![
+            dyn_spec(
+                "gateway.networking.k8s.io/v1beta1",
+                "ReferenceGrant",
+                "shadow",
+                "allow-shadow",
+                json!({
+                    "from": [{"group": GROUP, "kind": "HTTPRoute", "namespace": "app"}],
+                    "to": [{"group": "", "kind": "Service", "name": "query-v2"}]
+                }),
+            ),
+            dyn_spec(
+                "gateway.networking.k8s.io/v1beta1",
+                "ReferenceGrant",
+                "prod",
+                "allow-prod",
+                json!({
+                    "from": [{"group": GROUP, "kind": "HTTPRoute", "namespace": "app"}],
+                    "to": [{"group": "", "kind": "Service", "name": "payments"}]
+                }),
+            ),
+        ],
+    );
+    r.insert(
+        "SecurityPolicy".into(),
+        vec![obj(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "SecurityPolicy",
+            "metadata": {"name": "mirror-baseline", "namespace": "edge"},
+            "spec": {
+                "targetRefs": [{"group": GROUP, "kind": "Gateway", "name": "edge"}],
+                "mirrorBaseline": {
+                    "dataClassification": "sanitized-shadow",
+                    "allowedTargetNamespaces": ["shadow"],
+                    "allowedTargetServices": ["shadow/query-*"],
+                    "requireHeaderAllowlist": true,
+                    "defaultAllowHeaders": ["content-type", "x-request-id"],
+                    "mandatoryStripHeaders": ["authorization", "cookie"],
+                    "redactQueryKeys": ["token"],
+                    "redactJsonPointers": ["/password"],
+                    "enforceOnGatewayApiMirrors": true
+                }
+            }
+        }))],
+    );
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            http_route(
+                "app",
+                "allowed-mirror",
+                "uid-m-ok",
+                None,
+                json!([{
+                    "backendRefs": [{"name": "api", "port": 8080}],
+                    "filters": [{
+                        "type": "RequestMirror",
+                        "requestMirror": {
+                            "backendRef": {"name": "query-v2", "namespace": "shadow", "port": 8080}
+                        }
+                    }]
+                }]),
+            ),
+            http_route(
+                "app",
+                "blocked-mirror",
+                "uid-m-bad",
+                None,
+                json!([{
+                    "backendRefs": [{"name": "api", "port": 8080}],
+                    "filters": [{
+                        "type": "RequestMirror",
+                        "requestMirror": {
+                            "backendRef": {"name": "payments", "namespace": "prod", "port": 8080}
+                        }
+                    }]
+                }]),
+            ),
+        ],
+    );
+
+    let (b, _) = build(&r, &opts, &shared, History::default());
+    let st_ok = b
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "allowed-mirror")
+        .unwrap();
+    assert_eq!(
+        st_ok.status["parents"][0]["conditions"][0]["status"], "True",
+        "{}",
+        st_ok.status
+    );
+    let entry = b.snapshot.gateway.as_ref().unwrap().listeners[0]
+        .entries
+        .iter()
+        .find(|e| e.route_id.starts_with("app/allowed-mirror:"))
+        .unwrap();
+    let guard = entry
+        .route
+        .settings
+        .experiment
+        .mirror_guard
+        .as_ref()
+        .expect("RequestMirror route must inherit platform mirror_guard");
+    assert_eq!(
+        guard.data_classification.as_deref(),
+        Some("sanitized-shadow")
+    );
+    assert_eq!(
+        guard.mandatory_strip_headers,
+        vec!["authorization", "cookie"]
+    );
+    assert_eq!(guard.redact_query_keys, vec!["token"]);
+    assert_eq!(guard.redact_json_pointers, vec!["/password"]);
+    assert!(guard.enforce_on_gateway_api_mirrors);
+
+    let st_bad = b
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "blocked-mirror")
+        .unwrap();
+    assert_eq!(
+        st_bad.status["parents"][0]["conditions"][0]["status"], "False",
+        "{}",
+        st_bad.status
+    );
+    assert_eq!(
+        st_bad.status["parents"][0]["conditions"][0]["reason"], "PolicyLocked",
+        "{}",
+        st_bad.status
+    );
+
+    let sp = b
+        .updates
+        .iter()
+        .find(|u| u.kind == "SecurityPolicy")
+        .unwrap();
+    assert_eq!(sp.status["mirrorBaselineEnforced"], true);
+}

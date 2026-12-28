@@ -553,14 +553,21 @@ pub(crate) async fn delete_configmap_guarded(
     }
 }
 
-pub(crate) async fn claim_lease(
+pub(crate) enum LeaseOutcome {
+    Acquired(i64),
+    Contended,
+    Error(anyhow::Error),
+    Timeout,
+}
+
+pub(crate) async fn claim_lease_raw(
     client: &Client,
     namespace: &str,
     name: &str,
     identity: &str,
-    telemetry: &Telemetry,
+    lease_duration_secs: i32,
     timeout: Duration,
-) -> Result<bool> {
+) -> LeaseOutcome {
     let result = tokio::time::timeout(timeout, async {
         let api = Api::<Lease>::namespaced(client.clone(), namespace);
         let now = Utc::now();
@@ -568,10 +575,12 @@ pub(crate) async fn claim_lease(
         if let Some(spec) = current.as_ref().and_then(|l| l.spec.as_ref())
             && spec.holder_identity.as_deref() != Some(identity)
             && spec.renew_time.as_ref().is_some_and(|t| {
-                t.0 + TimeDelta::seconds(i64::from(spec.lease_duration_seconds.unwrap_or(30))) > now
+                t.0 + TimeDelta::seconds(i64::from(
+                    spec.lease_duration_seconds.unwrap_or(lease_duration_secs),
+                )) > now
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut lease = current.clone().unwrap_or_else(|| Lease {
             metadata: ObjectMeta {
@@ -582,7 +591,7 @@ pub(crate) async fn claim_lease(
         });
         lease.spec = Some(LeaseSpec {
             holder_identity: Some(identity.into()),
-            lease_duration_seconds: Some(30),
+            lease_duration_seconds: Some(lease_duration_secs),
             renew_time: Some(MicroTime(now)),
             ..Default::default()
         });
@@ -592,36 +601,70 @@ pub(crate) async fn claim_lease(
             api.create(&PostParams::default(), &lease).await
         };
         match res {
-            Ok(_) => {
-                telemetry
-                    .controller
-                    .leader_until
-                    .store(now.timestamp() + 30, Ordering::Relaxed);
-                Ok(true)
-            }
-            Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
-            Err(e) => Err(e.into()),
+            Ok(_) => Ok(Some(now.timestamp() + i64::from(lease_duration_secs))),
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e)),
         }
     })
     .await;
-    let outcome = match &result {
-        Ok(Ok(true)) => "acquired",
-        Ok(Ok(false)) => "contended",
-        Ok(Err(_)) => "error",
-        Err(_) => "timeout",
+    match result {
+        Ok(Ok(Some(until))) => LeaseOutcome::Acquired(until),
+        Ok(Ok(None)) => LeaseOutcome::Contended,
+        Ok(Err(e)) => LeaseOutcome::Error(e),
+        Err(_) => LeaseOutcome::Timeout,
+    }
+}
+
+pub(crate) async fn claim_lease(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    identity: &str,
+    telemetry: &Telemetry,
+    timeout: Duration,
+) -> Result<bool> {
+    let outcome = claim_lease_raw(client, namespace, name, identity, 30, timeout).await;
+    let label = match &outcome {
+        LeaseOutcome::Acquired(_) => "acquired",
+        LeaseOutcome::Contended => "contended",
+        LeaseOutcome::Error(_) => "error",
+        LeaseOutcome::Timeout => "timeout",
     };
     telemetry
         .controller
         .lease_results
-        .with_label_values(&[outcome])
+        .with_label_values(&[label])
         .inc();
-    if outcome != "acquired" {
-        telemetry
-            .controller
-            .leader_until
-            .store(0, Ordering::Relaxed);
+    match outcome {
+        LeaseOutcome::Acquired(until) => {
+            telemetry
+                .controller
+                .leader_until
+                .store(until, Ordering::Relaxed);
+            Ok(true)
+        }
+        LeaseOutcome::Contended => {
+            telemetry
+                .controller
+                .leader_until
+                .store(0, Ordering::Relaxed);
+            Ok(false)
+        }
+        LeaseOutcome::Error(e) => {
+            telemetry
+                .controller
+                .leader_until
+                .store(0, Ordering::Relaxed);
+            Err(e)
+        }
+        LeaseOutcome::Timeout => {
+            telemetry
+                .controller
+                .leader_until
+                .store(0, Ordering::Relaxed);
+            anyhow::bail!("lease acquisition timed out after {timeout:?}")
+        }
     }
-    result?
 }
 
 pub(crate) fn preflight_result(

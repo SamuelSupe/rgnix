@@ -106,6 +106,20 @@ spec:
 
 See the complete runnable manifest including Gateway baseline, Route override, `ReferenceGrant`, and least-privilege SecOps RBAC in [`examples/security-policy-waf-honeypot.yaml`](../examples/security-policy-waf-honeypot.yaml).
 
+### Non-weakenable platform authentication, upstream TLS & mirror baselines (`v2.3.0+`)
+
+A Gateway-targeted `SecurityPolicy` can also enforce two platform-owned, non-weakenable baselines across every attached `HTTPRoute` / `GRPCRoute` (route-level `SecurityPolicy` resources attempting to declare either field are rejected as `Invalid`):
+
+- **`spec.accessBaseline`**:
+  - `requireAuth` (`none` | `jwt` | `externalAuth` | `any`): fails closed (`PolicyLocked`) on any tenant route missing the required authentication layer.
+  - `defaultJwt` / `defaultExternalAuth`: inherited automatically by routes that omit explicit auth annotations/policies (cross-namespace Secret/Service references require `ReferenceGrant`).
+  - `trustedJwtIssuers`: rejects routes attempting to swap in an untrusted JWT issuer (`PolicyLocked`).
+  - `requireUpstreamTls`, `requireUpstreamMtls`, `requireUpstreamPqc`: enforces encrypted upstream TLS (via `BackendTLSPolicy`, `RoutePolicy`, or annotations), client mTLS identity, and hybrid PQC (`sslPqc=required`) across all resolved backends (`PolicyLocked` on violation).
+  - `approvedExceptions`: auditable, per-route (`namespace`, `routeKind`, `routeName`), reason-backed exceptions with optional RFC3339 `expiresAt` TTLs. Expired exceptions automatically fail closed (`PolicyLocked`). Status reports `accessBaselineEnforced`, `activeExceptions`, and `expiredExceptions`.
+  - **Deletion guard**: Annotate the `Gateway` with `rgnix.io/require-security-policy: "true"` so accidental deletion or invalidation of the Gateway-level `SecurityPolicy` fails closed (`PolicyLocked`) rather than silently dropping baseline protection.
+- **`spec.mirrorBaseline`**:
+  - Enforces destination allowlists (`allowedTargetNamespaces`, `allowedTargetServices`), mandatory credential stripping (`mandatoryStripHeaders`, overriding tenant `allowHeaders`), query/JSON-pointer redaction (`redactQueryKeys`, fail-closed `redactJsonPointers`), `omitBody`, `requireHeaderAllowlist`, `requireReplacementIdentity`, and `X-Rgnix-Mirror-Classification` across **all** shadow paths including standard Gateway API `RequestMirror` (`enforceOnGatewayApiMirrors: true` by default). Status reports `mirrorBaselineEnforced`.
+
 ### Multi-replica UDP taint gossip
 
 Enable authenticated UDP gossip so a taint, decoy tripwire, or emergency untaint on one Gateway Pod converges across all sibling replicas in milliseconds:

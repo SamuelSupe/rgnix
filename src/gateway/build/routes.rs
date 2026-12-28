@@ -37,6 +37,7 @@ pub(super) struct RouteBuildContext<'a> {
     pub listeners: &'a [Value],
     pub active: &'a [(usize, usize, bool)],
     pub experiments_disabled: bool,
+    pub require_security_policy: bool,
     pub budget_replicas: usize,
     pub dependencies: &'a crate::ingress::Resources,
     pub backend_index: &'a crate::ingress::BackendResources<'a>,
@@ -191,6 +192,13 @@ pub(super) fn process_routes(
 ) -> RouteBuildOutputs {
     let tenants = ctx.controls.tenant_policy.as_ref();
     let grants = tenants.and_then(|p| p.domains.as_ref());
+    let mut mirror_policies: Vec<&MirrorPlatformPolicy> = Vec::new();
+    if let Some(mp) = tenants.and_then(|p| p.mirror_policy.as_ref()) {
+        mirror_policies.push(mp);
+    }
+    if let Some(mp) = ctx.security_policies.gateway_mirror_baseline() {
+        mirror_policies.push(mp);
+    }
     let emp_own = BTreeMap::<String, String>::new();
     let (mut counts, mut domains, mut live_scripts) = (
         Counts::new(),
@@ -287,6 +295,8 @@ pub(super) fn process_routes(
                 )
             };
             let prot = ps_spec.is_some()
+                || ctx.require_security_policy
+                || !mirror_policies.is_empty()
                 || ctx.route_policies.targets_route(&ns, kind, &rname)
                 || ctx.security_policies.targets_route(&ns, kind, &rname)
                 || object.annotations().keys().any(auth_an);
@@ -391,9 +401,6 @@ pub(super) fn process_routes(
                 q.constrain(&mut settings);
             }
             settings.experiment.experiments_disabled |= ctx.experiments_disabled;
-            if let Some(g) = settings.experiment.mirror_guard.as_mut() {
-                g.scale_for_replicas(ctx.budget_replicas);
-            }
             if settings.script_policy.fallback_backend.is_some() || raw_p.is_some() {
                 let decl_bs = collect_declared_backends(&spec, &ns);
                 if let Some(fb) = settings.script_policy.fallback_backend.as_deref() {
@@ -415,6 +422,85 @@ pub(super) fn process_routes(
                     );
                     settings.experiment.declarative = Some(Arc::new(d));
                 }
+            }
+            if !mirror_policies.is_empty() {
+                let has_gw_mirror = spec.rules.iter().any(|r| r.mirror().is_some());
+                let has_traffic_mirror = traffic.as_ref().is_some_and(|t| t.has_mirrors());
+                let has_script_mirror = (script.is_some()
+                    || settings.experiment.declarative.is_some())
+                    && settings.script_policy.capabilities.allow_mirror;
+                if has_gw_mirror || has_traffic_mirror || has_script_mirror {
+                    let mut guard_opt = settings.experiment.mirror_guard.take();
+                    let mut applied_any = false;
+                    let mut gw_enforce = false;
+                    for mp in &mirror_policies {
+                        let applies_here = has_traffic_mirror
+                            || has_script_mirror
+                            || (has_gw_mirror && mp.enforce_on_gateway_api_mirrors);
+                        if !applies_here {
+                            continue;
+                        }
+                        if mp.enforce_on_gateway_api_mirrors {
+                            gw_enforce = true;
+                        }
+                        guard_opt = Some(mp.apply_to_guard(guard_opt)?);
+                        applied_any = true;
+                    }
+                    if applied_any && let Some(ref mut g) = guard_opt {
+                        g.enforce_on_gateway_api_mirrors = gw_enforce;
+                    }
+                    settings.experiment.mirror_guard = guard_opt;
+
+                    if has_gw_mirror {
+                        for rule in &spec.rules {
+                            for mir in rule.mirrors() {
+                                let b = &mir.backend_ref;
+                                let bns = b.namespace.as_deref().unwrap_or(&ns);
+                                let target_key =
+                                    format!("{bns}/{}:{}", b.name, b.port.unwrap_or(0));
+                                for mp in &mirror_policies {
+                                    if mp.enforce_on_gateway_api_mirrors {
+                                        ensure!(
+                                            mp.allows_target(&target_key),
+                                            "PolicyLocked: RequestMirror target {target_key} is not allowed by platform mirror policy"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(t) = &traffic {
+                        for m in t.all_mirrors() {
+                            let target_key = format!("{ns}/{}", m.service);
+                            for mp in &mirror_policies {
+                                ensure!(
+                                    mp.allows_target(&target_key),
+                                    "PolicyLocked: traffic mirror target {target_key} is not allowed by platform mirror policy"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(decl) = &settings.experiment.declarative {
+                        for dr in &decl.rules {
+                            for m in &dr.mirrors {
+                                let target_key = if m.contains('/') {
+                                    m.clone()
+                                } else {
+                                    format!("{ns}/{m}")
+                                };
+                                for mp in &mirror_policies {
+                                    ensure!(
+                                        mp.allows_target(&target_key),
+                                        "PolicyLocked: declarative mirror target {target_key} is not allowed by platform mirror policy"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(g) = settings.experiment.mirror_guard.as_mut() {
+                g.scale_for_replicas(ctx.budget_replicas);
             }
             if let Some(cfg) = &pcfg {
                 if let Some(es) = cfg.lookup("expires_at") {
@@ -593,14 +679,18 @@ pub(super) fn process_routes(
                         });
                         continue;
                     }
-                    (acc, rs) = (
-                        !failed_policy,
-                        sel(failed_policy, "UnsupportedValue", "Accepted"),
-                    );
                     ms = if failed_policy {
-                        (res_ok, r_ref) = (false, "InvalidPolicy");
-                        format!("{:#}", prepared.as_ref().err().unwrap())
+                        let emsg = format!("{:#}", prepared.as_ref().err().unwrap());
+                        let locked = emsg.starts_with("PolicyLocked:");
+                        (acc, rs, res_ok, r_ref) = (
+                            false,
+                            sel(locked, "PolicyLocked", "UnsupportedValue"),
+                            false,
+                            sel(locked, "PolicyLocked", "InvalidPolicy"),
+                        );
+                        emsg
                     } else {
+                        (acc, rs) = (true, "Accepted");
                         domains
                             .entry(li)
                             .or_default()
@@ -669,29 +759,72 @@ pub(super) fn process_routes(
                                 (false, "BackendNotFound", vec![(None, 1)], true);
                             binds.clear();
                         }
-                        let (mut def, mut bad_sec) = (None, false);
+                        let (mut def, mut bad_sec, mut locked_sec) = (None, false, false);
+                        let mut rule_settings = settings.clone();
                         if !failed_policy && !bad_tr {
-                            match ctx.security_policies.resolve_for_route(
+                            if ctx.require_security_policy
+                                && !ctx.security_policies.has_valid_gateway_policy()
+                            {
+                                (bad_sec, locked_sec, any_fail, res_ok, r_ref, ms, wts) = (
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                    "PolicyLocked",
+                                    "PolicyLocked: Gateway requires an active Gateway-level SecurityPolicy baseline".into(),
+                                    vec![(None, 1)],
+                                );
+                                binds.clear();
+                            } else {
+                                match ctx.security_policies.resolve_for_route(
+                                    &ns,
+                                    kind,
+                                    &rname,
+                                    &binds,
+                                    updates,
+                                    &mut snapshot.backends,
+                                ) {
+                                    Ok(d) => def = d,
+                                    Err(e) => {
+                                        (bad_sec, any_fail, res_ok, r_ref, ms, wts) = (
+                                            true,
+                                            true,
+                                            false,
+                                            "InvalidSecurityPolicy",
+                                            format!("{e:#}"),
+                                            vec![(None, 1)],
+                                        );
+                                        binds.clear();
+                                    }
+                                }
+                            }
+                        }
+                        if !failed_policy
+                            && !bad_tr
+                            && !bad_sec
+                            && let Some(ab) = ctx.security_policies.gateway_access_baseline()
+                            && let Err(e) = ab.enforce_route(
                                 &ns,
                                 kind,
                                 &rname,
-                                &binds,
-                                updates,
-                                &mut snapshot.backends,
-                            ) {
-                                Ok(d) => def = d,
-                                Err(e) => {
-                                    (bad_sec, any_fail, res_ok, r_ref, ms, wts) = (
-                                        true,
-                                        true,
-                                        false,
-                                        "InvalidSecurityPolicy",
-                                        format!("{e:#}"),
-                                        vec![(None, 1)],
-                                    );
-                                    binds.clear();
-                                }
-                            }
+                                &mut rule_settings,
+                                &wts,
+                                &snapshot.backends,
+                            )
+                        {
+                            (bad_sec, locked_sec, any_fail, res_ok, r_ref, ms, wts) = (
+                                true,
+                                true,
+                                true,
+                                false,
+                                "PolicyLocked",
+                                format!("{e:#}"),
+                                vec![(None, 1)],
+                            );
+                            binds.clear();
+                        }
+                        if locked_sec {
+                            (acc, rs) = (false, "PolicyLocked");
                         }
                         let fc = failed_policy || bad_tr || bad_sec;
                         let eff_ro = if fc {
@@ -731,7 +864,7 @@ pub(super) fn process_routes(
                             let mut rset = if fc {
                                 Settings::default()
                             } else {
-                                let mut s = settings.clone();
+                                let mut s = rule_settings.clone();
                                 s.defense = def.clone();
                                 if s.cors.is_none()
                                     && let Some(c) = &pol.cors

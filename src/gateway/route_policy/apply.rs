@@ -413,6 +413,7 @@ pub(super) fn apply_spec_fields(
                 allowed_methods,
                 allowed_path_prefixes: guard.allowed_path_prefixes.clone(),
                 replace_headers: Vec::new(),
+                ..Default::default()
             });
         }
     }

@@ -1153,6 +1153,7 @@ fn prop_a13_ingress_draft_non_preemption_and_quota_atomicity() {
                 default: None,
                 namespaces: quotas,
                 domains: None,
+                mirror_policy: None,
             }),
             digest: "test".into(),
             metrics: Default::default(),

@@ -569,6 +569,30 @@ pub struct MirrorGuard {
     pub allowed_path_prefixes: Vec<String>,
     #[serde(skip_serializing, default)]
     pub replace_headers: Vec<(String, String)>,
+    /// Platform-locked headers stripped unconditionally even if listed in `allow_headers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mandatory_strip_headers: Vec<String>,
+    /// Query parameter keys redacted (`key=[REDACTED]`) in mirrored URIs before forwarding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact_query_keys: Vec<String>,
+    /// When true, request bodies are omitted completely on mirrored shadow requests.
+    #[serde(default)]
+    pub omit_body: bool,
+    /// RFC 6901 JSON pointers redacted to `"[REDACTED]"` in mirrored JSON request bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact_json_pointers: Vec<String>,
+    /// Declared platform data classification header (`X-Rgnix-Mirror-Classification`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_classification: Option<String>,
+    /// Platform-allowed destination namespaces for shadow targets (empty = unrestricted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_target_namespaces: Vec<String>,
+    /// Platform-allowed destination service patterns (`svc`, `ns/svc`, or prefix `ns/shadow-*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_target_services: Vec<String>,
+    /// Whether this guard is also enforced on standard Gateway API `RequestMirror` filters.
+    #[serde(default = "default_true")]
+    pub enforce_on_gateway_api_mirrors: bool,
 }
 
 fn default_mirror_guard_body() -> usize {
@@ -593,7 +617,367 @@ impl Default for MirrorGuard {
             allowed_methods: Vec::new(),
             allowed_path_prefixes: Vec::new(),
             replace_headers: Vec::new(),
+            mandatory_strip_headers: Vec::new(),
+            redact_query_keys: Vec::new(),
+            omit_body: false,
+            redact_json_pointers: Vec::new(),
+            data_classification: None,
+            allowed_target_namespaces: Vec::new(),
+            allowed_target_services: Vec::new(),
+            enforce_on_gateway_api_mirrors: true,
         }
+    }
+}
+
+/// Platform-owned confidentiality and target-boundary policy enforced across all shadow mirror paths
+/// (standard Gateway API `RequestMirror`, `RoutePolicy.traffic.mirror(s)`, and RGL `route.mirror`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct MirrorPlatformPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_classification: Option<String>,
+    pub allowed_target_namespaces: Vec<String>,
+    pub allowed_target_services: Vec<String>,
+    pub require_header_allowlist: bool,
+    pub default_allow_headers: Vec<String>,
+    pub mandatory_strip_headers: Vec<String>,
+    pub redact_query_keys: Vec<String>,
+    pub omit_body: bool,
+    pub redact_json_pointers: Vec<String>,
+    pub require_replacement_identity: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_timeout_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enforce_on_gateway_api_mirrors: bool,
+}
+
+impl Default for MirrorPlatformPolicy {
+    fn default() -> Self {
+        Self {
+            data_classification: None,
+            allowed_target_namespaces: Vec::new(),
+            allowed_target_services: Vec::new(),
+            require_header_allowlist: false,
+            default_allow_headers: Vec::new(),
+            mandatory_strip_headers: Vec::new(),
+            redact_query_keys: Vec::new(),
+            omit_body: false,
+            redact_json_pointers: Vec::new(),
+            require_replacement_identity: false,
+            max_body_bytes: None,
+            max_timeout_ms: None,
+            enforce_on_gateway_api_mirrors: true,
+        }
+    }
+}
+
+fn extract_mirror_target_ns_svc(backend_key: &str) -> (Option<&str>, &str) {
+    // Handles keys like `gateway:<uid>:<ns>/<svc>:<port>`, `ingress:<ns>/<svc>:<port>`,
+    // `<ns>/<svc>:<port>`, `<svc>:<port>`, or bare `<svc>`.
+    let tail = backend_key
+        .strip_prefix("gateway:")
+        .and_then(|rest| rest.split_once(':').map(|(_, r)| r))
+        .or_else(|| backend_key.strip_prefix("ingress:"))
+        .unwrap_or(backend_key);
+    let without_port = tail.rsplit_once(':').map_or(tail, |(lhs, p)| {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            lhs
+        } else {
+            tail
+        }
+    });
+    if let Some((ns, svc)) = without_port.split_once('/') {
+        (Some(ns), svc)
+    } else {
+        (None, without_port)
+    }
+}
+
+fn match_service_pattern(pattern: &str, ns: Option<&str>, svc: &str) -> bool {
+    let matches_pat = |pat: &str, val: &str| {
+        if let Some(prefix) = pat.strip_suffix('*') {
+            val.starts_with(prefix)
+        } else {
+            val == pat
+        }
+    };
+    if let Some((pat_ns, pat_svc)) = pattern.split_once('/') {
+        ns.is_some_and(|n| matches_pat(pat_ns, n)) && matches_pat(pat_svc, svc)
+    } else {
+        matches_pat(pattern, svc)
+    }
+}
+
+pub fn mirror_target_allowed(
+    backend_key: &str,
+    allowed_namespaces: &[String],
+    allowed_services: &[String],
+) -> bool {
+    let (ns, svc) = extract_mirror_target_ns_svc(backend_key);
+    if !allowed_namespaces.is_empty()
+        && !ns.is_some_and(|n| allowed_namespaces.iter().any(|a| a == n))
+    {
+        return false;
+    }
+    if !allowed_services.is_empty()
+        && !allowed_services
+            .iter()
+            .any(|pat| match_service_pattern(pat, ns, svc))
+    {
+        return false;
+    }
+    true
+}
+
+impl MirrorPlatformPolicy {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(cls) = &self.data_classification {
+            anyhow::ensure!(
+                !cls.is_empty()
+                    && cls.len() <= 64
+                    && cls
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+                "invalid mirror dataClassification {cls:?}"
+            );
+        }
+        anyhow::ensure!(
+            self.allowed_target_namespaces.len() <= 64
+                && self.allowed_target_services.len() <= 128
+                && self.default_allow_headers.len() <= 64
+                && self.mandatory_strip_headers.len() <= 64
+                && self.redact_query_keys.len() <= 64
+                && self.redact_json_pointers.len() <= 64,
+            "mirror platform policy list exceeds bounds"
+        );
+        for ns in &self.allowed_target_namespaces {
+            anyhow::ensure!(
+                crate::tenancy::namespace_name(ns),
+                "invalid mirror allowedTargetNamespace {ns:?}"
+            );
+        }
+        for svc in &self.allowed_target_services {
+            anyhow::ensure!(
+                !svc.is_empty() && svc.len() <= 128 && !svc.chars().any(char::is_control),
+                "invalid mirror allowedTargetService pattern {svc:?}"
+            );
+        }
+        for h in self
+            .default_allow_headers
+            .iter()
+            .chain(&self.mandatory_strip_headers)
+        {
+            http::header::HeaderName::from_bytes(h.as_bytes())
+                .map_err(|e| anyhow::anyhow!("invalid mirror policy header {h:?}: {e}"))?;
+        }
+        for k in &self.redact_query_keys {
+            anyhow::ensure!(
+                !k.is_empty() && k.len() <= 128 && !k.chars().any(char::is_control),
+                "invalid mirror redactQueryKeys entry {k:?}"
+            );
+        }
+        for ptr in &self.redact_json_pointers {
+            anyhow::ensure!(
+                ptr.starts_with('/') && ptr.len() <= 256 && !ptr.chars().any(char::is_control),
+                "invalid mirror redactJsonPointers entry {ptr:?}"
+            );
+        }
+        if let Some(max_b) = self.max_body_bytes {
+            anyhow::ensure!(
+                max_b <= 1024 * 1024,
+                "mirror policy maxBodyBytes exceeds 1 MiB"
+            );
+        }
+        if let Some(max_t) = self.max_timeout_ms {
+            anyhow::ensure!(
+                (1..=30_000).contains(&max_t),
+                "mirror policy maxTimeoutMs must be 1..=30000"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn allows_target(&self, backend_key: &str) -> bool {
+        mirror_target_allowed(
+            backend_key,
+            &self.allowed_target_namespaces,
+            &self.allowed_target_services,
+        )
+    }
+
+    /// Merges non-weakenable platform constraints onto an optional route-level `MirrorGuard`.
+    pub fn apply_to_guard(&self, guard: Option<MirrorGuard>) -> anyhow::Result<MirrorGuard> {
+        let had_guard = guard.is_some();
+        let mut g = guard.unwrap_or_default();
+        if self.require_replacement_identity && g.replace_headers.is_empty() {
+            anyhow::bail!(
+                "PolicyLocked: platform mirror policy requires replaceHeaderFromSecret shadow identity"
+            );
+        }
+        if self.require_header_allowlist && g.allow_headers.is_empty() {
+            anyhow::ensure!(
+                !self.default_allow_headers.is_empty(),
+                "PolicyLocked: platform mirror policy requires mirrorGuard.allowHeaders"
+            );
+            g.allow_headers = self
+                .default_allow_headers
+                .iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect();
+        }
+        let mut mandatory: Vec<String> = self
+            .mandatory_strip_headers
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        if mandatory.is_empty()
+            && (self.require_header_allowlist || self.data_classification.is_some())
+        {
+            mandatory = [
+                "authorization",
+                "cookie",
+                "proxy-authorization",
+                "x-api-key",
+                "x-auth-token",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        }
+        for h in mandatory {
+            if !g.mandatory_strip_headers.contains(&h) {
+                g.mandatory_strip_headers.push(h);
+            }
+        }
+        for k in &self.redact_query_keys {
+            let low = k.to_ascii_lowercase();
+            if !g.redact_query_keys.contains(&low) {
+                g.redact_query_keys.push(low);
+            }
+        }
+        for ptr in &self.redact_json_pointers {
+            if !g.redact_json_pointers.contains(ptr) {
+                g.redact_json_pointers.push(ptr.clone());
+            }
+        }
+        g.omit_body |= self.omit_body;
+        if let Some(max_b) = self.max_body_bytes {
+            g.max_body_bytes = g.max_body_bytes.min(max_b);
+        }
+        if let Some(max_t) = self.max_timeout_ms {
+            g.timeout_ms = g.timeout_ms.min(max_t);
+        }
+        if self.data_classification.is_some() {
+            g.data_classification = self.data_classification.clone();
+        }
+        if !self.allowed_target_namespaces.is_empty() {
+            if g.allowed_target_namespaces.is_empty() {
+                g.allowed_target_namespaces = self.allowed_target_namespaces.clone();
+            } else {
+                g.allowed_target_namespaces
+                    .retain(|ns| self.allowed_target_namespaces.contains(ns));
+                anyhow::ensure!(
+                    !g.allowed_target_namespaces.is_empty(),
+                    "PolicyLocked: conflicting platform mirror allowedTargetNamespaces leaves no permitted namespaces"
+                );
+            }
+        }
+        if !self.allowed_target_services.is_empty() {
+            if g.allowed_target_services.is_empty() {
+                g.allowed_target_services = self.allowed_target_services.clone();
+            } else {
+                let mut narrowed = Vec::new();
+                for cand in self
+                    .allowed_target_services
+                    .iter()
+                    .chain(&g.allowed_target_services)
+                {
+                    let (cns, csvc) = extract_mirror_target_ns_svc(cand);
+                    let in_self = self
+                        .allowed_target_services
+                        .iter()
+                        .any(|p| match_service_pattern(p, cns, csvc));
+                    let in_g = g
+                        .allowed_target_services
+                        .iter()
+                        .any(|p| match_service_pattern(p, cns, csvc));
+                    if in_self && in_g && !narrowed.contains(cand) {
+                        narrowed.push(cand.clone());
+                    }
+                }
+                anyhow::ensure!(
+                    !narrowed.is_empty(),
+                    "PolicyLocked: conflicting platform mirror allowedTargetServices leaves no permitted targets"
+                );
+                g.allowed_target_services = narrowed;
+            }
+        }
+        if !self.enforce_on_gateway_api_mirrors && !had_guard {
+            g.enforce_on_gateway_api_mirrors = false;
+        }
+        Ok(g)
+    }
+}
+
+/// Redacts sensitive query parameter keys in a mirrored request path+query string.
+pub fn redact_mirror_uri(path_and_query: &str, keys: &[String]) -> String {
+    if keys.is_empty() {
+        return path_and_query.to_owned();
+    }
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_owned();
+    };
+    let mut out = String::with_capacity(path_and_query.len());
+    out.push_str(path);
+    out.push('?');
+    for (idx, part) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        let (k, has_eq) = match part.split_once('=') {
+            Some((k, _)) => (k, true),
+            None => (part, false),
+        };
+        let decoded_key = percent_encoding::percent_decode_str(k)
+            .decode_utf8_lossy()
+            .to_ascii_lowercase();
+        let decoded_twice = percent_encoding::percent_decode_str(&decoded_key)
+            .decode_utf8_lossy()
+            .to_ascii_lowercase();
+        if keys.iter().any(|rk| {
+            rk.eq_ignore_ascii_case(&decoded_key) || rk.eq_ignore_ascii_case(&decoded_twice)
+        }) {
+            out.push_str(k);
+            if has_eq {
+                out.push_str("=%5BREDACTED%5D");
+            }
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// Redacts RFC 6901 JSON pointers in a mirrored JSON request body.
+/// Returns `None` if `pointers` is non-empty and the body is non-empty invalid JSON (fail-closed).
+pub fn redact_mirror_json_body(body: &[u8], pointers: &[String]) -> Option<Vec<u8>> {
+    if pointers.is_empty() || body.is_empty() {
+        return Some(body.to_vec());
+    }
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut changed = false;
+    for ptr in pointers {
+        if let Some(slot) = val.pointer_mut(ptr) {
+            *slot = serde_json::Value::String("[REDACTED]".into());
+            changed = true;
+        }
+    }
+    if changed {
+        serde_json::to_vec(&val).ok()
+    } else {
+        Some(body.to_vec())
     }
 }
 

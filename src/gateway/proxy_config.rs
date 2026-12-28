@@ -1,0 +1,548 @@
+//! Declarative per-GatewayClass and per-Gateway data-plane infrastructure configuration
+//! (`rgnix.io/v1beta1`, kind `GatewayProxyConfig`).
+
+use anyhow::{Context, Result, bail, ensure};
+use kube::core::DynamicObject;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const PROXY_CONFIG_GROUP: &str = "rgnix.io";
+pub const PROXY_CONFIG_VERSION: &str = "v1beta1";
+pub const PROXY_CONFIG_KIND: &str = "GatewayProxyConfig";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParametersRef {
+    pub namespace: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IntOrString {
+    Int(i32),
+    String(String),
+}
+
+impl IntOrString {
+    pub fn validate(&self, label: &str) -> Result<()> {
+        match self {
+            Self::Int(v) => ensure!(*v >= 0 && *v <= 1000, "{label} integer must be 0..=1000"),
+            Self::String(s) => {
+                let pct = s
+                    .strip_suffix('%')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .filter(|&n| n <= 100);
+                ensure!(
+                    pct.is_some(),
+                    "{label} string must be a percentage like \"50%\""
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Int(v) => Value::from(*v),
+            Self::String(s) => Value::from(s.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutoscalingSpec {
+    pub enabled: bool,
+    pub external_managed: bool,
+    pub min_replicas: Option<i32>,
+    pub max_replicas: Option<i32>,
+    pub target_cpu_utilization_percentage: Option<i32>,
+    pub target_memory_utilization_percentage: Option<i32>,
+}
+
+impl AutoscalingSpec {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled && !self.external_managed {
+            return Ok(());
+        }
+        if self.enabled && !self.external_managed {
+            let min = self.min_replicas.unwrap_or(2);
+            let max = self
+                .max_replicas
+                .context("autoscaling.maxReplicas is required when autoscaling.enabled is true")?;
+            ensure!(
+                (1..=100).contains(&min),
+                "autoscaling.minReplicas must be 1..=100"
+            );
+            ensure!(
+                (1..=1000).contains(&max) && max >= min,
+                "autoscaling.maxReplicas must be >= minReplicas and <= 1000"
+            );
+            let has_metric = self.target_cpu_utilization_percentage.is_some()
+                || self.target_memory_utilization_percentage.is_some();
+            ensure!(
+                has_metric,
+                "autoscaling requires targetCpuUtilizationPercentage or targetMemoryUtilizationPercentage"
+            );
+            if let Some(cpu) = self.target_cpu_utilization_percentage {
+                ensure!(
+                    (1..=100).contains(&cpu),
+                    "targetCpuUtilizationPercentage must be 1..=100"
+                );
+            }
+            if let Some(mem) = self.target_memory_utilization_percentage {
+                ensure!(
+                    (1..=100).contains(&mem),
+                    "targetMemoryUtilizationPercentage must be 1..=100"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct PdbSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub min_available: Option<IntOrString>,
+    pub max_unavailable: Option<IntOrString>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PdbSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_available: Some(IntOrString::Int(1)),
+            max_unavailable: None,
+        }
+    }
+}
+
+impl PdbSpec {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        ensure!(
+            !(self.min_available.is_some() && self.max_unavailable.is_some()),
+            "pdb.minAvailable and pdb.maxUnavailable are mutually exclusive"
+        );
+        if let Some(v) = &self.min_available {
+            v.validate("pdb.minAvailable")?;
+        }
+        if let Some(v) = &self.max_unavailable {
+            v.validate("pdb.maxUnavailable")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShutdownSpec {
+    pub enabled: bool,
+    #[serde(default = "default_pre_stop")]
+    pub pre_stop_seconds: u32,
+    #[serde(default = "default_grace")]
+    pub grace_seconds: u32,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u32,
+    #[serde(default = "default_term_grace")]
+    pub termination_grace_period_seconds: u32,
+}
+
+fn default_pre_stop() -> u32 {
+    10
+}
+fn default_grace() -> u32 {
+    5
+}
+fn default_timeout() -> u32 {
+    25
+}
+fn default_term_grace() -> u32 {
+    60
+}
+
+impl Default for ShutdownSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pre_stop_seconds: default_pre_stop(),
+            grace_seconds: default_grace(),
+            timeout_seconds: default_timeout(),
+            termination_grace_period_seconds: default_term_grace(),
+        }
+    }
+}
+
+impl ShutdownSpec {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        ensure!(
+            self.pre_stop_seconds <= 300
+                && self.grace_seconds <= 3600
+                && (1..=86400).contains(&self.timeout_seconds),
+            "invalid shutdown timers"
+        );
+        let total = u64::from(self.pre_stop_seconds)
+            + u64::from(self.grace_seconds)
+            + u64::from(self.timeout_seconds);
+        ensure!(
+            u64::from(self.termination_grace_period_seconds) > total,
+            "shutdown.terminationGracePeriodSeconds must exceed preStopSeconds + graceSeconds + timeoutSeconds"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceConfigSpec {
+    #[serde(rename = "type")]
+    pub service_type: Option<String>,
+    pub annotations: BTreeMap<String, String>,
+    pub load_balancer_class: Option<String>,
+    pub allocate_load_balancer_node_ports: Option<bool>,
+    pub external_traffic_policy: Option<String>,
+    pub ip_family_policy: Option<String>,
+    pub ip_families: Vec<String>,
+}
+
+impl ServiceConfigSpec {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(st) = &self.service_type {
+            ensure!(
+                matches!(st.as_str(), "LoadBalancer" | "ClusterIP" | "NodePort"),
+                "service.type must be LoadBalancer, ClusterIP, or NodePort"
+            );
+        }
+        if let Some(etp) = &self.external_traffic_policy {
+            ensure!(
+                matches!(etp.as_str(), "Cluster" | "Local"),
+                "service.externalTrafficPolicy must be Cluster or Local"
+            );
+        }
+        if let Some(pol) = &self.ip_family_policy {
+            ensure!(
+                matches!(
+                    pol.as_str(),
+                    "SingleStack" | "PreferDualStack" | "RequireDualStack"
+                ),
+                "invalid service.ipFamilyPolicy"
+            );
+        }
+        ensure!(
+            self.ip_families.len() <= 2
+                && self
+                    .ip_families
+                    .iter()
+                    .all(|f| matches!(f.as_str(), "IPv4" | "IPv6")),
+            "service.ipFamilies must contain at most 2 IPv4/IPv6 entries"
+        );
+        Ok(())
+    }
+
+    pub fn merge(&self, ov: &Self) -> Self {
+        let mut annotations = self.annotations.clone();
+        annotations.extend(ov.annotations.clone());
+        Self {
+            service_type: ov
+                .service_type
+                .clone()
+                .or_else(|| self.service_type.clone()),
+            annotations,
+            load_balancer_class: ov
+                .load_balancer_class
+                .clone()
+                .or_else(|| self.load_balancer_class.clone()),
+            allocate_load_balancer_node_ports: ov
+                .allocate_load_balancer_node_ports
+                .or(self.allocate_load_balancer_node_ports),
+            external_traffic_policy: ov
+                .external_traffic_policy
+                .clone()
+                .or_else(|| self.external_traffic_policy.clone()),
+            ip_family_policy: ov
+                .ip_family_policy
+                .clone()
+                .or_else(|| self.ip_family_policy.clone()),
+            ip_families: if ov.ip_families.is_empty() {
+                self.ip_families.clone()
+            } else {
+                ov.ip_families.clone()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeConfigSpec {
+    pub threads: Option<u32>,
+    pub max_inflight: Option<u32>,
+    pub max_plugin_instances: Option<u32>,
+    pub extra_args: Vec<String>,
+}
+
+impl RuntimeConfigSpec {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(t) = self.threads {
+            ensure!((1..=128).contains(&t), "runtime.threads must be 1..=128");
+        }
+        if let Some(mi) = self.max_inflight {
+            ensure!(
+                (1..=1_000_000).contains(&mi),
+                "runtime.maxInflight must be 1..=1000000"
+            );
+        }
+        if let Some(mp) = self.max_plugin_instances {
+            ensure!(
+                (1..=1024).contains(&mp),
+                "runtime.maxPluginInstances must be 1..=1024"
+            );
+        }
+        ensure!(
+            self.extra_args.len() <= 64,
+            "runtime.extraArgs allows at most 64 entries"
+        );
+        validate_data_plane_extra_args(&self.extra_args)?;
+        Ok(())
+    }
+
+    pub fn merge(&self, ov: &Self) -> Self {
+        let mut extra_args = self.extra_args.clone();
+        extra_args.extend(ov.extra_args.clone());
+        Self {
+            threads: ov.threads.or(self.threads),
+            max_inflight: ov.max_inflight.or(self.max_inflight),
+            max_plugin_instances: ov.max_plugin_instances.or(self.max_plugin_instances),
+            extra_args,
+        }
+    }
+}
+
+pub(crate) fn validate_data_plane_extra_args(args: &[String]) -> Result<()> {
+    let ok = |s: &str| !s.bytes().any(|b| b < b' ' || b == 0x7f);
+    let own = "--gateway --publish-service --http-listen --https-listen --http-port --https-port --admin --gateway-extra-ports --watch-namespace --report-replicas --drain-file --shutdown-grace-seconds --shutdown-timeout-seconds --threads --max-inflight --max-plugin-instances";
+    let eq = |a: &str, f: &str| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('='));
+    for a in args {
+        ensure!(
+            ok(a) && !own.split_whitespace().any(|f| eq(a, f)),
+            "disallowed or invalid data-plane extraArg {a:?}"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProxyConfigSpec {
+    pub replicas: Option<i32>,
+    pub image: Option<String>,
+    pub service_account_name: Option<String>,
+    pub priority_class_name: Option<String>,
+    pub pod_annotations: BTreeMap<String, String>,
+    pub resources: Option<Value>,
+    pub pod_security_context: Option<Value>,
+    pub node_selector: BTreeMap<String, String>,
+    pub tolerations: Vec<Value>,
+    pub affinity: Option<Value>,
+    pub topology_spread_constraints: Vec<Value>,
+    pub autoscaling: Option<AutoscalingSpec>,
+    pub pdb: Option<PdbSpec>,
+    pub shutdown: Option<ShutdownSpec>,
+    pub service: Option<ServiceConfigSpec>,
+    pub runtime: Option<RuntimeConfigSpec>,
+}
+
+impl ProxyConfigSpec {
+    pub fn from_dynamic(obj: &DynamicObject) -> Result<Self> {
+        let spec_val = obj
+            .data
+            .get("spec")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let spec: Self =
+            serde_json::from_value(spec_val).context("invalid GatewayProxyConfig spec")?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(r) = self.replicas {
+            ensure!((1..=100).contains(&r), "replicas must be 1..=100");
+        }
+        if let Some(img) = &self.image {
+            ensure!(
+                !img.is_empty() && !img.bytes().any(|b| b < b'!' || b == 0x7f),
+                "invalid data-plane image"
+            );
+        }
+        if let Some(sa) = &self.service_account_name {
+            ensure!(
+                crate::tenancy::dns_subdomain_name(sa),
+                "invalid serviceAccountName"
+            );
+        }
+        if let Some(pc) = &self.priority_class_name {
+            ensure!(
+                crate::tenancy::dns_subdomain_name(pc),
+                "invalid priorityClassName"
+            );
+        }
+        if let Some(res) = &self.resources {
+            ensure!(res.is_object(), "resources must be an object");
+        }
+        if let Some(psc) = &self.pod_security_context {
+            ensure!(psc.is_object(), "podSecurityContext must be an object");
+        }
+        if let Some(aff) = &self.affinity {
+            ensure!(aff.is_object(), "affinity must be an object");
+        }
+        ensure!(
+            self.tolerations.len() <= 32 && self.topology_spread_constraints.len() <= 16,
+            "too many tolerations or topologySpreadConstraints"
+        );
+        if let Some(a) = &self.autoscaling {
+            a.validate()?;
+        }
+        if let Some(p) = &self.pdb {
+            p.validate()?;
+        }
+        if let Some(s) = &self.shutdown {
+            s.validate()?;
+        }
+        if let Some(svc) = &self.service {
+            svc.validate()?;
+        }
+        if let Some(rt) = &self.runtime {
+            rt.validate()?;
+        }
+        Ok(())
+    }
+
+    /// True when HPA (operator-managed or externally managed) owns Deployment `spec.replicas`.
+    pub fn omits_deployment_replicas(&self) -> bool {
+        self.autoscaling
+            .as_ref()
+            .is_some_and(|a| a.enabled || a.external_managed)
+    }
+
+    pub fn merge(&self, ov: &Self) -> Self {
+        let mut pod_annotations = self.pod_annotations.clone();
+        pod_annotations.extend(ov.pod_annotations.clone());
+        let mut node_selector = self.node_selector.clone();
+        node_selector.extend(ov.node_selector.clone());
+        Self {
+            replicas: ov.replicas.or(self.replicas),
+            image: ov.image.clone().or_else(|| self.image.clone()),
+            service_account_name: ov
+                .service_account_name
+                .clone()
+                .or_else(|| self.service_account_name.clone()),
+            priority_class_name: ov
+                .priority_class_name
+                .clone()
+                .or_else(|| self.priority_class_name.clone()),
+            pod_annotations,
+            resources: ov.resources.clone().or_else(|| self.resources.clone()),
+            pod_security_context: ov
+                .pod_security_context
+                .clone()
+                .or_else(|| self.pod_security_context.clone()),
+            node_selector,
+            tolerations: if ov.tolerations.is_empty() {
+                self.tolerations.clone()
+            } else {
+                ov.tolerations.clone()
+            },
+            affinity: ov.affinity.clone().or_else(|| self.affinity.clone()),
+            topology_spread_constraints: if ov.topology_spread_constraints.is_empty() {
+                self.topology_spread_constraints.clone()
+            } else {
+                ov.topology_spread_constraints.clone()
+            },
+            autoscaling: ov.autoscaling.clone().or_else(|| self.autoscaling.clone()),
+            pdb: ov.pdb.clone().or_else(|| self.pdb.clone()),
+            shutdown: ov.shutdown.clone().or_else(|| self.shutdown.clone()),
+            service: match (&self.service, &ov.service) {
+                (Some(a), Some(b)) => Some(a.merge(b)),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b.clone()),
+                (None, None) => None,
+            },
+            runtime: match (&self.runtime, &ov.runtime) {
+                (Some(a), Some(b)) => Some(a.merge(b)),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b.clone()),
+                (None, None) => None,
+            },
+        }
+    }
+}
+
+/// Parses `GatewayClass.spec.parametersRef` (requires explicit `namespace` for namespaced CRD).
+pub fn parse_gateway_class_parameters_ref(gc: &DynamicObject) -> Result<Option<ParametersRef>> {
+    let Some(pr) = gc.data["spec"]
+        .get("parametersRef")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let group = pr["group"].as_str().unwrap_or("");
+    let kind = pr["kind"].as_str().unwrap_or("");
+    let name = pr["name"].as_str().unwrap_or("");
+    let ns = pr["namespace"].as_str().unwrap_or("");
+    if group != PROXY_CONFIG_GROUP || kind != PROXY_CONFIG_KIND {
+        bail!(
+            "unsupported parametersRef {group}/{kind}; expected {PROXY_CONFIG_GROUP}/{PROXY_CONFIG_KIND}"
+        );
+    }
+    ensure!(
+        crate::tenancy::dns_subdomain_name(name) && crate::tenancy::namespace_name(ns),
+        "parametersRef requires valid namespace and name"
+    );
+    Ok(Some(ParametersRef {
+        namespace: ns.to_owned(),
+        name: name.to_owned(),
+    }))
+}
+
+/// Parses `Gateway.spec.infrastructure.parametersRef` (scoped to the Gateway's own namespace).
+pub fn parse_gateway_parameters_ref(
+    gw: &DynamicObject,
+    gw_ns: &str,
+) -> Result<Option<ParametersRef>> {
+    let Some(pr) = gw.data["spec"]["infrastructure"]
+        .get("parametersRef")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let group = pr["group"].as_str().unwrap_or("");
+    let kind = pr["kind"].as_str().unwrap_or("");
+    let name = pr["name"].as_str().unwrap_or("");
+    if group != PROXY_CONFIG_GROUP || kind != PROXY_CONFIG_KIND {
+        bail!(
+            "unsupported infrastructure.parametersRef {group}/{kind}; expected {PROXY_CONFIG_GROUP}/{PROXY_CONFIG_KIND}"
+        );
+    }
+    ensure!(
+        crate::tenancy::dns_subdomain_name(name),
+        "infrastructure.parametersRef requires valid name"
+    );
+    Ok(Some(ParametersRef {
+        namespace: gw_ns.to_owned(),
+        name: name.to_owned(),
+    }))
+}

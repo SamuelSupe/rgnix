@@ -42,9 +42,9 @@ Helm `watchNamespaces: [payments, shop]` 同时生成限定范围的 Role/RoleBi
 
 reader 可查看本 namespace 的路由、后端、证书，进行解释、模拟及 Ingress 预检。writer 额外可控制其 namespace 内的灰度发布。独立模式文件预检与历史回退要求全局 writer；历史列表要求全局权限。旧的 `--admin-token-file` 和 `--admin-read-token-file` 保留全局 writer/reader 语义，可与具名身份并用。
 
-令牌文件、身份文件、租户策略和指标 provider 文件每秒检查一次。作为一组完整校验后原子替换；错误文件保留整组上一有效版本，缺失文件不代表撤销。撤销身份应提交合法的 `{"users":[]}` 或删除对应用户。投影 Secret/ConfigMap 要等待 Kubernetes 更新挂载文件；更新后无需重启。正在执行的请求保留已接纳权限，后续请求使用新权限。
+令牌/身份、租户策略和指标 provider 文件每秒作为**三个独立控制域**（`auth`、`tenancy`、`metrics`）分别检查、校验并原子切换，因此无关的指标或租户配置错误绝不会阻塞紧急凭据与身份吊销。缺失文件不代表静默撤销；如需立即撤销身份或令牌，可从 `users` 移除用户、提交合法的 `{"users":[]}`、将令牌摘要加入 `revoked_tokens_sha256`（同时覆盖 `--admin-token-file` 与 `--admin-read-token-file`），或设置 `"disabled": true` 立即触发全局管理认证锁定（HTTP 503）。对于需要有界凭据陈旧度的严格部署，可配置 `--admin-auth-max-stale-seconds`（`RGNIX_ADMIN_AUTH_MAX_STALE_SECONDS` 或 Helm `admin.authMaxStaleSeconds`，默认 `0` 保留上次有效凭据以优先保障可用性）：认证文件连续重载失败超过该时长后，`/v1/*` 自动 fail-closed 返回 HTTP 503 直至恢复。投影 Secret/ConfigMap 等待 Kubernetes 更新挂载文件后无需重启即可生效。正在执行的请求保留已接纳权限，后续请求使用新权限。
 
-`/v1/config` 返回当前 `controls_sha256`、调用身份，以及本身份可见发布所用 `metric_gates` 的通过状态和检查年龄；不暴露 provider URL 或凭证。`rgnix_control_reloads_total` / `rgnix_control_reload_errors_total` 记录更新结果。操作审计包含具名 actor、操作、版本及结果，不记录 token、请求体或 provider 凭证。审计写入失败时不开始管理变更。`/healthz`、`/readyz`、`/metrics` 仍依赖管理端口的网络隔离，不按用户过滤。
+`/v1/config` 返回当前 `controls_sha256`、按域拆分的 `controls` 元数据（`auth`/`tenancy`/`metrics` 摘要、代数、健康状态、陈旧秒数与 fail-closed 状态）、调用身份，以及本身份可见发布所用 `metric_gates` 的通过状态和检查年龄；不暴露 provider URL 或凭证。`rgnix_control_reloads_total`、`rgnix_control_reload_errors_total`、`rgnix_control_domain_reloads_total{domain}`、`rgnix_control_domain_reload_errors_total{domain}`、`rgnix_control_auth_generation`、`rgnix_control_auth_healthy` 与 `rgnix_control_auth_fail_closed` 记录重载与认证状态。操作审计包含具名 actor、操作、版本及结果，不记录 token、请求体或 provider 凭证。审计写入失败时不开始管理变更。`/healthz`、`/readyz`、`/metrics` 仍依赖管理端口的网络隔离，不按用户过滤。
 
 ## 分阶段灰度与稳定分组
 

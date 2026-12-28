@@ -19,6 +19,16 @@
 {{- $pdb := mergeOverwrite (dict "enabled" true "minAvailable" 1) (default dict .Values.pdb) }}
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
 {{- $adminTls := dig "tlsSecret" "" (default dict .Values.admin) }}
+{{- $adminAuthMaxStale := dig "authMaxStaleSeconds" 0 (default dict .Values.admin) | int }}
+{{- if lt $adminAuthMaxStale 0 }}
+{{- fail "admin.authMaxStaleSeconds must be >= 0" }}
+{{- end }}
+{{- if and (eq .Values.mode "operator") .Values.admission.enabled }}
+{{- fail "admission.enabled is not supported in mode=operator (the operator command has no admission webhook listener); disable admission or use mode=gateway/ingress" }}
+{{- end }}
+{{- if and (eq .Values.mode "operator") (ne $adminTls "") }}
+{{- fail "admin.tlsSecret is not supported in mode=operator (the operator health listener serves HTTP); unset admin.tlsSecret or use mode=gateway/ingress" }}
+{{- end }}
 {{- $adminScheme := ternary "HTTPS" "HTTP" (ne $adminTls "") }}
 {{- $httpListen := default "0.0.0.0:8080" .Values.httpListen }}
 {{- $httpsListen := default "0.0.0.0:8443" .Values.httpsListen }}
@@ -38,6 +48,11 @@
 {{- $dpServiceAccount := printf "%s-dataplane" .Release.Name }}
 {{- $watchNamespaces := default (list) .Values.watchNamespaces | uniq }}
 {{- $dpNamespaces := ternary $watchNamespaces (list .Release.Namespace) (gt (len $watchNamespaces) 0) }}
+{{- $operatorCrossNs := dig "operatorCrossNamespaceWatch" false (default dict .Values.rbac) }}
+{{- $isolateDpNs := and (eq .Values.mode "operator") (gt (len $watchNamespaces) 0) (not $operatorCrossNs) }}
+{{- $opDp := mergeOverwrite (dict "replicas" 2 "createDefaultConfig" false "resources" (dict) "nodeSelector" (dict) "tolerations" (list) "affinity" (dict) "topologySpreadConstraints" (list) "priorityClassName" "" "podAnnotations" (dict) "autoscaling" (dict) "pdb" (dict) "shutdown" (dict) "service" (dict) "runtime" (dict)) (dig "dataPlane" (dict) (default dict .Values.operator)) }}
+{{- $opDpHasOverrides := or $opDp.createDefaultConfig (gt (len $opDp.resources) 0) (gt (len $opDp.nodeSelector) 0) (gt (len $opDp.tolerations) 0) (gt (len $opDp.affinity) 0) (gt (len $opDp.topologySpreadConstraints) 0) (ne $opDp.priorityClassName "") (gt (len $opDp.podAnnotations) 0) (gt (len $opDp.autoscaling) 0) (gt (len $opDp.pdb) 0) (gt (len $opDp.shutdown) 0) (gt (len $opDp.service) 0) (gt (len $opDp.runtime) 0) }}
+{{- $opDpConfigName := printf "%s-dataplane-defaults" .Release.Name }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -125,6 +140,38 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- if eq .Values.mode "operator" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-operator-leader
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs:
+      - get
+      - create
+      - update
+      - list
+      - delete
+  - apiGroups: [rgnix.io]
+    resources: [gatewayproxyconfigs]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-operator-leader
+  namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-operator-leader
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}
+    namespace: {{ .Release.Namespace | quote }}
 {{- range $dpNamespaces }}
 ---
 apiVersion: v1
@@ -163,6 +210,9 @@ rules:
   - apiGroups: [""]
     resources: [services]
     verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -212,6 +262,7 @@ subjects:
     name: {{ $dpServiceAccount }}
     namespace: {{ . | quote }}
   {{- end }}
+{{- if $operatorCrossNs }}
 {{- range $watchNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -238,6 +289,7 @@ subjects:
     name: {{ $dpServiceAccount }}
     namespace: {{ . | quote }}
   {{- end }}
+{{- end }}
 {{- end }}
 {{- else }}
 ---
@@ -304,6 +356,72 @@ metadata:
   name: {{ .Values.gateway.className }}
 spec:
   controllerName: rgnix.io/gateway-controller
+  {{- if and (eq .Values.mode "operator") $opDpHasOverrides }}
+  parametersRef:
+    group: rgnix.io
+    kind: GatewayProxyConfig
+    name: {{ $opDpConfigName }}
+    namespace: {{ .Release.Namespace }}
+  {{- end }}
+{{- end }}
+{{- if and (eq .Values.mode "operator") $opDpHasOverrides }}
+---
+apiVersion: rgnix.io/v1beta1
+kind: GatewayProxyConfig
+metadata:
+  name: {{ $opDpConfigName }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  {{- if not (or (dig "enabled" false $opDp.autoscaling) (dig "externalManaged" false $opDp.autoscaling)) }}
+  replicas: {{ $opDp.replicas }}
+  {{- end }}
+  {{- with $opDp.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.topologySpreadConstraints }}
+  topologySpreadConstraints:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.priorityClassName }}
+  priorityClassName: {{ . | quote }}
+  {{- end }}
+  {{- with $opDp.podAnnotations }}
+  podAnnotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.autoscaling }}
+  autoscaling:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.pdb }}
+  pdb:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.shutdown }}
+  shutdown:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.service }}
+  service:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.runtime }}
+  runtime:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}
 {{- if eq .Values.mode "gateway" }}
 ---
@@ -403,9 +521,14 @@ spec:
             - operator
             - --data-plane-image={{ .Values.image.repository }}:{{ .Values.image.tag }}
             - --service-account={{ $dpServiceAccount }}
-            - --replicas={{ .Values.replicaCount }}
+            - --replicas={{ $opDp.replicas }}
             - --service-type={{ .Values.service.type }}
             - --admin-port={{ $adminContainerPort }}
+            - --lease-namespace={{ .Release.Namespace }}
+            - --lease-name={{ .Release.Name }}-operator-leader
+            {{- if $isolateDpNs }}
+            - --isolate-data-plane-namespace
+            {{- end }}
             {{- range $watchNamespaces }}
             - --watch-namespace={{ . }}
             {{- end }}
@@ -521,6 +644,9 @@ spec:
             {{- if .Values.admin.readTokenSecret.name }}
             - --admin-read-token-file=/etc/rgnix/admin-read/token
             {{- end }}
+            {{- if gt $adminAuthMaxStale 0 }}
+            - --admin-auth-max-stale-seconds={{ $adminAuthMaxStale }}
+            {{- end }}
             {{- if .Values.tenancy.policyConfigMap.name }}
             - --tenant-policy-file=/etc/rgnix/tenancy/policy.json
             {{- end }}
@@ -535,13 +661,17 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            {{- if or .Values.otlpLogs.endpoint .Values.otlpTraces.endpoint }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- if and (ne .Values.mode "operator") (or .Values.otlpLogs.endpoint .Values.otlpTraces.endpoint) }}
             - name: OTEL_SERVICE_NAME
               value: {{ .Values.otlpLogs.serviceName | quote }}
             - name: OTEL_RESOURCE_ATTRIBUTES
               value: {{ printf "k8s.namespace.name=%s,k8s.pod.name=$(POD_NAME)%s" .Release.Namespace (ternary (printf ",%s" .Values.otlpLogs.resourceAttributes) "" (ne .Values.otlpLogs.resourceAttributes "")) | quote }}
             {{- end }}
-            {{- if .Values.otlpLogs.endpoint }}
+            {{- if and (ne .Values.mode "operator") .Values.otlpLogs.endpoint }}
             - name: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
               value: {{ .Values.otlpLogs.endpoint | quote }}
             {{- if .Values.otlpLogs.headersSecret.name }}
@@ -556,7 +686,7 @@ spec:
               value: /etc/rgnix/otlp-ca/ca.crt
             {{- end }}
             {{- end }}
-            {{- if .Values.otlpTraces.endpoint }}
+            {{- if and (ne .Values.mode "operator") .Values.otlpTraces.endpoint }}
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
               value: {{ .Values.otlpTraces.endpoint | quote }}
             - name: RGNIX_TRACE_SAMPLE_RATIO
@@ -634,11 +764,12 @@ spec:
           lifecycle:
             preStop:
               exec:
-                {{- if $shutdown.enabled }}
+                {{- if and (ne .Values.mode "operator") $shutdown.enabled }}
                 command: ["/bin/sh", "-c", {{ printf "touch /var/run/rgnix/drain; sleep %v" $shutdown.preStopSeconds | quote }}]
                 {{- else }}
                 command: ["/bin/sleep", "5"]
                 {{- end }}
+          {{- if ne .Values.mode "operator" }}
           volumeMounts:
             - name: drain
               mountPath: /var/run/rgnix
@@ -660,7 +791,7 @@ spec:
             - name: xdp-ban-socket
               mountPath: {{ $xdpBan.hostPath | quote }}
             {{- end }}
-            {{- if and .Values.admission.enabled (ne .Values.mode "operator") }}
+            {{- if .Values.admission.enabled }}
             - name: admission-tls
               mountPath: /etc/rgnix/admission
               readOnly: true
@@ -703,7 +834,7 @@ spec:
       volumes:
         - name: drain
           emptyDir: {}
-        {{- if and .Values.admission.enabled (ne .Values.mode "operator") }}
+        {{- if .Values.admission.enabled }}
         - name: admission-tls
           secret:
             secretName: {{ required "admission.tlsSecret is required" .Values.admission.tlsSecret | quote }}
@@ -787,6 +918,7 @@ spec:
             path: {{ $xdpBan.hostPath | quote }}
             type: DirectoryOrCreate
         {{- end }}
+          {{- end }}
 {{- if ne .Values.mode "operator" }}
 ---
 apiVersion: v1

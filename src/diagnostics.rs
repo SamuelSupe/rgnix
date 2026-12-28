@@ -28,6 +28,9 @@ pub struct Options {
     /// Named identities with roles and namespace scopes; JSON, automatically reloaded.
     #[arg(long)]
     pub admin_users_file: Option<PathBuf>,
+    /// Maximum seconds to retain stale admin credentials when credential files fail to reload (0 = retain last-known-good indefinitely).
+    #[arg(long, env = "RGNIX_ADMIN_AUTH_MAX_STALE_SECONDS", default_value_t = 0)]
+    pub admin_auth_max_stale_seconds: u64,
     /// JSON audit output; defaults to stderr when diagnostics are enabled.
     #[arg(long)]
     pub admin_audit_file: Option<PathBuf>,
@@ -93,16 +96,16 @@ impl Handler for Admin {
         let (status, body, content_type) = if !path.starts_with("/v1/") {
             self.shared.telemetry.render(path)
         } else {
-            let principal = self
+            let auth_outcome = self
                 .shared
                 .controls
-                .active
-                .load()
-                .credentials
                 .authenticate(&session.req_header().headers);
-            let actor = principal
-                .as_ref()
-                .map_or("unauthenticated", |p| p.name.as_str());
+            let actor = match &auth_outcome {
+                crate::controls::AuthOutcome::Authenticated(p) => p.name.as_str(),
+                crate::controls::AuthOutcome::Disabled => "auth_disabled",
+                crate::controls::AuthOutcome::StaleUnavailable => "auth_stale",
+                crate::controls::AuthOutcome::Unauthorized => "unauthenticated",
+            };
             let operation = if path.starts_with("/v1/rollback/") {
                 "rollback"
             } else {
@@ -139,20 +142,38 @@ impl Handler for Admin {
                 .to_string()
             };
             let version = self.shared.snapshot.load().version;
-            let (st, body) = match principal.as_ref() {
-                None => (
+            let (st, body) = match auth_outcome {
+                crate::controls::AuthOutcome::Unauthorized => (
                     401,
                     serde_json::to_vec(
                         &json!({"error":"diagnostics require a configured bearer token"}),
                     )
                     .unwrap_or_default(),
                 ),
-                Some(p) if operation == "rollback" && !(p.writer() && p.global()) => (
-                    403,
-                    serde_json::to_vec(&json!({"error":"rollback requires a global writer"}))
-                        .unwrap_or_default(),
+                crate::controls::AuthOutcome::Disabled => (
+                    503,
+                    serde_json::to_vec(
+                        &json!({"error":"management authentication is administratively disabled"}),
+                    )
+                    .unwrap_or_default(),
                 ),
-                Some(_)
+                crate::controls::AuthOutcome::StaleUnavailable => (
+                    503,
+                    serde_json::to_vec(
+                        &json!({"error":"management authentication unavailable: credential state is stale"}),
+                    )
+                    .unwrap_or_default(),
+                ),
+                crate::controls::AuthOutcome::Authenticated(ref p)
+                    if operation == "rollback" && !(p.writer() && p.global()) =>
+                {
+                    (
+                        403,
+                        serde_json::to_vec(&json!({"error":"rollback requires a global writer"}))
+                            .unwrap_or_default(),
+                    )
+                }
+                crate::controls::AuthOutcome::Authenticated(_)
                     if self
                         .audit
                         .record(actor, &audit_operation, version, "attempt")
@@ -164,7 +185,7 @@ impl Handler for Admin {
                             .unwrap_or_default(),
                     )
                 }
-                Some(p)
+                crate::controls::AuthOutcome::Authenticated(ref p)
                     if path == "/v1/topology"
                         && session.req_header().method == http::Method::GET =>
                 {
@@ -183,7 +204,7 @@ impl Handler for Admin {
                         session.req_header().uri.query(),
                     )
                 }
-                Some(p) => {
+                crate::controls::AuthOutcome::Authenticated(ref p) => {
                     let (code, val) = self.handle(session, p).await;
                     (code, serde_json::to_vec(&val).unwrap_or_default())
                 }
@@ -554,6 +575,7 @@ pub(crate) fn config_payload(
 ) -> Value {
     let mut value = describe(snapshot);
     value["controls_sha256"] = json!(shared.controls.active.load().digest);
+    value["controls"] = shared.controls.diagnostic();
     let has_gossip_route = snapshot.hosts.iter().flat_map(|h| &h.routes).any(|r| {
         r.settings
             .traffic

@@ -105,6 +105,7 @@ pub struct Policy {
     pub default: Option<Quota>,
     pub namespaces: BTreeMap<String, Quota>,
     pub domains: Option<Domains>,
+    pub mirror_policy: Option<crate::model::MirrorPlatformPolicy>,
 }
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
@@ -123,6 +124,9 @@ impl Policy {
         }
         if let Some(domains) = &policy.domains {
             domains.validate()?;
+        }
+        if let Some(mirror) = &policy.mirror_policy {
+            mirror.validate()?;
         }
         Ok(policy)
     }

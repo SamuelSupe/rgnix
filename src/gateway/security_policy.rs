@@ -2,6 +2,7 @@
 
 use super::{
     CONTROLLER, GROUP,
+    access_baseline::{AccessBaselineSpec, CompiledAccessBaseline},
     controller::{Options, Resources},
     references::{find, objects, permitted_from_group},
     status::{Update, condition},
@@ -12,6 +13,7 @@ use crate::defense::{
     deception::{BackendObjectRef, DeceptionPolicy, MAX_DECOY_BODY_BYTES},
     forensic::ForensicPolicy,
 };
+use crate::model::MirrorPlatformPolicy;
 use anyhow::{Context, Result, bail, ensure};
 use k8s_openapi::api::networking::v1::{IngressServiceBackend, ServiceBackendPort};
 use kube::{ResourceExt, core::DynamicObject};
@@ -40,6 +42,10 @@ pub struct Spec {
     pub waf: WafPolicy,
     pub deception: DeceptionPolicy,
     pub forensic: ForensicPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_baseline: Option<AccessBaselineSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_baseline: Option<MirrorPlatformPolicy>,
 }
 impl Default for Spec {
     fn default() -> Self {
@@ -72,6 +78,8 @@ impl Spec {
             waf: p.waf,
             deception: p.deception,
             forensic: p.forensic,
+            access_baseline: None,
+            mirror_baseline: None,
         }
     }
 }
@@ -86,6 +94,8 @@ struct Validated {
     update_index: usize,
     honeypot: Option<ServiceBinding>,
     mirror: Option<ServiceBinding>,
+    access_baseline: Option<Arc<CompiledAccessBaseline>>,
+    mirror_baseline: Option<MirrorPlatformPolicy>,
 }
 pub(crate) struct Policies {
     gateway: Option<Slot>,
@@ -165,10 +175,37 @@ fn prepare(
             );
         }
     }
+    let is_gateway_target =
+        spec.target_refs.first().and_then(|t| t.kind.as_deref()) == Some("Gateway");
+    if !is_gateway_target {
+        ensure!(
+            spec.access_baseline.is_none(),
+            "accessBaseline is only allowed on Gateway-targeted SecurityPolicy"
+        );
+        ensure!(
+            spec.mirror_baseline.is_none(),
+            "mirrorBaseline is only allowed on Gateway-targeted SecurityPolicy"
+        );
+    }
     if let Some(g) = gateway {
         p.validate()?;
         p = DefensePolicy::merge_gateway_and_route(&g.template.policy, &p)?;
     }
+    let access_baseline = if is_gateway_target
+        && let Some(ab) = spec.access_baseline.as_ref().filter(|b| b.is_active())
+    {
+        Some(Arc::new(CompiledAccessBaseline::compile(
+            ab, ns, res, bidx,
+        )?))
+    } else {
+        None
+    };
+    let mirror_baseline = if is_gateway_target && let Some(mb) = spec.mirror_baseline.as_ref() {
+        mb.validate()?;
+        Some(mb.clone())
+    } else {
+        None
+    };
     let template = templates.template(&p)?;
     Ok(Validated {
         template,
@@ -184,6 +221,8 @@ fn prepare(
             p.forensic.mirror_backend_ref.as_ref(),
             "mirrorBackendRef",
         )?,
+        access_baseline,
+        mirror_baseline,
     })
 }
 
@@ -210,6 +249,15 @@ fn policy_status(
         st["observedDefenseDigest"] = json!(v.template.digest);
         st["mode"] = json!(v.template.policy.mode.as_str());
         st["taintScope"] = json!(v.template.policy.taint.scope.as_str());
+        if let Some(ab) = &v.access_baseline {
+            let (active, expired) = ab.exception_counts();
+            st["accessBaselineEnforced"] = json!(true);
+            st["activeExceptions"] = json!(active);
+            st["expiredExceptions"] = json!(expired);
+        }
+        if v.mirror_baseline.is_some() {
+            st["mirrorBaselineEnforced"] = json!(true);
+        }
     }
     st
 }
@@ -480,15 +528,39 @@ impl Policies {
     }
 
     /// Returns true if a Route-level SecurityPolicy (valid or invalid) claims this route,
-    /// or if the Gateway SecurityPolicy itself failed validation (fail-closed).
+    /// or if the Gateway SecurityPolicy itself failed validation (fail-closed) or carries
+    /// a non-weakenable Gateway access/mirror baseline.
     #[inline]
     pub(crate) fn targets_route(&self, namespace: &str, kind: &str, name: &str) -> bool {
         matches!(self.gateway, Some(Err(_)))
+            || self.gateway_access_baseline().is_some()
+            || self.gateway_mirror_baseline().is_some()
             || self
                 .routes
                 .get(namespace)
                 .and_then(|m| m.get(kind))
                 .is_some_and(|m| m.contains_key(name))
+    }
+
+    #[inline]
+    pub(crate) fn has_valid_gateway_policy(&self) -> bool {
+        matches!(self.gateway, Some(Ok(_)))
+    }
+
+    #[inline]
+    pub(crate) fn gateway_access_baseline(&self) -> Option<&Arc<CompiledAccessBaseline>> {
+        self.gateway
+            .as_ref()
+            .and_then(|slot| slot.as_ref().ok())
+            .and_then(|v| v.access_baseline.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn gateway_mirror_baseline(&self) -> Option<&MirrorPlatformPolicy> {
+        self.gateway
+            .as_ref()
+            .and_then(|slot| slot.as_ref().ok())
+            .and_then(|v| v.mirror_baseline.as_ref())
     }
 
     pub(crate) fn resolve_for_route(

@@ -1,0 +1,197 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gatewayproxyconfigs.rgnix.io
+spec:
+  group: rgnix.io
+  names:
+    kind: GatewayProxyConfig
+    listKind: GatewayProxyConfigList
+    plural: gatewayproxyconfigs
+    singular: gatewayproxyconfig
+    shortNames:
+      - gpc
+  scope: Namespaced
+  conversion:
+    strategy: None
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Replicas
+          type: integer
+          jsonPath: .spec.replicas
+        - name: Autoscaling
+          type: boolean
+          jsonPath: .spec.autoscaling.enabled
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Declarative per-GatewayClass and per-Gateway data-plane workload configuration for rgnix operator (resources, HPA, PDB, scheduling, Service, graceful shutdown, and runtime budgets).
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              properties:
+                replicas:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+                  description: Desired Deployment replicas. Omitted from SSA Deployment manifests when autoscaling is enabled or externalManaged is true.
+                image:
+                  type: string
+                  minLength: 1
+                  description: Override container image for provisioned data-plane Pods.
+                serviceAccountName:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                  description: Override ServiceAccount name attached to provisioned data-plane Pods.
+                priorityClassName:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                podAnnotations:
+                  type: object
+                  additionalProperties:
+                    type: string
+                resources:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: Kubernetes container ResourceRequirements (requests/limits).
+                podSecurityContext:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: Kubernetes PodSecurityContext override.
+                nodeSelector:
+                  type: object
+                  additionalProperties:
+                    type: string
+                tolerations:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                affinity:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                topologySpreadConstraints:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                autoscaling:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                    externalManaged:
+                      type: boolean
+                      default: false
+                      description: When true, omit spec.replicas from the Deployment SSA manifest without creating a managed HPA so an external HPA/KEDA remains in control.
+                    minReplicas:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                    maxReplicas:
+                      type: integer
+                      minimum: 1
+                      maximum: 1000
+                    targetCpuUtilizationPercentage:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                    targetMemoryUtilizationPercentage:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                pdb:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    minAvailable:
+                      x-kubernetes-int-or-string: true
+                    maxUnavailable:
+                      x-kubernetes-int-or-string: true
+                shutdown:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                    preStopSeconds:
+                      type: integer
+                      minimum: 0
+                      maximum: 300
+                      default: 10
+                    graceSeconds:
+                      type: integer
+                      minimum: 0
+                      maximum: 3600
+                      default: 5
+                    timeoutSeconds:
+                      type: integer
+                      minimum: 1
+                      maximum: 86400
+                      default: 25
+                    terminationGracePeriodSeconds:
+                      type: integer
+                      minimum: 1
+                      maximum: 90000
+                      default: 60
+                service:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                      enum: [LoadBalancer, ClusterIP, NodePort]
+                    annotations:
+                      type: object
+                      additionalProperties:
+                        type: string
+                    loadBalancerClass:
+                      type: string
+                    allocateLoadBalancerNodePorts:
+                      type: boolean
+                    externalTrafficPolicy:
+                      type: string
+                      enum: [Cluster, Local]
+                    ipFamilyPolicy:
+                      type: string
+                      enum: [SingleStack, PreferDualStack, RequireDualStack]
+                    ipFamilies:
+                      type: array
+                      maxItems: 2
+                      items:
+                        type: string
+                        enum: [IPv4, IPv6]
+                runtime:
+                  type: object
+                  properties:
+                    threads:
+                      type: integer
+                      minimum: 1
+                      maximum: 128
+                    maxInflight:
+                      type: integer
+                      minimum: 1
+                      maximum: 1000000
+                    maxPluginInstances:
+                      type: integer
+                      minimum: 1
+                      maximum: 1024
+                    extraArgs:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string

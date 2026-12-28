@@ -1,8 +1,10 @@
+pub mod access_baseline;
 pub(crate) mod build;
 pub(crate) mod checkpoint;
 pub(crate) mod controller;
 pub mod operator;
 mod preflight;
+pub mod proxy_config;
 pub(crate) mod references;
 pub(crate) mod route_policy;
 pub(crate) mod routes;

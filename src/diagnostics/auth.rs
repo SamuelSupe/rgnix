@@ -32,15 +32,36 @@ struct User {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
     users: Vec<User>,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    revoked_tokens_sha256: Vec<String>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Credentials {
     entries: Vec<([u8; 32], Principal)>,
+    disabled: bool,
+    revoked: Vec<[u8; 32]>,
+}
+fn parse_sha256_hex(hex: &str, label: &str) -> Result<[u8; 32]> {
+    ensure!(
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{label} requires 64 hexadecimal digits"
+    );
+    let mut hash = [0u8; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| anyhow::anyhow!("invalid {label}"))?;
+    }
+    Ok(hash)
 }
 impl Credentials {
     pub fn load(options: &Options) -> Result<Self> {
         let mut entries = vec![];
+        let mut disabled = false;
+        let mut revoked = vec![];
         for (path, name, role) in [
             (&options.admin_token_file, "writer", Role::Writer),
             (&options.admin_read_token_file, "reader", Role::Reader),
@@ -59,10 +80,18 @@ impl Credentials {
         if let Some(path) = &options.admin_users_file {
             let bytes = crate::controls::read_bounded(path, 1024 * 1024)?;
             let file: File = serde_json::from_slice(&bytes)?;
+            disabled = file.disabled;
             ensure!(
                 file.users.len() <= 1024,
                 "at most 1024 management identities"
             );
+            ensure!(
+                file.revoked_tokens_sha256.len() <= 4096,
+                "at most 4096 revoked token digests"
+            );
+            for raw_revoked in file.revoked_tokens_sha256 {
+                revoked.push(parse_sha256_hex(&raw_revoked, "revoked_tokens_sha256")?);
+            }
             for user in file.users {
                 ensure!(
                     !user.name.is_empty()
@@ -73,16 +102,7 @@ impl Credentials {
                             .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b)),
                     "invalid management identity name"
                 );
-                ensure!(
-                    user.token_sha256.len() == 64
-                        && user.token_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "token_sha256 requires 64 hexadecimal digits"
-                );
-                let mut hash = [0; 32];
-                for (i, byte) in hash.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&user.token_sha256[i * 2..i * 2 + 2], 16)
-                        .map_err(|_| anyhow::anyhow!("invalid token_sha256"))?;
-                }
+                let hash = parse_sha256_hex(&user.token_sha256, "token_sha256")?;
                 if let Some(names) = &user.namespaces {
                     ensure!(
                         names.len() <= 1024
@@ -108,15 +128,32 @@ impl Credentials {
                 "management identities and tokens must be distinct"
             );
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            disabled,
+            revoked,
+        })
+    }
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
     }
     pub fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal> {
+        if self.disabled {
+            return None;
+        }
         let mut values = headers.get_all("authorization").iter();
         let token = values.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
         if token.len() > 4096 || values.next().is_some() {
             return None;
         }
         let hash = Sha256::digest(token.as_bytes());
+        if self
+            .revoked
+            .iter()
+            .any(|rev| openssl::memcmp::eq(rev, &hash))
+        {
+            return None;
+        }
         self.entries
             .iter()
             .find(|(expected, _)| openssl::memcmp::eq(expected, &hash))

@@ -157,6 +157,18 @@ enum Command {
         /// Admin port exposed by provisioned data-plane Pods.
         #[arg(long, default_value_t = 9090)]
         admin_port: u16,
+        /// Namespace hosting the Operator leader-election Lease (defaults to POD_NAMESPACE or in-cluster namespace).
+        #[arg(long, env = "POD_NAMESPACE")]
+        lease_namespace: Option<String>,
+        /// Name of the coordination.k8s.io/v1 Lease used for Operator leader election.
+        #[arg(long, default_value = "rgnix-operator-leader")]
+        lease_name: String,
+        /// Unique controller replica identity recorded in the Lease holderIdentity (defaults to POD_NAME).
+        #[arg(long, env = "POD_NAME")]
+        identity: Option<String>,
+        /// Scope each provisioned Gateway data-plane Deployment to watch only its own namespace.
+        #[arg(long, default_value_t = false)]
+        isolate_data_plane_namespace: bool,
     },
     /// Run a pre-provisioned Gateway API data plane bound to namespace/name.
     Gateway {
@@ -628,6 +640,10 @@ fn main() -> Result<()> {
             replicas,
             service_type,
             admin_port,
+            lease_namespace,
+            lease_name,
+            identity,
+            isolate_data_plane_namespace,
         } => {
             let mut opts = rgnix::gateway::operator::OperatorOptions {
                 watch_namespaces,
@@ -635,6 +651,10 @@ fn main() -> Result<()> {
                 replicas,
                 service_type,
                 admin_port,
+                lease_namespace,
+                lease_name,
+                identity,
+                isolate_data_plane_namespace,
                 ..Default::default()
             };
             if let Some(img) = data_plane_image {

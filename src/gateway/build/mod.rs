@@ -500,6 +500,7 @@ pub(crate) fn build(
         listeners: prepared_gw.2,
         active: &prepared_gw.3.1,
         experiments_disabled: prepared_gw.1[2],
+        require_security_policy: prepared_gw.1[3],
         budget_replicas,
         dependencies: &dependencies,
         backend_index: &backend_index,

@@ -12,11 +12,11 @@ type Tc<'a> = TlsCaches<'a>;
 type Snap = RuntimeSnapshot;
 type PVecs = (Vec<Val>, Vec<Act>, Vec<L4L>);
 const UV: &str = "UnsupportedValue";
-pub(super) struct PreparedGateway<'a>(pub &'a Obj, pub [bool; 3], pub &'a [Val], pub PVecs);
+pub(super) struct PreparedGateway<'a>(pub &'a Obj, pub [bool; 4], pub &'a [Val], pub PVecs);
 pub(super) fn emit_gateway_class_statuses(res: &Resources, ts: &str, up: &mut Vec<Update>) {
     for c in objects(res, "GatewayClass") {
         if text(&c.data["spec"], "controllerName", "") == CONTROLLER {
-            let ok = c.data["spec"]["parametersRef"].is_null();
+            let ok = crate::gateway::proxy_config::parse_gateway_class_parameters_ref(c).is_ok();
             let (r, m) = sel(ok, ("Accepted", "Ok"), ("InvalidParameters", "Bad"));
             let st = json!({"conditions": [cond_at(c, "Accepted", ok, r, m, ts)]});
             up.push(Update::new("GatewayClass", c, st));
@@ -26,8 +26,17 @@ pub(super) fn emit_gateway_class_statuses(res: &Resources, ts: &str, up: &mut Ve
 fn gw_spec_ok(s: &Val, ls: &[Val]) -> bool {
     let vs = |o: &serde_json::Map<String, Val>| o.values().all(Val::is_string);
     let sm = |v: &Val| v.as_object().is_some_and(vs);
+    let pr_ok = |pr: &Val| {
+        pr.is_null()
+            || (keys_only(pr, "group kind name")
+                && pr["group"].as_str() == Some(crate::gateway::proxy_config::PROXY_CONFIG_GROUP)
+                && pr["kind"].as_str() == Some(crate::gateway::proxy_config::PROXY_CONFIG_KIND)
+                && pr["name"]
+                    .as_str()
+                    .is_some_and(crate::tenancy::dns_subdomain_name))
+    };
     let inf = |v: &Val| {
-        let ok = keys_only(v, "labels annotations parametersRef") && v["parametersRef"].is_null();
+        let ok = keys_only(v, "labels annotations parametersRef") && pr_ok(&v["parametersRef"]);
         ok && is_null_or(v.get("labels"), sm) && is_null_or(v.get("annotations"), sm)
     };
     let emp = |v: &Val| v.as_array().is_some_and(Vec::is_empty);
@@ -52,9 +61,12 @@ pub(super) fn prepare_gateway<'a>(i: In<'a>, s: &mut Snap, c: &mut Tc<'_>) -> Op
     let cls = find(r, "GatewayClass", "", cn)?;
     (text(&cls.data["spec"], "controllerName", "") == CONTROLLER).then_some(())?;
     let (spec, an) = (&gw.data["spec"], gw.annotations());
-    let cok = cls.data["spec"]["parametersRef"].is_null();
+    let cok = crate::gateway::proxy_config::parse_gateway_class_parameters_ref(cls).is_ok();
     let ev = an.get("rgnix.io/experiments-disabled");
     let exp = ev.is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let req_sec = an
+        .get("rgnix.io/require-security-policy")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let tpol = (!an.is_empty()).then(|| ip::parse_listener_tls_policy(&ip::annotations(an)));
     let tpol = tpol.transpose().map(Option::flatten);
     let ls = spec["listeners"].as_array().map_or(&[][..], Vec::as_slice);
@@ -115,7 +127,12 @@ pub(super) fn prepare_gateway<'a>(i: In<'a>, s: &mut Snap, c: &mut Tc<'_>) -> Op
             }
         }
     }
-    Some(PreparedGateway(gw, [cok, gok, exp], ls, (sts, act, l4s)))
+    Some(PreparedGateway(
+        gw,
+        [cok, gok, exp, req_sec],
+        ls,
+        (sts, act, l4s),
+    ))
 }
 pub(super) fn finalize_gateway_status(
     mut p: Pg<'_>,
@@ -130,7 +147,12 @@ pub(super) fn finalize_gateway_status(
     let acc = p.3.1.iter().filter(|x| x.2).count() + p.3.2.iter().filter(|l| l.3).count();
     let ready = acc > 0;
     snap.ready = ready && (rp || pe);
-    let bp = !p.1[0] || !p.0.data["spec"]["infrastructure"]["parametersRef"].is_null();
+    let gw_pr_ok = crate::gateway::proxy_config::parse_gateway_parameters_ref(
+        p.0,
+        p.0.namespace().as_deref().unwrap_or("default"),
+    )
+    .is_ok();
+    let bp = !p.1[0] || !gw_pr_ok;
     let a0 = ("Accepted", "All listeners accepted");
     let a_b = ("ListenersNotValid", "Invalid listener");
     let a_u = (UV, "Unsupported Gateway config");

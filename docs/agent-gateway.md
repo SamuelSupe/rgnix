@@ -8,7 +8,7 @@ Instead of duplicating observability storage or response-diff workers inside the
 
 | System | Responsibility |
 | :--- | :--- |
-| **rgnix (Traffic Gateway)** | Automatic full-traffic version staining (`X-Rgnix-*` + W3C `baggage`), zero-risk multi-candidate shadow mirroring (`MirrorGuard`), scriptless declarative `params.json` + sandboxed RGL/Wasm routing, hard capability/TTL guardrails, and 3-tool CLI / MCP verification gates |
+| **rgnix (Traffic Gateway)** | Automatic full-traffic version staining (`X-Rgnix-*` + W3C `baggage`), guardrailed non-blocking multi-candidate shadow mirroring (`MirrorGuard` + platform `mirrorBaseline`), scriptless declarative `params.json` + sandboxed RGL/Wasm routing, hard capability/TTL guardrails, and 3-tool CLI / MCP verification gates |
 | **Observability Platform (e.g., Guance)** | Single source of truth for Metrics, Logs, Traces & Profiling — paired `V1` vs `V2/V3` evaluation via `rgnix.pair_id`, `rgnix.variant`, `rgnix.exp.id`, excluding `rgnix.warmup=true` |
 | **AI Coding Agent** | Inspects route contracts, authors code optimizations, verifies declarative `params.json` (or RGL) through `rgnix mcp`, patches only the RBAC-authorized split ConfigMap, and queries observability data to decide next steps |
 | **Release Controller** | Owns progressive real-traffic canary shifts (`1% -> 5% -> 20% -> 50% -> 100%`), promotion, and automatic rollback — strictly isolated from the Coding Agent (`allowProxy: false`) |
@@ -75,13 +75,22 @@ For complex custom branching beyond declarative rules, author `route.rgl` in its
 
 ---
 
-## 3. Hard Security Guardrails & Zero-Risk Shadowing (`MirrorGuard`)
+## 3. Hard Security Guardrails & Guardrailed Shadowing (`MirrorGuard` & Platform `mirrorBaseline`)
 
 - **Coding Agent cannot hijack real traffic:** Set `spec.script.capabilities.allowProxy: false` (plus `allowReply: false`, `allowPathRewrite: false`, `allowMirror: true`, `maxMirrorsPerRequest: 2`). Both offline verification and runtime enforcement block `route.proxy(...)` and declarative `"proxy"` targets.
+- **Platform-owned mirror confidentiality policy (`SecurityPolicy.spec.mirrorBaseline` & `tenancy.mirror_policy`):** Platform operators can enforce non-weakenable mirror governance uniformly across **all** shadow paths (standard Gateway API `RequestMirror`, `RoutePolicy.spec.traffic.mirror(s)` / `rgnix.io/traffic-policy`, and RGL/declarative `mirrors`) — including destination allowlists (`allowedTargetNamespaces`, `allowedTargetServices`), mandatory credential header stripping (`mandatoryStripHeaders`, overriding tenant `allowHeaders`), query-key redaction (`redactQueryKeys`), fail-closed JSON-pointer redaction (`redactJsonPointers`), full body omission (`omitBody`), `requireHeaderAllowlist`, `requireReplacementIdentity`, and `X-Rgnix-Mirror-Classification`. Disallowed targets or policy violations fail closed with `PolicyLocked`.
 - **Fail-closed header allowlist & Secret identity substitution:** Configure `spec.traffic.mirrorGuard.allowHeaders` to forward **only** explicitly allowed headers to shadow backends (stripping `Cookie`, session tokens, and arbitrary headers by default) and `replaceHeaderFromSecret` to inject a read-only service-account credential.
 - **Strict method/path & anti-loop protection:** `allowedMethods`, `allowedPathPrefixes`, `maxBodyBytes`, `timeout`, and `allowSelfMirror: false` (dropping requests carrying `X-Rgnix-Mirror: true` or targeting the primary backend) stop write amplification and mirror loops at the proxy boundary.
 - **Cluster-scaled budgets & non-blocking isolation:** `budgetScope: cluster` automatically divides `maxQps` and `maxConcurrency` across ready Gateway replicas. Mirror tasks run asynchronously with bounded semaphores and drop mirror response bodies — slow or failing shadow candidates **never** block primary responses or leak permits.
 - **Split ConfigMaps & dual kill switches:** Separate `*-params` from `*-rgl` so SREs can set `"enabled": false` without conflicting with script edits. Platform operators can also halt all experiments immediately via `RoutePolicy.spec.traffic.experimentsDisabled: true` or Gateway annotation `rgnix.io/experiments-disabled: "true"`, which overrides `params.json`.
+
+### Shadow Traffic Confidentiality & Side-Effect Boundary
+
+Shadow mirroring is **not** zero-risk on its own — HTTP method/path restrictions and proxy headers (`X-Rgnix-Mirror-ReadOnly: true`, `X-Rgnix-Mirror-Classification`) are defense-in-depth signals and **cannot prove that a downstream shadow service is side-effect-free** (for example, a `GET` or `POST /query` handler that writes audit rows, sends notifications, calls payment APIs, or mutates shared caches). Production shadow deployments MUST pair `rgnix` guardrails with:
+
+1. **Independent downstream read-only credentials:** Grant shadow workloads strictly read-only DB/IAM permissions (or inject a dedicated read-only service credential via `replaceHeaderFromSecret`) and disable outbound webhooks/queues/billing side effects in shadow pods.
+2. **Segregated shadow storage & queues:** Point shadow workloads at isolated databases, read replicas, or sandbox topics rather than production mutating stores.
+3. **Explicit data-classification & retention governance:** Use platform `mirrorBaseline` / `tenancy.mirror_policy` (`mandatoryStripHeaders`, `redactQueryKeys`, `redactJsonPointers`, `omitBody`, `allowedTargetNamespaces`/`allowedTargetServices`) so raw production credentials and PII do not cross trust boundaries into lower-trust experiment environments, and enforce retention/audit policies on shadow logs and traces.
 
 See the full runnable Kubernetes manifest (including least-privilege Coding Agent RBAC `Role`) in [`examples/agent-experiment-gateway.yaml`](../examples/agent-experiment-gateway.yaml).
 

@@ -21,7 +21,7 @@ Shared Gateway API + rgnix CRD RBAC rules (used in ClusterRole, watchNamespaces 
 
 {{/*
 Minimal RBAC rules for multi-Gateway auto-provisioning operator mode.
-Strictly scoped to Gateway reconciliation and Deployment/Service provisioning (no Secrets/ConfigMaps/Routes).
+Strictly scoped to Gateway/GatewayProxyConfig reconciliation and Deployment/Service/PDB/HPA provisioning (no Secrets/ConfigMaps/Routes).
 */}}
 {{- define "rgnix.operatorRbacRules" -}}
 - apiGroups: [gateway.networking.k8s.io]
@@ -30,11 +30,20 @@ Strictly scoped to Gateway reconciliation and Deployment/Service provisioning (n
 - apiGroups: [gateway.networking.k8s.io]
   resources: [gateways/status]
   verbs: [get, patch]
+- apiGroups: [rgnix.io]
+  resources: [gatewayproxyconfigs]
+  verbs: [get, list, watch]
 - apiGroups: [apps]
   resources: [deployments]
   verbs: [get, list, watch, create, update, patch, delete]
 - apiGroups: [""]
   resources: [services]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [policy]
+  resources: [poddisruptionbudgets]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [autoscaling]
+  resources: [horizontalpodautoscalers]
   verbs: [get, list, watch, create, update, patch, delete]
 {{- end -}}
 
