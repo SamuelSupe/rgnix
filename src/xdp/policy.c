@@ -179,13 +179,16 @@ static __always_inline int is_encap_outer_proto(const struct packet *p, const st
     }
     return 0;
 }
-static __always_inline int is_encap_outer_frag(const struct packet *p, const struct settings *cfg) {
-    if (!p->fragmented || p->encapsulated || !cfg->encap_mode) return 0;
+static __always_inline int is_encap_outer_tunnel_proto(const struct packet *p, const struct settings *cfg) {
+    if (p->encapsulated || !cfg->encap_mode) return 0;
     if (p->version == 6 && is_ipv6_ext_hdr(p->protocol)) return 1;
     if (cfg->encap_mode == 1) return p->protocol == 4 || p->protocol == 41;
     if (cfg->encap_mode == 2) return p->protocol == 47;
     if (cfg->encap_mode == 3) return p->protocol == 17;
     return 0;
+}
+static __always_inline int is_encap_outer_frag(const struct packet *p, const struct settings *cfg) {
+    return p->fragmented && is_encap_outer_tunnel_proto(p, cfg);
 }
 static __noinline int in_protocol_scope(struct packet *p, const struct settings *cfg) {
     if (!cfg->protocol_count) return 1;

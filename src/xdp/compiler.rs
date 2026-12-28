@@ -1578,6 +1578,32 @@ static void build_v6_frag(u8 *b, u8 next_hdr, const u8 dst[16]) {{
     b[56] = 0x00; b[57] = 0x01; // offset=0, M=1 (real fragment)
 }}
 
+static void build_v6_dbl_atomic_frag(u8 *b, u8 inner_proto, const u8 dst[16]) {{
+    memset(b, 0, 14 + 40 + 16 + 24);
+    b[12] = 0x86; b[13] = 0xdd;
+    b[14] = 0x60;
+    b[19] = 16 + 24;
+    b[20] = 44; // Fragment #1 (offset=0, M=0)
+    b[22] = 0x20; b[23] = 0x01;
+    memcpy(b + 38, dst, 16);
+    b[54] = 44; // Fragment #2 (offset=0, M=0) -> triggers parsed == -1
+    b[62] = inner_proto;
+}}
+
+static void build_v6_long_destopt(u8 *b, u8 next_proto, const u8 dst[16]) {{
+    // 520-byte Destination Options header (hdrlen=64 -> (64+1)*8 = 520), outer l4_off = 54 + 520 = 574 > 512
+    memset(b, 0, 14 + 40 + 520 + 24);
+    b[12] = 0x86; b[13] = 0xdd;
+    b[14] = 0x60;
+    u16 plen = 520 + 24;
+    b[18] = (u8)(plen >> 8); b[19] = (u8)(plen & 0xff);
+    b[20] = 60; // Destination Options
+    b[22] = 0x20; b[23] = 0x01;
+    memcpy(b + 38, dst, 16);
+    b[54] = next_proto;
+    b[55] = 64;
+}}
+
 static void build_vxlan_tcp(u8 *b, const u8 outer_dst[4], const u8 inner_dst[4]) {{
     memset(b, 0, 14 + 20 + 8 + 8 + 14 + 20 + 20);
     u16 udp_len = 8 + 8 + 14 + 20 + 20;
@@ -1683,6 +1709,58 @@ int main(void) {{
     assert(run_pkt(vxlan_vip, sizeof(vxlan_vip)) == 1);
     build_vxlan_tcp(vxlan_other, UNDERLAY4, NON_VIP4);
     assert(run_pkt(vxlan_other, sizeof(vxlan_other)) == 2);
+
+    // 7. Outer IPv6 ext-hdr evasion (double atomic frag & l4_off>512 DestOpt) to underlay
+    //    under encap_mode != 0 + scope.destinations=[VIP] + scope.protocols=[6] + unsupported=1 (drop):
+    //    MUST drop as unsupported (rule 3), NOT scope_bypass on destination or protocol!
+    u8 v6_dbl[14 + 40 + 16 + 24];
+    u8 v6_long[14 + 40 + 520 + 24];
+    g_cfg.unsupported = 1;
+    g_cfg.fragments = 0; // independent of fragments setting
+
+    // VXLAN (encap_mode=3): double atomic frag & l4_off>512 UDP(17) drop; l4_off>512 ICMPv6(58)/GRE(47) scope_bypass.
+    g_cfg.encap_mode = 3;
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v6_dbl_atomic_frag(v6_dbl, 17, UNDERLAY6);
+    assert(run_pkt(v6_dbl, sizeof(v6_dbl)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 1);
+
+    build_v6_long_destopt(v6_long, 17, UNDERLAY6);
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 2);
+
+    build_v6_long_destopt(v6_long, 58, UNDERLAY6); // ICMPv6 to underlay -> scope_bypass
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 2);
+    build_v6_long_destopt(v6_long, 47, UNDERLAY6); // GRE under VXLAN mode -> scope_bypass
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 2);
+
+    // GRE (encap_mode=2): double atomic frag & l4_off>512 GRE(47) drop; l4_off>512 UDP(17) scope_bypass.
+    g_cfg.encap_mode = 2;
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v6_dbl_atomic_frag(v6_dbl, 47, UNDERLAY6);
+    assert(run_pkt(v6_dbl, sizeof(v6_dbl)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 1);
+
+    build_v6_long_destopt(v6_long, 47, UNDERLAY6);
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 2);
+
+    build_v6_long_destopt(v6_long, 17, UNDERLAY6);
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 2);
+
+    // IPIP (encap_mode=1): l4_off>512 proto 4 & 41 drop; unsupported=2 (pass) honors pass.
+    g_cfg.encap_mode = 1;
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v6_long_destopt(v6_long, 4, UNDERLAY6);
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 1);
+
+    build_v6_long_destopt(v6_long, 41, UNDERLAY6);
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 2);
+
+    g_cfg.unsupported = 2;
+    assert(run_pkt(v6_long, sizeof(v6_long)) == 2);
 
     printf("OUTER_ENCAP_FRAGMENT_REGRESSION_PASSED\n");
     return 0;

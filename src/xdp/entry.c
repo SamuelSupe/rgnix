@@ -209,10 +209,14 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
 #else
     int destination = 1;
 #endif
+    int ipv6_ext_evasion = (parsed < 0 && packet.version == 6
+        && (is_ipv6_ext_hdr(packet.protocol) || packet.l4_off > 512));
     int outer_encap_frag_drop = (parsed > 0 && cfg->fragments == 1 && is_encap_outer_frag(&packet, cfg));
-    if (!outer_encap_frag_drop && (!destination || !in_destination_scope(&packet, cfg))) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
+    int outer_encap_evasion_drop = (ipv6_ext_evasion && cfg->unsupported == 1 && is_encap_outer_tunnel_proto(&packet, cfg));
+    int outer_encap_drop = outer_encap_frag_drop || outer_encap_evasion_drop;
+    if (!outer_encap_drop && (!destination || !in_destination_scope(&packet, cfg))) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
     if (parsed == 2) { count(5); count(0); record_rule(1, 0, &packet); return 2; }
-    if (!outer_encap_frag_drop && packet.version && cfg->dynamic_bans_enabled && in_dynamic_ban(&packet)) {
+    if (!outer_encap_drop && packet.version && cfg->dynamic_bans_enabled && in_dynamic_ban(&packet)) {
         count(13);
         packet.reason = 8;
         if (cfg->observe) {
@@ -226,13 +230,11 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         record_rule(7, 1, &packet);
         return 1;
     }
-    int ipv6_ext_evasion = (parsed < 0 && packet.version == 6
-        && (is_ipv6_ext_hdr(packet.protocol) || packet.l4_off > 512));
     int verdict;
     if (parsed <= 0) {
         if ((cfg->port_count && !ipv6_ext_evasion)
             || (cfg->destinations && !packet.version)
-            || (cfg->protocol_count
+            || (!outer_encap_evasion_drop && cfg->protocol_count
                 && (!packet.version
                     || (packet.protocol
                         && !is_ipv6_ext_hdr(packet.protocol)
