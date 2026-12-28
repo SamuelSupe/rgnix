@@ -103,6 +103,7 @@ nav:
       - Log rotation: log-rotation.md
   - Performance & validation:
       - Production readiness: production-readiness.md
+      - v2.3.1 vs. NGINX: validation-rgnix-2.3.1-nginx-2026-12-28.md
       - v1.0.0 vs. NGINX: validation-rgnix-1.0-nginx-2026-12-08.md
       - Performance & reproduction: performance.md
       - PGO builds: pgo.md

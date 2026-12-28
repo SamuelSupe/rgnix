@@ -55,6 +55,7 @@ nav:
       - 日志轮转: log-rotation.md
   - 性能与验证:
       - 生产验收: production-readiness.md
+      - v2.3.1 与 NGINX 对比: validation-rgnix-2.3.1-nginx-2026-12-28.md
       - v1.0.0 与 NGINX 对比: validation-rgnix-1.0-nginx-2026-12-08.md
       - 性能与复现: performance.md
       - PGO 构建: pgo.md
