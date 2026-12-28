@@ -386,7 +386,7 @@ impl SlotHandle {
                     let _ = slots.remove(id);
                 }
                 Some((Some(v), done))
-            } else if ms.finished {
+            } else if ms.finished && ms.events.is_empty() {
                 if !slot.submitted {
                     let _ = slots.remove(id);
                 }
@@ -454,9 +454,12 @@ impl SlotHandle {
             if copied > 0 {
                 return Some(Ok(copied));
             }
-            match ms.events.pop_front()? {
-                MultiEvent::RecvErr(0) => Some(Ok(0)),
-                MultiEvent::RecvErr(e) => Some(Err(io::Error::from_raw_os_error(e))),
+            match ms.events.front() {
+                Some(MultiEvent::RecvErr(_)) => match ms.events.pop_front().unwrap() {
+                    MultiEvent::RecvErr(0) => Some(Ok(0)),
+                    MultiEvent::RecvErr(e) => Some(Err(io::Error::from_raw_os_error(e))),
+                    _ => unreachable!(),
+                },
                 _ => None,
             }
         })

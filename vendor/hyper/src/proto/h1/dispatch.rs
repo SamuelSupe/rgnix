@@ -556,8 +556,9 @@ where
             // a client that cannot read may was well be done.
             true
         } else {
-            let write_done = self.conn.is_write_closed()
-                || (!self.dispatch.should_poll() && self.body_rx.is_none());
+            let write_done = !self.conn.has_send_file()
+                && (self.conn.is_write_closed()
+                    || (!self.dispatch.should_poll() && self.body_rx.is_none()));
             read_done && write_done
         }
     }
@@ -1082,5 +1083,398 @@ mod tests {
         // Ensure conn.write_body wasn't called with the empty chunk.
         // If it is, it will trigger an assertion.
         assert!(dispatcher.poll().is_pending());
+    }
+
+    #[cfg(all(feature = "server", feature = "rgnix-extensions", target_os = "linux"))]
+    mod sendfile_tests {
+        use super::*;
+        use crate::proto::h1::ServerTransaction;
+        use std::collections::VecDeque;
+        use std::fs::File;
+        use std::io;
+        use std::os::unix::fs::FileExt;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct TempFileGuard {
+            path: PathBuf,
+            file: Arc<File>,
+            bytes: Vec<u8>,
+        }
+
+        impl TempFileGuard {
+            fn new(len: usize, seed: usize) -> Self {
+                static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "hyper-sendfile-test-{}-{id}.bin",
+                    std::process::id()
+                ));
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| ((i.wrapping_mul(31).wrapping_add(seed)) & 0xff) as u8)
+                    .collect();
+                std::fs::write(&path, &bytes).expect("write temp file");
+                let file = Arc::new(File::open(&path).expect("open temp file"));
+                Self { path, file, bytes }
+            }
+        }
+
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+
+        struct SendFileMockIo {
+            reads: VecDeque<Option<Vec<u8>>>,
+            eof_at_end: bool,
+            written: Arc<Mutex<Vec<u8>>>,
+            max_sendfile_chunk: usize,
+            pending_on_odd_sendfile: bool,
+            sendfile_calls: usize,
+        }
+
+        impl SendFileMockIo {
+            fn new(
+                reads: Vec<Option<Vec<u8>>>,
+                eof_at_end: bool,
+                max_sendfile_chunk: usize,
+                pending_on_odd_sendfile: bool,
+            ) -> (Self, Arc<Mutex<Vec<u8>>>) {
+                let written = Arc::new(Mutex::new(Vec::new()));
+                (
+                    Self {
+                        reads: reads.into(),
+                        eof_at_end,
+                        written: Arc::clone(&written),
+                        max_sendfile_chunk,
+                        pending_on_odd_sendfile,
+                        sendfile_calls: 0,
+                    },
+                    written,
+                )
+            }
+        }
+
+        impl Read for SendFileMockIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut buf: crate::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                let eof_at_end = self.eof_at_end;
+                match self.reads.front_mut() {
+                    None if eof_at_end => Poll::Ready(Ok(())),
+                    None => Poll::Pending,
+                    Some(None) => {
+                        self.reads.pop_front();
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    Some(Some(chunk)) => {
+                        let to_copy = chunk.len().min(buf.remaining());
+                        buf.put_slice(&chunk[..to_copy]);
+                        chunk.drain(..to_copy);
+                        if chunk.is_empty() {
+                            self.reads.pop_front();
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            }
+        }
+
+        impl Write for SendFileMockIo {
+            fn poll_sendfile(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                file: &File,
+                offset: u64,
+                length: usize,
+            ) -> Poll<io::Result<usize>> {
+                self.sendfile_calls += 1;
+                if self.pending_on_odd_sendfile && self.sendfile_calls % 2 == 1 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let n = length.min(self.max_sendfile_chunk);
+                let mut tmp = vec![0u8; n];
+                file.read_exact_at(&mut tmp, offset)?;
+                self.written
+                    .lock()
+                    .expect("lock written")
+                    .extend_from_slice(&tmp);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.written
+                    .lock()
+                    .expect("lock written")
+                    .extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[derive(Clone)]
+        enum PlannedResp {
+            File(Arc<File>, u64),
+            Bytes(Bytes),
+        }
+
+        struct ScriptedService {
+            responses: Arc<Mutex<VecDeque<PlannedResp>>>,
+        }
+
+        impl crate::service::Service<Request<IncomingBody>> for ScriptedService {
+            type Response = http::Response<http_body_util::Full<Bytes>>;
+            type Error = std::convert::Infallible;
+            type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+            fn call(&self, req: Request<IncomingBody>) -> Self::Future {
+                // Intentionally drop request body immediately (like a static-file handler).
+                drop(req);
+                let next = self
+                    .responses
+                    .lock()
+                    .expect("lock responses")
+                    .pop_front()
+                    .expect("planned response");
+                let resp = match next {
+                    PlannedResp::File(file, len) => {
+                        let mut resp = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header(http::header::CONTENT_LENGTH, len.to_string())
+                            .body(http_body_util::Full::new(Bytes::new()))
+                            .expect("build sendfile response");
+                        resp.extensions_mut().insert(crate::ext::SendFile {
+                            file,
+                            offset: 0,
+                            length: len,
+                        });
+                        resp
+                    }
+                    PlannedResp::Bytes(body) => http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+                        .body(http_body_util::Full::new(body))
+                        .expect("build bytes response"),
+                };
+                std::future::ready(Ok(resp))
+            }
+        }
+
+        fn split_two_responses(wire: &[u8]) -> (&[u8], &[u8], &[u8], &[u8]) {
+            let h1_end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("first response header terminator");
+            let h1 = &wire[..h1_end + 4];
+            let h1_str = std::str::from_utf8(h1).expect("utf8 headers 1");
+            let cl1: usize = h1_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .expect("content-length 1");
+            let body1_start = h1_end + 4;
+            let body1_end = body1_start + cl1;
+            let body1 = &wire[body1_start..body1_end];
+            let rest = &wire[body1_end..];
+            let h2_end = rest
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("second response header terminator");
+            let h2 = &rest[..h2_end + 4];
+            let body2 = &rest[h2_end + 4..];
+            (h1, body1, h2, body2)
+        }
+
+        async fn run_case(
+            reads: Vec<Option<Vec<u8>>>,
+            planned: Vec<PlannedResp>,
+            flush_pipeline: bool,
+            pending_on_odd_sendfile: bool,
+        ) -> Vec<u8> {
+            let (io, written) = SendFileMockIo::new(reads, false, 65536, pending_on_odd_sendfile);
+            let mut conn = Conn::<_, Bytes, ServerTransaction>::new(io);
+            conn.disable_date_header();
+            conn.set_flush_pipeline(flush_pipeline);
+            let service = ScriptedService {
+                responses: Arc::new(Mutex::new(planned.into())),
+            };
+            let dispatcher = Dispatcher::new(Server::new(service), conn);
+            dispatcher.await.expect("dispatcher completes cleanly");
+            let out = written.lock().expect("lock written").clone();
+            out
+        }
+
+        #[tokio::test]
+        async fn sendfile_pipelined_chunked_body_does_not_splice_second_response() {
+            let file1 = TempFileGuard::new(300_000, 17);
+            let reqs = concat!(
+                "GET /file1 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "0\r\n\r\n",
+                "GET /small HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )
+            .as_bytes()
+            .to_vec();
+
+            let wire = run_case(
+                vec![Some(reqs)],
+                vec![
+                    PlannedResp::File(Arc::clone(&file1.file), file1.bytes.len() as u64),
+                    PlannedResp::Bytes(Bytes::from_static(b"hello")),
+                ],
+                false,
+                false,
+            )
+            .await;
+
+            let (h1, b1, h2, b2) = split_two_responses(&wire);
+            assert!(h1.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(b1, file1.bytes.as_slice());
+            assert!(h2.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(b2, b"hello");
+        }
+
+        #[tokio::test]
+        async fn sendfile_pipelined_second_sendfile_does_not_overwrite_first() {
+            let file1 = TempFileGuard::new(300_000, 3);
+            let file2 = TempFileGuard::new(20_000, 99);
+            let reqs = concat!(
+                "GET /file1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\n\r\n",
+                "x",
+                "GET /file2 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )
+            .as_bytes()
+            .to_vec();
+
+            let wire = run_case(
+                vec![Some(reqs)],
+                vec![
+                    PlannedResp::File(Arc::clone(&file1.file), file1.bytes.len() as u64),
+                    PlannedResp::File(Arc::clone(&file2.file), file2.bytes.len() as u64),
+                ],
+                false,
+                true,
+            )
+            .await;
+
+            let (h1, b1, h2, b2) = split_two_responses(&wire);
+            assert!(h1.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(b1, file1.bytes.as_slice());
+            assert!(h2.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(b2, file2.bytes.as_slice());
+        }
+
+        #[tokio::test]
+        async fn sendfile_pipelined_with_content_length_and_pipeline_flush() {
+            let file1 = TempFileGuard::new(300_000, 53);
+            let reqs = concat!(
+                "GET /file1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\n\r\n",
+                "x",
+                "GET /small HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )
+            .as_bytes()
+            .to_vec();
+
+            for flush_pipeline in [false, true] {
+                let wire = run_case(
+                    vec![Some(reqs.clone())],
+                    vec![
+                        PlannedResp::File(Arc::clone(&file1.file), file1.bytes.len() as u64),
+                        PlannedResp::Bytes(Bytes::from_static(b"world")),
+                    ],
+                    flush_pipeline,
+                    true,
+                )
+                .await;
+
+                let (h1, b1, h2, b2) = split_two_responses(&wire);
+                assert!(h1.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert_eq!(b1, file1.bytes.as_slice());
+                assert!(h2.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert_eq!(b2, b"world");
+            }
+        }
+
+        #[tokio::test]
+        async fn sendfile_pipeline_flush_with_zero_body_request_does_not_deadlock_or_splice() {
+            let file1 = TempFileGuard::new(300_000, 71);
+            let reqs = concat!(
+                "GET /file1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                "GET /small HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )
+            .as_bytes()
+            .to_vec();
+
+            let wire = run_case(
+                vec![Some(reqs)],
+                vec![
+                    PlannedResp::File(Arc::clone(&file1.file), file1.bytes.len() as u64),
+                    PlannedResp::Bytes(Bytes::from_static(b"after")),
+                ],
+                true,
+                false,
+            )
+            .await;
+
+            let (h1, b1, h2, b2) = split_two_responses(&wire);
+            assert!(h1.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(b1, file1.bytes.as_slice());
+            assert!(h2.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(b2, b"after");
+        }
+
+        #[tokio::test]
+        async fn sendfile_connection_close_without_shutdown_flushes_full_file() {
+            let file1 = TempFileGuard::new(300_000, 123);
+            let req = b"GET /file1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                .to_vec();
+            let (io, written) = SendFileMockIo::new(vec![Some(req)], true, 65536, true);
+            let mut conn = Conn::<_, Bytes, ServerTransaction>::new(io);
+            conn.disable_date_header();
+            conn.set_allow_half_close();
+            let service = ScriptedService {
+                responses: Arc::new(Mutex::new(
+                    vec![PlannedResp::File(
+                        Arc::clone(&file1.file),
+                        file1.bytes.len() as u64,
+                    )]
+                    .into(),
+                )),
+            };
+            let mut dispatcher = Dispatcher::new(Server::new(service), conn);
+            futures_util::future::poll_fn(|cx| dispatcher.poll_without_shutdown(cx))
+                .await
+                .expect("poll_without_shutdown completes cleanly");
+
+            let wire = written.lock().expect("lock written").clone();
+            let h_end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("header terminator");
+            assert!(wire[..h_end + 4].starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(&wire[h_end + 4..], file1.bytes.as_slice());
+        }
     }
 }

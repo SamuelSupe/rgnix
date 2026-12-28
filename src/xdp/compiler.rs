@@ -1171,4 +1171,555 @@ int main(void) {{
             "ALL_XDP_C_FORMAL_CHECKS_PASSED"
         );
     }
+
+    #[test]
+    fn xdp_ipv6_ext_evasion_enforces_dynamic_bans_unsupported_and_syncookie() {
+        let clang = Path::new("clang");
+        if !has_clang() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let packet_c = include_str!("packet.c")
+            .replace(
+                "struct xdp_md { u32 data, data_end, data_meta, ingress_ifindex, rx_queue_index, egress_ifindex; };",
+                "struct xdp_md { unsigned long data, data_end, data_meta; u32 ingress_ifindex, rx_queue_index, egress_ifindex; };",
+            )
+            .replace("#define SEC(name) __attribute__((section(name), used))", "#define SEC(name)")
+            .replace(
+                "static void *(*map_lookup)(void *, const void *) = (void *)1;",
+                "static void *host_map_lookup(void *m, const void *k);\nstatic void *(*map_lookup)(void *, const void *) = host_map_lookup;",
+            )
+            .replace(
+                "static u64 (*ktime_ns)(void) = (void *)5;",
+                "static u64 host_ktime_ns(void) { return 1000000000ULL; }\nstatic u64 (*ktime_ns)(void) = host_ktime_ns;",
+            )
+            .replace(
+                "static long (*xdp_adjust_tail)(struct xdp_md *, s32) = (void *)65;",
+                "static long host_adjust_tail(struct xdp_md *c, s32 d) { (void)c;(void)d; return -1; }\nstatic long (*xdp_adjust_tail)(struct xdp_md *, s32) = host_adjust_tail;",
+            )
+            .replace(
+                "static struct bpf_sock *(*skc_lookup_tcp)(void *, struct bpf_sock_tuple *, u32, u64, u64) = (void *)99;",
+                "static struct bpf_sock *host_skc(void *a, struct bpf_sock_tuple *b, u32 c, u64 d, u64 e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }\nstatic struct bpf_sock *(*skc_lookup_tcp)(void *, struct bpf_sock_tuple *, u32, u64, u64) = host_skc;",
+            )
+            .replace(
+                "static long (*sk_release)(void *) = (void *)86;",
+                "static long host_sk_rel(void *a) { (void)a; return 0; }\nstatic long (*sk_release)(void *) = host_sk_rel;",
+            )
+            .replace(
+                "static s64 (*tcp_raw_gen_syncookie_ipv4)(void *, void *, u32) = (void *)204;",
+                "static s64 host_gen4(void *a, void *b, u32 c) { (void)a;(void)b;(void)c; return -1; }\nstatic s64 (*tcp_raw_gen_syncookie_ipv4)(void *, void *, u32) = host_gen4;",
+            )
+            .replace(
+                "static s64 (*tcp_raw_gen_syncookie_ipv6)(void *, void *, u32) = (void *)205;",
+                "static s64 host_gen6(void *a, void *b, u32 c) { (void)a;(void)b;(void)c; return -1; }\nstatic s64 (*tcp_raw_gen_syncookie_ipv6)(void *, void *, u32) = host_gen6;",
+            )
+            .replace(
+                "static long (*tcp_raw_check_syncookie_ipv4)(void *, void *) = (void *)206;",
+                "static long host_chk4(void *a, void *b) { (void)a;(void)b; return -1; }\nstatic long (*tcp_raw_check_syncookie_ipv4)(void *, void *) = host_chk4;",
+            )
+            .replace(
+                "static long (*tcp_raw_check_syncookie_ipv6)(void *, void *) = (void *)207;",
+                "static long host_chk6(void *a, void *b) { (void)a;(void)b; return -1; }\nstatic long (*tcp_raw_check_syncookie_ipv6)(void *, void *) = host_chk6;",
+            )
+            .replace("u8 *data = (void *)(unsigned long)ctx->data;", "u8 *data = (u8 *)ctx->data;")
+            .replace("u8 *end = (void *)(unsigned long)ctx->data_end;", "u8 *end = (u8 *)ctx->data_end;")
+            .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
+            .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
+        let policy_c = include_str!("policy.c")
+            .replace(
+                "static u32 (*random_u32)(void) = (void *)7;",
+                "static u32 host_rand(void) { return 1; }\nstatic u32 (*random_u32)(void) = host_rand;",
+            )
+            .replace(
+                "static long (*ring_output)(void *, void *, u64, u64) = (void *)130;",
+                "static long host_ring(void *a, void *b, u64 c, u64 d) { (void)a;(void)b;(void)c;(void)d; return 0; }\nstatic long (*ring_output)(void *, void *, u64, u64) = host_ring;",
+            );
+        let entry_c = include_str!("entry.c")
+            .replace(
+                "u8 *data = (void *)(unsigned long)ctx->data;",
+                "u8 *data = (u8 *)ctx->data;",
+            )
+            .replace(
+                "u8 *end = (void *)(unsigned long)ctx->data_end;",
+                "u8 *end = (u8 *)ctx->data_end;",
+            )
+            .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
+            .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
+        let harness = format!(
+            r#"
+#include <stdio.h>
+#include <string.h>
+#include <assert.h>
+#define KEYED_RATES 0
+#define PER_CPU_RATES 0
+#define SYNCOOKIE_ENABLED 1
+{packet_c}
+{policy_c}
+static struct owner g_owner = {{ .magic = 0x52474e4958584433ULL, .abi_version = 3 }};
+static struct settings g_cfg = {{0}};
+static u64 g_stats[32];
+static struct rule_count g_rules[408];
+static struct syncookie_state g_sc = {{0}};
+static struct ban_value g_ban = {{ .expires = 0 }};
+static struct set_value g_vip_val = {{ .expires = 0 }};
+
+static const u8 BANNED_SRC[16] = {{ 0x20,0x01,0x0d,0xb8,0x0b,0xad,0,0,0,0,0,0,0,0,0,1 }};
+static const u8 OK_SRC[16]     = {{ 0x20,0x01,0x0d,0xb8,0x00,0x01,0,0,0,0,0,0,0,0,0,1 }};
+static const u8 VIP_DST[16]    = {{ 0x20,0x01,0x0d,0xb8,0x00,0xff,0,0,0,0,0,0,0,0,0,1 }};
+static const u8 OTHER_DST[16]  = {{ 0x20,0x01,0x0d,0xb8,0x00,0xee,0,0,0,0,0,0,0,0,0,2 }};
+
+static void *host_map_lookup(void *m, const void *k) {{
+    if (m == &rgnix_owner) return &g_owner;
+    if (m == &rgnix_config) return &g_cfg;
+    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 31];
+    if (m == &rgnix_rules) return &g_rules[*(const u32 *)k % 408];
+    if (m == &rgnix_syncookie_state) return &g_sc;
+    if (m == &rgnix_dynamic_bans) {{
+        const struct ban_key *bk = (const struct ban_key *)k;
+        if (bk->version == 6 && memcmp(bk->address, BANNED_SRC, 16) == 0) return &g_ban;
+        return 0;
+    }}
+    if (m == &rgnix_sets) {{
+        const struct set_key *sk = (const struct set_key *)k;
+        if (sk->set == 0xffffffffU && sk->version == 6 && memcmp(sk->address, VIP_DST, 16) == 0) return &g_vip_val;
+        return 0;
+    }}
+    return 0;
+}}
+static __always_inline int policy(struct packet *p, const struct settings *cfg) {{
+    (void)p; (void)cfg;
+    return 2;
+}}
+{entry_c}
+
+static int run_pkt(u8 *buf, size_t len) {{
+    struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};
+    return rgnix_xdp(&ctx);
+}}
+
+static void init_v6_hdr(u8 *b, u16 payload_len, u8 next_hdr, const u8 src[16], const u8 dst[16]) {{
+    b[12] = 0x86; b[13] = 0xdd;
+    b[14] = 0x60;
+    b[18] = (u8)(payload_len >> 8); b[19] = (u8)(payload_len & 0xff);
+    b[20] = next_hdr;
+    b[21] = 64;
+    memcpy(b + 22, src, 16);
+    memcpy(b + 38, dst, 16);
+}}
+
+static void build_double_atomic_frag(u8 *buf, const u8 src[16], const u8 dst[16]) {{
+    memset(buf, 0, 14 + 40 + 16 + 20);
+    init_v6_hdr(buf, 16 + 20, 44, src, dst);
+    buf[54] = 44; // Fragment #1 -> Next Header = Fragment #2 (offset=0, M=0)
+    buf[62] = 6;  // Fragment #2 -> Next Header = TCP (offset=0, M=0)
+    buf[70 + 2] = 0x01; buf[70 + 3] = 0xbb; // TCP dst_port 443
+    buf[70 + 12] = 0x50; buf[70 + 13] = 0x02; // SYN
+}}
+
+static void build_large_destopt_v6(u8 *buf, u8 l4_proto, const u8 src[16], const u8 dst[16]) {{
+    // 800-byte Destination Options header (hdrlen = 99 -> (99+1)*8 = 800), l4_off = 54 + 800 = 854 > 768
+    memset(buf, 0, 14 + 40 + 800 + 20);
+    init_v6_hdr(buf, 800 + 20, 60, src, dst);
+    buf[54] = l4_proto;
+    buf[55] = 99;
+    buf[54 + 800 + 2] = 0x01; buf[54 + 800 + 3] = 0xbb;
+    if (l4_proto == 6) {{
+        buf[54 + 800 + 12] = 0x50; buf[54 + 800 + 13] = 0x02;
+    }} else if (l4_proto == 17) {{
+        buf[54 + 800 + 5] = 20;
+    }}
+}}
+
+int main(void) {{
+    u8 dbl_banned[14 + 40 + 16 + 20];
+    u8 dbl_ok[14 + 40 + 16 + 20];
+    u8 dbl_other[14 + 40 + 16 + 20];
+    u8 big_tcp_banned[14 + 40 + 800 + 20];
+    u8 big_tcp_ok[14 + 40 + 800 + 20];
+    u8 big_udp_ok[14 + 40 + 800 + 20];
+    u8 nine_ext[14 + 40 + 9 * 8 + 20] = {{0}};
+    u8 vlan3[14 + 12 + 20] = {{0}};
+
+    build_double_atomic_frag(dbl_banned, BANNED_SRC, VIP_DST);
+    build_double_atomic_frag(dbl_ok, OK_SRC, VIP_DST);
+    build_double_atomic_frag(dbl_other, OK_SRC, OTHER_DST);
+    build_large_destopt_v6(big_tcp_banned, 6, BANNED_SRC, VIP_DST);
+    build_large_destopt_v6(big_tcp_ok, 6, OK_SRC, VIP_DST);
+    build_large_destopt_v6(big_udp_ok, 17, OK_SRC, VIP_DST);
+
+    init_v6_hdr(nine_ext, 9 * 8 + 20, 0, OK_SRC, VIP_DST);
+    for (int i = 0; i < 9; i++) {{
+        nine_ext[54 + i * 8] = (i == 8) ? 6 : 60;
+    }}
+    nine_ext[54 + 72 + 12] = 0x50;
+
+    vlan3[12] = 0x81; vlan3[13] = 0x00;
+    vlan3[16] = 0x81; vlan3[17] = 0x00;
+    vlan3[20] = 0x81; vlan3[21] = 0x00;
+
+    // Case 1: Dynamic bans MUST drop banned IPv6 source on double atomic frag & l4_off>768
+    // even when unsupported=2 (pass) and scope.ports=[443].
+    memset(&g_cfg, 0, sizeof(g_cfg));
+    memset(g_stats, 0, sizeof(g_stats));
+    memset(g_rules, 0, sizeof(g_rules));
+    g_cfg.destinations = 1;
+    g_cfg.port_count = 1; g_cfg.ports[0] = 443;
+    g_cfg.dynamic_bans_enabled = 1;
+    g_cfg.unsupported = 2;
+    g_cfg.malformed = 1;
+
+    assert(run_pkt(dbl_banned, sizeof(dbl_banned)) == 1);
+    assert(g_stats[13] == 1);
+    assert(g_rules[7 * 3 + 1].packets == 1);
+
+    assert(run_pkt(big_tcp_banned, sizeof(big_tcp_banned)) == 1);
+    assert(g_stats[13] == 2);
+    assert(g_rules[7 * 3 + 1].packets == 2);
+
+    // Case 2: Under scope.ports=[443] + scope.protocols=[6] + unsupported=1 (drop),
+    // IPv6 extension-header evasion to VIP MUST be dropped (not scope_bypassed!),
+    // while non-VIP IPv6, out-of-protocol-scope UDP, and non-IPv6 3-VLAN still scope_bypass.
+    memset(g_stats, 0, sizeof(g_stats));
+    memset(g_rules, 0, sizeof(g_rules));
+    g_cfg.unsupported = 1;
+    g_cfg.protocol_count = 1; g_cfg.protocols[0] = 6;
+
+    assert(run_pkt(dbl_ok, sizeof(dbl_ok)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 1);
+
+    assert(run_pkt(big_tcp_ok, sizeof(big_tcp_ok)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 2);
+
+    assert(run_pkt(nine_ext, sizeof(nine_ext)) == 1);
+    assert(g_rules[3 * 3 + 1].packets == 3);
+
+    // Out-of-protocol-scope UDP (l4_off > 768, protocol == 17 != 6) -> scope_bypass (PASS)
+    assert(run_pkt(big_udp_ok, sizeof(big_udp_ok)) == 2);
+    assert(g_rules[1 * 3 + 0].packets == 1);
+
+    // Non-VIP IPv6 double atomic frag -> destination scope_bypass (PASS)
+    assert(run_pkt(dbl_other, sizeof(dbl_other)) == 2);
+    assert(g_rules[1 * 3 + 0].packets == 2);
+
+    // Non-IPv6 L2 3-VLAN under scope.ports=[443] -> scope_bypass (PASS)
+    assert(run_pkt(vlan3, sizeof(vlan3)) == 2);
+    assert(g_rules[1 * 3 + 0].packets == 3);
+
+    // Case 3: With syncookie_enabled=1 and unsupported=2 (pass), IPv6 ext-hdr evasion
+    // (double atomic frag & l4_off>768 TCP) MUST fail closed via syncookie_reject,
+    // while l4_off>768 UDP (when protocol scope is open) is NOT falsely rejected by syncookie.
+    memset(g_stats, 0, sizeof(g_stats));
+    memset(g_rules, 0, sizeof(g_rules));
+    memset(&g_sc, 0, sizeof(g_sc));
+    g_cfg.dynamic_bans_enabled = 0;
+    g_cfg.protocol_count = 0;
+    g_cfg.unsupported = 2;
+    g_cfg.syncookie_enabled = 1;
+
+    assert(run_pkt(dbl_ok, sizeof(dbl_ok)) == 1);
+    assert(g_sc.invalid_count == 1);
+    assert(g_stats[12] == 1);
+    assert(g_rules[6 * 3 + 1].packets == 1);
+
+    assert(run_pkt(big_tcp_ok, sizeof(big_tcp_ok)) == 1);
+    assert(g_sc.invalid_count == 2);
+    assert(g_stats[12] == 2);
+    assert(g_rules[6 * 3 + 1].packets == 2);
+
+    assert(run_pkt(big_udp_ok, sizeof(big_udp_ok)) == 2);
+    assert(g_sc.invalid_count == 2);
+
+    printf("IPV6_EXT_EVASION_REGRESSION_PASSED\n");
+    return 0;
+}}
+"#
+        );
+        let c_path = dir.path().join("ipv6_ext_evasion_test.c");
+        let bin_path = dir.path().join("ipv6_ext_evasion_test");
+        std::fs::write(&c_path, harness).unwrap();
+        let compile_out = std::process::Command::new(clang)
+            .args([
+                "-O1",
+                "-Wall",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap();
+        assert!(
+            compile_out.status.success(),
+            "ipv6 ext evasion host test compile failed: {}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+        let run_out = std::process::Command::new(&bin_path).output().unwrap();
+        assert!(
+            run_out.status.success(),
+            "ipv6 ext evasion host test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "IPV6_EXT_EVASION_REGRESSION_PASSED"
+        );
+    }
+
+    #[test]
+    fn xdp_outer_encap_fragments_dropped_before_destination_scope_bypass() {
+        let clang = Path::new("clang");
+        if !has_clang() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let packet_c = include_str!("packet.c")
+            .replace(
+                "struct xdp_md { u32 data, data_end, data_meta, ingress_ifindex, rx_queue_index, egress_ifindex; };",
+                "struct xdp_md { unsigned long data, data_end, data_meta; u32 ingress_ifindex, rx_queue_index, egress_ifindex; };",
+            )
+            .replace("#define SEC(name) __attribute__((section(name), used))", "#define SEC(name)")
+            .replace(
+                "static void *(*map_lookup)(void *, const void *) = (void *)1;",
+                "static void *host_map_lookup(void *m, const void *k);\nstatic void *(*map_lookup)(void *, const void *) = host_map_lookup;",
+            )
+            .replace(
+                "static u64 (*ktime_ns)(void) = (void *)5;",
+                "static u64 host_ktime_ns(void) { return 1000000000ULL; }\nstatic u64 (*ktime_ns)(void) = host_ktime_ns;",
+            )
+            .replace("u8 *data = (void *)(unsigned long)ctx->data;", "u8 *data = (u8 *)ctx->data;")
+            .replace("u8 *end = (void *)(unsigned long)ctx->data_end;", "u8 *end = (u8 *)ctx->data_end;")
+            .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
+            .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
+        let policy_c = include_str!("policy.c")
+            .replace(
+                "static u32 (*random_u32)(void) = (void *)7;",
+                "static u32 host_rand(void) { return 1; }\nstatic u32 (*random_u32)(void) = host_rand;",
+            )
+            .replace(
+                "static long (*ring_output)(void *, void *, u64, u64) = (void *)130;",
+                "static long host_ring(void *a, void *b, u64 c, u64 d) { (void)a;(void)b;(void)c;(void)d; return 0; }\nstatic long (*ring_output)(void *, void *, u64, u64) = host_ring;",
+            );
+        let entry_c = include_str!("entry.c")
+            .replace(
+                "u8 *data = (void *)(unsigned long)ctx->data;",
+                "u8 *data = (u8 *)ctx->data;",
+            )
+            .replace(
+                "u8 *end = (void *)(unsigned long)ctx->data_end;",
+                "u8 *end = (u8 *)ctx->data_end;",
+            );
+        let harness = format!(
+            r#"
+#include <stdio.h>
+#include <string.h>
+#include <assert.h>
+#define KEYED_RATES 0
+#define PER_CPU_RATES 0
+{packet_c}
+{policy_c}
+static struct owner g_owner = {{ .magic = 0x52474e4958584433ULL, .abi_version = 3 }};
+static struct settings g_cfg = {{0}};
+static u64 g_stats[32];
+static struct rule_count g_rules[408];
+static struct set_value g_vip_val = {{ .expires = 0 }};
+
+static const u8 VIP4[4]       = {{ 198, 51, 100, 10 }};
+static const u8 NON_VIP4[4]   = {{ 198, 51, 100, 99 }};
+static const u8 UNDERLAY4[4]  = {{ 10, 0, 0, 1 }};
+static const u8 UNDERLAY6[16] = {{ 0x20,0x01,0x0d,0xb8,0x00,0x10,0,0,0,0,0,0,0,0,0,1 }};
+
+static void *host_map_lookup(void *m, const void *k) {{
+    if (m == &rgnix_owner) return &g_owner;
+    if (m == &rgnix_config) return &g_cfg;
+    if (m == &rgnix_stats) return &g_stats[*(const u32 *)k & 31];
+    if (m == &rgnix_rules) return &g_rules[*(const u32 *)k % 408];
+    if (m == &rgnix_sets) {{
+        const struct set_key *sk = (const struct set_key *)k;
+        if (sk->set == 0xffffffffU && sk->version == 4 && memcmp(sk->address, VIP4, 4) == 0) return &g_vip_val;
+        return 0;
+    }}
+    return 0;
+}}
+// Default-drop policy for in-scope packets.
+static __always_inline int policy(struct packet *p, const struct settings *cfg) {{
+    (void)p; (void)cfg;
+    return 1;
+}}
+{entry_c}
+
+static int run_pkt(u8 *buf, size_t len) {{
+    struct xdp_md ctx = {{ .data = (unsigned long)buf, .data_end = (unsigned long)(buf + len) }};
+    return rgnix_xdp(&ctx);
+}}
+
+static void build_v4_frag(u8 *b, u8 proto, u16 flags_frag, const u8 dst[4]) {{
+    memset(b, 0, 14 + 20 + 24);
+    b[12] = 0x08; b[13] = 0x00;
+    b[14] = 0x45;
+    b[17] = 44; // total len = 20 + 24
+    b[20] = (u8)(flags_frag >> 8); b[21] = (u8)(flags_frag & 0xff);
+    b[23] = proto;
+    b[26] = 10; b[27] = 0; b[28] = 0; b[29] = 2; // outer src
+    memcpy(b + 30, dst, 4);
+}}
+
+static void build_v6_frag(u8 *b, u8 next_hdr, const u8 dst[16]) {{
+    memset(b, 0, 14 + 40 + 8 + 24);
+    b[12] = 0x86; b[13] = 0xdd;
+    b[14] = 0x60;
+    b[19] = 8 + 24;
+    b[20] = 44; // Fragment header
+    b[22] = 0x20; b[23] = 0x01; // src
+    memcpy(b + 38, dst, 16);
+    b[54] = next_hdr;
+    b[56] = 0x00; b[57] = 0x01; // offset=0, M=1 (real fragment)
+}}
+
+static void build_vxlan_tcp(u8 *b, const u8 outer_dst[4], const u8 inner_dst[4]) {{
+    memset(b, 0, 14 + 20 + 8 + 8 + 14 + 20 + 20);
+    u16 udp_len = 8 + 8 + 14 + 20 + 20;
+    u16 ip_tot = 20 + udp_len;
+    b[12] = 0x08; b[13] = 0x00;
+    b[14] = 0x45; b[16] = (u8)(ip_tot >> 8); b[17] = (u8)(ip_tot & 0xff); b[23] = 17;
+    memcpy(b + 30, outer_dst, 4);
+    b[36] = 4789 >> 8; b[37] = 4789 & 0xff;
+    b[38] = (u8)(udp_len >> 8); b[39] = (u8)(udp_len & 0xff);
+    b[42] = 0x08; // VXLAN I flag
+    b[42 + 8 + 12] = 0x08; b[42 + 8 + 13] = 0x00; // inner IPv4
+    b[42 + 8 + 14] = 0x45; b[42 + 8 + 17] = 40; b[42 + 8 + 23] = 6;
+    memcpy(b + 42 + 8 + 30, inner_dst, 4);
+    b[42 + 8 + 37] = 80;
+    b[42 + 8 + 46] = 0x50;
+}}
+
+int main(void) {{
+    u8 pkt4[14 + 20 + 24];
+    u8 pkt6[14 + 40 + 8 + 24];
+    u8 vxlan_vip[14 + 20 + 8 + 8 + 14 + 20 + 20];
+    u8 vxlan_other[14 + 20 + 8 + 8 + 14 + 20 + 20];
+
+    memset(&g_cfg, 0, sizeof(g_cfg));
+    g_cfg.destinations = 1;        // inner VIP 198.51.100.10 only
+    g_cfg.protocol_count = 1;
+    g_cfg.protocols[0] = 6;        // inner TCP only
+    g_cfg.fragments = 1;           // drop fragments
+    g_cfg.vxlan_port = 4789;
+
+    // 1. IPIP (encap_mode=1): outer fragmented proto 4 & proto 41 to underlay MUST drop;
+    //    outer fragmented ICMP (proto 1) to underlay MUST scope_bypass (PASS).
+    g_cfg.encap_mode = 1;
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v4_frag(pkt4, 4, 0x2000, UNDERLAY4);  // MF=1, off=0
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 1);
+
+    build_v4_frag(pkt4, 41, 0x0008, UNDERLAY4); // off=64 bytes
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 2);
+
+    build_v4_frag(pkt4, 1, 0x2000, UNDERLAY4);  // ICMP to underlay
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+
+    // 2. GRE (encap_mode=2): outer fragmented proto 47 & IPv6 frag+ext-hdr to underlay MUST drop;
+    //    outer fragmented ICMP to underlay MUST scope_bypass.
+    g_cfg.encap_mode = 2;
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v4_frag(pkt4, 47, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 1);
+
+    build_v6_frag(pkt6, 60, UNDERLAY6); // IPv6 frag -> DestOpt (could hide GRE)
+    assert(run_pkt(pkt6, sizeof(pkt6)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 2);
+
+    build_v4_frag(pkt4, 1, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+
+    // 3. VXLAN (encap_mode=3): outer fragmented UDP (MF=1 first frag, non-first frag, IPv6 UDP frag)
+    //    to underlay MUST drop even with scope.protocols=[6];
+    //    non-tunnel fragments (ICMP/TCP/GRE) to underlay MUST scope_bypass.
+    g_cfg.encap_mode = 3;
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v4_frag(pkt4, 17, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 1);
+
+    build_v4_frag(pkt4, 17, 0x0008, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 2);
+
+    build_v6_frag(pkt6, 17, UNDERLAY6);
+    assert(run_pkt(pkt6, sizeof(pkt6)) == 1);
+    assert(g_rules[4 * 3 + 1].packets == 3);
+
+    build_v4_frag(pkt4, 1, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+    build_v4_frag(pkt4, 6, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+    build_v4_frag(pkt4, 47, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+
+    // 4. Observe mode honors cfg.observe on outer-fragmented VXLAN (PASS + rule 4 observe).
+    g_cfg.observe = 1;
+    memset(g_stats, 0, sizeof(g_stats));
+    memset(g_rules, 0, sizeof(g_rules));
+    build_v4_frag(pkt4, 17, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+    assert(g_stats[4] == 1);
+    assert(g_rules[4 * 3 + 2].packets == 1);
+    g_cfg.observe = 0;
+
+    // 5. fragments=2 (pass) allows outer-fragmented VXLAN to pass.
+    g_cfg.fragments = 2;
+    build_v4_frag(pkt4, 17, 0x2000, UNDERLAY4);
+    assert(run_pkt(pkt4, sizeof(pkt4)) == 2);
+    g_cfg.fragments = 1;
+
+    // 6. Unfragmented VXLAN still decapsulates and applies inner VIP destination scope!
+    build_vxlan_tcp(vxlan_vip, UNDERLAY4, VIP4);
+    assert(run_pkt(vxlan_vip, sizeof(vxlan_vip)) == 1);
+    build_vxlan_tcp(vxlan_other, UNDERLAY4, NON_VIP4);
+    assert(run_pkt(vxlan_other, sizeof(vxlan_other)) == 2);
+
+    printf("OUTER_ENCAP_FRAGMENT_REGRESSION_PASSED\n");
+    return 0;
+}}
+"#
+        );
+        let c_path = dir.path().join("outer_encap_frag_test.c");
+        let bin_path = dir.path().join("outer_encap_frag_test");
+        std::fs::write(&c_path, harness).unwrap();
+        let compile_out = std::process::Command::new(clang)
+            .args([
+                "-O1",
+                "-Wall",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap();
+        assert!(
+            compile_out.status.success(),
+            "outer encap frag host test compile failed: {}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+        let run_out = std::process::Command::new(&bin_path).output().unwrap();
+        assert!(
+            run_out.status.success(),
+            "outer encap frag host test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "OUTER_ENCAP_FRAGMENT_REGRESSION_PASSED"
+        );
+    }
 }

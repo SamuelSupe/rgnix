@@ -171,7 +171,11 @@ where
     }
 
     pub(crate) fn is_write_closed(&self) -> bool {
-        self.state.is_write_closed()
+        self.state.is_write_closed() && !self.io.has_send_file()
+    }
+
+    pub(crate) fn has_send_file(&self) -> bool {
+        self.io.has_send_file()
     }
 
     pub(crate) fn can_read_head(&self) -> bool {
@@ -615,6 +619,9 @@ where
     }
 
     fn try_keep_alive(&mut self, cx: &mut Context<'_>) {
+        if self.io.has_send_file() {
+            return;
+        }
         self.state.try_keep_alive::<T>();
         self.maybe_notify(cx);
     }

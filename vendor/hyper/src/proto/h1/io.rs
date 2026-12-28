@@ -143,8 +143,9 @@ where
     /// Reasons we can't:
     /// - The write buf is in queue mode, and some of the past body is still
     ///   needing to be flushed.
+    /// - A pending sendfile transfer has not finished flushing yet.
     pub(crate) fn can_headers_buf(&self) -> bool {
-        !self.write_buf.queue.has_remaining()
+        !self.write_buf.queue.has_remaining() && !self.has_send_file()
     }
 
     pub(crate) fn headers_buf(&mut self) -> &mut Vec<u8> {
@@ -169,12 +170,16 @@ where
 
     #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
     pub(crate) fn send_file(&mut self, file: crate::ext::SendFile) {
+        debug_assert!(
+            self.send_file.is_none(),
+            "send_file overwritten while previous transfer is still active"
+        );
         self.send_file = Some(file);
         self.needs_io_flush = true;
     }
 
     #[inline]
-    fn has_send_file(&self) -> bool {
+    pub(crate) fn has_send_file(&self) -> bool {
         #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]
         {
             self.send_file.is_some()
@@ -360,7 +365,7 @@ where
     }
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.flush_pipeline && !self.read_buf.is_empty() {
+        if self.flush_pipeline && !self.read_buf.is_empty() && !self.has_send_file() {
             Poll::Ready(Ok(()))
         } else if self.write_buf.remaining() == 0 {
             if self.needs_io_flush || self.has_send_file() {
