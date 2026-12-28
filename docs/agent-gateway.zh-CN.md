@@ -97,6 +97,21 @@
 | `rgnix_verify_rgl` | `rgnix rgl verify [route.rgl] --contract <json> --params <json> --fuzz 100` | 一键执行严格空安全、能力与 TTL/预热校验、单测、100 组边界 Fuzz + Fuel 统计、语料决策 Diff，并返回确定性 `sha256` 摘要 |
 | `rgnix_wait_ready` | `rgnix rgl wait --k8s-namespace <ns> --route-policy <name> --expected-sha256 <sha>` | 通过 `RoutePolicy.status`（`observedScriptDigest` / `observedParamsDigest` + `readyReplicas`）等待多副本收敛；遇 `Accepted=False` 或 `rollbackActive: true` 立即快速失败 |
 
+### 服务端 MCP 固定边界（`v2.2.1+`）
+
+为防止默认只读模式下通过工具参数触发 SSRF、任意本地文件读取或 Bearer Token 外泄，`rgnix mcp` 支持并强制执行服务端固定策略（CLI 参数或环境变量）：
+
+```sh
+rgnix mcp \
+  --admin-url https://127.0.0.1:9090 \          # 或 RGNIX_MCP_ADMIN_URL
+  --admin-token-file /etc/rgnix/admin.token \   # 或 RGNIX_MCP_ADMIN_TOKEN_FILE
+  --admin-ca-file /etc/rgnix/admin-ca.pem \     # 或 RGNIX_MCP_ADMIN_CA_FILE
+  --read-root /etc/rgnix/policies               # 或 RGNIX_MCP_READ_ROOT
+```
+
+- **Admin API 固定（fail-closed）：** 访问管理端 API 的工具会拒绝未固定或与服务端不匹配的 `admin_url`、`token_file` 与 `ca_file` 参数，并禁用环境变量代理（`.no_proxy()`）。
+- **符号链接安全读根目录收敛：** 涉及本地文件路径的工具参数（如清单、契约、脚本、参数或语料文件）必须落在 `--read-root`（`RGNIX_MCP_READ_ROOT`）目录下；内联 YAML/JSON/RGL 载荷无需配置 `--read-root` 仍可直接使用。
+
 ### 便携 AI Agent 插件（`rgnix-traffic-experiment`）
 
 MCP 提供确定性的“手”，配套英文 SOP Skill（`rgnix-traffic-experiment`）固化 6 步 AutoLoop 流程纪律、观测云配对查询约定（`rgnix.pair_id`、`rgnix.warmup != "true"`、防共享存储热缓存偏差提示）以及常见诊断码自愈表：

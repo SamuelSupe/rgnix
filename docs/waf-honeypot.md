@@ -6,11 +6,11 @@
 
 ## Architecture & defense lifecycle
 
-1. **Zero-allocation SIMD clean-traffic prefilter:** On aarch64 (NEON) and x86-64, clean requests without suspicious bytes, digrams, or scanner User-Agents bypass full normalization, regexes, and lexers entirely (~59–61 ns/op for clean API `GET`, ~131 ns/op for 512 B JSON `POST`). Any field exceeding `8 KiB` automatically falls back to the full slow path so oversized padding cannot bypass detection.
+1. **Zero-allocation SIMD clean-traffic prefilter:** On aarch64 (NEON) and x86-64, clean requests without suspicious bytes, digrams, or scanner User-Agents bypass full normalization, regexes, and lexers entirely (~59–61 ns/op for clean API `GET`, ~131 ns/op for 512 B JSON `POST`). Any field exceeding `8 KiB` automatically falls back to overlapping 8 KiB / 512 B sliding-window inspection (bounded by a 768 KiB total budget), and non-`identity` `Content-Encoding` (`gzip`/`deflate`/`br`/`zstd`) runs bounded decompression with 32× bomb-ratio protection (`WAF-PROTO-001`) so padding or compressed bodies cannot bypass detection.
 2. **Bounded linear-time anti-evasion normalizer & OWASP Top 10 engine:** Runs 2-pass bounded percent decoding, HTML entity decoding (named + numeric + zero-padded), null-byte stripping, SQL inline-comment folding (including arbitrary non-empty `/*...*/` splits), stack-only SQLi lexical fingerprinting, zero-allocation XSS scanning (including backtick/vertical-tab separators and `data:text/javascript`), and 8 linear-time OWASP rulesets (`sqli`, `xss`, `path-traversal`, `rce`, `ssrf`, `java-rce`, `xxe-ssti`, `scanner`), plus JSON key/depth (`PL2`), `multipart/form-data` text fields & dangerous upload filenames (`WAF-UPLOAD-001`), form-urlencoded keys, and gRPC binary body skipping.
 3. **Active deception & cache/tunnel isolation:** Built-in decoy packs (`cloud-creds`, `k8s-secrets`, `git-devops`, `cms-admin`, `api-swagger`), custom decoys (inline or `ConfigMap` `bodyConfigMapRef`), stateless HMAC-SHA256 signed **canary cookie tripwires** (`cnry_<ts>_<nonce>_<mac>`) that track attackers across proxy/IP hops, independent-budget async **tarpits** (`TarpitBudget` with per-IP and global caps), and transparent **honeypot backend diversion**. Trapped traffic diverted to a honeypot **never** reads, populates, or invalidates the shared production HTTP cache, **never** opens raw `CONNECT`/`WebSocket` tunnels to the honeypot, and **never** contaminates canary rollout error budgets (`ctx.defense_exempt`).
 4. **Dual-scope TTL taint table & multi-replica UDP gossip:** Bounded 64-shard TTL taint table with lock-free atomic filters (`gateway`-shared by default, optional `route`-isolated with Gateway inheritance), NAT-friendly composite keys (`ip`, `ip_ua`, `ip_header`, `cookie`) + `noXdpBanCidrs`, response-phase taint feedback (404 scan & 401/403 auth brute-force bursts), and authenticated HMAC-SHA256 UDP gossip (`--defense-gossip-bind`, `--defense-gossip-secret-file`) with per-source/global flood rate-limiting.
-5. **Independent `SecurityPolicy` CRD & SecOps guardrails:** Owned by platform security teams separately from developer `HTTPRoute`/`RoutePolicy` resources (`rgnix.io/v1beta1`, kind `SecurityPolicy`). Gateway baselines with `locked: true` enforce strict non-weakening merges across mode, rulesets, thresholds, exclusions, taint TTL/key mode, forensics, and honeypot targets.
+5. **Independent `SecurityPolicy` CRD & SecOps guardrails:** Owned by platform security teams separately from developer `HTTPRoute`/`RoutePolicy` resources (`rgnix.io/v1beta1`, kind `SecurityPolicy`). Gateway baselines with `locked: true` enforce strict non-weakening merges across mode, rulesets, thresholds, exclusions, taint TTL/key mode, forensics, and honeypot targets. Under `locked: true`, enabling `taint.xdpBan.enabled: true` forbids child routes from switching to `taint.scope: route`, and permitted route taint isolation on a Gateway-scoped baseline enforces `inheritGatewayTaint: true`.
 
 ---
 
@@ -42,7 +42,7 @@ spec:
   mode: enforce
   locked: true
   allowRouteExclusions: true
-  allowRouteTaintIsolation: true
+  allowRouteTaintIsolation: false # Locked xdpBan.enabled: true disallows child taint.scope: route
   taint:
     enabled: true
     scope: gateway
@@ -100,7 +100,7 @@ spec:
   forensic:
     otlpEnabled: true
     maxEventsPerSecond: 100
-    maxBodyPreviewBytes: 2048
+    maxBodyPreviewBytes: 2048 # Opt-in (default: 0); redacted unless captureCredentials: true
     captureHeaders: true
 ```
 
@@ -202,7 +202,7 @@ Without `--report-replicas`, the Gateway can confirm only its own publication. F
 
 ### MCP tools & `rgnix-waf-defense` Agent Plugin
 
-`rgnix mcp` exposes 5 read-only tools by default and 4 write tools only when explicitly opt-in (`--enable-defense-write`):
+`rgnix mcp` exposes 5 read-only tools by default and 4 write tools only when explicitly opt-in (`--enable-defense-write`). As of `v2.2.1`, Admin API tools fail closed unless pinned on the server via `--admin-url` (`RGNIX_MCP_ADMIN_URL`), `--admin-token-file` (`RGNIX_MCP_ADMIN_TOKEN_FILE`), and optional `--admin-ca-file` (`RGNIX_MCP_ADMIN_CA_FILE`), and local file reads require symlink-safe containment under `--read-root` (`RGNIX_MCP_READ_ROOT`) or an exact match in `--allowed-defense-files` (inline YAML/JSON payloads always work). `rgnix_defense_rollback` with `emergency_observe: true` requires `--allow-downgrade`, and K8s write tools check namespace allowlists before reading live cluster objects:
 
 | Tool | Access | Purpose |
 | :--- | :--- | :--- |
@@ -225,5 +225,5 @@ Install the portable [`rgnix-waf-defense`](../.agents/plugins/rgnix-waf-defense/
 - **Prometheus metrics:** 10 low-cardinality `rgnix_defense_*` metrics documented in [Operational metrics](metrics.md) (evaluations, rule hits, eval latency histogram, taint entries, taint evictions, tarpit active/overflow, honeypot fallback, XDP bans, forensic dropped, gossip packets, response feedback).
 - **Helm `PrometheusRule`:** Enable built-in WAF/honeypot alerts (`RgnixDefenseBlockSpike`, `RgnixDefenseHoneypotFallbackActive`, `RgnixDefenseXdpBanStorm`, `RgnixDefenseGossipInvalidPackets`, etc.) with `--set metrics.defensePrometheusRule.enabled=true`.
 - **Grafana dashboard:** Import [`charts/rgnix/dashboards/defense-waf-honeypot.json`](../charts/rgnix/dashboards/defense-waf-honeypot.json) directly into Grafana.
-- **Forensic OTLP logs & in-memory ring:** Automatically redacts sensitive headers (`authorization`, `cookie`, `token`, `secret`, `api-key`, `password`, etc.) and sensitive query parameters (`access_token`, `api_key`, `password`, `secret`, `jwt`) unless a decoy explicitly opts into `captureCredentials: true`.
+- **Forensic OTLP logs & in-memory ring:** `forensic.maxBodyPreviewBytes` defaults to **`0` (opt-in)** so request bodies are not persisted unless explicitly enabled (`1..=8192`). Automatically redacts sensitive headers (`authorization`, `cookie`, `token`, `secret`, `api-key`, `password`, etc.), two-pass percent-decoded query parameter keys (`access_token`, `api_key`, `password`, `secret`, `jwt`), JSON/form/multipart/raw body previews, and sensitive rule-hit samples unless a decoy explicitly opts into `captureCredentials: true`.
 - **XDP dynamic kernel ban & unban:** Pair with [XDP packet policies](xdp.md) via `--ebpf-ban-socket` to hand off `Gateway`-scoped L3 bans to eBPF XDP and immediately release them on `rgnix defense taint clear`.

@@ -6,7 +6,7 @@ This guide covers **rgnix 2.2** with the **Gateway API v1.6.1 standard CRDs** (a
 
 rgnix supports two Kubernetes Gateway deployment models:
 
-1. **Multi-Gateway Auto-Provisioning Operator (`rgnix operator` / Helm `mode=operator`):** Watches `GatewayClass` and `Gateway` objects (cluster-wide or scoped via `--watch-namespace`), exposes `:9090/healthz` and `/readyz`, automatically reconciles owner-referenced per-Gateway `Deployment` and `Service` resources across HTTP/HTTPS/TLS/TCP ports, propagates `spec.infrastructure` labels/annotations while protecting controller-managed labels, and synchronizes `Gateway.status.addresses`.
+1. **Multi-Gateway Auto-Provisioning Operator (`rgnix operator` / Helm `mode=operator`):** Watches `GatewayClass` and `Gateway` objects (cluster-wide or scoped via `--watch-namespace`), exposes `:9090/healthz` and `/readyz`, automatically reconciles owner-referenced per-Gateway `Deployment` and `Service` resources across HTTP/HTTPS/TLS/TCP ports, propagates `spec.infrastructure` labels/annotations while protecting controller-managed labels, and synchronizes `Gateway.status.addresses`. Helm `mode=operator` provisions separate least-privilege `ServiceAccount`s and RBAC for the Operator (`<release>`, restricted to `GatewayClass`/`Gateway`/`Deployment`/`Service` with no `Secrets`/`ConfigMaps`/routes access) and per-Gateway data-plane Pods (`<release>-dataplane`, CLI default `rgnix-dataplane`, with no `Deployments`/`Services` write permissions), and guards `admission.enabled` webhook resources from being rendered under `mode=operator`.
 2. **Pre-provisioned single-Gateway (`rgnix gateway` / Helm `mode=gateway`):** Each rgnix deployment serves one explicitly bound `namespace/name` Gateway provisioned by Helm. Replicas independently watch resources and publish immutable snapshots, with a Lease selecting the status writer.
 
 The writer preserves other controllers' parent and ancestor entries. It keeps `lastTransitionTime` when the same controller reports an unchanged condition status for the same object, listener or reference. Reconciliation skips the status patch when all managed fields already match.
@@ -14,7 +14,7 @@ The writer preserves other controllers' parent and ancestor entries. It keeps `l
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.0 -n edge --create-namespace \
+  --version 2.2.1 -n edge --create-namespace \
   --set mode=operator --set gateway.className=rgnix
 kubectl -n edge rollout status deployment/edge
 ```

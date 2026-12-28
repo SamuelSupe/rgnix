@@ -6,11 +6,11 @@
 
 ## 核心架构与防御闭环
 
-1. **零分配 SIMD 清洁流量预过滤：** 在 aarch64（NEON）与 x86-64 上，不含可疑字符、双字节组合或扫描器 UA 的正常请求直接跳过归一化、词法器与正则集（清洁 API `GET` ~59–61 ns/op，512 B JSON `POST` ~131 ns/op）。任何超过 `8 KiB` 的字段自动回退完整慢路径，杜绝超长填充绕过。
+1. **零分配 SIMD 清洁流量预过滤：** 在 aarch64（NEON）与 x86-64 上，不含可疑字符、双字节组合或扫描器 UA 的正常请求直接跳过归一化、词法器与正则集（清洁 API `GET` ~59–61 ns/op，512 B JSON `POST` ~131 ns/op）。任何超过 `8 KiB` 的字段自动进入 8 KiB / 512 B 重叠滑窗检测（受 768 KiB 总预算保护），非 `identity` `Content-Encoding`（`gzip`/`deflate`/`br`/`zstd`）执行有界解压与 32× 抗解压炸弹比率检查（`WAF-PROTO-001`），杜绝超长填充或压缩请求体绕过。
 2. **线性时间抗绕过归一化与 OWASP Top 10 检测引擎：** 执行有界 2 轮百分号解码、HTML 实体解码（命名/数字/补零）、空字节清理、SQL 内联注释折叠（含任意非空 `/*...*/` 拆分还原）、栈分配 SQLi 词法指纹、零分配 XSS 扫描器（含反引号/垂直制表符分隔与 `data:text/javascript`）及 8 套线性时间 OWASP 规则集（`sqli`、`xss`、`path-traversal`、`rce`、`ssrf`、`java-rce`、`xxe-ssti`、`scanner`），同时支持 JSON 键名/深度超限（`PL2`）、`multipart/form-data` 文本表单字段与危险上传文件名（`WAF-UPLOAD-001`）、表单键名扫描及 `application/grpc` 二进制体自动跳过。
 3. **主动诱捕与缓存/隧道硬隔离：** 内置 5 套开箱即用诱饵包（`cloud-creds`、`k8s-secrets`、`git-devops`、`cms-admin`、`api-swagger`）、自定义内联或 `ConfigMap` 诱饵（`bodyConfigMapRef`）、跨 IP 追踪攻击者的无状态 HMAC-SHA256 **金丝雀 Cookie 绊线**（`cnry_<ts>_<nonce>_<mac>`）、独立预算异步 **Tarpit 粘滞陷阱**（`TarpitBudget` 全局与单 IP 限额）以及透明 **蜜罐后端牵引**。被牵引至蜜罐的请求**绝不**读取、写入或失效生产 HTTP 缓存，**绝不**建立 `CONNECT`/`WebSocket` 原始隧道，也**绝不**污染灰度发布错误率预算（`ctx.defense_exempt`）。
 4. **双作用域 TTL 污点表与多副本 UDP Gossip：** 有界 64 分片 TTL 污点表配套无锁原子过滤器（默认 `gateway` 全局共享，可选单 `route` 隔离并支持继承 Gateway 污点）；支持共享 NAT 友好的复合污点键（`ip`、`ip_ua`、`ip_header`、`cookie`）与 `noXdpBanCidrs`；支持响应阶段污点反馈（404 路径扫描与 401/403 鉴权爆破）；支持基于域分离 HMAC-SHA256 签名的多副本 UDP Gossip 毫秒级同步（内置按源 IP 与全局防洪泛限流）。
-5. **独立 `SecurityPolicy` CRD 与 SecOps 护栏：** 独立于研发维护的 `HTTPRoute`/`RoutePolicy`（`rgnix.io/v1beta1`，kind `SecurityPolicy`），由安全团队单独治理；Gateway 级策略开启 `locked: true` 后，严格禁止子路由在模式、规则集、阈值、豁免、污点 TTL/键模式、取证开关或蜜罐目标上发生任何安全降级。
+5. **独立 `SecurityPolicy` CRD 与 SecOps 护栏：** 独立于研发维护的 `HTTPRoute`/`RoutePolicy`（`rgnix.io/v1beta1`，kind `SecurityPolicy`），由安全团队单独治理；Gateway 级策略开启 `locked: true` 后，严格禁止子路由在模式、规则集、阈值、豁免、污点 TTL/键模式、取证开关或蜜罐目标上发生任何安全降级。当锁定基线同时启用 `taint.xdpBan.enabled: true` 时，禁止子路由切换为 `taint.scope: route`；在允许路由级污点隔离的 Gateway 基线下，会自动强制 `inheritGatewayTaint: true`。
 
 ---
 
@@ -42,7 +42,7 @@ spec:
   mode: enforce
   locked: true
   allowRouteExclusions: true
-  allowRouteTaintIsolation: true
+  allowRouteTaintIsolation: false # 锁定基线启用 xdpBan.enabled: true 时禁止子路由切换 taint.scope: route
   taint:
     enabled: true
     scope: gateway
@@ -100,7 +100,7 @@ spec:
   forensic:
     otlpEnabled: true
     maxEventsPerSecond: 100
-    maxBodyPreviewBytes: 2048
+    maxBodyPreviewBytes: 2048 # 按需显式开启（默认 0）；非 captureCredentials: true 时自动脱敏
     captureHeaders: true
 ```
 
@@ -202,7 +202,7 @@ rgnix defense taint clear --admin-url http://127.0.0.1:9090 --token-file token -
 
 ### MCP 工具与 `rgnix-waf-defense` Agent 插件
 
-`rgnix mcp` 默认仅暴露 5 个只读安全工具；仅在显式开启 `--enable-defense-write`（并配合命名空间/文件白名单与固定历史目录）后才开放 4 个写入工具：
+`rgnix mcp` 默认仅暴露 5 个只读安全工具；仅在显式开启 `--enable-defense-write`（并配合命名空间/文件白名单与固定历史目录）后才开放 4 个写入工具。自 `v2.2.1` 起，访问管理端 API 的工具必须由服务端通过 `--admin-url`（`RGNIX_MCP_ADMIN_URL`）、`--admin-token-file`（`RGNIX_MCP_ADMIN_TOKEN_FILE`）与可选 `--admin-ca-file`（`RGNIX_MCP_ADMIN_CA_FILE`）固定（未固定或失配则 fail-closed），读取本地文件路径必须落在 `--read-root`（`RGNIX_MCP_READ_ROOT`）符号链接安全根目录内或精确匹配 `--allowed-defense-files`（内联 YAML/JSON 载荷始终可用）。此外，`rgnix_defense_rollback` 使用 `emergency_observe: true` 需要显式开启 `--allow-downgrade`，K8s 写入工具会在读取集群对象前先行校验命名空间白名单：
 
 | 工具名 | 权限 | 用途 |
 | :--- | :--- | :--- |
@@ -225,5 +225,5 @@ rgnix defense taint clear --admin-url http://127.0.0.1:9090 --token-file token -
 - **Prometheus 指标：** 新增 10 项低基数 `rgnix_defense_*` 指标，详见[运维指标](metrics.md)（评估计数、规则命中、评估耗时直方图、污点条目数与驱逐数、Tarpit 并发与溢出、蜜罐降级、XDP 封禁、取证丢弃、Gossip 收发包及响应反馈触发）。
 - **Helm `PrometheusRule`：** 通过 `--set metrics.defensePrometheusRule.enabled=true` 一键启用内建 WAF/蜜罐告警规则（`RgnixDefenseBlockSpike`、`RgnixDefenseHoneypotFallbackActive`、`RgnixDefenseXdpBanStorm`、`RgnixDefenseGossipInvalidPackets` 等）。
 - **Grafana 看板：** 直接导入仓库内置看板 [`charts/rgnix/dashboards/defense-waf-honeypot.json`](../charts/rgnix/dashboards/defense-waf-honeypot.json)。
-- **取证 OTLP 日志与内存环形缓冲区：** 在非显式开启 `captureCredentials: true` 的场景下自动脱敏敏感请求头（`authorization`、`cookie`、`token`、`secret`、`api-key`、`password` 等）与敏感查询参数（`access_token`、`api_key`、`password`、`secret`、`jwt`）。
+- **取证 OTLP 日志与内存环形缓冲区：** `forensic.maxBodyPreviewBytes` 默认为 **`0`（按需显式开启）**，避免请求体凭据意外落盘或上送。在非显式开启 `captureCredentials: true` 时，自动脱敏敏感请求头（`authorization`、`cookie`、`token`、`secret`、`api-key`、`password` 等）、经两轮百分号解码校验的敏感查询参数键（`access_token`、`api_key`、`password`、`secret`、`jwt`）、JSON/Form/Multipart/Raw 请求体预览以及命中规则的敏感样本。
 - **XDP 内核态联动封禁与解禁：** 配合 [XDP 报文策略](xdp.md) 与 `--ebpf-ban-socket`，将 `Gateway` 作用域 L3 封禁下推至 eBPF XDP 内核层，并在 `rgnix defense taint clear` 时同步解禁。

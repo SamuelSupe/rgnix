@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img src="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="docs/releases/v2.2.0.md"><img src="https://img.shields.io/badge/version-v2.2.0-0f766e" alt="v2.2.0"></a>
+  <a href="docs/releases/v2.2.1.md"><img src="https://img.shields.io/badge/version-v2.2.1-0f766e" alt="v2.2.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0f766e" alt="Apache 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-334155" alt="Rust 2024 edition"></a>
 </p>
@@ -67,7 +67,7 @@ See the full [Agent-Native Traffic Gateway guide](docs/agent-gateway.md) and run
 
 ## Quick start
 
-Download the Linux amd64/arm64 binary archive, the AI Agent plugin bundles (`rgnix-traffic-experiment-plugin.tar.gz` and `rgnix-waf-defense-plugin.tar.gz`), and `SHA256SUMS` from [v2.2.0](https://github.com/SamuelSupe/rgnix/releases/tag/v2.2.0). The release also provides the signed multi-platform image `ghcr.io/samuelsupe/rgnix:2.2.0` and the OCI chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `2.2.0`. [Install and verify](docs/install-binary.en.md) · [v2.2.0 Release notes](docs/releases/v2.2.0.md) · [WAF & Active Honeypot guide](docs/waf-honeypot.md) · [Agent-Native Gateway guide](docs/agent-gateway.md)
+Download the Linux amd64/arm64 binary archive, the AI Agent plugin bundles (`rgnix-traffic-experiment-plugin.tar.gz` and `rgnix-waf-defense-plugin.tar.gz`), and `SHA256SUMS` from [v2.2.1](https://github.com/SamuelSupe/rgnix/releases/tag/v2.2.1). The release also provides the signed multi-platform image `ghcr.io/samuelsupe/rgnix:2.2.1` and the OCI chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` at version `2.2.1`. [Install and verify](docs/install-binary.en.md) · [v2.2.1 Release notes](docs/releases/v2.2.1.md) · [WAF & Active Honeypot guide](docs/waf-honeypot.md) · [Agent-Native Gateway guide](docs/agent-gateway.md)
 
 ### Option 1: Kubernetes Gateway API (Single-Gateway or Multi-Gateway Operator)
 
@@ -79,7 +79,7 @@ kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_routepolicies.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.0 -n edge --create-namespace \
+  --version 2.2.1 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -200,13 +200,13 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 
 ```text
 # Data plane, multi-Gateway Operator & standalone proxy
-rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.2.0 --service-type LoadBalancer
+rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.2.1 --service-type LoadBalancer
 rgnix gateway  --gateway ns/name --publish-service ns/svc [--gateway-extra-ports tls:8443=18443,tcp:5432=15432]
 rgnix ingress  --ingress-class rgnix --publish-service ns/svc [--cache-dir DIR]
 rgnix serve    -c nginx.conf [--admin 127.0.0.1:9090] [--threads 2]  # Admin embedded Web Console at /ui
 
 # Built-in WAF & Active Honeypot SecOps CLI / MCP
-rgnix mcp [--enable-defense-write --allow-file ... --defense-history-dir ...]
+rgnix mcp [--admin-url https://127.0.0.1:9090 --admin-token-file token --read-root /etc/rgnix] [--enable-defense-write ...]
 rgnix defense verify   -f security-policy.yaml --corpus benign.json --attacks attacks.json
 rgnix defense inspect|apply|patch|rollback|wait ...
 rgnix defense taint    list|clear --admin-url http://127.0.0.1:9090 --token-file token
@@ -252,7 +252,7 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.en.md) · [Proxy Cache & Buffering](docs/proxy-cache.en.md) · [Request Buffering & Retries](docs/proxy-request.en.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.en.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.en.md) · [Traffic Policies](docs/product-features.en.md) · [OTLP Logs](docs/otlp.en.md) · [Tracing](docs/tracing.en.md) · [Log Rotation](docs/log-rotation.en.md) · [Metrics](docs/metrics.en.md) · [Publication Gates](docs/publication.en.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.en.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance & Releases** | [v2.2.0 Release Notes](docs/releases/v2.2.0.md) · [v2.1.2 Release Notes](docs/releases/v2.1.2.md) · [v2.1.1 Release Notes](docs/releases/v2.1.1.md) · [v2.1.0 Release Notes](docs/releases/v2.1.0.md) · [v2.0.0 Release Notes](docs/releases/v2.0.0.md) · [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
+| **Performance & Releases** | [v2.2.1 Release Notes](docs/releases/v2.2.1.md) · [v2.2.0 Release Notes](docs/releases/v2.2.0.md) · [v2.1.2 Release Notes](docs/releases/v2.1.2.md) · [v2.1.1 Release Notes](docs/releases/v2.1.1.md) · [v2.1.0 Release Notes](docs/releases/v2.1.0.md) · [v2.0.0 Release Notes](docs/releases/v2.0.0.md) · [v1.1.0 Release Notes](docs/releases/v1.1.0.md) · [v1.0.4 Release Notes](docs/releases/v1.0.4.md) · [v1.0.0 Release Notes](docs/releases/v1.0.0.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License

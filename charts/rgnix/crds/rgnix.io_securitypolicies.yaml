@@ -424,7 +424,7 @@ spec:
                       type: integer
                       minimum: 0
                       maximum: 8192
-                      default: 2048
+                      default: 0
                     captureHeaders:
                       type: boolean
                       default: true

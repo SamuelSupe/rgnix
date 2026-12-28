@@ -97,6 +97,21 @@ See the full runnable Kubernetes manifest (including least-privilege Coding Agen
 | `rgnix_verify_rgl` | `rgnix rgl verify [route.rgl] --contract <json> --params <json> --fuzz 100` | Runs strict null-safety, capability & TTL/warmup validation, unit tests, 100-case fuzzing + fuel budget audit, corpus decision diff, and returns the deterministic `sha256` digest |
 | `rgnix_wait_ready` | `rgnix rgl wait --k8s-namespace <ns> --route-policy <name> --expected-sha256 <sha>` | Waits for multi-replica convergence via `RoutePolicy.status` (`observedScriptDigest` / `observedParamsDigest` + `readyReplicas`), failing fast on `Accepted=False` or `rollbackActive: true` |
 
+### Server-Side MCP Pinning (`v2.2.1+`)
+
+To prevent SSRF, arbitrary local file reads, or bearer-token exfiltration through tool arguments in read-only mode, `rgnix mcp` enforces server-side pinning via CLI flags or environment variables:
+
+```sh
+rgnix mcp \
+  --admin-url https://127.0.0.1:9090 \          # or RGNIX_MCP_ADMIN_URL
+  --admin-token-file /etc/rgnix/admin.token \   # or RGNIX_MCP_ADMIN_TOKEN_FILE
+  --admin-ca-file /etc/rgnix/admin-ca.pem \     # or RGNIX_MCP_ADMIN_CA_FILE
+  --read-root /etc/rgnix/policies               # or RGNIX_MCP_READ_ROOT
+```
+
+- **Admin API pinning (fail-closed):** Tools targeting the Admin API reject unpinned or mismatched `admin_url`, `token_file`, and `ca_file` tool arguments and bypass system HTTP proxies (`.no_proxy()`).
+- **Symlink-safe read confinement:** Local file-path tool arguments (e.g., manifest, contract, script, params, or corpus files) require containment under `--read-root` (`RGNIX_MCP_READ_ROOT`); inline YAML/JSON/RGL payloads continue to work without setting `--read-root`.
+
 ### Portable AI Agent Plugin (`rgnix-traffic-experiment`)
 
 MCP provides the deterministic tools; the bundled English SOP Skill (`rgnix-traffic-experiment`) enforces the 6-step AutoLoop discipline, observability query conventions (paired `rgnix.pair_id` comparison, `rgnix.warmup != "true"`, shared-storage hot-cache bias caution), and diagnostic self-healing table.

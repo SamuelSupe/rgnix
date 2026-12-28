@@ -6,7 +6,7 @@
 
 rgnix 支持两种 Kubernetes Gateway 部署模型：
 
-1. **多 Gateway 自动置备 Operator 模式（`rgnix operator` / Helm `mode=operator`）：** 监听 `GatewayClass` 与 `Gateway`（支持全集群或 `--watch-namespace` 命名空间隔离），在 `:9090/healthz` 与 `/readyz` 提供探针，自动调谐带 `OwnerReference` 的每 Gateway `Deployment` 与 `Service`（覆盖 HTTP/HTTPS/TLS/TCP 多端口），传播 `spec.infrastructure` 标签与注解并保护受管标签，同时统一同步 `Gateway.status.addresses`。
+1. **多 Gateway 自动置备 Operator 模式（`rgnix operator` / Helm `mode=operator`）：** 监听 `GatewayClass` 与 `Gateway`（支持全集群或 `--watch-namespace` 命名空间隔离），在 `:9090/healthz` 与 `/readyz` 提供探针，自动调谐带 `OwnerReference` 的每 Gateway `Deployment` 与 `Service`（覆盖 HTTP/HTTPS/TLS/TCP 多端口），传播 `spec.infrastructure` 标签与注解并保护受管标签，同时统一同步 `Gateway.status.addresses`。Helm `mode=operator` 为 Operator（`<release>`，仅限 `GatewayClass`/`Gateway`/`Deployment`/`Service`，不含 `Secrets`/`ConfigMaps`/路由权限）与每 Gateway 数据面 Pod（`<release>-dataplane`，CLI 默认 `rgnix-dataplane`，无 `Deployments`/`Services` 写权限）拆分独立的最小权限 `ServiceAccount` 与 RBAC，并防止在 `mode=operator` 下渲染 `admission.enabled` 准入 Webhook 资源。
 2. **单预置 Gateway 模式（`rgnix gateway` / Helm `mode=gateway`）：** 每个 rgnix 部署仅服务一个通过 `namespace/name` 显式绑定的 Gateway（由 Helm 预置 Deployment 和 Service）。各副本独立监听资源并发布不可变快照，通过 Lease 选出负责写入状态的副本。
 
 写入时保留其他控制器的父级和祖先条目。同一控制器对同一对象、监听器或引用报告的条件状态不变时，保留 `lastTransitionTime`。所有受管字段都相符时跳过状态补丁。
@@ -14,7 +14,7 @@ rgnix 支持两种 Kubernetes Gateway 部署模型：
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.0 -n edge --create-namespace \
+  --version 2.2.1 -n edge --create-namespace \
   --set mode=operator --set gateway.className=rgnix
 kubectl -n edge rollout status deployment/edge
 ```

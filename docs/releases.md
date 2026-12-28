@@ -1,6 +1,6 @@
 # Release engineering
 
-The current stable release is [v2.2.0](releases/v2.2.0.md). [Download the Linux archives, Helm chart, AI Agent plugin bundles and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v2.2.0) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.2.0+event%3Apush).
+The current stable release is [v2.2.1](releases/v2.2.1.md). [Download the Linux archives, Helm chart, AI Agent plugin bundles and checksums](https://github.com/SamuelSupe/rgnix/releases/tag/v2.2.1) or review the [release workflow for this tag](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.2.1+event%3Apush).
 
 The `Release` workflow builds native Linux amd64/arm64 archives, a multi-platform container image, an OCI Helm chart, and the portable `rgnix-traffic-experiment-plugin.tar.gz` and `rgnix-waf-defense-plugin.tar.gz` AI Agent plugin bundles.
 

@@ -27,30 +27,30 @@ Helm disables `shutdown.enabled` by default. When enabled, `preStop` writes a dr
 The multi-stage `Dockerfile` uses Rust 1.100.1 and Debian 13 (Trixie, OpenSSL 3.5 LTS). The runtime user is non-root with UID/GID 10101. Rust dependencies use `--locked`. Build environments with enterprise TLS roots can use a BuildKit secret while keeping certificate verification enabled.
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.2.0 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.2.1 .
 ```
 
 A dual-architecture OCI image requires buildx and local or remote builders for the target architectures.
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:2.2.0 \
-  --output type=oci,dest=rgnix-2.2.0.oci.tar .
+  -t YOUR_REGISTRY/rgnix:2.2.1 \
+  --output type=oci,dest=rgnix-2.2.1.oci.tar .
 ```
 
-For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.2.0` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
+For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.2.1` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
 
 Enable `reportReplicas: true` and use [replica publication status and the CLI wait command](publication.md) to confirm that all replicas adopted the target configuration.
 
 For production clusters, consider `requireMultipleNodes: true` (Kubernetes 1.30+, at least two replicas). The chart uses hard topology constraints grouped by Deployment revision. It limits skew to one across at least two schedulable nodes. Without enough nodes, Pods remain Pending. Rolling upgrades still permit temporary overlap between old and new revisions. The default is off for single-node development, so two replicas alone cannot guarantee availability across node failures. The application Service, PDB, admission and replica discovery select only the HTTP controller, excluding XDP node agents from the same release. See [Kubernetes topology spread constraints](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/).
 
-Gateway API supports both a dedicated `rgnix gateway` command (Helm `mode=gateway`) and the Multi-Gateway Auto-Provisioning Operator `rgnix operator` (Helm `mode=operator`). See [Gateway API](gateway-api.md) for CRDs, Operator provisioning, L4 `TLSRoute`/`TCPRoute`, frontend mTLS, and deployment steps. The Admin listener also serves an embedded zero-CDN Web Console at `/ui` (`/v1/topology`) alongside 4 Grafana dashboards in [`charts/rgnix/dashboards/`](../charts/rgnix/dashboards/).
+Gateway API supports both a dedicated `rgnix gateway` command (Helm `mode=gateway`) and the Multi-Gateway Auto-Provisioning Operator `rgnix operator` (Helm `mode=operator`, which splits least-privilege `ServiceAccount` / RBAC between the Operator `<release>` and provisioned data-plane Pods `<release>-dataplane` and skips rendering `admission.enabled` webhooks). See [Gateway API](gateway-api.md) for CRDs, Operator provisioning, L4 `TLSRoute`/`TCPRoute`, frontend mTLS, and deployment steps. The Admin listener also serves an embedded zero-CDN Web Console at `/ui` (`/v1/topology`) alongside 4 Grafana dashboards in [`charts/rgnix/dashboards/`](../charts/rgnix/dashboards/).
 
 ## Kubernetes Ingress
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.2.0 --namespace rgnix-system --create-namespace \
+  --version 2.2.1 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
