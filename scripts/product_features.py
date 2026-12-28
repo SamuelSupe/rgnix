@@ -306,7 +306,13 @@ server {{ listen 127.0.0.1:{proxy_port} proxy_protocol; set_real_ip_from 127.0.0
             process.send_signal(signal.SIGHUP)
             wait_for(lambda: metric_value(request(admin, "/metrics")[2].decode(), "rgnix_config_version"), 5)
             metrics = request(admin, "/metrics")[2].decode()
-            check("removed backends disappear from current-state metrics while historical counters remain", 'rgnix_backend_endpoints{backend="bounded"' not in metrics and 'rgnix_backend_endpoints{backend="http://bounded"' not in metrics and 'rgnix_backend_requests_total{backend="http://bounded"' in metrics)
+            check(
+                "removed backends are pruned from both current-state and counter metrics while active backends remain",
+                'rgnix_backend_endpoints{backend="bounded"' not in metrics
+                and 'rgnix_backend_endpoints{backend="http://bounded"' not in metrics
+                and 'rgnix_backend_requests_total{backend="http://bounded"' not in metrics
+                and 'rgnix_backend_requests_total{backend="http://sticky"' in metrics,
+            )
             keepalive_pool_cases(binary, root, first, second)
             grpc_cases(binary, root, first)
             observability_cases(binary, root, first)

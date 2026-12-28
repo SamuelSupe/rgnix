@@ -759,12 +759,19 @@ function on_response() resp.set_header("x-partial", "must-not-escape") while tru
                 status, headers, body = request(port, "/plugin/item", headers={"x-rewrite": "yes"})
                 reply = json.loads(body)
                 check("compiled request and response hooks", status == 200 and reply["path"] == "/rewritten" and reply["headers"].get("x-plugin") == "compiled" and headers.get("x-generation") == "one")
-                for path in ("/raw-plugin/a%2Fb", "/raw-plugin/%61", "/raw-plugin/a//b", "/raw-plugin/a/../b", "/raw-plugin/a%3Fb"):
+                for path, expected_path in (
+                    ("/raw-plugin/a%2Fb", "/raw-plugin/a%2Fb"),
+                    ("/raw-plugin/%61", "/raw-plugin/%61"),
+                    ("/raw-plugin/a%3Fb", "/raw-plugin/a%3Fb"),
+                    ("/raw-plugin/a//b", "/raw-plugin/a/b"),
+                    ("/raw-plugin/a/../b", "/raw-plugin/b"),
+                    ("/raw-plugin/a/%2e%2e/b", "/raw-plugin/b"),
+                ):
                     for query in ("new=%2F", ""):
                         status, _, body = request(port, path + "?old=1", headers={"x-query": query})
-                        expected = path + ("?" + query if query else "")
+                        expected = expected_path + ("?" + query if query else "")
                         assert status == 200 and json.loads(body)["path"] == expected, (path, query, status, body)
-                check("query-only edits preserve raw paths and can clear the query", True)
+                check("query-only edits preserve non-dot percent escapes, canonicalize dot/slash segments, and can clear the query", True)
                 replaced = json.loads(request(port, "/plugin/a%2Fb?old=1", headers={"x-query": "new=1"})[2])["path"]
                 rewritten = json.loads(request(port, "/raw-plugin/a%2Fb?old=1", headers={"x-query": "new=1", "x-rewrite": "yes"})[2])["path"]
                 check("query edits retain proxy URI replacement and explicit path rewrites", replaced == "/a/b?new=1" and rewritten == "/rewritten?new=1")

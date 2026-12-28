@@ -1135,6 +1135,7 @@ end
             and s3.get("x-rgnix-service-version") == "v1.59.2-opt2",
             f"p1={p1}, s2={s2}, s3={s3}",
         )
+        mirror_hop = s2.get("x-rgnix-mirror-hop")
         check(
             "mirrorguard_allowheaders_and_secret_replacement",
             s2.get("authorization") == "Bearer guancedb-readonly-mirror-token"
@@ -1142,12 +1143,41 @@ end
             and "x-custom-drop" not in s2
             and s2.get("x-workspace-uuid") == "ws-42"
             and s2.get("x-rgnix-mirror-readonly") == "true"
-            and s2.get("x-rgnix-mirror") == "true",
+            and s2.get("x-rgnix-mirror") == "true"
+            and bool(mirror_hop),
             f"s2={s2}",
         )
         check("shadow_receives_exact_request_body", v2.snapshot()[0]["body"] == '{"query_type":"dql_readonly","sql":"SELECT 1"}')
 
-        # Non-matching JSON, disallowed method, disallowed path, and anti-self-mirror loop checks
+        # Untrusted client spoofing `X-Rgnix-Mirror: true` (without valid process hop token)
+        # must have the header stripped before reaching primary and must NOT suppress mirroring.
+        v1.clear()
+        v2.clear()
+        v3.clear()
+        st, _, _ = http_req(
+            http_port,
+            "POST",
+            "/api/v1/query",
+            headers={"Host": "query.guancedb.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true"},
+            body=b'{"query_type":"dql_readonly"}',
+        )
+        wait_for(
+            lambda: len(v2.snapshot()) >= 1 and len(v3.snapshot()) >= 1,
+            timeout=5.0,
+            label="spoofed X-Rgnix-Mirror does not suppress mirroring",
+        )
+        v1_spoof_hdrs = v1.snapshot()[0]["headers"]
+        check(
+            "spoofed_mirror_header_stripped_and_does_not_suppress_mirror",
+            st == 200
+            and "x-rgnix-mirror" not in v1_spoof_hdrs
+            and "x-rgnix-mirror-hop" not in v1_spoof_hdrs
+            and len(v2.snapshot()) == 1
+            and len(v3.snapshot()) == 1,
+            f"st={st}, v1_hdrs={v1_spoof_hdrs}, v2={len(v2.snapshot())}, v3={len(v3.snapshot())}",
+        )
+
+        # Non-matching JSON, disallowed method, disallowed path, and genuine anti-self-mirror loop checks
         v1.clear()
         v2.clear()
         v3.clear()
@@ -1155,7 +1185,7 @@ end
             ("POST", "/api/v1/query", {"Host": "query.guancedb.test", "Content-Type": "application/json"}, b'{"query_type":"write_mutation"}'),
             ("DELETE", "/api/v1/query", {"Host": "query.guancedb.test"}, b""),
             ("POST", "/api/v1/other", {"Host": "query.guancedb.test", "Content-Type": "application/json"}, b'{"query_type":"dql_readonly"}'),
-            ("POST", "/api/v1/query", {"Host": "query.guancedb.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true"}, b'{"query_type":"dql_readonly"}'),
+            ("POST", "/api/v1/query", {"Host": "query.guancedb.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true", "X-Rgnix-Mirror-Hop": mirror_hop}, b'{"query_type":"dql_readonly"}'),
         ]:
             st, _, _ = http_req(http_port, method, path, headers=hdrs, body=payload)
             check(f"guard_primary_succeeds_{method}_{path}", st == 200)
