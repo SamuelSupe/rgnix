@@ -181,6 +181,28 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                     std::thread::Builder::new()
                         .name(name)
                         .spawn(move || -> Result<()> {
+                            struct StoppedGuard {
+                                stopped: Arc<std::sync::atomic::AtomicUsize>,
+                                recorded: bool,
+                            }
+                            impl StoppedGuard {
+                                fn record(&mut self) {
+                                    if !self.recorded {
+                                        self.recorded = true;
+                                        self.stopped
+                                            .fetch_add(1, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                            }
+                            impl Drop for StoppedGuard {
+                                fn drop(&mut self) {
+                                    self.record();
+                                }
+                            }
+                            let mut stopped_guard = StoppedGuard {
+                                stopped,
+                                recorded: false,
+                            };
                             crate::telemetry::sharded::register_worker(metric_slot);
                             let _rcu_worker = rcu.register_worker();
                             let mut builder = if threads == 1 {
@@ -258,12 +280,12 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                             }) {
                                 Ok(uring) => uring,
                                 Err(error) => {
-                                    stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                    stopped_guard.record();
                                     runtime.shutdown_timeout(Duration::from_secs(1));
                                     return Err(error);
                                 }
                             };
-                            stopped.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            stopped_guard.record();
                             // A shared H2 client can be driven by a reactor whose
                             // listener has drained before another listener's RPCs.
                             // Keep all reactors alive until every service drains.
@@ -480,6 +502,37 @@ mod tests {
         assert!(
             format!("{err:#}").contains("io_uring"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn worker_thread_panic_does_not_stall_shutdown_for_full_timeout() {
+        use crate::runtime::{BackgroundService, service::background_service};
+        struct PanickingService;
+        #[async_trait::async_trait]
+        impl BackgroundService for PanickingService {
+            async fn start(&self, _shutdown: crate::runtime::ShutdownWatch) {
+                panic!("simulated worker panic");
+            }
+        }
+        let snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        let shared = crate::runtime::Shared::for_test(snap);
+        let mut limits = crate::runtime::Limits::for_test();
+        limits.shutdown_timeout_seconds = 30;
+        let mut host = Host::new(shared, &limits);
+        host.add_service(background_service("panic-worker", PanickingService));
+        let started = std::time::Instant::now();
+        let err = host
+            .run()
+            .expect_err("panicking worker must fail Host::run");
+        assert!(
+            format!("{err:#}").contains("panicked"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "worker panic must not stall exit for shutdown_timeout_seconds (took {:?})",
+            started.elapsed()
         );
     }
 }

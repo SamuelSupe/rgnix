@@ -35,9 +35,8 @@ use std::{
 fn strip_spoofed_internal_headers(
     headers: &mut http::HeaderMap,
     request_data: &mut script::RequestData,
-    strip_staining: bool,
 ) {
-    // All defense-protected and staining headers share the `x-rgnix-` prefix.
+    // All defense-protected, staining, and mirror-control headers share the `x-rgnix-` prefix.
     // Skipping hash removals when no `x-rgnix-*` header is present avoids 10..24
     // map probes on every H2/H3/non-plain request.
     if headers.len() <= 32 && !headers.keys().any(|k| k.as_str().starts_with("x-rgnix-")) {
@@ -47,11 +46,9 @@ fn strip_spoofed_internal_headers(
         request_data.headers.remove(name);
         headers.remove(*name);
     }
-    if strip_staining {
-        for name in crate::proxy::policy::STAINING_HEADERS {
-            request_data.headers.remove(name);
-            headers.remove(*name);
-        }
+    for name in crate::proxy::policy::STAINING_HEADERS {
+        request_data.headers.remove(name);
+        headers.remove(*name);
     }
 }
 
@@ -233,6 +230,12 @@ fn prepare_upstream_request(
     } else {
         if let Some(path) = rewritten_uri {
             *request.uri_mut() = path
+                .parse()
+                .map_err(|_| error(500, "invalid upstream path"))?;
+        } else if let Cow::Owned(canon) = crate::proxy::canonicalize_raw_uri(
+            request.uri().path_and_query().map_or("/", |p| p.as_str()),
+        ) {
+            *request.uri_mut() = canon
                 .parse()
                 .map_err(|_| error(500, "invalid upstream path"))?;
         }
@@ -624,12 +627,20 @@ pub(super) async fn dispatch_request(
         .map_or((0, 0), |r| r.observation_window());
     ctx.rollout_stage = rollout_stage;
     ctx.rollout_epoch = rollout_epoch;
-    // Strip client-spoofed rgnix staining & defense headers before any L1/L2 engine runs.
-    strip_spoofed_internal_headers(
-        request.headers_mut(),
-        &mut ctx.request,
-        settings.gateway.is_some(),
-    );
+    // Detect genuine mirror loops BEFORE stripping client-spoofed `x-rgnix-*` headers:
+    // accept either our process-unique loop token or `x-rgnix-mirror` from a trusted direct proxy.
+    let direct_peer_trusted = ctx
+        .original_peer
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .is_some_and(|ip| settings.identity.trusts(ip))
+        && connection
+            .proxy_address
+            .is_none_or(|a| settings.identity.trusts(a.ip()));
+    ctx.mirror_loop_detected = crate::proxy::mirror::is_process_mirror_loop(request.headers())
+        || (direct_peer_trusted && request.headers().contains_key("x-rgnix-mirror"));
+    // Strip client-spoofed rgnix staining, mirror, and defense headers unconditionally before L1/L2.
+    strip_spoofed_internal_headers(request.headers_mut(), &mut ctx.request);
 
     // Shared single-pass request body inspection when L1 defense and/or L2 scripts need body access.
     let active_defense = settings.defense.as_ref().filter(|d| d.is_active()).cloned();
@@ -894,6 +905,7 @@ pub(super) async fn dispatch_request(
         || ctx.edits.path.is_some()
         || ctx.edits.query.is_some()
         || ctx.uri.is_some()
+        || crate::proxy::path_needs_canonicalization(request.uri().path())
     {
         Some(planning::outbound_uri_with_encoded(
             &ctx.original_uri,
@@ -942,6 +954,11 @@ pub(super) async fn dispatch_request(
         outbound_host,
         rewrite_path: gateway_rewrite_path.as_deref(),
     };
+    let host_mtls = connection.client_certificate.is_some()
+        || (connection.tls
+            && snapshot
+                .indexed_tls_host(listener.address, &ctx.request.host)
+                .is_some_and(|h| h.client_auth.mode != crate::security::mtls::Mode::Off));
     // Honeypot-diverted requests must NEVER read, populate, or invalidate the shared production HTTP cache (R2-CRIT-1).
     let mut cache_session = if defense_diverted_to_honeypot {
         None
@@ -956,6 +973,7 @@ pub(super) async fn dispatch_request(
             &vary_headers,
             empty_for_cache,
             websocket || raw_connect,
+            host_mtls,
         )
         .await
         {

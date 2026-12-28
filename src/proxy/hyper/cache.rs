@@ -156,7 +156,10 @@ fn expand_default_key(ctx: &Context, target: &Target<'_>) -> String {
     } else {
         ctx.scheme.as_str()
     };
-    let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
+    let outbound_uri = match target.rewritten_uri {
+        Some(uri) => std::borrow::Cow::Borrowed(uri),
+        None => crate::proxy::canonicalize_raw_uri(&ctx.original_uri),
+    };
     let effective_host = target.outbound_host.or(target.rewritten_host);
     if let Some(host) =
         effective_host.filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(target.proxy_host))
@@ -314,6 +317,7 @@ pub(super) async fn begin(
     vary_headers: &HeaderMap,
     empty_body: bool,
     upgrade: bool,
+    host_mtls: bool,
 ) -> Decision {
     let unsafe_method = !matches!(
         ctx.request.method.as_str(),
@@ -328,7 +332,10 @@ pub(super) async fn begin(
                         lock: Option<tokio::sync::OwnedMutexGuard<()>>,
                         store: bool,
                         invalidate: bool| {
-        let outbound_uri = target.rewritten_uri.unwrap_or(&ctx.original_uri);
+        let outbound_uri = match target.rewritten_uri {
+            Some(uri) => std::borrow::Cow::Borrowed(uri),
+            None => crate::proxy::canonicalize_raw_uri(&ctx.original_uri),
+        };
         let outbound_host = target
             .outbound_host
             .or(target.rewritten_host)
@@ -346,7 +353,7 @@ pub(super) async fn begin(
                 &ctx.scheme,
                 outbound_host,
                 target.proxy_host,
-                outbound_uri,
+                outbound_uri.as_ref(),
             ),
             client_resource: client_resource_key(
                 ns,
@@ -359,7 +366,7 @@ pub(super) async fn begin(
                 .filter(|a| !a.is_empty())
                 .unwrap_or(&ctx.request.host)
                 .to_owned(),
-            outbound_uri: outbound_uri.to_owned(),
+            outbound_uri: outbound_uri.into_owned(),
             outbound_host: outbound_host.to_owned(),
             headers,
             expired,
@@ -408,7 +415,8 @@ pub(super) async fn begin(
         return Decision::Forward(None);
     };
     let route = ctx.route.as_ref().unwrap();
-    let private = route.settings.security.jwt.is_some()
+    let private = host_mtls
+        || route.settings.security.jwt.is_some()
         || route.settings.security.external.is_some()
         || route.settings.security.mtls.mode != crate::security::mtls::Mode::Off;
     let bypass = private

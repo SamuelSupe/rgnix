@@ -32,6 +32,7 @@ pub(crate) fn upgrade(
 ) -> Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>> {
     Box::pin(async move {
         let started = std::time::Instant::now();
+        state.request_active.store(true, Ordering::Relaxed);
         let attempt = prepare(&request);
         let settings = match attempt {
             Ok(settings) if !listener.config.tls && listener.config.http2 => settings,
@@ -43,17 +44,13 @@ pub(crate) fn upgrade(
         let downstream = hyper::upgrade::on(&mut request);
         let marker = format!("{:032x}", rand::random::<u128>());
         let initial = {
-            // Strip hop-by-hop headers on the synthetic HTTP/2 frame without erasing
-            // identity/auth headers before `serve_upgrade` evaluates route policy.
+            // Stream 1 is already processed by `serve_upgrade`; build a minimal synthetic
+            // request (with no untrusted client headers) so `h2` never rejects Stream 1
+            // with 431 (oversize header list) before `service` claims the pre-built response.
             let mut synthetic = Request::new(());
             *synthetic.method_mut() = request.method().clone();
-            *synthetic.uri_mut() = request.uri().clone();
-            *synthetic.headers_mut() = request.headers().clone();
             let request = &mut synthetic;
             super::request::strip_hop_headers(request.headers_mut());
-            request.headers_mut().remove(header::CONNECTION);
-            request.headers_mut().remove(header::UPGRADE);
-            request.headers_mut().remove("http2-settings");
             encode(request, &settings, &marker)
         };
         request.headers_mut().remove(header::UPGRADE);
@@ -225,8 +222,19 @@ pub(crate) fn upgrade(
         let preface_timeout = super::tls::handshake_timeout(header_timeout);
         let task = tokio::spawn(async move {
             let result = async {
-            let upgraded = tokio::time::timeout(preface_timeout, downstream).await??;
+            let upgraded = match tokio::time::timeout(preface_timeout, downstream).await {
+                Ok(Ok(upgraded)) => upgraded,
+                Ok(Err(err)) => {
+                    task_state.request_active.store(false, Ordering::Relaxed);
+                    return Err(err.into());
+                }
+                Err(err) => {
+                    task_state.request_active.store(false, Ordering::Relaxed);
+                    return Err(err.into());
+                }
+            };
             task_state.multiplexed.store(true, Ordering::Relaxed);
+            task_state.request_active.store(false, Ordering::Relaxed);
             let mut stream = hyper_util::rt::TokioIo::new(upgraded);
             let mut preface = [0; 24];
             tokio::time::timeout(preface_timeout, stream.read_exact(&mut preface)).await??;
@@ -311,6 +319,7 @@ fn failure(state: Arc<Connection>, text: &str) -> Response<ResponseBody> {
     failure_status(state, 400, text)
 }
 fn failure_status(state: Arc<Connection>, status: u16, text: &str) -> Response<ResponseBody> {
+    state.request_active.store(false, Ordering::Relaxed);
     let response = super::responses::reply(status, text.into(), None);
     let (mut parts, body) = response.into_parts();
     parts
@@ -391,21 +400,14 @@ fn prepare(request: &Request<Incoming>) -> anyhow::Result<Vec<u8>> {
 
 fn encode<B>(request: &Request<B>, settings: &[u8], marker: &str) -> Vec<u8> {
     let mut header = Vec::new();
+    // Stream 1 has already been fully processed by `serve_upgrade`; `synthetic` carries
+    // no untrusted client headers so `h2` never rejects Stream 1 with 431 (oversize
+    // header list) before invoking `service` to claim the pre-built response and its permits.
     for (name, value) in [
         (":method", request.method().as_str()),
         (":scheme", "http"),
-        (
-            ":path",
-            request.uri().path_and_query().map_or("/", |p| p.as_str()),
-        ),
-        (
-            ":authority",
-            request
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or(""),
-        ),
+        (":path", "/"),
+        (":authority", "localhost"),
         ("x-rgnix-upgrade-initial", marker),
     ] {
         literal(&mut header, name.as_bytes(), value.as_bytes());

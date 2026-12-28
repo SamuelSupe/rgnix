@@ -434,6 +434,8 @@ fn try_cache_hit(
         return None;
     }
     let orig_uri = request.uri().path_and_query().map_or("/", |p| p.as_str());
+    let orig_uri = crate::proxy::canonicalize_raw_uri(orig_uri);
+    let orig_uri = orig_uri.as_ref();
     if orig_uri.len() > 8000 {
         return None;
     }
@@ -643,11 +645,20 @@ pub(super) fn select(
     };
     let started = Instant::now();
     let snapshot = listener.shared.worker_snapshot();
-    if tls
-        && let Some(sni) = sni
-        && !crate::proxy::tls_sni_matches_host(&snapshot, listener.address, sni, &host, true)
-    {
-        return None;
+    if tls {
+        if let Some(sni) = sni
+            && !crate::proxy::tls_sni_matches_host(&snapshot, listener.address, sni, &host, true)
+        {
+            return None;
+        }
+        // Enforce host-level mTLS (e.g., multi-Ingress where another Ingress owns the
+        // host TLS/mTLS policy) by deferring to `serve_full` for per-request authorization.
+        if snapshot
+            .indexed_tls_host(listener.address, &host)
+            .is_some_and(|h| h.client_auth.mode != crate::security::mtls::Mode::Off)
+        {
+            return None;
+        }
     }
     let prepared = snapshot.hyper.as_ref()?;
     if snapshot.gateway.is_some() || !prepared.has_plain {
@@ -1645,6 +1656,30 @@ pub(super) fn serve_h1(
         }
     } else {
         strip_hop_headers(request.headers_mut());
+    }
+    // Strip spoofed internal `x-rgnix-*` staining/mirror/defense headers before forwarding.
+    if request.headers().len() > 32
+        || request
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("x-rgnix-"))
+    {
+        for name in crate::defense::DEFENSE_PROTECTED_HEADERS
+            .iter()
+            .chain(crate::proxy::policy::STAINING_HEADERS)
+        {
+            request.headers_mut().remove(*name);
+        }
+    }
+    if let std::borrow::Cow::Owned(canon) = crate::proxy::canonicalize_raw_uri(
+        request.uri().path_and_query().map_or("/", |p| p.as_str()),
+    ) {
+        match canon.parse::<http::Uri>() {
+            Ok(uri) => *request.uri_mut() = uri,
+            Err(_) => {
+                return fail_ready(guard, connection, error(500, "invalid upstream path"), head);
+            }
+        }
     }
     let mut touched_host = skip_request_headers;
     if !skip_request_headers {

@@ -388,47 +388,62 @@ impl Upload {
             Inspection::Prefix(limit) => (limit, false),
         };
         let read = async {
-            let mut visible = bytes::BytesMut::new();
-            let mut total = 0usize;
-            let mut complete = self.inner.is_end_stream();
-            let mut ended_with_data = false;
-            fn record_data(
-                data: &[u8],
-                at_end: bool,
+            struct InspectAcc {
                 full: bool,
                 limit: usize,
-                total: &mut usize,
-                ended_with_data: &mut bool,
-                visible: &mut bytes::BytesMut,
-            ) -> crate::error::Result<()> {
-                if !data.is_empty() {
-                    *ended_with_data = at_end;
-                }
-                *total = total.saturating_add(data.len());
-                if full && *total > limit {
-                    return Err(super::super::error(
-                        413,
-                        "request body exceeds full inspection limit",
-                    ));
-                }
-                visible.extend_from_slice(&data[..data.len().min(limit - visible.len())]);
-                Ok(())
+                total: usize,
+                ended_with_data: bool,
+                visible: bytes::BytesMut,
+                overflow: VecDeque<Frame<Bytes>>,
             }
-            // Include any frames already buffered in `self.replay` (e.g. from `probe_empty`).
-            for (idx, frame) in self.replay.iter().enumerate() {
-                if let Some(data) = frame.data_ref() {
-                    record_data(
-                        data,
-                        complete && idx + 1 == self.replay.len(),
-                        full,
-                        limit,
-                        &mut total,
-                        &mut ended_with_data,
-                        &mut visible,
-                    )?;
+            impl InspectAcc {
+                fn push(&mut self, frame: Frame<Bytes>, at_end: bool) -> crate::error::Result<()> {
+                    match frame.into_data() {
+                        Ok(data) => {
+                            if !data.is_empty() {
+                                self.ended_with_data = at_end;
+                            }
+                            self.total = self.total.saturating_add(data.len());
+                            if self.full && self.total > self.limit {
+                                return Err(super::super::error(
+                                    413,
+                                    "request body exceeds full inspection limit",
+                                ));
+                            }
+                            let take = data
+                                .len()
+                                .min(self.limit.saturating_sub(self.visible.len()));
+                            if take > 0 {
+                                self.visible.extend_from_slice(&data[..take]);
+                            }
+                            if take < data.len() {
+                                self.overflow.push_back(Frame::data(data.slice(take..)));
+                            }
+                        }
+                        Err(other) => {
+                            self.overflow.push_back(other);
+                        }
+                    }
+                    Ok(())
                 }
             }
-            while !complete && (full || total < limit) {
+            let mut acc = InspectAcc {
+                full,
+                limit,
+                total: 0,
+                ended_with_data: false,
+                visible: bytes::BytesMut::new(),
+                overflow: VecDeque::new(),
+            };
+            let mut complete = self.inner.is_end_stream();
+            // Coalesce frames already buffered in `self.replay` (e.g. from `probe_empty`)
+            // and frames read during inspection so 1-byte frames cannot amplify `VecDeque` memory.
+            let prior = std::mem::take(&mut self.replay);
+            let prior_len = prior.len();
+            for (idx, frame) in prior.into_iter().enumerate() {
+                acc.push(frame, complete && idx + 1 == prior_len)?;
+            }
+            while !complete && (full || acc.total < limit) {
                 let frame = futures::future::poll_fn(|cx| self.poll_inner(cx)).await;
                 let Some(frame) = frame else {
                     complete = true;
@@ -437,25 +452,19 @@ impl Upload {
                 let frame = frame
                     .map_err(|_| self.counts.request_error(false, "incomplete request body"))?;
                 complete = self.inner.is_end_stream();
-                if let Some(data) = frame.data_ref() {
-                    record_data(
-                        data,
-                        complete,
-                        full,
-                        limit,
-                        &mut total,
-                        &mut ended_with_data,
-                        &mut visible,
-                    )?;
-                }
-                self.replay.push_back(frame);
+                acc.push(frame, complete)?;
             }
+            let inspected = acc.visible.freeze();
+            if !inspected.is_empty() {
+                self.replay.push_back(Frame::data(inspected.clone()));
+            }
+            self.replay.extend(acc.overflow);
             Ok(InspectedBody {
                 body: Some(crate::body::BodyView {
-                    bytes: visible.freeze(),
-                    complete: complete && total <= limit,
+                    bytes: inspected,
+                    complete: complete && acc.total <= limit,
                 }),
-                ended_with_data,
+                ended_with_data: acc.ended_with_data,
             })
         };
         tokio::time::timeout(policy.timeout, read)
@@ -925,5 +934,82 @@ mod tests {
             err.etype(),
             crate::error::ErrorType::HTTPStatus(413)
         ));
+    }
+
+    #[tokio::test]
+    async fn inspect_coalesces_tiny_frames_without_replay_amplification() {
+        // 4,096 x 1-byte data frames + 1 trailer frame must coalesce into <= 2 replay frames.
+        let mut frames: Vec<Result<Frame<Bytes>, BoxError>> = (0..4096)
+            .map(|i| {
+                Ok(Frame::data(Bytes::copy_from_slice(&[
+                    (b'a' + (i % 26) as u8)
+                ])))
+            })
+            .collect();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-digest", http::HeaderValue::from_static("ok"));
+        frames.push(Ok(Frame::trailers(trailers.clone())));
+        let expected: Vec<u8> = (0..4096).map(|i| b'a' + (i % 26) as u8).collect();
+
+        let mut full_body = RequestBody::new(
+            Payload::Stream(Box::pin(StreamBody::new(futures::stream::iter(frames)))),
+            Arc::new(Counters::default()),
+            8192,
+            Duration::from_secs(1),
+        );
+        let view = full_body
+            .inspect(crate::body::BodyPolicy {
+                inspection: crate::body::Inspection::Full(4096),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("full view");
+        assert!(view.complete);
+        assert_eq!(view.bytes.as_ref(), expected.as_slice());
+        let full_replay_len = full_body.stream.as_ref().unwrap().replay.len();
+        assert!(
+            full_replay_len <= 2,
+            "expected <= 2 coalesced replay frames (data + trailers), got {full_replay_len}"
+        );
+        let collected = full_body.collect().await.unwrap();
+        assert_eq!(collected.trailers(), Some(&trailers));
+        assert_eq!(collected.to_bytes().as_ref(), expected.as_slice());
+
+        // Prefix mode with tiny frames crossing the limit must coalesce into <= 2 replay frames.
+        let prefix_frames: Vec<Result<Frame<Bytes>, BoxError>> = (0..2048)
+            .map(|i| {
+                Ok(Frame::data(Bytes::copy_from_slice(&[
+                    (b'a' + (i % 26) as u8)
+                ])))
+            })
+            .collect();
+        let mut prefix_body = RequestBody::new(
+            Payload::Stream(Box::pin(StreamBody::new(futures::stream::iter(
+                prefix_frames,
+            )))),
+            Arc::new(Counters::default()),
+            8192,
+            Duration::from_secs(1),
+        );
+        let pview = prefix_body
+            .inspect(crate::body::BodyPolicy {
+                inspection: crate::body::Inspection::Prefix(1024),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("prefix view");
+        assert!(!pview.complete);
+        assert_eq!(pview.bytes.len(), 1024);
+        let prefix_replay_len = prefix_body.stream.as_ref().unwrap().replay.len();
+        assert!(
+            prefix_replay_len <= 2,
+            "expected <= 2 replay frames in prefix mode, got {prefix_replay_len}"
+        );
+        assert_eq!(
+            prefix_body.collect().await.unwrap().to_bytes().as_ref(),
+            &expected[..2048]
+        );
     }
 }

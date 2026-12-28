@@ -268,12 +268,20 @@ async fn serve(
             .header_read_timeout(Duration::from_secs(5))
             .serve_connection(TokioIo::new(io), service);
         tokio::pin!(conn);
+        let write_grace = idle_timeout.clamp(Duration::from_millis(50), Duration::from_secs(15));
+        let conn_deadline = tokio::time::sleep(request_timeout.saturating_add(write_grace));
+        tokio::pin!(conn_deadline);
         tokio::select! {
             res = conn.as_mut() => return res.map_err(|e| anyhow::anyhow!("{e}")),
             _ = shutdown.changed() => {
                 conn.as_mut().graceful_shutdown();
                 let _ = tokio::time::timeout(Duration::from_secs(3), conn.as_mut()).await;
                 return Ok(());
+            }
+            _ = &mut conn_deadline => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
+                return Err(anyhow::anyhow!("non-persistent control connection timed out"));
             }
         }
     }
@@ -907,5 +915,43 @@ mod tests {
         let _ = admin_stop.send(true);
         adm_server.await.unwrap();
         admin_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_persistent_control_connection_times_out_on_stalled_response_write() {
+        struct LargeReply;
+        #[async_trait]
+        impl Handler for LargeReply {
+            async fn response(&self, _session: &mut Session) -> Response<Vec<u8>> {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(vec![b'x'; 8192])
+                    .unwrap()
+            }
+        }
+        // Tiny 64-byte duplex buffer so writing an 8 KiB response blocks until peer reads.
+        let (mut client, server) = tokio::io::duplex(64);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(serve(
+            server,
+            Arc::new(LargeReply),
+            stop_rx,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            false,
+        ));
+        tokio::io::AsyncWriteExt::write_all(
+            &mut client,
+            b"GET /admission HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        // Peer intentionally never reads the response; non-persistent `serve` must time out.
+        let res = tokio::time::timeout(Duration::from_secs(4), srv)
+            .await
+            .expect("stalled non-persistent control connection must not hang forever")
+            .unwrap();
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        drop(client);
     }
 }

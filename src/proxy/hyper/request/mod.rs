@@ -99,14 +99,14 @@ pub(crate) fn serve_h1(
     if let Some(lease) = &connection.admission {
         lease.established();
     }
+    if let Some(resp) = acme_http01_response(listener, &request, connection) {
+        return super::plain::PlainFuture::ready(resp);
+    }
     if matches!(
         request.version(),
         http::Version::HTTP_10 | http::Version::HTTP_11
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
-    }
-    if let Some(resp) = acme_http01_response(listener, &request, connection) {
-        return super::plain::PlainFuture::ready(resp);
     }
     if let Some(selected) = super::plain::select(
         listener,
@@ -150,14 +150,14 @@ pub(crate) async fn serve(
     if listener.shared.publication_failed() {
         return Ok(publication_pending(connection));
     }
+    if let Some(resp) = acme_http01_response(listener, &request, &connection) {
+        return Ok(resp);
+    }
     if matches!(
         request.version(),
         http::Version::HTTP_10 | http::Version::HTTP_11
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
-    }
-    if let Some(resp) = acme_http01_response(listener, &request, &connection) {
-        return Ok(resp);
     }
     if let Some(selected) = super::plain::select(
         listener,

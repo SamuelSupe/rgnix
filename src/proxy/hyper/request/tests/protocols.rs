@@ -957,3 +957,353 @@ async fn plain_static_alias_uses_fast_path_and_invalidates_on_atomic_symlink_swi
         "alias symlink switch must invalidate static fast-path cache: {r2}"
     );
 }
+
+#[tokio::test]
+async fn host_level_mtls_disables_plain_fast_path_and_shared_cache() {
+    let listen_addr = addr("127.0.0.1:18314");
+    let (cert, key, _) = crate::certificates::test_self_signed("mtls.test", &["mtls.test"], &[], 7);
+    let (ca_cert, _, _) =
+        crate::certificates::test_self_signed("client-ca", &["client-ca"], &[], 7);
+    let ca_pem = String::from_utf8(ca_cert.to_pem().unwrap()).unwrap();
+    let tls_cert = Arc::new(crate::model::Certificate {
+        leaf: cert,
+        chain: vec![],
+        key,
+    });
+
+    for mode in [
+        crate::security::mtls::Mode::Required,
+        crate::security::mtls::Mode::Optional,
+    ] {
+        let mut client_auth = crate::security::mtls::Policy {
+            mode: mode.clone(),
+            ..Default::default()
+        };
+        client_auth.set_ca(ca_pem.clone()).unwrap();
+
+        // Route itself has route.settings.security.mtls == Mode::Off (e.g., secondary Ingress
+        // or Gateway HTTPRoute under an mTLS-protected TLS host).
+        let route = return_route(
+            "plain-under-host-mtls",
+            PathMatch::NginxPrefix("/app".into()),
+            200,
+            "secret",
+            no_log_settings(),
+        );
+        let listener_cfg = crate::model::Listener {
+            address: listen_addr,
+            tls: true,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: Default::default(),
+        };
+        let mut snapshot =
+            snapshot_with_listener(listener_cfg.clone(), vec![], vec![route.clone()]);
+        snapshot.certificates.push(crate::model::TlsHost {
+            listener: listen_addr,
+            name: "mtls.test".into(),
+            ingress: true,
+            default: true,
+            certificate: Some(tls_cert.clone()),
+            client_auth,
+        });
+        snapshot.reindex();
+        let shared = crate::runtime::Shared::for_test(snapshot);
+        let listener = Listener::for_test(shared.clone(), listener_cfg);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/app")
+            .header(header::HOST, "mtls.test")
+            .body(Payload::Full(Full::new(Bytes::new())))
+            .unwrap();
+        assert!(
+            !crate::proxy::hyper::plain::selected_for_test(&listener, &req, true),
+            "host-level mTLS ({mode:?}) must bypass plain fast path even when route mtls is Off"
+        );
+    }
+
+    // Verify `cache::begin` treats host-level mTLS as private (`BYPASS`) even with route mtls Off.
+    let cache_dir = tempfile::tempdir().unwrap();
+    let zone_cfg = test_cache_zone("mtls-zone", &cache_dir);
+    let settings = test_cache_settings(zone_cfg, |_| {});
+    let route = test_route(
+        "gw-cached",
+        PathMatch::GatewayPrefix("/".into()),
+        proxy_action("up"),
+        settings.clone(),
+    );
+    let snap = snapshot_with_listener(
+        test_listener(listen_addr),
+        vec![("up", rr_backend(&[addr("127.0.0.1:18399")], "up"))],
+        vec![route.clone()],
+    );
+    let shared = crate::runtime::Shared::for_test(snap);
+    let zone = shared.snapshot.load().hyper.as_ref().unwrap().all_zones[0].clone();
+    let proxy = crate::proxy::Proxy {
+        shared,
+        listener: listen_addr,
+        tls: true,
+    };
+    let mut ctx = proxy.new_ctx();
+    ctx.route = Some(route);
+    ctx.request.method = "GET".into();
+    ctx.request.host = "mtls.test".into();
+    ctx.original_uri = "/secret".into();
+    let headers = http::HeaderMap::new();
+    let target = crate::proxy::hyper::cache::Target {
+        proxy_host: "up",
+        request_authority: Some("mtls.test"),
+        rewritten_uri: None,
+        rewritten_host: None,
+        outbound_host: None,
+        rewrite_path: None,
+    };
+    let decision = crate::proxy::hyper::cache::begin(
+        Some(&zone),
+        std::slice::from_ref(&zone),
+        &settings.proxy,
+        &mut ctx,
+        &target,
+        &headers,
+        &headers,
+        true,
+        false,
+        true, // host_mtls
+    )
+    .await;
+    assert!(
+        matches!(
+            decision,
+            crate::proxy::hyper::cache::Decision::Forward(None)
+        ),
+        "host-level mTLS must bypass shared cache"
+    );
+    assert_eq!(ctx.cache_status, Some("BYPASS"));
+}
+
+#[tokio::test]
+async fn outbound_uri_canonicalizes_dot_segments_and_strips_spoofed_mirror_headers() {
+    let up_addr = spawn_http_mock(|_, req| {
+        let first_line = req.lines().next().unwrap_or("");
+        let has_spoofed = req.to_ascii_lowercase().contains("x-rgnix-mirror")
+            || req.to_ascii_lowercase().contains("x-rgnix-traffic-type");
+        http_resp("200 OK", "", &format!("{first_line}|spoof={has_spoofed}"))
+    })
+    .await;
+
+    // 1. Plain fast-path route
+    let plain_routes = vec![
+        return_route(
+            "admin-deny",
+            PathMatch::NginxPrefix("/admin".into()),
+            403,
+            "denied",
+            no_log_settings(),
+        ),
+        test_route(
+            "root-plain",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("up"),
+            no_log_settings(),
+        ),
+    ];
+    let (plain_addr, plain_listener) = start_routes_proxy(
+        addr("127.0.0.1:18315"),
+        vec![("up", rr_backend(&[up_addr], "up"))],
+        plain_routes,
+    )
+    .await;
+    assert!(is_plain_fast_path(&plain_listener, "/public", "app.test"));
+
+    let r_plain_enc = test_get_headers(
+        plain_addr,
+        "/admin/%2e%2e/public/hello%20world?a=1",
+        "app.test",
+        "X-Rgnix-Mirror: true\r\nX-Rgnix-Mirror-Readonly: true\r\nX-Rgnix-Traffic-Type: shadow\r\n",
+    )
+    .await;
+    assert!(
+        r_plain_enc.ends_with("GET /public/hello%20world?a=1 HTTP/1.1|spoof=false"),
+        "plain path must canonicalize %2e%2e, preserve %20, and strip spoofed x-rgnix-* headers: {r_plain_enc}"
+    );
+    let r_plain_raw = test_get(plain_addr, "/admin/../public/x", "app.test").await;
+    assert!(
+        r_plain_raw.ends_with("GET /public/x HTTP/1.1|spoof=false"),
+        "plain path must canonicalize raw .. segments: {r_plain_raw}"
+    );
+    let r_plain_slash = test_get(plain_addr, "/public/id%2F42?a=1", "app.test").await;
+    assert!(
+        r_plain_slash.ends_with("GET /public/id%2F42?a=1 HTTP/1.1|spoof=false"),
+        "plain path must preserve %2F on non-dot paths: {r_plain_slash}"
+    );
+    let r_plain_mixed = test_get(plain_addr, "/admin/%2e%2e/public/id%2F42?a=1", "app.test").await;
+    assert!(
+        r_plain_mixed.starts_with("HTTP/1.1 400"),
+        "mixed %2e%2e + %2F must still be rejected with 400: {r_plain_mixed}"
+    );
+
+    // 2. Full path (force serve_full via non-empty request_headers or CORS/gateway)
+    let mut full_settings = no_log_settings();
+    full_settings.cors = Some(crate::cors::CorsPolicy {
+        allow_origins: vec!["https://allowed.test".into()],
+        ..Default::default()
+    });
+    let full_routes = vec![
+        return_route(
+            "admin-deny-full",
+            PathMatch::NginxPrefix("/admin".into()),
+            403,
+            "denied",
+            no_log_settings(),
+        ),
+        test_route(
+            "root-full",
+            PathMatch::NginxPrefix("/".into()),
+            proxy_action("up"),
+            full_settings,
+        ),
+    ];
+    let (full_addr, full_listener) = start_routes_proxy(
+        addr("127.0.0.1:18316"),
+        vec![("up", rr_backend(&[up_addr], "up"))],
+        full_routes,
+    )
+    .await;
+    assert!(!is_plain_fast_path(&full_listener, "/public", "app.test"));
+
+    let r_full = test_get_headers(
+        full_addr,
+        "/admin/%2e%2e/public/hello%20world?k=v",
+        "app.test",
+        "X-Rgnix-Mirror: 1\r\nX-Rgnix-Traffic-Type: shadow\r\n",
+    )
+    .await;
+    assert!(
+        r_full.ends_with("GET /public/hello%20world?k=v HTTP/1.1|spoof=false"),
+        "full path must canonicalize %2e%2e, preserve %20, and strip spoofed x-rgnix-* headers: {r_full}"
+    );
+    let r_full_slash = test_get(full_addr, "/public/id%2F99?k=v", "app.test").await;
+    assert!(
+        r_full_slash.ends_with("GET /public/id%2F99?k=v HTTP/1.1|spoof=false"),
+        "full path must preserve %2F on non-dot paths: {r_full_slash}"
+    );
+}
+
+#[tokio::test]
+async fn h2c_upgrade_with_large_header_list_succeeds_without_leaking_permits() {
+    let listen_addr = addr("127.0.0.1:18317");
+    let listener_cfg = test_listener_h2(listen_addr, true);
+    let mut settings = no_log_settings();
+    settings.client_header_timeout = Duration::from_millis(300);
+    settings.keepalive = Duration::from_millis(250);
+    let route = return_route(
+        "h2c-big-hdrs",
+        PathMatch::NginxPrefix("/".into()),
+        200,
+        "big-ok",
+        settings,
+    );
+    let snapshot = snapshot_with_listener(listener_cfg.clone(), vec![], vec![route]);
+    let shared = crate::runtime::Shared::for_test(snapshot);
+    let before_permits = shared.requests.available_permits();
+    let (bound, stop_tx, task) = start_real_listener(shared.clone(), listener_cfg).await;
+
+    // Build an HTTP/1.1 Upgrade: h2c request under Hyper H1's 64 KiB buffer and 100-header cap
+    // whose RFC 9113 HPACK header-list size (sum(name + value + 32)) exceeds 65,536 bytes.
+    let mut upgrade_req = String::from(concat!(
+        "GET /big HTTP/1.1\r\n",
+        "Host: h2c.test\r\n",
+        "Connection: Upgrade, HTTP2-Settings\r\n",
+        "Upgrade: h2c\r\n",
+        "HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n",
+    ));
+    let val = "v".repeat(660);
+    for i in 0..95 {
+        upgrade_req.push_str(&format!("x-pad-{i:02}: {val}\r\n"));
+    }
+    upgrade_req.push_str("\r\n");
+    assert!(upgrade_req.len() < 65536);
+
+    let mut tcp = tokio::net::TcpStream::connect(bound).await.unwrap();
+    tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
+    let mut head_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head_buf.ends_with(b"\r\n\r\n") {
+        tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        head_buf.push(byte[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&head_buf).starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols"
+    );
+
+    tcp.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    tcp.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+    tcp.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+
+    // Stream 1 must deliver "big-ok" (never rejected with 431) and release RequestBudget permits.
+    let mut got = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !got.windows(6).any(|w| w == b"big-ok") {
+        let mut chunk = [0u8; 1024];
+        let k = tokio::time::timeout_at(deadline, tcp.read(&mut chunk))
+            .await
+            .expect("h2c Stream 1 must deliver pre-built response even with ~64 KiB H1 headers")
+            .unwrap();
+        assert!(k > 0, "connection closed before Stream 1 response");
+        got.extend_from_slice(&chunk[..k]);
+    }
+
+    // Idle connection must expire cleanly (not stuck with leaked active_streams == 1)
+    // and return all global request permits.
+    let mut tail = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut tail)).await;
+    assert!(
+        closed.is_ok(),
+        "upgraded h2c connection must expire when idle after Stream 1 finishes"
+    );
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while shared.requests.available_permits() < before_permits
+        && tokio::time::Instant::now() < wait_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(shared.requests.available_permits(), before_permits);
+    stop_real_listener(stop_tx, task).await;
+}
+
+#[test]
+fn websocket_h2_upstream_strips_forbidden_connection_and_upgrade_headers() {
+    let mut req = Request::builder()
+        .method("GET")
+        .uri("https://127.0.0.1:8443/ws")
+        .version(http::Version::HTTP_2)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .body(crate::proxy::hyper::body::RequestBody::empty())
+        .unwrap();
+    let _hs = crate::proxy::hyper::websocket::Handshake::prepare(
+        &mut req,
+        false,
+        &crate::upstream::Protocol::Http2,
+    )
+    .expect("H1->H2 websocket prepare must succeed");
+    assert_eq!(*req.method(), http::Method::CONNECT);
+    assert_eq!(
+        req.extensions()
+            .get::<hyper::ext::Protocol>()
+            .map(|p| p.as_str()),
+        Some("websocket")
+    );
+    assert!(!req.headers().contains_key(header::CONNECTION));
+    assert!(!req.headers().contains_key(header::UPGRADE));
+    assert!(!req.headers().contains_key("sec-websocket-key"));
+}

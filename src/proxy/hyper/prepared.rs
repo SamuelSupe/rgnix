@@ -432,14 +432,25 @@ impl Prepared {
                     .iter()
                     .map(|(name, value)| Ok((name.parse()?, Value::new(value)?)))
                     .collect::<Result<_>>()?;
-                let plain_blocked_trailers = Arc::new(
-                    request_headers
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect::<Vec<_>>(),
-                );
+                let mut plain_blocked: Vec<HeaderName> = request_headers
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for h in crate::defense::DEFENSE_PROTECTED_HEADERS
+                    .iter()
+                    .chain(crate::proxy::policy::STAINING_HEADERS)
+                {
+                    let hn = HeaderName::from_static(h);
+                    if !plain_blocked.contains(&hn) {
+                        plain_blocked.push(hn);
+                    }
+                }
+                let plain_blocked_trailers = Arc::new(plain_blocked);
                 let mut full_blocked = Vec::new();
-                for h in crate::defense::DEFENSE_PROTECTED_HEADERS {
+                for h in crate::defense::DEFENSE_PROTECTED_HEADERS
+                    .iter()
+                    .chain(crate::proxy::policy::STAINING_HEADERS)
+                {
                     full_blocked.push(HeaderName::from_static(h));
                 }
                 if let Some(ext) = &settings.security.external {
@@ -453,12 +464,7 @@ impl Prepared {
                     full_blocked.push(name.clone());
                 }
                 if let Some(gw) = &settings.gateway {
-                    for h in crate::proxy::policy::STAINING_HEADERS
-                        .iter()
-                        .chain(&["x-rgnix-mirror", "baggage"])
-                    {
-                        full_blocked.push(HeaderName::from_static(h));
-                    }
+                    full_blocked.push(HeaderName::from_static("baggage"));
                     for h in gw
                         .request_headers
                         .set

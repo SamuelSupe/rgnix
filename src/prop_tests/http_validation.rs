@@ -263,10 +263,11 @@ fn prop_b03_b04_b05_path_normalization_raw_preservation_and_encode() {
                         &PathMatch::NginxPrefix("/".into()),
                         None,
                     );
+                    let canon_raw = crate::proxy::canonicalize_raw_path(&case.raw);
                     let expected = if q.is_empty() {
-                        case.raw.clone()
+                        canon_raw.into_owned()
                     } else {
-                        format!("{}?{q}", case.raw)
+                        format!("{canon_raw}?{q}")
                     };
                     if out != expected {
                         return Err(format!(

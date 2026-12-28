@@ -149,8 +149,7 @@ impl Listener {
                         let _lease = lease.clone();
                         match tokio::time::timeout(hs_timeout, connecting).await {
                             Ok(Ok(connection)) => {
-                                lease.established();
-                                if let Err(error) = serve(connection, listener, headers, header_timeout, stop).await { log::debug!("HTTP/3 connection: {error:#}"); }
+                                if let Err(error) = serve(connection, listener, headers, header_timeout, stop, lease).await { log::debug!("HTTP/3 connection: {error:#}"); }
                             }
                             _ => { listener.shared.telemetry.traffic.hyper_handshake_errors.inc(); }
                         }
@@ -176,6 +175,7 @@ async fn serve(
     headers: Arc<tokio::sync::Semaphore>,
     header_timeout: Duration,
     mut shutdown: ShutdownWatch,
+    lease: Arc<super::admission::Lease>,
 ) -> Result<()> {
     let peer = connection.remote_address();
     let hello = connection
@@ -236,11 +236,34 @@ async fn serve(
     );
     drop(snapshot);
     let state = Arc::new(state);
-    let mut server = h3::server::builder()
+    let mut h3_builder = h3::server::builder();
+    h3_builder
         .max_field_section_size(65536)
-        .enable_extended_connect(true)
-        .build(h3_quinn::Connection::new(connection.clone()))
-        .await?;
+        .enable_extended_connect(true);
+    let build_fut = h3_builder.build(h3_quinn::Connection::new(connection.clone()));
+    let mut server = tokio::select! {
+        _ = shutdown.changed() => {
+            connection.close(0u32.into(), b"shutdown");
+            return Ok(());
+        }
+        res = tokio::time::timeout(header_timeout, build_fut) => {
+            match res {
+                Ok(Ok(server)) => server,
+                Ok(Err(error)) => {
+                    connection.close(0u32.into(), b"h3 init failed");
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    connection.close(0u32.into(), b"h3 init timeout");
+                    anyhow::bail!("HTTP/3 connection setup timed out");
+                }
+            }
+        }
+    };
+    lease.established();
+    let goaway_timeout = Duration::from_secs(1)
+        .min(header_timeout)
+        .max(Duration::from_millis(50));
     // Per-connection cap on concurrent header resolutions prevents one malicious QUIC
     // connection from exhausting the global `headers` semaphore and closing innocent peers.
     let conn_headers = Arc::new(tokio::sync::Semaphore::new(32));
@@ -257,11 +280,11 @@ async fn serve(
         }
         tokio::select! {
             _ = shutdown.changed(), if !draining => {
-                let _ = server.shutdown(0).await;
+                let _ = tokio::time::timeout(goaway_timeout, server.shutdown(0)).await;
                 draining = true;
             }
             _ = &mut idle_deadline, if streams.is_empty() && !draining => {
-                let _ = server.shutdown(0).await;
+                let _ = tokio::time::timeout(goaway_timeout, server.shutdown(0)).await;
                 connection.close(0u32.into(), b"idle timeout");
                 break;
             }
@@ -770,7 +793,20 @@ async fn h3_control_stream_handles_many_priority_update_and_interleaved_grease_a
             let headers = headers.clone();
             let rx = stop_rx.clone();
             tokio::spawn(async move {
-                let _ = serve(conn, listener, headers, Duration::from_millis(300), rx).await;
+                let lease = listener
+                    .shared
+                    .hyper_admission
+                    .acquire(bound, conn.remote_address().ip())
+                    .unwrap();
+                let _ = serve(
+                    conn,
+                    listener,
+                    headers,
+                    Duration::from_millis(300),
+                    rx,
+                    lease,
+                )
+                .await;
             });
         }
     });
@@ -881,5 +917,141 @@ async fn h3_control_stream_handles_many_priority_update_and_interleaved_grease_a
 
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn h3_build_times_out_under_uni_stream_starvation_and_releases_handshake_slot()
+-> anyhow::Result<()> {
+    let (cert, key, _) = crate::certificates::test_self_signed("localhost", &["localhost"], &[], 7);
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.to_der()?);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der)?;
+    let model_cert = model::Certificate {
+        leaf: cert,
+        chain: vec![],
+        key,
+    };
+    let addr: std::net::SocketAddr = "127.0.0.1:443".parse()?;
+    let listener_cfg = model::Listener {
+        address: addr,
+        tls: true,
+        http2: true,
+        proxy_protocol: false,
+        proxy_trusted: vec![],
+        tls_policy: Default::default(),
+    };
+    let settings = model::Settings {
+        http3: true,
+        keepalive: Duration::from_millis(150),
+        client_header_timeout: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let route = Arc::new(model::Route {
+        id: "h3-starve".into(),
+        metrics: Default::default(),
+        namespace: None,
+        tenant: None,
+        rollout: None,
+        matcher: model::PathMatch::NginxPrefix("/".into()),
+        action: model::Action::Return {
+            status: 200,
+            text: "ok".into(),
+        },
+        settings,
+        script: None,
+        plugin_config: None,
+        allowed_backends: Default::default(),
+    });
+    let mut snapshot = model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
+    snapshot.certificates.push(model::TlsHost {
+        listener: addr,
+        name: "localhost".into(),
+        ingress: false,
+        default: true,
+        certificate: Some(Arc::new(model_cert)),
+        client_auth: crate::security::mtls::Policy::default(),
+    });
+    snapshot.hosts.push(model::VirtualHost {
+        listener: addr,
+        names: vec!["localhost".into()],
+        default: true,
+        ingress: false,
+        rewrites: vec![],
+        routes: vec![route],
+    });
+    snapshot.reindex();
+    let server_cfg = super::h3_tls::config(
+        snapshot.tls_names(addr).unwrap().clone(),
+        &listener_cfg,
+        Duration::from_secs(10),
+    )?;
+    let shared = Shared::for_test(snapshot);
+    let req_listener = Arc::new(RequestListener {
+        worker: 0,
+        shared: shared.clone(),
+        worker_shared: Arc::new(super::WorkerShared {
+            shared: shared.clone(),
+        }),
+        address: addr,
+        socket: Arc::new(Mutex::new(None)),
+        drain_timeout: Duration::from_secs(1),
+        config: listener_cfg,
+    });
+    let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse()?)?;
+    let bound = server_ep.local_addr()?;
+
+    // Client advertises 0 unidirectional streams so `h3::server::Builder::build().await` blocks
+    // waiting to open the server's 3 H3 control/QPACK uni streams.
+    let provider = crate::tls_policy::TlsPolicy::default().rustls_provider()?;
+    let mut tls_cli = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cli.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_cli = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cli)?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_cli));
+    client_cfg.transport_config(Arc::new(transport));
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    client_ep.set_default_client_config(client_cfg);
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let srv_task = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let lease = req_listener
+            .shared
+            .hyper_admission
+            .acquire(bound, conn.remote_address().ip())
+            .unwrap();
+        let headers = Arc::new(tokio::sync::Semaphore::new(64));
+        serve(
+            conn,
+            req_listener,
+            headers,
+            Duration::from_millis(150),
+            stop_rx,
+            lease,
+        )
+        .await
+    });
+
+    let conn = client_ep.connect(bound, "localhost")?.await?;
+    let res = tokio::time::timeout(Duration::from_secs(2), srv_task)
+        .await
+        .expect("starved h3::server::Builder::build() must time out instead of hanging")
+        .unwrap();
+    assert!(res.is_err(), "expected H3 build timeout error, got {res:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), conn.closed())
+            .await
+            .is_ok(),
+        "peer connection must be closed on H3 build timeout"
+    );
+    assert_eq!(shared.telemetry.traffic.hyper_connections.get(), 0);
+    assert_eq!(shared.telemetry.traffic.hyper_pending.get(), 0);
     Ok(())
 }

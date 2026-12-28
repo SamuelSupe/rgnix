@@ -9,6 +9,8 @@ pub(crate) const STAINING_HEADERS: &[&str] = &[
     "x-rgnix-pair-id",
     "x-rgnix-warmup",
     "x-rgnix-mirror-readonly",
+    "x-rgnix-mirror",
+    "x-rgnix-mirror-hop",
 ];
 
 pub(super) fn strip_spoofed_staining_headers(headers: &mut http::HeaderMap) {
@@ -954,6 +956,7 @@ impl Proxy {
             || ctx.uri.is_some()
             || request.uri.scheme().is_some()
             || request.uri.authority().is_some()
+            || super::path_needs_canonicalization(request.uri.path())
         {
             let target = planning::outbound_uri_with_encoded(
                 &ctx.original_uri,
@@ -1084,16 +1087,6 @@ impl Proxy {
         {
             request.remove_header("tracestate");
             span.inject(&mut request.headers);
-        }
-        // Upgrade headers are transport state and cannot be manufactured by a script.
-        if ctx
-            .request
-            .headers
-            .get("upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        {
-            request.insert_header("Upgrade", "websocket")?;
-            request.insert_header("Connection", "upgrade")?;
         }
         Ok(())
     }

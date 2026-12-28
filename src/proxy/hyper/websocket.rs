@@ -43,6 +43,8 @@ impl Handshake {
             request
                 .extensions_mut()
                 .insert(hyper::ext::Protocol::from_static("websocket"));
+            request.headers_mut().remove(header::CONNECTION);
+            request.headers_mut().remove(header::UPGRADE);
             request.headers_mut().remove("sec-websocket-key");
         } else {
             if extended {

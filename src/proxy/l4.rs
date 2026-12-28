@@ -301,20 +301,41 @@ impl BackgroundService for Listener {
     async fn start(&self, mut stop: Sw) {
         let sl = self.3.lock().ok().and_then(|mut g| g.take());
         if let Some(l) = sl.and_then(|l| TcpListener::from_std(l).ok()) {
+            let mut tasks = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
+                    _ = tasks.join_next(), if !tasks.is_empty() => {}
                     res = l.accept() => match res {
-                        Ok((s, _)) => { let _ = s.set_nodelay(true); let (sh, a, m, st) = (self.0.clone(), self.1, self.2, stop.clone()); tokio::spawn(async move { handle(sh, a, m, s, st).await; }); }
+                        Ok((s, peer)) => {
+                            if self.0.publication_failed() {
+                                continue;
+                            }
+                            let Ok(lease) = self.0.hyper_admission.acquire(self.1, peer.ip()) else {
+                                continue;
+                            };
+                            let _ = s.set_nodelay(true);
+                            let (sh, a, m, st) = (self.0.clone(), self.1, self.2, stop.clone());
+                            tasks.spawn(async move {
+                                let _lease = lease;
+                                handle(sh, a, m, s, st, &_lease).await;
+                            });
+                        }
                         Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                     }
                 }
             }
+            drop(l);
+            let _ = tokio::time::timeout(Duration::from_secs(6), async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            tasks.abort_all();
         }
     }
 }
 async fn relay(mut r: ReadHalf<'_>, mut w: WriteHalf<'_>, act: &AtomicBool) -> Result<(), ()> {
-    let mut b = [0u8; 16 * 1024];
+    let mut b = vec![0u8; 16 * 1024];
     loop {
         match timeout(IDLE, r.read(&mut b)).await {
             Ok(Ok(0)) => {
@@ -331,8 +352,17 @@ async fn relay(mut r: ReadHalf<'_>, mut w: WriteHalf<'_>, act: &AtomicBool) -> R
         }
     }
 }
-async fn handle(sh: Arc<Shared>, a: Sa, m: L4Mode, mut ds: TcpStream, mut s: Sw) -> Option<()> {
-    let _p = sh.requests.clone().try_acquire_worker(0).ok()?;
+async fn handle(
+    sh: Arc<Shared>,
+    a: Sa,
+    m: L4Mode,
+    mut ds: TcpStream,
+    mut s: Sw,
+    admission: &crate::proxy::hyper::admission::Lease,
+) -> Option<()> {
+    if sh.publication_failed() || *s.borrow() {
+        return None;
+    }
     let (mut init, mut sni) = (vec![], None);
     if m == L4Mode::TlsPassthrough {
         let (dl, mut tmp) = (Instant::now() + Duration::from_secs(5), [0u8; 2048]);
@@ -342,11 +372,17 @@ async fn handle(sh: Arc<Shared>, a: Sa, m: L4Mode, mut ds: TcpStream, mut s: Sw)
                 Pr::NotTls => return None,
                 Pr::Incomplete => {
                     let cap = (4 + MAX_CH + 80).saturating_sub(init.len()).min(tmp.len());
-                    let n = timeout_at(dl, ds.read(&mut tmp[..cap])).await.ok()?.ok()?;
+                    let n = tokio::select! {
+                        _ = s.changed() => return None,
+                        res = timeout_at(dl, ds.read(&mut tmp[..cap])) => res.ok()?.ok()?,
+                    };
                     (n > 0 && cap > 0).then(|| init.extend_from_slice(&tmp[..n]))?;
                 }
             }
         };
+    }
+    if sh.publication_failed() {
+        return None;
     }
     let snap = sh.snapshot.load_full();
     let rt = match m {
@@ -366,7 +402,10 @@ async fn handle(sh: Arc<Shared>, a: Sa, m: L4Mode, mut ds: TcpStream, mut s: Sw)
             while tried.len() < max
                 && let Some(lease) = be.select_excluding("", &tried)
             {
-                let res = timeout(to, TcpStream::connect(lease.address)).await;
+                let res = tokio::select! {
+                    _ = s.changed() => return None,
+                    res = timeout(to, TcpStream::connect(lease.address)) => res,
+                };
                 let (mf, ft) = (sh.upstream_max_fails, sh.upstream_fail_timeout);
                 be.record_result(lease.address, !matches!(res, Ok(Ok(_))), mf, ft);
                 if let Ok(Ok(us)) = res {
@@ -379,7 +418,11 @@ async fn handle(sh: Arc<Shared>, a: Sa, m: L4Mode, mut ds: TcpStream, mut s: Sw)
     }
     let (_lease, mut us) = conn?;
     let _ = us.set_nodelay(true);
-    timeout(to, us.write_all(&init)).await.ok()?.ok()?;
+    tokio::select! {
+        _ = s.changed() => return None,
+        res = timeout(to, us.write_all(&init)) => res.ok()?.ok()?,
+    }
+    admission.established();
     let (act, (dr, dw), (ur, uw)) = (AtomicBool::new(false), ds.split(), us.split());
     let mut io = std::pin::pin!(async {
         let _ = tokio::try_join!(relay(dr, uw, &act), relay(ur, dw, &act));
@@ -538,5 +581,99 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn l4_uses_admission_not_l7_budget_honors_publication_failed_and_drains_cleanly() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                    // Keep stream open until peer closes so we can verify permits while active.
+                    let _ = s.read(&mut buf).await;
+                });
+            }
+        });
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l4_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        snap.l4_ports.insert((L4Mode::Tcp, l4_addr.port()), l4_addr);
+        snap.backends.insert(
+            "tcp_be".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![crate::model::Endpoint {
+                    address: up_addr,
+                    weight: 1,
+                }],
+                false,
+                "tcp".into(),
+                "tcp".into(),
+            )),
+        );
+        snap.l4.listeners.insert(
+            l4_addr,
+            L4ListenerRoutes {
+                mode: L4Mode::Tcp,
+                routes: vec![L4Route {
+                    id: "r-tcp".into(),
+                    hostnames: vec![],
+                    backends: vec![(Some("tcp_be".into()), 1)],
+                    connect_timeout: Duration::from_secs(2),
+                }],
+            },
+        );
+
+        let shared = Shared::for_test(snap);
+        let l7_before = shared.requests.available_permits();
+        let listener = Listener::bind(shared.clone(), l4_addr, L4Mode::Tcp).unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(async move { listener.start(shut_rx).await });
+
+        // 1. Active L4 connection must consume hyper_admission, NOT L7 RequestBudget (`shared.requests`).
+        let mut c1 = TcpStream::connect(l4_addr).await.unwrap();
+        c1.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        c1.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        assert_eq!(
+            shared.requests.available_permits(),
+            l7_before,
+            "L4 stream must not consume global L7 RequestBudget permits"
+        );
+        assert_eq!(shared.telemetry.traffic.hyper_connections.get(), 1);
+        assert_eq!(shared.telemetry.traffic.hyper_pending.get(), 0);
+
+        // 2. When controller publication has failed, L4 must fail closed immediately.
+        shared.reject_controller_publication(
+            "gateway",
+            &anyhow::anyhow!("revoked route publish failed"),
+        );
+        let mut c2 = TcpStream::connect(l4_addr).await.unwrap();
+        let mut buf = Vec::new();
+        let n = timeout(Duration::from_secs(1), c2.read_to_end(&mut buf))
+            .await
+            .expect("L4 connection must close immediately when publication_failed")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // 3. Closing c1 and sending shutdown drains the JoinSet cleanly.
+        drop(c1);
+        let _ = shut_tx.send(true);
+        timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("L4 listener must drain cleanly on shutdown")
+            .unwrap();
+        assert_eq!(shared.telemetry.traffic.hyper_connections.get(), 0);
+        up_task.abort();
     }
 }

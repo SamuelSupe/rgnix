@@ -96,10 +96,14 @@ pub(super) fn acceptor(
                 *alert = SslAlert::UNRECOGNIZED_NAME;
                 return Err(openssl::error::ErrorStack::get());
             };
-            let live_cert = ch_acme
-                .as_ref()
-                .and_then(|a| a.lookup_issued(sni))
-                .filter(|c| c.valid_time().is_ok());
+            let live_cert = (!host.name.is_empty() && host.name != "_")
+                .then(|| {
+                    ch_acme
+                        .as_ref()
+                        .and_then(|a| a.lookup_issued(sni))
+                        .filter(|c| c.valid_time().is_ok() && c.matches_name(&host.name))
+                })
+                .flatten();
             let Some(cert) = live_cert.as_deref().or(host.certificate.as_deref()) else {
                 *alert = SslAlert::UNRECOGNIZED_NAME;
                 return Err(openssl::error::ErrorStack::get());
@@ -318,9 +322,12 @@ fn install_certificate(
     let (_, host) = certificates
         .select(sni)
         .ok_or_else(|| anyhow::anyhow!("unknown TLS host"))?;
-    let live_cert = acme
-        .and_then(|a| a.lookup_issued(sni))
-        .filter(|c| c.valid_time().is_ok());
+    let live_cert = (!host.name.is_empty() && host.name != "_")
+        .then(|| {
+            acme.and_then(|a| a.lookup_issued(sni))
+                .filter(|c| c.valid_time().is_ok() && c.matches_name(&host.name))
+        })
+        .flatten();
     let cert = live_cert
         .as_deref()
         .or(host.certificate.as_deref())
@@ -1793,5 +1800,101 @@ mod tests {
             "duplicate host_name must be rejected"
         );
         let _ = X509::from_der(&der3).unwrap();
+    }
+
+    #[tokio::test]
+    async fn acme_cert_is_not_substituted_for_unmatched_fallback_or_wildcard_default_host() {
+        use tokio::io::AsyncWriteExt;
+        let (pub_cert, pub_key, _) = crate::certificates::test_self_signed(
+            "public.example.test",
+            &["public.example.test"],
+            &[],
+            7,
+        );
+        let (adm_cert, adm_key, _) = crate::certificates::test_self_signed(
+            "admin.example.test",
+            &["admin.example.test"],
+            &[],
+            7,
+        );
+        let pub_model = Arc::new(crate::model::Certificate {
+            leaf: pub_cert.clone(),
+            chain: vec![],
+            key: pub_key,
+        });
+        let adm_model = Arc::new(crate::model::Certificate {
+            leaf: adm_cert.clone(),
+            chain: vec![],
+            key: adm_key,
+        });
+        let acme = crate::acme::AcmeState::new();
+        // Listener A holds an ACME-issued cert for admin.example.test in the process-wide AcmeState.
+        acme.set_issued("admin.example.test", adm_model);
+
+        let addr: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+        for default_name in ["public.example.test", "_"] {
+            let listener = ListenerConfig {
+                address: addr,
+                tls: true,
+                http2: false,
+                proxy_protocol: false,
+                proxy_trusted: vec![],
+                tls_policy: Default::default(),
+            };
+            let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
+            snap.certificates.push(crate::model::TlsHost {
+                listener: addr,
+                name: default_name.into(),
+                ingress: false,
+                default: true,
+                certificate: Some(pub_model.clone()),
+                client_auth: crate::security::mtls::Policy::default(),
+            });
+            snap.reindex();
+            let srv_acceptor = acceptor(
+                snap.tls_names(addr).unwrap().clone(),
+                &listener,
+                Some(acme.clone()),
+            )
+            .unwrap();
+            let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
+            cli_b.set_verify(openssl::ssl::SslVerifyMode::NONE);
+            let cli_conn = cli_b.build();
+
+            let (srv_tcp, cli_tcp) = tcp_pair().await;
+            let ssl = cli_conn
+                .configure()
+                .unwrap()
+                .into_ssl("admin.example.test")
+                .unwrap();
+            let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
+            let ((), served_der) = tokio::join!(
+                async move {
+                    let mut srv = accept(&srv_acceptor, srv_tcp, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    let _ = srv.write_all(b"ok").await;
+                    let _ = srv.shutdown().await;
+                },
+                async move {
+                    futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
+                        .await
+                        .unwrap();
+                    let der = cli_stream
+                        .ssl()
+                        .peer_certificate()
+                        .unwrap()
+                        .to_der()
+                        .unwrap();
+                    let _ = cli_stream.shutdown().await;
+                    der
+                }
+            );
+            assert_eq!(
+                served_der,
+                pub_cert.to_der().unwrap(),
+                "fallback host {default_name:?} must never substitute admin.example.test ACME cert"
+            );
+        }
     }
 }

@@ -123,6 +123,7 @@ pub struct Context {
     mirror: Option<Box<mirror::MirrorRequest>>,
     script_mirrors: Vec<String>,
     pub(crate) defense_mirror: Option<String>,
+    pub(crate) mirror_loop_detected: bool,
     pub(crate) defense_exempt: bool,
     pub(crate) defense_headers: Vec<(String, String)>,
     pub(crate) cors_origin: Option<String>,
@@ -276,6 +277,81 @@ pub(crate) fn normalized_decoded_path(decoded: &str) -> anyhow::Result<String> {
     normalize_decoded_path(decoded)
 }
 
+#[inline]
+fn is_raw_single_dot(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+#[inline]
+fn is_raw_double_dot(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case("%2e%2e")
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+}
+
+/// Returns true if a raw request path contains repeated slashes or dot-segments
+/// (literal or percent-encoded `.` / `..`) that could cause proxy-vs-backend
+/// routing divergence if forwarded un-normalized.
+#[inline]
+pub(crate) fn path_needs_canonicalization(raw_path: &str) -> bool {
+    let bytes = raw_path.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.windows(2).any(|w| w == b"//") {
+        return true;
+    }
+    raw_path
+        .split('/')
+        .any(|seg| is_raw_single_dot(seg) || is_raw_double_dot(seg))
+}
+
+/// Canonicalizes dot-segments (`.`, `..`, `%2e`, `%2e%2e`, `.%2e`, `%2e.`) and
+/// repeated slashes (`//`) in a raw URI path while preserving all other
+/// percent-encodings (such as `%2F`, `%20`, `%252e%252e`).
+pub(crate) fn canonicalize_raw_path(raw_path: &str) -> std::borrow::Cow<'_, str> {
+    if !path_needs_canonicalization(raw_path) {
+        return std::borrow::Cow::Borrowed(raw_path);
+    }
+    let trailing_slash = raw_path.ends_with('/')
+        || raw_path
+            .rsplit('/')
+            .next()
+            .is_some_and(|seg| is_raw_single_dot(seg) || is_raw_double_dot(seg));
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        if seg.is_empty() || is_raw_single_dot(seg) {
+            continue;
+        }
+        if is_raw_double_dot(seg) {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    let mut out = format!("/{}", parts.join("/"));
+    if trailing_slash && out.len() > 1 {
+        out.push('/');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Canonicalizes dot-segments and repeated slashes in a raw origin-form URI
+/// (`path` or `path?query`), preserving the query string and non-dot escapes.
+pub(crate) fn canonicalize_raw_uri(raw_uri: &str) -> std::borrow::Cow<'_, str> {
+    let (path, query) = raw_uri
+        .split_once('?')
+        .map_or((raw_uri, None), |(p, q)| (p, Some(q)));
+    match canonicalize_raw_path(path) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(raw_uri),
+        std::borrow::Cow::Owned(canon) => std::borrow::Cow::Owned(match query {
+            Some(q) => format!("{canon}?{q}"),
+            None => canon,
+        }),
+    }
+}
+
 fn normalize_decoded_path(decoded: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         decoded.starts_with('/') && !decoded.contains(['\0', '\\', '\r', '\n']),
@@ -346,6 +422,7 @@ impl Proxy {
             mirror: None,
             script_mirrors: Vec::new(),
             defense_mirror: None,
+            mirror_loop_detected: false,
             defense_exempt: false,
             defense_headers: Vec::new(),
             cors_origin: None,

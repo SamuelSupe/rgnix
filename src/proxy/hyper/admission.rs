@@ -149,7 +149,7 @@ impl Admission {
             .inc();
     }
 
-    pub(super) fn acquire(
+    pub(in crate::proxy) fn acquire(
         self: &Arc<Self>,
         listener: SocketAddr,
         peer: IpAddr,
@@ -289,7 +289,7 @@ impl Lease {
     }
 
     #[inline(always)]
-    pub(super) fn established(&self) {
+    pub(in crate::proxy) fn established(&self) {
         if !self.pending.load(Ordering::Relaxed) {
             return;
         }

@@ -4,7 +4,34 @@ use crate::telemetry::Telemetry as Tel;
 use crate::traffic as tr;
 use bytes::{Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue};
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
+
+pub(crate) const MIRROR_LOOP_HEADER: &str = "x-rgnix-mirror-hop";
+
+fn mirror_loop_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
+}
+
+#[inline]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn is_process_mirror_loop(headers: &http::HeaderMap) -> bool {
+    let expected = mirror_loop_token().as_bytes();
+    headers
+        .get_all(MIRROR_LOOP_HEADER)
+        .iter()
+        .any(|v| ct_eq_bytes(v.as_bytes(), expected))
+}
 type Sel = (String, usize, Duration, bool, bool);
 type Sem = tokio::sync::OwnedSemaphorePermit;
 type Permits = (Sem, Option<crate::tenancy::Permit>, Option<tr::Permit>);
@@ -174,10 +201,19 @@ impl Proxy {
             .min(256 * 1024);
         let ct = ctx.request.headers.get("content-type");
         let grpc = ct.is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
-        let looped = header.headers.contains_key("x-rgnix-mirror")
+        let looped = ctx.mirror_loop_detected
+            || header.headers.contains_key("x-rgnix-mirror")
             || ctx.request.headers.get("x-rgnix-mirror").is_some();
-        if upgraded || header.headers.contains_key("upgrade") || looped || grpc {
+        if upgraded || header.headers.contains_key("upgrade") || looped {
             return inc(&self.shared.telemetry, "skipped");
+        }
+        if grpc {
+            // Untrusted `Content-Type: application/grpc` must never suppress Active Defense
+            // forensic mirroring; only skip non-forensic shadow/rollout targets.
+            sel.retain(|t| t.4);
+            if sel.is_empty() {
+                return inc(&self.shared.telemetry, "skipped");
+            }
         }
         let global = self.shared.mirrors.clone().try_acquire_owned();
         let acq = |t: &Arc<crate::tenancy::Tenant>| t.acquire(crate::tenancy::Resource::Mirror);
@@ -379,6 +415,9 @@ pub(crate) fn prepare_mirror_outbound_headers(
     (guard.is_some() && !forensic).then(|| set("x-rgnix-mirror-readonly"));
     forensic.then(|| set("x-rgnix-defense-mirror"));
     set("x-rgnix-mirror");
+    if let Ok(hv) = HeaderValue::from_str(mirror_loop_token()) {
+        hs.insert(HeaderName::from_static(MIRROR_LOOP_HEADER), hv);
+    }
     Ok((hs, host))
 }
 async fn send_one(ctx: Arc<Cfg>, body: Bytes, mut t: Target) {
@@ -844,5 +883,71 @@ mod tests {
             before_permits,
             "stalled mirror timeout must release global mirror permit"
         );
+    }
+
+    #[test]
+    fn forensic_mirror_survives_forged_grpc_content_type_and_validates_loop_token() {
+        let snap = Arc::new(RuntimeSnapshot::empty(vec![Listener::for_test(
+            "127.0.0.1:8080",
+            false,
+        )]));
+        let mut route = Route::for_test("def.test", PathMatch::GatewayPrefix("/".into()));
+        route.settings.gateway = Some(crate::gateway::Policy {
+            mirrors: vec![crate::gateway::routes::MirrorPolicy {
+                backend: Some("shadow".into()),
+                numerator: 1,
+                denominator: 1,
+            }],
+            ..crate::gateway::Policy::default()
+        });
+        let shared = Shared::for_test((*snap).clone());
+        let proxy = Proxy {
+            shared,
+            listener: "127.0.0.1:8080".parse().unwrap(),
+            tls: false,
+        };
+        let mut hdr = http::Request::builder()
+            .method("POST")
+            .uri("/login")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut ctx = proxy.new_ctx();
+        ctx.snapshot = Some(snap);
+        ctx.route = Some(Arc::new(route));
+        ctx.request.method = "POST".into();
+        ctx.request.path = "/login".into();
+        ctx.request.headers = crate::script::RequestHeaders::from_http(&hdr.headers);
+        ctx.defense_mirror = Some("forensic-sink".into());
+
+        // Untrusted `Content-Type: application/grpc` skips shadow mirror but MUST keep forensic mirror.
+        proxy.prepare_mirror_headers(&mut hdr, &mut ctx, false, false);
+        let mirror = ctx
+            .mirror
+            .as_ref()
+            .expect("forensic mirror must survive forged application/grpc Content-Type");
+        assert_eq!(mirror.1.len(), 1);
+        assert_eq!(mirror.1[0].0, "forensic-sink");
+        assert!(mirror.1[0].3[2]);
+
+        // Process-keyed loop token emitted on outbound mirrors is recognized, forged token is not.
+        let (outbound_hs, _) = prepare_mirror_outbound_headers(
+            &hdr,
+            [false, false, true],
+            "forensic.svc:8080",
+            None,
+            &StainingContext::default(),
+            None,
+        )
+        .unwrap();
+        assert!(is_process_mirror_loop(&outbound_hs));
+        let mut forged = http::HeaderMap::new();
+        forged.insert(
+            HeaderName::from_static(MIRROR_LOOP_HEADER),
+            HeaderValue::from_static("00000000000000000000000000000000"),
+        );
+        assert!(!is_process_mirror_loop(&forged));
     }
 }

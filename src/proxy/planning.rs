@@ -33,12 +33,10 @@ pub(crate) fn outbound_uri_with_encoded(
             .unwrap_or(&request.path);
         format!("{uri}{}", super::encode_path(suffix))
     } else if edits.query.is_some() {
-        original
-            .split_once('?')
-            .map_or(original, |(path, _)| path)
-            .to_owned()
+        let raw_path = original.split_once('?').map_or(original, |(path, _)| path);
+        super::canonicalize_raw_path(raw_path).into_owned()
     } else {
-        original.to_owned()
+        super::canonicalize_raw_uri(original).into_owned()
     };
     if edits.path.is_some()
         || encoded_path.is_some()

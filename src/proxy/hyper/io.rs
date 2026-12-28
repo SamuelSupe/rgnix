@@ -711,7 +711,8 @@ impl AsyncRead for TrackedIo {
                 let is_h2 = self.is_h2();
                 // A quiet multiplexed connection may still have an active stream.
                 // Stream deadlines enforce progress without resetting unrelated RPCs.
-                if self.state.request_active.load(Ordering::Relaxed)
+                // Gate `request_active` with `!is_h2` so stale H1 state can never disable H2 idle expiry.
+                if (!is_h2 && self.state.request_active.load(Ordering::Relaxed))
                     || (is_h2 && self.state.active_streams.load(Ordering::Relaxed) > 0)
                 {
                     self.state.read_waker.register(cx.waker());
