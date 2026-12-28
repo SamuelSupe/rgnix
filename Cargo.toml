@@ -42,7 +42,7 @@ rustls-native-certs = "0.8"
 tower-service = { version = "0.3" }
 ipnet = { version = "2", features = ["serde"] }
 hickory-resolver = "0.26"
-jsonwebtoken = "9.3"
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 k8s-openapi = { version = "0.26", features = ["v1_34"] }
 kube = { version = "2", default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
 libc = "0.2"

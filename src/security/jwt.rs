@@ -133,6 +133,29 @@ fn now_unix_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+fn parse_numeric_date_claim(val: &serde_json::Value, name: &str, round_up: bool) -> Result<i64> {
+    if let Some(i) = val.as_i64() {
+        ensure!(i >= 0, "JWT {name} claim must be non-negative");
+        return Ok(i);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).with_context(|| format!("JWT {name} claim out of range"));
+    }
+    if let Some(f) = val.as_f64() {
+        ensure!(
+            f.is_finite() && f >= 0.0 && f <= (i64::MAX as f64),
+            "JWT {name} claim out of range"
+        );
+        let rounded = if round_up { f.ceil() } else { f.floor() };
+        ensure!(
+            rounded.is_finite() && rounded >= 0.0 && rounded <= (i64::MAX as f64),
+            "JWT {name} claim out of range"
+        );
+        return Ok(rounded as i64);
+    }
+    anyhow::bail!("JWT {name} claim must be numeric")
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Spec {
     pub source: String,
@@ -338,8 +361,15 @@ impl Jwt {
             decoded.claims.len() <= self.limits.max_claims,
             "too many JWT claims"
         );
-        let exp = decoded.claims.get("exp").and_then(|v| v.as_i64());
-        let nbf = decoded.claims.get("nbf").and_then(|v| v.as_i64());
+        let exp = parse_numeric_date_claim(
+            decoded.claims.get("exp").context("missing JWT exp claim")?,
+            "exp",
+            false,
+        )?;
+        let nbf = match decoded.claims.get("nbf") {
+            Some(v) => Some(parse_numeric_date_claim(v, "nbf", true)?),
+            None => None,
+        };
         let mut claims = BTreeMap::new();
         for (key, value) in decoded.claims {
             let value = match value {
@@ -355,10 +385,7 @@ impl Jwt {
             claims.insert(key, value);
         }
         let claims = Arc::new(claims);
-        if let Some(exp) = exp
-            && now < exp
-            && nbf.is_none_or(|n| now >= n)
-        {
+        if now < exp && nbf.is_none_or(|n| now >= n) {
             Self::insert_tls(self.id, jwks_gen, exp, nbf, token, &claims);
             let mut cache = self.verified_cache[shard]
                 .write()
@@ -797,5 +824,127 @@ mod tests {
         }))
         .unwrap();
         assert!(Jwt::from_bytes(spec, &only_enc).is_err());
+    }
+
+    #[test]
+    fn jwt_rejects_malformed_nbf_and_preserves_float_nbf_cache_bounds() {
+        let (enc_key, _, jwks_bytes) = test_rsa_jwks();
+        let spec = Spec {
+            source: "inline.json".into(),
+            issuer: "https://iss.test".into(),
+            audience: "api".into(),
+            algorithm: "RS256".into(),
+        };
+        let jwt = Jwt::from_bytes_with_limits(
+            spec,
+            &jwks_bytes,
+            JwtLimits {
+                leeway_secs: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+        hdr.kid = Some("k1".into());
+        let now = now_unix_secs();
+        let exp = now + 300;
+
+        // 1. CVE-2026-25537: Non-numeric / malformed `nbf` claims must ALWAYS be rejected.
+        for bad_nbf in [
+            serde_json::json!("4102444800"),
+            serde_json::json!("2099-01-01T00:00:00Z"),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(-5),
+            serde_json::json!([now + 600]),
+            serde_json::json!({"ts": now + 600}),
+        ] {
+            let tok = jsonwebtoken::encode(
+                &hdr,
+                &serde_json::json!({
+                    "iss": "https://iss.test",
+                    "aud": "api",
+                    "sub": "bad-nbf-user",
+                    "exp": exp,
+                    "nbf": bad_nbf,
+                }),
+                &enc_key,
+            )
+            .unwrap();
+            assert!(
+                jwt.verify_arc(&tok).is_err(),
+                "malformed nbf `{bad_nbf}` must be rejected"
+            );
+        }
+
+        // 2. Future float `nbf` outside leeway must be rejected.
+        let future_float_tok = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://iss.test",
+                "aud": "api",
+                "sub": "future-float",
+                "exp": (exp as f64) + 0.5,
+                "nbf": ((now + 120) as f64) + 0.5,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        assert!(jwt.verify_arc(&future_float_tok).is_err());
+
+        // 3. Past float `nbf` & float `exp` verify cleanly AND store non-None `nbf` in L2 cache.
+        let past_nbf = (now - 10) as f64 + 0.25;
+        let past_float_tok = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://iss.test",
+                "aud": "api",
+                "sub": "past-float",
+                "exp": (exp as f64) + 0.75,
+                "nbf": past_nbf,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        let claims = jwt.verify_arc(&past_float_tok).unwrap();
+        assert_eq!(claims.get("sub").map(String::as_str), Some("past-float"));
+        use sha2::Digest;
+        let tok_hash: [u8; 32] = sha2::Sha256::digest(past_float_tok.as_bytes()).into();
+        let shard = (tok_hash[0] as usize) & (JWT_CACHE_SHARDS - 1);
+        let cached_nbf = jwt.verified_cache[shard]
+            .read()
+            .unwrap()
+            .get(&tok_hash)
+            .and_then(|c| c.nbf);
+        assert_eq!(
+            cached_nbf,
+            Some(now - 9),
+            "float nbf must be preserved (rounded up) in cache, never None"
+        );
+
+        // 4. Slightly-future float `nbf` within leeway must NOT be cached prematurely with `nbf: None`.
+        let leeway_float_tok = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://iss.test",
+                "aud": "api",
+                "sub": "leeway-float",
+                "exp": exp,
+                "nbf": ((now + 4) as f64) + 0.5,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        assert!(jwt.verify_arc(&leeway_float_tok).is_ok());
+        let lhash: [u8; 32] = sha2::Sha256::digest(leeway_float_tok.as_bytes()).into();
+        let lshard = (lhash[0] as usize) & (JWT_CACHE_SHARDS - 1);
+        assert!(
+            jwt.verified_cache[lshard]
+                .read()
+                .unwrap()
+                .get(&lhash)
+                .is_none(),
+            "token with future float nbf within leeway must not be cached prematurely"
+        );
     }
 }
